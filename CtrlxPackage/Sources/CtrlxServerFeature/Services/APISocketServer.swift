@@ -279,7 +279,9 @@
                     // Evidence stays outside JSON, so a caller cannot forge it
                     // through _peerPID, TMUX_PANE or a claimed instance UUID.
                     @Dependency(PluginIngressPeerClient.self) var peers
-                    let peer = ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "orbie.agents.list", "orbie.agents.show", "orbie.workflows.list", "orbie.workflows.show"].contains(request.method) ? peers.capture(fd) : nil
+                    let requiresPeer = OrbieQueryService.methods.contains(request.method)
+                        || ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments"].contains(request.method)
+                    let peer = requiresPeer ? peers.capture(fd) : nil
                     if let handler {
                         response = await handler(request, peer)
                     } else {

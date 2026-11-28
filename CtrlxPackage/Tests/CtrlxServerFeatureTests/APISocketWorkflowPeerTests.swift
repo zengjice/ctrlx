@@ -29,8 +29,8 @@
             }
         }
 
-        @Test(.timeLimit(.minutes(1)), arguments: ["workflow.finish", "workflow.completeStep", "workflow.attachments", "orbie.agents.list", "orbie.agents.show", "orbie.workflows.list", "orbie.workflows.show"])
-        func socketSuppliesKernelIdentitySeparatelyFromClaimedJSON(method: String) async throws {
+        @Test(.timeLimit(.minutes(1)))
+        func socketSuppliesKernelIdentitySeparatelyFromClaimedJSON() async throws {
             try await withDependencies {
                 $0[PluginIngressPeerClient.self] = .liveValue
             } operation: {
@@ -44,11 +44,13 @@
                 }
                 try await server.start(socketPath: path)
                 do {
-                    let request = JSONRPCRequest(id: "identity", method: method, params: ["_peerPID": .int(1)])
-                    let response = try await Task.detached { try send(request, socketPath: path) }.value
-                    let detail = try String(decoding: JSONEncoder().encode(response), as: UTF8.self)
-                    #expect(response.result?["peer"] == .int(Int(getpid())), "\(detail)")
-                    #expect(response.result?["claimed"] == .int(1), "\(detail)")
+                    for method in ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments"] + OrbieQueryService.methods {
+                        let request = JSONRPCRequest(id: "identity", method: method, params: ["_peerPID": .int(1)])
+                        let response = try await Task.detached { try send(request, socketPath: path) }.value
+                        let detail = try String(decoding: JSONEncoder().encode(response), as: UTF8.self)
+                        #expect(response.result?["peer"] == .int(Int(getpid())), "\(method): \(detail)")
+                        #expect(response.result?["claimed"] == .int(1), "\(method): \(detail)")
+                    }
                     let ordinary = JSONRPCRequest(id: "ordinary", method: "system.ping", params: [:])
                     let other = try await Task.detached { try send(ordinary, socketPath: path) }.value
                     #expect(other.result?["peer"] == .null)

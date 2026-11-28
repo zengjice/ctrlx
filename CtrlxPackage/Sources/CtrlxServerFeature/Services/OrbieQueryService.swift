@@ -2,34 +2,40 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
 
-/// Read-only local API. A claimed Agent ID or pane ID never authorizes the caller.
+/// OS peer ancestry and the current native conversation authorize every operation.
 actor OrbieQueryService {
+    static let methods = [
+        "orbie.agents.list", "orbie.agents.show", "orbie.agents.discover", "orbie.agents.history", "orbie.agents.receipt",
+        "orbie.agents.create", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
+        "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
+        "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
+        "orbie.workflows.save", "orbie.workflows.validate", "orbie.engines",
+    ]
     private let orbie: OrbieStore
     private let orbiters: OrbiterStore
     private let interaction: AgentMessageService
     private let workflows: @Sendable () async throws -> AgentWorkflowArchive?
     private let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    private let manage: @Sendable (JSONRPCRequest, AgentWorkflowInstance) async throws -> [String: JSONValue]
 
     init(
-        orbie: OrbieStore,
-        orbiters: OrbiterStore,
-        interaction: AgentMessageService,
+        orbie: OrbieStore, orbiters: OrbiterStore, interaction: AgentMessageService,
         workflows: @escaping @Sendable () async throws -> AgentWorkflowArchive?,
-        inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+        inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
+        manage: @escaping @Sendable (JSONRPCRequest, AgentWorkflowInstance) async throws -> [String: JSONValue] = { _, _ in
+            throw AgentWorkflowError("Orbie management is unavailable on this Host.")
+        }
     ) {
         self.orbie = orbie
         self.orbiters = orbiters
         self.interaction = interaction
         self.workflows = workflows
         self.inspect = inspect
+        self.manage = manage
     }
 
     func handle(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
-        let listing = request.method.hasSuffix(".list")
-        let agentQuery = request.method.hasPrefix("orbie.agents.")
-        guard ["orbie.agents.list", "orbie.agents.show", "orbie.workflows.list", "orbie.workflows.show"].contains(request.method) else { return .methodNotFound(id: request.id, request.method) }
-        let allowed: Set<String> = listing ? (agentQuery ? ["query", "limit", "since"] : ["query", "limit", "since", "tag"]) : ["id"]
-        guard Set(request.params.keys).isSubset(of: allowed) else { return .invalidParams(id: request.id, "Unsupported query parameters. Caller and target overrides are not supported.") }
+        guard Self.methods.contains(request.method) else { return .methodNotFound(id: request.id, request.method) }
         guard let peer else { return denied(request.id) }
         do {
             let record = try await orbie.load()
@@ -42,58 +48,191 @@ actor OrbieQueryService {
             guard current.matchesBinding(verified), UUID(uuidString: verified.conversationID) != nil else { return denied(request.id) }
             let index = try await orbiters.load()
             guard index.hostID == record.hostID else { return denied(request.id) }
-            let query = request.params["query"]?.stringValue ?? ""
-            let limit = request.params["limit"]?.intValue ?? 8
-            let since = request.params["since"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }
-            guard
-                query.utf8.count <= 256, (1...12).contains(limit),
-                request.params["query"] == nil || request.params["query"]?.stringValue != nil,
-                request.params["limit"] == nil || request.params["limit"]?.intValue != nil,
-                request.params["since"] == nil || since != nil,
-                request.params["tag"] == nil || request.params["tag"]?.stringValue.map { $0.utf8.count <= 32 } == true else {
-                return .invalidParams(id: request.id, "Expected query up to 256 UTF-8 bytes, limit 1–12 and an ISO-8601 since date.")
-            }
-            if agentQuery {
-                var messages: [AgentMessage] = []
-                for agent in index.agents {
-                    messages += try await interaction.store.messages(agent.messageIDs, limit: 1)
-                }
-                let catalog = OrbieAgentCatalog.summaries(agents: index.agents, messages: messages, instances: instances)
-                if listing {
-                    return try .init(id: request.id, result: ["agents": encode(OrbieAgentCatalog.search(catalog, query: query, since: since, limit: limit))])
-                }
-                guard let id = request.params["id"]?.stringValue, let summary = catalog.first(where: { $0.id == id }) else {
-                    return .invalidParams(id: request.id, "Choose an Agent returned by orbie agents list.")
-                }
-                return try .init(id: request.id, result: ["agent": encode(summary)])
-            }
-            guard let archive = try await workflows() else { throw AgentWorkflowError("Workflows are unavailable.") }
-            let targets = Set(index.agents.compactMap(\.agentID) + [current.agentID])
-            let definitions = OrbieAgentCatalog.associatedWorkflows(archive, targets: targets, instances: instances)
-            if listing {
-                let tag = request.params["tag"]?.stringValue
-                let found = definitions.filter { definition in (query.isEmpty || definition.name.localizedStandardContains(query)) && (tag == nil || definition.tags?.contains(where: { $0.caseInsensitiveCompare(tag ?? "") == .orderedSame }) == true)
-                    && (since == nil || archive.runs.contains { run in run.definition.id == definition.id && since.map { run.createdAt >= $0 } == true })
-                }.prefix(limit)
-                return .init(id: request.id, result: ["workflows": .array(found.map { JSONValue.object(["id": .string($0.id.uuidString), "name": .string(OrbieAgentCatalog.bounded($0.name, bytes: 160)), "tags": .array(($0.tags ?? []).map(JSONValue.string))]) })])
-            }
-            guard let raw = request.params["id"]?.stringValue, let id = UUID(uuidString: raw), let definition = definitions.first(where: { $0.id == id }) else {
-                return .invalidParams(id: request.id, "Choose a Workflow returned by orbie workflows list.")
-            }
-            return .init(id: request.id, result: ["id": .string(id.uuidString), "name": .string(OrbieAgentCatalog.bounded(definition.name, bytes: 160)), "tags": .array((definition.tags ?? []).map(JSONValue.string)), "steps": .int(definition.nodes.count)])
-
+            let result = try await read(request, index: index, instances: instances, caller: verified)
+            return .init(id: request.id, result: result)
         } catch {
-            return .init(id: request.id, error: .init(code: "orbie_query_failed", message: "Could not verify the Orbie caller or read its associated Agents. Open Orbie and review its binding."))
+            return .init(id: request.id, error: .init(code: "orbie_operation_failed", message: error.localizedDescription))
         }
     }
 
-    private func encode(_ value: some Encodable) throws -> JSONValue {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return try JSONDecoder().decode(JSONValue.self, from: encoder.encode(value))
+    private func read(_ request: JSONRPCRequest, index: OrbiterIndex, instances: [AgentWorkflowInstance], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
+        let p = request.params
+        let method = request.method
+        if method == "orbie.agents.list" || method == "orbie.agents.discover" || method == "orbie.workflows.list" || method == "orbie.workflows.runs" {
+            var allowed: Set = ["query", "limit", "offset"]
+            if method != "orbie.agents.discover" {
+                allowed.insert("since")
+            }
+            if method == "orbie.workflows.list" {
+                allowed.insert("tag")
+            }
+            if method == "orbie.workflows.runs" {
+                allowed.insert("id")
+            }
+            try OrbieAPIParameters.only(p, allowed)
+            let query = p["query"]?.stringValue ?? ""
+            let limit = p["limit"]?.intValue ?? 8
+            let offset = p["offset"]?.intValue ?? 0
+            let since = p["since"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }
+            let tag = p["tag"]?.stringValue
+            guard
+                query.utf8.count <= 256, (1...12).contains(limit), (0...100_000).contains(offset),
+                p["query"] == nil || p["query"]?.stringValue != nil,
+                p["limit"] == nil || p["limit"]?.intValue != nil,
+                p["offset"] == nil || p["offset"]?.intValue != nil,
+                p["since"] == nil || since != nil,
+                p["tag"] == nil || tag.map({ $0.utf8.count <= 32 }) == true else { throw AgentWorkflowError("Use limit 1–12, a nonnegative offset and an ISO-8601 since date.") }
+            if method == "orbie.agents.discover" {
+                let found = instances.filter { $0.agentID != caller.agentID && (query.isEmpty || "\($0.displayName) \($0.workingDirectory)".localizedStandardContains(query)) }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
+                return try page(found.map { instance in
+                    try OrbieAPIParameters.encode(OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID }))
+                }, key: "agents", offset: offset, limit: limit)
+            }
+            if method == "orbie.agents.list" {
+                var summaries: [OrbieAgentSummary] = []
+                for agent in index.agents {
+                    summaries += try await summary(agent, instances: instances)
+                }
+                let found = OrbieAgentCatalog.search(summaries.sorted { $0.updatedAt > $1.updatedAt }, query: query, since: since, limit: summaries.count)
+                return try page(found.map(OrbieAPIParameters.encode), key: "agents", offset: offset, limit: limit)
+            }
+            guard let archive = try await workflows(), archive.hostID == caller.hostID else { throw AgentWorkflowError("Workflows are unavailable.") }
+            if method == "orbie.workflows.runs" {
+                let definitionID = try p["id"].map { _ in try OrbieAPIParameters.uuid(p, "id") }
+                let found = archive.runs.filter { run in
+                    let matchesDate = since.map { run.createdAt >= $0 } ?? true
+                    return (definitionID == nil || run.definition.id == definitionID) && (query.isEmpty || run.definition.name.localizedStandardContains(query)) && matchesDate
+                }.sorted { $0.createdAt > $1.createdAt }
+                return try page(found.map { try OrbieAPIParameters.encode(AgentWorkflowRunSummary($0)) }, key: "runs", offset: offset, limit: limit)
+            }
+            let found = archive.definitions.filter { definition in
+                let matchesTag = tag.map { label in definition.tags?.contains { $0.caseInsensitiveCompare(label) == .orderedSame } == true } ?? true
+                let matchesDate = since.map { date in archive.runs.contains { $0.definition.id == definition.id && $0.createdAt >= date } } ?? true
+                return (query.isEmpty || definition.name.localizedStandardContains(query)) && matchesTag && matchesDate
+            }.sorted { $0.id.uuidString < $1.id.uuidString }
+            return try page(found.map { try OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary($0)) }, key: "workflows", offset: offset, limit: limit)
+        }
+        if method == "orbie.agents.show" || method == "orbie.agents.history" || method == "orbie.agents.receipt" {
+            let allowed: Set<String> = method == "orbie.agents.show" ? ["id"] : method == "orbie.agents.receipt" ? ["id", "messageID"] : ["id", "endingAt", "limit"]
+            try OrbieAPIParameters.only(p, allowed)
+            let id = try OrbieAPIParameters.string(p, "id")
+            guard let agent = index.agents.first(where: { $0.id == id || $0.previousChatIDs?.contains(id) == true }) else { throw AgentWorkflowError("Choose an associated Agent from orbie agents list.") }
+            if method == "orbie.agents.show" {
+                return try ["agent": OrbieAPIParameters.encode(await summary(agent, instances: instances)[0])]
+            }
+            if method == "orbie.agents.receipt" {
+                let messageID = try OrbieAPIParameters.uuid(p, "messageID")
+                guard agent.messageIDs.contains(messageID) else { throw AgentWorkflowError("This message does not belong to the Agent.") }
+                return try ["message": await interaction.store.message(messageID).map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null]
+            }
+            let limit = p["limit"]?.intValue ?? 8
+            guard (1...12).contains(limit), p["limit"] == nil || p["limit"]?.intValue != nil else { throw AgentWorkflowError("Use limit 1–12.") }
+            let end = try p["endingAt"].map { _ in try OrbieAPIParameters.uuid(p, "endingAt") }
+            let history = try await interaction.store.page(agent.messageIDs, endingAt: end, limit: limit)
+            return try ["messages": .array(history.messages.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) }), "olderPageEndID": history.olderPageEndID.map { .string($0.uuidString) } ?? .null]
+        }
+        if method == "orbie.workflows.show" || method == "orbie.workflows.run" {
+            try OrbieAPIParameters.only(p, ["id"])
+            let id = try OrbieAPIParameters.uuid(p, "id")
+            guard let archive = try await workflows(), archive.hostID == caller.hostID else { throw AgentWorkflowError("Workflows are unavailable.") }
+            if method == "orbie.workflows.show", let definition = archive.definitions.first(where: { $0.id == id }) {
+                return try ["definition": OrbieAPIParameters.encode(definition)]
+            }
+            if method == "orbie.workflows.run", let run = archive.runs.first(where: { $0.id == id }) {
+                return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunState(run, currentInstances: archive.instances)), "results": .array(run.invocations.filter { $0.round == run.round }.compactMap { invocation in
+                    guard let result = invocation.result else { return nil }
+                    return .object(["invocationID": .string(invocation.id.uuidString), "text": .string(OrbieAgentCatalog.bounded(result.text, bytes: 6_000)), "truncated": .bool(result.text.utf8.count > 6_000)])
+                })]
+            }
+            throw AgentWorkflowError("Workflow or run not found on this Host.")
+        }
+        return try await manage(request, caller)
+    }
+
+    private func summary(_ agent: OrbiterRecord, instances: [AgentWorkflowInstance]) async throws -> [OrbieAgentSummary] {
+        let latest = try await interaction.store.messages(agent.messageIDs, limit: 1)
+        let result = try await interaction.store.latestAnswer(agent.messageIDs)
+        var summaries = OrbieAgentCatalog.summaries(agents: [agent], messages: latest + [result].compactMap { $0 }.filter { item in !latest.contains { $0.id == item.id } }, instances: instances)
+        if let id = agent.agentID {
+            summaries[0].availability = try await interaction.availability(id)
+        }
+        return summaries
+    }
+
+    private func page(_ values: [JSONValue], key: String, offset: Int, limit: Int) -> [String: JSONValue] {
+        let items = Array(values.dropFirst(offset).prefix(limit))
+        return [key: .array(items), "nextOffset": offset + items.count < values.count ? .int(offset + items.count) : .null]
     }
 
     private func denied(_ id: String) -> JSONRPCResponse {
-        .init(id: id, error: .init(code: "orbie_denied", message: "Only the verified, enabled Agent in this Host's Orbie tab may query associated Agents. Open its terminal and check startup or recovery."))
+        .init(id: id, error: .init(code: "orbie_denied", message: "Only this Host's verified, enabled Orbie conversation may manage Agents and Workflows."))
+    }
+}
+
+struct OrbieDiscoveredAgent: Encodable {
+    let id: String
+    let title: String
+    let project: String
+    let pluginID: String
+    let conversationID: String
+    let runtimeID: String
+    let state: String
+    let associated: Bool
+    let instanceID: UUID
+    let target: AgentWorkflowTarget
+    init(instance: AgentWorkflowInstance, associated: Bool) {
+        self.id = "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
+        self.title = instance.displayName
+        self.project = instance.workingDirectory
+        self.pluginID = instance.pluginID
+        self.conversationID = instance.conversationID
+        self.runtimeID = instance.processRuntimeID
+        self.state = instance.readiness.rawValue
+        self.associated = associated
+        self.instanceID = instance.id
+        self.target = instance.target
+    }
+}
+
+struct OrbieMessageSummary: Codable, Equatable, Sendable {
+    let id: UUID
+    let status: AgentWorkflowInvocationStatus
+    let createdAt: Date
+    let completedAt: Date?
+    let text: String
+    let answer: String?
+    let issue: String?
+    let truncated: Bool
+    init(_ message: AgentMessage) {
+        self.id = message.id
+        self.status = message.status
+        self.createdAt = message.createdAt
+        self.completedAt = message.completedAt
+        self.text = OrbieAgentCatalog.bounded(message.text, bytes: 2_000)
+        self.answer = message.answer.map { OrbieAgentCatalog.bounded($0, bytes: 6_000) }
+        self.issue = message.issue.map { OrbieAgentCatalog.bounded($0, bytes: 2_000) }
+        self.truncated = message.text.utf8.count > 2_000 || (message.answer?.utf8.count ?? 0) > 6_000
+    }
+}
+
+enum OrbieAPIParameters {
+    static func only(_ params: [String: JSONValue], _ keys: Set<String>) throws {
+        guard Set(params.keys).isSubset(of: keys) else { throw AgentWorkflowError("Unsupported parameters. Caller identity and target overrides are not accepted.") }
+    }
+
+    static func string(_ params: [String: JSONValue], _ key: String) throws -> String {
+        guard let value = params[key]?.stringValue, !value.isEmpty else { throw AgentWorkflowError("Expected \(key).") }
+        return value
+    }
+
+    static func uuid(_ params: [String: JSONValue], _ key: String) throws -> UUID {
+        guard let id = try UUID(uuidString: string(params, key)) else { throw AgentWorkflowError("Expected a UUID for \(key).") }
+        return id
+    }
+
+    static func encode(_ value: some Encodable) throws -> JSONValue {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return try JSONDecoder().decode(JSONValue.self, from: encoder.encode(value))
     }
 }

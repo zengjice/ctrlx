@@ -2366,19 +2366,76 @@ optional tags classify definitions without affecting execution or participant
 identity. Give to Orbie appends a bounded selected reply to its draft and
 requires explicit Send.
 
-`OrbieQueryService` exposes local read-only `orbie.agents.list/show` and
-`orbie.workflows.list/show`. OS peer ancestry/runtime plus the current enabled
-Orbie native conversation authorize access. Caller-supplied target/identity
-fields are rejected. Agent results are restricted to saved Orbiter associations;
-Workflow results must reference Orbie or those Agents. Output, text and list sizes
-are bounded. Actor I/O does not block Viewer keyboard reception. There is no
-additional Host/Viewer protocol or old Task query compatibility path.
+`OrbieQueryService` authenticates all local `orbie.*` commands using OS peer
+ancestry/runtime and the current enabled Orbie native conversation. Caller-supplied
+identity overrides are rejected. `OrbieManagementService` routes writes to the same
+Orbiter, ordinary-message and Workflow services used by the UI; there is no second
+execution ledger or terminal-input shortcut.
+
+Orbie can discover verified local candidates, associate existing Agents, create a
+new Orbiter, send tracked messages, read receipts/history, restore the original
+conversation, select a terminal and stop waiting. Creation retains a draft and
+never sends it. Stable creation/message IDs reconcile lost responses; changing a
+request's input under the same ID is rejected. Creation input is retained with
+its intent. Sending checks the expected native conversation/runtime and preserves
+UI drafts. Stop waiting does not interrupt the native Agent. Fork still requires
+an idle verified source and remains a UI operation; an answering Orbie cannot
+fork itself.
+
+Agent summaries distinguish runtime readiness, latest message status/issue and
+the most recent confirmed result, with source message IDs and truncation flags.
+Starting another message does not hide the previous result. Lists paginate with
+`nextOffset`; history uses `olderPageEndID`. Native transcripts, credentials and
+unsent terminal drafts are not exported.
+
+Workflow commands query local definitions/runs and validate/save/start/pause/
+resume/end through `AgentWorkflowService`. Definitions and runs have different
+IDs. Start requires a stable request ID, definition revision and finite explicit
+expiry. Updates and controls require the last observed revision. Saved definitions
+are not started implicitly. Participant `complete-step`, `exit-loop` and `finish`
+retain their separate invocation authority. Run queries include current nodes,
+waiting/failure reasons and bounded confirmed results.
 
 Verified replies may suggest `[CtrlX Agent: HOST_UUID/PANE_UUID]` or
-`[CtrlX Workflow: WORKFLOW_UUID]`. On click, the program re-reads associations and
-current targets before navigating. Names, arbitrary paths and model-supplied
-commands do not authorize navigation or input. Full CLI details live in the
-bundled [API resource](../CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md).
+`[CtrlX Workflow: WORKFLOW_UUID]`. Clicking re-reads the saved association or local
+Workflow before navigation. Names, arbitrary paths and model-supplied commands
+do not authorize navigation or input. Orbie instructions and the shared
+[skill reference](../plugin/ctrlx/skills/ctrlx-cli/references/orbie.md) describe
+capability discovery, explicit user intent, stable request IDs, result verification
+and concise progress. Existing user-owned AGENTS/CLAUDE files are preserved.
+Full CLI details live in the bundled
+[API resource](../CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md).
+
+The 2026-11-29 management extension was checked on the working tree based on
+`894f9323`: `./scripts/unit-tests.sh -- --no-parallel --filter
+'Orbie|Orbiter|AgentMessageTests|AgentWorkflowServiceTests|capabilitiesListsMethods'`
+passed 109 tests across the Host, shared client and CLI products. The 24 plugin
+resource tests, SwiftFormat, both repository boundary checks and `git diff --check`
+passed. The arm64 Mac Debug workspace build passed with signing disabled. Tests
+cover authenticated delegation, duplicate/lost-response handling, preserved drafts,
+latest-result retention, pagination, workflow revision controls, old chat/recovery
+paths and the published JSON schema example. This is isolated service/CLI and
+compilation evidence; real-model conversational delegation, live cross-device UI
+and installation acceptance have not been performed for this extension.
+
+Round 1 repair adds real Unix-socket coverage for all 22 Orbie methods plus
+four participant commands, preserving kernel peer evidence independently of
+claimed JSON identity. Socket identity capture now uses the registered Orbie
+method list. `workflows show` accepts up to 1 MiB per response so a legal 128 KiB
+definition and its JSON envelope fit. Small, 40,000-byte and near-limit inputs
+are exercised through the CLI command and a private socket. Before repair, the
+new checks reproduced 18 missing-peer failures and two response-limit failures;
+after repair, all 22 focused tests and the arm64 Mac Debug build passed, along
+with formatting, boundary and diff checks. Listener lifecycle regression remains
+separate from the shared-listener method checks. No live Agent delegation or
+installed-App acceptance was added by this repair.
+
+Round 2 raises the `agents list` CLI budget to the same bounded 1 MiB used by
+management responses. Private-socket command tests cover empty, small, 8-entry
+and 12-entry pages with quoted/backslash-heavy code at the message field limits;
+the old budget rejected only the 12-entry case. Host tests also verify all 13
+associated Agent IDs across two pages without duplicates or omissions. All 23
+focused tests, formatting, boundary and diff checks pass.
 
 Implementation acceptance and actual untested boundaries are tracked in
 [Stage 3-Fix](v3.1.0/orbie/STAGE3_FIX_TODO.md); earlier stage counts are historical.

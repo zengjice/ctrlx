@@ -171,6 +171,15 @@ actor AgentMessageStore {
         return message
     }
 
+    func latestAnswer(_ ids: [UUID]) throws -> AgentMessage? {
+        for id in ids.reversed() {
+            if let saved = try message(id), saved.status == .succeeded, saved.answer != nil {
+                return saved
+            }
+        }
+        return nil
+    }
+
     func messages(_ ids: [UUID], limit: Int = 100) throws -> [AgentMessage] {
         try page(ids, limit: limit).messages
     }

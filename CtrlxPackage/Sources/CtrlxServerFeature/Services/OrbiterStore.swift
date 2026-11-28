@@ -29,6 +29,7 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
     let pluginID: String
     let providerID: String?
     let forkSource: AgentWorkflowInstance?
+    var initialInput: String? = nil
 }
 
 /// A role/source association with an existing Agent, or an unresolved creation

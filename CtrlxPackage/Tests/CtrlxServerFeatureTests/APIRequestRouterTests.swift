@@ -35,6 +35,8 @@ func capabilitiesListsMethods() async {
         #expect(names.contains("session.set_title"))
         #expect(names.contains("input.send_text"))
         #expect(names.contains("pane.capture"))
+        #expect(names.contains("workflow.completeStep"))
+        #expect(Set(OrbieQueryService.methods).isSubset(of: Set(names)))
     } else {
         Issue.record("Expected methods array")
     }
