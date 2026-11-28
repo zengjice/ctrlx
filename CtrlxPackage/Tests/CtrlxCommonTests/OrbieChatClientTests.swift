@@ -170,12 +170,15 @@ struct OrbieChatClientTests {
             page.messages = (0..<3).map { _ in .init(id: UUID(), text: "Question", answer: String(repeating: "x", count: 300 * 1_024)) }
             let large = WebSocketMessage.commandResponse(.init(commandId: UUID(), success: true, orbieChat: .init(hostID: page.hostID, snapshot: page)))
             let terminal = WebSocketMessage.terminalStream(.init(paneId: "%1", updateType: .dataChunk(.init(data: Data("hello\r\n".utf8)))))
+            let comparisonEncoder = JSONEncoder()
+            comparisonEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            comparisonEncoder.dateEncodingStrategy = .iso8601
             for message in [large, terminal] {
                 let encrypted = try await message.encrypt(using: service)
                 let frame = try RelayPayloadLimits.encodeFrame(encrypted)
                 #expect(try frame.count == (RelayPayloadLimits.encryptedFrameBytes(message, senderKeyID: key.keyId)))
                 let decoded = try await JSONDecoder().decode(WebSocketMessage.self, from: frame).decrypt(using: service)
-                #expect(try RelayPayloadLimits.encodeFrame(decoded) == RelayPayloadLimits.encodeFrame(message))
+                #expect(try comparisonEncoder.encode(decoded) == comparisonEncoder.encode(message))
             }
             #expect(try RelayPayloadLimits.encryptedFrameBytes(large, senderKeyID: key.keyId) > RelayPayloadLimits.maxWebSocketFrameBytes)
             #expect(try RelayPayloadLimits.encryptedFrameBytes(terminal, senderKeyID: key.keyId) < RelayPayloadLimits.maxWebSocketFrameBytes)
