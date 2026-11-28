@@ -7,6 +7,25 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.5 — iOS Orbie chat and cache controls
+
+- Add native iOS Orbie and Orbiter chat with history paging, local drafts,
+  create/enable/resume flows, model settings, send/stop controls and terminal
+  entry.
+- Share rich chat rendering across Mac and iOS, including bounded repository
+  files, images, Markdown, SVG, Mermaid and sandboxed interactive HTML.
+- Bind chat commands to the paired Host and current conversation, preserve
+  drafts independently from Mac, and use stable message IDs to avoid duplicate
+  sends after uncertain network results.
+- Add a macOS Settings page that reports file and network cache usage, exposes
+  the download-cache location, cleans expired copies and clears the shared URL
+  cache without touching active downloads or previews.
+- Validation: targeted Orbie, RichChat, cache, file-browser and Settings
+  regression suites passed serially. SwiftFormat, CtrlX boundary checks and Git
+  diff checks passed.
+- The formal release publishes macOS with Developer ID signing and notarization.
+  The same version is then built for Ad Hoc distribution and installed on iPhone.
+
 ## 3.1.4 — Stable terminal scrolling and focused iOS sessions
 
 - Preserve terminal screen modes when selected Pane content scrolls, keeping the
