@@ -51,6 +51,13 @@ struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
         return "creation/\(creation?.id.uuidString ?? "missing")"
     }
 
+    var previousChatIDs: [String]?
+
+    mutating func retainChatID(_ previous: String) {
+        guard previous != id, previousChatIDs?.contains(previous) != true else { return }
+        previousChatIDs = (previousChatIDs ?? []) + [previous]
+    }
+
     var title: String {
         binding?.displayName ?? creation?.title ?? "Unavailable Orbiter"
     }

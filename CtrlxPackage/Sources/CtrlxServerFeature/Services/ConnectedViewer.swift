@@ -859,6 +859,7 @@ final public class ConnectedViewer: Identifiable {
                  .checkCtrlXAppUpdate,
                  .installCtrlXAppUpdate,
                  .manageAgentWorkflows,
+                 .manageOrbieChat,
                  .browseFiles,
                  .createSessionDirectory,
                  .prepareSessionWorktree: true
@@ -1158,15 +1159,17 @@ final public class ConnectedViewer: Identifiable {
 
         let data: Data
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            data = try encoder.encode(message)
+            data = try RelayPayloadLimits.encodeFrame(message)
         } catch {
             logger.error("Failed to encode WebSocket message: \(error)")
             return false
         }
 
         guard connectionGeneration.isCurrent(generation), webSocketTask === task else {
+            return false
+        }
+        guard data.count <= RelayPayloadLimits.maxWebSocketFrameBytes else {
+            logger.error("Refusing oversized WebSocket frame: \(data.count) bytes")
             return false
         }
 

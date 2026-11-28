@@ -18,6 +18,7 @@ struct OrbieRecord: Codable, Equatable, Sendable {
     var messageIDs: [UUID] = []
     var legacyRunIDs: [UUID]?
     var pendingMessageID: UUID?
+    var preservesPendingDraft: Bool?
     var legacyPendingRunID: UUID?
     var draft = ""
 
@@ -33,6 +34,7 @@ struct OrbieRecord: Codable, Equatable, Sendable {
         case binding
         case messageIDs
         case pendingMessageID
+        case preservesPendingDraft
         case draft
         case legacyRunIDs
         case legacyPendingRunID
@@ -50,6 +52,7 @@ struct OrbieRecord: Codable, Equatable, Sendable {
         self.draft = try values.decode(String.self, forKey: .draft)
         self.messageIDs = try values.decodeIfPresent([UUID].self, forKey: .messageIDs) ?? []
         self.pendingMessageID = try values.decodeIfPresent(UUID.self, forKey: .pendingMessageID)
+        self.preservesPendingDraft = try values.decodeIfPresent(Bool.self, forKey: .preservesPendingDraft)
         let legacy = try decoder.container(keyedBy: LegacyKeys.self)
         self.legacyRunIDs = try values.decodeIfPresent([UUID].self, forKey: .legacyRunIDs) ?? legacy.decodeIfPresent([UUID].self, forKey: .runIDs)
         self.legacyPendingRunID = try values.decodeIfPresent(UUID.self, forKey: .legacyPendingRunID) ?? legacy.decodeIfPresent(UUID.self, forKey: .pendingRunID)

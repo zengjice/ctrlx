@@ -114,6 +114,33 @@ struct TerminalArtifactPreviewTests {
         #expect(paths.count == 3)
     }
 
+    @Test(arguments: ["details.md", "../images/图%20片.png", "notes.txt"])
+    func markdownPreviewFollowsTheClickedTargetAndRetainsItsSource(reference: String) async throws {
+        let context = RepositoryFileContext(pluginID: "codex", sessionID: "conversation", projectDirectory: "/Host/worktree")
+        var paths: [String] = []
+        let source = FileBrowserSource(id: "Host-A", paneID: "%1") { operation in
+            guard case let .repositoryInfo(path, receivedContext) = operation else { throw FileBrowserError.message("Unexpected request") }
+            #expect(receivedContext == context)
+            paths.append(path)
+            return .info(.init(path: "/Host/worktree/" + path, name: (path as NSString).lastPathComponent, kind: .text, size: 10, revision: "one"))
+        }
+        let preview = TerminalArtifactPreview(link: .init(path: "docs/guide.md", paneID: "%1", hostID: "Host-A"), context: context, source: source, path: "/Host/worktree/docs/guide.md")
+        let link = try preview.documentLink(reference)
+        let result = try await preview.destination(for: link)
+        #expect(result.file == "/Host/worktree/" + link.path && result.file != preview.path)
+        #expect(paths == [link.path])
+        #expect(link.hostID == "Host-A" && link.paneID == "%1" && link.prefersPreview && !link.opensNewTab)
+        #expect(try await preview.destination(for: preview.filesLink).file == preview.path)
+        #expect(try await preview.destination(for: preview.newFilesLink).file == preview.path)
+        #expect(preview.newFilesLink.opensNewTab && !preview.newFilesLink.prefersPreview)
+        await #expect(throws: FileBrowserError.self) {
+            try await preview.destination(for: .init(path: link.path, paneID: "%2", hostID: "Host-A"))
+        }
+        await #expect(throws: FileBrowserError.self) {
+            try await preview.destination(for: .init(path: link.path, paneID: "%1", hostID: "Host-B"))
+        }
+    }
+
     @MainActor
     final private class Fixture {
         let host: String

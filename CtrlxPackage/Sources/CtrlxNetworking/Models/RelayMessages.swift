@@ -114,6 +114,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let agentModelShortcuts: [UUID: AgentModelShortcutPreferences]?
     public let supportsDashboard: Bool?
     public let agentWorkflowVersion: Int?
+    public let orbieChatVersion: Int?
     public let workflowAgentPluginIDs: [String]?
     private let legacySimulatorTabs: [RemoteSimulatorTab]?
     /// Host supports inspecting and installing a macOS CtrlX app update.
@@ -193,6 +194,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case agentModelShortcuts
         case supportsDashboard
         case agentWorkflowVersion
+        case orbieChatVersion
         case workflowAgentPluginIDs
         case legacySimulatorTabs = "simulatorTabs"
         case supportsCtrlXAppUpdate
@@ -245,6 +247,7 @@ public struct SessionStateMessage: Codable, Sendable {
         agentModelShortcuts: [UUID: AgentModelShortcutPreferences]? = nil,
         supportsDashboard: Bool? = nil,
         agentWorkflowVersion: Int? = nil,
+        orbieChatVersion: Int? = nil,
         workflowAgentPluginIDs: [String]? = nil,
         simulatorTabs: [RemoteSimulatorTab]? = nil,
         supportsPaneFiles: Bool? = nil, fileTabs: [HostFileTab]? = nil,
@@ -314,6 +317,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.agentModelShortcuts = agentModelShortcuts
         self.supportsDashboard = supportsDashboard
         self.agentWorkflowVersion = agentWorkflowVersion
+        self.orbieChatVersion = orbieChatVersion
         self.workflowAgentPluginIDs = workflowAgentPluginIDs
         self.legacySimulatorTabs = simulatorTabs
         self.supportsCtrlXAppUpdate = supportsCtrlXAppUpdate
@@ -371,6 +375,7 @@ public struct SessionStateMessage: Codable, Sendable {
             agentModelShortcuts: agentModelShortcuts,
             supportsDashboard: supportsDashboard,
             agentWorkflowVersion: agentWorkflowVersion,
+            orbieChatVersion: orbieChatVersion,
             workflowAgentPluginIDs: workflowAgentPluginIDs,
             simulatorTabs: legacySimulatorTabs,
             supportsPaneFiles: supportsPaneFiles, fileTabs: legacyFileTabs,

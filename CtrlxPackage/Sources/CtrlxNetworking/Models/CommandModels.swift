@@ -1198,6 +1198,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     /// Install the Host's verified CtrlX app update.
     case installCtrlXAppUpdate(InstallCtrlXAppUpdate)
     case manageAgentWorkflows(ManageAgentWorkflows)
+    case manageOrbieChat(ManageOrbieChat)
     /// Send keystrokes to a tmux pane
     case sendKeystroke(SendKeystroke)
     /// Paste one complete clipboard payload without synthesizing Enter keys.
@@ -1519,6 +1520,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     /// Host-owned CtrlX app update state, when this command changed it.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
     public let agentWorkflow: AgentWorkflowResponse?
+    public let orbieChat: OrbieChatResponse?
     public let agentModels: AgentModelSnapshot?
     public let agentModelShortcuts: AgentModelShortcutInitialization?
     public let agentModelShortcutPreferences: AgentModelShortcutPreferences?
@@ -1550,6 +1552,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         dashboard: DashboardSnapshot? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
+        orbieChat: OrbieChatResponse? = nil,
         agentModels: AgentModelSnapshot? = nil,
         agentModelShortcuts: AgentModelShortcutInitialization? = nil,
         agentModelShortcutPreferences: AgentModelShortcutPreferences? = nil,
@@ -1576,6 +1579,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.dashboard = dashboard
         self.ctrlXAppUpdate = ctrlXAppUpdate
         self.agentWorkflow = agentWorkflow
+        self.orbieChat = orbieChat
         self.agentModels = agentModels
         self.agentModelShortcuts = agentModelShortcuts
         self.agentModelShortcutPreferences = agentModelShortcutPreferences

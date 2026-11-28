@@ -169,25 +169,51 @@ final class OrbieService {
 
     func send() async {
         guard record != nil, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let text = draft
-        guard await beginOperation() else { return }
-        defer { finishOperation() }
-        do {
-            try await reconcile(inspect: true)
-            guard availability == nil, var updated = record, let instance else {
-                throw AgentWorkflowError(availability ?? "Orbie is unavailable.")
-            }
-            let message = AgentMessage(instance: instance, text: text, instructions: lookupInstructions)
-            updated.draft = text
-            updated.messageIDs.append(message.id)
-            updated.pendingMessageID = message.id
-            try await persist(updated)
-            try await interaction.send(message)
-            try await reconcile(inspect: false)
-            issue = nil
-        } catch {
-            issue = error.localizedDescription
+        do { try await send(text: draft, id: UUID(), preserveDraft: false) }
+        catch { issue = error.localizedDescription }
+    }
+
+    func send(text: String, id: UUID, expected: AgentWorkflowInstance? = nil, preserveDraft: Bool = true) async throws {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !preserveDraft || text.utf8.count <= OrbieChatWire.maximumInputBytes else {
+            throw AgentWorkflowError("Enter a message no larger than 32 KB.")
         }
+        guard await beginOperation() else {
+            try Task.checkCancellation()
+            throw AgentWorkflowError("Orbie is handling another operation. Try again when it finishes.")
+        }
+        defer { finishOperation() }
+        if let saved = try await interaction.store.message(id) {
+            guard record?.messageIDs.contains(id) == true, saved.text == text else {
+                throw AgentWorkflowError("This send request belongs to another message or conversation.")
+            }
+            if let expected {
+                guard saved.instance.matchesConversation(expected), saved.instance.workingDirectory == expected.workingDirectory else {
+                    throw AgentWorkflowError("This send request belongs to another conversation.")
+                }
+            }
+            return
+        }
+        guard record?.messageIDs.contains(id) != true else {
+            throw AgentWorkflowError("The previous submission is unconfirmed. Review it before sending again.")
+        }
+        try await reconcile(inspect: true)
+        guard availability == nil, var updated = record, let instance else {
+            throw AgentWorkflowError(availability ?? "Orbie is unavailable.")
+        }
+        if let expected {
+            guard instance.matchesConversation(expected), instance.workingDirectory == expected.workingDirectory else {
+                throw AgentWorkflowError("Orbie's conversation changed. Refresh before sending.")
+            }
+        }
+        let message = AgentMessage(id: id, instance: instance, text: text, instructions: lookupInstructions)
+        updated.draft = preserveDraft ? draft : text
+        updated.preservesPendingDraft = preserveDraft ? true : nil
+        updated.messageIDs.append(message.id)
+        updated.pendingMessageID = message.id
+        try await persist(updated)
+        try await interaction.send(message)
+        try await reconcile(inspect: false)
+        issue = nil
     }
 
     func setEnabled(_ enabled: Bool) async {
@@ -320,11 +346,12 @@ final class OrbieService {
             updated.binding = current
         }
         if let id = updated.pendingMessageID, let message = latest.messages.first(where: { $0.id == id }) {
-            if draft == message.text, message.status != .failed {
+            if updated.preservesPendingDraft != true, draft == message.text, message.status != .failed {
                 draft = ""
             }
             updated.draft = draft
             updated.pendingMessageID = nil
+            updated.preservesPendingDraft = nil
         }
         if updated != record {
             try await persist(updated)
@@ -346,6 +373,7 @@ final class OrbieService {
             throw AgentWorkflowError("This message has an execution record. Review that record instead of resending it.")
         }
         updated.pendingMessageID = nil
+        updated.preservesPendingDraft = nil
         updated.messageIDs.removeAll { $0 == id }
         try await persist(updated)
     }

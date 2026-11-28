@@ -52,6 +52,10 @@ final class OrbiterService {
         index?.agents ?? []
     }
 
+    func record(forChatID id: String) -> OrbiterRecord? {
+        agents.first { $0.id == id } ?? agents.first { $0.previousChatIDs?.contains(id) == true }
+    }
+
     func currentInstance(_ record: OrbiterRecord) -> AgentWorkflowInstance? {
         if let id = record.agentID, restoringAgents.contains(id) || recoveryIssues[id] != nil {
             return nil
@@ -138,9 +142,10 @@ final class OrbiterService {
     }
 
     @discardableResult
-    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil) async throws -> String {
+    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil) async throws -> String {
         try await begin()
         defer { finishOperation() }
+        let draft = configuration ?? self.draft
         try await reconcile(inspect: true)
         try draft.validate()
         guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
@@ -171,9 +176,12 @@ final class OrbiterService {
             let oldKey = record.id
             record.pane = try await launch(creation)
             record.agentID = record.pane.map { AgentID(hostID: updated.hostID, paneID: $0.paneID) }
+            record.retainChatID(oldKey)
             drafts[record.id] = drafts.removeValue(forKey: oldKey)
             try await replace(record, previousID: oldKey)
-            draft = OrbiterDraft()
+            if configuration == nil {
+                self.draft = OrbiterDraft()
+            }
             if let index {
                 try await persist(index)
             }
@@ -202,9 +210,26 @@ final class OrbiterService {
     }
 
     func send(_ id: String) async throws {
-        let text = drafts[id] ?? ""
+        try await send(id, text: drafts[id] ?? "", messageID: UUID(), consumesDraft: true)
+    }
+
+    func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false) async throws {
         try await begin()
         defer { finishOperation() }
+        if let saved = try await interaction.store.message(messageID) {
+            guard agents.contains(where: { $0.id == id && $0.messageIDs.contains(messageID) }), saved.text == text else {
+                throw AgentWorkflowError("This send request belongs to another message or conversation.")
+            }
+            if let expected {
+                guard saved.instance.matchesConversation(expected), saved.instance.workingDirectory == expected.workingDirectory else {
+                    throw AgentWorkflowError("This send request belongs to another conversation.")
+                }
+            }
+            return
+        }
+        guard !agents.contains(where: { $0.messageIDs.contains(messageID) }) else {
+            throw AgentWorkflowError("The previous submission is unconfirmed. Review it before sending again.")
+        }
         try await reconcile(inspect: true)
         guard var record = agents.first(where: { $0.id == id }) else { throw AgentWorkflowError("Orbiter not found.") }
         if let issue = availability(record) {
@@ -212,11 +237,17 @@ final class OrbiterService {
         }
         guard let current = currentInstance(record) else { throw AgentWorkflowError("Orbiter not found.") }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let message = AgentMessage(instance: current, text: text)
+        guard consumesDraft || text.utf8.count <= OrbieChatWire.maximumInputBytes else { throw AgentWorkflowError("Enter a message no larger than 32 KB.") }
+        if let expected {
+            guard current.matchesConversation(expected), current.workingDirectory == expected.workingDirectory else {
+                throw AgentWorkflowError("The Orbiter conversation changed. Refresh before sending.")
+            }
+        }
+        let message = AgentMessage(id: messageID, instance: current, text: text)
         record.messageIDs.append(message.id)
         try await replace(record)
         try await interaction.send(message)
-        if try await interaction.store.message(message.id)?.status != .failed, drafts[id] == text {
+        if consumesDraft, try await interaction.store.message(message.id)?.status != .failed, drafts[id] == text {
             drafts[id] = ""
         }
         try await reconcile(inspect: false)
@@ -243,6 +274,7 @@ final class OrbiterService {
         record.agentID = restored.agentID
         record.binding = restored
         record.pane = restored.workspacePane
+        record.retainChatID(id)
         record.draft = drafts[id] ?? record.draft
         try await replace(record, previousID: id)
         remapRestoredAgent(from: agentID, to: record)
@@ -286,6 +318,7 @@ final class OrbiterService {
             if inspect, record.pane == nil, let creation = record.creation {
                 record.pane = try await locateCreation(creation.id)
                 record.agentID = record.pane.map { AgentID(hostID: updated.hostID, paneID: $0.paneID) }
+                record.retainChatID(oldKey)
                 if record.id != oldKey {
                     drafts[record.id] = drafts.removeValue(forKey: oldKey)
                 }
@@ -302,6 +335,7 @@ final class OrbiterService {
                         record.agentID = restored.agentID
                         record.binding = restored
                         record.pane = restored.workspacePane
+                        record.retainChatID(oldKey)
                         record.draft = drafts[oldKey] ?? record.draft
                         restoredAgents.append((id, record))
                     }

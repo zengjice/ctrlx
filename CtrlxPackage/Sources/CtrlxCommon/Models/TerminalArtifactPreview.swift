@@ -59,6 +59,13 @@ public struct TerminalArtifactPreview: Identifiable {
         .init(path: link.path, paneID: link.paneID, hostID: link.hostID, prefersPreview: false, opensNewTab: true)
     }
 
+    public func destination(for request: TerminalFileLinkRequest) async throws -> TerminalFileDestination {
+        guard request.hostID == link.hostID, request.paneID == link.paneID else {
+            throw FileBrowserError.message("The link belongs to another Host or terminal.")
+        }
+        return try await TerminalFileDestination.resolve(path: request.path, context: context, source: currentSource())
+    }
+
     public static func supports(path: String?) -> Bool {
         guard let path else { return false }
         return isMermaid(path: path) || isMarkdown(path: path) || isImage(path: path) || isSVG(path: path)

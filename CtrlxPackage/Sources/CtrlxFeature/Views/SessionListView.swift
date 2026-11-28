@@ -24,6 +24,9 @@
         @State private var creationError: String?
         @State private var sessionActionError: String?
         @State private var selectedHostForNewSession: PairedHost?
+        @State private var selectedOrbieHost: PairedHost?
+        @State private var orbieSessionDestination: SessionNavigation?
+        @State private var opensWorkflowsAfterOrbie = false
         @State private var closeConfirmation: TerminalCloseConfirmation<SessionNavigation>?
         @State private var closeError: String?
         @State private var isClosingSession = false
@@ -180,6 +183,18 @@
                     }
                 }
             }
+            .sheet(item: $selectedOrbieHost, onDismiss: {
+                if let destination = orbieSessionDestination {
+                    orbieSessionDestination = nil
+                    navigationPath.append(destination)
+                } else if opensWorkflowsAfterOrbie {
+                    opensWorkflowsAfterOrbie = false
+                    onOpenWorkflows()
+                }
+            }) { host in
+                IOSOrbieChatView(host: host, openSession: { orbieSessionDestination = $0 }, openWorkflows: { opensWorkflowsAfterOrbie = true })
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
         }
 
         // MARK: - Sessions List (Grouped by Host)
@@ -200,6 +215,7 @@
                             sessionCreation.cancel()
                             selectedHostForNewSession = host
                         },
+                        onOpenOrbie: { selectedOrbieHost = host },
                         isClosingSession: isClosingSession,
                         onClose: { sessionName in
                             requestCloseSession(SessionNavigation(sessionName: sessionName, hostId: host.id))
@@ -460,6 +476,7 @@
         let sessions: [TmuxSession]
         var showUsername = false
         let onNewSession: () -> Void
+        var onOpenOrbie: () -> Void = { }
         var isClosingSession = false
         let onClose: (String) -> Void
         var onRename: (String, String) -> Void = { _, _ in }
@@ -533,6 +550,7 @@
                     connection: connection,
                     showUsername: showUsername,
                     onNewSession: onNewSession,
+                    onOpenOrbie: onOpenOrbie,
                     hasManualSessionOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
                     onRestoreAutomaticOrder: {
                         settings.setRemoteSessionOrder([], for: host.id)
@@ -658,6 +676,7 @@
         let connection: ViewerConnection?
         var showUsername = false
         let onNewSession: () -> Void
+        var onOpenOrbie: () -> Void = { }
         let hasManualSessionOrder: Bool
         let onRestoreAutomaticOrder: () -> Void
 
@@ -668,6 +687,15 @@
                     .lineLimit(1)
 
                 Spacer()
+
+                Button(action: onOpenOrbie) {
+                    Symbols.sparkles.image
+                        .font(.body)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Open Orbie on \(host.displayName)")
+                .accessibilityIdentifier("host-orbie-\(host.id)")
 
                 Button(action: onRestoreAutomaticOrder) {
                     Symbols.arrowUpArrowDown.image

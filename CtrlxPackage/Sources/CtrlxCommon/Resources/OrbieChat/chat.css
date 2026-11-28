@@ -26,3 +26,11 @@ button:hover { color:var(--text); } button:focus-visible,a:focus-visible,summary
 .long-code:not([open]) pre { display:none; } summary { cursor:pointer; color:var(--muted); font-size:12px; padding:7px 10px; }
 #latest { position:fixed; right:16px; bottom:12px; z-index:10; box-shadow:0 2px 12px #0002; color:var(--accent); background:var(--surface); }
 [hidden] { display:none!important; } @media (prefers-reduced-motion:reduce) { * { scroll-behavior:auto!important; } }
+@media (max-width:600px) {
+  body { font-size:16px; -webkit-text-size-adjust:100%; }
+  main { padding:16px 16px 24px; }
+  .actions button, #latest, summary { min-height:44px; }
+  .card-header { flex-wrap:wrap; }
+  .card-header button { min-height:36px; padding:4px 8px; }
+  .markdown-body a.repo { font-size:13px; }
+}

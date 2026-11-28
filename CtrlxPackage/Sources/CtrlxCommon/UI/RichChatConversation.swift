@@ -1,5 +1,10 @@
-#if os(macOS)
-    import AppKit
+#if os(macOS) || os(iOS)
+    #if os(macOS)
+        import AppKit
+    #else
+        import UIKit
+    #endif
+    import Dependencies
     import SwiftUI
     import WebKit
 
@@ -96,6 +101,7 @@
         private(set) var webView: WKWebView?
         private(set) var error: String?
         private(set) var ready = false
+        @ObservationIgnored @Dependency(ClipboardClient.self) private var clipboard
         @ObservationIgnored var onAction: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var onReference: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var imageLoader: ((UUID, String) async throws -> Data)?
@@ -127,9 +133,13 @@
             });
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.world))
             let view = WKWebView(frame: .zero, configuration: configuration)
-            view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            #if os(macOS)
+                view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            #endif
             view.navigationDelegate = self
-            view.allowsMagnification = true
+            #if os(macOS)
+                view.allowsMagnification = true
+            #endif
             webView = view
             let token = generation
             loadingTask = Task { [weak self] in
@@ -162,7 +172,9 @@
 
         private func publish() {
             guard ready, let webView else { return }
-            webView.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            #if os(macOS)
+                webView.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            #endif
             updateTask?.cancel()
             let token = generation
             let messages = messages
@@ -271,7 +283,11 @@
                 payload.kind == "url", let target = payload.target,
                 model.answer != nil, let url = URL(string: target),
                 ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") {
-                NSWorkspace.shared.open(url)
+                #if os(macOS)
+                    NSWorkspace.shared.open(url)
+                #else
+                    UIApplication.shared.open(url)
+                #endif
             }
         }
 
@@ -285,8 +301,7 @@
                         let self, generation == token, let text = result as? String,
                         text.utf8.count <= 512 * 1_024,
                         messages.contains(where: { $0.id == id && $0.answer != nil }) else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
+                    clipboard.setString(text)
                 } catch {
                     guard let self, generation == token else { return }
                     fail("The code could not be copied. Copy the original reply below.")
@@ -416,12 +431,23 @@
         }
     }
 
-    private struct RichChatWebView: NSViewRepresentable {
-        let webView: WKWebView
-        func makeNSView(context: Context) -> WKWebView {
-            webView
-        }
+    #if os(macOS)
+        private struct RichChatWebView: NSViewRepresentable {
+            let webView: WKWebView
+            func makeNSView(context: Context) -> WKWebView {
+                webView
+            }
 
-        func updateNSView(_: WKWebView, context: Context) { }
-    }
+            func updateNSView(_: WKWebView, context: Context) { }
+        }
+    #else
+        private struct RichChatWebView: UIViewRepresentable {
+            let webView: WKWebView
+            func makeUIView(context: Context) -> WKWebView {
+                webView
+            }
+
+            func updateUIView(_: WKWebView, context: Context) { }
+        }
+    #endif
 #endif

@@ -1,0 +1,211 @@
+import CtrlxEncryption
+import CtrlxNetworking
+import Dependencies
+import Foundation
+import Testing
+@testable import CtrlxCommon
+
+@MainActor
+struct OrbieChatClientTests {
+    private func instance(hostID: UUID) -> AgentWorkflowInstance {
+        .init(
+            hostID: hostID,
+            pluginID: "codex",
+            processID: 42,
+            processRuntimeID: "42:start",
+            workspacePane: .init(serverID: "isolated", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1",
+            conversationID: "original",
+            displayName: "Orbie",
+            workingDirectory: "/repo",
+            capabilities: .init(maximumInputBytes: 32_000),
+            readiness: .ready
+        )
+    }
+
+    @Test
+    func oldAndOfflineHostsNeverReceiveChatCommands() async throws {
+        var connected = false, supported = false, requests = 0
+        let hostID = UUID()
+        let endpoint = OrbieChatEndpoint(id: "route", name: "Host", connected: { connected }, supported: { supported }) { _ in
+            requests += 1
+            return .init(hostID: hostID)
+        }
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.request(.snapshot(conversationID: "orbie", endingAt: nil)) }
+        connected = true
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.request(.snapshot(conversationID: "orbie", endingAt: nil)) }
+        #expect(requests == 0)
+        supported = true
+        #expect(try await endpoint.request(.snapshot(conversationID: "orbie", endingAt: nil)).hostID == hostID)
+        #expect(requests == 1)
+    }
+
+    @Test
+    func endpointBindsMutationsAndRejectsChangedHostAndProtocol() async throws {
+        let hostID = UUID(), creationID = UUID(), bound = instance(hostID: hostID)
+        var response = OrbieChatResponse(hostID: hostID)
+        var sent: ManageOrbieChat?
+        let endpoint = OrbieChatEndpoint(id: "route", name: "Host", connected: { true }, supported: { true }) {
+            sent = $0
+            return response
+        }
+        _ = try await endpoint.request(.send(conversationID: "orbie", id: UUID(), text: "hello"), hostID: hostID, creationID: creationID, instance: bound)
+        #expect(sent?.expectedHostID == hostID && sent?.expectedCreationID == creationID && sent?.expectedInstance == bound)
+        response = .init(hostID: UUID())
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.request(.reset, hostID: hostID) }
+        var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(response)) as? [String: Any])
+        json["version"] = OrbieChatWire.version + 1
+        response = try JSONDecoder().decode(OrbieChatResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.request(.snapshot(conversationID: "orbie", endingAt: nil)) }
+    }
+
+    @Test
+    func draftsAndUnconfirmedAttemptsSurviveReopenAndStayScoped() throws {
+        let preferences = PreferencesService.inMemory()
+        let store = OrbieChatDrafts(preferences: preferences)
+        let hostID = UUID()
+        var snapshot = OrbieChatSnapshot(hostID: hostID)
+        snapshot.creationID = UUID()
+        snapshot.instance = instance(hostID: hostID)
+        store.setText("first", host: "host-a", conversation: "orbie")
+        let attempt = try store.beginSend(host: "host-a", snapshot: snapshot)
+        #expect(throws: AgentWorkflowError.self) { try store.beginSend(host: "host-a", snapshot: snapshot) }
+        let reopened = OrbieChatDrafts(preferences: preferences)
+        #expect(reopened.draft(host: "host-a", conversation: "orbie").attempt == attempt)
+        #expect(reopened.draft(host: "host-b", conversation: "orbie").text.isEmpty)
+        #expect(reopened.draft(host: "host-a", conversation: "orbiter").text.isEmpty)
+        reopened.setText("next", host: "host-a", conversation: "orbie")
+        reopened.acknowledge(UUID(), failed: false, host: "host-a", conversation: "orbie")
+        #expect(reopened.draft(host: "host-a", conversation: "orbie").attempt != nil)
+        reopened.acknowledge(attempt.id, failed: false, host: "host-a", conversation: "orbie")
+        #expect(reopened.draft(host: "host-a", conversation: "orbie").text == "next")
+        #expect(reopened.draft(host: "host-a", conversation: "orbie").attempt == nil)
+        let next = try reopened.beginSend(host: "host-a", snapshot: snapshot)
+        reopened.acknowledge(next.id, failed: false, host: "host-a", conversation: "orbie")
+        #expect(reopened.draft(host: "host-a", conversation: "orbie").text.isEmpty)
+    }
+
+    @Test
+    func failedOrDiscardedAttemptKeepsDraftAndOversizedInputIsRejected() throws {
+        let store = OrbieChatDrafts(preferences: .inMemory())
+        let hostID = UUID()
+        var snapshot = OrbieChatSnapshot(hostID: hostID)
+        snapshot.instance = instance(hostID: hostID)
+        store.setText("retry me", host: "host", conversation: "orbie")
+        let attempt = try store.beginSend(host: "host", snapshot: snapshot)
+        store.acknowledge(attempt.id, failed: true, host: "host", conversation: "orbie")
+        #expect(store.draft(host: "host", conversation: "orbie").text == "retry me")
+        _ = try store.beginSend(host: "host", snapshot: snapshot)
+        store.discardAttempt(host: "host", conversation: "orbie")
+        #expect(store.draft(host: "host", conversation: "orbie").text == "retry me")
+        store.setText(String(repeating: "中", count: 10_667), host: "host", conversation: "orbie")
+        #expect(throws: AgentWorkflowError.self) { try store.beginSend(host: "host", snapshot: snapshot) }
+    }
+
+    @Test
+    func capabilityIsOptionalAndSurvivesRoutingCopies() throws {
+        let original = SessionStateMessage(pairId: "a", paneStates: [:], orbieChatVersion: OrbieChatWire.version)
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(SessionStateMessage.self, from: data)
+        #expect(decoded.orbieChatVersion == OrbieChatWire.version)
+        #expect(decoded.withPairId("b").orbieChatVersion == OrbieChatWire.version)
+        var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "orbieChatVersion")
+        let legacy = try JSONDecoder().decode(SessionStateMessage.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(legacy.orbieChatVersion == nil)
+    }
+
+    @Test
+    func wireRoundTripsMixedContentAndStableSendIdentity() throws {
+        let hostID = UUID(), id = UUID(), bound = instance(hostID: hostID)
+        let command = ManageOrbieChat(.send(conversationID: "orbie", id: id, text: "hello"), expectedHostID: hostID, expectedInstance: bound)
+        #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command.commandType)) == command.commandType)
+        var snapshot = OrbieChatSnapshot(hostID: hostID)
+        snapshot.messages = [.init(id: id, text: "hello", answer: "Text\n\n<repo:outputs/图.png>\n\n```html\n<button>Run</button>\n```", actions: [.init(id: "copy", title: "Copy")])]
+        let response = CommandResponseMessage(commandId: UUID(), success: true, orbieChat: .init(hostID: hostID, snapshot: snapshot))
+        let decoded = try JSONDecoder().decode(CommandResponseMessage.self, from: JSONEncoder().encode(response))
+        #expect(decoded.orbieChat?.snapshot == snapshot)
+        #expect(decoded.orbieChat?.snapshot?.messages[0].references[0].previewKind == .image)
+    }
+
+    @Test
+    func restoredConversationMovesDraftAndOriginalSendBindingWithoutResending() throws {
+        let prefs = PreferencesService.inMemory(), drafts = OrbieChatDrafts(preferences: .inMemory())
+        let store = OrbieChatDrafts(preferences: prefs), hostID = UUID()
+        var snapshot = OrbieChatSnapshot(hostID: hostID)
+        snapshot.conversationID = "old"
+        snapshot.instance = instance(hostID: hostID)
+        store.setText("Send once", host: "A", conversation: "old")
+        let attempt = try store.beginSend(host: "A", snapshot: snapshot)
+        store.setText("Keep next draft", host: "A", conversation: "old")
+        store.setText("Other Host", host: "B", conversation: "old")
+        var restored = OrbieChatSnapshot(hostID: hostID)
+        restored.conversationID = "new"
+        restored.previousConversationIDs = ["old"]
+        // Reopening can request the new ID directly, without an old-ID poll.
+        #expect(try store.synchronize(host: "A", snapshot: restored, requested: "new") == "new")
+        #expect(store.draft(host: "A", conversation: "old") == .init())
+        let reopened = OrbieChatDrafts(preferences: prefs)
+        #expect(reopened.draft(host: "A", conversation: "new").text == "Keep next draft")
+        #expect(reopened.draft(host: "A", conversation: "new").attempt == attempt)
+        #expect(reopened.draft(host: "B", conversation: "old").text == "Other Host")
+        reopened.acknowledge(attempt.id, failed: false, host: "A", conversation: "new")
+        #expect(reopened.draft(host: "A", conversation: "new").text == "Keep next draft")
+        #expect(reopened.draft(host: "A", conversation: "new").attempt == nil)
+        drafts.setText("Old text", host: "A", conversation: "old")
+        drafts.setText("New text", host: "A", conversation: "new")
+        try drafts.migrate(host: "A", from: "old", to: "new")
+        #expect(drafts.draft(host: "A", conversation: "new").text == "New text\n\nOld text")
+    }
+
+    @Test
+    func budgetMatchesRealEncryptedFramesAndTerminalFramesStillDecode() async throws {
+        try await withDependencies {
+            $0[SecretsService.self] = .inMemory()
+        } operation: {
+            let key = StoredKeyPair.generateNew(), peer = StoredKeyPair.generateNew()
+            let service = E2EEService(keyPair: key)
+            try await service.establishSession(partnerPublicKey: peer.publicKeyData, partnerKeyId: peer.keyId, pairId: "isolated-budget-test")
+            var page = OrbieChatSnapshot(hostID: UUID())
+            page.messages = (0..<3).map { _ in .init(id: UUID(), text: "Question", answer: String(repeating: "x", count: 300 * 1_024)) }
+            let large = WebSocketMessage.commandResponse(.init(commandId: UUID(), success: true, orbieChat: .init(hostID: page.hostID, snapshot: page)))
+            let terminal = WebSocketMessage.terminalStream(.init(paneId: "%1", updateType: .dataChunk(.init(data: Data("hello\r\n".utf8)))))
+            for message in [large, terminal] {
+                let encrypted = try await message.encrypt(using: service)
+                let frame = try RelayPayloadLimits.encodeFrame(encrypted)
+                #expect(try frame.count == (RelayPayloadLimits.encryptedFrameBytes(message, senderKeyID: key.keyId)))
+                let decoded = try await JSONDecoder().decode(WebSocketMessage.self, from: frame).decrypt(using: service)
+                #expect(try RelayPayloadLimits.encodeFrame(decoded) == RelayPayloadLimits.encodeFrame(message))
+            }
+            #expect(try RelayPayloadLimits.encryptedFrameBytes(large, senderKeyID: key.keyId) > RelayPayloadLimits.maxWebSocketFrameBytes)
+            #expect(try RelayPayloadLimits.encryptedFrameBytes(terminal, senderKeyID: key.keyId) < RelayPayloadLimits.maxWebSocketFrameBytes)
+            let plain = try RelayPayloadLimits.encodeFrame(large)
+            let slashCipher = WebSocketMessage.encrypted(.init(payload: .init(ciphertext: Data(repeating: 255, count: plain.count + 28), senderKeyId: key.keyId)))
+            #expect(try RelayPayloadLimits.encodeFrame(slashCipher).count == RelayPayloadLimits.encryptedFrameBytes(large, senderKeyID: key.keyId))
+        }
+    }
+
+    @Test
+    func draftMigrationRejectsUnrelatedSnapshotsAndKeepsConflictingAttempts() throws {
+        let store = OrbieChatDrafts(preferences: .inMemory()), hostID = UUID()
+        var old = OrbieChatSnapshot(hostID: hostID)
+        old.conversationID = "old"
+        old.instance = instance(hostID: hostID)
+        var current = old
+        current.conversationID = "new"
+        store.setText("Old", host: "A", conversation: "old")
+        store.setText("New", host: "A", conversation: "new")
+        let a = try store.beginSend(host: "A", snapshot: old)
+        let b = try store.beginSend(host: "A", snapshot: current)
+        #expect(throws: AgentWorkflowError.self) { try store.synchronize(host: "A", snapshot: current, requested: "unrelated") }
+        current.previousConversationIDs = ["old"]
+        #expect(throws: AgentWorkflowError.self) { try store.synchronize(host: "A", snapshot: current, requested: "new") }
+        #expect(store.draft(host: "A", conversation: "old").attempt == a)
+        #expect(store.draft(host: "A", conversation: "new").attempt == b)
+        store.discardAttempt(host: "A", conversation: "old")
+        current.redirectedFrom = "old"
+        #expect(try store.synchronize(host: "A", snapshot: current, requested: "old") == "new")
+        #expect(store.draft(host: "A", conversation: "new").text == "New\n\nOld")
+        #expect(store.draft(host: "A", conversation: "new").attempt == b)
+    }
+}

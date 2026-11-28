@@ -51,7 +51,7 @@ struct OrbieConversationView: View {
         .task(id: presentationInput) {
             let input = presentationInput
             let work = Task.detached(priority: .userInitiated) {
-                input.messages.map { Self.presentation($0, agentTitles: input.agentTitles, offersGiveToOrbie: input.offersGiveToOrbie) }
+                input.messages.map { AgentMessagePresentation.make($0, agentTitles: input.agentTitles, offersGiveToOrbie: input.offersGiveToOrbie) }
             }
             let result = await withTaskCancellationHandler {
                 await work.value
@@ -105,31 +105,6 @@ struct OrbieConversationView: View {
         }
     }
 
-    private nonisolated static func presentation(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool) -> RichChatMessage {
-        var actions: [RichChatMessage.Action] = []
-        if message.answer != nil {
-            actions.append(.init(id: "copy", title: "Copy Reply"))
-            if offersGiveToOrbie {
-                actions.append(.init(id: "give", title: "Give to Orbie…"))
-            }
-            for id in OrbieAgentCatalog.candidates(in: message.answer ?? "") {
-                if let title = agentTitles[id] {
-                    actions.append(.init(id: "orbiter:\(id)", title: title))
-                }
-            }
-            for id in OrbieAgentCatalog.workflowCandidates(in: message.answer ?? "") {
-                actions.append(.init(id: "workflow:\(id.uuidString)", title: "Open Suggested Workflow"))
-            }
-        }
-        if message.attachments?.isEmpty == false {
-            actions.append(.init(id: "attachments", title: "Saved Attachments…"))
-        }
-        if message.isPending {
-            actions.append(.init(id: "stop", title: "Stop Waiting"))
-        }
-        return .init(id: message.id, text: message.text, answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions)
-    }
-
     private func action(_ id: UUID, _ action: String) {
         guard let message = messages.first(where: { $0.id == id }) else { return }
         switch action {
@@ -159,16 +134,7 @@ struct OrbieConversationView: View {
     }
 
     static func fileContext(saved: AgentWorkflowInstance, current: AgentWorkflowInstance, pane: PaneState) throws -> RepositoryFileContext {
-        guard
-            saved.hostID == current.hostID, saved.pluginID == current.pluginID,
-            !saved.conversationID.isEmpty, saved.conversationID == current.conversationID,
-            saved.workingDirectory == current.workingDirectory,
-            current.workspacePane.isSamePane(as: pane.workspaceIdentity),
-            let context = RepositoryFileContext(pane: pane), context.pluginID == current.pluginID,
-            context.sessionID == current.conversationID, context.projectDirectory == current.workingDirectory else {
-            throw AgentWorkflowError("The reply’s original Agent workspace is unavailable or changed. Restore its original conversation before opening this file.")
-        }
-        return context
+        try AgentMessageFileContext.resolve(saved: saved, current: current, pane: pane)
     }
 
     private func source(for message: AgentMessage) async throws -> (RepositoryFileContext, FileBrowserSource, PaneState) {
