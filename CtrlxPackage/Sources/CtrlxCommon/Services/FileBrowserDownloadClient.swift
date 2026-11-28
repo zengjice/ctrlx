@@ -12,6 +12,24 @@ public struct FileBrowserDownloadClient: Sendable {
     public var discard: @Sendable (_ url: URL) async -> Void
     public var retain: @Sendable (_ url: URL) async throws -> FileBrowserDownloadLease? = { _ in nil }
     public var maintain: @Sendable () async -> Void = { }
+    public var cacheInfo: @Sendable () async throws -> FileBrowserDownloadCacheInfo = { throw FileBrowserError.message("Cache information is unavailable.") }
+    public var cleanCache: @Sendable () async throws -> FileBrowserDownloadCacheInfo = { throw FileBrowserError.message("Cache cleanup is unavailable.") }
+}
+
+public struct FileBrowserDownloadCacheInfo: Equatable, Sendable {
+    public let directory: URL
+    public let exists: Bool
+    public let sizeBytes: Int64
+    public let reclaimableBytes: Int64
+    public let maximumBytes: Int64
+
+    public init(directory: URL, exists: Bool, sizeBytes: Int64, reclaimableBytes: Int64, maximumBytes: Int64) {
+        self.directory = directory
+        self.exists = exists
+        self.sizeBytes = sizeBytes
+        self.reclaimableBytes = reclaimableBytes
+        self.maximumBytes = maximumBytes
+    }
 }
 
 /// Keeps a completed copy alive while a native preview is using it.
@@ -44,7 +62,9 @@ extension FileBrowserDownloadClient: DependencyKey {
             finish: { try await files.finish($0) },
             discard: { await files.discard($0) },
             retain: { try await files.retain($0) },
-            maintain: { await files.maintain() }
+            maintain: { await files.maintain() },
+            cacheInfo: { try await files.cacheInfo() },
+            cleanCache: { try await files.cleanCache() }
         )
     }
 }
@@ -174,7 +194,9 @@ actor FileBrowserDownloads {
         let date = now()
         if
             let lastMaintenance, date.timeIntervalSince(lastMaintenance) >= 0,
-            date.timeIntervalSince(lastMaintenance) < Self.maintenanceInterval { return }
+            date.timeIntervalSince(lastMaintenance) < Self.maintenanceInterval {
+            return
+        }
         do {
             try removeExpiredCopies()
             lastMaintenance = date
@@ -183,10 +205,39 @@ actor FileBrowserDownloads {
         }
     }
 
+    func cacheInfo() throws -> FileBrowserDownloadCacheInfo {
+        var size: Int64 = 0
+        var reclaimable: Int64 = 0
+        for directory in try directories() {
+            try Task.checkCancellation()
+            let expired = try isExpired(directory)
+            for file in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]) {
+                let values = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                let bytes = Int64(values.fileSize ?? 0)
+                size += bytes
+                if expired {
+                    reclaimable += bytes
+                }
+            }
+        }
+        return FileBrowserDownloadCacheInfo(
+            directory: root, exists: files.fileExists(atPath: root.path),
+            sizeBytes: size, reclaimableBytes: reclaimable, maximumBytes: Int64(maximumBytes)
+        )
+    }
+
+    func cleanCache() throws -> FileBrowserDownloadCacheInfo {
+        try removeExpiredCopies()
+        return try cacheInfo()
+    }
+
     func discard(_ url: URL) {
         guard owns(url), leases[url] == nil else { return }
         do {
-            if let download = handles.removeValue(forKey: url) { try download.handle.close() }
+            if let download = handles.removeValue(forKey: url) {
+                try download.handle.close()
+            }
         } catch {
             Self.logger.error("Could not close incomplete download: \(error)")
         }
@@ -225,14 +276,19 @@ actor FileBrowserDownloads {
     }
 
     private func removeExpiredCopies() throws {
-        let active = Set((Array(handles.keys) + Array(leases.keys)).map { $0.deletingLastPathComponent().standardizedFileURL.path })
         for directory in try directories() {
-            guard
-                !active.contains(directory.standardizedFileURL.path),
-                let date = try directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                date < now().addingTimeInterval(-Self.retention) else { continue }
+            try Task.checkCancellation()
+            guard try isExpired(directory) else { continue }
             try files.removeItem(at: directory)
         }
+    }
+
+    private func isExpired(_ directory: URL) throws -> Bool {
+        let active = Array(handles.keys) + Array(leases.keys)
+        guard
+            !active.contains(where: { $0.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL }),
+            let date = try directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
+        return date < now().addingTimeInterval(-Self.retention)
     }
 
     private func cacheBytes() throws -> Int {

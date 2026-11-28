@@ -18,6 +18,8 @@ struct SettingsSearchTests {
         ("CLI update", .agents, .agentCLI),
         ("CtrlX Plugin", .agents, .agentStatus),
         ("Plugin Updates", .agents, .agentUpdates),
+        ("缓存", .cache, .cache),
+        ("cache path", .cache, .cache),
     ])
     func destinations(query: String, tab: SettingsTab, section: SettingsSection) throws {
         let result = try #require(SettingsSearchItem.matching(query).first)
@@ -36,7 +38,7 @@ struct SettingsSearchTests {
     func catalogCoverage() {
         let items = SettingsSearchItem.all
         #expect(Set(items.map(\.id)).count == items.count)
-        let tabs: [SettingsTab] = [.general, .appearance, .browser, .sidebarLayout, .editors, .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .about]
+        let tabs: [SettingsTab] = [.general, .appearance, .browser, .cache, .sidebarLayout, .editors, .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .about]
         for tab in tabs {
             #expect(items.contains { $0.tab == tab })
         }

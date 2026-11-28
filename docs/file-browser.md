@@ -823,6 +823,10 @@ when longer availability is needed. Streaming video still uses only the bounded
 in-memory chunk cache and AVFoundation's own buffers, not this disk cache. Playback
 position is not persisted or synchronized by CtrlX.
 
+Mac Settings → Cache shows this directory, written file size and reclaimable
+expired bytes. Clean Expired Copies uses the same owner and retention checks as
+automatic maintenance, while preserving current downloads and preview leases.
+
 `FileBrowserCacheTests` covers controlled-clock expiry, restart without downloads,
 crash leftovers, active downloads/preview leases, concurrent quota reservations,
 low space and cleanup boundaries. OS media buffers and physical-device playback

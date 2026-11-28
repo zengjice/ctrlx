@@ -7,6 +7,64 @@ import Testing
 
 @Suite("File browser download cache lifecycle")
 struct FileBrowserCacheTests {
+    @Test("Cache information does not create a missing cache directory")
+    func missingCacheInfo() async throws {
+        let root = root()
+        let client = FileBrowserDownloadClient.live(root: root)
+        let info = try await client.cacheInfo()
+        #expect(info.directory == root)
+        #expect(!info.exists && info.sizeBytes == 0 && info.reclaimableBytes == 0)
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+        #expect(try await client.cleanCache() == info)
+    }
+
+    @Test("Manual cleanup reports only expired bytes and preserves active and recent copies")
+    func manualCacheCleanup() async throws {
+        let root = root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = LockIsolated(Date())
+        let files = FileBrowserDownloads(root: root, now: { clock.value })
+        let expired = try await complete(files, size: 4)
+        let preview = try await complete(files, size: 6)
+        let lease = try #require(try await files.retain(preview))
+        let recent = try await complete(files, size: 3)
+        let active = try await files.begin(name: "active.bin", size: 8)
+        try await files.append(Data([1, 2]), to: active)
+        clock.withValue { $0.addTimeInterval(25 * 60 * 60) }
+        try FileManager.default.setAttributes([.modificationDate: clock.value], ofItemAtPath: recent.deletingLastPathComponent().path)
+
+        let before = try await files.cacheInfo()
+        #expect(before.sizeBytes == 15 && before.reclaimableBytes == 4)
+        let after = try await files.cleanCache()
+        #expect(after.sizeBytes == 11 && after.reclaimableBytes == 0)
+        #expect(!FileManager.default.fileExists(atPath: expired.path))
+        for url in [preview, recent, active] {
+            #expect(FileManager.default.fileExists(atPath: url.path))
+        }
+        try await files.append(Data(repeating: 3, count: 6), to: active)
+        try await files.finish(active)
+        #expect(try Data(contentsOf: active).count == 8)
+        await lease.release()
+    }
+
+    @Test("Cache cleanup refuses a redirected root and keeps files outside the cache")
+    func cleanupRejectsSymlinkRoot() async throws {
+        let root = root()
+        let outside = self.root()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let original = outside.appendingPathComponent("original.txt")
+        try Data([1, 2, 3]).write(to: original)
+        try FileManager.default.createSymbolicLink(at: root, withDestinationURL: outside)
+        let client = FileBrowserDownloadClient.live(root: root)
+        await #expect(throws: FileBrowserError.self) { try await client.cleanCache() }
+        await #expect(throws: FileBrowserError.self) { try await client.cacheInfo() }
+        #expect(try Data(contentsOf: original) == Data([1, 2, 3]))
+    }
+
     private func root() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-cache-test-\(UUID())", isDirectory: true)
     }
@@ -190,7 +248,9 @@ struct FileBrowserCacheTests {
                 finish: { try await files.finish($0) },
                 discard: { await files.discard($0) },
                 retain: { try await files.retain($0) },
-                maintain: { await files.maintain() }
+                maintain: { await files.maintain() },
+                cacheInfo: { try await files.cacheInfo() },
+                cleanCache: { try await files.cleanCache() }
             )
         } operation: {
             let transfer = FileBrowserTransfer()

@@ -20,6 +20,13 @@ struct SettingsContentLayoutTests {
             $0[RelayCredentials.self] = .inMemory()
             $0[RelayAccessClient.self].status = { _, _, _ in .init(metered: false) }
             $0[LicensingClient.self].status = { _, _ in .init(state: .notRequired) }
+            $0[FileBrowserDownloadClient.self].cacheInfo = {
+                .init(directory: URL(fileURLWithPath: "/fixture/cache/Downloads"), exists: false, sizeBytes: 0, reclaimableBytes: 0, maximumBytes: 2 * 1_024 * 1_024 * 1_024)
+            }
+            $0[NetworkCacheClient.self] = NetworkCacheClient(
+                info: { .init(diskBytes: 0, memoryBytes: 0, diskCapacity: 0, memoryCapacity: 0) },
+                clear: { .init(diskBytes: 0, memoryBytes: 0, diskCapacity: 0, memoryCapacity: 0) }
+            )
         } operation: {
             @Dependency(\.self) var dependencies
             _ = NSApplication.shared
@@ -47,7 +54,7 @@ struct SettingsContentLayoutTests {
 
             for size in [CGSize(width: 760, height: 520), CGSize(width: 900, height: 600), CGSize(width: 1_100, height: 700)] {
                 window.setContentSize(size)
-                for tab in [SettingsTab.appearance, .browser, .sidebarLayout, .editors, .agents, .relay, .remoteAccess, .remoteHosts, .about, .appearance, .sidebarLayout] {
+                for tab in [SettingsTab.appearance, .browser, .cache, .sidebarLayout, .editors, .agents, .relay, .remoteAccess, .remoteHosts, .about, .appearance, .sidebarLayout] {
                     coordinator.settings.selectedSettingsTab = tab
                     try await Task.sleep(for: .milliseconds(100))
                     host.layoutSubtreeIfNeeded()

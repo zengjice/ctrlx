@@ -1847,6 +1847,28 @@ Changing themes or receiving Codex metadata updates already painted content.
 Leaving Codex restores the original explicit colors; other terminal/Agent tabs
 preserve their explicit colors.
 
+### Mac cache management
+
+Mac **Settings → Cache** shows downloaded file copies and the system network
+response cache on the current Mac, including when the app is acting as a Viewer.
+It displays the combined disk usage of these two categories, their limits, and
+separate network memory usage. File copies expose their actual directory with
+Copy Path and Show in Finder actions; macOS owns the network cache location.
+Search accepts cache/storage keywords and their Chinese equivalents.
+
+`FileBrowserDownloadClient.cacheInfo` and `cleanCache` run through the same
+`FileBrowserDownloads` actor that owns downloads and preview leases. Usage counts
+written file bytes rather than unwritten quota reservations. Manual cleanup
+removes only expired, unused copies under its validated cache root, bypassing the
+automatic maintenance interval. Active downloads, preview leases, the 24-hour
+external-app grace period, unknown directories and symlinks retain the existing
+protection rules. Reading a missing cache does not create it.
+
+`NetworkCacheClient` reads disk/memory usage and capacities from `URLCache` and
+clears responses using its native API, off the UI actor. The settings page uses
+the shared app cache; tests inject an isolated cache. This manages response
+caching rather than Chromium profiles or persistent browser website data.
+
 ### PairedViewer / PairedHost
 
 `PairedViewer` in `CtrlxServerFeature/Models/Settings.swift` describes a peer

@@ -65,7 +65,9 @@ struct FileBrowserOfficeDocumentTests {
                 finish: { try await files.finish($0) },
                 discard: { await files.discard($0) },
                 retain: { try await files.retain($0) },
-                maintain: { await files.maintain() }
+                maintain: { await files.maintain() },
+                cacheInfo: { try await files.cacheInfo() },
+                cleanCache: { try await files.cleanCache() }
             )
         } operation: {
             let transfer = FileBrowserTransfer()
@@ -195,7 +197,9 @@ struct FileBrowserOfficeDocumentTests {
                 finish: { try await files.finish($0) },
                 discard: { await files.discard($0) },
                 retain: { try await files.retain($0) },
-                maintain: { await files.maintain() }
+                maintain: { await files.maintain() },
+                cacheInfo: { try await files.cacheInfo() },
+                cleanCache: { try await files.cleanCache() }
             )
         } operation: {
             let transfer = FileBrowserTransfer()
