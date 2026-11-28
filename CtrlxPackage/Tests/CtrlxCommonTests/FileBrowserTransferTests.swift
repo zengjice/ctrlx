@@ -7,12 +7,16 @@ import Testing
 @MainActor
 struct FileBrowserTransferTests {
     private func client(_ files: FileBrowserDownloads) -> FileBrowserDownloadClient {
-        .init(begin: { try await files.begin(name: $0, size: $1) },
-              append: { try await files.append($1, to: $0) },
-              finish: { try await files.finish($0) },
-              discard: { await files.discard($0) },
-              retain: { try await files.retain($0) },
-              maintain: { await files.maintain() })
+        .init(
+            begin: { try await files.begin(name: $0, size: $1) },
+            append: { try await files.append($1, to: $0) },
+            finish: { try await files.finish($0) },
+            discard: { await files.discard($0) },
+            retain: { try await files.retain($0) },
+            maintain: { await files.maintain() },
+            cacheInfo: { try await files.cacheInfo() },
+            cleanCache: { try await files.cleanCache() }
+        )
     }
 
     private func root() -> URL {
@@ -27,12 +31,18 @@ struct FileBrowserTransferTests {
         let info = FileBrowserEntry(path: "/Host/movie.mp4", name: "movie.mp4", kind: .unsupported, size: size, revision: "1")
         var offsets: [Int] = []
         let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
-            if case .info = operation { return .info(info) }
+            if case .info = operation {
+                return .info(info)
+            }
             guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Expected export, not preview") }
             #expect(path == info.path && revision == info.revision)
             offsets.append(offset)
-            return .chunk(.init(path: path, revision: revision, offset: offset,
-                               data: data.subdata(in: offset..<min(offset + FileBrowserLimits.chunkBytes, size))))
+            return .chunk(.init(
+                path: path,
+                revision: revision,
+                offset: offset,
+                data: data.subdata(in: offset..<min(offset + FileBrowserLimits.chunkBytes, size))
+            ))
         }
         try await withDependencies { $0[FileBrowserDownloadClient.self] = client(FileBrowserDownloads(root: root)) } operation: {
             let transfer = FileBrowserTransfer()
@@ -56,17 +66,29 @@ struct FileBrowserTransferTests {
         let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
             if case .info = operation {
                 metadataReads += 1
-                return .info(.init(path: info.path, name: info.name, kind: info.kind, size: info.size,
-                                   revision: metadataReads > 1 && failure == "final-revision" ? "changed" : "1"))
+                return .info(.init(
+                    path: info.path,
+                    name: info.name,
+                    kind: info.kind,
+                    size: info.size,
+                    revision: metadataReads > 1 && failure == "final-revision" ? "changed" : "1"
+                ))
             }
             guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected operation") }
             if offset > 0 {
-                if failure == "cancel" { throw CancellationError() }
-                if failure == "disconnect" { throw FileBrowserError.message("Host offline") }
+                if failure == "cancel" {
+                    throw CancellationError()
+                }
+                if failure == "disconnect" {
+                    throw FileBrowserError.message("Host offline")
+                }
             }
-            return .chunk(.init(path: path, revision: failure == "revision" ? "changed" : revision,
-                               offset: failure == "offset" ? offset + 1 : offset,
-                               data: Data(repeating: 1, count: failure == "empty" ? 0 : failure == "oversized" ? FileBrowserLimits.chunkBytes + 1 : min(FileBrowserLimits.chunkBytes, info.size - offset))))
+            return .chunk(.init(
+                path: path,
+                revision: failure == "revision" ? "changed" : revision,
+                offset: failure == "offset" ? offset + 1 : offset,
+                data: Data(repeating: 1, count: failure == "empty" ? 0 : failure == "oversized" ? FileBrowserLimits.chunkBytes + 1 : min(FileBrowserLimits.chunkBytes, info.size - offset))
+            ))
         }
         try await withDependencies { $0[FileBrowserDownloadClient.self] = client(FileBrowserDownloads(root: root)) } operation: {
             let transfer = FileBrowserTransfer()
@@ -77,9 +99,15 @@ struct FileBrowserTransferTests {
         }
     }
 
-    @Test func nativeOpenBypassesDownloadAndLegacyHostFailsBeforeAnyRequest() async throws {
-        let info = FileBrowserEntry(path: "/Host/movie.mp4", name: "movie.mp4", kind: .unsupported,
-                                   size: FileBrowserLimits.maximumDownloadBytes + 1, revision: "1")
+    @Test
+    func nativeOpenBypassesDownloadAndLegacyHostFailsBeforeAnyRequest() async throws {
+        let info = FileBrowserEntry(
+            path: "/Host/movie.mp4",
+            name: "movie.mp4",
+            kind: .unsupported,
+            size: FileBrowserLimits.maximumDownloadBytes + 1,
+            revision: "1"
+        )
         let local = FileBrowserSource(id: "local", paneID: nil, localFileURL: { _ in URL(fileURLWithPath: info.path) }) { operation in
             guard case .info = operation else { throw FileBrowserError.message("No download expected") }
             return .info(info)
@@ -96,7 +124,8 @@ struct FileBrowserTransferTests {
         #expect(!transfer.isPreparing)
     }
 
-    @Test func emptySpecialFileStillRequiresAValidatedHostRead() async throws {
+    @Test
+    func emptySpecialFileStillRequiresAValidatedHostRead() async throws {
         let root = root()
         defer { try? FileManager.default.removeItem(at: root) }
         let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
@@ -114,7 +143,8 @@ struct FileBrowserTransferTests {
         }
     }
 
-    @Test func downloadStorageRejectsUnsafeNamesAndExpiresOnlyInactiveCopies() async throws {
+    @Test
+    func downloadStorageRejectsUnsafeNamesAndExpiresOnlyInactiveCopies() async throws {
         let root = root()
         defer { try? FileManager.default.removeItem(at: root) }
         let files = FileBrowserDownloads(root: root)

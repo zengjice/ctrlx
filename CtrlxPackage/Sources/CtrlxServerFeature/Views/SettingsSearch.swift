@@ -16,6 +16,7 @@ enum SettingsSection: String {
     case browserPlacement
     case browserDefault
     case browserRules
+    case cache
     case sidebarFields
     case sidebarSort
     case fileOpening
@@ -65,6 +66,7 @@ struct SettingsSearchItem: Identifiable {
     }
 
     static let all: [Self] = [
+        .init(title: "Cache Management", tab: .cache, section: .cache, keywords: "storage size capacity path folder cleanup downloads network 缓存 清理 容量 路径 下载 空间"),
         .init(title: "Orbie Global Shortcut", tab: .general, section: .orbie, keywords: "hotkey global panel keyboard 全局 快捷键 助理"),
         .init(title: "Terminal App & Scrollback", tab: .general, section: .terminal, keywords: "terminal path history lines 终端 历史"),
         .init(title: "Launch at login", tab: .general, section: .behavior, keywords: "startup 登录 启动"),
@@ -134,6 +136,7 @@ extension SettingsTab {
         case .general: .gearshape
         case .appearance: .circleLefthalfFilled
         case .browser: .globe
+        case .cache: .folderBadgeGearshape
         case .sidebarLayout: .listBulletClipboard
         case .editors: .pencil
         case .relay: .wifi
@@ -151,6 +154,7 @@ extension SettingsTab {
         case .general: "General"
         case .appearance: "Appearance"
         case .browser: "Browser"
+        case .cache: "Cache"
         case .sidebarLayout: "Sidebar"
         case .editors: "Files & Editors"
         case .relay: "Relay"

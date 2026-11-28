@@ -95,7 +95,7 @@ public struct SettingsView: View {
     }
 
     private static let tabs: [SettingsTab] = [
-        .general, .appearance, .browser, .sidebarLayout, .editors,
+        .general, .appearance, .browser, .cache, .sidebarLayout, .editors,
         .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .about,
     ]
 
@@ -104,6 +104,7 @@ public struct SettingsView: View {
         case .general: GeneralSettingsView(drafts: drafts)
         case .appearance: AppearanceSettingsView()
         case .browser: BrowserSettingsView()
+        case .cache: CacheSettingsView()
         case .sidebarLayout: SidebarLayoutSettingsView()
         case .editors: EditorsSettingsView()
         case .relay: RelaySettingsView()
