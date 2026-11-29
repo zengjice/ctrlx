@@ -985,34 +985,54 @@ Methods follow a `domain.action` convention:
 | `internal_error` | An unexpected error occurred inside the app |
 
 
-## Local Orbie Agent and Workflow lookup
+## Local Orbie management
 
-The enabled Orbie Agent can query associated Orbiters and Workflows. Commands use
-the local API socket, validate the OS peer's runtime and native conversation, and
-reject caller-supplied pane, Host or identity overrides. They are read-only and
-never create, start, resume, focus or send to an Agent or Workflow.
+The enabled Orbie process manages this Host's Agents and Workflow runs over the
+local API socket. OS peer runtime and native conversation are verified for every
+request. Caller identity overrides are rejected. `system.capabilities` advertises
+all installed methods, including the separate `workflow.completeStep` participant
+command.
 
-```bash
-ctrlx orbie agents list --query 'audio' --limit 8
-ctrlx orbie agents list --since 2026-11-12T00:00:00+08:00
-ctrlx orbie agents show HOST_UUID/PANE_UUID
-ctrlx orbie workflows list --query 'review' --tag research --limit 8
-ctrlx orbie workflows show WORKFLOW_UUID
-```
+Read the shared [Orbie operations](../../../../plugin/ctrlx/skills/ctrlx-cli/references/orbie.md)
+for examples and result semantics. `ctrlx orbie --help` lists commands supported by
+the installed CLI. Skill plugin versions are incremented with these instructions.
 
-Wire methods: `orbie.agents.list/show`, `orbie.workflows.list/show`.
-List supports `query` (up to 256 UTF-8 bytes), `limit` (1–12, default 8),
-`since` (ISO-8601); Workflow lists also support `tag` (up to 32 UTF-8 bytes).
-`since` filters Agents by latest message time and Workflows by associated run
-creation time. Workflow tags are optional metadata; old configurations without
-tags remain valid. Show accepts only `id`, and it must belong to this caller's
-associated scope. Results have bounded names, paths, summaries and list counts;
-credentials and full native transcripts are excluded. Tags and names never grant
-authority or change execution targets.
+| Commands under `ctrlx orbie` | Wire methods | Parameters |
+| --- | --- | --- |
+| `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
+| `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`; `since` only for list |
+| `agents show` | `orbie.agents.show` | `id` |
+| `agents create` | `orbie.agents.create` | `requestID`, `title`, `directory`, `goal`, `pluginID`, optional `providerID` |
+| `agents associate` | `orbie.agents.associate` | `id`, `conversationID`, `runtimeID` |
+| `agents send` | `orbie.agents.send` | `id`, `conversationID`, `runtimeID`, `messageID`, `text` |
+| `agents receipt` | `orbie.agents.receipt` | `id`, `messageID` |
+| `agents history` | `orbie.agents.history` | `id`, optional `endingAt`, `limit` |
+| `agents restore/open` | `orbie.agents.restore/open` | `id` |
+| `agents stop-waiting` | `orbie.agents.stopWaiting` | `id`, `messageID` |
+| `workflows list` | `orbie.workflows.list` | `query`, `limit`, `offset`, `since`, `tag` |
+| `workflows show/run` | `orbie.workflows.show/run` | `id` (definition/run respectively) |
+| `workflows runs` | `orbie.workflows.runs` | optional definition `id`, `query`, `limit`, `offset`, `since` |
+| `workflows validate/save` | `orbie.workflows.validate/save` | `definition` JSON; save accepts expected `revision` |
+| `workflows start` | `orbie.workflows.start` | definition `id`, `revision`, `requestID`, `expiresAt` (ISO-8601) |
+| `workflows pause/end` | `orbie.workflows.pause/end` | run `id`, `revision` |
+| `workflows resume` | `orbie.workflows.resume` | run `id`, `revision`, optional `expiresAt` |
 
-Only markers `[CtrlX Agent: HOST_UUID/PANE_UUID]` and
-`[CtrlX Workflow: WORKFLOW_UUID]` become suggested navigation buttons in verified
-Orbie replies. Clicking revalidates the saved association and current target.
-A missing target reports an error rather than selecting a same-name replacement.
-Legacy `orbie tasks` commands are removed; their old data is migrated once while
-preserving original backups, material directories and verified replies.
+Workflow definitions retain the 128 KiB model limit. `workflows show` and
+`agents list` accept up to 1 MiB per CLI response, including JSON escaping and
+the response envelope. All registered Orbie
+methods receive kernel peer evidence at the socket boundary.
+
+Lists default to 8 entries, accept 1–12, and return `nextOffset`. Queries are at
+most 256 UTF-8 bytes, tags 32 bytes. Agent list is restricted to associations;
+discover supplies local candidates. History uses `olderPageEndID`. Names/paths,
+message summaries and answers are bounded; inspect truncation flags. Show separates
+latest delivery state from latest confirmed result. A ready terminal is not task
+completion. Uncertain deliveries must be reconciled, never blindly replaced.
+Creation IDs and message IDs are durable request identities. Create retains a
+draft and does not send. Reusing a creation ID with changed arguments is rejected.
+Restore never replays work; stop-waiting never kills an Agent. Workflow controls
+preserve the existing revision, expiry, occupancy and native-verification rules.
+
+Use `[CtrlX Agent: HOST_UUID/PANE_UUID]` or `[CtrlX Workflow: WORKFLOW_UUID]` in
+verified replies for navigation. Targets are revalidated when clicked.
+Legacy `orbie tasks` commands remain removed. No Relay wire change is required.

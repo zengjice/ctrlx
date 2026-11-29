@@ -33,9 +33,9 @@ CtrlX 是一款 AI 工作台，让你在自己的 Mac 上同时使用 Codex、Cl
 
 ## 产品架构
 
-全局 Agent **Orbie** 和 **Workflow** 都运行在你自己的 **Host Mac** 上。你可以从 Orbie 的对话中分出 **Orbiter** 处理支线，也可以请 Orbie 查看关联工作流的进展。目前由你在 Workflow 里确认分工并启动流程。下图中 Orbie 指向 Workflow 的箭头表示未来可由 Orbie 直接控制工作流。
+全局 Agent **Orbie** 和 **Workflow** 都运行在你自己的 **Host Mac** 上。你可以从 Orbie 的对话中分出 **Orbiter** 处理支线，也可以请 Orbie 查看关联工作流的进展。你可以让 Orbie 创建或选择 Orbiter、派发可追踪的任务、查询结果，并管理本机 Workflow 的运行。工作流控制沿用界面的分工、授权范围和原生结果核验。
 
-![CtrlX 目标架构。Orbie 和 Workflow 位于你的 Host 上，两者之间的箭头表示规划中的直接控制。Room 内的开发 Agent 使用 Codex，测试 Agent 使用 Claude Code。Lin、Mia 和 Sam 的 Agent 将经 Relay 从各自的 Host 加入。已配对的 iPhone 和 Mac 也通过 Relay 接入，Android Viewer 在规划中。](docs/assets/ctrlx-architecture.svg)
+![CtrlX 目标架构。Orbie 和 Workflow 位于你的 Host 上，Orbie 可通过经过核验的 Host 命令管理本机 Workflow。Room 内的开发 Agent 使用 Codex，测试 Agent 使用 Claude Code。Lin、Mia 和 Sam 的 Agent 将经 Relay 从各自的 Host 加入。已配对的 iPhone 和 Mac 也通过 Relay 接入，Android Viewer 在规划中。](docs/assets/ctrlx-architecture.svg)
 
 - **远程控制。** iOS 和 macOS **Viewer** 已支持通过 **Relay** 端到端加密接入你的 Host。Android Viewer 在规划中。
 - **跨 Host 协作。** 目前，同一工作流的 Agent 在同一台 Host 上执行任务。规划中的 **Room** 把做同一件事的 Agent 聚在一起，同事的 Agent 可以经 Relay 加入，仍在各自的 Mac 上工作。

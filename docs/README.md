@@ -72,6 +72,10 @@ workflow execution use shared Agent interaction capabilities. Explicit recovery
 can restore a closed role tab to its verified native conversation in a fresh pane;
 legacy records migrate with backups and retained materials. Workflows remain
 explicit orchestration for one or more Agents, with simple classification labels.
+The current [Orbie management contract](services-reference.md#panel-queries-and-navigation)
+adds authenticated local Agent discovery, tracked delegation, result/history reads
+and Workflow definition/run controls. These reuse the existing UI services and
+require native identities, stable request IDs and revisions.
 The checklist covers identity, human input, UI/query changes, data migration,
 resource limits and acceptance; stages 1–3 retain their historical evidence.
 The [implementation plan](v3.1.0/orbie/IMPLEMENTATION_PLAN.md) now requires

@@ -2,28 +2,29 @@ import ArgumentParser
 import Foundation
 
 struct OrbieCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Read associated Agents and Workflows from the verified Orbie Agent", subcommands: [OrbieAgentsCommand.self, OrbieWorkflowsCommand.self])
+    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents and Workflows from the verified Orbie conversation", subcommands: [OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self])
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self])
+    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self])
+    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
 }
 
 struct OrbieQueryOptions: ParsableArguments {
     @Option var query: String?
     @Option var limit = 8
+    @Option var offset = 0
     @Option var since: String?
     @OptionGroup var options: GlobalOptions
     func parameters() throws -> [String: JSONValue] {
         try validateOrbieTargets(options)
-        guard (query?.utf8.count ?? 0) <= 256, (1...12).contains(limit), since == nil || ISO8601DateFormatter().date(from: since ?? "") != nil else {
+        guard (query?.utf8.count ?? 0) <= 256, (1...12).contains(limit), (0...100_000).contains(offset), since == nil || ISO8601DateFormatter().date(from: since ?? "") != nil else {
             throw ValidationError("Use query up to 256 UTF-8 bytes, limit 1–12, and an ISO-8601 --since timestamp.")
         }
-        var params: [String: JSONValue] = ["query": .string(query ?? ""), "limit": .int(limit)]
+        var params: [String: JSONValue] = ["query": .string(query ?? ""), "limit": .int(limit), "offset": .int(offset)]
         if let since {
             params["since"] = .string(since)
         }
@@ -39,7 +40,7 @@ struct OrbieAgentsListCommand: ParsableCommand {
     }
 
     func run() throws {
-        try printResponse(executeRequest(method: "orbie.agents.list", params: parameters(), options: queryOptions.options, timeoutSeconds: 30, responseLimit: 128 * 1_024), json: true)
+        try printResponse(executeRequest(method: "orbie.agents.list", params: parameters(), options: queryOptions.options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
     }
 }
 
@@ -62,8 +63,7 @@ struct OrbieAgentsShowCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
     func parameters() throws -> [String: JSONValue] {
         try validateOrbieTargets(options)
-        let parts = id.split(separator: "/")
-        guard parts.count == 2, parts.allSatisfy({ UUID(uuidString: String($0)) != nil }) else { throw ValidationError("Choose a Host/Pane identity from orbie agents list.") }
+        guard validOrbieAgentID(id) else { throw ValidationError("Choose an identity from orbie agents list.") }
         return ["id": .string(id)]
     }
 
@@ -79,10 +79,340 @@ struct OrbieWorkflowsShowCommand: ParsableCommand {
     func run() throws {
         try validateOrbieTargets(options)
         guard UUID(uuidString: id) != nil else { throw ValidationError("Choose a Workflow UUID from orbie workflows list.") }
-        try printResponse(executeRequest(method: "orbie.workflows.show", params: ["id": .string(id)], options: options, timeoutSeconds: 30, responseLimit: 32 * 1_024), json: true)
+        try printResponse(executeRequest(method: "orbie.workflows.show", params: ["id": .string(id)], options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
     }
 }
 
 private func validateOrbieTargets(_ options: GlobalOptions) throws {
     guard options.pane == nil, options.session == nil, options.window == nil else { throw ValidationError("Orbie queries authenticate the calling Agent. Target overrides are not supported.") }
+}
+
+private func validOrbieAgentID(_ id: String) -> Bool {
+    let parts = id.split(separator: "/")
+    return parts.count == 2 && UUID(uuidString: String(parts[1])) != nil && (parts[0] == "creation" || UUID(uuidString: String(parts[0])) != nil)
+}
+
+protocol OrbieRPCCommand: ParsableCommand {
+    var options: GlobalOptions { get }
+    var method: String { get }
+    func parameters() throws -> [String: JSONValue]
+}
+
+extension OrbieRPCCommand {
+    func run() throws {
+        try validateOrbieTargets(options)
+        try printResponse(executeRequest(method: method, params: parameters(), options: options, timeoutSeconds: 120, responseLimit: 1_024 * 1_024), json: true)
+    }
+}
+
+struct OrbieEnginesCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "engines", abstract: "List enabled engines and Provider IDs on this Host")
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.engines"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        [:]
+    }
+}
+
+struct OrbieAgentsDiscoverCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "discover", abstract: "Find local Agents that can be associated")
+    @OptionGroup var queryOptions: OrbieQueryOptions
+    func run() throws {
+        guard queryOptions.since == nil else { throw ValidationError("Discovery has no message timestamps; use agents list for --since.") }
+        try printResponse(executeRequest(method: "orbie.agents.discover", params: queryOptions.parameters(), options: queryOptions.options, timeoutSeconds: 30), json: true)
+    }
+}
+
+struct OrbieAgentsCreateCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "create", abstract: "Create a new Orbiter and keep its goal as a draft; does not send")
+    @Option(transform: parseOrbieUUID) var requestID: UUID
+    @Option var title: String
+    @Option var directory: String
+    @Option var goal: String
+    @Option var pluginID: String
+    @Option var providerID: String?
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.create"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        try validateOrbieTargets(options)
+        var p: [String: JSONValue] = ["requestID": .string(requestID.uuidString), "title": .string(title), "directory": .string(directory), "goal": .string(goal), "pluginID": .string(pluginID)]
+        if let providerID {
+            p["providerID"] = .string(providerID)
+        }
+        return p
+    }
+}
+
+struct OrbieExpectedAgent: ParsableArguments {
+    @Argument var id: String
+    @Option var conversationID: String
+    @Option var runtimeID: String
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id), UUID(uuidString: conversationID) != nil, !runtimeID.isEmpty else { throw ValidationError("Use the ID, conversation ID and runtime ID returned by discover or show.") }
+        return ["id": .string(id), "conversationID": .string(conversationID), "runtimeID": .string(runtimeID)]
+    }
+}
+
+struct OrbieAgentsAssociateCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "associate")
+    @OptionGroup var target: OrbieExpectedAgent
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.associate"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        try target.parameters()
+    }
+}
+
+struct OrbieAgentsSendCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "send", abstract: "Send a tracked task; reuse its message ID after a lost response")
+    @OptionGroup var target: OrbieExpectedAgent
+    @Option(transform: parseOrbieUUID) var messageID: UUID
+    @Option var text: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.send"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 32_000 else { throw ValidationError("Use nonblank text up to 32 KB.") }
+        return try target.parameters().merging(["messageID": .string(messageID.uuidString), "text": .string(text)]) { _, new in new }
+    }
+}
+
+struct OrbieAgentsHistoryCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "history")
+    @Argument var id: String
+    @Option(transform: parseOrbieUUID) var endingAt: UUID?
+    @Option var limit = 8
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.history"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id), (1...12).contains(limit) else { throw ValidationError("Use an Agent ID from list and limit 1–12.") }
+        var p: [String: JSONValue] = ["id": .string(id), "limit": .int(limit)]
+        if let endingAt {
+            p["endingAt"] = .string(endingAt.uuidString)
+        }
+        return p
+    }
+}
+
+struct OrbieAgentsReceiptCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "receipt")
+    @Argument var id: String
+    @Option(transform: parseOrbieUUID) var messageID: UUID
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.receipt"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id) else { throw ValidationError("Use an Agent ID from list.") }
+        return ["id": .string(id), "messageID": .string(messageID.uuidString)]
+    }
+}
+
+struct OrbieAgentsStopWaitingCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "stop-waiting")
+    @Argument var id: String
+    @Option(transform: parseOrbieUUID) var messageID: UUID
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.stopWaiting"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id) else { throw ValidationError("Use an Agent ID from list.") }
+        return ["id": .string(id), "messageID": .string(messageID.uuidString)]
+    }
+}
+
+struct OrbieAgentsRestoreCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "restore")
+    @Argument var id: String
+
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.restore"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id) else { throw ValidationError("Use an Agent ID from list.") }
+        return ["id": .string(id)]
+    }
+}
+
+struct OrbieAgentsOpenCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "open")
+    @Argument var id: String
+
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.open"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id) else { throw ValidationError("Use an Agent ID from list.") }
+        return ["id": .string(id)]
+    }
+}
+
+struct OrbieWorkflowsRunsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "runs")
+    @Option(transform: parseOrbieUUID) var id: UUID?
+    @OptionGroup var queryOptions: OrbieQueryOptions
+    func run() throws {
+        var p = try queryOptions.parameters()
+        if let id {
+            p["id"] = .string(id.uuidString)
+        }
+        try printResponse(executeRequest(method: "orbie.workflows.runs", params: p, options: queryOptions.options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
+    }
+}
+
+struct OrbieWorkflowsRunCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "run", abstract: "Read run status, current nodes, issues and verified results")
+    @Argument(transform: parseOrbieUUID) var id: UUID
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.run"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        ["id": .string(id.uuidString)]
+    }
+}
+
+struct OrbieWorkflowControlOptions: ParsableArguments {
+    @Argument(transform: parseOrbieUUID) var id: UUID
+    @Option var revision: Int
+    func parameters() throws -> [String: JSONValue] {
+        guard revision >= 1 else { throw ValidationError("Use the latest revision from show or run.") }
+        return ["id": .string(id.uuidString), "revision": .int(revision)]
+    }
+}
+
+struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "start")
+    @OptionGroup var target: OrbieWorkflowControlOptions
+    @Option(transform: parseOrbieUUID) var requestID: UUID
+    @Option var expiresAt: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.start"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        var p = try target.parameters()
+        guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("Use an ISO-8601 --expires-at date.") }
+        p["requestID"] = .string(requestID.uuidString)
+        p["expiresAt"] = .string(expiresAt)
+        return p
+    }
+}
+
+struct OrbieWorkflowsPauseCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "pause")
+    @OptionGroup var target: OrbieWorkflowControlOptions
+
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.pause"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        return try target.parameters()
+    }
+}
+
+struct OrbieWorkflowsResumeCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "resume")
+    @OptionGroup var target: OrbieWorkflowControlOptions
+
+    @Option var expiresAt: String?
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.resume"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        var p = try target.parameters()
+        if let expiresAt {
+            guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("Use an ISO-8601 --expires-at date.") }
+            p["expiresAt"] = .string(expiresAt)
+        }
+        return p
+    }
+}
+
+struct OrbieWorkflowsEndCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "end")
+    @OptionGroup var target: OrbieWorkflowControlOptions
+
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.end"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        return try target.parameters()
+    }
+}
+
+struct OrbieWorkflowFileOptions: ParsableArguments {
+    @Option(help: "JSON workflow definition on the Host, at most 256 KB") var file: String
+    func parameters() throws -> [String: JSONValue] {
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 256 * 1_024 + 1) ?? Data()
+        guard data.count <= 256 * 1_024 else { throw ValidationError("Workflow definition exceeds 256 KB.") }
+        return try ["definition": JSONDecoder().decode(JSONValue.self, from: data)]
+    }
+}
+
+struct OrbieWorkflowsValidateCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "validate", abstract: "Validate a definition without saving or starting it")
+    @OptionGroup var input: OrbieWorkflowFileOptions
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.validate"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        try input.parameters()
+    }
+}
+
+struct OrbieWorkflowsSaveCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "save", abstract: "Save a validated definition; does not start it")
+    @OptionGroup var input: OrbieWorkflowFileOptions
+    @Option var revision: Int?
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.save"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        var p = try input.parameters()
+        if let revision {
+            p["revision"] = .int(revision)
+        }
+        return p
+    }
+}
+
+private func parseOrbieUUID(_ raw: String) throws -> UUID {
+    guard let id = UUID(uuidString: raw) else { throw ValidationError("Expected a UUID.") }
+    return id
 }

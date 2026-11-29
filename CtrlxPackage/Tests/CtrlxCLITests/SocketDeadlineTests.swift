@@ -108,4 +108,88 @@ struct SocketDeadlineTests {
         #expect(response.ok)
         #expect(try await responder.value > 0)
     }
+
+    @Test(arguments: [128, 40_000, 128 * 1_024 - 2_048])
+    func orbieWorkflowShowReadsSmallAndLargeDefinitions(inputBytes: Int) async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file = root.appendingPathComponent("plugin/ctrlx/skills/ctrlx-cli/references/workflow-example.json")
+        var definition = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        definition["initialInput"] = .object(["text": .string(String(repeating: "x", count: inputBytes)), "attachmentIDs": .array([])])
+        #expect(try JSONEncoder().encode(definition).count <= 128 * 1_024)
+        let id = try #require(definition["id"]?.stringValue)
+        let listener = try Listener()
+        defer { listener.stop() }
+        let payload = JSONValue.object(definition)
+        let responder = reply(to: listener, result: ["definition": payload])
+        do {
+            try OrbieWorkflowsShowCommand.parse([id, "--socket", listener.path]).run()
+            let request = try await responder.value
+            #expect(request.method == "orbie.workflows.show" && request.params["id"] == .string(id))
+        } catch {
+            _ = try? await responder.value
+            throw error
+        }
+    }
+
+    @Test(arguments: [0, 1, 8, 12])
+    func orbieAgentListReadsSmallAndLargePages(count: Int) async throws {
+        let host = UUID().uuidString
+        let code = String(repeating: #"let value = "quoted";\n"# + "\n", count: 500)
+        let agents = (0..<count).map { index -> JSONValue in
+            let pane = UUID().uuidString, message = UUID().uuidString
+            return .object([
+                "id": .string("\(host)/\(pane)"),
+                "agentID": .object(["hostID": .string(host), "paneID": .string(pane)]),
+                "title": .string("Review \(index)"), "project": .string("/tmp/project"),
+                "updatedAt": .string("2026-11-29T00:01:00Z"), "state": .string("ready"),
+                "report": .string(String(code.prefix(2_000))),
+                "latestMessage": .object([
+                    "id": .string(message), "status": .string("succeeded"),
+                    "createdAt": .string("2026-11-29T00:00:00Z"), "completedAt": .string("2026-11-29T00:01:00Z"),
+                    "text": .string(String(code.prefix(2_000))), "answer": .string(String(code.prefix(6_000))), "truncated": .bool(false),
+                ]),
+                "resultMessageID": .string(message), "reportTruncated": .bool(true),
+                "conversationID": .string(UUID().uuidString), "runtimeID": .string("501:\(1_000 + index):100:0"),
+            ])
+        }
+        let limit = count == 12 ? 12 : 8
+        let offset = count == 1 ? 12 : 0
+        let result: [String: JSONValue] = ["agents": .array(agents), "nextOffset": count == 12 ? .int(12) : .null]
+        let bytes = try JSONEncoder().encode(JSONRPCResponse(id: "page", result: result)).count
+        #expect(count == 12 ? bytes > 128 * 1_024 : bytes < 128 * 1_024)
+        let listener = try Listener()
+        defer { listener.stop() }
+        let responder = reply(to: listener, result: result)
+        do {
+            try OrbieAgentsListCommand.parse(["--limit", String(limit), "--offset", String(offset), "--socket", listener.path]).run()
+            let request = try await responder.value
+            #expect(request.method == "orbie.agents.list")
+            #expect(request.params["limit"] == .int(limit) && request.params["offset"] == .int(offset))
+        } catch {
+            _ = try? await responder.value
+            throw error
+        }
+    }
+
+    private func reply(to listener: Listener, result: [String: JSONValue]) -> Task<JSONRPCRequest, Error> {
+        Task.detached {
+            let fd = accept(listener.fd, nil, nil)
+            guard fd >= 0 else { throw POSIXError(.ECONNABORTED) }
+            defer { close(fd) }
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            var noSIGPIPE: Int32 = 1
+            guard
+                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, socklen_t(MemoryLayout.size(ofValue: noSIGPIPE))) == 0,
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0,
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else { throw POSIXError(.EINVAL) }
+            var data = Data(), byte: UInt8 = 0
+            while read(fd, &byte, 1) == 1, byte != 10 {
+                data.append(byte)
+            }
+            let request = try JSONDecoder().decode(JSONRPCRequest.self, from: data)
+            let response = try JSONEncoder().encode(JSONRPCResponse(id: request.id, result: result)) + Data([10])
+            try SocketClient.writeAll(response) { Darwin.write(fd, $0.baseAddress, $0.count) }
+            return request
+        }
+    }
 }

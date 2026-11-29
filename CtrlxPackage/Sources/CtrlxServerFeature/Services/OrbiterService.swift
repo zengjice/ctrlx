@@ -142,14 +142,24 @@ final class OrbiterService {
     }
 
     @discardableResult
-    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil) async throws -> String {
+    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil, reuseCreation: Bool = false) async throws -> String {
         try await begin()
         defer { finishOperation() }
         let draft = configuration ?? self.draft
         try await reconcile(inspect: true)
         try draft.validate()
         guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
-        guard !agents.contains(where: { $0.creation?.id == draft.id }) else { throw AgentWorkflowError("This creation is already recorded. Check the existing Orbiter before retrying.") }
+        let text = [draft.goal, draft.source, draft.materials].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if let existing = agents.first(where: { $0.creation?.id == draft.id }) {
+            guard
+                reuseCreation, let creation = existing.creation,
+                creation.pluginID == pluginID, creation.providerID == providerID,
+                creation.title == draft.title, creation.directory == draft.directory,
+                creation.initialInput == text, !fork else {
+                throw AgentWorkflowError("This creation ID is already recorded. Check the existing Orbiter before retrying.")
+            }
+            return existing.id
+        }
         let source: AgentWorkflowInstance?
         if fork, let requestedSource {
             guard
@@ -165,8 +175,7 @@ final class OrbiterService {
         guard source == nil || (source?.pluginID == pluginID && source?.readiness == .ready && UUID(uuidString: source?.conversationID ?? "") != nil) else {
             throw AgentWorkflowError("Fork requires a ready, verified conversation with the same engine. Choose New Conversation to use another engine.")
         }
-        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source)
-        let text = [draft.goal, draft.source, draft.materials].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text)
         var record = OrbiterRecord(creation: creation, sourceAgentID: source?.agentID, draft: text)
         record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
         updated.agents.append(record)

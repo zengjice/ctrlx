@@ -3364,7 +3364,7 @@
                         }
                     }
                 #endif
-                if ["orbie.agents.list", "orbie.agents.show", "orbie.workflows.list", "orbie.workflows.show"].contains(request.method) {
+                if OrbieQueryService.methods.contains(request.method) {
                     guard let service = await self?.orbieQueries, let ingress = await self?.ingressSocketServer else { return .internalError(id: request.id, "Orbie is still starting on this Mac.") }
                     do { try await ingress.waitForPendingFrames() }
                     catch { return .internalError(id: request.id, "Could not verify pending Agent events. Try again after Orbie refreshes.") }
@@ -4489,7 +4489,7 @@
         }
 
         /// Shared by notification taps and the CLI `select-session` command.
-        private func revealLocalPane(_ paneId: String) {
+        func revealLocalPane(_ paneId: String) {
             revealPane(.local(paneId: paneId))
         }
 

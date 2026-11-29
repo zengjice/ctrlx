@@ -1,0 +1,28 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "revision": 1,
+  "name": "Review task",
+  "hostID": "00000000-0000-4000-8000-000000000002",
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "kind": "agent",
+      "name": "Review",
+      "agentInstanceID": "00000000-0000-4000-8000-000000000004",
+      "input": {"text": "Review the requested changes and report verified findings.", "attachmentIDs": []},
+      "allowsFinish": false,
+      "completion": "replyEnded"
+    }
+  ],
+  "edges": [],
+  "entryNodeID": "00000000-0000-4000-8000-000000000003",
+  "initialInput": {"text": "", "attachmentIDs": []},
+  "agentTargets": [
+    "00000000-0000-4000-8000-000000000004",
+    {
+      "hostID": "00000000-0000-4000-8000-000000000002",
+      "windowID": "00000000-0000-4000-8000-000000000005",
+      "paneID": "00000000-0000-4000-8000-000000000006"
+    }
+  ]
+}

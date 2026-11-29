@@ -33,9 +33,9 @@ CtrlX is an AI workbench where you can use Codex, Claude Code, Traex and other a
 
 ## Product architecture
 
-**Orbie**, your global agent, and **Workflow** both run on your own **Host Mac**. Fork an **Orbiter** from a conversation with Orbie to handle a side task, or ask Orbie how a related workflow is going. Today you confirm the assignments and start the run in Workflow. The arrow from Orbie to Workflow shows our plan to let Orbie control workflows directly.
+**Orbie**, your global agent, and **Workflow** both run on your own **Host Mac**. Fork an **Orbiter** from a conversation with Orbie to handle a side task, or ask Orbie how a related workflow is going. You can ask Orbie to create or select Orbiters, dispatch tracked tasks, check their results, and manage local Workflow runs. Workflow controls use the same assignments, authorization limits and verified handoffs as the UI.
 
-![CtrlX product vision. Orbie and Workflow run on your Host. The arrow between them shows planned direct control by Orbie. In the Room, the development agent uses Codex and the test agent uses Claude Code. Agents on Lin’s, Mia’s and Sam’s Macs would join through the Relay. Paired iPhones and Macs also connect through the Relay. An Android Viewer is planned.](docs/assets/ctrlx-architecture.svg)
+![CtrlX product vision. Orbie and Workflow run on your Host. Orbie can manage local Workflow runs through verified Host commands. In the Room, the development agent uses Codex and the test agent uses Claude Code. Agents on Lin’s, Mia’s and Sam’s Macs would join through the Relay. Paired iPhones and Macs also connect through the Relay. An Android Viewer is planned.](docs/assets/ctrlx-architecture.svg)
 
 - **Remote control.** Paired iOS and macOS **Viewers** connect to your Host through the **Relay** with end-to-end encryption. An Android Viewer is planned.
 - **Collaboration across Hosts.** Today the agents in a workflow run on the same Host. The planned **Room** would bring together agents working on the same task. Teammates’ agents could join through the Relay and keep running on their own Macs.

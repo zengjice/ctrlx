@@ -1,6 +1,6 @@
 ---
 name: ctrlx-cli
-description: Inspect or control CtrlX sessions, windows and panes with the ctrlx CLI; send input, notifications, or manage layouts and installed plugins.
+description: Inspect or control CtrlX sessions, windows and panes with the ctrlx CLI; send input and notifications, manage layouts and plugins, or manage Agents, Orbiters and Workflow runs as Orbie.
 ---
 
 # CtrlX CLI
@@ -49,6 +49,13 @@ terminal after its first launch. **CtrlX → Install Command Line Tool…** or
 failure means check the app/socket; `wait-ready --timeout 30` waits for an expected
 startup. On `not_found`, re-list once and resolve a fresh target; do not retry
 stale IDs.
+
+## Orbie management
+When acting as Orbie and managing Agents, Orbiters or Workflow runs, read
+[Orbie operations](references/orbie.md) first. Use the tracked management API
+for tasks and results. Raw `send --enter` is terminal input and supplies no
+Agent-message receipt or verified task result. Other Agents must not borrow
+Orbie's process, socket identity or conversation to use these commands.
 
 ## Common operations
 

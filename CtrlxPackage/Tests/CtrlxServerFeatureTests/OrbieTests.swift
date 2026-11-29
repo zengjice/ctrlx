@@ -16,7 +16,7 @@ struct OrbieTests {
             await service.send()
             let message = try #require(service.messages.last)
             #expect(!message.prompt.contains("workflow invocation"))
-            #expect(!message.prompt.contains("complete-step"))
+            #expect(!message.prompt.contains("workflow complete-step --invocation"))
             try await f.complete(message, answer: "answer \(i)")
             await service.refresh()
             #expect(service.availability == nil)

@@ -70,11 +70,30 @@ extension AppCoordinator {
         setupAgentRoleRecovery(hostID: hostID, paths: paths)
         setupOrbie(hostID: hostID, paths: paths, interaction: messages)
         setupOrbiters(hostID: hostID, paths: paths, interaction: messages)
+        guard let orbiters else { throw AgentWorkflowError("Orbiters could not start.") }
+        let management = OrbieManagementService(orbiters: orbiters, interaction: messages, workflows: { [weak self] in self?.agentWorkflowService }, engines: { [weak self] in
+            .array(self?.workflowAgentLaunchOptions().map { agent in
+                .object([
+                    "id": .string(agent.id),
+                    "name": .string(agent.name),
+                    "defaultProviderID": agent.defaultProviderID.map(JSONValue.string) ?? .null,
+                    "providers": .array(agent.providers.map { .object(["id": .string($0.id), "name": .string($0.name)]) }),
+                ])
+            } ?? [])
+        }, open: { [weak self] id in
+            guard let self else { throw CancellationError() }
+            let pane = try await resolveOrbiterPane(id)
+            guard let identity = pane.workspaceIdentity else { throw AgentWorkflowError("The Agent terminal is unavailable.") }
+            try await tmuxService.selectPane(pane.paneId, expectedWorkspacePane: identity)
+            revealLocalPane(pane.paneId)
+        })
         orbieQueries = OrbieQueryService(orbie: OrbieStore(paths: paths, hostID: hostID), orbiters: OrbiterStore(paths: paths, hostID: hostID), interaction: messages, workflows: { [weak self] in
             try await self?.agentWorkflowService?.snapshot()
         }, inspect: { [weak self] instance in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
+        }, manage: { request, caller in
+            try await management.handle(request, caller: caller)
         })
         await orbie?.refresh(inspect: false)
     }

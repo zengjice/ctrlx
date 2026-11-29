@@ -1,0 +1,201 @@
+import CtrlxNetworking
+import CtrlxPluginProtocol
+import Foundation
+import Testing
+@testable import CtrlxServerFeature
+
+@MainActor
+struct OrbieManagementTests {
+    @MainActor
+    final private class Fixture {
+        let f: AgentInteractionTestSupport
+        let main: OrbieService
+        let orbiters: OrbiterService
+        let workflowStore: AgentWorkflowStore
+        let workflow: AgentWorkflowService
+        let query: OrbieQueryService
+        let peer: PluginIngressPeer
+        init() async throws {
+            let f = try await AgentInteractionTestSupport()
+            self.f = f
+            let main = await f.orbie()
+            self.main = main
+            try await main.create(pluginID: "codex", providerID: nil)
+            let current = try #require(main.instance)
+            self.peer = try #require(PluginIngressPeer.capture(peerPID: current.processID, userID: 501) { pid in
+                .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            })
+            let orbiters = await f.orbiters()
+            self.orbiters = orbiters
+            let store = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("workflows.json"), hostID: f.hostID)
+            self.workflowStore = store
+            let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in })
+            self.workflow = service
+            let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service })
+            self.query = OrbieQueryService(orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID), interaction: f.interaction, workflows: { try await service.snapshot() }, inspect: { $0 }, manage: { request, caller in
+                try await management.handle(request, caller: caller)
+            })
+        }
+
+        func call(_ method: String, _ params: [String: JSONValue] = [:]) async -> JSONRPCResponse {
+            await query.handle(.init(id: UUID().uuidString, method: "orbie." + method, params: params), peer: peer)
+        }
+
+        func create(_ token: UUID = UUID(), title: String = "Expert") async throws -> String {
+            let response = await call("agents.create", ["requestID": .string(token.uuidString), "title": .string(title), "goal": .string("Inspect changes"), "directory": .string(f.root.path), "pluginID": .string("codex")])
+            #expect(response.ok, "\(response.error?.message ?? "")")
+            return try #require(response.result?["id"]?.stringValue)
+        }
+
+        func target(_ id: String) throws -> [String: JSONValue] {
+            let record = try #require(orbiters.record(forChatID: id))
+            let instance = try #require(orbiters.currentInstance(record))
+            return ["id": .string(id), "conversationID": .string(instance.conversationID), "runtimeID": .string(instance.processRuntimeID)]
+        }
+    }
+
+    @Test
+    func publishedDefinitionExampleResolvesStableTargets() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file = root.appendingPathComponent("plugin/ctrlx/skills/ctrlx-cli/references/workflow-example.json")
+        let definition = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: Data(contentsOf: file))
+        try AgentWorkflowWire.validate(definition)
+        let participant = try #require(definition.nodes.first?.agentInstanceID)
+        #expect(definition.agentTargets?[participant]?.hostID == definition.hostID)
+        #expect(definition.agentTargets?.count == 1)
+    }
+
+    @Test
+    func trackedDelegationIsIdempotentAndPreservesUIDraft() async throws {
+        let x = try await Fixture()
+        let token = UUID()
+        let id = try await x.create(token)
+        #expect(try await x.create(token) == id)
+        #expect(x.f.launches.count == 2 && x.f.writes.isEmpty)
+        let changed = await x.call("agents.create", ["requestID": .string(token.uuidString), "title": .string("Other"), "goal": .string("Inspect changes"), "directory": .string(x.f.root.path), "pluginID": .string("codex")])
+        #expect(!changed.ok)
+        x.orbiters.drafts[id] = "Human draft"
+        let messageID = UUID()
+        var p = try x.target(id)
+        p["messageID"] = .string(messageID.uuidString)
+        p["text"] = .string("Review now")
+        #expect(await x.call("agents.send", p).ok)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1 && x.orbiters.drafts[id] == "Human draft")
+        let receipt = await x.call("agents.receipt", ["id": .string(id), "messageID": .string(messageID.uuidString)])
+        #expect(receipt.ok && receipt.result?["message"] != .null)
+        let saved = try #require(try await x.f.interaction.store.message(messageID))
+        try await x.f.complete(saved, answer: "Verified result")
+        let secondID = UUID()
+        p["messageID"] = .string(secondID.uuidString)
+        p["text"] = .string("Follow up")
+        #expect(await x.call("agents.send", p).ok)
+        let show = await x.call("agents.show", ["id": .string(id)])
+        let text = try String(decoding: JSONEncoder().encode(show.result), as: UTF8.self)
+        #expect(text.contains("Verified result") && text.contains(messageID.uuidString) && text.contains(secondID.uuidString))
+        let history = await x.call("agents.history", ["id": .string(id), "limit": .int(1)])
+        #expect(history.result?["olderPageEndID"] == .string(messageID.uuidString))
+        #expect(await x.call("agents.stopWaiting", ["id": .string(id), "messageID": .string(secondID.uuidString)]).ok)
+        #expect(try await x.f.interaction.store.message(secondID)?.status == .cancelled)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func lostCreationResponseReconcilesWithoutLaunchingAgain() async throws {
+        let x = try await Fixture()
+        let token = UUID()
+        let p: [String: JSONValue] = ["requestID": .string(token.uuidString), "title": .string("Expert"), "goal": .string("Inspect changes"), "directory": .string(x.f.root.path), "pluginID": .string("codex")]
+        x.f.lostCreateReply = true
+        #expect(await !x.call("agents.create", p).ok)
+        x.f.lostCreateReply = false
+        let retried = await x.call("agents.create", p)
+        #expect(retried.ok && x.f.launches.count == 2 && x.f.writes.isEmpty)
+        #expect(x.orbiters.agents.count == 1)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func unauthorizedAndStaleTargetsCannotWrite() async throws {
+        let x = try await Fixture()
+        let id = try await x.create()
+        var p = try x.target(id)
+        p["text"] = .string("Never send")
+        p["messageID"] = .string(UUID().uuidString)
+        #expect(await !x.query.handle(.init(id: "no-peer", method: "orbie.agents.send", params: p), peer: nil).ok)
+        let other = try #require(x.orbiters.agents.first.flatMap { x.orbiters.currentInstance($0) })
+        let otherPeer = try #require(PluginIngressPeer.capture(peerPID: other.processID, userID: 501) { pid in
+            .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+        })
+        #expect(await !x.query.handle(.init(id: "wrong-peer", method: "orbie.agents.send", params: p), peer: otherPeer).ok)
+        p["runtimeID"] = .string("stale")
+        #expect(await !x.call("agents.send", p).ok)
+        #expect(x.f.writes.isEmpty)
+        #expect(await !x.call("agents.receipt", ["id": .string(id), "messageID": .string(UUID().uuidString)]).ok)
+        #expect(await !x.call("agents.show", ["id": .string(id), "pane": .string("%1")]).ok)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func discoveryAssociationAndPaginationUseStableIdentities() async throws {
+        let x = try await Fixture()
+        for i in 0..<13 {
+            _ = try x.f.create(UUID(), pluginID: "codex", title: "Candidate \(i)", directory: x.f.root.path)
+        }
+        let first = await x.call("agents.discover", ["limit": .int(12)])
+        #expect(first.ok && first.result?["nextOffset"] == .int(12))
+        let next = await x.call("agents.discover", ["limit": .int(12), "offset": .int(12)])
+        #expect(next.ok && next.result?["nextOffset"] == .null)
+        let candidate = try #require(try await x.f.catalog.snapshot().first { $0.agentID != x.main.instance?.agentID })
+        let p: [String: JSONValue] = ["id": .string("\(candidate.hostID.uuidString)/\(candidate.agentID.paneID.uuidString)"), "conversationID": .string(candidate.conversationID), "runtimeID": .string(candidate.processRuntimeID)]
+        #expect(await x.call("agents.associate", p).ok)
+        #expect(await x.call("agents.associate", p).ok)
+        #expect(x.orbiters.agents.count == 1 && x.f.writes.isEmpty)
+        for other in try await x.f.catalog.snapshot() where other.agentID != x.main.instance?.agentID && other.agentID != candidate.agentID {
+            _ = try await x.orbiters.associate(other)
+        }
+        let page1 = await x.call("agents.list", ["limit": .int(12)])
+        let page2 = await x.call("agents.list", ["limit": .int(12), "offset": .int(12)])
+        #expect(page1.ok && page1.result?["nextOffset"] == .int(12))
+        #expect(page2.ok && page2.result?["nextOffset"] == .null)
+        if case let .array(first)? = page1.result?["agents"], case let .array(last)? = page2.result?["agents"] {
+            #expect(first.count == 12 && last.count == 1)
+            let ids = (first + last).compactMap { value -> String? in
+                guard case let .object(fields) = value else { return nil }
+                return fields["id"]?.stringValue
+            }
+            #expect(Set(ids) == Set(x.orbiters.agents.map(\.id)))
+        } else {
+            Issue.record("Expected both Agent list pages")
+        }
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func workflowValidationControlsAndQueriesShareLedger() async throws {
+        let x = try await Fixture()
+        let node = AgentWorkflowNode(name: "Content", content: .init(text: "Task"))
+        let definition = AgentWorkflowDefinition(name: "Orbie run", hostID: x.f.hostID, nodes: [node], edges: [], entryNodeID: node.id)
+        let value = try OrbieAPIParameters.encode(definition)
+        #expect(await x.call("workflows.validate", ["definition": value]).ok)
+        #expect(try await x.workflow.snapshot().definitions.isEmpty)
+        #expect(await x.call("workflows.save", ["definition": value]).ok)
+        #expect(await !x.call("workflows.save", ["definition": value]).ok)
+        #expect(await x.call("workflows.show", ["id": .string(definition.id.uuidString)]).ok)
+        let token = UUID()
+        let start: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(1), "requestID": .string(token.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600)))]
+        #expect(await x.call("workflows.start", start).ok)
+        #expect(await x.call("workflows.start", start).ok)
+        #expect(try await x.workflow.snapshot().runs.count == 1)
+        #expect(await x.call("workflows.pause", ["id": .string(token.uuidString), "revision": .int(1)]).ok)
+        #expect(await !x.call("workflows.resume", ["id": .string(token.uuidString), "revision": .int(1)]).ok)
+        let paused = try #require(try await x.workflow.snapshot().runs.first)
+        #expect(paused.status == .paused)
+        #expect(await x.call("workflows.resume", ["id": .string(token.uuidString), "revision": .int(paused.revision)]).ok)
+        let running = try #require(try await x.workflow.snapshot().runs.first)
+        #expect(await x.call("workflows.end", ["id": .string(token.uuidString), "revision": .int(running.revision)]).ok)
+        let state = await x.call("workflows.run", ["id": .string(token.uuidString)])
+        #expect(try String(decoding: JSONEncoder().encode(state.result), as: UTF8.self).contains("ended"))
+        #expect(await x.call("workflows.runs", ["id": .string(definition.id.uuidString)]).ok)
+        try await x.f.cleanup()
+    }
+}

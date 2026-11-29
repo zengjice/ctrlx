@@ -28,7 +28,7 @@
     }
 
     /// All supported API methods.
-    private let allMethods: [String] = [
+    private let allMethods: [String] = OrbieQueryService.methods + [
         "system.ping",
         "system.capabilities",
         "system.identify",
@@ -36,11 +36,9 @@
         "browser.start",
         "workflow.finish",
         "workflow.exitLoop",
+        "workflow.completeStep",
         "workflow.attachments",
-        "orbie.agents.list",
-        "orbie.agents.show",
-        "orbie.workflows.list",
-        "orbie.workflows.show",
+
         "system.set_env",
         "session.list",
         "session.create",

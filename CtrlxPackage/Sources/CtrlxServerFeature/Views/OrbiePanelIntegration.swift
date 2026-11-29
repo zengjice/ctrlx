@@ -78,15 +78,12 @@ extension AppCoordinator {
     }
 
     func openOrbieWorkflow(_ id: UUID, openWindow: OpenWindowAction) async throws {
-        guard let workflow = agentWorkflowService, let paths = ctrlxPaths, let hostID = agentRuntimeCatalog?.hostID else {
+        guard let workflow = agentWorkflowService, let hostID = agentRuntimeCatalog?.hostID else {
             throw AgentWorkflowError("Workflows are unavailable.")
         }
-        let main = try await OrbieStore(paths: paths, hostID: hostID).load()
-        let agents = try await OrbiterStore(paths: paths, hostID: hostID).load()
-        let archive = try await workflow.snapshot(refreshInstances: true)
-        let targets = Set(agents.agents.compactMap(\.agentID) + [main.target?.agentID].compactMap { $0 })
-        guard archive.hostID == hostID, OrbieAgentCatalog.associatedWorkflows(archive, targets: targets, instances: archive.instances).contains(where: { $0.id == id }) else {
-            throw AgentWorkflowError("This Workflow is no longer associated with Orbie or its Orbiters.")
+        let archive = try await workflow.snapshot()
+        guard archive.hostID == hostID, archive.definitions.contains(where: { $0.id == id }) else {
+            throw AgentWorkflowError("This Workflow is no longer available on this Host.")
         }
         orbiePanel.dismiss(restoreFocus: false)
         workflowNavigation.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: id)]
