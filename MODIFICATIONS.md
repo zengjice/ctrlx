@@ -7,6 +7,26 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.6 — Orbie management and workflow run details
+
+- Let Orbie discover and associate Agents, create Orbiters, send tracked
+  messages, read receipts and history, restore native conversations, and manage
+  Workflow definitions and runs through authenticated Host services.
+- Add a Mac remote Orbie chat for paired Hosts, preserve Host identity and
+  drafts, route local and remote notifications to the correct chat, and keep
+  workspace HTML resources available in previews and generated pages.
+- Keep iOS Orbie history loaded during pull-to-refresh, preserve the reader's
+  position as older replies and images arrive, and ignore stale pagination
+  responses after sends or page resets.
+- Show each Workflow run's initial task and attachments, and clear unanswered
+  Codex and Traex questions when their owning native turn completes, fails or
+  aborts without clearing unrelated or reused turn state.
+- Validation: targeted Orbie, Workflow, notification, Codex turn, CLI socket and
+  rich-content regression suites passed serially. SwiftFormat, CtrlX boundary
+  checks and Git diff checks passed.
+- This release builds macOS only and publishes it with Developer ID signing and
+  notarization. No iPhone installation is included.
+
 ## 3.1.5 — iOS Orbie chat and cache controls
 
 - Add native iOS Orbie and Orbiter chat with history paging, local drafts,
