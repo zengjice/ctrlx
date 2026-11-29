@@ -7,6 +7,7 @@
     @MainActor
     struct IOSOrbieChatView: View {
         let host: PairedHost
+        let expectedHostID: UUID?
         let openSession: (SessionNavigation) -> Void
         let openWorkflows: () -> Void
         @Environment(SessionStore.self) private var sessions
@@ -43,6 +44,20 @@
         @State private var orbiterTarget: OrbieChatSnapshot?
         @State private var showsOrbiters = false
         @FocusState private var composing: Bool
+
+        init(
+            host: PairedHost,
+            initialConversation: String = OrbieChatWire.mainConversation,
+            expectedHostID: UUID? = nil,
+            openSession: @escaping (SessionNavigation) -> Void,
+            openWorkflows: @escaping () -> Void
+        ) {
+            self.host = host
+            self.expectedHostID = expectedHostID
+            self.openSession = openSession
+            self.openWorkflows = openWorkflows
+            _conversation = State(initialValue: initialConversation)
+        }
 
         private struct FilesPresentation: Identifiable {
             let id = UUID()
@@ -351,7 +366,7 @@
                 } else {
                     .snapshot(conversationID: selected, endingAt: cursor)
                 }
-                let response = try await endpoint.request(operation, hostID: snapshot?.hostID)
+                let response = try await endpoint.request(operation, hostID: snapshot?.hostID ?? expectedHostID)
                 try Task.checkCancellation()
                 guard conversation == selected, endingAt == cursor, loadsForward == forward, let state = response.snapshot else { return }
                 let current = try adopt(state, requested: selected)

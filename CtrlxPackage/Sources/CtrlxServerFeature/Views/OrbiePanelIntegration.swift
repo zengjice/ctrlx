@@ -55,6 +55,7 @@ extension AppCoordinator {
 
     func configureOrbiePanel(openWindow: OpenWindowAction) {
         orbiePanel.start { openWindow(id: "orbie-panel") }
+        openRemoteOrbieChatAction = { openWindow(id: "remote-orbie") }
     }
 
     func presentOrbiePanel(openWindow: OpenWindowAction) {

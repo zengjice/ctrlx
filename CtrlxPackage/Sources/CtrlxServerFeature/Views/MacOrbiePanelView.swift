@@ -8,7 +8,11 @@ import SwiftUI
 public struct MacOrbiePanelView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
-    @State private var selectedID: String?
+    private var selectedID: String? {
+        get { coordinator.orbiePanel.selectedAgentID }
+        nonmutating set { coordinator.orbiePanel.selectedAgentID = newValue }
+    }
+
     @State private var query = ""
     @State private var notice: String?
     @State private var showsSwitcher = false
@@ -167,6 +171,13 @@ public struct MacOrbiePanelView: View {
         .background(.background)
         .background(OrbiePanelWindowAttachment(controller: coordinator.orbiePanel, preferredHeight: max(240, (showsConversation ? min(conversationHeight, 340) : 0) + composerHeight + 94)))
         .onExitCommand { dismissOrCloseMenu() }
+        .onChange(of: coordinator.orbiePanel.navigationID) {
+            selectAgent(selectedID)
+            showsActions = false
+            showsModelPicker = false
+            orbitersSheet = nil
+            stopMessage = nil
+        }
         .onChange(of: coordinator.orbiePanel.isVisible) { _, visible in
             mountsConversation = visible
             if !visible {

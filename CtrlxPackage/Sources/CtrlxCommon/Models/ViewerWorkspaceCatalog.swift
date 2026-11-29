@@ -15,6 +15,7 @@ public struct ViewerWorkspaceCatalog: Equatable, Sendable {
     public let scope: WorkspaceIdentityScope
     public let routes: [UUID: Route]
     public let resourceSessions: [ResourceSession]
+    private let orbieChatTargets: [OrbieChatTarget]
 
     public init?(state: SessionStateMessage) {
         guard let scope = state.workspaceIdentity else { return nil }
@@ -47,6 +48,7 @@ public struct ViewerWorkspaceCatalog: Equatable, Sendable {
         self.pairID = state.pairId
         self.scope = scope
         self.routes = routes
+        self.orbieChatTargets = state.orbieChatVersion == OrbieChatWire.version ? state.orbieChatTargets ?? [] : []
     }
 
     public func reference(paneID: String) -> ViewerWorkspaceReference? {
@@ -96,5 +98,13 @@ public struct ViewerWorkspaceCatalog: Equatable, Sendable {
         guard pairID == self.pairID, agentID.hostID == scope.hostID else { return .missing }
         guard let route = routes[agentID.paneID] else { return .missing }
         return .found(route)
+    }
+
+    public func orbieConversation(agentID: AgentID, pairID: String) -> String? {
+        guard
+            pairID == self.pairID, agentID.hostID == scope.hostID,
+            let target = agentID.resolve(in: orbieChatTargets, identity: { $0.agentID }).value,
+            target.conversationID == OrbieChatWire.mainConversation || target.conversationID == "\(agentID.hostID.uuidString)/\(agentID.paneID.uuidString)" else { return nil }
+        return target.conversationID
     }
 }

@@ -42,6 +42,8 @@
         let workflowNavigation = AgentWorkflowNavigation()
         @ObservationIgnored lazy var orbiePanel = OrbiePanelController(settings: settings) { [weak self] in self?.orbie?.record?.enabled == true }
         var showsOrbitersRequested = false
+        var remoteOrbieChat: OrbieChatNavigation?
+        @ObservationIgnored var openRemoteOrbieChatAction: (() -> Void)?
 
         /// Owns the hosted-relay license status and trial-expiry alerting
         /// (Task 14).
@@ -4267,6 +4269,7 @@
                     supportsDashboard: true,
                     agentWorkflowVersion: AgentWorkflowWire.version,
                     orbieChatVersion: OrbieChatWire.version,
+                    orbieChatTargets: await self?.orbieChatTargets,
                     workflowAgentPluginIDs: await self?.workflowAgentPluginIDs(),
                     simulatorTabs: await self?.agentSimulator.sharedSimulatorTabs.filter { $0.resourceSessionID == nil },
                     supportsPaneFiles: true, fileTabs: await self?.hostFileTabs.tabs.filter { $0.resourceSessionID == nil },
@@ -4432,12 +4435,7 @@
         private func setupNotificationTapHandler() {
             ForegroundNotificationDelegate.install()
             ForegroundNotificationDelegate.shared.onTapped = { [weak self] agentID, hostId in
-                guard let self else { return }
-                if let agentID {
-                    self.revealPane(.agent(agentID, pairID: hostId))
-                } else {
-                    self.showUnavailableNotificationTarget(hostID: hostId)
-                }
+                self?.openAgentNotification(agentID, pairID: hostId)
             }
 
             ForegroundNotificationDelegate.shared.onWorkflowTapped = { [weak self] target, pairID in
@@ -4509,6 +4507,45 @@
                 id.hostID == workspaceRecovery?.hostID,
                 let pane = id.resolve(in: Array(windowManager.paneStates.values), identity: { self.agentID(forPane: $0.paneId) }).value else { return nil }
             return .local(paneId: pane.paneId)
+        }
+
+        var orbieChatTargets: [OrbieChatTarget] {
+            HostSessionStateSnapshot.orbieChatTargets(orbie: orbie?.record, orbiters: orbiters?.agents ?? [])
+        }
+
+        func openAgentNotification(_ agentID: AgentID?, pairID: String?) {
+            guard let agentID else {
+                showUnavailableNotificationTarget(hostID: pairID)
+                return
+            }
+            let conversation: String? = if let pairID {
+                remoteSessionStore?.workspaceCatalogsByHost[pairID]?.orbieConversation(agentID: agentID, pairID: pairID)
+            } else {
+                agentID.resolve(in: orbieChatTargets, identity: { $0.agentID }).value?.conversationID
+            }
+            guard let conversation else {
+                revealPane(.agent(agentID, pairID: pairID))
+                return
+            }
+            guard pairID != nil || agentID.hostID == agentRuntimeCatalog?.hostID else {
+                showUnavailableNotificationTarget(hostID: pairID)
+                return
+            }
+            paneActivationTask?.cancel()
+            pendingMenuBarSelection = nil
+            detachedWindows.mainTabs.pendingPaneSelection = nil
+            if let pairID {
+                remoteOrbieChat = .init(pairID: pairID, conversationID: conversation, hostID: agentID.hostID)
+                NSApp.setActivationPolicy(.regular)
+                openRemoteOrbieChatAction?()
+                NSApp.activate()
+            } else {
+                orbiePanel.showConversation(conversation == OrbieChatWire.mainConversation ? nil : conversation)
+            }
+        }
+
+        func revealAgentTab(_ agentID: AgentID, pairID: String?) {
+            revealPane(.agent(agentID, pairID: pairID))
         }
 
         private func showUnavailableNotificationTarget(hostID: String?) {

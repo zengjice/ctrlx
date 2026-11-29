@@ -2057,7 +2057,14 @@ so Host restarts preserve offline navigation targets and answer buttons. A new k
 unpairing or an authenticated Hello without support revokes that capability.
 
 On iOS, notification taps resolve the stable `AgentID` within the authenticated
-pairing's fresh Host catalog, then carry the current pane through the session route.
+pairing's fresh Host catalog. The optional `orbieChatTargets` association maps
+Orbie and Orbiter identities to their current chat conversations. These taps open
+the corresponding Host's chat; ordinary Agents carry the current pane through
+the session route. The Host publishes role associations from its saved role
+records, never from terminal titles. Older Hosts without these optional fields
+keep terminal navigation. Missing, ambiguous and cross-Host identities cannot
+select a chat. A saved role association can still open its chat history after its
+terminal closes; ordinary Agents still require a live pane.
 Navigation waits up to 15 seconds for connection and a fresh directory, with a
 cancel action. Missing identity, connection failure, directory sync timeout and
 an absent target have separate messages and diagnostic reason codes. Raw pane IDs
@@ -2072,7 +2079,13 @@ after manual navigation. New notifications cancel an older cold-start wait and
 replace the single destination rather than stacking session pages.
 
 On Mac, notification taps resolve the stable `AgentID` against current pane metadata
-and this Mac's window ownership. A detached terminal selects its tab and restores
+and this Mac's window ownership. Local Orbie/Orbiter notifications select the
+chat in the quick conversation panel, including when another conversation was
+previously selected. Mac Viewer notifications use the originating Host's catalog
+and open a separate remote chat window, with the shared chat endpoint, rich
+renderer, draft store and Host-backed artifact previews. A tap does not send a
+message or replace a draft; the remote window's Open Agent Tab action remains an
+explicit terminal navigation. For ordinary Agents, a detached terminal selects its tab and restores
 and activates its owning native window; a terminal in the main window uses the
 Sessions window. Moving a tab or closing its detached window before opening an
 older notification therefore follows the current owner. Activation retries target

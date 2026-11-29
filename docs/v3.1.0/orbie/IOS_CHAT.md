@@ -53,3 +53,17 @@
 ## HTML 工作区资源补充（2026-11-29）
 
 聊天内的 HTML 文件预览现共用本地 CSS、经典 JavaScript 和图片的相对资源加载。每项依赖继续按原消息的 Host／Agent 来源校验，复用既有 Files 通道，不增加 Relay 命令，也不在 iPhone 本地解析 Host 文件。缺失或不支持的依赖显示局部原因；完整文档的作者样式不再被卡片默认排版覆盖。限额、源码入口及验证边界见 [混合渲染第 19 节](RICH_CONTENT_RENDERING.md#19-工作区-html-的相对资源2026-11-29)。
+
+## 通知进入聊天（2026-11-29）
+
+Orbie／Orbiter 通知仍先按配对 Host 和稳定 AgentID 等待新鲜目录，再使用 Host 在 `SessionStateMessage.orbieChatTargets` 中发布的角色关联打开对应聊天。每次点击生成新的展示身份，初次读取绑定通知中的 Host UUID；不会因同名会话或重复的 tmux pane 编号跳到另一台 Host。普通 Agent 及不提供角色关联的旧 Host 保留终端导航。
+
+Host 标题栏入口和通知共用根视图的聊天 sheet。设置、Dashboard、Workflow 与聊天之间的通知切换沿用关闭后再展示的路径；从聊天中明确选择 Open Agent Tab 仍打开终端。初始会话可为 Orbie 或选中的 Orbiter，草稿与未确认发送记录按原有 Host／会话键保存，不因通知跳转而发送。
+
+本轮 87 项定向测试／13 个套件通过（`.build-local/orbie-notification-tests-final.log`），覆盖配对与 Host 隔离、旧 Host 兼容、重复点击、关闭终端后的角色聊天、冷启动关联读取，以及普通 Agent 的终端选择。Mac 远端聊天另通过离屏 SwiftUI／WKWebView 实际渲染验证：Orbie 和 Orbiter 分别读取指定会话、绑定 Host UUID、保留未发送草稿，打开时没有发送命令。
+
+Mac Debug（arm64）及 iOS Debug device SDK 编译通过，均为 `CODE_SIGNING_ALLOWED=NO`；日志为 `.build-local/orbie-notification-mac-build-final-activation.log` 和 `.build-local/orbie-notification-ios-build.log`。Swift 格式、品牌／技术边界和差异检查通过。未安装或提交；未运行真实系统通知点击、完整 Mac App E2E 或 iPhone 实机验收。
+
+审查 #7 修复了 Mac 远端聊天把目录误送入文件预览的问题：现在先取得原回复的文件来源并交由 Host 解析，目录／工作区根目录直接打开 Files，普通文件进入 Files 并选中，支持的文档及图片继续使用原有预览。预览保留原来的 pane binding、连接 epoch 和来源校验。离屏 SwiftUI／WKWebView 回归实际点击了 Orbie、Orbiter 两类会话中的根目录、子目录、文本、Markdown 和图片链接，共 10 个案例；根目录／子目录在修复前失败，修复后通过。该测试仅注入聊天及文件 I/O，实际经过聊天链接回调、目标解析和 sheet 展示。
+
+修复后 110 项定向测试／14 个套件通过（`.build-local/orbie-notification-directory-regression.log`），包括已有通知路由、Host 目录边界及预览回归。三个 native helper 按顺序准备后，Mac Debug（arm64、`CODE_SIGNING_ALLOWED=NO`）编译通过（`.build-local/orbie-notification-directory-mac-build.log`）；格式、品牌／技术边界和差异检查通过。本轮未改 iOS 代码、未重跑 iOS 构建，未安装或运行真实配对通知／文件访问 E2E。

@@ -11,6 +11,20 @@
     @MainActor
     @Suite("Local terminal state publishing")
     struct LocalTerminalStatePublishingTests {
+        @Test("Snapshot chat targets use role identities, not terminal titles or positions")
+        func chatTargets() {
+            let host = UUID(), pane = WorkspacePaneIdentity(serverID: "test", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            var main = OrbieRecord(hostID: host)
+            main.creation = .init(id: UUID(), pluginID: "codex", providerID: nil, directory: "/tmp", pane: pane)
+            let agent = AgentID(hostID: host, paneID: pane.paneID), other = AgentID(hostID: host, paneID: UUID())
+            let targets = HostSessionStateSnapshot.orbieChatTargets(orbie: main, orbiters: [.init(agentID: agent), .init(agentID: other)])
+            #expect(targets == [
+                .init(agentID: agent, conversationID: OrbieChatWire.mainConversation),
+                .init(agentID: other, conversationID: "\(host.uuidString)/\(other.paneID.uuidString)"),
+            ])
+            #expect(HostSessionStateSnapshot.orbieChatTargets(orbie: nil, orbiters: []).isEmpty)
+        }
+
         private func pane(path: String = "/tmp") -> PaneInfo {
             PaneInfo(
                 paneId: "%5",

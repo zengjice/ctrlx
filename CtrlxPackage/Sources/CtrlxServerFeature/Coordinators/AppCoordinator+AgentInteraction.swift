@@ -96,5 +96,6 @@ extension AppCoordinator {
             try await management.handle(request, caller: caller)
         })
         await orbie?.refresh(inspect: false)
+        await orbiters.loadAssociations()
     }
 }

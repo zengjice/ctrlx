@@ -115,6 +115,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsDashboard: Bool?
     public let agentWorkflowVersion: Int?
     public let orbieChatVersion: Int?
+    public let orbieChatTargets: [OrbieChatTarget]?
     public let workflowAgentPluginIDs: [String]?
     private let legacySimulatorTabs: [RemoteSimulatorTab]?
     /// Host supports inspecting and installing a macOS CtrlX app update.
@@ -195,6 +196,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsDashboard
         case agentWorkflowVersion
         case orbieChatVersion
+        case orbieChatTargets
         case workflowAgentPluginIDs
         case legacySimulatorTabs = "simulatorTabs"
         case supportsCtrlXAppUpdate
@@ -248,6 +250,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsDashboard: Bool? = nil,
         agentWorkflowVersion: Int? = nil,
         orbieChatVersion: Int? = nil,
+        orbieChatTargets: [OrbieChatTarget]? = nil,
         workflowAgentPluginIDs: [String]? = nil,
         simulatorTabs: [RemoteSimulatorTab]? = nil,
         supportsPaneFiles: Bool? = nil, fileTabs: [HostFileTab]? = nil,
@@ -318,6 +321,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsDashboard = supportsDashboard
         self.agentWorkflowVersion = agentWorkflowVersion
         self.orbieChatVersion = orbieChatVersion
+        self.orbieChatTargets = orbieChatTargets
         self.workflowAgentPluginIDs = workflowAgentPluginIDs
         self.legacySimulatorTabs = simulatorTabs
         self.supportsCtrlXAppUpdate = supportsCtrlXAppUpdate
@@ -376,6 +380,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsDashboard: supportsDashboard,
             agentWorkflowVersion: agentWorkflowVersion,
             orbieChatVersion: orbieChatVersion,
+            orbieChatTargets: orbieChatTargets,
             workflowAgentPluginIDs: workflowAgentPluginIDs,
             simulatorTabs: legacySimulatorTabs,
             supportsPaneFiles: supportsPaneFiles, fileTabs: legacyFileTabs,

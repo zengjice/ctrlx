@@ -5,11 +5,229 @@ import CtrlxNetworking
 import Dependencies
 import SwiftUI
 import Testing
+import WebKit
 @testable import CtrlxServerFeature
 
 @MainActor
 @Suite(.serialized)
 struct OrbiePanelTests {
+    @Test(arguments: [false, true], [".", "docs", "notes.txt", "guide.md", "image.png"])
+    func remoteReplyFileLinksOpenDirectoriesAndPreservePreviews(orbiter: Bool, path: String) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            _ = NSApplication.shared
+            let manager = try await ViewerConnectionManager()
+            let host = PairedHost(id: "source-host", hostName: "Remote Host", username: "test", partnerPublicKey: "", partnerPublicKeyId: "test")
+            let hostID = UUID(), messageID = UUID()
+            let instance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 42,
+                processRuntimeID: "42:start",
+                workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%7",
+                conversationID: "native",
+                displayName: "Source Agent",
+                workingDirectory: "/Host/worktree",
+                capabilities: .init(maximumInputBytes: 32_000),
+                readiness: .ready
+            )
+            let conversation = orbiter ? "\(hostID.uuidString)/\(instance.agentID.paneID.uuidString)" : OrbieChatWire.mainConversation
+            let context = RepositoryFileContext(pluginID: "codex", sessionID: "native", projectDirectory: "/Host/worktree")
+            let isDirectory = path == "." || path == "docs"
+            let resolved = path == "." ? context.projectDirectory : context.projectDirectory + "/" + path
+            let directory = isDirectory ? resolved : context.projectDirectory
+            let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            bitmap.setColor(NSColor(deviceRed: 0, green: 0, blue: 1, alpha: 1), atX: 0, y: 0)
+            let data = path == "image.png" ? try #require(bitmap.representation(using: .png, properties: [:])) : Data("# Host document\nContents".utf8)
+            let kind: FileBrowserKind = isDirectory ? .directory : path == "image.png" ? .image : path == "guide.md" ? .markdown : .text
+            let entry = FileBrowserEntry(path: resolved, name: (resolved as NSString).lastPathComponent, kind: kind, size: data.count, revision: "one")
+            var listed: [String] = [], read: [String] = [], previews: [String] = []
+            let source = FileBrowserSource(id: host.id, paneID: instance.paneID) { operation in
+                switch operation {
+                case let .repositoryInfo(requested, received):
+                    #expect(requested == path && received == context)
+                    return .info(entry)
+                case let .list(requested, _, _):
+                    let current = try #require(requested)
+                    listed.append(current)
+                    return .listing(.init(directory: current, homeDirectory: "/Host", entries: isDirectory ? [] : [entry], nextOffset: nil, revision: "one"))
+                case let .info(requested):
+                    #expect(requested == resolved)
+                    return .info(entry)
+                case let .read(requested, offset, revision):
+                    #expect(requested == resolved && revision == "one")
+                    read.append(requested)
+                    return .chunk(.init(path: requested, revision: revision, offset: offset, data: data.subdata(in: offset..<data.count)))
+                default: throw FileBrowserError.message("Unexpected file operation")
+                }
+            }
+            var snapshot = OrbieChatSnapshot(hostID: hostID)
+            snapshot.conversationID = conversation
+            snapshot.messages = [.init(id: messageID, text: "Open source", answer: "[Open target](repo:\(path))")]
+            snapshot.conversations = [.init(id: conversation, title: "Source chat")]
+            let endpoint = OrbieChatEndpoint(id: host.id, name: host.displayName, connected: { true }, supported: { true }) { request in
+                #expect(request.expectedHostID == hostID && !request.operation.isMutation)
+                var response = OrbieChatResponse(hostID: hostID)
+                switch request.operation {
+                case let .snapshot(selected, _):
+                    #expect(selected == conversation)
+                    response.snapshot = snapshot
+                case let .fileSource(selected, id):
+                    #expect(selected == conversation && id == messageID)
+                    response.fileSource = .init(messageID: id, context: context, instance: instance)
+                default: throw AgentWorkflowError("Unexpected chat operation")
+                }
+                return response
+            }
+            let coordinator = AppCoordinator()
+            let content = RemoteOrbieConversation(host: host, target: .init(pairID: host.id, conversationID: conversation, hostID: hostID), manager: manager, endpoint: endpoint, fileAccess: { file in
+                #expect(file.messageID == messageID && file.context == context && file.instance.hostID == hostID)
+                return .init(source: source, preview: { relative, absolute in
+                    previews.append(relative)
+                    return .init(link: .init(path: relative, paneID: instance.paneID, hostID: host.id), context: context, source: source, path: absolute)
+                })
+            }).environment(coordinator)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: content)
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close()
+                window.contentView = nil
+            }
+            func renderer(in view: NSView) -> WKWebView? {
+                if let web = view as? WKWebView {
+                    return web
+                }
+                return view.subviews.lazy.compactMap { renderer(in: $0) }.first
+            }
+            var web: WKWebView?
+            for _ in 0..<100 {
+                if let candidate = renderer(in: hosting), (try? await candidate.evaluateJavaScript("!!document.querySelector('a.repo')")) as? Bool == true {
+                    web = candidate
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let chat = try #require(web)
+            #expect(window.sheets.isEmpty && listed.isEmpty)
+            _ = try await chat.evaluateJavaScript("document.querySelector('a.repo').click()")
+            let prefersPreview = path == "guide.md" || path == "image.png"
+            for _ in 0..<100 {
+                if !window.sheets.isEmpty && (prefersPreview ? read.contains(resolved) : listed.contains(directory) && (isDirectory || read.contains(resolved))) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            #expect(window.sheets.count == 1)
+            if prefersPreview {
+                #expect(listed.isEmpty && read.contains(resolved) && previews.contains(path))
+            } else {
+                #expect(listed.contains(directory) && previews.isEmpty)
+                #expect(isDirectory ? read.isEmpty : read.contains(resolved))
+            }
+        }
+    }
+
+    @Test
+    func localOrbieNotificationOpensChatAfterItsTerminalCloses() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-orbie-notification-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let hostID = UUID(), paneID = UUID()
+            let store = OrbieStore(paths: .init(stateRootOverride: root), hostID: hostID)
+            var record = OrbieRecord(hostID: hostID)
+            record.creation = .init(
+                id: UUID(),
+                pluginID: "codex",
+                providerID: nil,
+                directory: root.path,
+                pane: .init(serverID: "closed", sessionID: UUID(), windowID: UUID(), paneID: paneID)
+            )
+            try await store.save(record)
+            let workflows = AgentWorkflowService(store: .init(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID), scan: { _ in [] }, schedule: { _ in Issue.record("Notification taps must not submit work") })
+            let orbie = try OrbieService(store: store, interaction: await AgentInteractionTestSupport.readOnly(root: root, hostID: hostID, workflows: workflows), launch: { _ in throw CancellationError() }, locateCreation: { _ in nil })
+            await orbie.refresh(inspect: false)
+            orbie.draft = "Keep local draft"
+            let coordinator = AppCoordinator()
+            coordinator.orbie = orbie
+            coordinator.agentRuntimeCatalog = .init(hostID: hostID) { _ in [] }
+            var opened = 0
+            coordinator.orbiePanel.start { opened += 1 }
+            coordinator.orbiePanel.selectedAgentID = "another conversation"
+            coordinator.openAgentNotification(.init(hostID: hostID, paneID: paneID), pairID: nil)
+            #expect(opened == 1 && coordinator.orbiePanel.selectedAgentID == nil)
+            #expect(coordinator.pendingMenuBarSelection == nil && coordinator.notificationNavigationIssue == nil)
+            #expect(orbie.draft == "Keep local draft")
+            #expect(try await workflows.snapshot().runs.isEmpty)
+            coordinator.orbiePanel.stop()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func remoteNotificationChatLoadsTheSelectedConversationWithoutSending(orbiter: Bool) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            _ = NSApplication.shared
+            let manager = try await ViewerConnectionManager()
+            let host = PairedHost(id: "remote-pair", hostName: "Remote Host", username: "test", partnerPublicKey: "", partnerPublicKeyId: "test")
+            let hostID = UUID(), paneID = UUID()
+            let conversation = orbiter ? "\(hostID.uuidString)/\(paneID.uuidString)" : OrbieChatWire.mainConversation
+            let drafts = OrbieChatDrafts()
+            drafts.setText("Keep this remote draft", host: host.id, conversation: conversation)
+            var snapshot = OrbieChatSnapshot(hostID: hostID)
+            snapshot.conversationID = conversation
+            snapshot.title = orbiter ? "Remote Orbiter" : "Remote Orbie"
+            snapshot.conversations = [.init(id: conversation, title: snapshot.title)]
+            snapshot.messages = [.init(id: UUID(), text: "Question", answer: "Remote verified reply")]
+            var requests: [ManageOrbieChat] = []
+            let endpoint = OrbieChatEndpoint(id: host.id, name: host.displayName, connected: { true }, supported: { true }) { request in
+                requests.append(request)
+                #expect(!request.operation.isMutation)
+                var response = OrbieChatResponse(hostID: hostID)
+                response.snapshot = snapshot
+                return response
+            }
+            let coordinator = AppCoordinator()
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: RemoteOrbieConversation(host: host, target: .init(pairID: host.id, conversationID: conversation, hostID: hostID), manager: manager, endpoint: endpoint).environment(coordinator))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            func renderer(in view: NSView) -> WKWebView? {
+                if let web = view as? WKWebView {
+                    return web
+                }
+                return view.subviews.lazy.compactMap { renderer(in: $0) }.first
+            }
+            var rendered = false
+            for _ in 0..<100 {
+                if let web = renderer(in: hosting), let text = try? await web.evaluateJavaScript("document.body.innerText") as? String, text.contains("Remote verified reply") {
+                    rendered = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            #expect(rendered)
+            #expect(!requests.isEmpty && requests.allSatisfy { $0.expectedHostID == hostID })
+            #expect(requests.first?.operation == .snapshot(conversationID: conversation, endingAt: nil))
+            #expect(drafts.draft(host: host.id, conversation: conversation).text == "Keep this remote draft")
+            #expect(drafts.draft(host: host.id, conversation: conversation).attempt == nil)
+        }
+    }
+
     private actor ScanGate {
         var started = false
         private var released = false

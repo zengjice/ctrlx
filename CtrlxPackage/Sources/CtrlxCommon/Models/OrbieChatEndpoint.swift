@@ -1,6 +1,19 @@
 import CtrlxNetworking
 import Foundation
 
+public struct OrbieChatNavigation: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let pairID: String
+    public let conversationID: String
+    public let hostID: UUID?
+
+    public init(pairID: String, conversationID: String = OrbieChatWire.mainConversation, hostID: UUID? = nil) {
+        self.pairID = pairID
+        self.conversationID = conversationID
+        self.hostID = hostID
+    }
+}
+
 @MainActor
 public struct OrbieChatEndpoint {
     public let id: String

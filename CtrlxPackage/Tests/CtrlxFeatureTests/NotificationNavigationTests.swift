@@ -6,6 +6,33 @@ import Testing
 
 @Suite("iOS notification navigation")
 struct NotificationNavigationTests {
+    @Test("Orbie and Orbiter notifications carry their chat while ordinary Agents keep their tab", arguments: [false, true])
+    func chatDestination(orbiter: Bool) throws {
+        let (agent, ordinary) = try fixture()
+        let conversation = orbiter ? "\(agent.hostID.uuidString)/\(agent.paneID.uuidString)" : OrbieChatWire.mainConversation
+        let pane = PaneState(paneId: "%2", sessionName: "work", tmuxWindowId: "@2", workspaceIdentity: ordinary.routes[agent.paneID]?.identity)
+        let chat = try #require(ViewerWorkspaceCatalog(state: .init(
+            pairId: "office",
+            paneStates: ["%2": pane],
+            orbieChatVersion: OrbieChatWire.version,
+            orbieChatTargets: [.init(agentID: agent, conversationID: conversation)],
+            workspaceIdentity: ordinary.scope
+        )))
+        let destination = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: chat))
+        #expect(destination.orbieConversationID == conversation)
+        #expect(destination.hostId == "office" && destination.paneSelection == nil)
+        #expect(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: ordinary)?.orbieConversationID == nil)
+        #expect(SessionNavigation.notification(agentID: agent, hostID: "home", catalog: chat) == nil)
+        let closed = try #require(ViewerWorkspaceCatalog(state: .init(
+            pairId: "office",
+            paneStates: [:],
+            orbieChatVersion: OrbieChatWire.version,
+            orbieChatTargets: [.init(agentID: agent, conversationID: conversation)],
+            workspaceIdentity: ordinary.scope
+        )))
+        #expect(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: closed)?.orbieConversationID == conversation)
+    }
+
     private func fixture(paneID: String = "%2", pairID: String = "office", session: String = "work", agentID: AgentID = .init(hostID: UUID(), paneID: UUID())) throws -> (AgentID, ViewerWorkspaceCatalog) {
         var pane = PaneState(paneId: paneID, sessionName: session)
         pane.tmuxWindowId = "@2"

@@ -104,15 +104,19 @@ struct OrbieChatClientTests {
 
     @Test
     func capabilityIsOptionalAndSurvivesRoutingCopies() throws {
-        let original = SessionStateMessage(pairId: "a", paneStates: [:], orbieChatVersion: OrbieChatWire.version)
+        let target = OrbieChatTarget(agentID: .init(hostID: UUID(), paneID: UUID()), conversationID: OrbieChatWire.mainConversation)
+        let original = SessionStateMessage(pairId: "a", paneStates: [:], orbieChatVersion: OrbieChatWire.version, orbieChatTargets: [target])
         let data = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(SessionStateMessage.self, from: data)
         #expect(decoded.orbieChatVersion == OrbieChatWire.version)
         #expect(decoded.withPairId("b").orbieChatVersion == OrbieChatWire.version)
+        #expect(decoded.withPairId("b").orbieChatTargets == [target])
         var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         object.removeValue(forKey: "orbieChatVersion")
+        object.removeValue(forKey: "orbieChatTargets")
         let legacy = try JSONDecoder().decode(SessionStateMessage.self, from: JSONSerialization.data(withJSONObject: object))
         #expect(legacy.orbieChatVersion == nil)
+        #expect(legacy.orbieChatTargets == nil)
     }
 
     @Test

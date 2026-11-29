@@ -8,6 +8,8 @@ import Observation
 final class OrbiePanelController {
     private(set) var isVisible = false
     private(set) var shortcutIssue: String?
+    var selectedAgentID: String?
+    private(set) var navigationID = UUID()
     @ObservationIgnored private weak var window: NSWindow?
     @ObservationIgnored private var previousApp: NSRunningApplication?
     @ObservationIgnored private var presentWindow: (() -> Void)?
@@ -60,6 +62,12 @@ final class OrbiePanelController {
         } else {
             show()
         }
+    }
+
+    func showConversation(_ id: String?) {
+        selectedAgentID = id
+        navigationID = UUID()
+        show()
     }
 
     func attach(_ window: NSWindow) {
