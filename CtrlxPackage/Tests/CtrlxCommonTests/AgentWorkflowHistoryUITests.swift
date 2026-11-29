@@ -64,6 +64,85 @@
             throw UIError.missing("Workflow state")
         }
 
+        @Test(arguments: ["text", "images-only", "empty", "task-error", "attachment-error"])
+        func runDetailsShowTheFrozenInitialTaskAndRetryIncompleteReads(mode: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let image = AgentWorkflowAttachment(id: UUID(), name: "original-task.png", mediaType: "image/png", byteCount: 900, sha256: String(repeating: "a", count: 64))
+            let node = AgentWorkflowNode(name: "Review", content: .init(text: "Step instructions", attachmentIDs: [UUID()]))
+            let text = mode == "images-only" || mode == "empty" ? "" : "Fix the workflow task display.\n$review-changes\nKeep <repo:README.md> literal."
+            let input = AgentWorkflowInput(text: text, attachmentIDs: mode == "empty" ? [] : [image.id])
+            let definition = AgentWorkflowDefinition(name: "Reusable configuration", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: input)
+            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            run.status = .completed
+            var taskReads = 0, attachmentReads = 0, historyReads = 0
+            let endpoint = AgentWorkflowEndpoint(id: "run-task-fixture", name: "Private Host", connected: { true }, supported: { true }) { request in
+                #expect(request.expectedHostID == hostID)
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case let .runDefinition(id):
+                    #expect(id == run.id)
+                    taskReads += 1
+                    if mode == "task-error", taskReads == 1 {
+                        throw AgentWorkflowError("Initial task temporarily unavailable")
+                    }
+                    response.definition = run.definition
+                case let .attachments(ids):
+                    #expect(ids == input.attachmentIDs)
+                    attachmentReads += 1
+                    if mode == "attachment-error", attachmentReads == 1 {
+                        throw AgentWorkflowError("Initial image temporarily unavailable")
+                    }
+                    response.attachments = [image]
+                case .run: response.run = .init(run, currentInstances: [])
+                case .invocations:
+                    historyReads += 1
+                    response.invocations = .init(items: [], nextOffset: nil)
+                default: Issue.record("Run details must use the frozen run snapshot, not the current configuration")
+                }
+                return response
+            }
+            let hosting = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: run.id, openAgent: { _ in })
+            }.environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 1_000), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            if mode.hasSuffix("error") {
+                try await waitUntil { element("workflow-run-retry-task", in: window) != nil }
+                if mode == "attachment-error" {
+                    #expect(element(text, in: window, attributeName: "accessibilityValue") != nil)
+                }
+                _ = try press(#require(element("workflow-run-retry-task", in: window)))
+            }
+            let expected = mode == "empty" ? "No initial task was provided for this run." : image.name
+            try await waitUntil {
+                element(expected, in: window, attributeName: "accessibilityValue") != nil
+                    && element("workflow-run-refresh", in: window) != nil
+                    && historyReads > 0
+            }
+            if !text.isEmpty {
+                #expect(element(text, in: window, attributeName: "accessibilityValue") != nil)
+            }
+            #expect(element("workflow-run-retry-task", in: window) == nil)
+            let reads = (taskReads, attachmentReads)
+            let previousHistory = historyReads
+            _ = try press(#require(element("workflow-run-refresh", in: window)))
+            try await waitUntil { historyReads > previousHistory }
+            #expect(taskReads == reads.0 && attachmentReads == reads.1)
+            #expect(taskReads == (mode == "task-error" ? 2 : 1))
+            #expect(attachmentReads == (mode == "empty" ? 0 : mode == "attachment-error" ? 2 : 1))
+            if mode == "text", let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
+                hosting.layoutSubtreeIfNeeded()
+                let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("run-initial-task.png"))
+            }
+        }
+
         @Test(arguments: [false, true])
         func configurationDuplicationOpensAFreshDraftBeforeSaving(failsFirstRead: Bool) async throws {
             _ = NSApplication.shared
@@ -144,6 +223,7 @@
                 switch request.operation {
                 case .run,
                      .terminal: response.run = .init(run, currentInstances: [])
+                case .runDefinition: response.definition = run.definition
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 case let .renewAndResume(id, revision, _, expiresAt):
                     #expect(id == run.id && revision == run.revision && expiresAt > Date() && request.expectedHostID == hostID)
@@ -196,6 +276,7 @@
                 case .definitions: response.definitions = .init(items: [.init(definition)], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(run)], nextOffset: nil)
                 case .run: response.run = .init(run, currentInstances: [])
+                case .runDefinition: response.definition = run.definition
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 case let .end(id, revision):
                     #expect(request.expectedHostID == hostID && id == run.id && revision == 7)
@@ -402,6 +483,7 @@
                     #expect(id == occupied.id)
                     opened = true
                     response.run = .init(occupied, currentInstances: [])
+                case .runDefinition: response.definition = occupied.definition
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     uploaded.append(id)

@@ -106,6 +106,8 @@ struct AgentWorkflowServiceTests {
         definition.initialInput.text = "Another task"
         _ = try await f.service.save(definition, expectedRevision: definition.revision)
         f.backend.failScan = true
+        let snapshot = try await f.service.handle(.init(.runDefinition(run.id), expectedHostID: f.definition.hostID))
+        #expect(snapshot.definition == run.definition)
         #expect(try await start(f, id: run.id) == run)
         #expect(f.backend.scans == 2)
         #expect(f.backend.scheduled == [run.id])

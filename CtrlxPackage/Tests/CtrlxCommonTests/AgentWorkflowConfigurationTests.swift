@@ -87,6 +87,7 @@
                 case .catalog: response.instances = .init(items: [instance], nextOffset: nil)
                 case .attachments: response.attachments = []
                 case .run: response.run = .init(run, currentInstances: [instance])
+                case .runDefinition: response.definition = run.definition
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 default: Issue.record("Unexpected workflow UI request")
                 }
