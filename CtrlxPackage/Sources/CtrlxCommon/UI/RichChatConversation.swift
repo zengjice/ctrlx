@@ -18,6 +18,7 @@
         let imageLoader: (UUID, String) async throws -> Data
         let htmlLoader: (UUID, String) async throws -> Data
         let onHeight: (CGFloat) -> Void
+        let onLoadEarlier: (@MainActor () async -> Void)?
         @Environment(\.colorScheme) private var colorScheme
         @State private var renderer = RichChatRenderer()
 
@@ -27,7 +28,8 @@
             onReference: @escaping (UUID, String) -> Void,
             imageLoader: @escaping (UUID, String) async throws -> Data,
             htmlLoader: @escaping (UUID, String) async throws -> Data,
-            onHeight: @escaping (CGFloat) -> Void = { _ in }
+            onHeight: @escaping (CGFloat) -> Void = { _ in },
+            onLoadEarlier: (@MainActor () async -> Void)? = nil
         ) {
             self.messages = messages
             self.title = title
@@ -36,6 +38,7 @@
             self.imageLoader = imageLoader
             self.htmlLoader = htmlLoader
             self.onHeight = onHeight
+            self.onLoadEarlier = onLoadEarlier
         }
 
         public var body: some View {
@@ -59,6 +62,9 @@
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        #if os(iOS)
+                        .refreshable { await onLoadEarlier?() }
+                        #endif
                     }.padding()
                 } else if let webView = renderer.webView {
                     VStack(spacing: 0) {
@@ -66,7 +72,7 @@
                             Spacer()
                             Button("Original Replies") { renderer.showOriginal() }.font(.caption).buttonStyle(.borderless)
                         }.padding(.horizontal, 12)
-                        RichChatWebView(webView: webView)
+                        RichChatWebView(webView: webView, onLoadEarlier: onLoadEarlier)
                             .overlay {
                                 if !renderer.ready {
                                     ProgressView("Preparing replies…").controlSize(.small)
@@ -475,6 +481,7 @@
     #if os(macOS)
         private struct RichChatWebView: NSViewRepresentable {
             let webView: WKWebView
+            let onLoadEarlier: (@MainActor () async -> Void)?
             func makeNSView(context: Context) -> WKWebView {
                 webView
             }
@@ -484,11 +491,57 @@
     #else
         private struct RichChatWebView: UIViewRepresentable {
             let webView: WKWebView
-            func makeUIView(context: Context) -> WKWebView {
-                webView
+            let onLoadEarlier: (@MainActor () async -> Void)?
+
+            func makeCoordinator() -> Coordinator {
+                Coordinator()
             }
 
-            func updateUIView(_: WKWebView, context: Context) { }
+            func makeUIView(context: Context) -> WKWebView {
+                context.coordinator.configure(webView, onLoadEarlier: onLoadEarlier)
+                return webView
+            }
+
+            func updateUIView(_ view: WKWebView, context: Context) {
+                context.coordinator.configure(view, onLoadEarlier: onLoadEarlier)
+            }
+
+            static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+                coordinator.task?.cancel()
+                view.scrollView.refreshControl = nil
+            }
+
+            @MainActor
+            final class Coordinator: NSObject {
+                private var onLoadEarlier: (@MainActor () async -> Void)?
+                private let refreshControl = UIRefreshControl()
+                var task: Task<Void, Never>?
+
+                override init() {
+                    super.init()
+                    refreshControl.accessibilityLabel = "Load earlier messages"
+                    refreshControl.addTarget(self, action: #selector(loadEarlier), for: .valueChanged)
+                }
+
+                func configure(_ view: WKWebView, onLoadEarlier: (@MainActor () async -> Void)?) {
+                    self.onLoadEarlier = onLoadEarlier
+                    // A refresh control lets the content scroll view own pulls at its top edge.
+                    // The sheet's navigation bar keeps its existing dismissal gesture.
+                    view.scrollView.refreshControl = onLoadEarlier == nil ? nil : refreshControl
+                    view.scrollView.alwaysBounceVertical = onLoadEarlier != nil
+                }
+
+                @objc
+                private func loadEarlier() {
+                    guard task == nil else { return }
+                    task = Task { [weak self] in
+                        guard let self else { return }
+                        await onLoadEarlier?()
+                        refreshControl.endRefreshing()
+                        task = nil
+                    }
+                }
+            }
         }
     #endif
 #endif

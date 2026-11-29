@@ -7,6 +7,32 @@
     @MainActor @Suite(.serialized)
     struct RichChatTests {
         @Test
+        func prependingHistoryKeepsTheVisibleReplyInPlaceIncludingDelayedImages() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            let current = (0..<3).map { RichChatMessage(id: UUID(), text: "Current \($0)", answer: String(repeating: "A paragraph being read.\n\n", count: 18)) }
+            renderer.imageLoader = { _, _ in
+                try await Task.sleep(for: .milliseconds(350))
+                return Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="600"><rect width="200" height="600" fill="blue"/></svg>"#.utf8)
+            }
+            renderer.update(messages: current, title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('article').length===3 && document.documentElement.scrollHeight>innerHeight+1000")
+            _ = try await web.evaluateJavaScript("window.scrollTo(0,80)")
+            try await wait(web, "!document.getElementById('latest').hidden")
+            _ = try await web.evaluateJavaScript("window.replyTop=document.querySelector('article').getBoundingClientRect().top")
+            let earlier = RichChatMessage(id: UUID(), text: "Earlier", answer: "Earlier reply.\n\n![History](history.svg)")
+            renderer.update(messages: [earlier] + current, title: "Orbie", dark: false)
+            try await wait(web, "document.querySelectorAll('article').length===4 && document.querySelector('img')?.naturalHeight===600")
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(try await bool(web, "Math.abs(document.querySelectorAll('article')[1].getBoundingClientRect().top-replyTop)<2 && !document.getElementById('latest').hidden"))
+        }
+
+        @Test
         func diagramsLoadOnDemandOnceAndSurviveActivityAndThemeUpdates() async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer(), id = UUID()

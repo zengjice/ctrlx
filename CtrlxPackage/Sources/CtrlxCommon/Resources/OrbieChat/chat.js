@@ -7,6 +7,7 @@
   const imagePaths = new Map();
   let imageRequestsScheduled = false;
   let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null;
+  let historyAnchor = null;
   const send = (payload) => document.dispatchEvent(new CustomEvent("orbie-native", { detail: JSON.stringify(payload) }));
   let mermaidLoading, completeMermaid;
   function loadMermaid() {
@@ -89,6 +90,12 @@
     if (follow) {
       window.scrollTo(0, document.documentElement.scrollHeight);
       lastAutoScrollY = window.scrollY;
+    } else if (historyAnchor?.element.isConnected) {
+      const delta = historyAnchor.element.getBoundingClientRect().top - historyAnchor.top;
+      if (Math.abs(delta) > 1) {
+        window.scrollBy(0, delta);
+        lastAutoScrollY = window.scrollY;
+      }
     }
     latest.hidden = follow;
   }
@@ -97,6 +104,7 @@
     // A delayed event from our own scroll must not disable following after the layout grows again.
     if(lastAutoScrollY !== null && Math.abs(window.scrollY - lastAutoScrollY) < 2) return;
     lastAutoScrollY = null;
+    historyAnchor = null;
     follow = nearBottom();
     latest.hidden = follow;
   }, { passive: true });
@@ -451,7 +459,13 @@
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
     update(messages, title, isDark) {
-      const oldFollow = follow;
+      const firstID = root.firstElementChild?.dataset.messageId;
+      const prepends = firstID && messages.findIndex(message => message.id === firstID) > 0;
+      if (prepends) {
+        const element = [...root.children].find(element => element.getBoundingClientRect().bottom > 0);
+        if (element) historyAnchor = { element, top: element.getBoundingClientRect().top };
+      }
+      const oldFollow = prepends ? false : follow;
       const themeChanged = dark !== isDark;
       dark = isDark;
       document.documentElement.classList.toggle("dark", dark);
@@ -464,6 +478,7 @@
         let row = rows.get(model.id);
         if (!row) {
           const element = node("article");
+          element.dataset.messageId = model.id;
           row = { element, model: null, user: node("div", "user"), author: node("div", "author"), activity: node("div", "activity"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
           row.visible = false;
           row.observer = new IntersectionObserver(entries => {

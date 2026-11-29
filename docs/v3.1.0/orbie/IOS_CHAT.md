@@ -23,6 +23,8 @@
 - `RichChatMessage` 放在 Networking；Common 保留同名类型别名。Mac 和 iOS 共用 `RichChatConversation`、缓存资源、Markdown/SVG/Mermaid 和 HTML 隔离运行时，仅 WKWebView 容器与外部链接调用按平台适配。窄屏调整字号、间距及按钮触控区域。
 - `SessionStateMessage.orbieChatVersion` 为可选能力；缺失时不发送新命令。`ManageOrbieChat` 通过既有加密命令连接进入 Host 的文件请求调度器，不占用键盘串行队列。
 - Host 复用 OrbieService、OrbiterService、AgentMessageStore 和 AgentMessagePresentation。每页最多三条消息，后台构造富文本数据，按完整 CommandResponse、WebSocket 封装、ChaChaPoly 和 Base64 后的帧大小限制在 Relay 的 1 MiB 内；单条正文预览上限 512 KiB，完整编码仍超限时保留消息及 Agent 入口并显示说明。前向分页从下一条开始，按实际可容纳的消息数返回，避免缩页后跳过记录。远端分页不改变 Mac 选中的历史页。
+- iOS 聊天内容区到顶后继续下拉，通过原生刷新控件加载更早一页；`Earlier` 按钮沿用同一路径。历史按消息 UUID 去重并接在当前内容上方，渲染器保留正在阅读的位置，包括图片延迟加载后的布局变化。没有更早消息时结束刷新；顶部导航栏原有的下拉退出交互保持不变。浏览历史期间继续轮询所选历史页，`Latest` 返回最新一页并清除累积范围。
+- 分页读取绑定独立请求版本；发送、控制操作开始时及会话／页面被替换后，旧读取的成功结果和错误均不再回写界面。发送失败保留原浏览范围，后续轮询使用当前版本，避免首次 `Earlier` 与发送乱序完成时退回旧页。
 - Orbiter 保留恢复前的聊天 ID，Host 对旧 ID 返回当前 ID 和历史映射；iOS 同步当前会话、草稿与未确认发送记录。立即恢复、延迟核验、页面关闭后重开均使用此映射，保留原消息 UUID 与发送绑定，不自动重发；Mac 继续使用现有 AgentID 与恢复流程。
 - iOS 草稿按配对 Host 与角色保存，超时保留原消息 ID 和会话身份，可手动核验/重试或保留草稿放弃重试。远端发送不消费 Mac 草稿。输入上限 32 KB，网络恢复不自动发送。
 - 新建/Fork Orbiter 使用共享 NewAgentTabPanel 和 Host 原有服务；可关联已存在的 Agent。回复可保存附件、复制、交给 Orbie、切换推荐 Orbiter 或打开推荐 workflow。问题/审批通过原 Agent 终端继续。
