@@ -4,6 +4,7 @@
     #else
         import UIKit
     #endif
+    import CtrlxNetworking
     import Dependencies
     import SwiftUI
     import WebKit
@@ -277,6 +278,15 @@
                 let key = payload.key, key.utf8.count <= 100, model.answer != nil,
                 model.references[index].previewKind == .html {
                 loadHTML(id: id, path: model.references[index].path, key: key)
+            } else if
+                payload.kind == "htmlResource", let index = payload.reference, model.references.indices.contains(index),
+                model.references[index].previewKind == .html, model.answer != nil,
+                let key = payload.key, key.utf8.count <= 100,
+                let target = payload.target, target.utf8.count <= 4_096,
+                let kind = payload.resourceType, let base = payload.base, base.utf8.count <= 4_096 {
+                let document = model.references[index].path
+                guard base == document || ((base as NSString).pathExtension.lowercased() == "css" && RepositoryFileLink.isValid(path: base)) else { return }
+                loadHTMLResource(id: id, reference: target, base: base, kind: kind, key: key)
             } else if payload.kind == "code", let index = payload.reference, index > 0, index <= 10_000 {
                 copyCode(id: id, index: index)
             } else if
@@ -384,6 +394,35 @@
             return text
         }
 
+        private func loadHTMLResource(id: UUID, reference: String, base: String, kind: String, key: String) {
+            guard resourceTasks[key] == nil else { return }
+            let token = generation
+            resourceTasks[key] = Task { [weak self] in
+                guard let self else { return }
+                var path = "", mime = "", base64 = "", failure = ""
+                do {
+                    path = try RichChatHTMLResource.path(for: reference, relativeTo: base, kind: kind)
+                    guard let htmlLoader else { throw CocoaError(.featureUnsupported) }
+                    let bytes = try await htmlLoader(id, path)
+                    mime = try RichChatHTMLResource.validate(bytes, path: path)
+                    base64 = bytes.base64EncodedString()
+                } catch is CancellationError { return }
+                catch { failure = error.localizedDescription }
+                guard generation == token, !Task.isCancelled, let webView else { return }
+                resourceTasks[key] = nil
+                do {
+                    _ = try await webView.callAsyncJavaScript(
+                        "window.orbieChat.htmlResource(key, base64, mime, path, error);",
+                        arguments: ["key": key, "base64": base64, "mime": mime, "path": path, "error": failure],
+                        in: nil, contentWorld: .page
+                    )
+                } catch {
+                    guard generation == token else { return }
+                    fail("The HTML preview could not load its resources. Your original reply is available below.")
+                }
+            }
+        }
+
         private func loadHTML(id: UUID, path: String, key: String) {
             guard resourceTasks[key] == nil else { return }
             let token = generation
@@ -415,6 +454,8 @@
             var reference: Int?
             var key: String?
             var height: Double?
+            var base: String?
+            var resourceType: String?
         }
 
         func webView(_: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

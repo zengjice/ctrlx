@@ -540,7 +540,7 @@
         private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
             guard let captured = snapshot, captured.messages.contains(where: { $0.id == id }) else { throw AgentWorkflowError("The source reply is no longer in this view.") }
             let ext = (path as NSString).pathExtension.lowercased()
-            guard html ? ["html", "htm"].contains(ext) : (TerminalArtifactPreview.isImage(path: path) || ext == "svg") else {
+            guard html ? (["html", "htm"].contains(ext) || RichChatHTMLResource.supports(path: path)) : (TerminalArtifactPreview.isImage(path: path) || ext == "svg") else {
                 throw AgentWorkflowError("This file type cannot be loaded in the conversation.")
             }
             return try await preview(id, path: path, captured: captured).load()

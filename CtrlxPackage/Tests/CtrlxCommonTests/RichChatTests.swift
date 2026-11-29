@@ -404,6 +404,209 @@
         }
 
         @Test
+        func HTMLFileLoadsRelativeStylesScriptsAndSharedImages() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID(), png = try smallPNG()
+            let document = #"""
+            <!doctype html><html lang="zh-CN"><head><link rel="stylesheet" href="styles/main.css"><script src="filters.js" defer></script></head>
+            <body><h1>Styled page</h1><button id="filter">All</button><img src="assets/图%20片.png"><img src="assets/%E5%9B%BE%20%E7%89%87.png"></body></html>
+            """#
+            let files: [String: Data] = [
+                "site/index.html": Data(document.utf8),
+                "site/styles/main.css": Data(#"@import "../base.css"; body { padding:12px; } h1 { background-image:url('../assets/图 片.png'); }"#.utf8),
+                "site/base.css": Data(":root { background:rgb(247,246,242); color:rgb(32,38,33); font-family:monospace; } h1 { color:rgb(12,34,56); }".utf8),
+                "site/filters.js": Data("document.addEventListener('DOMContentLoaded',()=>{window.localScriptRan=true;document.getElementById('filter').onclick=()=>document.getElementById('filter').textContent='Two colours';});".utf8),
+                "site/assets/图 片.png": png,
+            ]
+            var paths: [String] = []
+            renderer.htmlLoader = { requested, path in
+                #expect(requested == id)
+                paths.append(path)
+                return try #require(files[path])
+            }
+            let answer = "已做好网页：<repo:site/index.html>"
+            renderer.update(messages: [.init(id: id, text: "Local webpage", answer: answer)], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), observer = FrameObserver()
+            web.configuration.userContentController.add(observer, name: "chatTest")
+            web.configuration.userContentController.addUserScript(WKUserScript(source: "if(window.parent!==window)window.webkit.messageHandlers.chatTest.postMessage('frame');", injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            let window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview'")
+            let frame = try #require(observer.frame)
+            let result = try await web.callAsyncJavaScript("await Promise.all([...document.images].map(i=>i.decode()));document.getElementById('filter').click();return {script:window.localScriptRan,button:document.getElementById('filter').textContent,color:getComputedStyle(document.querySelector('h1')).color,padding:getComputedStyle(document.body).padding,image:document.images[0].naturalWidth,background:getComputedStyle(document.querySelector('h1')).backgroundImage.includes('data:image/png'),page:getComputedStyle(document.documentElement).backgroundColor,ink:getComputedStyle(document.body).color,font:getComputedStyle(document.body).fontFamily};", arguments: [:], in: frame, contentWorld: .page) as? [String: Any]
+            #expect(result?["script"] as? Bool == true && result?["button"] as? String == "Two colours")
+            #expect(result?["color"] as? String == "rgb(12, 34, 56)" && result?["padding"] as? String == "12px")
+            #expect(result?["image"] as? Int == 16 && result?["background"] as? Bool == true)
+            #expect(result?["page"] as? String == "rgb(247, 246, 242)" && result?["ink"] as? String == "rgb(32, 38, 33)")
+            #expect(result?["font"] as? String == "monospace")
+            #expect(paths.sorted() == files.keys.sorted())
+            #expect(try await bool(web, "document.querySelector('iframe').contentDocument===null && !window.localScriptRan && !document.body.textContent.includes('could not be loaded')"))
+            let blocked = try await web.callAsyncJavaScript("try {await fetch('https://example.com');return false;}catch{return true;}", arguments: [:], in: frame, contentWorld: .page)
+            #expect(blocked as? Bool == true)
+            _ = try await web.evaluateJavaScript("window.savedFrame=document.querySelector('iframe');void 0;")
+            renderer.update(messages: [.init(id: id, text: "Local webpage", answer: answer, activity: ["Refreshed"])], title: "Orbie", dark: true)
+            try await wait(web, "document.documentElement.classList.contains('dark')")
+            #expect(paths.count == files.count)
+            #expect(try await bool(web, "savedFrame===document.querySelector('iframe')"))
+        }
+
+        @Test
+        func HTMLResourcePathsAndTypesStayInsideTheWorkspace() throws {
+            #expect(try RichChatHTMLResource.path(for: "../assets/图%20片.png?rev=1", relativeTo: "site/styles/main.css", kind: "asset") == "site/assets/图 片.png")
+            #expect(try RichChatHTMLResource.path(for: "chart%5Cblue.svg", relativeTo: "site/index.html", kind: "asset") == "site/chart\\blue.svg")
+            #expect(throws: FileBrowserError.self) { try TerminalArtifactPreview.workspacePath(for: "chart%5Cblue.svg") }
+            for reference in ["../../secret.css", "/etc/style.css", "https://example.com/style.css", "//example.com/style.css", "file:///tmp/style.css"] {
+                #expect(throws: FileBrowserError.self) { try RichChatHTMLResource.path(for: reference, relativeTo: "site/index.html", kind: "style") }
+            }
+            #expect(throws: FileBrowserError.self) { try RichChatHTMLResource.path(for: "secret.json", relativeTo: "site/index.html", kind: "script") }
+            #expect(throws: FileBrowserError.self) { try RichChatHTMLResource.validate(Data([0xFF]), path: "style.css") }
+            #expect(throws: FileBrowserError.self) { try RichChatHTMLResource.validate(Data(repeating: 65, count: 512 * 1_024 + 1), path: "script.js") }
+        }
+
+        @Test
+        func HTMLResourceFailuresShowWarningsAndDoNotLeaveLoadingPlaceholders() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            var paths: [String] = []
+            renderer.htmlLoader = { _, path in
+                paths.append(path)
+                guard path == "site/index.html" else { throw FileBrowserError.message("Missing resource") }
+                return Data(#"<link rel="stylesheet" href="../../secret.css"><script src="https://example.com/app.js"></script><img src="missing.png"><p>Body stays readable</p>"#.utf8)
+            }
+            renderer.update(messages: [.init(id: UUID(), text: "Broken resources", answer: "<repo:site/index.html>")], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && document.body.textContent.includes('Some HTML resources could not be loaded')")
+            #expect(paths == ["site/index.html", "site/missing.png"])
+            #expect(try await bool(web, "!document.body.textContent.includes('Loading HTML preview')"))
+            #expect(renderer.error == nil)
+        }
+
+        @Test
+        func HTMLResourceBudgetsDeduplicateAliasesAndReportLimits() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.update(messages: [.init(id: UUID(), text: "Resources", answer: "Ready")], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "!!window.OrbieHTMLResources")
+            let result = try await web.callAsyncJavaScript(#"""
+            let count=0;
+            const source='<img src="./0.png"><img src="%30.png">'+Array.from({length:33},(_,i)=>`<img src="${i}.png">`).join('');
+            const prepared=await OrbieHTMLResources.prepare(source,'site/index.html',async target=>{count++;return {base64:'AAAA',mime:'image/png',path:target};});
+            let largeReads=0;
+            const large=await OrbieHTMLResources.prepare('<img src="a.png"><img src="b.png"><img src="c.png">','site/index.html',async target=>{largeReads++;return {base64:'A'.repeat(6*1024*1024),mime:'image/png',path:target};});
+            return {count,largeReads,limited:prepared.warnings.some(w=>w.includes('32 local resources')),bytes:large.warnings.some(w=>w.includes('8 MiB'))};
+            """#, arguments: [:], in: nil, contentWorld: .page) as? [String: Any]
+            #expect(result?["count"] as? Int == 32)
+            #expect(result?["largeReads"] as? Int == 2)
+            #expect(result?["limited"] as? Bool == true && result?["bytes"] as? Bool == true)
+        }
+
+        @Test(arguments: ["images", "CSS", "nestedCSS", "scripts", "CSSImages", "styleAttributes"])
+        func HTMLResourceExpansionCountsEveryCopy(kind: String) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.update(messages: [.init(id: UUID(), text: "Expansion", answer: "Ready")], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "!!window.OrbieHTMLResources")
+            let result = try await web.callAsyncJavaScript(#"""
+            const repeat=value=>Array(kind==='images'?16:32).fill(value).join('');
+            const leaf='p{color:blue}/*'+'蓝'.repeat(100*1024)+'*/';
+            const files={'shared.js':'/*'+'蓝'.repeat(100*1024)+'*/','shared.css':leaf,'branch.css':'@import "shared.css";@import "shared.css";','root.css':'@import "branch.css";@import "branch.css";'};
+            const sources={
+              images:repeat('<img src="shared.png">'),
+              CSS:'<style>'+repeat('@import "shared.css";')+'</style>',
+              nestedCSS:'<style>'+repeat('@import "root.css";')+'</style>',
+              scripts:repeat('<script src="shared.js"></script>'),
+              CSSImages:'<style>'+repeat('p{background:url(shared.png)}')+'</style>',
+              styleAttributes:repeat('<p style="background:url(shared.png)">Styled</p>'),
+            };
+            const source=sources[kind]+'<img src="after-budget.png"><p>After resources</p>';
+            const reads=[];
+            const prepared=await OrbieHTMLResources.prepare(source,'index.html',async target=>{
+              reads.push(target);
+              return {path:target,mime:target.endsWith('.png')?'image/png':'text/css',base64:target.endsWith('.png')?btoa('\0'.repeat(1024*1024)):btoa(unescape(encodeURIComponent(files[target])))};
+            });
+            return {bytes:new TextEncoder().encode(prepared.source).length,reads:reads.length,limited:prepared.warnings.some(w=>w.includes('8 MiB')),tail:prepared.source.includes('<p>After resources</p>')};
+            """#, arguments: ["kind": kind], in: nil, contentWorld: .page) as? [String: Any]
+            #expect(try #require(result?["bytes"] as? Int) <= 8 * 1_024 * 1_024)
+            #expect(result?["reads"] as? Int == (kind == "nestedCSS" ? 3 : 1))
+            #expect(result?["limited"] as? Bool == true && result?["tail"] as? Bool == true)
+        }
+
+        @Test(arguments: ["layer(theme)", "layer", "supports(display:grid)", "layer(theme) supports(display:grid) screen", "/* comment */ layer(theme)"])
+        func unsupportedCSSImportConditionsShowWarnings(condition: String) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            var paths: [String] = []
+            renderer.htmlLoader = { _, path in
+                paths.append(path)
+                if path == "site/index.html" {
+                    return Data("<style>@import 'unsupported.css' \(condition);@import 'screen.css' screen;@import 'print.css' print;</style><p>Media conditions</p>".utf8)
+                }
+                return Data("p{color:\(path == "site/screen.css" ? "rgb(12,34,56)" : "red")}".utf8)
+            }
+            renderer.update(messages: [.init(id: UUID(), text: "CSS conditions", answer: "<repo:site/index.html>")], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), observer = FrameObserver()
+            web.configuration.userContentController.add(observer, name: "chatTest")
+            web.configuration.userContentController.addUserScript(WKUserScript(source: "if(window.parent!==window)window.webkit.messageHandlers.chatTest.postMessage('frame');", injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            let window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview'")
+            let frame = try #require(observer.frame)
+            #expect(try await bool(web, "document.body.textContent.includes('CSS @import layer() and supports() conditions require the Browser')"))
+            let color = try await web.callAsyncJavaScript("return getComputedStyle(document.querySelector('p')).color;", arguments: [:], in: frame, contentWorld: .page)
+            #expect(color as? String == "rgb(12, 34, 56)")
+            #expect(paths == ["site/index.html", "site/screen.css", "site/print.css"])
+        }
+
+        @Test
+        func removedHTMLResourceCannotInstallAnOldDocument() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            var pending: CheckedContinuation<Data, Never>?
+            renderer.htmlLoader = { _, path in
+                if path == "site/index.html" {
+                    return Data(#"<link rel="stylesheet" href="style.css"><h1>Old document</h1>"#.utf8)
+                }
+                return await withCheckedContinuation { pending = $0 }
+            }
+            renderer.update(messages: [.init(id: id, text: "Old", answer: "<repo:site/index.html>")], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            for _ in 0..<100 where pending == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let continuation = try #require(pending)
+            renderer.update(messages: [.init(id: id, text: "New", answer: "Current reply")], title: "Orbie", dark: false)
+            try await wait(web, "document.body.textContent.includes('Current reply')")
+            continuation.resume(returning: Data("body { background:red; }".utf8))
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(try await bool(web, "!document.querySelector('iframe') && !document.body.textContent.includes('Old document') && !document.body.textContent.includes('Loading HTML preview')"))
+            #expect(renderer.error == nil)
+        }
+
+        @Test
         func HTMLFileFailuresAreLocalAndReadCountIsBounded() async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer()

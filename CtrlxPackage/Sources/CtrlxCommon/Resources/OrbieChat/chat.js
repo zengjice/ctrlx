@@ -3,7 +3,7 @@
   const root = document.getElementById("messages");
   const latest = document.getElementById("latest");
   const rows = /* @__PURE__ */ new Map(), images = /* @__PURE__ */ new Map(), waitingImages = new Map();
-  const htmlFiles = new Map();
+  const htmlFiles = new Map(), htmlResources = new Map();
   const imagePaths = new Map();
   let imageRequestsScheduled = false;
   let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null;
@@ -120,7 +120,7 @@
     } else card.append(pre);
     return { card, header, pre };
   }
-  function previewCard(source, language, row, kind, isDocument = false) {
+  function previewCard(source, language, row, kind, isDocument = false, renderSource = source) {
     const diagramIndex = kind === 'mermaid' ? row.diagramCount++ : 0;
     const { card, header, pre } = codeBlock(source, language, row);
     if (pre.parentElement !== card) {
@@ -174,7 +174,7 @@
       if (kind === "html") {
         widget = OrbieWidgets.createWidget({
           container: preview,
-          code: OrbieWidgets.prepareDocument(source, isDocument),
+          code: OrbieWidgets.prepareDocument(renderSource, isDocument),
           opaqueOrigin: true,
           csp: { cdnOrigins: [] },
           animate: false,
@@ -370,8 +370,9 @@
       } else {
         const key = String(++serial);
         preview = node('p', 'issue', 'Loading HTML preview…');
-        htmlFiles.set(key, { row, placeholder: preview });
-        row.cleanup.push(() => htmlFiles.delete(key));
+        const entry = { row, placeholder: preview, reference: index, cancelled: false };
+        htmlFiles.set(key, entry);
+        row.cleanup.push(() => { entry.cancelled = true; htmlFiles.delete(key); });
         fileRequests.push({ kind: 'html', messageID: row.model.id, reference: index, key });
       }
       anchor.after(preview);
@@ -522,11 +523,37 @@
     code(messageID, index) {
       return rows.get(messageID)?.codes[index - 1];
     },
-    html(key, source, error) {
+    async html(key, source, error) {
       const entry = htmlFiles.get(key);
       if (!entry || !entry.placeholder.isConnected) return;
+      if (error) {
+        htmlFiles.delete(key);
+        entry.placeholder.replaceWith(node('p', 'issue', error));
+        return;
+      }
+      const prepared = await OrbieHTMLResources.prepare(source, entry.row.model.references[entry.reference].path, (target, base, resourceType) => new Promise((resolve, reject) => {
+        if (entry.cancelled) { reject(new Error('HTML preview was removed.')); return; }
+        const resourceKey = String(++serial);
+        const payload = { kind: 'htmlResource', messageID: entry.row.model.id, reference: entry.reference, key: resourceKey, target, base, resourceType };
+        const encoder = new TextEncoder();
+        if (encoder.encode(target).length > 4096 || encoder.encode(base).length > 4096 || encoder.encode(JSON.stringify(payload)).length > 16384) {
+          reject(new Error('HTML resource address exceeds the preview limit.')); return;
+        }
+        htmlResources.set(resourceKey, { resolve, reject });
+        entry.row.cleanup.push(() => { htmlResources.delete(resourceKey); reject(new Error('HTML preview was removed.')); });
+        send(payload);
+      }));
+      if (entry.cancelled || !entry.placeholder.isConnected) return;
       htmlFiles.delete(key);
-      entry.placeholder.replaceWith(error ? node('p', 'issue', error) : previewCard(source, 'html', entry.row, 'html', true));
+      const card = previewCard(source, 'html', entry.row, 'html', true, prepared.source);
+      if (prepared.warnings.length) card.append(node('div', 'card-error', 'Some HTML resources could not be loaded:\n' + prepared.warnings.join('\n')));
+      entry.placeholder.replaceWith(card);
+    },
+    htmlResource(key, base64, mime, path, error) {
+      const pending = htmlResources.get(key);
+      htmlResources.delete(key);
+      if (error) pending?.reject(new Error(error));
+      else pending?.resolve({ base64, mime, path });
     },
     imagePath(key, path, error) {
       const resolve = imagePaths.get(key);

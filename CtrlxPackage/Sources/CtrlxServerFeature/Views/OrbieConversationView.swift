@@ -167,8 +167,8 @@ struct OrbieConversationView: View {
     }
 
     private func loadHTML(_ id: UUID, _ path: String) async throws -> Data {
-        guard ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) else {
-            throw AgentWorkflowError("Only HTML files inside this Agent’s workspace can be loaded.")
+        guard ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) || RichChatHTMLResource.supports(path: path) else {
+            throw AgentWorkflowError("Only supported HTML files and resources inside this Agent’s workspace can be loaded.")
         }
         return try await loadArtifact(id, path: path)
     }

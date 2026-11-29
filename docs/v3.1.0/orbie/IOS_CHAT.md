@@ -49,3 +49,7 @@
 `./scripts/unit-tests.sh -- --no-parallel --filter 'Orbie|Orbiter|RichChat|AgentMessage|AgentInteraction|AgentRoleRecovery|AgentWorkflowEndpoint|ViewerWorkspaceInput|TerminalArtifact|RepositoryFile|RelayPayloadLimits'`：203 项测试、26 个套件通过。日志：`.build-local/orbie-ios-repair-tests.log`。
 
 修复版 Mac Host（CtrlxServer Debug）与 iOS device SDK（Ctrlx Debug、generic/platform=iOS）均编译通过，CODE_SIGNING_ALLOWED=NO。日志分别为 `.build-local/orbie-ios-repair-mac-build.log` 和 `.build-local/orbie-ios-repair-device-build.log`。SwiftFormat lint、JS 语法、diff 和品牌/技术边界检查通过。未安装 App、提交或推送，未进行 iPhone 实机 UI 验收。
+
+## HTML 工作区资源补充（2026-11-29）
+
+聊天内的 HTML 文件预览现共用本地 CSS、经典 JavaScript 和图片的相对资源加载。每项依赖继续按原消息的 Host／Agent 来源校验，复用既有 Files 通道，不增加 Relay 命令，也不在 iPhone 本地解析 Host 文件。缺失或不支持的依赖显示局部原因；完整文档的作者样式不再被卡片默认排版覆盖。限额、源码入口及验证边界见 [混合渲染第 19 节](RICH_CONTENT_RENDERING.md#19-工作区-html-的相对资源2026-11-29)。

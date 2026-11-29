@@ -139,12 +139,12 @@ public struct TerminalArtifactPreview: Identifiable {
         return .init(path: path, paneID: link.paneID, hostID: link.hostID)
     }
 
-    public nonisolated static func workspacePath(for reference: String, documentPath: String = "") throws -> String {
+    public nonisolated static func workspacePath(for reference: String, documentPath: String = "", allowsBackslash: Bool = false) throws -> String {
         // Preserve existing escapes when a Markdown URL mixes Unicode and percent encoding.
         guard
             let encoded = reference.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed.union(CharacterSet(charactersIn: "%#"))),
             let url = URLComponents(string: encoded), url.scheme == nil, url.host == nil,
-            !url.path.isEmpty, !url.path.hasPrefix("/"), !url.path.contains("\\") else {
+            !url.path.isEmpty, !url.path.hasPrefix("/"), allowsBackslash || !url.path.contains("\\") else {
             throw FileBrowserError.message("Only files inside this workspace can be previewed.")
         }
         var parts = documentPath.split(separator: "/").dropLast().map(String.init)
