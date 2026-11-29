@@ -79,6 +79,9 @@ struct MacOrbitersView: View {
                         ForEach(service.agents.filter { query.isEmpty || "\($0.title) \($0.directory)".localizedStandardContains(query) }) { record in
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(record.title).font(.headline)
+                                if record.creation?.vocabularyTask != nil {
+                                    Text("Built-in · Vocabulary").font(.caption).foregroundStyle(.secondary)
+                                }
                                 Text(record.directory).font(.caption).lineLimit(1).truncationMode(.middle)
                                 Text(record.agentID.map { service.restoringAgents.contains($0) } == true ? "Restoring…" : service.currentInstance(record)?.readiness.rawValue ?? "Unavailable").font(.caption).foregroundStyle(.secondary)
                             }.tag(record.id)
@@ -239,6 +242,10 @@ struct MacOrbitersView: View {
     private func details(_ record: OrbiterRecord) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(record.title).font(.title2.bold())
+            if let task = record.creation?.vocabularyTask {
+                Text("Built-in vocabulary collection · v\(task.version)").font(.caption).foregroundStyle(.secondary)
+                Text("\(task.input.terms.count) explicit terms · \(task.input.projectDirectory ?? "Global vocabulary")").font(.caption).textSelection(.enabled)
+            }
             Text(record.directory).font(.caption).textSelection(.enabled)
             if record.legacyRunIDs?.isEmpty == false {
                 Text("Some older records remain in Workflows for review. Their messages and materials have not been deleted.").foregroundStyle(.secondary)

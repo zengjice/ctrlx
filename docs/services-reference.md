@@ -2421,6 +2421,25 @@ once before microphone startup and holds that snapshot through recognition and
 correction. No automatic terminal mining, unconditional alias replacement or
 cross-device vocabulary synchronization is implied.
 
+Delegated collection now has a built-in `VocabularyOrbiterTask` definition and
+three authenticated commands: `vocabulary preset`, `collect`, and `apply-result`.
+The Host prepares the fixed role instructions, structured input, private workspace
+and initial prompt, persisting the input, preset version and message UUID with
+the normal Orbiter creation record. Existing records omit this optional metadata.
+Each collection creates a fresh conversation; engine/Provider selection uses the
+normal enabled-Agent path. Lists identify it with `presetID: vocabulary`, and Mac
+Orbiters shows the built-in role and input scope.
+
+Collection retries reuse both UUIDs and unchanged arguments. An Agent that is
+still starting is returned with a null message; a subsequent explicit retry can
+submit when ready. A recorded message is never replayed. The initial preset
+message cannot be replaced with arbitrary text. After native success, the result
+reader accepts the fixed regular `COLLECTION.json` and a nonempty `RESULT.md`;
+it validates source, kind, project scope, original words and explicit aliases
+against the persisted request before invoking the existing atomic writer.
+Changed proposals, missing files, symlinks, oversized results and ordinary
+Orbiter messages cannot update through this specialized result path.
+
 Agent summaries distinguish runtime readiness, latest message status/issue and
 the most recent confirmed result, with source message IDs and truncation flags.
 Starting another message does not hide the previous result. Lists paginate with

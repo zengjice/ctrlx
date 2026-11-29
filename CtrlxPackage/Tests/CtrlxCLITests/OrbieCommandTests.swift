@@ -5,6 +5,25 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func builtInVocabularyCommandsKeepBothStableIDsAndRejectTargetOverrides() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(#"{"sourceID":"selection","terms":["Orbie"]}"#.utf8).write(to: file)
+        let request = UUID(), message = UUID()
+        let command = try #require(CtrlxCLI.parseAsRoot(["orbie", "vocabulary", "collect", "--request-id", request.uuidString, "--message-id", message.uuidString, "--plugin-id", "codex", "--file", file.path]) as? OrbieVocabularyCollectCommand)
+        let p = try command.parameters()
+        #expect(p["requestID"] == .string(request.uuidString) && p["messageID"] == .string(message.uuidString))
+        #expect(p["input"] == .object(["sourceID": .string("selection"), "terms": .array([.string("Orbie")])]))
+        let apply = try OrbieVocabularyApplyResultCommand.parse(["\(UUID())/\(UUID())", "--message-id", message.uuidString])
+        #expect(try apply.parameters()["messageID"] == .string(message.uuidString))
+        let preset = try #require(CtrlxCLI.parseAsRoot(["orbie", "vocabulary", "preset"]) as? OrbieVocabularyPresetCommand)
+        #expect(preset.method == "orbie.vocabulary.preset")
+        let overridden = try OrbieVocabularyPresetCommand.parse(["--pane", "%1"])
+        #expect(throws: ValidationError.self) { try overridden.run() }
+        #expect(throws: (any Error).self) { try OrbieVocabularyCollectCommand.parse(["--request-id", request.uuidString, "--plugin-id", "codex", "--file", file.path]) }
+    }
+
+    @Test
     func firstSendAllowsOnlyExplicitEmptyConversationAndAssociationStillRequiresNativeID() throws {
         let id = "\(UUID())/\(UUID())"
         let send = try OrbieAgentsSendCommand.parse([id, "--conversation-id", "", "--runtime-id", "runtime", "--message-id", UUID().uuidString, "--text", "First task"])

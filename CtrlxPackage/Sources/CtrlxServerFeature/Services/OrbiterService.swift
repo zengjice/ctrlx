@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import Foundation
 import Observation
@@ -156,10 +157,15 @@ final class OrbiterService {
     }
 
     @discardableResult
-    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil, reuseCreation: Bool = false) async throws -> String {
+    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil, reuseCreation: Bool = false, vocabularyTask: VocabularyOrbiterTask? = nil) async throws -> String {
         try await begin()
         defer { finishOperation() }
-        let draft = configuration ?? self.draft
+        var draft = configuration ?? self.draft
+        if let task = vocabularyTask {
+            guard !fork, requestedSource == nil, task.version == 1 else { throw AgentWorkflowError("Vocabulary collection requires a new preset conversation.") }
+            _ = try task.input.expectedCollection()
+            draft = OrbiterDraft(id: draft.id, title: VocabularyOrbiterTask.title, goal: VocabularyOrbiterTask.prompt, directory: await store.materialsDirectory(draft.id))
+        }
         try await reconcile(inspect: true)
         try draft.validate()
         guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
@@ -169,7 +175,7 @@ final class OrbiterService {
                 reuseCreation, let creation = existing.creation,
                 creation.pluginID == pluginID, creation.providerID == providerID,
                 creation.title == draft.title, creation.directory == draft.directory,
-                creation.initialInput == text, !fork else {
+                creation.initialInput == text, creation.vocabularyTask == vocabularyTask, !fork else {
                 throw AgentWorkflowError("This creation ID is already recorded. Check the existing Orbiter before retrying.")
             }
             return existing.id
@@ -189,7 +195,7 @@ final class OrbiterService {
         guard source == nil || (source?.pluginID == pluginID && source?.readiness == .ready && UUID(uuidString: source?.conversationID ?? "") != nil) else {
             throw AgentWorkflowError("Fork requires a ready, verified conversation with the same engine. Choose New Conversation to use another engine.")
         }
-        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text)
+        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text, vocabularyTask: vocabularyTask)
         var record = OrbiterRecord(creation: creation, sourceAgentID: source?.agentID, draft: text)
         record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
         updated.agents.append(record)
@@ -233,7 +239,9 @@ final class OrbiterService {
     }
 
     func send(_ id: String) async throws {
-        try await send(id, text: drafts[id] ?? "", messageID: UUID(), consumesDraft: true)
+        let record = record(forChatID: id)
+        let task = record?.messageIDs.isEmpty == true ? record?.creation?.vocabularyTask : nil
+        try await send(id, text: drafts[id] ?? "", messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
     func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false) async throws {
@@ -255,6 +263,11 @@ final class OrbiterService {
         }
         try await reconcile(inspect: true)
         guard var record = agents.first(where: { $0.id == id }) else { throw AgentWorkflowError("Orbiter not found.") }
+        if record.messageIDs.isEmpty, let task = record.creation?.vocabularyTask {
+            guard messageID == task.messageID, text == VocabularyOrbiterTask.prompt else {
+                throw AgentWorkflowError("This built-in task has a fixed initial message. Start a new collection for different words or instructions.")
+            }
+        }
         if let issue = availability(record) {
             throw AgentWorkflowError(issue)
         }
@@ -274,6 +287,19 @@ final class OrbiterService {
             drafts[id] = ""
         }
         try await reconcile(inspect: false)
+    }
+
+    func vocabularyResult(_ id: String, messageID: UUID) async throws -> VocabularyCollection {
+        try await begin()
+        defer { finishOperation() }
+        guard
+            let record = record(forChatID: id), let creation = record.creation,
+            creation.vocabularyTask?.messageID == messageID, record.messageIDs.contains(messageID),
+            let message = try await interaction.store.message(messageID),
+            message.status == .succeeded, message.nativeEvent != nil else {
+            throw AgentWorkflowError("Wait for this vocabulary preset's verified successful message before applying its result.")
+        }
+        return try await store.vocabularyProposal(creation)
     }
 
     func stopWaiting(_ message: AgentMessage) async throws {

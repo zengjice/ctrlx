@@ -31,6 +31,32 @@ final class OrbieManagementService {
     func handle(_ request: JSONRPCRequest, caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         switch request.method {
+        case "orbie.vocabulary.preset":
+            try OrbieAPIParameters.only(p, [])
+            return try ["id": .string(VocabularyOrbiterTask.presetID), "version": .int(1), "title": .string(VocabularyOrbiterTask.title), "instructions": .string(VocabularyOrbiterTask.instructions), "inputExample": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "explicit-selection-id", terms: ["Orbie", "欧比"], aliases: ["欧比": "Orbie"])), "outputs": .array([.string("COLLECTION.json"), .string("RESULT.md")])]
+        case "orbie.vocabulary.collect":
+            try OrbieAPIParameters.only(p, ["requestID", "messageID", "pluginID", "providerID", "input"])
+            guard let value = p["input"] else { throw VocabularyError("Expected explicit vocabulary input.") }
+            guard p["providerID"] == nil || p["providerID"]?.stringValue != nil else { throw AgentWorkflowError("Expected a Provider ID string.") }
+            let data = try JSONEncoder().encode(value)
+            guard data.count <= 32_000 else { throw VocabularyError("Vocabulary input exceeds 32 KB.") }
+            let input = try JSONDecoder().decode(VocabularyOrbiterInput.self, from: data)
+            let task = try VocabularyOrbiterTask(messageID: OrbieAPIParameters.uuid(p, "messageID"), input: input)
+            let draft = try OrbiterDraft(id: OrbieAPIParameters.uuid(p, "requestID"))
+            let id = try await orbiters.create(pluginID: OrbieAPIParameters.string(p, "pluginID"), providerID: p["providerID"]?.stringValue, configuration: draft, reuseCreation: true, vocabularyTask: task)
+            guard let record = orbiters.record(forChatID: id) else { throw AgentWorkflowError("Vocabulary Orbiter was not found after creation.") }
+            let previous = try await interaction.store.message(task.messageID)
+            if previous != nil || orbiters.availability(record) == nil {
+                let expected = previous?.instance ?? orbiters.currentInstance(record)
+                try await orbiters.send(id, text: VocabularyOrbiterTask.prompt, messageID: task.messageID, expected: expected)
+            }
+            let saved = try await interaction.store.message(task.messageID)
+            let issue = saved == nil ? orbiters.availability(record) : saved?.issue
+            return try ["id": .string(id), "presetID": .string(VocabularyOrbiterTask.presetID), "messageID": .string(task.messageID.uuidString), "message": saved.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null, "issue": issue.map(JSONValue.string) ?? .null]
+        case "orbie.vocabulary.applyResult":
+            try OrbieAPIParameters.only(p, ["id", "messageID"])
+            let proposal = try await orbiters.vocabularyResult(OrbieAPIParameters.string(p, "id"), messageID: OrbieAPIParameters.uuid(p, "messageID"))
+            return try ["vocabulary": OrbieAPIParameters.encode(await vocabulary.apply(proposal))]
         case "orbie.vocabulary.show":
             try OrbieAPIParameters.only(p, [])
             return try ["vocabulary": OrbieAPIParameters.encode(await vocabulary.read())]

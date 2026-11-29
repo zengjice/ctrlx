@@ -14,7 +14,64 @@ struct OrbieWorkflowsCommand: ParsableCommand {
 }
 
 struct OrbieVocabularyCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "vocabulary", abstract: "Explicitly collect personal words for subsequent recordings", subcommands: [OrbieVocabularyShowCommand.self, OrbieVocabularyApplyCommand.self, OrbieVocabularySnapshotCommand.self])
+    static let configuration = CommandConfiguration(commandName: "vocabulary", abstract: "Collect personal words through the built-in Vocabulary Orbiter", subcommands: [OrbieVocabularyPresetCommand.self, OrbieVocabularyCollectCommand.self, OrbieVocabularyApplyResultCommand.self, OrbieVocabularyShowCommand.self, OrbieVocabularyApplyCommand.self, OrbieVocabularySnapshotCommand.self])
+}
+
+struct OrbieVocabularyPresetCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "preset", abstract: "Inspect the built-in Vocabulary Orbiter and its input contract")
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.vocabulary.preset"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        [:]
+    }
+}
+
+struct OrbieVocabularyCollectCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "collect", abstract: "Create and start a built-in Vocabulary Orbiter; reuse both UUIDs to retry")
+    @Option(transform: parseOrbieUUID) var requestID: UUID
+    @Option(transform: parseOrbieUUID) var messageID: UUID
+    @Option var pluginID: String
+    @Option var providerID: String?
+    @Option(help: "Explicit terms, confirmed aliases and source JSON, at most 32 KB") var file: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.vocabulary.collect"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard !pluginID.isEmpty, providerID == nil || providerID?.isEmpty == false else { throw ValidationError("Choose an engine and optional Provider from orbie engines.") }
+        var result: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string(pluginID), "input": readVocabularyJSON(file)]
+        if let providerID {
+            result["providerID"] = .string(providerID)
+        }
+        return result
+    }
+}
+
+struct OrbieVocabularyApplyResultCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "apply-result", abstract: "Validate a preset Orbiter's verified result and update the vocabulary")
+    @Argument var id: String
+    @Option(transform: parseOrbieUUID) var messageID: UUID
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.vocabulary.applyResult"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id) else { throw ValidationError("Use the ID returned by vocabulary collect.") }
+        return ["id": .string(id), "messageID": .string(messageID.uuidString)]
+    }
+}
+
+private func readVocabularyJSON(_ file: String) throws -> JSONValue {
+    let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+    defer { try? handle.close() }
+    let data = try handle.read(upToCount: 32_001) ?? Data()
+    guard data.count <= 32_000 else { throw ValidationError("Vocabulary input exceeds 32 KB.") }
+    return try JSONDecoder().decode(JSONValue.self, from: data)
 }
 
 struct OrbieVocabularyShowCommand: OrbieRPCCommand {
@@ -38,11 +95,7 @@ struct OrbieVocabularyApplyCommand: OrbieRPCCommand {
     }
 
     func parameters() throws -> [String: JSONValue] {
-        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: 32_001) ?? Data()
-        guard data.count <= 32_000 else { throw ValidationError("Collection exceeds 32 KB.") }
-        return try ["collection": JSONDecoder().decode(JSONValue.self, from: data)]
+        try ["collection": readVocabularyJSON(file)]
     }
 }
 
