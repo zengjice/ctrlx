@@ -764,9 +764,9 @@ final public class MirrorWindowManager {
                 let binding = currentAgentBinding(forPane: id), CodexProcessSessionReader.supports(pluginID: binding.pluginID),
                 let conversation = pane.claudeSessionID else { continue }
             let context = AgentEventContext(binding: binding, conversationID: conversation)
-            let cancelled = await turns.cancelledQuestionIDs(binding.processID, binding.runtimeID, conversation, pending)
+            let resolved = await turns.resolvedQuestionIDs(binding.processID, binding.runtimeID, conversation, pending)
             guard !Task.isCancelled, context.matches(paneStates[id], runtimeID: agentIdentities.runtimeID) else { continue }
-            for question in cancelled where paneStates[id]?.agentSession?.pendingQuestionIDs?.contains(question) == true {
+            for question in resolved where paneStates[id]?.agentSession?.pendingQuestionIDs?.contains(question) == true {
                 paneStates[id]?.agentSession?.resolveQuestion(question)
                 changed = true
             }

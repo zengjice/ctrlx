@@ -1914,6 +1914,13 @@ The same reader recognizes the call's [native abort output](https://github.com/o
 (`aborted by user after …s`) when the user interrupts the turn from the question UI.
 A key press that only leaves the notes editor does not produce this evidence
 and does not dismiss the question.
+An unanswered Codex/Traex question also expires when its owning native turn
+completes, fails or aborts. The same verified reader associates the question's
+call ID with its preceding turn context and byte position; only a complete end
+record after that call clears it. This works when the question hook precedes the
+native call write and when a reader starts after the turn has ended. Earlier
+completions with a reused turn ID and other turns' completions leave it pending.
+An async tool's `accepted` acknowledgment does not mean the question was answered.
 Changing the native conversation clears its old questions; viewing a pane or a
 working update does not dismiss unanswered asynchronous questions.
 Neither question marks nor Agent bells claim that a Workflow has completed.

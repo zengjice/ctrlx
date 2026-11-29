@@ -17,17 +17,29 @@ actor CodexProcessSessionReader {
         let conversationID: String
     }
 
+    private struct QuestionCall {
+        var turnID: UUID?
+        let offset: off_t
+    }
+
+    private struct QuestionRecords {
+        var resolved: Set<String> = []
+        var calls: [String: QuestionCall] = [:]
+        var end: off_t
+    }
+
     private struct QuestionScan {
         let writer: Rollout
         var ids: Set<String> = []
-        var cancelled: Set<String> = []
+        var resolved: Set<String> = []
+        var calls: [String: QuestionCall] = [:]
         var offset: off_t = 0
         var modified = timespec()
     }
 
     private var questionScans: [QuestionKey: QuestionScan] = [:]
 
-    func cancelledQuestionIDs(processID: String, runtimeID: String, conversationID: String, questionIDs: [String]) -> [String] {
+    func resolvedQuestionIDs(processID: String, runtimeID: String, conversationID: String, questionIDs: [String]) -> [String] {
         let key = QuestionKey(processID: processID, runtimeID: runtimeID, conversationID: conversationID)
         let prefix = conversationID + ":"
         let ids = Set(questionIDs.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) })
@@ -50,31 +62,46 @@ actor CodexProcessSessionReader {
             (before.st_size == scan.offset && (before.st_mtimespec.tv_sec != scan.modified.tv_sec || before.st_mtimespec.tv_nsec != scan.modified.tv_nsec)) {
             scan = QuestionScan(writer: writer)
         }
-        let newIDs = ids.subtracting(scan.ids)
-        let existing = scanQuestionRecords(fd, from: scan.offset, to: before.st_size, ids: ids.subtracting(newIDs), stopAtCall: false)
-        let added = scanQuestionRecords(fd, from: 0, to: before.st_size, ids: newIDs, stopAtCall: true)
+        let changed = before.st_size != scan.offset || before.st_mtimespec.tv_sec != scan.modified.tv_sec || before.st_mtimespec.tv_nsec != scan.modified.tv_nsec
+        // A question hook can arrive before its native call has been flushed.
+        let unlocated = ids.subtracting(scan.calls.keys).subtracting(scan.resolved)
+        let newIDs = ids.subtracting(scan.ids).union(changed ? unlocated : [])
+        let existing = scanQuestionRecords(fd, from: scan.offset, to: before.st_size, ids: ids.subtracting(newIDs), locatingCalls: false, calls: scan.calls)
+        let added = scanQuestionRecords(fd, from: 0, to: before.st_size, ids: newIDs, locatingCalls: true)
+        guard let existing, let added else { return [] }
+        // Replays need the call's owning turn and position before checking for an end.
+        // An earlier completion can reuse the same native turn ID.
+        let ownedCalls = added.calls.filter { $0.value.turnID != nil }
+        let completed: QuestionRecords?
+        if let start = ownedCalls.values.map(\.offset).min() {
+            completed = scanQuestionRecords(fd, from: start, to: before.st_size, ids: Set(ownedCalls.keys), locatingCalls: false, calls: ownedCalls)
+        } else {
+            completed = .init(end: scan.offset)
+        }
         var after = stat()
         guard
             !Task.isCancelled, fstat(fd, &after) == 0, after.st_size == before.st_size,
             after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             activeRollout(pid: pid, conversationID: conversation) == writer, readHeader(writer) == header,
-            let existing, let added else { return [] }
+            let completed else { return [] }
         scan.ids = ids
-        scan.cancelled = scan.cancelled.intersection(ids).union(existing.ids).union(added.ids)
-        scan.offset = max(existing.end, added.end)
+        scan.resolved = scan.resolved.intersection(ids).union(existing.resolved).union(added.resolved).union(completed.resolved)
+        scan.calls = scan.calls.filter { ids.contains($0.key) }.merging(added.calls) { _, new in new }
+        scan.offset = max(existing.end, added.end, completed.end)
         scan.modified = before.st_mtimespec
         // Retain only small cursors, bounded even as processes and conversations close.
         if questionScans[key] == nil, questionScans.count >= 32 {
             questionScans.removeAll()
         }
         questionScans[key] = scan
-        return scan.cancelled.sorted().map { prefix + $0 }
+        return scan.resolved.sorted().map { prefix + $0 }
     }
 
-    private func scanQuestionRecords(_ fd: Int32, from start: off_t, to end: off_t, ids: Set<String>, stopAtCall: Bool) -> (ids: Set<String>, end: off_t)? {
-        guard !ids.isEmpty else { return ([], start) }
-        var remaining = ids, cancelled: Set<String> = []
+    private func scanQuestionRecords(_ fd: Int32, from start: off_t, to end: off_t, ids: Set<String>, locatingCalls: Bool, calls: [String: QuestionCall] = [:]) -> QuestionRecords? {
+        guard !ids.isEmpty else { return .init(end: start) }
+        var remaining = ids
+        var result = QuestionRecords(end: start)
         var chunkEnd = end
         var recordEnd: off_t?, completeEnd: off_t?
         let boundary = max(0, start - 1)
@@ -87,34 +114,62 @@ actor CodexProcessSessionReader {
                     completeEnd = newline + 1
                 }
                 defer { recordEnd = newline }
+                guard let recordEnd, newline + 1 < recordEnd else { continue }
+                let line: Data?
+                if recordEnd - newline - 1 > Self.completionLimit {
+                    line = readSplitRecord(fd, from: newline + 1, to: recordEnd)
+                } else {
+                    line = recordEnd <= chunkEnd ? bytes[(index + 1)..<Int(recordEnd - offset)] : readChunk(fd, from: newline + 1, to: recordEnd)
+                }
                 guard
-                    let recordEnd, newline + 1 < recordEnd,
-                    recordEnd - newline - 1 <= Self.completionLimit else { continue }
-                let line = recordEnd <= chunkEnd ? bytes[(index + 1)..<Int(recordEnd - offset)] : readChunk(fd, from: newline + 1, to: recordEnd)
-                guard
-                    let line,
-                    let record = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                    record["type"] as? String == "response_item",
-                    let payload = record["payload"] as? [String: Any],
-                    let id = payload["call_id"] as? String, remaining.contains(id),
-                    let type = payload["type"] as? String else { continue }
+                    let line, let record = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                    let payload = record["payload"] as? [String: Any] else { continue }
+                let recordType = record["type"] as? String
+                let type = payload["type"] as? String
+                let turn = (payload["turn_id"] as? String).flatMap(UUID.init(uuidString:))
+                if
+                    !locatingCalls, recordType == "event_msg", let turn,
+                    ["task_complete", "turn_complete", "turn_aborted"].contains(type ?? ""),
+                    payload["has_pending_work"] as? Bool != true {
+                    for (id, call) in calls where ids.contains(id) && call.turnID == turn && call.offset < newline + 1 {
+                        result.resolved.insert(id)
+                    }
+                }
+                if
+                    locatingCalls, let turn,
+                    recordType == "turn_context" || (recordType == "event_msg" && ["task_started", "turn_started"].contains(type ?? "")) {
+                    for id in result.calls.keys where result.calls[id]?.turnID == nil {
+                        result.calls[id]?.turnID = turn
+                        remaining.remove(id)
+                    }
+                    if remaining.isEmpty {
+                        result.end = completeEnd ?? start
+                        return result
+                    }
+                }
+                guard recordType == "response_item", let id = payload["call_id"] as? String, ids.contains(id) else { continue }
                 if type == "function_call_output", let output = payload["output"] as? String {
                     let output = output.trimmingCharacters(in: .whitespacesAndNewlines)
                     let message = "request_user_input was cancelled before receiving a response"
                     if output == message || output.wholeMatch(of: /aborted by user after [0-9]+\.[0-9]s/) != nil {
-                        cancelled.insert(id)
+                        result.resolved.insert(id)
+                        remaining.remove(id)
                     }
                 }
-                if stopAtCall, ["function_call", "function_call_output"].contains(type) {
-                    remaining.remove(id)
-                    if remaining.isEmpty {
-                        return (cancelled, completeEnd ?? start)
-                    }
+                if
+                    locatingCalls, type == "function_call", result.calls[id] == nil,
+                    ["request_user_input", "functions.request_user_input", "request_user_input_async", "functions.request_user_input_async", "AskUserQuestion"].contains(payload["name"] as? String ?? "") {
+                    result.calls[id] = .init(offset: newline + 1)
+                }
+                if locatingCalls, remaining.isEmpty {
+                    result.end = completeEnd ?? start
+                    return result
                 }
             }
             chunkEnd = offset
         }
-        return (cancelled, completeEnd ?? start)
+        result.end = completeEnd ?? start
+        return result
     }
 
     func sessionID(processID: String, runtimeID: String) -> String? {

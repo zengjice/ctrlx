@@ -11,19 +11,19 @@
     @MainActor
     @Suite
     struct AgentProcessReconciliationTests {
-        @Test("Cancelled questions reconcile without clearing another question or a replacement session", arguments: [false, true])
-        func reconcilesCancelledQuestion(replaced: Bool) async throws {
+        @Test("Resolved questions clear attention without clearing another question or a replacement session", arguments: [false, true], [false, true])
+        func reconcilesResolvedQuestion(replaced: Bool, allResolved: Bool) async throws {
             let conversation = UUID().uuidString, next = UUID().uuidString
             let process = PluginIngressPeer.Process(processID: 101, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
             let peer = try #require(PluginIngressPeer.capture(peerPID: 101, userID: 501, inspect: { _ in process }))
             let duringRead = LockIsolated<(@MainActor @Sendable () -> Void)?>(nil)
             try await withDependencies {
                 $0[AgentSessionIdentityClient.self].runtimeID = { _ in process.runtimeID }
-                $0[CodexTurnStateClient.self].cancelledQuestionIDs = { pid, runtime, session, pending in
+                $0[CodexTurnStateClient.self].resolvedQuestionIDs = { pid, runtime, session, pending in
                     #expect(pid == "101" && runtime == process.runtimeID && session == conversation)
                     #expect(pending == ["\(conversation):sync", "\(conversation):async"])
                     await duringRead.value?()
-                    return ["\(conversation):sync"]
+                    return allResolved ? pending : ["\(conversation):sync"]
                 }
             } operation: {
                 let manager = makeWindowManager()
@@ -45,8 +45,11 @@
                     }
                 }
                 #expect(await manager.reconcileResolvedQuestions() == !replaced)
-                #expect(manager.paneStates["%5"]?.agentSession?.pendingQuestionIDs == (replaced ? ["\(next):new"] : ["\(conversation):async"]))
-                #expect(manager.paneStates["%5"]?.agentSession?.state == .working)
+                let reconciled = try #require(manager.paneStates["%5"])
+                #expect(reconciled.agentSession?.pendingQuestionIDs == (replaced ? ["\(next):new"] : (allResolved ? nil : ["\(conversation):async"])))
+                #expect(reconciled.agentSession?.state == .working)
+                #expect(reconciled.displayedState == (!replaced && allResolved ? .working : .waiting))
+                #expect([reconciled].pendingSessionCount == (!replaced && allResolved ? 0 : 1))
             }
         }
 

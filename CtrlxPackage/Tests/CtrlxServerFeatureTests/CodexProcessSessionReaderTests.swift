@@ -38,18 +38,18 @@ struct CodexProcessSessionReaderTests {
         let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
         let reader = CodexProcessSessionReader()
         let ids = ["\(childID):sync", "\(childID):async"]
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
         // Editing/dismissing a notes field produces no abort output. Ordinary
         // tool output containing similar text must also leave questions open.
         try writer.write(contentsOf: record("function_call_output", id: "async", output: #"{"answers":{"q":"aborted by user after 12.3s"}}"#))
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
         // Both RespondToModel and turn interruption omit a PostToolUse hook.
         let cancelled = try record("function_call_output", id: "sync", output: message)
         try writer.write(contentsOf: cancelled.dropLast(8))
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
         try writer.write(contentsOf: cancelled.suffix(8))
         try writer.write(contentsOf: record("function_call_output", id: "other", output: String(repeating: "x", count: CodexProcessSessionReader.completionLimit * 2)))
-        let resolved = await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids)
+        let resolved = await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids)
         #expect(resolved == [ids[0]])
         var pane = PaneState(paneId: "%1", agentSession: .init(paneId: "%1", state: .idle))
         pane.agentSession?.recordQuestion(ids[0])
@@ -58,14 +58,81 @@ struct CodexProcessSessionReaderTests {
             pane.agentSession?.resolveQuestion(id)
         }
         #expect(pane.displayedState == .idle && [pane].pendingSessionCount == 0)
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids) == [ids[0]])
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: "reused", conversationID: childID, questionIDs: ids).isEmpty)
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: parentID, questionIDs: ids).isEmpty)
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids) == [ids[0]])
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: "reused", conversationID: childID, questionIDs: ids).isEmpty)
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: parentID, questionIDs: ids).isEmpty)
         let replay = CodexProcessSessionReader()
-        #expect(await replay.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids) == [ids[0]])
+        #expect(await replay.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids) == [ids[0]])
         try writer.write(contentsOf: record("function_call", id: "next"))
         try writer.write(contentsOf: record("function_call_output", id: "next", output: message))
-        #expect(await reader.cancelledQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: [ids[1], "\(childID):next"]) == ["\(childID):next"])
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: [ids[1], "\(childID):next"]) == ["\(childID):next"])
+    }
+
+    private static let contextBytes = 1_100_000
+
+    private func questionCall(_ id: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["type": "response_item", "payload": ["type": "function_call", "call_id": id, "name": "request_user_input_async", "arguments": "{}"]]) + Data([10])
+    }
+
+    private func queuedQuestion(_ id: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["type": "response_item", "payload": ["type": "function_call_output", "call_id": id, "output": #"{"accepted":true}"#]]) + Data([10])
+    }
+
+    @Test("An unanswered async question expires only when its own native turn ends", arguments: ["task_complete", "turn_complete", "turn_aborted", "failed"])
+    func completedQuestionTurn(outcome: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-question-finished-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("rollout-\(childID).jsonl")
+        let nextTurn = UUID().uuidString
+        try (header(childID) + Data([10]) + event("task_started", turn: childID) + questionCall("old") + queuedQuestion("old")).write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        let pid = String(getpid()), runtime = try #require(AgentSessionIdentityClient.processRuntimeID(String(getpid())))
+        let reader = CodexProcessSessionReader()
+        let oldID = "\(childID):old", currentID = "\(childID):current"
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: [oldID]).isEmpty)
+        // Other work and a completion from a different native turn do not expire it.
+        try writer.write(contentsOf: event("token_count", turn: childID) + event("task_complete", turn: nextTurn))
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: [oldID]).isEmpty)
+        try writer.write(contentsOf: JSONSerialization.data(withJSONObject: ["type": "event_msg", "payload": ["type": "task_complete", "turn_id": childID, "has_pending_work": true]]) + Data([10]))
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: [oldID]).isEmpty)
+        let completion = outcome == "failed" ? failedCompletion(error: #"{"message":"out of quota"}"#) : event(outcome, turn: childID)
+        try writer.write(contentsOf: completion.dropLast(8))
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: [oldID]).isEmpty)
+        try writer.write(contentsOf: completion.suffix(8))
+        try writer.write(contentsOf: event("task_started", turn: nextTurn) + questionCall("current") + queuedQuestion("current"))
+        let pending = [oldID, currentID]
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: pending) == [oldID])
+        let restarted = CodexProcessSessionReader()
+        #expect(await restarted.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: pending) == [oldID])
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: "reused", conversationID: childID, questionIDs: pending).isEmpty)
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: parentID, questionIDs: pending).isEmpty)
+    }
+
+    @Test("A completion preceding a question cannot expire it even with a reused turn ID", arguments: [false, true], [false, true])
+    func questionBeforeNativeCallIsWritten(pollBeforeCall: Bool, largeContext: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-question-reused-turn-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("rollout-\(childID).jsonl")
+        try (header(childID) + Data([10]) + event("task_started") + event("task_complete")).write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        let pid = String(getpid()), runtime = try #require(AgentSessionIdentityClient.processRuntimeID(String(getpid())))
+        let reader = CodexProcessSessionReader(), ids = ["\(childID):new"]
+        if pollBeforeCall {
+            for _ in 0..<2 {
+                #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
+            }
+        }
+        let context = largeContext ? try JSONSerialization.data(withJSONObject: ["type": "turn_context", "payload": ["turn_id": childID, "base_instructions": String(repeating: "x", count: Self.contextBytes)]]) + Data([10]) : event("task_started")
+        try writer.write(contentsOf: context + questionCall("new") + queuedQuestion("new"))
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids).isEmpty)
+        try writer.write(contentsOf: event("task_complete"))
+        #expect(await reader.resolvedQuestionIDs(processID: pid, runtimeID: runtime, conversationID: childID, questionIDs: ids) == ids)
     }
 
     private func header(_ id: String, source: String = "cli", type: String = "session_meta") -> Data {
