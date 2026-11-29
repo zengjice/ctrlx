@@ -10,6 +10,24 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct OrbieHotkeyTests {
+    @Test
+    func notificationSelectsTheRequestedChatIncludingRepeatedTaps() {
+        withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
+            let controller = OrbiePanelController(settings: AppSettings(), enabled: { true })
+            var presented = 0
+            controller.start { presented += 1 }
+            controller.showConversation("orbiter")
+            #expect(controller.selectedAgentID == "orbiter")
+            let first = controller.navigationID
+            controller.showConversation(nil)
+            #expect(controller.selectedAgentID == nil && controller.navigationID != first)
+            let second = controller.navigationID
+            controller.showConversation(nil)
+            #expect(controller.navigationID != second && presented == 3)
+            controller.stop()
+        }
+    }
+
     @Observable
     final class Enabled { var value = true }
     final private class Backend {

@@ -10,6 +10,7 @@
         let onOpenDashboard: () -> Void
         var onOpenAttention: () -> Void = { }
         var onOpenWorkflows: () -> Void = { }
+        var onOpenOrbie: (PairedHost) -> Void = { _ in }
 
         @Environment(SessionStore.self) private var sessionStore
         @Environment(IOSFileBrowserWorkspaceStore.self) private var fileWorkspaces
@@ -24,9 +25,6 @@
         @State private var creationError: String?
         @State private var sessionActionError: String?
         @State private var selectedHostForNewSession: PairedHost?
-        @State private var selectedOrbieHost: PairedHost?
-        @State private var orbieSessionDestination: SessionNavigation?
-        @State private var opensWorkflowsAfterOrbie = false
         @State private var closeConfirmation: TerminalCloseConfirmation<SessionNavigation>?
         @State private var closeError: String?
         @State private var isClosingSession = false
@@ -183,18 +181,6 @@
                     }
                 }
             }
-            .sheet(item: $selectedOrbieHost, onDismiss: {
-                if let destination = orbieSessionDestination {
-                    orbieSessionDestination = nil
-                    navigationPath.append(destination)
-                } else if opensWorkflowsAfterOrbie {
-                    opensWorkflowsAfterOrbie = false
-                    onOpenWorkflows()
-                }
-            }) { host in
-                IOSOrbieChatView(host: host, openSession: { orbieSessionDestination = $0 }, openWorkflows: { opensWorkflowsAfterOrbie = true })
-                    .preferredColorScheme(settings.appearanceMode.colorScheme)
-            }
         }
 
         // MARK: - Sessions List (Grouped by Host)
@@ -215,7 +201,7 @@
                             sessionCreation.cancel()
                             selectedHostForNewSession = host
                         },
-                        onOpenOrbie: { selectedOrbieHost = host },
+                        onOpenOrbie: { onOpenOrbie(host) },
                         isClosingSession: isClosingSession,
                         onClose: { sessionName in
                             requestCloseSession(SessionNavigation(sessionName: sessionName, hostId: host.id))

@@ -37,8 +37,10 @@ struct NotificationNavigationWaitingTests {
             #expect(service.pendingWorkflow?.target == target)
             #expect(service.pendingWorkflow?.pairID == "office")
             #expect(!service.pendingDashboard && service.pendingDeepLink == nil)
+            service.pendingDashboard = true
             service.handleNotificationTap(userInfo: ["eventType": "cli.notify", "pairId": "home"])
             #expect(service.pendingWorkflow == nil)
+            #expect(!service.pendingDashboard)
             #expect(service.pendingDeepLink?.hostId == "home")
         }
     #endif

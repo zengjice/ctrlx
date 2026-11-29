@@ -7,6 +7,19 @@
     /// to the existing discovery paths; a Viewer read must stay a read.
     @MainActor
     enum HostSessionStateSnapshot {
+        static func orbieChatTargets(orbie: OrbieRecord?, orbiters: [OrbiterRecord]) -> [OrbieChatTarget] {
+            var targets: [OrbieChatTarget] = []
+            if let agentID = orbie?.target?.agentID {
+                targets.append(.init(agentID: agentID, conversationID: OrbieChatWire.mainConversation))
+            }
+            for record in orbiters {
+                if let agentID = record.agentID, !targets.contains(where: { $0.agentID == agentID }) {
+                    targets.append(.init(agentID: agentID, conversationID: record.id))
+                }
+            }
+            return targets
+        }
+
         static func isAuthoritative(_ panes: [String: PaneState], tmux: TmuxService?) -> Bool {
             guard let tmux, tmux.hasAuthoritativePaneSnapshot, panes.count == tmux.panes.count else { return false }
             return tmux.panes.allSatisfy { pane in

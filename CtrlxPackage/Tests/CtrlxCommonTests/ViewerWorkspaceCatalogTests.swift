@@ -4,6 +4,31 @@ import Testing
 @testable import CtrlxCommon
 
 struct ViewerWorkspaceCatalogTests {
+    @Test("Chat routing requires the current Host's explicit role association", arguments: [false, true])
+    func notificationConversation(orbiter: Bool) throws {
+        let base = message()
+        let agent = AgentID(hostID: host, paneID: pane)
+        let conversation = orbiter ? "\(host.uuidString)/\(pane.uuidString)" : OrbieChatWire.mainConversation
+        let role = OrbieChatTarget(agentID: agent, conversationID: conversation)
+        func catalog(_ targets: [OrbieChatTarget]?, version: Int? = OrbieChatWire.version) throws -> ViewerWorkspaceCatalog {
+            try #require(ViewerWorkspaceCatalog(state: .init(
+                pairId: base.pairId,
+                paneStates: base.paneStates,
+                orbieChatVersion: version,
+                orbieChatTargets: targets,
+                workspaceIdentity: base.workspaceIdentity
+            )))
+        }
+        #expect(try catalog([role]).orbieConversation(agentID: agent, pairID: "pair") == conversation)
+        #expect(try catalog([role]).orbieConversation(agentID: agent, pairID: "other") == nil)
+        #expect(try catalog([role]).orbieConversation(agentID: .init(hostID: UUID(), paneID: pane), pairID: "pair") == nil)
+        #expect(try catalog([role]).orbieConversation(agentID: .init(hostID: host, paneID: UUID()), pairID: "pair") == nil)
+        #expect(try catalog([role, role]).orbieConversation(agentID: agent, pairID: "pair") == nil)
+        #expect(try catalog([.init(agentID: agent, conversationID: "other conversation")]).orbieConversation(agentID: agent, pairID: "pair") == nil)
+        #expect(try catalog(nil).orbieConversation(agentID: agent, pairID: "pair") == nil)
+        #expect(try catalog([role], version: nil).orbieConversation(agentID: agent, pairID: "pair") == nil)
+    }
+
     @MainActor
     @Test("Identical and unusable snapshots still signal freshness; disconnect invalidates it")
     func snapshotFreshness() throws {

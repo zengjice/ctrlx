@@ -338,6 +338,11 @@
         @State private var showingAttention = false
         @State private var workflowNavigation = AgentWorkflowNavigation()
         @State private var workflowDestination: SessionNavigation?
+        @State private var orbieChat: OrbieChatNavigation?
+        @State private var pendingOrbieChat: OrbieChatNavigation?
+        @State private var notificationSheetIsDismissing = false
+        @State private var orbieSessionDestination: SessionNavigation?
+        @State private var opensWorkflowsAfterOrbie = false
 
         @State private var pushService = PushNotificationService.shared
 
@@ -365,8 +370,39 @@
                         pushService.pendingWorkflow = nil
                         _ = pushService.consumePendingDeepLink()
                         workflowNavigation.isPresented = true
+                    },
+                    onOpenOrbie: { host in
+                        pushService.pendingWorkflow = nil
+                        _ = pushService.consumePendingDeepLink()
+                        orbieChat = .init(pairID: host.id)
                     }
                 )
+            }
+            .sheet(item: $orbieChat, onDismiss: {
+                if let destination = orbieSessionDestination {
+                    orbieSessionDestination = nil
+                    sessionsNavigationPath = NavigationPath([destination])
+                } else if opensWorkflowsAfterOrbie {
+                    opensWorkflowsAfterOrbie = false
+                    workflowNavigation.isPresented = true
+                }
+                if pushService.pendingDashboard {
+                    openDashboardNotification()
+                }
+                openWorkflowNotification()
+                completeNotificationSheetDismissal()
+            }) { destination in
+                if let host = settings.pairedHosts.first(where: { $0.id == destination.pairID }) {
+                    IOSOrbieChatView(
+                        host: host,
+                        initialConversation: destination.conversationID,
+                        expectedHostID: destination.hostID,
+                        openSession: { orbieSessionDestination = $0 },
+                        openWorkflows: { opensWorkflowsAfterOrbie = true }
+                    )
+                    .id(destination.id)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
             }
             .alert("Cannot Open Tab", isPresented: .init(get: { notificationNavigationIssue != nil }, set: {
                 if !$0 {
@@ -394,6 +430,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                completeNotificationSheetDismissal()
             }) {
                 NavigationStack {
                     SettingsView(onDone: { showingSettings = false })
@@ -411,6 +448,7 @@
                     sessionsNavigationPath.append(destination)
                 }
                 openWorkflowNotification()
+                completeNotificationSheetDismissal()
             }) {
                 IOSDashboardView { host, session in
                     dashboardDestination = SessionNavigation(sessionName: session, hostId: host)
@@ -422,6 +460,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                completeNotificationSheetDismissal()
             }) {
                 IOSPendingAttentionView(open: openAttentionItem)
                     .presentationDetents([.medium, .large])
@@ -436,6 +475,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                completeNotificationSheetDismissal()
             }) {
                 IOSWorkflowsView(openSession: { workflowDestination = $0 }, navigation: workflowNavigation)
                     .presentationDetents([.large])
@@ -467,9 +507,17 @@
 
         private func openWorkflowNotification() {
             guard let pending = pushService.pendingWorkflow else { return }
+            notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
+            pendingOrbieChat = nil
+            orbieSessionDestination = nil
+            opensWorkflowsAfterOrbie = false
             _ = pushService.consumePendingDeepLink()
             workflowDestination = nil
             dashboardDestination = nil
+            if orbieChat != nil {
+                orbieChat = nil
+                return
+            }
             if showingSettings {
                 showingSettings = false
                 return
@@ -491,7 +539,15 @@
         }
 
         private func openDashboardNotification() {
+            notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
+            pendingOrbieChat = nil
+            orbieSessionDestination = nil
+            opensWorkflowsAfterOrbie = false
             _ = pushService.consumePendingDeepLink()
+            if orbieChat != nil {
+                orbieChat = nil
+                return
+            }
             if showingAttention {
                 showingAttention = false
                 return
@@ -533,6 +589,11 @@
 
         /// Open the exact Host pane once its session metadata is available.
         private func handleDeepLink(_ deepLink: PushNotificationService.DeepLinkInfo) async {
+            pendingOrbieChat = nil
+            notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
+            orbieSessionDestination = nil
+            opensWorkflowsAfterOrbie = false
+            orbieChat = nil
             dashboardDestination = nil
             workflowDestination = nil
             showingSettings = false
@@ -562,7 +623,17 @@
             _ = pushService.consumePendingDeepLink()
             switch result {
             case let .success(destination):
-                sessionsNavigationPath = NavigationPath([destination])
+                if let conversationID = destination.orbieConversationID {
+                    sessionsNavigationPath = NavigationPath()
+                    let chat = OrbieChatNavigation(pairID: destination.hostId, conversationID: conversationID, hostID: deepLink.agentID?.hostID)
+                    if notificationSheetIsDismissing {
+                        pendingOrbieChat = chat
+                    } else {
+                        orbieChat = chat
+                    }
+                } else {
+                    sessionsNavigationPath = NavigationPath([destination])
+                }
             case let .failure(issue):
                 Logger(label: "com.jicezeng.ctrlx.notificationnavigation").warning("Notification navigation failed", metadata: [
                     "reason": "\(issue.rawValue)", "pairId": "\(deepLink.hostId)",
@@ -574,6 +645,18 @@
                 ])
                 sessionsNavigationPath = NavigationPath()
                 notificationNavigationIssue = issue.message
+            }
+        }
+
+        private var hasPresentedNotificationSheet: Bool {
+            orbieChat != nil || showingSettings || showingDashboard || showingAttention || workflowNavigation.isPresented
+        }
+
+        private func completeNotificationSheetDismissal() {
+            notificationSheetIsDismissing = false
+            if let pendingOrbieChat {
+                self.pendingOrbieChat = nil
+                orbieChat = pendingOrbieChat
             }
         }
 

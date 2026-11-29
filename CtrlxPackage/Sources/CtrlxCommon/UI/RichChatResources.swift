@@ -18,7 +18,8 @@
             }
             let scripts = try [
                 ("ArtifactPreview", "marked.umd.js"), ("ArtifactPreview", "purify.min.js"),
-                ("ArtifactPreview", "svg.js"), ("OrbieChat", "vendor.js"), ("OrbieChat", "chat.js"),
+                ("ArtifactPreview", "svg.js"), ("OrbieChat", "vendor.js"),
+                ("OrbieChat", "html-resources.js"), ("OrbieChat", "chat.js"),
             ].map { try resource($0.1, in: $0.0) }
             let css = try ["markdown.css", "highlight.css", "chat.css"].map { try resource($0, in: "OrbieChat") }.joined(separator: "\n")
                 + "\n@media(prefers-color-scheme:dark){" + resource("highlight-dark.css", in: "OrbieChat") + "}"

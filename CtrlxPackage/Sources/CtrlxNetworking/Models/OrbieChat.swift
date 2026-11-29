@@ -10,6 +10,16 @@ public enum OrbieChatWire {
     public static let mainConversation = "orbie"
 }
 
+public struct OrbieChatTarget: Codable, Equatable, Sendable {
+    public let agentID: AgentID
+    public let conversationID: String
+
+    public init(agentID: AgentID, conversationID: String) {
+        self.agentID = agentID
+        self.conversationID = conversationID
+    }
+}
+
 public struct ManageOrbieChat: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
 

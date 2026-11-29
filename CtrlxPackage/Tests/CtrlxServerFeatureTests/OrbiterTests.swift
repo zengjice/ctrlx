@@ -5,6 +5,28 @@ import Testing
 
 @MainActor
 struct OrbiterTests {
+    @Test
+    func notificationAssociationsLoadBeforeOpeningChatWithoutInspectingAgents() async throws {
+        let f = try await AgentInteractionTestSupport()
+        let store = OrbiterStore(paths: f.paths, hostID: f.hostID)
+        let record = OrbiterRecord(agentID: .init(hostID: f.hostID, paneID: UUID()), draft: "Keep saved draft")
+        try await store.save(.init(hostID: f.hostID, agents: [record]))
+        let scans = f.scanCount
+        let service = OrbiterService(
+            store: store,
+            interaction: f.interaction,
+            enabled: { true },
+            forkSource: { throw CancellationError() },
+            launch: { _ in throw CancellationError() },
+            locateCreation: { _ in nil }
+        )
+        await service.loadAssociations()
+        #expect(service.agents == [record] && service.drafts[record.id] == "Keep saved draft")
+        #expect(f.scanCount == scans && f.launches.isEmpty && f.writes.isEmpty)
+        #expect(HostSessionStateSnapshot.orbieChatTargets(orbie: nil, orbiters: service.agents).first?.conversationID == record.id)
+        try await f.cleanup()
+    }
+
     @Test(arguments: [false, true])
     func creationWaitsForBackgroundScanWithoutDisablingActions(cancel: Bool) async throws {
         let f = try await AgentInteractionTestSupport()

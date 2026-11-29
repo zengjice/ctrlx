@@ -4,6 +4,7 @@
     #else
         import UIKit
     #endif
+    import CtrlxNetworking
     import Dependencies
     import SwiftUI
     import WebKit
@@ -17,6 +18,7 @@
         let imageLoader: (UUID, String) async throws -> Data
         let htmlLoader: (UUID, String) async throws -> Data
         let onHeight: (CGFloat) -> Void
+        let onLoadEarlier: (@MainActor () async -> Void)?
         @Environment(\.colorScheme) private var colorScheme
         @State private var renderer = RichChatRenderer()
 
@@ -26,7 +28,8 @@
             onReference: @escaping (UUID, String) -> Void,
             imageLoader: @escaping (UUID, String) async throws -> Data,
             htmlLoader: @escaping (UUID, String) async throws -> Data,
-            onHeight: @escaping (CGFloat) -> Void = { _ in }
+            onHeight: @escaping (CGFloat) -> Void = { _ in },
+            onLoadEarlier: (@MainActor () async -> Void)? = nil
         ) {
             self.messages = messages
             self.title = title
@@ -35,6 +38,7 @@
             self.imageLoader = imageLoader
             self.htmlLoader = htmlLoader
             self.onHeight = onHeight
+            self.onLoadEarlier = onLoadEarlier
         }
 
         public var body: some View {
@@ -58,6 +62,9 @@
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        #if os(iOS)
+                        .refreshable { await onLoadEarlier?() }
+                        #endif
                     }.padding()
                 } else if let webView = renderer.webView {
                     VStack(spacing: 0) {
@@ -65,7 +72,7 @@
                             Spacer()
                             Button("Original Replies") { renderer.showOriginal() }.font(.caption).buttonStyle(.borderless)
                         }.padding(.horizontal, 12)
-                        RichChatWebView(webView: webView)
+                        RichChatWebView(webView: webView, onLoadEarlier: onLoadEarlier)
                             .overlay {
                                 if !renderer.ready {
                                     ProgressView("Preparing replies…").controlSize(.small)
@@ -277,6 +284,15 @@
                 let key = payload.key, key.utf8.count <= 100, model.answer != nil,
                 model.references[index].previewKind == .html {
                 loadHTML(id: id, path: model.references[index].path, key: key)
+            } else if
+                payload.kind == "htmlResource", let index = payload.reference, model.references.indices.contains(index),
+                model.references[index].previewKind == .html, model.answer != nil,
+                let key = payload.key, key.utf8.count <= 100,
+                let target = payload.target, target.utf8.count <= 4_096,
+                let kind = payload.resourceType, let base = payload.base, base.utf8.count <= 4_096 {
+                let document = model.references[index].path
+                guard base == document || ((base as NSString).pathExtension.lowercased() == "css" && RepositoryFileLink.isValid(path: base)) else { return }
+                loadHTMLResource(id: id, reference: target, base: base, kind: kind, key: key)
             } else if payload.kind == "code", let index = payload.reference, index > 0, index <= 10_000 {
                 copyCode(id: id, index: index)
             } else if
@@ -384,6 +400,35 @@
             return text
         }
 
+        private func loadHTMLResource(id: UUID, reference: String, base: String, kind: String, key: String) {
+            guard resourceTasks[key] == nil else { return }
+            let token = generation
+            resourceTasks[key] = Task { [weak self] in
+                guard let self else { return }
+                var path = "", mime = "", base64 = "", failure = ""
+                do {
+                    path = try RichChatHTMLResource.path(for: reference, relativeTo: base, kind: kind)
+                    guard let htmlLoader else { throw CocoaError(.featureUnsupported) }
+                    let bytes = try await htmlLoader(id, path)
+                    mime = try RichChatHTMLResource.validate(bytes, path: path)
+                    base64 = bytes.base64EncodedString()
+                } catch is CancellationError { return }
+                catch { failure = error.localizedDescription }
+                guard generation == token, !Task.isCancelled, let webView else { return }
+                resourceTasks[key] = nil
+                do {
+                    _ = try await webView.callAsyncJavaScript(
+                        "window.orbieChat.htmlResource(key, base64, mime, path, error);",
+                        arguments: ["key": key, "base64": base64, "mime": mime, "path": path, "error": failure],
+                        in: nil, contentWorld: .page
+                    )
+                } catch {
+                    guard generation == token else { return }
+                    fail("The HTML preview could not load its resources. Your original reply is available below.")
+                }
+            }
+        }
+
         private func loadHTML(id: UUID, path: String, key: String) {
             guard resourceTasks[key] == nil else { return }
             let token = generation
@@ -415,6 +460,8 @@
             var reference: Int?
             var key: String?
             var height: Double?
+            var base: String?
+            var resourceType: String?
         }
 
         func webView(_: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -434,6 +481,7 @@
     #if os(macOS)
         private struct RichChatWebView: NSViewRepresentable {
             let webView: WKWebView
+            let onLoadEarlier: (@MainActor () async -> Void)?
             func makeNSView(context: Context) -> WKWebView {
                 webView
             }
@@ -443,11 +491,57 @@
     #else
         private struct RichChatWebView: UIViewRepresentable {
             let webView: WKWebView
-            func makeUIView(context: Context) -> WKWebView {
-                webView
+            let onLoadEarlier: (@MainActor () async -> Void)?
+
+            func makeCoordinator() -> Coordinator {
+                Coordinator()
             }
 
-            func updateUIView(_: WKWebView, context: Context) { }
+            func makeUIView(context: Context) -> WKWebView {
+                context.coordinator.configure(webView, onLoadEarlier: onLoadEarlier)
+                return webView
+            }
+
+            func updateUIView(_ view: WKWebView, context: Context) {
+                context.coordinator.configure(view, onLoadEarlier: onLoadEarlier)
+            }
+
+            static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+                coordinator.task?.cancel()
+                view.scrollView.refreshControl = nil
+            }
+
+            @MainActor
+            final class Coordinator: NSObject {
+                private var onLoadEarlier: (@MainActor () async -> Void)?
+                private let refreshControl = UIRefreshControl()
+                var task: Task<Void, Never>?
+
+                override init() {
+                    super.init()
+                    refreshControl.accessibilityLabel = "Load earlier messages"
+                    refreshControl.addTarget(self, action: #selector(loadEarlier), for: .valueChanged)
+                }
+
+                func configure(_ view: WKWebView, onLoadEarlier: (@MainActor () async -> Void)?) {
+                    self.onLoadEarlier = onLoadEarlier
+                    // A refresh control lets the content scroll view own pulls at its top edge.
+                    // The sheet's navigation bar keeps its existing dismissal gesture.
+                    view.scrollView.refreshControl = onLoadEarlier == nil ? nil : refreshControl
+                    view.scrollView.alwaysBounceVertical = onLoadEarlier != nil
+                }
+
+                @objc
+                private func loadEarlier() {
+                    guard task == nil else { return }
+                    task = Task { [weak self] in
+                        guard let self else { return }
+                        await onLoadEarlier?()
+                        refreshControl.endRefreshing()
+                        task = nil
+                    }
+                }
+            }
         }
     #endif
 #endif

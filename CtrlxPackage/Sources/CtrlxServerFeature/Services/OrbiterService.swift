@@ -52,6 +52,20 @@ final class OrbiterService {
         index?.agents ?? []
     }
 
+    func loadAssociations() async {
+        do { try await loadIndex() }
+        catch { issue = error.localizedDescription }
+    }
+
+    private func loadIndex() async throws {
+        guard index == nil else { return }
+        let saved = try await store.load()
+        guard index == nil else { return }
+        index = saved
+        draft = saved.draft
+        drafts = Dictionary(uniqueKeysWithValues: saved.agents.map { ($0.id, $0.draft) })
+    }
+
     func record(forChatID id: String) -> OrbiterRecord? {
         agents.first { $0.id == id } ?? agents.first { $0.previousChatIDs?.contains(id) == true }
     }
@@ -312,11 +326,7 @@ final class OrbiterService {
     }
 
     private func reconcile(inspect: Bool) async throws {
-        if index == nil {
-            index = try await store.load()
-            draft = index?.draft ?? .init()
-            drafts = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0.draft) })
-        }
+        try await loadIndex()
         guard var updated = index else { return }
         var restoredAgents: [(AgentID, OrbiterRecord)] = []
         var refreshedOccupancy: [AgentID: String] = [:]

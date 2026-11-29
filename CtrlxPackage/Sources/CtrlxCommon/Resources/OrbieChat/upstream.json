@@ -29,7 +29,7 @@
       "license": "MIT"
     }
   ],
-  "bundle_sha256": "6c275830653fe543367177b38b96e464adb624271e65a51c4631040df614d1af",
-  "document_adapter_sha256": "aed275763049c6f9f885b90b259b22d8903b30fc40f6744798879c848647a743",
+  "bundle_sha256": "03a0a3c56db282427ebd8adf0bb8628f73d9e35db47badb25631fbc77cb96276",
+  "document_adapter_sha256": "81c15854f6ecad3c87b6f20d31114f82304034a9d65415cff33eaa9d0fb8c6e4",
   "build": "bash scripts/build-orbie-chat-assets.sh"
 }

@@ -27,6 +27,14 @@ export function createDocumentRenderer(options, fragment, { parseMarkup, syncAtt
 
   const render = async () => {
     const parsed = new DOMParser().parseFromString(source.slice(documentPrefix.length), 'text/html');
+    if (parsed.querySelector('style,link[rel~="stylesheet"]')) {
+      // A styled document owns its cascade; fragment typography would override inherited page styles.
+      const base = doc.getElementById('gf-base');
+      if (base?.sheet) {
+        base.textContent = [...base.sheet.cssRules].filter(rule => rule.selectorText === ':root' || rule.conditionText === '(prefers-reduced-motion: reduce)').map(rule => rule.cssText).join('\n') + '\nhtml{overflow-y:hidden}';
+      }
+      doc.documentElement.style.removeProperty('background');
+    }
     const theme = doc.documentElement.dataset.theme, styles = doc.documentElement.style.cssText;
     for (const [live, next] of [[doc.documentElement, parsed.documentElement], [doc.head, parsed.head], [doc.body, parsed.body]]) {
       syncAttributes(live, next);

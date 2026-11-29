@@ -210,6 +210,7 @@
             }
             pendingWorkflow = nil
             guard let hostId = userInfo["pairId"] as? String else { return }
+            pendingDashboard = false
             pendingDeepLink = DeepLinkInfo(paneId: userInfo["paneId"] as? String ?? "", agentID: AgentID(notificationUserInfo: userInfo), hostId: hostId)
         }
 
