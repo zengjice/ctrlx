@@ -681,6 +681,18 @@ terminal output or scans files. Live recognition, the accurate second pass and
 correction use the same per-recording vocabulary; switching sessions cannot carry
 old project terms into a new recording.
 
+Mac also reads explicitly collected personal words from
+`~/.ctrlx/agents/main/vocabulary.json` asynchronously before recording starts.
+The verified Orbie `vocabulary apply` command validates and atomically merges
+proposals, preserving original spellings, sources and optional absolute project
+scope. The shared reader prioritizes matching project words, then global words
+and built-ins, with at most 100 canonical terms. Alias hints enter correction
+context; they never trigger literal search-and-replace. Updates affect the next
+recording, and an unreadable file reports an error before microphone startup.
+`orbie vocabulary snapshot --directory /project` inspects the same selection
+logic. Host personal words are not yet synchronized to Viewers; general voice
+correction and recognizer selection otherwise keep their existing behavior.
+
 Correction explicitly covers Chinese/English code-switching: for example, in a
 branch-merge request, `将本地妹分支合入` can become `将本地 main 分支合入` when
 pronunciation and sentence meaning agree. Vocabulary is evidence, not a replacement

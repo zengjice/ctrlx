@@ -244,7 +244,7 @@ final class OrbiterService {
                 throw AgentWorkflowError("This send request belongs to another message or conversation.")
             }
             if let expected {
-                guard saved.instance.matchesConversation(expected), saved.instance.workingDirectory == expected.workingDirectory else {
+                guard saved.instance.matchesConversation(expected) || saved.instance.matchesBinding(expected), saved.instance.workingDirectory == expected.workingDirectory else {
                     throw AgentWorkflowError("This send request belongs to another conversation.")
                 }
             }
@@ -262,7 +262,7 @@ final class OrbiterService {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard consumesDraft || text.utf8.count <= OrbieChatWire.maximumInputBytes else { throw AgentWorkflowError("Enter a message no larger than 32 KB.") }
         if let expected {
-            guard current.matchesConversation(expected), current.workingDirectory == expected.workingDirectory else {
+            guard current.matchesConversation(expected) || current.matchesBinding(expected), current.workingDirectory == expected.workingDirectory else {
                 throw AgentWorkflowError("The Orbiter conversation changed. Refresh before sending.")
             }
         }

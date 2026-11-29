@@ -2402,6 +2402,25 @@ UI drafts. Stop waiting does not interrupt the native Agent. Fork still requires
 an idle verified source and remains a UI operation; an answering Orbie cannot
 fork itself.
 
+For a ready new Codex Orbiter whose native conversation ID is still empty, the
+first tracked send accepts that explicitly observed empty ID plus its exact
+runtime ID. Final pane/process/input inspection remains mandatory, and only the
+authenticated native submission receipt binds the new conversation. This does
+not permit empty identities for association, Fork or the calling Orbie. A retry
+with the original message ID reads the saved delivery even after native binding;
+it does not submit again.
+
+Authenticated `orbie.vocabulary.show/apply/snapshot` commands support the manual
+vocabulary pilot. A shared actor serializes bounded file reads and atomic merges
+in `~/.ctrlx/agents/main/vocabulary.json` (redirected under `--ctrlx-state-root`
+for isolated acceptance). Collection provenance, original spellings and optional
+absolute project scopes are retained; conflicting aliases and invalid or
+oversized files fail explicitly. Voice input and recording replay use the same
+shared snapshot selector, with at most 100 canonical terms. Each recording reads
+once before microphone startup and holds that snapshot through recognition and
+correction. No automatic terminal mining, unconditional alias replacement or
+cross-device vocabulary synchronization is implied.
+
 Agent summaries distinguish runtime readiness, latest message status/issue and
 the most recent confirmed result, with source message IDs and truncation flags.
 Starting another message does not hide the previous result. Lists paginate with

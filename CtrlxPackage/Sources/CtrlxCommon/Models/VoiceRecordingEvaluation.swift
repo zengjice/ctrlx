@@ -95,8 +95,11 @@ struct VoiceRecordingEvaluationReport: Codable, Sendable {
             guard let lease = VoiceInputRecordingOwnership.shared.acquire() else { throw EvaluationError.busy }
             defer { VoiceInputRecordingOwnership.shared.release(lease) }
 
-            let snapshot = context.map { VoiceInputContextSnapshot(terminalText: $0) }
-            let vocabulary = VoiceInputVocabulary.terms(for: snapshot)
+            @Dependency(PersonalVocabularyClient.self) var personalVocabulary
+            let captured = context.map { VoiceInputContextSnapshot(terminalText: $0) }
+            let words = try await VoiceInputVocabulary.snapshot(context: captured, personal: personalVocabulary.read())
+            let snapshot = VoiceInputContextSnapshot(terminalText: context, vocabularyHints: words.aliasHints)
+            let vocabulary = words.terms
             let expectedTerms = vocabulary.filter { reference.localizedCaseInsensitiveContains($0) }
             var stages: [VoiceRecordingEvaluationReport.Stage] = []
             let clock = ContinuousClock()

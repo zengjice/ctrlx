@@ -47,6 +47,7 @@ final class AgentInteractionTestSupport {
     var writes: [String] = []
     var launches: [UUID: WorkspacePaneIdentity] = [:]
     var lostCreateReply = false
+    var newConversationHasIdentity = true
     var lostWriteReply = false
     var beforeWrite: (() -> Void)?
     var beforeScan: (@MainActor @Sendable () async throws -> Void)?
@@ -130,7 +131,7 @@ final class AgentInteractionTestSupport {
             processRuntimeID: "501:\(pid):100:0",
             workspacePane: pane,
             paneID: "%\(pid)",
-            conversationID: UUID().uuidString,
+            conversationID: newConversationHasIdentity ? UUID().uuidString : "",
             displayName: title,
             workingDirectory: directory,
             capabilities: .init(maximumInputBytes: 100_000),

@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import Foundation
 
@@ -9,17 +10,20 @@ final class OrbieManagementService {
     private let workflows: () -> AgentWorkflowService?
     private let engines: () throws -> JSONValue
     private let open: (String) async throws -> Void
+    private let vocabulary: PersonalVocabularyClient
 
     init(
         orbiters: OrbiterService,
         interaction: AgentMessageService,
         workflows: @escaping () -> AgentWorkflowService?,
+        vocabulary: PersonalVocabularyClient = .liveValue,
         engines: @escaping () throws -> JSONValue = { .array([]) },
         open: @escaping (String) async throws -> Void = { _ in throw AgentWorkflowError("Open is unavailable.") }
     ) {
         self.orbiters = orbiters
         self.interaction = interaction
         self.workflows = workflows
+        self.vocabulary = vocabulary
         self.engines = engines
         self.open = open
     }
@@ -27,6 +31,26 @@ final class OrbieManagementService {
     func handle(_ request: JSONRPCRequest, caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         switch request.method {
+        case "orbie.vocabulary.show":
+            try OrbieAPIParameters.only(p, [])
+            return try ["vocabulary": OrbieAPIParameters.encode(await vocabulary.read())]
+        case "orbie.vocabulary.apply":
+            try OrbieAPIParameters.only(p, ["collection"])
+            guard let value = p["collection"] else { throw VocabularyError("Expected a collection.") }
+            let data = try JSONEncoder().encode(value)
+            guard data.count <= 32_000 else { throw VocabularyError("Collect at most 32 KB at a time.") }
+            let collection = try JSONDecoder().decode(VocabularyCollection.self, from: data)
+            return try ["vocabulary": OrbieAPIParameters.encode(await vocabulary.apply(collection))]
+        case "orbie.vocabulary.snapshot":
+            try OrbieAPIParameters.only(p, ["directory"])
+            let context: VoiceInputContextSnapshot?
+            if let directory = p["directory"] {
+                guard let path = directory.stringValue, path.hasPrefix("/"), path.utf8.count <= 4_096, !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw VocabularyError("Use an absolute project directory.") }
+                context = .init(paneMetadata: ["Current path: \(path)"])
+            } else {
+                context = nil
+            }
+            return try ["snapshot": OrbieAPIParameters.encode(VoiceInputVocabulary.snapshot(context: context, personal: await vocabulary.read()))]
         case "orbie.engines":
             try OrbieAPIParameters.only(p, [])
             return try ["engines": engines(), "hostID": .string(caller.hostID.uuidString)]
@@ -72,6 +96,7 @@ final class OrbieManagementService {
                 let text = try OrbieAPIParameters.string(p, "text")
                 // A lost response is reconciled before requiring the Agent to be idle.
                 let instance: AgentWorkflowInstance
+                let retry = record.messageIDs.contains(id)
                 if record.messageIDs.contains(id), let saved = try await interaction.store.message(id) {
                     instance = saved.instance
                 } else if let current = orbiters.currentInstance(record) {
@@ -79,7 +104,7 @@ final class OrbieManagementService {
                 } else {
                     throw AgentWorkflowError("Restore the original Agent conversation before sending.")
                 }
-                try expected(p, instance)
+                try expected(p, instance, allowsEmptyConversation: instance.conversationID.isEmpty || retry)
                 try await orbiters.send(record.id, text: text, messageID: id, expected: instance)
                 let saved = try await interaction.store.message(id)
                 return try ["messageID": .string(id.uuidString), "message": saved.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null]
@@ -89,9 +114,10 @@ final class OrbieManagementService {
         }
     }
 
-    private func expected(_ p: [String: JSONValue], _ instance: AgentWorkflowInstance) throws {
+    private func expected(_ p: [String: JSONValue], _ instance: AgentWorkflowInstance, allowsEmptyConversation: Bool = false) throws {
         guard
-            try OrbieAPIParameters.string(p, "conversationID") == instance.conversationID,
+            let conversation = p["conversationID"]?.stringValue,
+            conversation == instance.conversationID && (!conversation.isEmpty || allowsEmptyConversation) || (allowsEmptyConversation && conversation.isEmpty),
             try OrbieAPIParameters.string(p, "runtimeID") == instance.processRuntimeID else { throw AgentWorkflowError("The Agent process or conversation changed. Refresh before sending or associating.") }
     }
 

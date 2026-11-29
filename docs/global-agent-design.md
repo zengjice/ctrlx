@@ -159,7 +159,7 @@ Host、持久 window／pane 绑定、原生会话 ID、任务状态等仍由 Ctr
 - 语音输入开始时，把相关个人词条与现有内置词、项目词合并成有上限的快照；实时识别、二次识别和纠错使用同一份快照。整理中的更新从下次录音起生效，不在录音路径中同步调用 Orbie。
 - 词条只是识别与纠错的依据，不做无条件全局替换。例如不能因为收录「会话」，就把所有「绘画」改成「会话」。
 
-当前语音词库已有内置词与少量标签／目录词，但没有上述个人词库文件和持久纠错收集流程。不同识别器对提示词的支持需要分别验证；Apple 对 `DictationTranscriber` 的建议是短词组且总量不超过 100 条，不能把这一限制或效果承诺推广到所有识别器。参见 [Apple contextualStrings](https://developer.apple.com/documentation/speech/analysiscontext/contextualstrings) 及[现有语音输入约定](terminal-quick-actions.md)。
+当前 Mac 手动闭环通过经身份验证的 `orbie vocabulary show/apply/snapshot` 读写 `~/.ctrlx/agents/main/vocabulary.json`。Orbiter 仅整理显式输入并提交批次，Host 校验、去重和原子保存；录音入口异步读取一次，最多 100 条规范词及有上限的别名提示，实时识别、二次识别和纠错共用快照。共用模块可供 Apple 客户端使用，但 Host 词库尚不跨设备同步，也没有自动从选区／纠错记录收集的入口。不同识别器对提示词的效果仍需分别验证，不能仅凭文件与快照检查承诺识别准确率。参见[现有语音输入约定](terminal-quick-actions.md)。
 
 ## 5. 复用现有能力，新增最少的产品状态
 

@@ -10,6 +10,7 @@ actor OrbieQueryService {
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
         "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
         "orbie.workflows.save", "orbie.workflows.validate", "orbie.engines",
+        "orbie.vocabulary.show", "orbie.vocabulary.apply", "orbie.vocabulary.snapshot",
     ]
     private let orbie: OrbieStore
     private let orbiters: OrbiterStore

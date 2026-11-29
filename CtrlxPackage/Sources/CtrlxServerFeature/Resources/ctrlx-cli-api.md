@@ -1000,6 +1000,9 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | Commands under `ctrlx orbie` | Wire methods | Parameters |
 | --- | --- | --- |
 | `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
+| `vocabulary show` | `orbie.vocabulary.show` | none; returns validated personal words and provenance |
+| `vocabulary apply --file JSON` | `orbie.vocabulary.apply` | `collection`: bounded explicit collection JSON |
+| `vocabulary snapshot` | `orbie.vocabulary.snapshot` | optional absolute project `directory`; next-recording terms and alias hints |
 | `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`; `since` only for list |
 | `agents show` | `orbie.agents.show` | `id` |
 | `agents create` | `orbie.agents.create` | `requestID`, `title`, `directory`, `goal`, `pluginID`, optional `providerID` |
@@ -1028,6 +1031,27 @@ discover supplies local candidates. History uses `olderPageEndID`. Names/paths,
 message summaries and answers are bounded; inspect truncation flags. Show separates
 latest delivery state from latest confirmed result. A ready terminal is not task
 completion. Uncertain deliveries must be reconciled, never blindly replaced.
+
+For a ready new Codex Orbiter only, `agents send --conversation-id ''` may use the
+empty conversation returned by `show`, together with that process's exact runtime
+ID. The shared writer still verifies the current process, pane and empty input;
+only its native submission receipt binds the actual conversation. An established
+conversation or association requires its native ID. Retry the original message
+ID and unchanged payload after a lost response; it never resubmits terminal input.
+
+Vocabulary batches use `sourceID`, `kind` (`explicitCollection`,
+`confirmedCorrection`, `acceptanceTest`), optional absolute `projectDirectory`,
+and `words` containing `term`, `originalTerms`, `aliases`. Only explicitly
+collected words are allowed; synthetic trials retain `acceptanceTest` provenance.
+The Host merges case-insensitively within each project, preserves source spellings,
+rejects alias conflicts and atomically saves `~/.ctrlx/agents/main/vocabulary.json`.
+Repeating the same source/batch is idempotent. Limits are 32 KB and 64 proposed
+words per batch, 64 characters per spelling, 8 aliases and 32 sources per word,
+512 saved words and 512 KiB total. `snapshot` uses the same shared selector as
+recording startup (at most 100 canonical terms). Each recording freezes those
+terms and alias hints through recognition and correction; updates apply next
+time. There is no unconditional replacement, automatic mining or cross-device
+vocabulary sync.
 Creation IDs and message IDs are durable request identities. Create retains a
 draft and does not send. Reusing a creation ID with changed arguments is rejected.
 Restore never replays work; stop-waiting never kills an Agent. Workflow controls

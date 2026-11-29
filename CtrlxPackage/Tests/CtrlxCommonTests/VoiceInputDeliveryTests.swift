@@ -552,6 +552,61 @@ struct VoiceInputDeliveryTests {
         }
     }
 
+    @Test("Personal words are frozen for recognition and correction, then refreshed next recording")
+    func personalVocabularyRecordingSnapshot() async throws {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = PersonalVocabularyClient.fileBacked(url: root.appendingPathComponent("vocabulary.json"))
+        _ = try await client.apply(.init(sourceID: "explicit-1", kind: .acceptanceTest, words: [.init(term: "LexiconOne", originalTerms: ["词一"], aliases: ["词一"]), .init(term: "会话", originalTerms: ["会话"])]))
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[PersonalVocabularyClient.self] = client
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+        } operation: {
+            var recognized: [[String]] = [], corrected: [[String]] = [], hints: [[String]] = []
+            let recorder = Recorder(result: .init(primaryTranscript: "我喜欢绘画"))
+            let voice = VoiceInputController(ownership: .init(), makeSession: { terms, _ in
+                recognized.append(terms)
+                return recorder
+            }, correct: { result, terms, context, _, _ in
+                corrected.append(terms)
+                hints.append(context?.vocabularyHints ?? [])
+                return .init(text: result.bestAvailableTranscript, outcome: .accepted)
+            })
+            defer { voice.cancel() }
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            _ = try await client.apply(.init(sourceID: "explicit-2", kind: .acceptanceTest, words: [.init(term: "LexiconTwo", originalTerms: ["LexiconTwo"])]))
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.completedTranscript != nil }
+            #expect(voice.takeCompletedTranscript() == "我喜欢绘画")
+            #expect(recognized[0] == corrected[0])
+            #expect(recognized[0].contains("LexiconOne") && !recognized[0].contains("LexiconTwo"))
+            #expect(hints[0] == ["词一 → LexiconOne"])
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            #expect(recognized[1].contains("LexiconTwo"))
+        }
+    }
+
+    @Test("Unreadable vocabulary explains the failure before starting the microphone")
+    func unreadableVocabulary() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[PersonalVocabularyClient.self].read = { throw VocabularyError("Broken vocabulary") }
+        } operation: {
+            let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in
+                Issue.record("Must not start recognition with an unreadable vocabulary")
+                return Recorder()
+            })
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.errorMessage != nil }
+            #expect(voice.errorMessage?.contains("Broken vocabulary") == true)
+            #expect(voice.phase == .idle)
+        }
+    }
+
     private func wait(until predicate: () -> Bool) async throws {
         for _ in 0..<500 {
             if predicate() {

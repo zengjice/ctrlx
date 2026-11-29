@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 
 struct OrbieCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents and Workflows from the verified Orbie conversation", subcommands: [OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self])
+    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows and vocabulary from the verified Orbie conversation", subcommands: [OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
@@ -11,6 +11,56 @@ struct OrbieAgentsCommand: ParsableCommand {
 
 struct OrbieWorkflowsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
+}
+
+struct OrbieVocabularyCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "vocabulary", abstract: "Explicitly collect personal words for subsequent recordings", subcommands: [OrbieVocabularyShowCommand.self, OrbieVocabularyApplyCommand.self, OrbieVocabularySnapshotCommand.self])
+}
+
+struct OrbieVocabularyShowCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "show")
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.vocabulary.show"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        [:]
+    }
+}
+
+struct OrbieVocabularyApplyCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "apply", abstract: "Validate and merge an explicitly collected JSON batch; repeating it is safe")
+    @Option(help: "Collection JSON on this Host, at most 32 KB") var file: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.vocabulary.apply"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 32_001) ?? Data()
+        guard data.count <= 32_000 else { throw ValidationError("Collection exceeds 32 KB.") }
+        return try ["collection": JSONDecoder().decode(JSONValue.self, from: data)]
+    }
+}
+
+struct OrbieVocabularySnapshotCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "snapshot", abstract: "Inspect the bounded vocabulary used at the next recording start")
+    @Option var directory: String?
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.vocabulary.snapshot"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        if let directory {
+            guard directory.hasPrefix("/"), directory.utf8.count <= 4_096, !directory.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw ValidationError("Use an absolute project directory.") }
+            return ["directory": .string(directory)]
+        }
+        return [:]
+    }
 }
 
 struct OrbieQueryOptions: ParsableArguments {
@@ -153,8 +203,8 @@ struct OrbieExpectedAgent: ParsableArguments {
     @Argument var id: String
     @Option var conversationID: String
     @Option var runtimeID: String
-    func parameters() throws -> [String: JSONValue] {
-        guard validOrbieAgentID(id), UUID(uuidString: conversationID) != nil, !runtimeID.isEmpty else { throw ValidationError("Use the ID, conversation ID and runtime ID returned by discover or show.") }
+    func parameters(allowsNewConversation: Bool = false) throws -> [String: JSONValue] {
+        guard validOrbieAgentID(id), UUID(uuidString: conversationID) != nil || (allowsNewConversation && conversationID.isEmpty), !runtimeID.isEmpty else { throw ValidationError("Use the ID, conversation ID and runtime ID returned by discover or show. A new Agent may have an empty conversation ID.") }
         return ["id": .string(id), "conversationID": .string(conversationID), "runtimeID": .string(runtimeID)]
     }
 }
@@ -184,7 +234,7 @@ struct OrbieAgentsSendCommand: OrbieRPCCommand {
 
     func parameters() throws -> [String: JSONValue] {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 32_000 else { throw ValidationError("Use nonblank text up to 32 KB.") }
-        return try target.parameters().merging(["messageID": .string(messageID.uuidString), "text": .string(text)]) { _, new in new }
+        return try target.parameters(allowsNewConversation: true).merging(["messageID": .string(messageID.uuidString), "text": .string(text)]) { _, new in new }
     }
 }
 

@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -31,7 +32,7 @@ struct OrbieManagementTests {
             self.workflowStore = store
             let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in })
             self.workflow = service
-            let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service })
+            let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service }, vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")))
             self.query = OrbieQueryService(orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID), interaction: f.interaction, workflows: { try await service.snapshot() }, inspect: { $0 }, manage: { request, caller in
                 try await management.handle(request, caller: caller)
             })
@@ -52,6 +53,58 @@ struct OrbieManagementTests {
             let instance = try #require(orbiters.currentInstance(record))
             return ["id": .string(id), "conversationID": .string(instance.conversationID), "runtimeID": .string(instance.processRuntimeID)]
         }
+    }
+
+    @Test
+    func firstSubmissionBindsNativeConversationAndRetriesWithoutWritingAgain() async throws {
+        let x = try await Fixture()
+        x.f.newConversationHasIdentity = false
+        let id = try await x.create()
+        let index = try #require(x.f.observations.indices.last)
+        var p = try x.target(id)
+        #expect(p["conversationID"] == .string(""))
+        let messageID = UUID()
+        p["messageID"] = .string(messageID.uuidString)
+        p["text"] = .string("Collect the explicitly provided words")
+        var stale = p
+        stale["runtimeID"] = .string("old-process")
+        #expect(await !x.call("agents.send", stale).ok)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1)
+        var accepted = try #require(try await x.f.interaction.store.message(messageID))
+        let nativeID = UUID().uuidString
+        x.f.observations[index].conversationID = nativeID
+        accepted.instance.conversationID = nativeID
+        try await x.f.complete(accepted)
+        #expect(try await x.f.interaction.store.message(messageID)?.instance.conversationID == nativeID)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1)
+        p["messageID"] = .string(UUID().uuidString)
+        #expect(await !x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func vocabularyUsesAuthenticatedHostWriterAndSharedVoiceSnapshot() async throws {
+        let x = try await Fixture()
+        let collection = VocabularyCollection(sourceID: "explicit-collection", kind: .acceptanceTest, words: [.init(term: "Orbie", originalTerms: ["Orbie", "欧比"], aliases: ["欧比"])])
+        let p = try ["collection": OrbieAPIParameters.encode(collection)]
+        let request = JSONRPCRequest(id: "not-orbie", method: "orbie.vocabulary.apply", params: p)
+        #expect(await !x.query.handle(request, peer: nil).ok)
+        let applied = await x.call("vocabulary.apply", p)
+        #expect(applied.ok)
+        #expect(await x.call("vocabulary.apply", p).result == applied.result)
+        #expect(await x.call("vocabulary.show").result == applied.result)
+        let snapshot = await x.call("vocabulary.snapshot")
+        let value = try #require(snapshot.result?["snapshot"])
+        let decoded = try JSONDecoder().decode(VoiceInputVocabulary.Snapshot.self, from: JSONEncoder().encode(value))
+        #expect(decoded.terms.contains("Orbie") && decoded.aliasHints == ["欧比 → Orbie"])
+        let malformed = await x.call("vocabulary.apply", ["collection": .object([:])])
+        #expect(!malformed.ok)
+        #expect(await x.call("vocabulary.show").result == applied.result)
+        try await x.f.cleanup()
     }
 
     @Test

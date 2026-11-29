@@ -5,6 +5,32 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func firstSendAllowsOnlyExplicitEmptyConversationAndAssociationStillRequiresNativeID() throws {
+        let id = "\(UUID())/\(UUID())"
+        let send = try OrbieAgentsSendCommand.parse([id, "--conversation-id", "", "--runtime-id", "runtime", "--message-id", UUID().uuidString, "--text", "First task"])
+        #expect(try send.parameters()["conversationID"] == .string(""))
+        let associate = try OrbieAgentsAssociateCommand.parse([id, "--conversation-id", "", "--runtime-id", "runtime"])
+        #expect(throws: (any Error).self) { try associate.parameters() }
+        let invalid = try OrbieAgentsSendCommand.parse([id, "--conversation-id", "fake", "--runtime-id", "runtime", "--message-id", UUID().uuidString, "--text", "First task"])
+        #expect(throws: (any Error).self) { try invalid.parameters() }
+    }
+
+    @Test
+    func vocabularyCommandsPreserveCollectionAndBoundFileInput() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("{\"sourceID\":\"explicit-1\"}".utf8).write(to: url)
+        let apply = try #require(CtrlxCLI.parseAsRoot(["orbie", "vocabulary", "apply", "--file", url.path]) as? OrbieVocabularyApplyCommand)
+        #expect(try apply.parameters()["collection"] == .object(["sourceID": .string("explicit-1")]))
+        try Data(repeating: 32, count: 32_001).write(to: url)
+        #expect(throws: (any Error).self) { try apply.parameters() }
+        let snapshot = try OrbieVocabularySnapshotCommand.parse(["--directory", "/project"])
+        #expect(try snapshot.parameters()["directory"] == .string("/project"))
+        let invalid = try OrbieVocabularySnapshotCommand.parse(["--directory", "relative"])
+        #expect(throws: (any Error).self) { try invalid.parameters() }
+    }
+
+    @Test
     func readOnlyCommandsPreserveFiltersAndTaskIDs() throws {
         let list = try #require(CtrlxCLI.parseAsRoot(["orbie", "agents", "list", "--query", "音频 project", "--limit", "3", "--since", "2026-11-12T00:00:00Z"]) as? OrbieAgentsListCommand)
         let params = try list.parameters()
