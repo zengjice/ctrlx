@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.7 — Refreshed macOS distribution
+
+- Rebuild the macOS distribution with the current Developer ID signing,
+  notarization and Qcloud installer pipeline.
+- No functional source changes since 3.1.6; the release refreshes the signed
+  application package and public installer content.
+- This release builds macOS only. No iPhone installation or Relay deployment is
+  included.
+
 ## 3.1.6 — Orbie management and workflow run details
 
 - Let Orbie discover and associate Agents, create Orbiters, send tracked
