@@ -785,24 +785,21 @@
                 view.keyboard.send = send
                 view.keyboard.onCopy = onCopy
                 view.keyboard.onPaste = onPaste
-                if keyboardRequested && acceptsInput {
-                    if !view.keyboard.isFirstResponder {
-                        view.keyboard.becomeFirstResponder()
-                    }
-                } else if view.keyboard.isFirstResponder {
-                    view.keyboard.resignFirstResponder()
-                }
+                view.updateKeyboard(requested: keyboardRequested && acceptsInput)
             }
 
             static func dismantleUIView(_ view: BrowserCanvasUIView, coordinator: ()) {
-                view.keyboard.resignFirstResponder()
+                view.invalidateKeyboard()
             }
         }
 
         final class BrowserCanvasUIView: UIView {
             var isSimulator = false
             let preview = LocalImageScrollView()
-            fileprivate let keyboard = BrowserKeyboardInput()
+            let keyboard = BrowserKeyboardInput()
+            private var keyboardRequested = false
+            private var keyboardInvalidated = false
+            private var keyboardTask: Task<Void, Never>?
             var pageSize = CGSize.zero
             var allowsLocalZoom = false {
                 didSet {
@@ -828,8 +825,6 @@
                 backgroundColor = .black
                 preview.zoomEnabled = false
                 addSubview(preview)
-                keyboard.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
-                keyboard.alpha = 0.01
                 addSubview(keyboard)
                 let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
                 let pan = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
@@ -851,9 +846,55 @@
                 nil
             }
 
+            deinit {
+                keyboardTask?.cancel()
+            }
+
             override func layoutSubviews() {
                 super.layoutSubviews()
                 preview.frame = bounds
+                // Input methods query document/caret geometry even for an invisible editor.
+                keyboard.frame = bounds
+            }
+
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                scheduleKeyboardFocus()
+            }
+
+            func updateKeyboard(requested: Bool) {
+                guard !keyboardInvalidated else { return }
+                keyboard.inputEnabled = requested
+                guard keyboardRequested != requested else { return }
+                keyboardRequested = requested
+                scheduleKeyboardFocus()
+            }
+
+            func invalidateKeyboard() {
+                keyboardInvalidated = true
+                keyboardRequested = false
+                keyboard.inputEnabled = false
+                scheduleKeyboardFocus()
+            }
+
+            private func scheduleKeyboardFocus() {
+                keyboardTask?.cancel()
+                guard window != nil || keyboard.isFirstResponder else { return }
+                keyboardTask = Task { @MainActor [weak self] in
+                    // Showing a keyboard can synchronously call back into layout and SwiftUI.
+                    // Apply the latest intent after updateUIView, never during that update.
+                    await Task.yield()
+                    guard let self, !Task.isCancelled else { return }
+                    keyboardTask = nil
+                    if keyboardInvalidated || !keyboardRequested {
+                        if keyboard.isFirstResponder {
+                            keyboard.resignFirstResponder()
+                        }
+                    } else if window != nil, !keyboard.isFirstResponder {
+                        layoutIfNeeded()
+                        keyboard.becomeFirstResponder()
+                    }
+                }
             }
 
             private func updateGestures() {
@@ -911,18 +952,37 @@
         }
 
         /// UIKit owns composition/candidate UI. Only committed text crosses the wire.
-        final private class BrowserKeyboardInput: UITextView, UITextViewDelegate {
+        final class BrowserKeyboardInput: UITextView, UITextViewDelegate {
+            var inputEnabled = false {
+                didSet {
+                    if inputEnabled != oldValue {
+                        reset()
+                    }
+                }
+            }
+
             var send: (RemoteBrowserOperation) -> Void = { _ in }
             var onCopy: (() -> Void)?
             var onPaste: (() -> Void)?
             private let sentinel = "\u{200B}"
+            private var resetting = false
             init() {
                 super.init(frame: .zero, textContainer: nil)
                 delegate = self
+                backgroundColor = .clear
+                textColor = .clear
+                tintColor = .clear
+                isAccessibilityElement = false
+                isScrollEnabled = false
+                textContainerInset = .zero
+                textContainer.lineFragmentPadding = 0
                 autocorrectionType = .no
                 autocapitalizationType = .none
+                spellCheckingType = .no
                 smartQuotesType = .no
                 smartDashesType = .no
+                inputAssistantItem.leadingBarButtonGroups = []
+                inputAssistantItem.trailingBarButtonGroups = []
                 reset()
             }
 
@@ -930,7 +990,16 @@
                 nil
             }
 
+            override var canBecomeFirstResponder: Bool {
+                inputEnabled
+            }
+
+            override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+                false
+            }
+
             override func copy(_ sender: Any?) {
+                guard inputEnabled else { return }
                 if let onCopy {
                     onCopy()
                 } else {
@@ -939,6 +1008,7 @@
             }
 
             override func paste(_ sender: Any?) {
+                guard inputEnabled else { return }
                 if let onPaste {
                     onPaste()
                 } else {
@@ -947,11 +1017,19 @@
             }
 
             private func reset() {
+                guard !resetting, text != sentinel || selectedRange != NSRange(location: 1, length: 0) || markedTextRange != nil else { return }
+                resetting = true
+                defer { resetting = false }
                 text = sentinel
                 selectedRange = NSRange(location: 1, length: 0)
             }
 
             func textViewDidChange(_ textView: UITextView) {
+                guard !resetting else { return }
+                guard inputEnabled else {
+                    reset()
+                    return
+                }
                 guard markedTextRange == nil else { return }
                 let value = text.hasPrefix(sentinel) ? String(text.dropFirst()) : text ?? ""
                 if !value.isEmpty {
@@ -961,6 +1039,7 @@
             }
 
             override func deleteBackward() {
+                guard inputEnabled else { return }
                 if markedTextRange == nil, text == sentinel {
                     send(.key(.init("Backspace", keyCode: 8)))
                 } else {
@@ -969,6 +1048,7 @@
             }
 
             override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+                guard inputEnabled else { return }
                 guard markedTextRange == nil else { super.pressesBegan(presses, with: event)
                     return
                 }
@@ -1014,6 +1094,7 @@
             }
 
             func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+                guard inputEnabled else { return false }
                 if text == "\n", markedTextRange == nil {
                     send(.key(.init("Enter", keyCode: 13)))
                     return false

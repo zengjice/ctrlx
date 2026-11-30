@@ -697,6 +697,15 @@ the Viewer does not load a second copy of the URL or receive browser credentials
   sending text, with explicit Keyboard and Paste buttons. One finger scrolls;
   two fingers drag; long press holds a pointer for selection. Copy/Paste transfer
   bounded text/images with the current page lease (see Viewer clipboard above).
+  The iOS keyboard's transparent native editor covers the visible canvas so input
+  methods can query valid document/caret geometry, while touches pass through to
+  the page. Focus changes are deferred until after SwiftUI view updates and use
+  the latest keyboard/control intent. Frame polling does not repeatedly reclaim
+  focus after native dismissal; switching off control or closing the surface
+  cancels pending acquisition. Unchanged initialization callbacks do not reset the
+  editor, and internal text resets cannot forward input recursively. Disabling or
+  re-enabling input clears local composition/text, and callbacks received while
+  disabled discard their text so a later lease cannot replay it.
   Remote clicks on standard single-select dropdowns in the main document
   (including open shadow roots) open a Viewer-rendered option list on Mac and iOS.
   Plain label text also opens the menu; links and other interactive label
