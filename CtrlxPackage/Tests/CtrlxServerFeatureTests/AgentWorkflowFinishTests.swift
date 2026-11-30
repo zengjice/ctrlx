@@ -97,6 +97,67 @@ struct AgentWorkflowFinishTests {
         )
     }
 
+    @Test(arguments: ["workflow.completeStep", "workflow.exitLoop", "workflow.finish"])
+    func confirmedCallerDoesNotWaitForUnrelatedCatalogRefresh(method: String) async throws {
+        let f = try await fixture(allowsFinish: method == "workflow.finish", completion: .explicit, afterLoop: method == "workflow.exitLoop")
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let inspections = LockIsolated(0)
+        let service = AgentWorkflowAgentService(store: f.store, inspect: {
+            inspections.withValue { $0 += 1 }
+            return $0
+        }, synchronizeEvents: { _ in }, refreshInstances: {
+            Issue.record("A known caller must not refresh unrelated Agents")
+            throw AgentWorkflowCatalogChanged()
+        }, provider: { _ in CodexPluginCore() })
+        var request = f.request(method: method)
+        if method == "workflow.completeStep" {
+            request = .init(id: UUID().uuidString, method: method, params: ["invocationId": .string(f.invocation.id.uuidString)])
+        }
+        let response = await service.handle(request, peer: f.peer)
+        #expect(response.ok, "\(response.error?.message ?? "")")
+        #expect(inspections.value > 0)
+        let saved = try await f.store.snapshot().runs[0]
+        #expect(saved.invocations[0].stepTurn?.completionRequested == true)
+        #expect(saved.invocations[0].result == nil, "The final native reply still requires verification")
+    }
+
+    @Test(arguments: [false, true])
+    func skippingCatalogRefreshStillRejectsAnUnverifiedCaller(changedConversation: Bool) async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let service = AgentWorkflowAgentService(store: f.store, inspect: { instance in
+            if !changedConversation {
+                throw AgentWorkflowInspectionUnavailable()
+            }
+            var changed = instance
+            changed.conversationID = "another-conversation"
+            return changed
+        }, synchronizeEvents: { _ in }, refreshInstances: {
+            Issue.record("The current writer is already present in the catalog")
+        })
+        let before = try await f.store.snapshot()
+        #expect(await !service.handle(f.request(), peer: f.peer).ok)
+        #expect(try await f.store.snapshot() == before)
+    }
+
+    @Test
+    func anUnknownCallerStillRequiresDiscoveryAndOwnership() async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let stranger = try #require(PluginIngressPeer.capture(peerPID: 99, userID: 501) { pid in
+            pid == 99 ? .init(processID: 99, parentProcessID: 1, userID: 501, startSeconds: 200, startMicroseconds: 0) : nil
+        })
+        let refreshes = LockIsolated(0)
+        let service = AgentWorkflowAgentService(store: f.store, inspect: {
+            Issue.record("A foreign caller must not inspect this invocation")
+            return $0
+        }, synchronizeEvents: { _ in }, refreshInstances: { refreshes.withValue { $0 += 1 } })
+        let before = try await f.store.snapshot()
+        #expect(await service.handle(f.request(), peer: stranger).error?.code == "workflow_denied")
+        #expect(refreshes.value == 1)
+        #expect(try await f.store.snapshot() == before)
+    }
+
     @Test("Reply-end completion acknowledges complete-step without changing the run", arguments: [
         AgentWorkflowRunStatus.running, .paused, .completed, .ended,
     ])

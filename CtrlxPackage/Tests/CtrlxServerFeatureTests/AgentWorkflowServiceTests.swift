@@ -69,11 +69,14 @@ struct AgentWorkflowServiceTests {
         let definition: AgentWorkflowDefinition
     }
 
-    private func fixture(clock: (@Sendable () -> Date)? = nil, completion: AgentWorkflowNode.Completion = .replyEnded) async throws -> Fixture {
+    private func fixture(clock: (@Sendable () -> Date)? = nil, completion: AgentWorkflowNode.Completion = .replyEnded, unboundDeveloper: Bool = false) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-service-\(UUID())")
         let hostID = UUID()
         let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
         let backend = Backend()
+        if unboundDeveloper {
+            backend.observations[0].conversationID = ""
+        }
         let service = AgentWorkflowService(
             store: store, scan: { _ in try await backend.scan() },
             schedule: { id in await MainActor.run { backend.scheduled.append(id) } }, now: clock ?? { now }
@@ -93,6 +96,56 @@ struct AgentWorkflowServiceTests {
             definitionID: f.definition.id, expectedRevision: f.definition.revision,
             requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600)
         )
+    }
+
+    @Test(arguments: [false, true])
+    func anotherWorkflowStartsAfterFirstReceiptConfirmsSharedCatalog(coldCatalog: Bool) async throws {
+        let f = try await fixture(unboundDeveloper: true)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let observed = f.backend.observations
+        let scans = LockIsolated(0)
+        let catalog = AgentRuntimeCatalog(hostID: f.definition.hostID, scan: { previous in
+            scans.withValue { $0 += 1 }
+            return observed.map { value in
+                guard value.conversationID.isEmpty, let known = previous.first(where: { value.matchesProcess($0) }), !known.conversationID.isEmpty else { return value }
+                var result = AgentWorkflowObservation(known)
+                result.readiness = .unavailable
+                return result
+            }
+        })
+        if !coldCatalog {
+            _ = try await catalog.snapshot(refresh: true)
+        }
+        let instances = try await f.store.snapshot().instances
+        let developer = try #require(instances.first { $0.paneID == observed[0].paneID })
+        let reviewer = try #require(instances.first { $0.paneID == observed[1].paneID })
+        let development = AgentWorkflowNode(name: "Developer", agentInstanceID: developer.id, completion: .explicit)
+        let originalDefinition = try await f.service.save(.init(name: "Existing workflow", hostID: f.definition.hostID, nodes: [development], edges: [], entryNodeID: development.id), expectedRevision: nil)
+        let original = try await f.service.start(definitionID: originalDefinition.id, expectedRevision: originalDefinition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let writing = try await f.store.update(runID: original.id) {
+            let invocation = try $0.prepareInvocation(nodeID: development.id, now: now)
+            try $0.beginWriting(invocationID: invocation.id, instance: developer, now: now)
+        }
+        let invocation = try #require(writing.invocations.first)
+        var confirmed = developer
+        confirmed.conversationID = UUID().uuidString
+        try await f.store.accept(runID: original.id, invocationID: invocation.id, instance: confirmed, nativeTurnID: "accepted-turn", transcriptPath: "/fixture/native.jsonl", bindFirstConversation: true)
+        let review = AgentWorkflowNode(name: "Reviewer", agentInstanceID: reviewer.id)
+        let definition = try await f.service.save(.init(name: "New workflow", hostID: f.definition.hostID, nodes: [review], edges: [], entryNodeID: review.id), expectedRevision: nil)
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(store: f.store, scan: { saved in
+            await catalog.seedConfirmedConversations(saved)
+            return try await catalog.snapshot(refresh: true).map(AgentWorkflowObservation.init)
+        }, schedule: { id in scheduled.withValue { $0.append(id) } }, now: { now })
+        let id = UUID()
+        let started = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        #expect(started.id == id && started.status == .running)
+        #expect(try await catalog.snapshot().first(where: { $0.matchesProcess(confirmed) })?.readiness == .unavailable)
+        let count = scans.value
+        #expect(try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600)) == started)
+        #expect(scans.value == count && scheduled.value == [id])
+        #expect(try await f.store.snapshot().runs.first(where: { $0.id == original.id })?.invocations.first?.nativeTurnID == "accepted-turn")
+        await service.shutdown()
     }
 
     @Test

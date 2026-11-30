@@ -52,8 +52,7 @@ actor AgentWorkflowAgentService {
         }
         do {
             let requestedTurn = exitsLoop ? try await store.loopExitTurn(invocationID: invocationID) : nil
-            try await refreshInstances()
-            var archive = try await store.snapshot()
+            var archive = try await commandArchive(peer: peer)
             let completesAutomatically = completesStep && archive.runs.contains { run in
                 guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else { return false }
                 return run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .replyEnded
@@ -148,6 +147,17 @@ actor AgentWorkflowAgentService {
         .init(id: id, error: .init(code: "workflow_denied", message: message))
     }
 
+    private func commandArchive(peer: PluginIngressPeer) async throws -> AgentWorkflowArchive {
+        let archive = try await store.snapshot()
+        if archive.instances.contains(where: { peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID) }) {
+            return archive
+        }
+        // A replacement process still needs discovery. Existing callers are
+        // inspected below without waiting for unrelated directory entries.
+        try await refreshInstances()
+        return try await store.snapshot()
+    }
+
     private func attachments(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
         guard
             Set(request.params.keys) == ["invocationId"],
@@ -157,8 +167,7 @@ actor AgentWorkflowAgentService {
         }
         guard let peer else { return denied(request.id, "Cannot verify the workflow command's caller.") }
         do {
-            try await refreshInstances()
-            let archive = try await store.snapshot()
+            let archive = try await commandArchive(peer: peer)
             guard
                 let run = archive.runs.first(where: { $0.invocations.contains { $0.id == invocationID } }),
                 let invocation = run.invocations.first(where: { $0.id == invocationID }),

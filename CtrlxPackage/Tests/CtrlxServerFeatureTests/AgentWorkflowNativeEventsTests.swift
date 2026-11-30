@@ -147,7 +147,7 @@ private actor AppendingCodexTestProvider: AgentWorkflowProviding {
 }
 
 struct AgentWorkflowNativeEventsTests {
-    @Test(arguments: ["refresh", "synchronize", "inspect"])
+    @Test(arguments: ["synchronize", "inspect"])
     func exitLoopRejectsARequestWhenExplicitTurnChanges(stage: String) async throws {
         let f = try await fixture(completion: .explicit, afterLoop: true)
         defer { try? FileManager.default.removeItem(at: f.directory) }
@@ -169,11 +169,6 @@ struct AgentWorkflowNativeEventsTests {
                     try await changeTurn()
                 }
                 try await f.router.requireVerifiedSubmission(id)
-            },
-            refreshInstances: {
-                if stage == "refresh" {
-                    try await changeTurn()
-                }
             },
             provider: { _ in CodexPluginCore() }
         )

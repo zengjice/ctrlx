@@ -74,6 +74,19 @@ actor AgentRuntimeCatalog {
         instances[index] = instance
     }
 
+    /// A workflow receipt can bind its first conversation before this directory is refreshed.
+    func seedConfirmedConversations(_ confirmed: [AgentWorkflowInstance]) {
+        for index in instances.indices where instances[index].conversationID.isEmpty {
+            guard
+                let saved = confirmed.first(where: {
+                    !$0.conversationID.isEmpty && $0.matchesProcess(instances[index])
+                }) else { continue }
+            instances[index].conversationID = saved.conversationID
+            instances[index].readiness = .unavailable
+            instances[index].inputIssue = nil
+        }
+    }
+
     func recordBridge(_ event: PluginEvent, processID: Int32, runtimeID: String, peer: PluginIngressPeer) throws {
         guard
             let version = event.workflowBridgeVersion, version >= 0,

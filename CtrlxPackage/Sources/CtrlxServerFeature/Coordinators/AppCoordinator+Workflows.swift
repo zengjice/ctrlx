@@ -113,9 +113,10 @@ extension AppCoordinator {
             }, transcriptPath: { instance in
                 await recoveryTranscripts.transcriptPath(processID: String(instance.processID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID)
             })
-            agentWorkflowService = AgentWorkflowService(store: store, scan: { [weak self] _ in
+            agentWorkflowService = AgentWorkflowService(store: store, scan: { [weak self] confirmed in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 guard let catalog = await self.agentRuntimeCatalog else { throw AgentWorkflowError("The Agent directory is unavailable.") }
+                await catalog.seedConfirmedConversations(confirmed)
                 return try await catalog.snapshot(refresh: true).map(AgentWorkflowObservation.init)
             }, schedule: { await runner.schedule(runID: $0) }, checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) }, synchronizeEvents: { [weak self] id in
                 guard let self else { throw AgentWorkflowInspectionUnavailable() }

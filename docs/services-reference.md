@@ -2236,6 +2236,13 @@ conversation, hook or input verification, or claim native testing of every versi
 ### Ordinary messages and shared Agent interaction
 
 `AgentRuntimeCatalog` coalesces the existing process/identity scan for both clients.
+Before a Workflow refresh, it fills missing conversation IDs from the Workflow
+ledger's verified process bindings, without replacing a newer confirmed ID or
+reusing old readiness. This also covers receipts recovered after a Host restart.
+Workflow completion and attachment commands inspect an already-known socket
+caller directly; unrelated directory entries cannot block that verification.
+An unknown caller still requires discovery and invocation ownership,
+and every command retains its live process/conversation checks.
 `AgentInputWriter` owns the final guarded input boundary using the existing human
 input queue, native composer inspection and revocable write permit. It retains
 support for tmux 3.6a's missing paste metadata; copy mode, terminal drafts, changed
