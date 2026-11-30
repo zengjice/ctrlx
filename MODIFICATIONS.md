@@ -7,6 +7,22 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.9 — Orbie redesign and Workflow maps
+
+- Redesign Orbie chat across macOS and iOS with a shared warm-copper message
+  style, collapsible conversation navigation, compact composer controls and
+  consistent rich-content actions. Preserve separate drafts, undo state,
+  history paging and model-switch safeguards across full chat, quick panel,
+  management and remote Viewer surfaces.
+- Add Workflow step reordering with dependency-aware editing, plus visual maps
+  for agent and content steps, branches, loops, connections and runtime status.
+  Surface the same map in configuration, execution and run history.
+- Validation: focused Orbie, Orbiter, rich-chat, Agent model and Workflow
+  regression suites passed (647 tests across 62 suites). SwiftFormat, JavaScript
+  syntax, CtrlX boundary and Git diff checks passed.
+- This release builds and publishes macOS only. No local Mac installation,
+  iPhone installation or Relay deployment is included.
+
 ## 3.1.8 — Personal vocabulary voice input
 
 - Connect personal vocabulary to voice input so dictated text uses the user's
