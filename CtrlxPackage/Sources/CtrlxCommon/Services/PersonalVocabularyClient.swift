@@ -57,7 +57,11 @@ private actor PersonalVocabularyStore {
         let data = try encoder.encode(result)
         guard data.count <= PersonalVocabulary.maximumFileBytes else { throw VocabularyError("The vocabulary exceeds 512 KiB.") }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        #if os(iOS)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        #else
+            try data.write(to: url, options: .atomic)
+        #endif
         return result
     }
 }
