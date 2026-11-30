@@ -11,6 +11,7 @@ struct AgentWorkflowRunView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @State private var state: AgentWorkflowRunState?
+    @State private var loadedDefinition: (runID: UUID, value: AgentWorkflowDefinition)?
     @State private var history: [AgentWorkflowInvocationSummary] = []
     @State private var error: String?
     @State private var changing = false
@@ -30,7 +31,7 @@ struct AgentWorkflowRunView: View {
 
     var body: some View {
         List {
-            AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh)
+            AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh, definition: runDefinition)
                 .id("\(endpoint.id):\(hostID):\(runID)")
             if let state {
                 Section {
@@ -50,6 +51,9 @@ struct AgentWorkflowRunView: View {
                     if !endpoint.isConnected {
                         Text("Host offline · showing the last received state").foregroundStyle(.secondary)
                     }
+                }
+                if let definition = runDefinition.wrappedValue {
+                    Section("Workflow map") { AgentWorkflowDiagram(definition: definition, state: state) }
                 }
                 if let notification = state.notification {
                     WorkflowNotificationStatus(notification: notification)
@@ -216,14 +220,13 @@ struct AgentWorkflowRunView: View {
     }
 
     private func nodeStatus(_ node: AgentWorkflowRunState.Node, state: AgentWorkflowRunState) -> String {
-        if node.waitsForLoopExit == true {
-            return "Waiting for loop approval"
-        }
-        if node.isSkipped {
-            return state.hasExitedLoop == true ? "Skipped" : "First round only"
-        }
-        return node.invocation.map { $0.awaitingStepCompletion ? "Waiting for Agent completion" : $0.status.title }
-            ?? (state.summary.status.isTerminal ? "Not run" : "Waiting")
+        AgentWorkflowDiagram.statusTitle(node, in: state)
+    }
+
+    private var runDefinition: Binding<AgentWorkflowDefinition?> {
+        Binding(get: { loadedDefinition?.runID == runID ? loadedDefinition?.value : nil }, set: { value in
+            loadedDefinition = value.map { (runID, $0) }
+        })
     }
 
     private func refresh() async {
@@ -288,10 +291,14 @@ private struct AgentWorkflowRunTaskView: View {
     let hostID: UUID
     let runID: UUID
     let refresh: Int
-    @State private var input: AgentWorkflowInput?
+    @Binding var definition: AgentWorkflowDefinition?
     @State private var attachments: [AgentWorkflowAttachment]?
     @State private var error: String?
     @State private var retry = 0
+
+    private var input: AgentWorkflowInput? {
+        definition?.initialInput
+    }
 
     var body: some View {
         Section("Initial task") {
@@ -330,7 +337,7 @@ private struct AgentWorkflowRunTaskView: View {
                         throw AgentWorkflowError("The Host did not return this run's initial task.")
                     }
                     try Task.checkCancellation()
-                    input = definition.initialInput
+                    self.definition = definition
                 }
                 if let input {
                     let files = try await endpoint.attachments(input.attachmentIDs, hostID: hostID)

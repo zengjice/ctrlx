@@ -16,6 +16,7 @@ struct AgentWorkflowEditor: View {
     private let readInstances: ((Bool) async throws -> [AgentWorkflowInstance])?
     private let readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft: AgentWorkflowDefinition
     @State private var instances: [AgentWorkflowInstance] = []
     @State private var loadedInstances: Bool
@@ -40,6 +41,7 @@ struct AgentWorkflowEditor: View {
     @State private var showingAgents = false
     @State private var showingExecution = false
     @State private var expandedStepID: UUID?
+    @State private var moveIssue: String?
 
     init(
         endpoint: AgentWorkflowEndpoint, definition: AgentWorkflowDefinition, isNew: Bool,
@@ -147,6 +149,9 @@ struct AgentWorkflowEditor: View {
                             }
                         }
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-agents-toggle", disabled: importing))
+                }
+                if !draft.nodes.isEmpty {
+                    Section("Workflow map") { AgentWorkflowDiagram(definition: draft) }
                 }
                 Section("Steps") {
                     if draft.nodes.isEmpty {
@@ -266,7 +271,14 @@ struct AgentWorkflowEditor: View {
                         } label: {
                             stepSummary(node)
                         }
-                        .disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-step-toggle-\(node.id)", disabled: importing, remove: { remove(node.id) }))
+                        .disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(
+                            id: "workflow-step-toggle-\(node.id)", disabled: importing, remove: { remove(node.id) },
+                            steps: draft.nodes, stepID: node.id, move: { moveNode(node.id, to: $0) }
+                        ))
+                    }
+                    if draft.nodes.count > 1 {
+                        Text("Use the reorder menu on a step to insert it at another position. Its upstream and downstream connections update together.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Section {
@@ -355,6 +367,13 @@ struct AgentWorkflowEditor: View {
         .frame(minWidth: 520, idealWidth: 640, minHeight: 500, idealHeight: 700)
         #endif
         .interactiveDismissDisabled(saving || importing || !importedIDs.isEmpty)
+        .alert("Cannot move step", isPresented: Binding(get: { moveIssue != nil }, set: {
+            if !$0 {
+                moveIssue = nil
+            }
+        })) {
+            Button("OK", role: .cancel) { moveIssue = nil }
+        } message: { Text(moveIssue ?? "") }
         .task(id: activeImport?.id) {
             guard let activeImport else { return }
             await activeImport.perform()
@@ -530,6 +549,15 @@ struct AgentWorkflowEditor: View {
         expandedStepID = node.id
     }
 
+    private func moveNode(_ id: UUID, to index: Int) {
+        guard !importing, !saving else { return }
+        do {
+            try withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                try draft.moveStep(id, to: index)
+            }
+        } catch { moveIssue = error.localizedDescription }
+    }
+
     private func remove(_ nodeID: UUID) {
         guard !importing else { return }
         if expandedStepID == nodeID {
@@ -658,6 +686,9 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
     let id: String
     let disabled: Bool
     var remove: (() -> Void)? = nil
+    var steps: [AgentWorkflowNode] = []
+    var stepID: UUID?
+    var move: ((Int) -> Void)?
 
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -679,6 +710,34 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
                 .disabled(disabled)
                 .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
                 .accessibilityIdentifier(id)
+                if let move, let index = steps.firstIndex(where: { $0.id == stepID }) {
+                    Menu {
+                        Button { move(index - 1) } label: { Label("Move earlier", symbol: .arrowUp) }.disabled(index == 0)
+                        Button { move(index + 1) } label: { Label("Move later", symbol: .arrowDown) }.disabled(index + 1 == steps.count)
+                        Divider()
+                        Menu("Move before…") {
+                            ForEach(Array(steps.enumerated()), id: \.element.id) { position, step in
+                                if step.id != stepID {
+                                    Button("\(position + 1). \(step.name)") { move(position - (position > index ? 1 : 0)) }
+                                        .disabled(position == index + 1)
+                                }
+                            }
+                        }
+                        Button("Move to end") { move(steps.count - 1) }.disabled(index + 1 == steps.count)
+                    } label: {
+                        Label("Reorder step", symbol: .arrowUpArrowDown).labelStyle(.iconOnly)
+                        #if os(iOS)
+                            .frame(minWidth: 44, minHeight: 44)
+                        #endif
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    #endif
+                    .buttonStyle(.borderless)
+                    .help("Move step and reconnect its neighbors")
+                    .disabled(disabled || steps.count < 2)
+                    .accessibilityIdentifier("\(id)-reorder")
+                }
                 if let remove {
                     Button(role: .destructive, action: remove) { Label("Remove step", symbol: .trash) }
                         .labelStyle(.iconOnly)

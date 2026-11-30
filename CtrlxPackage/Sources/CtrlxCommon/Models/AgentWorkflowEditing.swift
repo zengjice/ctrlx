@@ -70,6 +70,79 @@ extension AgentWorkflowDefinition {
         }
     }
 
+    /// Relocate a step by splicing its old neighbors together, then inserting it at the new position.
+    mutating func moveStep(_ id: UUID, to destination: Int) throws {
+        guard let origin = nodes.firstIndex(where: { $0.id == id }), nodes.indices.contains(destination), origin != destination else { return }
+        var moved = self
+        let exit = loopExit
+        let incoming = edges.filter { $0.target == id && $0 != exit }
+        let outgoing = edges.filter { $0.source == id && $0 != exit }
+        if entryNodeID == id {
+            guard outgoing.count == 1 else { throw AgentWorkflowError("The first step must have a single next step before it can be moved.") }
+            moved.entryNodeID = outgoing[0].target
+        }
+        if loop?.entryNodeID == id {
+            guard outgoing.count == 1 else { throw AgentWorkflowError("Choose a single next step for the start of the loop before moving it.") }
+            moved.loop?.entryNodeID = outgoing[0].target
+        }
+        if loop?.finalNodeID == id {
+            guard incoming.count == 1 else { throw AgentWorkflowError("Join the loop's branches before moving its final step.") }
+            moved.loop?.finalNodeID = incoming[0].source
+        }
+        moved.edges.removeAll { $0.source == id || $0.target == id }
+        for previous in incoming {
+            for next in outgoing {
+                moved.joinStepConnection(.init(source: previous.source, target: next.target, includesResult: previous.includesResult && next.includesResult))
+            }
+        }
+        if let exit, exit.source == id {
+            moved.edges.append(exit)
+        } else if let exit, exit.target == id {
+            guard outgoing.count == 1 else { throw AgentWorkflowError("Keep a single next step after loop approval before moving this step.") }
+            moved.loop?.exitNodeID = outgoing[0].target
+            moved.joinStepConnection(.init(source: exit.source, target: outgoing[0].target, includesResult: exit.includesResult))
+        }
+
+        let step = moved.nodes.remove(at: origin)
+        moved.nodes.insert(step, at: destination)
+        if destination + 1 < moved.nodes.count {
+            let next = moved.nodes[destination + 1].id
+            let connections = moved.edges.filter { $0.target == next }
+            moved.edges.removeAll { $0.target == next }
+            for connection in connections {
+                moved.joinStepConnection(.init(source: connection.source, target: id, includesResult: incoming.first(where: { $0.source == connection.source })?.includesResult ?? connection.includesResult))
+            }
+            moved.joinStepConnection(.init(source: id, target: next, includesResult: outgoing.first(where: { $0.target == next })?.includesResult ?? true))
+            if moved.entryNodeID == next {
+                moved.entryNodeID = id
+            }
+            if moved.loop?.exitNodeID == next {
+                moved.loop?.exitNodeID = id
+            }
+        } else {
+            let previous = moved.nodes[destination - 1].id
+            let connections = moved.edges.filter { $0.source == previous && $0 != moved.loopExit }
+            moved.edges.removeAll { connections.contains($0) }
+            moved.joinStepConnection(.init(source: previous, target: id, includesResult: incoming.first(where: { $0.source == previous })?.includesResult ?? true))
+            for connection in connections {
+                moved.joinStepConnection(.init(source: id, target: connection.target, includesResult: outgoing.first(where: { $0.target == connection.target })?.includesResult ?? connection.includesResult))
+            }
+            if moved.loop?.finalNodeID == previous {
+                moved.loop?.finalNodeID = id
+            }
+        }
+        try AgentWorkflowWire.validate(moved)
+        self = moved
+    }
+
+    private mutating func joinStepConnection(_ edge: AgentWorkflowEdge) {
+        if let index = edges.firstIndex(where: { $0.source == edge.source && $0.target == edge.target }) {
+            edges[index].includesResult = edges[index].includesResult || edge.includesResult
+        } else {
+            edges.append(edge)
+        }
+    }
+
     var canRemoveLoopExit: Bool {
         loopExit != nil && appendAfterSteps.count == 1
     }

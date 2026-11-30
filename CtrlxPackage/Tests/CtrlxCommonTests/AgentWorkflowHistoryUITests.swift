@@ -128,6 +128,8 @@
                 #expect(element(text, in: window, attributeName: "accessibilityValue") != nil)
             }
             #expect(element("workflow-run-retry-task", in: window) == nil)
+            try await waitUntil { element("workflow-diagram", in: window) != nil }
+            #expect(element("workflow-diagram-step-\(node.id)", in: window) != nil)
             let reads = (taskReads, attachmentReads)
             let previousHistory = historyReads
             _ = try press(#require(element("workflow-run-refresh", in: window)))

@@ -96,6 +96,40 @@
             try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
         }
 
+        @Test(arguments: ["light", "dark", "large-type"])
+        func workflowMapRendersLoopAndRuntimeStatus(mode: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var definition = AgentWorkflowDefinition(name: "Develop and review", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
+            AgentWorkflowReviewTemplate.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
+            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            for (index, node) in definition.nodes.prefix(2).enumerated() {
+                let id = UUID()
+                let delivery = AgentWorkflowDelivery(runID: run.id, round: 1, invocationID: id, toAgentID: node.agentInstanceID, sources: [], input: .init())
+                var invocation = AgentWorkflowInvocation(id: id, nodeID: node.id, round: 1, delivery: delivery, createdAt: Date())
+                invocation.status = index == 0 ? .succeeded : .running
+                run.invocations.append(invocation)
+            }
+            let state = AgentWorkflowRunState(run, currentInstances: [])
+            let hosting = NSHostingView(rootView: VStack(alignment: .leading, spacing: 14) {
+                Text("Develop, review and repair").font(.title3.bold())
+                Text("Round 1 · Review is running").font(.subheadline).foregroundStyle(.secondary)
+                AgentWorkflowDiagram(definition: definition, state: state)
+            }
+            .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(.background)
+            .environment(\.colorScheme, mode == "dark" ? .dark : .light)
+            .environment(\.dynamicTypeSize, mode == "large-type" ? .accessibility2 : .large))
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 1_460, height: mode == "large-type" ? 600 : 310), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            try await wait { element("workflow-diagram-step-\(definition.nodes[0].id)", in: window) != nil }
+            #expect(element("workflow-diagram", in: window) != nil)
+            try capture(hosting, name: "workflow-map-\(mode)")
+        }
+
         @Test(arguments: [
             "pending", "save-after-timeout", "cancel-after-timeout", "save-timeout-in-editor", "cancel-timeout-in-editor",
             "save-catalog-timeout-in-editor", "cancel-catalog-timeout-in-editor",
@@ -589,6 +623,7 @@
             #expect(inputs(in: hosting).isEmpty)
             for node in original.nodes {
                 #expect(element("workflow-step-toggle-\(node.id)", in: window) != nil)
+                #expect(element("workflow-step-toggle-\(node.id)-reorder", in: window) != nil)
             }
             try capture(hosting, name: "compact-overview")
             let first = original.nodes[0]
