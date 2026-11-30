@@ -1,6 +1,43 @@
 import Foundation
 
-enum VoiceInputVocabulary {
+public enum VoiceInputVocabulary {
+    public struct Snapshot: Codable, Equatable, Sendable {
+        public let terms: [String]
+        public let aliasHints: [String]
+    }
+
+    public static func snapshot(context: VoiceInputContextSnapshot?, personal: PersonalVocabulary) -> Snapshot {
+        let path = context?.paneMetadata.first(where: { $0.hasPrefix("Current path: ") })
+            .map { URL(fileURLWithPath: String($0.dropFirst(14)), isDirectory: true).standardizedFileURL.path }
+        let relevant = personal.entries.filter { entry in
+            guard let project = entry.projectDirectory else { return true }
+            guard let path else { return false }
+            return path == project || path.hasPrefix(project == "/" ? "/" : project + "/")
+        }.sorted { lhs, rhs in
+            let a = lhs.projectDirectory?.count ?? 0, b = rhs.projectDirectory?.count ?? 0
+            return a == b ? PersonalVocabulary.key(lhs.term) < PersonalVocabulary.key(rhs.term) : a > b
+        }
+        var selected: [String] = [], seen: Set<String> = []
+        for term in relevant.map(\.term) + terms(for: context) where seen.insert(PersonalVocabulary.key(term)).inserted {
+            selected.append(term)
+            if selected.count == 100 {
+                break
+            }
+        }
+        let selectedKeys = Set(selected.map(PersonalVocabulary.key))
+        var aliasKeys: Set<String> = []
+        var hints: [String] = []
+        for entry in relevant where selectedKeys.contains(PersonalVocabulary.key(entry.term)) {
+            for alias in entry.aliases where !selectedKeys.contains(PersonalVocabulary.key(alias)) && aliasKeys.insert(PersonalVocabulary.key(alias)).inserted {
+                hints.append("\(alias) → \(entry.term)")
+                if hints.count == 100 {
+                    return .init(terms: selected, aliasHints: hints)
+                }
+            }
+        }
+        return .init(terms: selected, aliasHints: hints)
+    }
+
     private static let ctrlXTerms = [
         "CtrlX",
         "host",

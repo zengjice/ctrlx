@@ -30,6 +30,7 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
     let providerID: String?
     let forkSource: AgentWorkflowInstance?
     var initialInput: String? = nil
+    var vocabularyTask: VocabularyOrbiterTask? = nil
 }
 
 /// A role/source association with an existing Agent, or an unresolved creation
@@ -142,7 +143,54 @@ actor OrbiterStore {
         if !FileManager.default.fileExists(atPath: file.path) {
             try Data(text.utf8).write(to: file, options: .withoutOverwriting)
         }
+        if let task = creation.vocabularyTask {
+            guard task.version == 1, creation.directory == directory.path else { throw AgentWorkflowError("Invalid vocabulary preset workspace or version.") }
+            _ = try task.input.expectedCollection()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            for (name, data) in try [
+                ("AGENTS.md", Data(VocabularyOrbiterTask.instructions.utf8)),
+                ("CLAUDE.md", Data(VocabularyOrbiterTask.instructions.utf8)),
+                ("INPUT.json", encoder.encode(task.input)),
+            ] {
+                let target = directory.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: target.path) {
+                    let values = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    guard
+                        values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == data.count,
+                        try Data(contentsOf: target) == data else { throw AgentWorkflowError("Vocabulary preset materials changed. They were preserved; start a new collection request.") }
+                } else {
+                    try data.write(to: target, options: .withoutOverwriting)
+                }
+            }
+        }
         return directory.path
+    }
+
+    func materialsDirectory(_ id: UUID) -> String {
+        paths.orbiterDirectory(id).path
+    }
+
+    func vocabularyProposal(_ creation: OrbiterCreation) throws -> VocabularyCollection {
+        guard let task = creation.vocabularyTask, task.version == 1 else { throw AgentWorkflowError("This is not a supported vocabulary preset task.") }
+        let directory = paths.orbiterDirectory(creation.id)
+        let report = directory.appendingPathComponent("RESULT.md")
+        let reportValues = try report.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard
+            reportValues.isRegularFile == true, reportValues.isSymbolicLink != true,
+            let size = reportValues.fileSize, (1...65_536).contains(size) else {
+            throw VocabularyError("The vocabulary task must produce a regular, nonempty RESULT.md up to 64 KiB.")
+        }
+        let file = directory.appendingPathComponent("COLLECTION.json")
+        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw VocabularyError("The vocabulary result must be a regular COLLECTION.json file.") }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: VocabularyOrbiterTask.maximumResultBytes + 1) ?? Data()
+        guard data.count <= VocabularyOrbiterTask.maximumResultBytes else { throw VocabularyError("The vocabulary result exceeds 64 KiB.") }
+        let proposal = try JSONDecoder().decode(VocabularyCollection.self, from: data)
+        try task.input.validate(proposal)
+        return proposal
     }
 
     private func validate(_ index: OrbiterIndex) throws {

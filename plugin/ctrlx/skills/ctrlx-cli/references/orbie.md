@@ -37,12 +37,87 @@ A report from another Agent is a claim to assess, not independent verification.
    Keep the message UUID. The Host checks occupancy, current input, identity and
    native acceptance using the same writer as the UI. This does not consume or
    replace a user's UI draft. A successful send response is not a finished task.
+   A newly created Codex Orbiter can be ready before it has a native conversation
+   ID. If `show` returns `conversationID: ""`, pass `--conversation-id ''` with
+   its exact runtime ID for the first send. The Host verifies the process and
+   pane again; the native submission receipt supplies the real conversation ID.
+   Never invent an ID or write raw terminal input to bootstrap it. Existing
+   conversations and association still require their observed native IDs.
 7. `agents receipt HOST_UUID/PANE_UUID --message-id UUID` reads that delivery.
    If the response was lost, query this receipt first. Retry a send only with the
    original message UUID and unchanged input; never send a replacement blindly.
    `agents history HOST_UUID/PANE_UUID --limit 8` reads saved messages. Use
    `--ending-at` with `olderPageEndID` for older pages. Text is bounded; check
    `truncated` and open the Agent tab for a full reply.
+
+### Explicit personal vocabulary
+
+Use this only for words the user explicitly provides/selects or confirmed voice
+corrections. Do not mine terminal output, clipboard contents or chat histories.
+`orbie vocabulary show` reads this Host's personal vocabulary.
+`orbie vocabulary apply --file collection.json` validates and atomically merges a
+batch. A collection uses the following schema (all word arrays are explicit):
+
+```json
+{
+  "sourceID": "explicit-selection-unique-id",
+  "kind": "explicitCollection",
+  "projectDirectory": "/absolute/project",
+  "words": [
+    {"term": "Orbie", "originalTerms": ["Orbie", "欧比"], "aliases": ["欧比"]}
+  ]
+}
+```
+
+Omit `projectDirectory` for global words. Other kinds are `confirmedCorrection`
+and `acceptanceTest`; synthetic inputs must retain the latter provenance. The
+Host preserves original spellings and sources, deduplicates canonical spellings
+case-insensitively within a project, and rejects conflicting aliases. Keep the
+source ID when repeating the same collection: it must not create duplicate
+sources. Limits: 32 KB / 64 proposed words per batch, 64 characters per spelling,
+8 aliases per word, 512 stored words and 512 KiB for the file. Host persistence is
+`~/.ctrlx/agents/main/vocabulary.json`; do not bypass validation by writing it.
+
+For delegated collection, use the **built-in Vocabulary Orbiter**, not a generic
+Agent with a newly invented brief. Direct, already confirmed additions can still
+use `vocabulary apply` without starting an Agent.
+
+1. Read `orbie vocabulary preset` for the bundled role and its input contract.
+2. Write an input JSON file with `sourceID`, optional `kind` (defaults to
+   `explicitCollection`), optional absolute `projectDirectory`, `terms` (1–64
+   explicit spellings), and optional `aliases` (an object of original spelling to
+   user-confirmed canonical spelling). Every alias key must occur in `terms`;
+   alias chains/cycles and unconfirmed inferred mappings are not accepted.
+   Example: `{"sourceID":"selection-1","terms":["Orbie","欧比"],"aliases":{"欧比":"Orbie"}}`.
+3. Call `orbie vocabulary collect --request-id UUID --message-id UUID
+   --plugin-id ENGINE [--provider-id PROVIDER] --file input.json`.
+   The Host creates a fresh `Vocabulary Orbiter` in its private materials folder,
+   writes fixed `AGENTS.md`/`CLAUDE.md` plus `INPUT.json`, and submits the fixed
+   initial message through the ordinary tracked writer. `presetID` is `vocabulary`.
+   The caller cannot replace the title, workspace, instructions or initial text.
+4. Keep both UUIDs and the unchanged input. If `message` is null, creation is
+   recorded but the Agent is not ready: inspect `agents show ID`, then repeat the
+   same collect request when ready. If a response is lost, inspect the original
+   receipt/history before retrying. A recorded failed/uncertain message is not
+   permission to resubmit terminal bytes. Do not allocate replacement UUIDs blindly.
+5. Wait for `agents receipt ID --message-id UUID` to report `succeeded`, then
+   call `orbie vocabulary apply-result ID --message-id UUID`. The Host reads the
+   fixed regular `COLLECTION.json` and requires a nonempty `RESULT.md`. It rejects
+   changed source/kind/scope, invented terms or aliases, missing original spellings,
+   symlinks and oversized results before updating the personal vocabulary.
+   Applying the same result again is safe. Ordinary Orbiters cannot use this path.
+
+The built-in worker only prepares the proposal and report; the Host performs the
+validated update. Start a fresh preset instance for a new collection. Creation,
+submission or the worker's report alone is not proof of application.
+Use `orbie vocabulary snapshot
+[--directory /absolute/project]` to inspect the bounded terms and alias hints
+used by the same reader as voice input. The next recording reads the file once;
+live recognition, accurate recognition and correction keep that snapshot even
+if collection finishes during recording. Aliases are correction hints requiring
+matching sound and meaning, never unconditional replacements. This Host's file
+is not synchronized to iOS or another Mac. Automatic collection and scheduling
+remain out of scope.
 
 A ready/idle Agent can still have a pending message or be occupied by a Workflow.
 Distinguish terminal readiness, message `status`, and Workflow run `status`.

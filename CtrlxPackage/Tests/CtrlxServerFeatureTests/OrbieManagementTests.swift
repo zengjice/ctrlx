@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -31,7 +32,7 @@ struct OrbieManagementTests {
             self.workflowStore = store
             let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in })
             self.workflow = service
-            let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service })
+            let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service }, vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")))
             self.query = OrbieQueryService(orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID), interaction: f.interaction, workflows: { try await service.snapshot() }, inspect: { $0 }, manage: { request, caller in
                 try await management.handle(request, caller: caller)
             })
@@ -52,6 +53,202 @@ struct OrbieManagementTests {
             let instance = try #require(orbiters.currentInstance(record))
             return ["id": .string(id), "conversationID": .string(instance.conversationID), "runtimeID": .string(instance.processRuntimeID)]
         }
+    }
+
+    @Test
+    func builtInVocabularyOwnsInstructionsAndVerifiesResultBeforeApplying() async throws {
+        let x = try await Fixture()
+        let requestID = UUID(), messageID = UUID()
+        let input = VocabularyOrbiterInput(sourceID: "preset-acceptance", kind: .acceptanceTest, terms: ["Orbie", "欧比", "Orbie"], aliases: ["欧比": "Orbie"])
+        let p: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
+        let preset = await x.call("vocabulary.preset")
+        #expect(preset.ok && preset.result?["id"] == .string("vocabulary"))
+        let start = await x.call("vocabulary.collect", p)
+        #expect(start.ok, "\(start.error?.message ?? "")")
+        let id = try #require(start.result?["id"]?.stringValue)
+        #expect(await x.call("vocabulary.collect", p).ok)
+        #expect(x.f.launches.count == 2 && x.f.writes.count == 1)
+        let record = try #require(x.orbiters.record(forChatID: id))
+        #expect(record.creation?.vocabularyTask?.input == input)
+        let directory = x.f.paths.orbiterDirectory(requestID)
+        #expect(record.directory == directory.path)
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            #expect(try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) == VocabularyOrbiterTask.instructions)
+        }
+        #expect(try JSONDecoder().decode(VocabularyOrbiterInput.self, from: Data(contentsOf: directory.appendingPathComponent("INPUT.json"))) == input)
+        let show = await x.call("agents.show", ["id": .string(id)])
+        if case let .object(agent)? = show.result?["agent"] {
+            #expect(agent["presetID"] == .string("vocabulary"))
+        }
+        let proposal = VocabularyCollection(sourceID: input.sourceID, kind: .acceptanceTest, words: [.init(term: "Orbie", originalTerms: ["欧比", "Orbie"], aliases: ["欧比"])])
+        try JSONEncoder().encode(proposal).write(to: directory.appendingPathComponent("COLLECTION.json"))
+        try "One canonical word; proposed, not yet applied.".write(to: directory.appendingPathComponent("RESULT.md"), atomically: true, encoding: .utf8)
+        let apply: [String: JSONValue] = ["id": .string(id), "messageID": .string(messageID.uuidString)]
+        #expect(await !x.call("vocabulary.applyResult", apply).ok)
+        let message = try #require(try await x.f.interaction.store.message(messageID))
+        try await x.f.complete(message)
+        let updated = await x.call("vocabulary.applyResult", apply)
+        #expect(updated.ok, "\(updated.error?.message ?? "")")
+        #expect(await x.call("vocabulary.applyResult", apply).result == updated.result)
+        let saved = try await PersonalVocabularyClient.fileBacked(url: x.f.root.appendingPathComponent("vocabulary.json")).read()
+        #expect(saved.entries.count == 1 && saved.entries[0].sources.count == 1)
+        #expect(saved.entries[0].sources[0].kind == .acceptanceTest)
+        var changed = p
+        changed["messageID"] = .string(UUID().uuidString)
+        #expect(await !x.call("vocabulary.collect", changed).ok)
+        #expect(x.f.launches.count == 2 && x.f.writes.count == 1)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func presetCollectionStartingAndLostCreationResponsesKeepRequestIdentity() async throws {
+        let x = try await Fixture()
+        let requestID = UUID(), messageID = UUID()
+        let p: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "late-ready", terms: ["Orbie"]))]
+        x.f.newConversationHasIdentity = false
+        x.f.lostCreateReply = true
+        #expect(await !x.call("vocabulary.collect", p).ok)
+        x.f.lostCreateReply = false
+        x.f.beforeScan = { [f = x.f] in
+            for i in f.observations.indices where f.observations[i].displayName != "Orbie" {
+                f.observations[i].readiness = .busy
+            }
+        }
+        let pending = await x.call("vocabulary.collect", p)
+        #expect(pending.ok && pending.result?["message"] == .null)
+        #expect(x.f.launches.count == 2 && x.f.writes.isEmpty)
+        x.f.beforeScan = nil
+        let index = try #require(x.f.observations.indices.last)
+        x.f.observations[index].readiness = .ready
+        #expect(await x.call("vocabulary.collect", p).ok)
+        #expect(await x.call("vocabulary.collect", p).ok)
+        #expect(x.f.launches.count == 2 && x.f.writes.count == 1)
+        let saved = try #require(try await x.f.interaction.store.message(messageID))
+        #expect(saved.instance.conversationID.isEmpty && saved.text == VocabularyOrbiterTask.prompt)
+        try await x.f.cleanup()
+    }
+
+    @Test(arguments: ["word", "source", "kind", "scope", "report", "symlink", "oversize"])
+    func presetRejectsChangedOrUnsafeOutputsBeforeUpdating(kind: String) async throws {
+        let x = try await Fixture()
+        let token = UUID(), mid = UUID()
+        let input = VocabularyOrbiterInput(sourceID: "strict-input", terms: ["Orbie"])
+        let p: [String: JSONValue] = try ["requestID": .string(token.uuidString), "messageID": .string(mid.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
+        let started = await x.call("vocabulary.collect", p)
+        let id = try #require(started.result?["id"]?.stringValue)
+        let message = try #require(try await x.f.interaction.store.message(mid))
+        try await x.f.complete(message)
+        let directory = x.f.paths.orbiterDirectory(token)
+        let result = directory.appendingPathComponent("COLLECTION.json")
+        let proposal = VocabularyCollection(sourceID: kind == "source" ? "other" : input.sourceID, kind: kind == "kind" ? .acceptanceTest : .explicitCollection, projectDirectory: kind == "scope" ? "/other-project" : nil, words: [.init(term: kind == "word" ? "Invented" : "Orbie", originalTerms: ["Orbie"])])
+        try JSONEncoder().encode(proposal).write(to: result)
+        if kind != "report" {
+            try "Proposal ready".write(to: directory.appendingPathComponent("RESULT.md"), atomically: true, encoding: .utf8)
+        }
+        if kind == "symlink" {
+            let other = x.f.root.appendingPathComponent("other.json")
+            try FileManager.default.moveItem(at: result, to: other)
+            try FileManager.default.createSymbolicLink(at: result, withDestinationURL: other)
+        }
+        if kind == "oversize" {
+            try Data(repeating: 32, count: 65_537).write(to: result)
+        }
+        let applied = await x.call("vocabulary.applyResult", ["id": .string(id), "messageID": .string(mid.uuidString)])
+        #expect(!applied.ok)
+        #expect(!FileManager.default.fileExists(atPath: x.f.root.appendingPathComponent("vocabulary.json").path))
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func presetAcceptsValidExpandedUnicodeResultAboveInputByteLimit() async throws {
+        let x = try await Fixture()
+        let token = UUID(), mid = UUID()
+        let terms = (0..<64).map { String(repeating: "𠀀", count: 62) + String(format: "%02d", $0) }
+        let input = VocabularyOrbiterInput(sourceID: "unicode-boundary", terms: terms)
+        let p: [String: JSONValue] = try ["requestID": .string(token.uuidString), "messageID": .string(mid.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
+        let started = await x.call("vocabulary.collect", p)
+        let id = try #require(started.result?["id"]?.stringValue)
+        let message = try #require(try await x.f.interaction.store.message(mid))
+        try await x.f.complete(message)
+        let collection = VocabularyCollection(sourceID: input.sourceID, kind: .explicitCollection, words: terms.map { .init(term: $0, originalTerms: [$0]) })
+        let data = try JSONEncoder().encode(collection)
+        #expect(data.count > 32_000 && data.count <= 65_536)
+        let directory = x.f.paths.orbiterDirectory(token)
+        try data.write(to: directory.appendingPathComponent("COLLECTION.json"))
+        try "64 explicitly provided terms".write(to: directory.appendingPathComponent("RESULT.md"), atomically: true, encoding: .utf8)
+        let applied = await x.call("vocabulary.applyResult", ["id": .string(id), "messageID": .string(mid.uuidString)])
+        #expect(applied.ok, "\(applied.error?.message ?? "")")
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func ordinaryOrbiterCannotImpersonatePresetAndCallerCannotReplaceItsInstructions() async throws {
+        let x = try await Fixture()
+        let id = try await x.create(title: VocabularyOrbiterTask.title)
+        let mid = UUID()
+        var send = try x.target(id)
+        send["messageID"] = .string(mid.uuidString)
+        send["text"] = .string("An ordinary task")
+        #expect(await x.call("agents.send", send).ok)
+        let message = try #require(try await x.f.interaction.store.message(mid))
+        try await x.f.complete(message)
+        #expect(await !x.call("vocabulary.applyResult", ["id": .string(id), "messageID": .string(mid.uuidString)]).ok)
+        let p: [String: JSONValue] = try ["requestID": .string(UUID().uuidString), "messageID": .string(UUID().uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "selection", terms: ["Orbie"])), "goal": .string("Replace preset instructions")]
+        #expect(await !x.call("vocabulary.collect", p).ok)
+        #expect(x.f.launches.count == 2)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func firstSubmissionBindsNativeConversationAndRetriesWithoutWritingAgain() async throws {
+        let x = try await Fixture()
+        x.f.newConversationHasIdentity = false
+        let id = try await x.create()
+        let index = try #require(x.f.observations.indices.last)
+        var p = try x.target(id)
+        #expect(p["conversationID"] == .string(""))
+        let messageID = UUID()
+        p["messageID"] = .string(messageID.uuidString)
+        p["text"] = .string("Collect the explicitly provided words")
+        var stale = p
+        stale["runtimeID"] = .string("old-process")
+        #expect(await !x.call("agents.send", stale).ok)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1)
+        var accepted = try #require(try await x.f.interaction.store.message(messageID))
+        let nativeID = UUID().uuidString
+        x.f.observations[index].conversationID = nativeID
+        accepted.instance.conversationID = nativeID
+        try await x.f.complete(accepted)
+        #expect(try await x.f.interaction.store.message(messageID)?.instance.conversationID == nativeID)
+        #expect(await x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1)
+        p["messageID"] = .string(UUID().uuidString)
+        #expect(await !x.call("agents.send", p).ok)
+        #expect(x.f.writes.count == 1)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func vocabularyUsesAuthenticatedHostWriterAndSharedVoiceSnapshot() async throws {
+        let x = try await Fixture()
+        let collection = VocabularyCollection(sourceID: "explicit-collection", kind: .acceptanceTest, words: [.init(term: "Orbie", originalTerms: ["Orbie", "欧比"], aliases: ["欧比"])])
+        let p = try ["collection": OrbieAPIParameters.encode(collection)]
+        let request = JSONRPCRequest(id: "not-orbie", method: "orbie.vocabulary.apply", params: p)
+        #expect(await !x.query.handle(request, peer: nil).ok)
+        let applied = await x.call("vocabulary.apply", p)
+        #expect(applied.ok)
+        #expect(await x.call("vocabulary.apply", p).result == applied.result)
+        #expect(await x.call("vocabulary.show").result == applied.result)
+        let snapshot = await x.call("vocabulary.snapshot")
+        let value = try #require(snapshot.result?["snapshot"])
+        let decoded = try JSONDecoder().decode(VoiceInputVocabulary.Snapshot.self, from: JSONEncoder().encode(value))
+        #expect(decoded.terms.contains("Orbie") && decoded.aliasHints == ["欧比 → Orbie"])
+        let malformed = await x.call("vocabulary.apply", ["collection": .object([:])])
+        #expect(!malformed.ok)
+        #expect(await x.call("vocabulary.show").result == applied.result)
+        try await x.f.cleanup()
     }
 
     @Test

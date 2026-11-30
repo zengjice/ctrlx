@@ -29,6 +29,7 @@
         @ObservationIgnored private var audioEngine: AVAudioEngine?
         @ObservationIgnored @Dependency(VoiceInputAuthorization.self) private var authorization
         @ObservationIgnored @Dependency(PreferencesService.self) private var preferences
+        @ObservationIgnored @Dependency(PersonalVocabularyClient.self) private var vocabulary
         @ObservationIgnored private let audioMonitor = VoiceInputAudioMonitor()
         @ObservationIgnored private var canStartRecording: @MainActor @Sendable () -> Bool = { true }
         @ObservationIgnored private var localeIdentifier = VoiceInputLanguage.system.localeIdentifier
@@ -134,6 +135,20 @@
 
             permissionTask = Task { [weak self] in
                 guard !Task.isCancelled, let self else { return }
+                do {
+                    let personal = try await vocabulary.read()
+                    guard !Task.isCancelled else { return }
+                    let snapshot = VoiceInputVocabulary.snapshot(context: context, personal: personal)
+                    contextualTerms = snapshot.terms
+                    recognitionContext = VoiceInputContextSnapshot(
+                        paneMetadata: context?.paneMetadata ?? [], terminalText: context?.terminalText,
+                        inputDraft: context?.inputDraft, vocabularyHints: snapshot.aliasHints
+                    )
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    finishPermissionRequest(message: "Could not read personal vocabulary: \(error.localizedDescription)")
+                    return
+                }
                 let speechStatus = await authorization.speech()
                 guard !Task.isCancelled else { return }
                 guard speechStatus == .authorized else {

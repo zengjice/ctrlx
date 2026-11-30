@@ -15,6 +15,7 @@ struct OrbieAgentSummary: Codable, Equatable, Identifiable, Sendable {
     var conversationID: String?
     var runtimeID: String?
     var availability: String?
+    var presetID: String?
 }
 
 enum OrbieAgentCatalog {
@@ -34,7 +35,8 @@ enum OrbieAgentCatalog {
                 resultMessageID: history.last(where: { $0.status == .succeeded && $0.answer != nil })?.id,
                 reportTruncated: history.reversed().compactMap(\.answer).first.map { $0.utf8.count > 2_000 },
                 conversationID: current?.conversationID,
-                runtimeID: current?.processRuntimeID
+                runtimeID: current?.processRuntimeID,
+                presetID: record.creation?.vocabularyTask.map { _ in VocabularyOrbiterTask.presetID }
             )
         }.sorted { $0.updatedAt == $1.updatedAt ? $0.id < $1.id : $0.updatedAt > $1.updatedAt }
     }

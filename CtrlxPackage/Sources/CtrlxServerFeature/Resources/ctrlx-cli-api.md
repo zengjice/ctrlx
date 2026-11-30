@@ -1000,6 +1000,12 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | Commands under `ctrlx orbie` | Wire methods | Parameters |
 | --- | --- | --- |
 | `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
+| `vocabulary preset` | `orbie.vocabulary.preset` | none; bundled Vocabulary Orbiter instructions and input example |
+| `vocabulary collect --file JSON` | `orbie.vocabulary.collect` | `requestID`, `messageID`, `pluginID`, optional `providerID`, structured `input` |
+| `vocabulary apply-result` | `orbie.vocabulary.applyResult` | preset Orbiter `id`, original `messageID`; requires verified success |
+| `vocabulary show` | `orbie.vocabulary.show` | none; returns validated personal words and provenance |
+| `vocabulary apply --file JSON` | `orbie.vocabulary.apply` | `collection`: bounded explicit collection JSON |
+| `vocabulary snapshot` | `orbie.vocabulary.snapshot` | optional absolute project `directory`; next-recording terms and alias hints |
 | `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`; `since` only for list |
 | `agents show` | `orbie.agents.show` | `id` |
 | `agents create` | `orbie.agents.create` | `requestID`, `title`, `directory`, `goal`, `pluginID`, optional `providerID` |
@@ -1028,6 +1034,50 @@ discover supplies local candidates. History uses `olderPageEndID`. Names/paths,
 message summaries and answers are bounded; inspect truncation flags. Show separates
 latest delivery state from latest confirmed result. A ready terminal is not task
 completion. Uncertain deliveries must be reconciled, never blindly replaced.
+
+For a ready new Codex Orbiter only, `agents send --conversation-id ''` may use the
+empty conversation returned by `show`, together with that process's exact runtime
+ID. The shared writer still verifies the current process, pane and empty input;
+only its native submission receipt binds the actual conversation. An established
+conversation or association requires its native ID. Retry the original message
+ID and unchanged payload after a lost response; it never resubmits terminal input.
+
+Vocabulary batches use `sourceID`, `kind` (`explicitCollection`,
+`confirmedCorrection`, `acceptanceTest`), optional absolute `projectDirectory`,
+and `words` containing `term`, `originalTerms`, `aliases`. Only explicitly
+collected words are allowed; synthetic trials retain `acceptanceTest` provenance.
+The Host merges case-insensitively within each project, preserves source spellings,
+rejects alias conflicts and atomically saves `~/.ctrlx/agents/main/vocabulary.json`.
+Repeating the same source/batch is idempotent. Limits are 32 KB and 64 proposed
+words per batch, 64 characters per spelling, 8 aliases and 32 sources per word,
+512 saved words and 512 KiB total. `snapshot` uses the same shared selector as
+recording startup (at most 100 canonical terms). Each recording freezes those
+terms and alias hints through recognition and correction; updates apply next
+time. There is no unconditional replacement, automatic mining or cross-device
+vocabulary sync.
+
+Delegated collection uses the built-in `vocabulary` preset. `collect` accepts
+`input` with `sourceID`, optional `kind` (default `explicitCollection`), optional
+absolute `projectDirectory`, 1–64 explicit `terms`, and optional confirmed
+`aliases` mapping original spelling to canonical spelling. Input is bounded to
+32 KB; alias keys must occur among the terms and mappings must be direct.
+The Host fixes the title, private workspace, instructions and first message,
+persists the preset version/input/message UUID, and prepares `AGENTS.md`,
+`CLAUDE.md`, `INPUT.json` and the normal context file. It never forks a source.
+Ordinary create/send behavior is unchanged.
+
+`collect` is retried only with the same request UUID, message UUID, engine,
+Provider and input. A null `message` means the recorded Agent is not yet ready;
+query its state and repeat the same request. An existing message is returned
+without replaying terminal input. Agent summaries include optional `presetID`.
+
+After the original preset message succeeds through native verification,
+`apply-result` reads only the fixed regular `COLLECTION.json` (64 KiB maximum),
+requires a nonempty regular `RESULT.md` (64 KiB maximum), and validates the
+proposal against the persisted input. Source/kind/scope, original spellings and
+confirmed alias mappings must match; missing or invented words are rejected.
+The existing atomic vocabulary writer performs the merge. Caller-supplied paths,
+ordinary Orbiters, unsuccessful messages and symlink results are rejected.
 Creation IDs and message IDs are durable request identities. Create retains a
 draft and does not send. Reusing a creation ID with changed arguments is rejected.
 Restore never replays work; stop-waiting never kills an Agent. Workflow controls

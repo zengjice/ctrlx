@@ -53,6 +53,8 @@ Fork 后双方独立运行，Orbie 后续对话不会自动进入 Orbiter，Orbi
 
 「词库 Orbiter」等名称代表可复用的任务类型或指令模板，不代表一个不断积累历史的常驻子会话。每次运行创建新的任务实例；Dreaming 等只依赖文件的任务可以直接 New Agent，无须复制 Orbie 的全部历史。
 
+词库整理已有 CtrlX 预置的 `vocabulary` 专用任务定义。Orbie 按需提供显式词语、已确认别名、来源与项目范围，Host 生成固定职责、输入文件和私有工作目录；每次收集新建实例。专用回收接口要求原生完成回执，并按已保存的输入验证提案，再交由程序更新词库。直接确认过的简单新增与去重仍可调用词库写入接口，不必启动分身。
+
 ## 2. 入口与使用流程
 
 Mac 首先提供一个类似 Raycast 的全局唤醒面板：快捷键打开，自由提问交给 Orbie，同时提供任务查找、当前状态和「打开 Agent 标签」入口。面板承载输入、状态和简短结果；完整交互继续使用现有终端。
@@ -159,7 +161,7 @@ Host、持久 window／pane 绑定、原生会话 ID、任务状态等仍由 Ctr
 - 语音输入开始时，把相关个人词条与现有内置词、项目词合并成有上限的快照；实时识别、二次识别和纠错使用同一份快照。整理中的更新从下次录音起生效，不在录音路径中同步调用 Orbie。
 - 词条只是识别与纠错的依据，不做无条件全局替换。例如不能因为收录「会话」，就把所有「绘画」改成「会话」。
 
-当前语音词库已有内置词与少量标签／目录词，但没有上述个人词库文件和持久纠错收集流程。不同识别器对提示词的支持需要分别验证；Apple 对 `DictationTranscriber` 的建议是短词组且总量不超过 100 条，不能把这一限制或效果承诺推广到所有识别器。参见 [Apple contextualStrings](https://developer.apple.com/documentation/speech/analysiscontext/contextualstrings) 及[现有语音输入约定](terminal-quick-actions.md)。
+当前 Mac 手动闭环通过经身份验证的 `orbie vocabulary preset/collect/apply-result` 启动和回收预置词库任务；`show/apply/snapshot` 继续支持确定性读写与检查 `~/.ctrlx/agents/main/vocabulary.json`。Orbiter 仅整理显式输入并提交批次，Host 校验、去重和原子保存；录音入口异步读取一次，最多 100 条规范词及有上限的别名提示，实时识别、二次识别和纠错共用快照。共用模块可供 Apple 客户端使用，但 Host 词库尚不跨设备同步，也没有自动从选区／纠错记录收集的入口。不同识别器对提示词的效果仍需分别验证，不能仅凭文件与快照检查承诺识别准确率。参见[现有语音输入约定](terminal-quick-actions.md)。
 
 ## 5. 复用现有能力，新增最少的产品状态
 
