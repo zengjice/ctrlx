@@ -476,6 +476,125 @@ struct OrbiePanelTests {
         }
     }
 
+    @Test(arguments: [ColorScheme.light, .dark])
+    func fullChatSidebarSwitchesConversationsWithoutMovingDraftsOrSending(scheme: ColorScheme) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let f = try await AgentInteractionTestSupport()
+            let orbie = await f.orbie()
+            try await orbie.create(pluginID: "codex", providerID: nil)
+            orbie.draft = "Show a compact conversation"
+            await orbie.send()
+            try await f.complete(#require(orbie.messages.last), answer: "This is the original Orbie reply.")
+            await orbie.refresh(inspect: false)
+            let orbiters = await f.orbiters()
+            orbiters.draft = .init(title: "Research Orbiter", goal: "Research", directory: f.root.path)
+            let id = try await orbiters.create(pluginID: "codex", providerID: nil)
+            try await orbiters.send(id)
+            try await f.complete(#require(orbiters.messages.last), answer: "This is the selected Orbiter reply.")
+            await orbiters.refresh(inspect: false)
+            orbie.draft = "Orbie private draft"
+            orbiters.drafts[id] = "Orbiter private draft"
+            let writes = f.writes
+            let coordinator = AppCoordinator()
+            coordinator.orbie = orbie
+            coordinator.orbiters = orbiters
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_100, height: 780), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: MacOrbieView().environment(coordinator).environment(\.colorScheme, scheme))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(300))
+            let target = try #require(find("orbie-sidebar-\(id)", in: hosting))
+            target.perform(NSSelectorFromString("accessibilityPerformPress"))
+            for _ in 0..<100 {
+                if find("orbiter-draft", in: hosting) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let expertEditor = try #require(find("orbiter-draft", in: hosting) as? NSTextView)
+            #expect(expertEditor.string == "Orbiter private draft")
+            func renderer(in view: NSView) -> WKWebView? {
+                if let web = view as? WKWebView {
+                    return web
+                }
+                return view.subviews.compactMap { renderer(in: $0) }.first
+            }
+            @MainActor
+            func waitForReply(_ text: String) async throws -> WKWebView {
+                for _ in 0..<200 {
+                    if let web = renderer(in: hosting), (try? await web.callAsyncJavaScript("return document.body.textContent.includes(text)", arguments: ["text": text], in: nil, contentWorld: .page)) as? Bool == true {
+                        return web
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                throw AgentWorkflowError("The selected reply did not render.")
+            }
+            _ = try await waitForReply("This is the selected Orbiter reply.")
+            let main = try #require(find("orbie-sidebar-orbie", in: hosting))
+            main.perform(NSSelectorFromString("accessibilityPerformPress"))
+            for _ in 0..<100 {
+                if find("orbie-draft", in: hosting) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let mainEditor = try #require(find("orbie-draft", in: hosting) as? NSTextView)
+            #expect(mainEditor.string == "Orbie private draft")
+            #expect(orbiters.drafts[id] == "Orbiter private draft" && f.writes == writes)
+            let web = try await waitForReply("This is the original Orbie reply.")
+            let toggle = try #require(find("Toggle conversations", in: hosting))
+            toggle.perform(NSSelectorFromString("accessibilityPerformPress"))
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(renderer(in: hosting) === web && mainEditor.string == "Orbie private draft")
+            toggle.perform(NSSelectorFromString("accessibilityPerformPress"))
+            try await Task.sleep(for: .milliseconds(80))
+            let creation = try #require(orbiters.record(forChatID: id)?.creation)
+            coordinator.orbiePanel.requestFullConversation("creation/\(creation.id.uuidString)")
+            _ = try await waitForReply("This is the selected Orbiter reply.")
+            #expect(orbiters.historyAgentID == id)
+            #expect(orbiters.drafts[id] == "Orbiter private draft" && f.writes == writes)
+            coordinator.orbiePanel.requestFullConversation(nil)
+            let currentWeb = try await waitForReply("This is the original Orbie reply.")
+            let saved = try await OrbieStore(paths: f.paths, hostID: f.hostID).load()
+            #expect(saved.draft == "Orbie private draft")
+            if let evidence = ProcessInfo.processInfo.environment["CTRLX_ORBIE_UI_EVIDENCE"], let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+                let preview = try await currentWeb.takeSnapshot(configuration: nil)
+                let composite = NSImage(size: hosting.bounds.size)
+                composite.lockFocus()
+                NSColor.windowBackgroundColor.setFill()
+                hosting.bounds.fill()
+                try NSImage(cgImage: #require(bitmap.cgImage), size: hosting.bounds.size).draw(in: hosting.bounds)
+                var rect = hosting.convert(currentWeb.bounds, from: currentWeb)
+                if hosting.isFlipped {
+                    rect.origin.y = hosting.bounds.height - rect.maxY
+                }
+                preview.draw(in: rect)
+                composite.unlockFocus()
+                let tiff = try #require(composite.tiffRepresentation)
+                let image = try #require(NSBitmapImageRep(data: tiff))
+                try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: evidence).appendingPathComponent("dots-native-mac-\(scheme).png"))
+            }
+            f.workflowOccupied = true
+            await orbie.refresh(inspect: false)
+            let input = try #require(find("orbie-draft", in: hosting) as? OrbiePanelComposer.TextView)
+            let enter = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            input.keyDown(with: enter)
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(f.writes == writes && orbie.issue == nil && orbie.draft == "Orbie private draft")
+            window.contentView = nil
+            try await f.cleanup()
+        }
+    }
+
     @Test(arguments: [560.0, 640.0])
     func quickPanelKeepsDraftAndPrimaryActionsWithinItsWindow(width: Double) async throws {
         try await withDependencies {

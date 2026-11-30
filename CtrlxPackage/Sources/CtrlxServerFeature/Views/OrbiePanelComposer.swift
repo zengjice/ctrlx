@@ -7,6 +7,8 @@ struct OrbiePanelComposer: NSViewRepresentable {
     let focusID: String?
     let send: () -> Void
     let dismiss: () -> Void
+    var accessibilityID = "orbie-panel-draft"
+    var accessibilityLabel = "Message to the selected Agent"
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = ComposerScrollView()
@@ -27,8 +29,8 @@ struct OrbiePanelComposer: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.textContainer?.lineFragmentPadding = 0
         view.delegate = context.coordinator
-        view.setAccessibilityIdentifier("orbie-panel-draft")
-        view.setAccessibilityLabel("Message to the selected Agent")
+        view.setAccessibilityIdentifier(accessibilityID)
+        view.setAccessibilityLabel(accessibilityLabel)
         scroll.documentView = view
         return scroll
     }
@@ -57,7 +59,7 @@ struct OrbiePanelComposer: NSViewRepresentable {
         let font = view.font ?? .systemFont(ofSize: 14)
         let line = view.layoutManager?.defaultLineHeight(for: font) ?? 20
         let height = (text as NSString).boundingRect(with: .init(width: width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin, attributes: [.font: font]).height + 8
-        let visible = min(max(height, line * 2 + 8), line * 6 + 8)
+        let visible = min(max(height, line + 8), line * 6 + 8)
         return .init(width: width, height: visible)
     }
 

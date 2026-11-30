@@ -56,6 +56,9 @@ the confirmed Mac chat scope, open-source component choices, inline HTML/JavaScr
 isolation and current implementation evidence.
 The [iOS Orbie implementation](v3.1.0/orbie/IOS_CHAT.md) covers per-Host entry,
 shared rich replies, device-local drafts and versioned Host chat commands.
+The [chat appearance and navigation](v3.1.0/orbie/CHAT_REDESIGN.md) records the
+confirmed Dots-inspired Mac/iOS bubble, composer, sidebar and preview-menu design,
+with validation evidence kept separate from the visual proposal.
 Vocabulary is a separate small experiment; automatic Dreaming and autonomous
 delegation follow evidence from real use.
 Stage 1 implements explicit local-Host creation, pinned delivery and verified replies;

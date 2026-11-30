@@ -10,6 +10,8 @@ final class OrbiePanelController {
     private(set) var shortcutIssue: String?
     var selectedAgentID: String?
     private(set) var navigationID = UUID()
+    private(set) var fullConversationID: String?
+    private(set) var fullNavigationID = UUID()
     @ObservationIgnored private weak var window: NSWindow?
     @ObservationIgnored private var previousApp: NSRunningApplication?
     @ObservationIgnored private var presentWindow: (() -> Void)?
@@ -68,6 +70,12 @@ final class OrbiePanelController {
         selectedAgentID = id
         navigationID = UUID()
         show()
+    }
+
+    func requestFullConversation(_ id: String?) {
+        fullConversationID = id
+        fullNavigationID = UUID()
+        dismiss(restoreFocus: false)
     }
 
     func attach(_ window: NSWindow) {

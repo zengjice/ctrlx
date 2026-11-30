@@ -8,15 +8,14 @@ struct AgentModelStatusBar: View {
     let paneID: String
     let isVisible: Bool
     var compactPicker: Binding<Bool>?
-    var compactSwitching: Binding<Bool>?
     var expectedInstance: AgentWorkflowInstance?
+    var modelRequest: (@MainActor (AgentModelControls) async throws -> AgentModelSnapshot)?
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(MirrorWindowManager.self) private var windowManager
     @Environment(AppSettings.self) private var settings
     @State private var snapshot: AgentModelSnapshot?
     @State private var error: String?
     @State private var changeError: String?
-    @State private var changing = false
     @State private var refreshing = false
     @State private var confirmed = false
     @State private var showsCustomization = false
@@ -26,7 +25,14 @@ struct AgentModelStatusBar: View {
     @State private var pendingShortcuts: (id: UUID, key: AgentModelPreferences.Key, hidden: AgentModelShortcuts)?
     @State private var shortcutError: String?
 
+    private var changing: Bool {
+        displayKey.map { coordinator.agentModelSwitches.isSwitching($0) } ?? false
+    }
+
     private var displayKey: AgentModelDisplayCache.Key? {
+        if modelRequest != nil, let expectedInstance {
+            return .init(hostID: hostID ?? "local", pane: expectedInstance.workspacePane, pluginID: expectedInstance.pluginID, runtimeID: expectedInstance.processRuntimeID, conversationID: expectedInstance.conversationID)
+        }
         guard let identity = pane?.workspaceIdentity, let pluginID = pane?.agentSession?.pluginID else { return nil }
         if let expectedInstance {
             guard
@@ -84,7 +90,7 @@ struct AgentModelStatusBar: View {
     }
 
     var body: some View {
-        if pane?.agentSession != nil, compactPicker == nil || displayKey != nil {
+        if pane?.agentSession != nil || modelRequest != nil, compactPicker == nil || displayKey != nil {
             content
         } else if compactPicker == nil {
             Color.clear.frame(minWidth: 0, maxWidth: .infinity, maxHeight: 28)
@@ -110,8 +116,8 @@ struct AgentModelStatusBar: View {
         } message: {
             Text(changeError ?? "")
         }
-        .task(id: isVisible ? displayKey : nil) {
-            guard isVisible, let key = displayKey else { return }
+        .task(id: isVisible && !changing ? displayKey : nil) {
+            guard isVisible, !changing, let key = displayKey else { return }
             let cache = coordinator.agentModelDisplayCache
             let cached = cache.entry(for: key)
             snapshot = cached?.snapshot
@@ -225,6 +231,7 @@ struct AgentModelStatusBar: View {
                         }
                         ForEach(snapshot.models) { Text($0.name).tag(Optional($0.id)) }
                     }
+                    .accessibilityIdentifier("orbie-model-choice")
                     .disabled(refreshing || changing || unavailableReason != nil)
                     if let model, !model.efforts.isEmpty {
                         Picker("Reasoning effort", selection: Binding(get: { snapshot.selection?.effort }, set: { effort in
@@ -329,11 +336,14 @@ struct AgentModelStatusBar: View {
             }
         }
         do {
-            let value = try await reads.read(paneID: paneID, identity: identity, refresh: force) {
+            let value = try await reads.read(paneID: paneID, identity: identity, refresh: force, expectedConversationID: key.conversationID) {
                 try await request(.init(workspacePane: identity, refresh: force))
             }
             try Task.checkCancellation()
             guard key == displayKey, generation == refreshGeneration, !changing else { return }
+            guard key.runtimeID == nil || key.runtimeID == value.runtimeID else {
+                throw ModelControlError("The Agent process changed. Refresh its model controls.")
+            }
             if snapshot != value {
                 snapshot = value
             }
@@ -344,13 +354,16 @@ struct AgentModelStatusBar: View {
                 confirmed = true
             }
             coordinator.agentModelDisplayCache.store(value, for: key)
-            let identities: [WorkspacePaneIdentity]
+            var identities: [WorkspacePaneIdentity]
             if let hostID {
                 identities = coordinator.remoteSessionStore?.paneStates.compactMap { key, pane in
                     key.pairId == hostID ? pane.workspaceIdentity : nil
                 } ?? []
             } else {
                 identities = windowManager.paneStates.values.compactMap(\.workspaceIdentity)
+            }
+            if modelRequest != nil, let expectedInstance {
+                identities.append(expectedInstance.workspacePane)
             }
             coordinator.agentModelPreferences.prune(hostID: hostID ?? "local", identities: identities)
             coordinator.agentModelDisplayCache.prune(hostID: hostID ?? "local", identities: identities)
@@ -370,15 +383,14 @@ struct AgentModelStatusBar: View {
             return
         }
         let identity = key.pane
+        let switches = coordinator.agentModelSwitches
+        guard switches.begin(key) else { return }
         refreshGeneration += 1
-        changing = true
-        compactSwitching?.wrappedValue = true
         error = nil
         changeError = nil
         Task {
             defer {
-                changing = false
-                compactSwitching?.wrappedValue = false
+                switches.end(key)
             }
             do {
                 // Also wait for this client's response when connected to an older Host.
@@ -399,6 +411,9 @@ struct AgentModelStatusBar: View {
     }
 
     private func request(_ spec: AgentModelControls) async throws -> AgentModelSnapshot {
+        if let modelRequest {
+            return try await modelRequest(spec)
+        }
         if let hostID {
             let start = ContinuousClock.now
             guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {

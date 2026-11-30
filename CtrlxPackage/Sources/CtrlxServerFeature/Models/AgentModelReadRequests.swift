@@ -9,6 +9,7 @@ final class AgentModelReadRequests {
         let id = UUID()
         let identity: WorkspacePaneIdentity
         let refresh: Bool
+        let expectedConversationID: String?
         let task: Task<AgentModelSnapshot, Error>
     }
 
@@ -28,7 +29,7 @@ final class AgentModelReadRequests {
     }
 
     func read(
-        paneID: String, identity: WorkspacePaneIdentity, refresh: Bool,
+        paneID: String, identity: WorkspacePaneIdentity, refresh: Bool, expectedConversationID: String? = nil,
         operation: @escaping @MainActor () async throws -> AgentModelSnapshot
     ) async throws -> AgentModelSnapshot {
         if let current = pending[paneID] {
@@ -38,13 +39,16 @@ final class AgentModelReadRequests {
                 pending[paneID] = nil
             }
             try Task.checkCancellation()
+            if current.expectedConversationID != expectedConversationID {
+                return try await read(paneID: paneID, identity: identity, refresh: refresh, expectedConversationID: expectedConversationID, operation: operation)
+            }
             if !refresh || current.refresh {
                 return try result.get()
             }
             // An explicit catalog refresh cannot be satisfied by a state-only read.
-            return try await read(paneID: paneID, identity: identity, refresh: true, operation: operation)
+            return try await read(paneID: paneID, identity: identity, refresh: true, expectedConversationID: expectedConversationID, operation: operation)
         }
-        let current = Pending(identity: identity, refresh: refresh, task: Task { try await operation() })
+        let current = Pending(identity: identity, refresh: refresh, expectedConversationID: expectedConversationID, task: Task { try await operation() })
         pending[paneID] = current
         defer {
             if pending[paneID]?.id == current.id {

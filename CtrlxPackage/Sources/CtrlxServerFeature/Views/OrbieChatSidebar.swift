@@ -1,0 +1,81 @@
+import CtrlxCommon
+import SwiftUI
+
+struct OrbieChatSidebar: View {
+    struct Item: Identifiable {
+        let id: String
+        let title: String
+        var detail: String? = nil
+    }
+
+    let items: [Item]
+    let selection: String
+    let select: (String) -> Void
+    var manage: (() -> Void)? = nil
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TextField("Find a conversation", text: $query).textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("orbie-sidebar-search")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || ($0.detail?.localizedStandardContains(query) ?? false) }) { item in
+                        Button { select(item.id) } label: {
+                            HStack(alignment: .top, spacing: 9) {
+                                (item.id == "orbie" ? Symbols.sparkles : Symbols.arrowTriangleBranch).image
+                                    .foregroundStyle(OrbieChatStyle.accent).frame(width: 18)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                                    if let detail = item.detail {
+                                        Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(item.id == selection ? OrbieChatStyle.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 12))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(item.id == selection ? .isSelected : [])
+                        .accessibilityIdentifier("orbie-sidebar-\(item.id)")
+                    }
+                }
+            }
+            if let manage {
+                Divider()
+                Button("Manage Orbiters…", action: manage).buttonStyle(.plain).padding(.vertical, 6)
+            }
+        }.padding(12).frame(width: 224).background(.quaternary.opacity(0.25))
+            .accessibilityIdentifier("orbie-sidebar")
+    }
+}
+
+/// A plain button keeps the complete identity label, which AppKit's Menu label flattens.
+struct OrbieChatPicker: View {
+    let items: [OrbieChatSidebar.Item]
+    let selection: String
+    let title: String
+    let subtitle: String?
+    let select: (String) -> Void
+    @State private var presented = false
+
+    var body: some View {
+        Button { presented.toggle() } label: {
+            HStack(spacing: 6) {
+                OrbieChatIdentity(title: title, subtitle: subtitle, isOrbiter: selection != "orbie")
+                Symbols.chevronDown.image.font(.caption2).foregroundStyle(.secondary)
+            }.foregroundStyle(.primary)
+        }
+        .buttonStyle(.plain)
+        .help("Choose Orbie or Orbiter")
+        .accessibilityLabel("Choose Orbie or Orbiter")
+        .accessibilityIdentifier("orbie-conversation-picker")
+        .popover(isPresented: $presented, arrowEdge: .bottom) {
+            OrbieChatSidebar(items: items, selection: selection, select: { id in
+                presented = false
+                select(id)
+            }).frame(height: 300)
+        }
+    }
+}

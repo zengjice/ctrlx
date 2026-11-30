@@ -57,6 +57,7 @@ public enum Symbols: String {
     case docPlaintextFill = "doc.plaintext.fill"
     case docTextFill = "doc.text.fill"
     case docZipper = "doc.zipper"
+    case ellipsis
     case ellipsisCircle = "ellipsis.circle"
     case exclamationmarkCircleFill = "exclamationmark.circle.fill"
     case exclamationmarkTriangle = "exclamationmark.triangle"
@@ -128,6 +129,8 @@ public enum Symbols: String {
     case rectangleStack = "rectangle.stack"
     case rectangleStackBadgeMinus = "rectangle.stack.badge.minus"
     case shield
+    case sidebarLeft = "sidebar.left"
+    case sliderHorizontal3 = "slider.horizontal.3"
     case sparkles
     case speakerSlashFill = "speaker.slash.fill"
     case speakerWave2Fill = "speaker.wave.2.fill"

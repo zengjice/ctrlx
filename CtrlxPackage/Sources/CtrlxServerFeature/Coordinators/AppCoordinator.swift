@@ -161,6 +161,7 @@
         @ObservationIgnored var agentModelRequests: Set<String> = []
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
         @ObservationIgnored let agentModelDisplayCache = AgentModelDisplayCache()
+        @ObservationIgnored let agentModelSwitches = AgentModelSwitches()
         let agentModelPreferences: AgentModelPreferences
         let agentNotes = AgentNotesStore()
 

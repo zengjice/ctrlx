@@ -13,6 +13,7 @@
     public struct RichChatConversation: View {
         let messages: [RichChatMessage]
         let title: String
+        let originalRequestID: UUID?
         let onAction: (UUID, String) -> Void
         let onReference: (UUID, String) -> Void
         let imageLoader: (UUID, String) async throws -> Data
@@ -29,10 +30,12 @@
             imageLoader: @escaping (UUID, String) async throws -> Data,
             htmlLoader: @escaping (UUID, String) async throws -> Data,
             onHeight: @escaping (CGFloat) -> Void = { _ in },
-            onLoadEarlier: (@MainActor () async -> Void)? = nil
+            onLoadEarlier: (@MainActor () async -> Void)? = nil,
+            originalRequestID: UUID? = nil
         ) {
             self.messages = messages
             self.title = title
+            self.originalRequestID = originalRequestID
             self.onAction = onAction
             self.onReference = onReference
             self.imageLoader = imageLoader
@@ -67,18 +70,12 @@
                         #endif
                     }.padding()
                 } else if let webView = renderer.webView {
-                    VStack(spacing: 0) {
-                        HStack {
-                            Spacer()
-                            Button("Original Replies") { renderer.showOriginal() }.font(.caption).buttonStyle(.borderless)
-                        }.padding(.horizontal, 12)
-                        RichChatWebView(webView: webView, onLoadEarlier: onLoadEarlier)
-                            .overlay {
-                                if !renderer.ready {
-                                    ProgressView("Preparing replies…").controlSize(.small)
-                                }
+                    RichChatWebView(webView: webView, onLoadEarlier: onLoadEarlier)
+                        .overlay {
+                            if !renderer.ready {
+                                ProgressView("Preparing replies…").controlSize(.small)
                             }
-                    }
+                        }
                 }
             }
             .task {
@@ -99,6 +96,11 @@
             }
             .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark) }
             .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark) }
+            .onChange(of: originalRequestID) { _, request in
+                if request != nil {
+                    renderer.showOriginal()
+                }
+            }
             .onDisappear { renderer.stop() }
         }
     }
@@ -263,7 +265,9 @@
                 return
             }
             guard let id = payload.messageID, let model = messages.first(where: { $0.id == id }) else { return }
-            if payload.kind == "action", let action = payload.target, model.actions.contains(where: { $0.id == action }) {
+            if payload.kind == "original" {
+                showOriginal()
+            } else if payload.kind == "action", let action = payload.target, model.actions.contains(where: { $0.id == action }) {
                 onAction(id, action)
             } else if payload.kind == "reference", let index = payload.reference, model.references.indices.contains(index) {
                 onReference(id, model.references[index].path)

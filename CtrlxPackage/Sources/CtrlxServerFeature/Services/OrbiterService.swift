@@ -85,6 +85,10 @@ final class OrbiterService {
         return record.messageIDs.compactMap { id in messages.first { $0.id == id } }
     }
 
+    func readHistory(_ record: OrbiterRecord, endingAt id: UUID?) async throws -> AgentMessagePage {
+        try await interaction.store.page(record.messageIDs, endingAt: id)
+    }
+
     func loadHistory(endingAt id: UUID?) async {
         guard let selection = historyAgentID, (try? await begin()) != nil else { return }
         defer { finishOperation() }

@@ -7,7 +7,7 @@
   const imagePaths = new Map();
   let imageRequestsScheduled = false;
   let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null;
-  let historyAnchor = null;
+  let historyAnchor = null, layoutViewport = innerHeight, touchY = null;
   const send = (payload) => document.dispatchEvent(new CustomEvent("orbie-native", { detail: JSON.stringify(payload) }));
   let mermaidLoading, completeMermaid;
   function loadMermaid() {
@@ -38,6 +38,77 @@
     el.addEventListener("click", fn);
     return el;
   };
+  const icons = {
+    copy: '<path d="M8 7V4h12v13h-3M4 8h12v13H4z"/>',
+    more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+    expand: '<path d="M9 4H4v5m0-5 6 6m5 10h5v-5m0 5-6-6"/>',
+    down: '<path d="M12 4v16m-6-6 6 6 6-6"/>'
+  };
+  function icon(kind) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    el.setAttribute('viewBox', '0 0 24 24');
+    el.setAttribute('fill', 'none');
+    el.setAttribute('stroke', 'currentColor');
+    el.setAttribute('stroke-width', '1.7');
+    el.setAttribute('stroke-linecap', 'round');
+    el.setAttribute('stroke-linejoin', 'round');
+    el.setAttribute('aria-hidden', 'true');
+    el.innerHTML = icons[kind];
+    return el;
+  }
+  function iconButton(label, kind, fn) {
+    const el = button('', fn);
+    el.className = 'icon-button';
+    el.title = label;
+    el.setAttribute('aria-label', label);
+    el.append(icon(kind), node('span', 'sr-only', label));
+    return el;
+  }
+  function positionMenu(details) {
+    const summary = details.querySelector('summary'), items = details.querySelector('.menu-items');
+    items.style.maxHeight = Math.max(44, innerHeight - 16) + 'px';
+    const bounds = summary.getBoundingClientRect(), height = items.offsetHeight, width = items.offsetWidth;
+    const below = innerHeight - bounds.bottom - 8, above = bounds.top - 8;
+    const top = below < height && above > below ? bounds.top - height : bounds.bottom;
+    const left = details.closest('.actions') ? bounds.left : bounds.right - width;
+    items.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px';
+    items.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + 'px';
+  }
+  function menu(label) {
+    const details = node('details', 'chat-menu');
+    const summary = node('summary');
+    summary.title = label;
+    summary.setAttribute('aria-label', label);
+    summary.append(icon('more'));
+    const items = node('div', 'menu-items');
+    details.append(summary, items);
+    items.addEventListener('click', event => { if (event.target.closest('button')) details.open = false; });
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        document.querySelectorAll('.chat-menu[open]').forEach(other => { if (other !== details) other.open = false; });
+        positionMenu(details);
+      }
+    });
+    return {details, items};
+  }
+  document.addEventListener('click', event => {
+    document.querySelectorAll('.chat-menu[open]').forEach(details => { if (!details.contains(event.target)) details.open = false; });
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const opened = document.querySelector('.chat-menu[open]');
+    if (opened) {
+      opened.open = false;
+      opened.querySelector('summary').focus();
+      event.preventDefault();
+    } else {
+      const expanded = document.querySelector('.card.expanded [data-expand]') || document.querySelector('img.expanded-image');
+      if (expanded) { expanded.click(); event.preventDefault(); }
+    }
+  });
+  latest.replaceChildren(icon('down'));
+  latest.title = 'Back to latest';
+  latest.setAttribute('aria-label', 'Back to latest');
   const nearBottom = () => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 28;
   function toggleImage(image, row) {
     image.classList.toggle('expanded-image');
@@ -83,6 +154,7 @@
   }
   function layout() {
     const height = root.scrollHeight;
+    layoutViewport = innerHeight;
     if (height !== lastHeight) {
       lastHeight = height;
       send({ kind: "height", height });
@@ -98,17 +170,41 @@
       }
     }
     latest.hidden = follow;
+    document.querySelectorAll('.chat-menu[open]').forEach(positionMenu);
   }
   new ResizeObserver(layout).observe(root);
+  function stopFollowing() {
+    follow = false;
+    historyAnchor = null;
+    lastAutoScrollY = null;
+  }
+  window.addEventListener('wheel', event => { if (event.deltaY < 0) stopFollowing(); }, { passive: true });
+  window.addEventListener('touchstart', event => { touchY = event.touches[0]?.clientY ?? null; }, { passive: true });
+  window.addEventListener('touchmove', event => {
+    const y = event.touches[0]?.clientY ?? null;
+    if (y !== null && touchY !== null && y > touchY) stopFollowing();
+    touchY = y;
+  }, { passive: true });
+  window.addEventListener('keydown', event => {
+    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) stopFollowing();
+  });
   window.addEventListener("scroll", () => {
-    // A delayed event from our own scroll must not disable following after the layout grows again.
-    if(lastAutoScrollY !== null && Math.abs(window.scrollY - lastAutoScrollY) < 2) return;
+    // WebKit can adjust scroll before ResizeObserver reports lazy content or viewport changes.
+    if (follow && (root.scrollHeight !== lastHeight || innerHeight !== layoutViewport)) {
+      layout();
+      return;
+    }
+    if (lastAutoScrollY !== null && Math.abs(window.scrollY - lastAutoScrollY) < 2) return;
     lastAutoScrollY = null;
     historyAnchor = null;
     follow = nearBottom();
     latest.hidden = follow;
+    document.querySelectorAll('.chat-menu[open]').forEach(positionMenu);
   }, { passive: true });
-  window.addEventListener('resize', layout);
+  window.addEventListener('resize', () => {
+    layout();
+    document.querySelectorAll('.chat-menu[open]').forEach(positionMenu);
+  });
   latest.onclick = () => {
     follow = true;
     layout();
@@ -116,7 +212,8 @@
   function codeBlock(source, language, row, kind = "code") {
     const card = node("section", "card"), header = node("div", "card-header");
     const codeIndex = row.codes.push(source);
-    header.append(node("span", "", language || "Text"), button("Copy", () => send({ kind: "code", messageID: row.model.id, reference: codeIndex })));
+    const copy = iconButton("Copy", "copy", () => send({ kind: "code", messageID: row.model.id, reference: codeIndex }));
+    header.append(node("span", "card-title", language || "Text"), copy);
     const pre = node("pre"), code = node("code", "", source);
     pre.append(code);
     if (source.length < 32e3 && OrbieWidgets.hljs.getLanguage(language || "")) code.innerHTML = OrbieWidgets.hljs.highlight(source, { language }).value;
@@ -126,11 +223,15 @@
       details.append(node("summary", "", "Show code"), pre);
       card.append(details);
     } else card.append(pre);
-    return { card, header, pre };
+    return { card, header, pre, copy };
   }
   function previewCard(source, language, row, kind, isDocument = false, renderSource = source) {
     const diagramIndex = kind === 'mermaid' ? row.diagramCount++ : 0;
-    const { card, header, pre } = codeBlock(source, language, row);
+    const { card, header, pre, copy } = codeBlock(source, language, row);
+    const options = menu("Preview options");
+    options.items.append(copy);
+    copy.className = "";
+    copy.replaceChildren(document.createTextNode("Copy"));
     if (pre.parentElement !== card) {
       pre.parentElement.remove();
       card.append(pre);
@@ -151,15 +252,16 @@
       raw.setAttribute("aria-pressed", "true");
       layout();
     });
-    header.insertBefore(show, header.children[1]);
-    header.insertBefore(raw, header.children[2]);
-    const expand = button("Expand", () => {
+    options.items.append(show, raw);
+    const expand = iconButton("Expand", "expand", () => {
       card.classList.toggle("expanded");
       row.element.classList.toggle('expanding', card.classList.contains('expanded'));
-      expand.textContent = card.classList.contains("expanded") ? "Close expanded preview" : "Expand";
+      const label = card.classList.contains("expanded") ? "Close expanded preview" : "Expand";
+      expand.title = label;
+      expand.setAttribute("aria-label", label);
     });
     expand.dataset.expand = 'true';
-    header.append(expand);
+    header.append(expand, options.details);
     card.append(preview, status);
     pre.hidden = true;
     show.setAttribute("aria-pressed", "true");
@@ -238,14 +340,14 @@
         });
       }
     };
-    if (kind === "html") header.append(button("Run again", () => {
+    if (kind === "html") options.items.append(button("Run again", () => {
       userPaused = false;
       stop();
       row.widgets.delete(card);
       preview.replaceChildren();
       run();
     }));
-    if (kind === "html") header.append(button("Pause", () => {
+    if (kind === "html") options.items.append(button("Pause", () => {
       userPaused = true;
       stop();
       row.widgets.delete(card);
@@ -479,19 +581,25 @@
         if (!row) {
           const element = node("article");
           element.dataset.messageId = model.id;
-          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), activity: node("div", "activity"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
+          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
           row.visible = false;
           row.observer = new IntersectionObserver(entries => {
             row.visible = entries.some(entry => entry.isIntersecting);
             if(row.visible && row.renderedAnswer !== row.model?.answer) renderAnswer(row);
           }, {rootMargin:'500px'});
-          element.append(row.user, row.author, row.activity, row.body, row.issue, row.actions);
+          row.reply.append(row.author, row.body, row.issue);
+          element.append(row.user, row.reply, row.activity, row.actions);
           rows.set(model.id, row);
           root.append(element);
           row.observer.observe(element);
         }
         const previous = row.model;
         row.model = model;
+        row.element.classList.toggle("pending", model.pending);
+        if (previous?.pending !== model.pending) {
+          if (model.pending) row.element.insertBefore(row.activity, row.reply);
+          else row.element.append(row.activity);
+        }
         if(!previous || previous.text !== model.text) row.user.textContent = model.text;
         if(row.author.textContent !== "\u2726 " + title) row.author.textContent = "\u2726 " + title;
         if (!previous || previous.answer !== model.answer) {
@@ -508,22 +616,22 @@
           const open = previous?.pending === model.pending && row.activity.querySelector('details')?.open === true;
           const history = node('details');
           history.open = open;
-          history.append(node('summary', '', model.pending ? 'Earlier activity' : 'Agent activity'));
-          const earlier = model.pending ? model.activity.slice(0, -3) : model.activity;
-          for (const item of earlier) history.append(node('p', '', item));
-          row.activity.replaceChildren();
-          if (earlier.length) row.activity.append(history);
-          if (model.pending) {
-            const recent = node('div', 'recent-activity');
-            for (const item of model.activity.slice(-3)) recent.append(node('p', '', item));
-            row.activity.append(recent);
-          }
+          history.append(node('summary', '', model.pending ? model.activity.at(-1) || 'Working…' : 'Agent activity'));
+          for (const item of model.activity) history.append(node('p', '', item));
+          row.activity.replaceChildren(history);
           row.activity.hidden = !model.activity.length;
         }
         row.issue.textContent = model.issue || (!model.answer ? model.pending ? "Waiting for a verified reply\u2026" : "Stopped waiting. Check the Agent tab for work still in progress." : "");
         if (!previous || JSON.stringify(previous.actions) !== JSON.stringify(model.actions)) {
           row.actions.replaceChildren();
-          for (const action of model.actions) row.actions.append(button(action.title, () => send({ kind: "action", messageID: model.id, target: action.id })));
+          const options = menu('Reply options');
+          for (const action of model.actions) {
+            const invoke = () => send({ kind: 'action', messageID: model.id, target: action.id });
+            if (action.id === 'copy') row.actions.append(iconButton(action.title, 'copy', invoke));
+            else options.items.append(button(action.title, invoke));
+          }
+          options.items.append(button('Original replies', () => send({ kind: 'original', messageID: model.id })));
+          row.actions.append(options.details);
         }
         if(themeChanged) for (const widget of row.widgets.values()) widget.setTheme(OrbieWidgets.defaultThemeTokens(dark ? "dark" : "light"));
         if(themeChanged) row.redrawDiagrams.forEach(redraw => redraw());
@@ -561,6 +669,9 @@
       if (entry.cancelled || !entry.placeholder.isConnected) return;
       htmlFiles.delete(key);
       const card = previewCard(source, 'html', entry.row, 'html', true, prepared.source);
+      const path = entry.row.model.references[entry.reference].path;
+      card.querySelector('.card-title').textContent = path.split('/').pop();
+      card.querySelector('.card-title').title = path;
       if (prepared.warnings.length) card.append(node('div', 'card-error', 'Some HTML resources could not be loaded:\n' + prepared.warnings.join('\n')));
       entry.placeholder.replaceWith(card);
     },

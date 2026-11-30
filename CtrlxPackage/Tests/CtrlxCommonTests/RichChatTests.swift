@@ -6,6 +6,67 @@
 
     @MainActor @Suite(.serialized)
     struct RichChatTests {
+        @Test(arguments: [390.0, 680.0, 1_000.0], [false, true])
+        func bubbleLayoutAndPreviewMenusStayUsableWithoutRecreatingHTML(width: Double, dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            renderer.imageLoader = { _, _ in
+                Data(##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="160"><rect width="600" height="160" rx="20" fill="#f5eee7"/><path d="M40 120H560M80 115V75M160 115V55M240 115V35M320 115V60M400 115V25M480 115V15" stroke="#ab6e51" stroke-width="26"/></svg>"##.utf8)
+            }
+            let answer = """
+            图片和交互页面已经整理好了。
+
+            ![本周趋势](plot.svg)
+
+            ```html
+            <div style="padding:20px"><strong>交互式对比</strong><p>切换查看你关心的内容。</p><button onclick="this.textContent='已切换'">日常通勤</button></div>
+            ```
+
+            | 项目 | 说明 |
+            | --- | --- |
+            | Orbie | 文字、图片与 HTML 混合展示 |
+            """
+            renderer.update(messages: [.init(id: id, text: "展示图片和交互式对比。", answer: answer, actions: [.init(id: "copy", title: "Copy Reply"), .init(id: "agent", title: "Open Agent Tab")])], title: "Orbie", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 900))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && document.querySelector('img')?.naturalWidth===600")
+            #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1 && document.querySelector('.reply').getBoundingClientRect().right<=innerWidth"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.user')).backgroundColor!==getComputedStyle(document.querySelector('.reply')).backgroundColor"))
+            if width < 600 {
+                #expect(try await bool(web, "[...document.querySelectorAll('.card-header .icon-button,.card-header summary')].every(b=>b.getBoundingClientRect().height>=44)"))
+            }
+            _ = try await web.evaluateJavaScript("window.originalFrame=document.querySelector('iframe');document.querySelector('.card-header summary').click();[...document.querySelectorAll('.card-header button')].find(b=>b.textContent==='Source').click()")
+            #expect(try await bool(web, "document.querySelector('.widget').hidden && !document.querySelector('.chat-menu').open && document.querySelector('iframe')===originalFrame"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.card-header summary').click();[...document.querySelectorAll('.card-header button')].find(b=>b.textContent==='Preview').click()")
+            renderer.update(messages: [.init(id: id, text: "展示图片和交互式对比。", answer: answer, activity: ["Completed"], actions: [.init(id: "copy", title: "Copy Reply"), .init(id: "agent", title: "Open Agent Tab")])], title: "Orbie", dark: dark)
+            try await wait(web, "document.querySelector('.activity details p')?.textContent==='Completed'")
+            #expect(try await bool(web, "!document.querySelector('.widget').hidden && document.querySelector('iframe')===originalFrame"))
+            try await saveEvidence(web, name: "dots-chat-\(Int(width))-\(dark ? "dark" : "light").png")
+            window.setContentSize(.init(width: width, height: 300))
+            try await Task.sleep(for: .milliseconds(80))
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));document.querySelector('.card-header summary').scrollIntoView({block:'center'});document.querySelector('.card-header summary').click()")
+            // The details toggle handler positions the fixed menu asynchronously.
+            try await wait(web, "(()=>{const r=document.querySelector('.card-header .menu-items').getBoundingClientRect();return document.querySelector('.card-header details').open && r.height>40 && r.top>=0 && r.bottom<=innerHeight})()")
+            #expect(try await bool(web, "(()=>{const r=document.querySelector('.card-header .menu-items').getBoundingClientRect();return r.top>=0 && r.bottom<=innerHeight})()"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.card-header summary').click();window.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));document.querySelector('.actions summary').scrollIntoView({block:'center'})")
+            try await Task.sleep(for: .milliseconds(80))
+            _ = try await web.evaluateJavaScript("document.querySelector('.actions summary').click()")
+            try await wait(web, "document.querySelector('.actions details').open && document.querySelector('.actions .menu-items').getBoundingClientRect().height>40")
+            #expect(try await bool(web, "(()=>{const b=[...document.querySelectorAll('.actions button')].find(b=>b.textContent==='Original replies'),r=b.getBoundingClientRect();return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===b})()"))
+            _ = try await web.evaluateJavaScript("[...document.querySelectorAll('.actions button')].find(b=>b.textContent==='Original replies').click()")
+            for _ in 0..<100 {
+                if renderer.error != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(renderer.error == "Original replies" && renderer.webView == nil)
+        }
+
         @Test
         func prependingHistoryKeepsTheVisibleReplyInPlaceIncludingDelayedImages() async throws {
             _ = NSApplication.shared
@@ -22,7 +83,7 @@
                 window.close()
             }
             try await wait(web, "document.querySelectorAll('article').length===3 && document.documentElement.scrollHeight>innerHeight+1000")
-            _ = try await web.evaluateJavaScript("window.scrollTo(0,80)")
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollTo(0,80)")
             try await wait(web, "!document.getElementById('latest').hidden")
             _ = try await web.evaluateJavaScript("window.replyTop=document.querySelector('article').getBoundingClientRect().top")
             let earlier = RichChatMessage(id: UUID(), text: "Earlier", answer: "Earlier reply.\n\n![History](history.svg)")
@@ -1234,7 +1295,7 @@
         }
 
         @Test
-        func activityKeepsUserChoiceAndUsesRecentThreeUntilCompletion() async throws {
+        func activityUsesOneLineAndKeepsTheUsersDisclosureChoice() async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer(), id = UUID()
             func model(_ count: Int, pending: Bool) -> RichChatMessage {
@@ -1247,18 +1308,18 @@
             defer { renderer.stop()
                 window.close()
             }
-            try await wait(web, "document.querySelectorAll('.recent-activity p').length===3")
-            #expect(try await bool(web, "!document.querySelector('.activity details').open && document.querySelector('.recent-activity p').textContent==='Progress 2'"))
+            try await wait(web, "document.querySelectorAll('.activity details p').length===4")
+            #expect(try await bool(web, "!document.querySelector('.activity details').open && document.querySelector('.activity summary').textContent==='Progress 4'"))
             _ = try await web.evaluateJavaScript("document.querySelector('.activity details').open=true")
             renderer.update(messages: [model(5, pending: true)], title: "Orbie", dark: false)
-            try await wait(web, "document.querySelector('.recent-activity').textContent.includes('Progress 5')")
+            try await wait(web, "document.querySelector('.activity summary').textContent==='Progress 5'")
             #expect(try await bool(web, "document.querySelector('.activity details').open"))
             _ = try await web.evaluateJavaScript("document.querySelector('.activity details').open=false")
             renderer.update(messages: [model(6, pending: true)], title: "Orbie", dark: false)
-            try await wait(web, "document.querySelector('.recent-activity').textContent.includes('Progress 6')")
+            try await wait(web, "document.querySelector('.activity summary').textContent==='Progress 6'")
             #expect(try await bool(web, "!document.querySelector('.activity details').open"))
             renderer.update(messages: [model(6, pending: false)], title: "Orbie", dark: false)
-            try await wait(web, "document.querySelectorAll('.recent-activity').length===0 && document.querySelectorAll('.activity details p').length===6")
+            try await wait(web, "document.querySelector('.activity summary').textContent==='Agent activity' && document.querySelectorAll('.activity details p').length===6")
             #expect(try await bool(web, "!document.querySelector('.activity details').open"))
         }
 
@@ -1408,6 +1469,7 @@
             guard let path = ProcessInfo.processInfo.environment["CTRLX_ORBIE_RENDER_EVIDENCE_DIR"] else { return }
             let url = URL(fileURLWithPath: path, isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try await Task.sleep(for: .milliseconds(100))
             let image = try await web.takeSnapshot(configuration: nil)
             let tiff = try #require(image.tiffRepresentation)
             let png = try #require(NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]))

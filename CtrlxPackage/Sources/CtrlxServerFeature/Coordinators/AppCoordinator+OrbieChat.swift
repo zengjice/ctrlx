@@ -140,7 +140,7 @@ extension AppCoordinator {
             response.models = try await handleAgentModels(.init(
                 workspacePane: current.workspacePane, runtimeID: runtimeID,
                 selection: selection, expectedSelection: expectedSelection, refresh: refresh
-            ), paneID: current.paneID)
+            ), paneID: current.paneID, expectedConversationID: current.conversationID)
         }
         let ids = try response.snapshot.map { try orbieChatMessageIDs($0.conversationID) } ?? []
         let forward = if case .snapshotForward = request.operation {

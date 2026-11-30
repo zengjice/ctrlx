@@ -8,13 +8,13 @@ struct AgentModelReadRequestsTests {
     private let identity = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
     private let snapshot = AgentModelSnapshot(runtimeID: "pid:start", models: [.init(id: "model", name: "Model", efforts: ["high"], defaultEffort: "high")], selection: .init(model: "model", effort: "high"), unavailableReason: nil)
 
-    @Test("Host and Viewer reads share work; cancelling one reader preserves the others")
-    func sharedRead() async throws {
+    @Test("Host and Viewer reads share work; cancelling one reader preserves the others", arguments: [nil, "A"] as [String?])
+    func sharedRead(conversationID: String?) async throws {
         let requests = AgentModelReadRequests()
         let gate = ModelReadGate()
         var calls = 0
         let first = Task {
-            try await requests.read(paneID: "%1", identity: identity, refresh: false) {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: conversationID) {
                 calls += 1
                 await gate.wait()
                 return snapshot
@@ -23,7 +23,7 @@ struct AgentModelReadRequestsTests {
         await gate.waitUntilStarted()
         let linkedIdentity = WorkspacePaneIdentity(serverID: identity.serverID, sessionID: UUID(), windowID: UUID(), paneID: identity.paneID)
         let second = await startedTask {
-            try await requests.read(paneID: "%1", identity: linkedIdentity, refresh: false) {
+            try await requests.read(paneID: "%1", identity: linkedIdentity, refresh: false, expectedConversationID: conversationID) {
                 calls += 1
                 return snapshot
             }
@@ -42,7 +42,7 @@ struct AgentModelReadRequestsTests {
         let requests = AgentModelReadRequests()
         let gate = ModelReadGate()
         let first = Task {
-            try await requests.read(paneID: "%1", identity: identity, refresh: false) {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
                 await gate.wait()
                 throw CocoaError(.fileReadUnknown)
             }
@@ -50,7 +50,7 @@ struct AgentModelReadRequestsTests {
         await gate.waitUntilStarted()
         var refreshed = false
         let second = await startedTask {
-            try await requests.read(paneID: "%1", identity: identity, refresh: true) {
+            try await requests.read(paneID: "%1", identity: identity, refresh: true, expectedConversationID: "A") {
                 refreshed = true
                 return snapshot
             }
@@ -59,6 +59,33 @@ struct AgentModelReadRequestsTests {
         gate.finish()
         #expect(try await second.value == snapshot)
         #expect(refreshed)
+        _ = await first.result
+    }
+
+    @Test(arguments: [nil, "B"] as [String?], [false, true])
+    func anotherConversationCannotSupplyTheRead(conversation: String?, fails: Bool) async throws {
+        let requests = AgentModelReadRequests(), gate = ModelReadGate()
+        var calls = 0
+        let first = Task {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: conversation) {
+                calls += 1
+                await gate.wait()
+                if fails {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                return AgentModelSnapshot(runtimeID: "pid:start", models: [], selection: .init(model: "other", effort: nil), unavailableReason: nil)
+            }
+        }
+        await gate.waitUntilStarted()
+        let second = await startedTask {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
+                calls += 1
+                return snapshot
+            }
+        }
+        gate.finish()
+        let result = try await second.value
+        #expect(result == snapshot && calls == 2)
         _ = await first.result
     }
 
