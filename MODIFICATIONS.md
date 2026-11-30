@@ -7,6 +7,23 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.8 — Personal vocabulary voice input
+
+- Connect personal vocabulary to voice input so dictated text uses the user's
+  terms. Each recording captures a stable vocabulary snapshot; changes made
+  during recording apply to the next recording.
+- Add a built-in Vocabulary Orbiter for collecting and managing personal terms.
+- Stabilize iOS remote-browser keyboard input, including composition and active
+  typing state during remote interaction.
+- Keep stale Agent catalog state from blocking Workflow creation and execution.
+- Fix macOS personal-vocabulary persistence after writes by applying iOS file
+  protection only on iOS.
+- Validation: targeted personal-vocabulary, voice-input, Agent/Workflow,
+  remote-browser keyboard, Orbie and related regression suites passed serially.
+  SwiftFormat, CtrlX boundary checks and Git diff checks passed.
+- This release builds and publishes macOS only. No local Mac installation,
+  iPhone installation or Relay deployment is included.
+
 ## 3.1.7 — Refreshed macOS distribution
 
 - Rebuild the macOS distribution with the current Developer ID signing,
