@@ -5,6 +5,8 @@
 
 Mac Orbie 浮窗、完整对话和 Orbiter 已共用混合消息渲染器。原生窗口、工具栏与输入框保持原有职责；持续存活的 WKWebView 排版 Markdown、代码、图片与图表，repo 引用通过现有 Host 文件链路打开，HTML/CSS/JavaScript 通过 Generative Frame 的本地隔离 iframe 运行。
 
+2026-11-30 的[聊天界面改版](CHAT_REDESIGN.md)调整气泡、活动摘要及预览菜单；下文保留各轮渲染能力与原始验证记录。
+
 用户已明确：**需要聊天内 JavaScript 交互；本次沿用现有完整回复到达时机，不扩展逐字流式正文链路。** 下文保留确认的设计；实际验证记录以文末为准。
 
 ![浅深色混排视觉草案](design/rich-content-proposal.png)

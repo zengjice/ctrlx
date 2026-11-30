@@ -24,12 +24,20 @@ extension AppCoordinator {
         do {
             let value: AgentModelSnapshot
             if request.selection == nil {
-                value = try await agentModelReads.read(paneID: paneID, identity: request.workspacePane, refresh: request.refresh) { [self] in
-                    try await performAgentModels(request, paneID: paneID, workflowInput: workflowInput)
+                value = try await agentModelReads.read(paneID: paneID, identity: request.workspacePane, refresh: request.refresh, expectedConversationID: expectedConversationID) { [self] in
+                    try await performAgentModels(request, paneID: paneID, workflowInput: workflowInput, expectedConversationID: expectedConversationID)
                 }
             } else {
                 try await agentModelReads.waitForRead(paneID: paneID, identity: request.workspacePane)
                 value = try await performAgentModels(request, paneID: paneID, workflowInput: workflowInput, expectedConversationID: expectedConversationID)
+            }
+            if let expectedConversationID {
+                guard
+                    let pane = windowManager.paneStates[paneID],
+                    pane.workspaceIdentity?.isSamePane(as: request.workspacePane) == true,
+                    (pane.claudeSessionID ?? "") == expectedConversationID else {
+                    throw AgentModelError("The active conversation changed. Reopen its model controls.")
+                }
             }
             recordAgentModelDiagnostic(paneID: paneID, phase: request.selection == nil ? "read" : "switch", since: start)
             return value

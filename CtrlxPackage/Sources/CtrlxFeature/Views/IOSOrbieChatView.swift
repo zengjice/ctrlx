@@ -25,6 +25,7 @@
         @State private var working = false
         @State private var presentationTask: Task<Void, Never>?
         @State private var error: String?
+        @State private var originalRequestID: UUID?
         @State private var creation: NewAgentTabConfiguration?
         @State private var confirmsReset = false
         @State private var confirmsClear = false
@@ -106,7 +107,8 @@
                                 onReference: { id, path in openFile(id, path: path) },
                                 imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
                                 htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
-                                onLoadEarlier: { await refresh(earlier: true) }
+                                onLoadEarlier: { await refresh(earlier: true) },
+                                originalRequestID: originalRequestID
                             )
                         }
                     } else {
@@ -118,6 +120,7 @@
                     }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+                .tint(OrbieChatStyle.accent)
                 .navigationTitle(snapshot?.title ?? "Orbie")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -130,12 +133,9 @@
                                 Button(item.title) { select(item.id) }
                             }
                         } label: {
-                            VStack(spacing: 1) {
-                                HStack(spacing: 4) {
-                                    Text(snapshot?.title ?? "Orbie").font(.headline)
-                                    Symbols.chevronDown.image.font(.caption2)
-                                }
-                                Text(host.displayName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            HStack(spacing: 4) {
+                                OrbieChatIdentity(title: snapshot?.title ?? "Orbie", subtitle: host.displayName, isOrbiter: conversation != OrbieChatWire.mainConversation)
+                                Symbols.chevronDown.image.font(.caption2).foregroundStyle(.secondary)
                             }
                         }
                         .accessibilityLabel("Choose Orbie or Orbiter on \(host.displayName)")
@@ -232,52 +232,60 @@
             "\(conversation)/\(endpoint.isConnected)/\(endpoint.isSupported)/\(scenePhase == .active)"
         }
 
-        private var statusBar: some View {
-            VStack(alignment: .leading, spacing: 6) {
-                if !endpoint.isConnected {
-                    Label("Host offline · Draft kept on this device", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
-                } else if !endpoint.isSupported {
-                    Label("Update the Host Mac to use Orbie on iPhone.", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
-                } else if let snapshot {
-                    HStack {
-                        Label(snapshot.status, symbol: .sparkles).lineLimit(2)
-                        Spacer()
-                        if snapshot.canRestore {
-                            Button(snapshot.tabClosed ? "Restore" : "Resume") { run(.restore(conversationID: conversation)) }.disabled(!canOperate)
-                        }
-                        if conversation == OrbieChatWire.mainConversation, !snapshot.hasCreation {
-                            Button("Create Orbie") { prepareCreation(snapshot) }.disabled(!canOperate)
-                        }
-                    }
-                    if let reason = snapshot.availability {
-                        Text(reason).foregroundStyle(.secondary).lineLimit(3)
-                    }
-                }
-                if let issue = error ?? snapshot?.issue {
-                    HStack(alignment: .top) {
-                        Text(issue).textSelection(.enabled)
-                        Spacer(minLength: 4)
-                        Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
-                    }.foregroundStyle(.red)
-                }
-            }
-            .font(.caption).padding(.horizontal, 16).padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        private var needsStatus: Bool {
+            !endpoint.isConnected || !endpoint.isSupported || error != nil || snapshot?.issue != nil
+                || snapshot?.canRestore == true || snapshot?.hasCreation == false
+                || (snapshot?.availability != nil && (snapshot?.messages.contains(where: \.pending) != true || snapshot?.instance?.readiness == .awaitingHuman))
         }
 
+        @ViewBuilder
+        private var statusBar: some View {
+            if needsStatus {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !endpoint.isConnected {
+                        Label("Host offline · Draft kept on this device", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
+                    } else if !endpoint.isSupported {
+                        Label("Update the Host Mac to use Orbie on iPhone.", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
+                    } else if let snapshot {
+                        if snapshot.canRestore || !snapshot.hasCreation || snapshot.availability != nil {
+                            HStack {
+                                Label(snapshot.status, symbol: .sparkles).lineLimit(2)
+                                Spacer()
+                                if snapshot.canRestore {
+                                    Button(snapshot.tabClosed ? "Restore" : "Resume") { run(.restore(conversationID: conversation)) }.disabled(!canOperate)
+                                }
+                                if conversation == OrbieChatWire.mainConversation, !snapshot.hasCreation {
+                                    Button("Create Orbie") { prepareCreation(snapshot) }.disabled(!canOperate)
+                                }
+                            }
+                            if let reason = snapshot.availability {
+                                Text(reason).foregroundStyle(.secondary).lineLimit(3)
+                            }
+                        }
+                    }
+                    if let issue = error ?? snapshot?.issue {
+                        HStack(alignment: .top) {
+                            Text(issue).textSelection(.enabled)
+                            Spacer(minLength: 4)
+                            Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
+                        }.foregroundStyle(.red)
+                    }
+                }
+                .font(.caption).padding(.horizontal, 16).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        @ViewBuilder
         private func historyBar(_ state: OrbieChatSnapshot) -> some View {
-            HStack {
-                Button("Earlier") { Task { await refresh(earlier: true) } }
-                    .disabled(state.olderPageEndID == nil || refreshing || working || !endpoint.isConnected)
-                Spacer()
-                if history.endingAt != nil {
+            if history.endingAt != nil {
+                HStack {
+                    Text("Earlier messages").foregroundStyle(.secondary)
+                    Spacer()
                     Button("Latest") { Task { await refresh(latest: true) } }
                         .disabled(refreshing || working || !endpoint.isConnected)
-                }
-                if refreshing {
-                    ProgressView().controlSize(.mini)
-                }
-            }.font(.caption).padding(.horizontal, 16).padding(.bottom, 4)
+                }.font(.caption).padding(.horizontal, 16).padding(.vertical, 6)
+            }
         }
 
         private var composer: some View {
@@ -290,35 +298,42 @@
                         Button("Discard…") { confirmsDiscardAttempt = true }.disabled(working)
                     }.font(.caption).foregroundStyle(.secondary)
                 }
-                HStack(alignment: .bottom, spacing: 10) {
+                HStack(alignment: .bottom, spacing: 4) {
+                    if snapshot?.instance != nil {
+                        Button { loadModels() } label: {
+                            Label("Model and reasoning", symbol: .sliderHorizontal3).labelStyle(.iconOnly)
+                                .frame(width: 44, height: 44)
+                        }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(!canOperate)
+                    }
                     TextField("Message \(snapshot?.title ?? "Orbie")…", text: Binding(
                         get: { localDraft.text }, set: { drafts.setText($0, host: host.id, conversation: conversation) }
                     ), axis: .vertical)
-                        .lineLimit(2...6).textFieldStyle(.plain).focused($composing)
-                        .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                        .lineLimit(1...6).textFieldStyle(.plain).focused($composing)
+                        .padding(.leading, 8).padding(.vertical, 6).frame(minHeight: 44)
                         .accessibilityIdentifier("orbie-composer")
-                    Button {
+                    OrbieSendButton(enabled: canSend) {
                         guard let snapshot else { return }
                         do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
                         catch { self.error = error.localizedDescription }
-                    } label: {
-                        Symbols.arrowUpCircleFill.image.font(.system(size: 30))
-                            .frame(width: 44, height: 44)
                     }
-                    .disabled(!canSend).accessibilityLabel("Send message")
                     .accessibilityIdentifier("orbie-send")
-                }
+                }.orbieComposerSurface()
                 if localDraft.text.utf8.count > OrbieChatWire.maximumInputBytes {
                     Text("Message exceeds 32 KB.").font(.caption).foregroundStyle(.red)
                 }
-                Text("Draft kept on this device · Send manually when ready").font(.caption2).foregroundStyle(.secondary)
+                if !localDraft.text.isEmpty, !canSend {
+                    Text("Draft kept on this device · Send manually when ready").font(.caption2).foregroundStyle(.secondary)
+                }
             }
-            .padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
+            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 10).background(.background)
         }
 
         private var options: some View {
             Menu {
+                Button("Original Replies") { originalRequestID = UUID() }
                 Button { Task { await refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }
+                Button("Earlier Messages") { Task { await refresh(earlier: true) } }
+                    .disabled(snapshot?.olderPageEndID == nil || refreshing || working || !endpoint.isConnected)
                 Button { openAgent() } label: { Label("Open Agent Tab", symbol: .terminal) }.disabled(snapshot?.instance == nil || working)
                 Button("Model and Reasoning…") { loadModels() }.disabled(!canOperate || snapshot?.instance == nil)
                 Button("New Orbiter / Add Existing…") { prepareOrbiters() }.disabled(!canOperate || snapshot?.enabled != true)

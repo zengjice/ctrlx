@@ -1,0 +1,255 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1540" height="1230" viewBox="0 0 1540 1230">
+<defs>
+<filter id="shadow" x="-15%" y="-15%" width="130%" height="140%"><feDropShadow dx="0" dy="8" stdDeviation="16" flood-color="#302d28" flood-opacity=".08"/></filter>
+<linearGradient id="chrome" x2="0" y2="1"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#faf9f7"/></linearGradient>
+</defs>
+<rect x="0" y="0" width="1540" height="1230" rx="0" fill="#f6f5f2" />
+<text x="44" y="58" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="30" fill="#292724" font-weight="650" text-anchor="start">Orbie · Dots 风格聊天改版</text>
+<text x="44" y="90" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#898680" font-weight="400" text-anchor="start">保留 Orbie 身份与富内容能力，让日常对话更轻、更清晰。</text>
+<rect x="1230" y="37" width="264" height="26" rx="13" fill="#fff" stroke="#e8e5df" />
+<text x="1362.0" y="54" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">设计草图 · 演示内容 · 非运行截图</text>
+<text x="44" y="141" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="17" fill="#292724" font-weight="600" text-anchor="start">iPhone</text>
+<text x="490" y="141" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="17" fill="#292724" font-weight="600" text-anchor="start">Mac 完整聊天</text>
+<g transform="translate(44,162)">
+<rect x="0" y="0" width="390" height="844" rx="32" fill="#fff" stroke="#e8e5df" filter="url(#shadow)"/>
+<text x="24" y="29" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="13" fill="#292724" font-weight="600" text-anchor="start">9:41</text>
+<text x="366" y="29" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#292724" font-weight="500" text-anchor="end">5G   ▰</text>
+<circle cx="35.0" cy="71.0" r="19.0" fill="#fff" stroke="#e8e5df"/>
+<g transform="translate(25.0,61.0) scale(0.8333333333333334)">
+<path d="M6 6L18 18 M18 6L6 18" fill="none" stroke="#292724" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<circle cx="355.0" cy="71.0" r="19.0" fill="#fff" stroke="#e8e5df"/>
+<g transform="translate(345.0,61.0) scale(0.8333333333333334)">
+<circle cx="5" cy="12" r="1.5" fill="#292724"/>
+<circle cx="12" cy="12" r="1.5" fill="#292724"/>
+<circle cx="19" cy="12" r="1.5" fill="#292724"/>
+</g>
+<circle cx="162.0" cy="69.0" r="17.0" fill="#f1dfd1"/>
+<g transform="translate(151.12,58.12) scale(0.9066666666666667)">
+<path d="M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z" fill="#ab6e51" stroke="#ab6e51" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="187" y="68" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="17" fill="#292724" font-weight="650" text-anchor="start">Orbie</text>
+<g transform="translate(234,56) scale(0.6666666666666666)">
+<path d="M7 10L12 15L17 10" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="195" y="87" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="middle">ZengJice Office PC</text>
+<text x="195" y="123" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="middle">今天  14:32</text>
+<rect x="94" y="139" width="276" height="72" rx="22" fill="#ecd6c5" />
+<text x="110" y="165" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#292724" font-weight="400" text-anchor="start">帮我对比这两款背包，</text>
+<text x="110" y="189" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#292724" font-weight="400" text-anchor="start">加上图片和交互式对比。</text>
+<text x="365" y="230" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="end">已发送</text>
+<rect x="18" y="248" width="352" height="440" rx="23" fill="#f3f2ef" />
+<text x="34" y="275" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#292724" font-weight="400" text-anchor="start">图片和对比页面都整理好了，</text>
+<text x="34" y="299" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#292724" font-weight="400" text-anchor="start">可以直接在下面切换查看。</text>
+<rect x="32" y="321" width="324" height="128" rx="14" fill="#fff" stroke="#e8e5df" />
+<text x="46" y="346" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="13" fill="#292724" font-weight="600" text-anchor="start">容量与重量</text>
+<rect x="280" y="331" width="62" height="26" rx="13" fill="#faf9f7" stroke="#e8e5df" />
+<text x="311.0" y="348" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">图片</text>
+<text x="46" y="376" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">容量</text>
+<rect x="86" y="364" width="229" height="13" rx="6" fill="#eeeae4" />
+<rect x="86" y="364" width="164.88" height="13" rx="6" fill="#c99c7e" />
+<text x="344" y="375" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="500" text-anchor="end">22L</text>
+<text x="46" y="402" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">重量</text>
+<rect x="86" y="390" width="229" height="13" rx="6" fill="#eeeae4" />
+<rect x="86" y="390" width="105.34" height="13" rx="6" fill="#c99c7e" />
+<text x="344" y="401" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="500" text-anchor="end">0.6kg</text>
+<text x="46" y="437" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">backpack-comparison.png</text>
+<g transform="translate(328,421) scale(0.625)">
+<path d="M9 4H4V9 M4 4L10 10 M15 20H20V15 M20 20L14 14" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<rect x="32" y="461" width="324" height="198" rx="14" fill="#fff" stroke="#e8e5df" />
+<text x="46" y="485" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#292724" font-weight="600" text-anchor="start">背包对比</text>
+<rect x="115" y="469" width="46" height="26" rx="13" fill="#faf9f7" stroke="#e8e5df" />
+<text x="138.0" y="486" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">HTML</text>
+<g transform="translate(297,473) scale(0.75)">
+<path d="M9 4H4V9 M4 4L10 10 M15 20H20V15 M20 20L14 14" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g transform="translate(326,473) scale(0.75)">
+<circle cx="5" cy="12" r="1.5" fill="#898680"/>
+<circle cx="12" cy="12" r="1.5" fill="#898680"/>
+<circle cx="19" cy="12" r="1.5" fill="#898680"/>
+</g>
+<path d="M32 501H356" fill="none" stroke="#e8e5df" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="46" y="513" width="70" height="26" rx="13" fill="#f1dfd1" stroke="#e8e5df" />
+<text x="81.0" y="530" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#ab6e51" font-weight="500" text-anchor="middle">日常通勤</text>
+<rect x="124" y="513" width="70" height="26" rx="13" fill="#faf9f7" stroke="#e8e5df" />
+<text x="159.0" y="530" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">轻装出行</text>
+<rect x="46.0" y="552" width="143.0" height="94" rx="10" fill="#faf9f7" />
+<rect x="58.0" y="566" width="34" height="39" rx="9" fill="#e1ccba" />
+<path d="M68.0 566V562Q75.0 554 82.0 562V566" fill="none" stroke="#e1ccba" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="101.0" y="580" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="600" text-anchor="start">Classic 22L</text>
+<text x="101.0" y="600" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#ab6e51" font-weight="600" text-anchor="start">¥480</text>
+<rect x="199.0" y="552" width="143.0" height="94" rx="10" fill="#faf9f7" />
+<rect x="211.0" y="566" width="34" height="39" rx="9" fill="#b8c4bd" />
+<path d="M221.0 566V562Q228.0 554 235.0 562V566" fill="none" stroke="#b8c4bd" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="254.0" y="580" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="600" text-anchor="start">City 26L</text>
+<text x="254.0" y="600" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#ab6e51" font-weight="600" text-anchor="start">¥499</text>
+<g transform="translate(25,704) scale(0.7083333333333334)">
+<path d="M8 7V4H20V17H17 M4 8H16V21H4Z" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g transform="translate(56,704) scale(0.7083333333333334)">
+<circle cx="5" cy="12" r="1.5" fill="#898680"/>
+<circle cx="12" cy="12" r="1.5" fill="#898680"/>
+<circle cx="19" cy="12" r="1.5" fill="#898680"/>
+</g>
+<text x="86" y="718" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="400" text-anchor="start">活动记录  ›</text>
+<rect x="16" y="755" width="358" height="59" rx="29" fill="url(#chrome)" stroke="#e8e5df" filter="url(#shadow)"/>
+<text x="36" y="790" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="16" fill="#a5a099" font-weight="400" text-anchor="start">给 Orbie 发消息…</text>
+<circle cx="343" cy="784" r="20" fill="#ab6e51"/>
+<g transform="translate(332,773) scale(0.9166666666666666)">
+<path d="M6 12L12 6L18 12 M12 6V19" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="22" y="738" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">GPT-6.2 · High  ⌄</text>
+<rect x="144" y="828" width="102" height="4" rx="2" fill="#d8d5cf" />
+</g>
+<text x="44" y="1043" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#292724" font-weight="550" text-anchor="start">轻量顶栏 · 圆角气泡 · 底部原生输入</text>
+<text x="44" y="1068" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">内容区下拉加载历史；顶部下拉保留关闭。</text>
+<g transform="translate(490,162)">
+<rect x="0" y="0" width="1006" height="628" rx="20" fill="#fff" stroke="#e8e5df" filter="url(#shadow)"/>
+<circle cx="22" cy="23" r="5" fill="#ef7669"/>
+<circle cx="41" cy="23" r="5" fill="#f1c15e"/>
+<circle cx="60" cy="23" r="5" fill="#74bf81"/>
+<rect x="0" y="46" width="202" height="562" rx="0" fill="#f8f7f4" />
+<text x="18" y="78" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="550" text-anchor="start">对话</text>
+<rect x="10" y="92" width="182" height="43" rx="12" fill="#ede6dd" />
+<circle cx="31.5" cy="113.5" r="11.5" fill="#f1dfd1"/>
+<g transform="translate(24.14,106.14) scale(0.6133333333333334)">
+<path d="M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z" fill="#ab6e51" stroke="#ab6e51" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="54" y="118" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#292724" font-weight="600" text-anchor="start">Orbie</text>
+<text x="18" y="166" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="550" text-anchor="start">Orbiters</text>
+<text x="22" y="202" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#292724" font-weight="500" text-anchor="start">✧  Vocabulary Orbiter</text>
+<text x="39" y="224" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">预置 · 词库收集</text>
+<text x="22" y="264" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#292724" font-weight="500" text-anchor="start">✧  API review</text>
+<text x="39" y="286" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">ctrlx · 已完成</text>
+<path d="M18 310H184" fill="none" stroke="#e8e5df" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="22" y="340" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">管理 Orbiters…</text>
+<text x="22" y="371" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">Workflows…</text>
+<text x="22" y="590" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="400" text-anchor="start">ZengJice Office PC</text>
+<circle cx="238.5" cy="29.5" r="13.5" fill="#f1dfd1"/>
+<g transform="translate(229.86,20.86) scale(0.7200000000000001)">
+<path d="M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z" fill="#ab6e51" stroke="#ab6e51" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="261" y="35" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#292724" font-weight="650" text-anchor="start">Orbie</text>
+<text x="319" y="34" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="400" text-anchor="start">·  可以继续</text>
+<g transform="translate(897,22) scale(0.7916666666666666)">
+<path d="M3 5H21V19H3Z M7 9L10 12L7 15 M13 15H17" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g transform="translate(933,22) scale(0.7916666666666666)">
+<circle cx="5" cy="12" r="1.5" fill="#898680"/>
+<circle cx="12" cy="12" r="1.5" fill="#898680"/>
+<circle cx="19" cy="12" r="1.5" fill="#898680"/>
+</g>
+<path d="M202 59H1006" fill="none" stroke="#e8e5df" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="604" y="88" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="middle">今天  14:32</text>
+<rect x="562" y="105" width="367" height="46" rx="18" fill="#ecd6c5" />
+<text x="579" y="134" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#292724" font-weight="400" text-anchor="start">帮我对比这两款背包，加上图片和交互式对比。</text>
+<rect x="260" y="179" width="669" height="287" rx="20" fill="#f3f2ef" />
+<text x="279" y="209" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#292724" font-weight="400" text-anchor="start">图片和对比页面都整理好了，可以直接在下面切换查看。</text>
+<rect x="276" y="229" width="304" height="207" rx="14" fill="#fff" stroke="#e8e5df" />
+<text x="290" y="254" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="13" fill="#292724" font-weight="600" text-anchor="start">容量与重量</text>
+<rect x="504" y="239" width="62" height="26" rx="13" fill="#faf9f7" stroke="#e8e5df" />
+<text x="535.0" y="256" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">图片</text>
+<text x="290" y="284" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">容量</text>
+<rect x="330" y="272" width="209" height="13" rx="6" fill="#eeeae4" />
+<rect x="330" y="272" width="150.48" height="13" rx="6" fill="#c99c7e" />
+<text x="568" y="283" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="500" text-anchor="end">22L</text>
+<text x="290" y="310" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">重量</text>
+<rect x="330" y="298" width="209" height="13" rx="6" fill="#eeeae4" />
+<rect x="330" y="298" width="96.14" height="13" rx="6" fill="#c99c7e" />
+<text x="568" y="309" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="500" text-anchor="end">0.6kg</text>
+<text x="290" y="424" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">backpack-comparison.png</text>
+<g transform="translate(552,408) scale(0.625)">
+<path d="M9 4H4V9 M4 4L10 10 M15 20H20V15 M20 20L14 14" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<path d="M298 396L332 379L366 386L400 361L434 366L468 339L548 329" fill="none" stroke="#b58160" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="298" y="416" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">尺寸 / 使用场景示意</text>
+<rect x="594" y="229" width="319" height="207" rx="14" fill="#fff" stroke="#e8e5df" />
+<text x="608" y="253" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#292724" font-weight="600" text-anchor="start">背包对比</text>
+<rect x="677" y="237" width="46" height="26" rx="13" fill="#faf9f7" stroke="#e8e5df" />
+<text x="700.0" y="254" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">HTML</text>
+<g transform="translate(854,241) scale(0.75)">
+<path d="M9 4H4V9 M4 4L10 10 M15 20H20V15 M20 20L14 14" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g transform="translate(883,241) scale(0.75)">
+<circle cx="5" cy="12" r="1.5" fill="#898680"/>
+<circle cx="12" cy="12" r="1.5" fill="#898680"/>
+<circle cx="19" cy="12" r="1.5" fill="#898680"/>
+</g>
+<path d="M594 269H913" fill="none" stroke="#e8e5df" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="608" y="281" width="70" height="26" rx="13" fill="#f1dfd1" stroke="#e8e5df" />
+<text x="643.0" y="298" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#ab6e51" font-weight="500" text-anchor="middle">日常通勤</text>
+<rect x="686" y="281" width="70" height="26" rx="13" fill="#faf9f7" stroke="#e8e5df" />
+<text x="721.0" y="298" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="500" text-anchor="middle">轻装出行</text>
+<rect x="608.0" y="320" width="140.5" height="103" rx="10" fill="#faf9f7" />
+<rect x="620.0" y="334" width="34" height="39" rx="9" fill="#e1ccba" />
+<path d="M630.0 334V330Q637.0 322 644.0 330V334" fill="none" stroke="#e1ccba" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="663.0" y="348" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="600" text-anchor="start">Classic 22L</text>
+<text x="663.0" y="368" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#ab6e51" font-weight="600" text-anchor="start">¥480</text>
+<rect x="758.5" y="320" width="140.5" height="103" rx="10" fill="#faf9f7" />
+<rect x="770.5" y="334" width="34" height="39" rx="9" fill="#b8c4bd" />
+<path d="M780.5 334V330Q787.5 322 794.5 330V334" fill="none" stroke="#b8c4bd" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="813.5" y="348" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#292724" font-weight="600" text-anchor="start">City 26L</text>
+<text x="813.5" y="368" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#ab6e51" font-weight="600" text-anchor="start">¥499</text>
+<g transform="translate(267,481) scale(0.6666666666666666)">
+<path d="M8 7V4H20V17H17 M4 8H16V21H4Z" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g transform="translate(295,481) scale(0.6666666666666666)">
+<circle cx="5" cy="12" r="1.5" fill="#898680"/>
+<circle cx="12" cy="12" r="1.5" fill="#898680"/>
+<circle cx="19" cy="12" r="1.5" fill="#898680"/>
+</g>
+<text x="324" y="494" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">活动记录  ›</text>
+<rect x="260" y="533" width="669" height="65" rx="24" fill="url(#chrome)" stroke="#e8e5df" />
+<text x="278" y="561" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#a5a099" font-weight="400" text-anchor="start">给 Orbie 发消息…</text>
+<text x="279" y="583" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">GPT-6.2 · High  ⌄</text>
+<text x="864" y="583" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="end">⇧↵ 换行</text>
+<circle cx="901" cy="566" r="18" fill="#ab6e51"/>
+<g transform="translate(891,556) scale(0.8333333333333334)">
+<path d="M6 12L12 6L18 12 M12 6V19" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</g>
+<text x="490" y="831" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="17" fill="#292724" font-weight="600" text-anchor="start">Mac 快捷浮窗</text>
+<g transform="translate(490,852)">
+<rect x="0" y="0" width="690" height="266" rx="19" fill="#fff" stroke="#e8e5df" filter="url(#shadow)"/>
+<circle cx="32.0" cy="29.0" r="14.0" fill="#f1dfd1"/>
+<g transform="translate(23.04,20.04) scale(0.7466666666666667)">
+<path d="M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z" fill="#ab6e51" stroke="#ab6e51" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="56" y="35" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="15" fill="#292724" font-weight="650" text-anchor="start">Orbie</text>
+<g transform="translate(99,23) scale(0.625)">
+<path d="M7 10L12 15L17 10" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="125" y="34" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#898680" font-weight="400" text-anchor="start">·  正在整理信息</text>
+<g transform="translate(590,22) scale(0.75)">
+<path d="M9 4H4V9 M4 4L10 10 M15 20H20V15 M20 20L14 14" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g transform="translate(622,22) scale(0.75)">
+<circle cx="5" cy="12" r="1.5" fill="#898680"/>
+<circle cx="12" cy="12" r="1.5" fill="#898680"/>
+<circle cx="19" cy="12" r="1.5" fill="#898680"/>
+</g>
+<g transform="translate(654,22) scale(0.75)">
+<path d="M6 6L18 18 M18 6L6 18" fill="none" stroke="#898680" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<rect x="363" y="62" width="305" height="38" rx="18" fill="#ecd6c5" />
+<text x="378" y="86" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#292724" font-weight="400" text-anchor="start">把这些词交给预置词库 Orbiter 整理。</text>
+<rect x="20" y="115" width="490" height="58" rx="19" fill="#f3f2ef" />
+<text x="36" y="140" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="13" fill="#292724" font-weight="400" text-anchor="start">已创建词库任务，正在等待收集结果。</text>
+<text x="36" y="159" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="11" fill="#ab6e51" font-weight="400" text-anchor="start">查看任务进度  ›</text>
+<rect x="16" y="190" width="658" height="57" rx="25" fill="url(#chrome)" stroke="#e8e5df" />
+<text x="34" y="223" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#a5a099" font-weight="400" text-anchor="start">继续对话…</text>
+<text x="433" y="224" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="10" fill="#898680" font-weight="400" text-anchor="start">GPT-6.2 · High  ⌄</text>
+<circle cx="644" cy="219" r="17" fill="#ab6e51"/>
+<g transform="translate(634,209) scale(0.8333333333333334)">
+<path d="M6 12L12 6L18 12 M12 6V19" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</g>
+<text x="1210" y="896" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#292724" font-weight="600" text-anchor="start">控件按需出现</text>
+<text x="1210" y="925" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">常态：消息 + 输入</text>
+<text x="1210" y="951" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">处理中：一行真实活动</text>
+<text x="1210" y="977" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">需处理：就地显示入口</text>
+<text x="1210" y="1003" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">低频操作：收进菜单</text>
+<text x="44" y="1170" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="14" fill="#898680" font-weight="400" text-anchor="start">建议主题：暖铜色 + 中性灰。Mac / iOS 共用消息排版与卡片规范，原生输入和窗口手势各自适配。</text>
+<text x="44" y="1195" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Helvetica Neue,sans-serif" font-size="12" fill="#898680" font-weight="400" text-anchor="start">此图用于确认视觉与信息层级；消息内容、图片与交互预览均为设计示例。</text>
+</svg>

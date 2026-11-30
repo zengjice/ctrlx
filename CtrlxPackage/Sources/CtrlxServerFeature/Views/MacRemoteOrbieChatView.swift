@@ -42,6 +42,7 @@ struct RemoteOrbieConversation: View {
     @State private var refreshing = false
     @State private var working = false
     @State private var issue: String?
+    @State private var originalRequestID: UUID?
     @State private var operation: Task<Void, Never>?
     @State private var fileTask: Task<Void, Never>?
     @State private var artifact: TerminalArtifactPreview?
@@ -51,6 +52,11 @@ struct RemoteOrbieConversation: View {
     @State private var previewFiles: TerminalArtifactPreview?
     @State private var attachmentList: AttachmentsPresentation?
     @State private var confirmsDiscardAttempt = false
+    @State private var showsSidebar = true
+    @State private var showsModelPicker = false
+    private var switchingModel: Bool {
+        coordinator.agentModelSwitches.isSwitching(hostID: host.id, instance: snapshot?.instance)
+    }
 
     private struct FilesPresentation: Identifiable {
         let id = UUID()
@@ -118,81 +124,26 @@ struct RemoteOrbieConversation: View {
         .init(conversation: conversation, cursor: cursor, forward: forward, connected: endpoint.isConnected)
     }
 
+    private var conversations: [OrbieChatSidebar.Item] {
+        (snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]).map { .init(id: $0.id, title: $0.title) }
+    }
+
+    private var canSend: Bool {
+        canOperate && !switchingModel && snapshot?.instance != nil && snapshot?.availability == nil && draft.attempt == nil
+            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.text.utf8.count <= OrbieChatWire.maximumInputBytes
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading) {
-                    Text(snapshot?.title ?? "Orbie").font(.headline)
-                    Text(host.displayName).font(.caption).foregroundStyle(.secondary)
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                if showsSidebar, geometry.size.width >= 840 {
+                    OrbieChatSidebar(items: conversations, selection: conversation, select: select)
                 }
-                Spacer()
-                Picker("Conversation", selection: Binding(get: { conversation }, set: select)) {
-                    ForEach(snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]) { Text($0.title).tag($0.id) }
-                }.labelsHidden().frame(maxWidth: 200)
-                Button("Open Agent Tab") {
-                    if let instance = snapshot?.instance {
-                        coordinator.revealAgentTab(instance.agentID, pairID: host.id)
-                    }
-                }.disabled(snapshot?.instance == nil)
-            }.padding()
-            HStack {
-                Text(endpoint.isConnected ? snapshot?.status ?? "Loading…" : "Host is offline").font(.caption)
-                Spacer()
-                if snapshot?.canRestore == true {
-                    Button("Restore") { run(.restore(conversationID: conversation)) }.disabled(!canOperate)
-                }
-                Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
-            }.padding(.horizontal).padding(.bottom, 8)
-            if let issue = issue ?? snapshot?.issue ?? snapshot?.availability {
-                Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.bottom, 8)
+                content(sidebarAvailable: geometry.size.width >= 840)
             }
-            HStack {
-                Button("Earlier") { forward = false
-                    cursor = snapshot?.olderPageEndID
-                }.disabled(snapshot?.olderPageEndID == nil || refreshing)
-                Spacer()
-                if cursor != nil {
-                    Button("Latest") { forward = false
-                        cursor = nil
-                    }
-                    Button("Newer") { forward = true
-                        cursor = snapshot?.newerPageStartID
-                    }.disabled(snapshot?.newerPageStartID == nil || refreshing)
-                }
-            }.font(.caption).padding(.horizontal).padding(.bottom, 8)
-            Divider()
-            RichChatConversation(
-                messages: snapshot?.messages ?? [],
-                title: snapshot?.title ?? "Orbie",
-                onAction: action,
-                onReference: { id, path in openFile(id, path: path) },
-                imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
-                htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }
-            )
-            .id(conversation)
-            Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                if let attempt = draft.attempt {
-                    HStack {
-                        Text("Delivery is unconfirmed. Your draft is kept.").font(.caption)
-                        Button("Check Delivery") { Task { await refresh() } }.disabled(refreshing || !canOperate)
-                        Button("Retry") { submit(attempt) }.disabled(!canOperate)
-                        Button("Discard Attempt") { confirmsDiscardAttempt = true }.disabled(working)
-                    }
-                }
-                HStack(alignment: .bottom) {
-                    TextEditor(text: Binding(get: { draft.text }, set: { drafts.setText($0, host: host.id, conversation: conversation) }))
-                        .font(.body).frame(minHeight: 54, maxHeight: 110).accessibilityLabel("Message Orbie")
-                    Button("Send") {
-                        guard let snapshot else { return }
-                        do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
-                        catch { issue = error.localizedDescription }
-                    }.disabled(!canOperate || snapshot?.instance == nil || snapshot?.availability != nil || draft.attempt != nil || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.text.utf8.count > OrbieChatWire.maximumInputBytes)
-                }
-                Text("Draft kept on this Mac · Send manually when ready").font(.caption).foregroundStyle(.secondary)
-            }.padding()
         }
+        .tint(OrbieChatStyle.accent)
+        .background(.background)
         .accessibilityIdentifier("remote-orbie-chat")
         .confirmationDialog("Discard the unconfirmed send attempt?", isPresented: $confirmsDiscardAttempt) {
             Button("Discard Attempt", role: .destructive) { drafts.discardAttempt(host: host.id, conversation: conversation) }
@@ -254,6 +205,106 @@ struct RemoteOrbieConversation: View {
         }
     }
 
+    private func content(sidebarAvailable: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if sidebarAvailable {
+                    Button { showsSidebar.toggle() } label: { Label("Toggle conversations", symbol: .sidebarLeft) }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+                OrbieChatPicker(items: conversations, selection: conversation, title: snapshot?.title ?? "Orbie", subtitle: host.displayName, select: select)
+                    .frame(maxWidth: 320, alignment: .leading)
+                Spacer()
+                Button {
+                    if let instance = snapshot?.instance {
+                        coordinator.revealAgentTab(instance.agentID, pairID: host.id)
+                    }
+                } label: { Label("Open Agent Tab", symbol: .terminal) }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("Open Agent Tab").disabled(snapshot?.instance == nil)
+                Menu {
+                    Button("Original Replies") { originalRequestID = UUID() }
+                    Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
+                    Button("Earlier Messages") { forward = false
+                        cursor = snapshot?.olderPageEndID
+                    }.disabled(snapshot?.olderPageEndID == nil || refreshing)
+                    if cursor != nil {
+                        Button("Latest Messages") { forward = false
+                            cursor = nil
+                        }
+                        Button("Newer Messages") { forward = true
+                            cursor = snapshot?.newerPageStartID
+                        }.disabled(snapshot?.newerPageStartID == nil || refreshing)
+                    }
+                } label: { Label("Conversation options", symbol: .ellipsis) }
+                    .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
+            }.padding(.horizontal, 20).padding(.vertical, 12)
+            if !endpoint.isConnected {
+                Text("Host is offline · Draft kept on this Mac").font(.caption).foregroundStyle(.secondary).padding(8)
+            }
+            if snapshot?.canRestore == true {
+                Button("Restore") { run(.restore(conversationID: conversation)) }.disabled(!canOperate).padding(6)
+            }
+            if let issue = issue ?? snapshot?.issue ?? (snapshot?.messages.contains(where: \.pending) == true && snapshot?.instance?.readiness != .awaitingHuman ? nil : snapshot?.availability) {
+                Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.bottom, 6)
+            }
+            if cursor != nil {
+                Button("Back to Latest Messages") { forward = false
+                    cursor = nil
+                }.font(.caption).padding(6)
+            }
+            RichChatConversation(
+                messages: snapshot?.messages ?? [], title: snapshot?.title ?? "Orbie", onAction: action,
+                onReference: { id, path in openFile(id, path: path) },
+                imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
+                htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
+                originalRequestID: originalRequestID
+            ).id(conversation)
+            VStack(alignment: .leading, spacing: 8) {
+                if let attempt = draft.attempt {
+                    HStack {
+                        Text("Delivery is unconfirmed. Your draft is kept.").font(.caption)
+                        Button("Check Delivery") { Task { await refresh() } }.disabled(refreshing || !canOperate)
+                        Button("Retry") { submit(attempt) }.disabled(!canRetry(attempt))
+                        Button("Discard Attempt") { confirmsDiscardAttempt = true }.disabled(working)
+                    }
+                }
+                VStack(spacing: 6) {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        OrbiePanelComposer(text: Binding(get: { draft.text }, set: { drafts.setText($0, host: host.id, conversation: conversation) }), focusID: "remote/\(conversation)", send: send, dismiss: { }, accessibilityID: "remote-orbie-draft")
+                            .id(conversation)
+                            .overlay(alignment: .topLeading) {
+                                if draft.text.isEmpty {
+                                    Text("Message \(snapshot?.title ?? "Orbie")…").foregroundStyle(.tertiary).padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
+                                }
+                            }
+                        OrbieSendButton(enabled: canSend, send: send)
+                    }
+                    if let instance = snapshot?.instance {
+                        AgentModelStatusBar(hostID: host.id, paneID: instance.paneID, isVisible: true, compactPicker: $showsModelPicker, expectedInstance: instance, modelRequest: { [conversation, instance] spec in
+                            let response = try await endpoint.request(
+                                .models(conversationID: conversation, refresh: spec.refresh, selection: spec.selection, expectedSelection: spec.expectedSelection, runtimeID: spec.runtimeID),
+                                hostID: instance.hostID, instance: instance
+                            )
+                            guard let models = response.models else { throw AgentWorkflowError("The Host did not return model controls.") }
+                            return models
+                        })
+                        .environment(coordinator.windowManager).environment(coordinator.settings).id(instance.id)
+                    }
+                }.orbieComposerSurface().frame(maxWidth: 824)
+                if !draft.text.isEmpty, !canSend {
+                    Text("Draft kept on this Mac · Send manually when ready").font(.caption2).foregroundStyle(.secondary)
+                }
+            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+        }
+    }
+
+    private func send() {
+        guard canSend, let snapshot else { return }
+        do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
+        catch { issue = error.localizedDescription }
+    }
+
     private func select(_ id: String) {
         guard id != conversation else { return }
         conversation = id
@@ -301,7 +352,12 @@ struct RemoteOrbieConversation: View {
         }
     }
 
+    private func canRetry(_ attempt: OrbieChatSendAttempt) -> Bool {
+        canOperate && !coordinator.agentModelSwitches.isSwitching(hostID: host.id, instance: attempt.instance)
+    }
+
     private func submit(_ attempt: OrbieChatSendAttempt) {
+        guard canRetry(attempt) else { return }
         run(.send(conversationID: conversation, id: attempt.id, text: attempt.text), attempt: attempt)
     }
 

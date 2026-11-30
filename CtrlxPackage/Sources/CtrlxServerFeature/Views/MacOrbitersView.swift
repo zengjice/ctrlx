@@ -14,7 +14,11 @@ struct MacOrbitersView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
+    @State private var originalRequestID: UUID?
     @State private var selectedID: String?
+    @State private var historySelectionID: String?
+    @State private var historyEndID: UUID?
+    @State private var historyPage = AgentMessagePage()
     @State private var query = ""
     @State private var creationSource: CreationSource
     @State private var engineID: String?
@@ -38,7 +42,7 @@ struct MacOrbitersView: View {
     }
 
     private var selectedRecord: OrbiterRecord? {
-        service.agents.first { $0.id == selectedID }
+        selectedID.flatMap { service.record(forChatID: $0) }
     }
 
     private var engines: [SessionLaunchAgent] {
@@ -116,11 +120,21 @@ struct MacOrbitersView: View {
                     do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 }
             }
-            .task(id: selectedID) {
-                service.historyAgentID = selectedID
-                await service.refresh(inspect: false)
+            .task(id: selectedRecord?.id) {
+                historySelectionID = selectedRecord?.id
+                historyEndID = nil
+                historyPage = AgentMessagePage()
+                guard historySelectionID != nil else { return }
+                while !Task.isCancelled {
+                    await refreshHistory()
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                }
             }
-            .onChange(of: service.historyAgentID) { _, id in selectedID = id }
+            .onChange(of: selectedRecord?.id) { _, id in
+                if let id, id != selectedID {
+                    selectedID = id
+                }
+            }
             .task(id: service.draft) { await saveDraftAfterEditing() }
             .task(id: service.drafts) { await saveDraftAfterEditing() }
             .onDisappear { Task { await service.saveDrafts() } }
@@ -262,6 +276,9 @@ struct MacOrbitersView: View {
                 Button("Open Orbiter Tab") { perform { try await coordinator.openOrbiter(record.id, openWindow: openWindow) } }
                     .disabled(record.agentID.map { service.closedAgents.contains($0) } ?? true)
                     .accessibilityIdentifier("orbiter-open-tab")
+                Menu {
+                    Button("Original Replies") { originalRequestID = UUID() }
+                } label: { Label("Reply options", symbol: .ellipsis) }.labelStyle(.iconOnly)
                 if !record.materialsDirectories.isEmpty {
                     Menu("Open Materials") {
                         ForEach(record.materialsDirectories, id: \.self) { path in
@@ -272,16 +289,16 @@ struct MacOrbitersView: View {
             }
             Divider()
             HStack {
-                if let older = service.historyPage.olderPageEndID {
-                    Button("Earlier Messages") { Task { await service.loadHistory(endingAt: older) } }
+                if let older = historyPage.olderPageEndID {
+                    Button("Earlier Messages") { Task { await loadHistory(record, endingAt: older) } }
                 }
                 Spacer()
-                if let newer = service.historyPage.newerPageEndID {
-                    Button("Newer Messages") { Task { await service.loadHistory(endingAt: newer) } }
-                    Button("Latest Messages") { Task { await service.loadHistory(endingAt: nil) } }
+                if let newer = historyPage.newerPageEndID {
+                    Button("Newer Messages") { Task { await loadHistory(record, endingAt: newer) } }
+                    Button("Latest Messages") { Task { await loadHistory(record, endingAt: nil) } }
                 }
             }.disabled(service.isBusy)
-            OrbieConversationView(messages: service.history(record), title: record.title, orbiterID: record.id, onStop: { message in
+            OrbieConversationView(messages: historySelectionID == record.id ? historyPage.messages : [], title: record.title, orbiterID: record.id, onStop: { message in
                 perform { try await service.stopWaiting(message) }
             }, onGiveToOrbie: { message in
                 perform {
@@ -289,11 +306,44 @@ struct MacOrbitersView: View {
                     try await orbie.stageReport("Summarize this Orbiter reply and identify unverified claims.\nOrbiter: \(record.title)\n\n" + OrbieAgentCatalog.bounded(answer, bytes: 6_000))
                     notice = "Reply added to Orbie’s draft. Review it before sending."
                 }
-            })
-            .id(record.id)
-            .frame(minHeight: 240, maxHeight: .infinity)
+            }, originalRequestID: originalRequestID)
+                .id(record.id)
+                .frame(minHeight: 240, maxHeight: .infinity)
             TextEditor(text: Binding(get: { service.drafts[record.id] ?? record.draft }, set: { service.drafts[record.id] = $0 })).frame(height: 100).border(.quaternary)
-            Button("Send") { perform { try await service.send(record.id) } }.disabled(service.isBusy || service.availability(record) != nil)
+            Button("Send") {
+                perform {
+                    guard canSend(record) else { return }
+                    try await service.send(record.id)
+                    await refreshHistory()
+                }
+            }.disabled(!canSend(record))
+        }
+    }
+
+    private func canSend(_ record: OrbiterRecord) -> Bool {
+        !service.isBusy && service.availability(record) == nil
+            && !coordinator.agentModelSwitches.isSwitching(hostID: nil, instance: service.currentInstance(record))
+    }
+
+    private func loadHistory(_ record: OrbiterRecord, endingAt id: UUID?) async {
+        guard selectedRecord?.id == record.id, historySelectionID == record.id else { return }
+        historyEndID = id == record.messageIDs.last ? nil : id
+        await refreshHistory()
+    }
+
+    private func refreshHistory() async {
+        guard let record = selectedRecord, historySelectionID == record.id else { return }
+        let endID = historyEndID
+        do {
+            let page = try await service.readHistory(record, endingAt: endID)
+            try Task.checkCancellation()
+            guard selectedRecord?.id == record.id, selectedRecord?.messageIDs == record.messageIDs, historyEndID == endID else { return }
+            historyPage = page
+        } catch is CancellationError {
+            return
+        } catch {
+            guard selectedRecord?.id == record.id, historyEndID == endID else { return }
+            notice = error.localizedDescription
         }
     }
 
