@@ -182,6 +182,26 @@ struct AgentWorkflowAttachmentTests {
         await store.shutdownAttachmentUploads()
     }
 
+    @Test(arguments: [nil, .text] as [AgentWorkflowNode.InitialTask?])
+    func textOnlyInitialTasksPreserveTextOnlyAgentAdmission(policy: AgentWorkflowNode.InitialTask?) async throws {
+        let f = Fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = f.store(), id = UUID()
+        let data = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+        _ = try await store.uploadAttachment(.image(id: id, name: "task.png", mediaType: "image/png", data: data, sha256: hash(data)))
+        let instance = AgentWorkflowInstance(hostID: f.hostID, pluginID: "opencode", processID: 42, processRuntimeID: "fixture", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "ses_fixture", displayName: "OpenCode", workingDirectory: "/fixture", capabilities: .init(maximumInputBytes: 256 * 1_024, mediaTypes: []), readiness: .ready)
+        let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"), initialTask: .textAndAttachments)
+        let step = AgentWorkflowNode(name: "Review", agentInstanceID: instance.id, input: .init(text: "Review"), initialTask: policy)
+        var definition = AgentWorkflowDefinition(name: "Text-only reviewer", hostID: f.hostID, nodes: [entry, step], edges: [.init(source: entry.id, target: step.id, includesResult: false)], entryNodeID: entry.id, initialInput: .init(text: "Original task", attachmentIDs: [id]))
+        try await store.validateStartAttachments(definition, instances: [instance])
+        let input = AgentWorkflowPrompt.preview(definition: definition, node: step, round: 1)
+        #expect(input.text.contains("Original task") && input.attachmentIDs.isEmpty)
+        definition.nodes[1].initialTask = .textAndAttachments
+        let expanded = definition
+        await #expect(throws: AgentWorkflowError.self) { try await store.validateStartAttachments(expanded, instances: [instance]) }
+        await store.shutdownAttachmentUploads()
+    }
+
     @Test
     func deletingTemplatesRetainsFilesUntilTheirLastRunIsDeleted() async throws {
         let f = Fixture()

@@ -723,6 +723,58 @@
             #expect(inputs(in: hosting).first?.string == "")
         }
 
+        @Test(arguments: [AgentWorkflowNode.Kind.agent, .content], [nil, .omit, .text, .textAndAttachments] as [AgentWorkflowNode.InitialTask?])
+        func initialTaskSwitchPreservesSavedPoliciesUntilChanged(kind: AgentWorkflowNode.Kind, policy: AgentWorkflowNode.InitialTask?) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let instance = AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: 42, processRuntimeID: "fixture", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "fixture", displayName: "Reviewer", workingDirectory: "/fixture", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)
+            let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"), initialTask: .omit)
+            let step = kind == .agent
+                ? AgentWorkflowNode(name: "Review", agentInstanceID: instance.id, input: .init(text: "Review"), initialTask: policy)
+                : AgentWorkflowNode(name: "Review", content: .init(text: "Review"), initialTask: policy)
+            let image = UUID()
+            let definition = AgentWorkflowDefinition(name: "Initial task switch", hostID: hostID, nodes: [entry, step], edges: [.init(source: entry.id, target: step.id, includesResult: false)], entryNodeID: entry.id, initialInput: .init(text: "Original task", attachmentIDs: [image]))
+            var saved: [AgentWorkflowDefinition] = []
+            let endpoint = AgentWorkflowEndpoint(id: "initial-task-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .attachments: response.attachments = []
+                case let .save(value, _):
+                    try AgentWorkflowWire.validate(value)
+                    saved.append(value)
+                    response.definition = value
+                default: Issue.record("Unexpected initial task editor request")
+                }
+                return response
+            }
+            let hosting = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: definition, isNew: false, createAgent: nil, initialInstances: [instance]))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            try await click("workflow-step-toggle-\(step.id)", in: window)
+            try await wait { element("workflow-step-initial-task-\(step.id)", in: window) != nil }
+            let originalPolicy = definition.initialTask(for: step)
+            let policies: [AgentWorkflowNode.InitialTask] = [originalPolicy, originalPolicy == .omit ? .textAndAttachments : .omit, originalPolicy == .omit ? .omit : .textAndAttachments]
+            for (index, expectedPolicy) in policies.enumerated() {
+                if index > 0 {
+                    try await click("workflow-step-initial-task-\(step.id)", in: window)
+                }
+                try await click("workflow-editor-save", in: window)
+                try await wait { saved.count == index + 1 }
+                let value = saved[index]
+                let savedStep = try #require(value.nodes.first { $0.id == step.id })
+                #expect(savedStep.initialTask == expectedPolicy)
+                #expect(value.nodes[0].initialTask == .omit)
+                let input = AgentWorkflowPrompt.compose(definition: value, node: savedStep, answers: [], invocationReference: "fixture")
+                #expect(input.text.contains("Original task") == (expectedPolicy != .omit))
+                #expect(input.attachmentIDs == (expectedPolicy == .textAndAttachments ? [image] : []))
+                #expect(definition.nodes[1].initialTask == policy)
+            }
+        }
+
         @Test(arguments: [false, true], [false, true])
         func addingAgentStepsOnlyOffersConfiguredParticipants(empty: Bool, longName: Bool) async throws {
             _ = NSApplication.shared
