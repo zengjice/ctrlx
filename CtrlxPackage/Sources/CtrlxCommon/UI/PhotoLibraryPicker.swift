@@ -22,6 +22,14 @@
             pendingAdd != nil
         }
 
+        private var inlinePreview: PhotoLibraryPhoto? {
+            #if os(macOS)
+                preview
+            #else
+                nil
+            #endif
+        }
+
         package init(limit: Int, isSubmitting: Binding<Bool> = .constant(false), add: @escaping @MainActor ([PhotoLibraryPhoto]) async throws -> Void) {
             self.limit = limit
             _isSubmitting = isSubmitting
@@ -31,8 +39,8 @@
         package var body: some View {
             VStack(spacing: 0) {
                 HStack {
-                    Button(preview == nil ? "Cancel" : "Back") {
-                        if preview == nil {
+                    Button(inlinePreview == nil ? "Cancel" : "Back") {
+                        if inlinePreview == nil {
                             dismiss()
                         } else {
                             preview = nil
@@ -41,7 +49,7 @@
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSubmitting)
                     Spacer()
-                    if preview != nil {
+                    if inlinePreview != nil {
                         Text("Photo Preview").font(.headline)
                     } else if assets != nil {
                         albumMenu
@@ -59,10 +67,10 @@
                 Divider()
                 ZStack {
                     library
-                        .opacity(preview == nil ? 1 : 0)
-                        .allowsHitTesting(preview == nil)
-                        .accessibilityHidden(preview != nil)
-                    if let preview {
+                        .opacity(inlinePreview == nil ? 1 : 0)
+                        .allowsHitTesting(inlinePreview == nil)
+                        .accessibilityHidden(inlinePreview != nil)
+                    if let preview = inlinePreview {
                         VStack(spacing: 12) {
                             PhotoLibraryPreview(photo: preview).id(preview)
                             Button(isSelected(preview) ? "Deselect Photo" : "Select Photo") {
@@ -83,6 +91,23 @@
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             #if os(macOS)
                 .frame(minWidth: 520, idealWidth: 680, minHeight: 430, idealHeight: 580)
+            #else
+                .sheet(item: $preview) { photo in
+                    VStack(spacing: 0) {
+                        HStack {
+                            Button("Back") { preview = nil }
+                            Spacer()
+                            Text("Photo Preview").font(.headline)
+                            Spacer()
+                            selectionButton(photo)
+                        }
+                        .padding()
+                        Divider()
+                        PhotoLibraryPreview(photo: photo).id(photo)
+                    }
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                }
             #endif
                 .interactiveDismissDisabled(isSubmitting)
                 .task {
@@ -190,20 +215,23 @@
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(asset.creationDate.map { "Preview photo from \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Preview photo")
-                Button {
-                    toggle(photo)
-                } label: {
-                    Label(isSelected(photo) ? "Deselect photo" : "Select photo", symbol: isSelected(photo) ? .checkmarkCircleFill : .circle)
-                        .labelStyle(.iconOnly)
-                        .font(.title3)
-                        .padding(9)
-                        .foregroundStyle(isSelected(photo) ? Color.accentColor : .primary)
-                        .background(.regularMaterial, in: .circle)
-                }
-                .buttonStyle(.plain)
-                .padding(4)
-                .disabled(!canToggle(photo))
+                selectionButton(photo).padding(4)
             }
+        }
+
+        private func selectionButton(_ photo: PhotoLibraryPhoto) -> some View {
+            Button {
+                toggle(photo)
+            } label: {
+                Label(isSelected(photo) ? "Deselect photo" : "Select photo", symbol: isSelected(photo) ? .checkmarkCircleFill : .circle)
+                    .labelStyle(.iconOnly)
+                    .font(.title3)
+                    .padding(9)
+                    .foregroundStyle(isSelected(photo) ? Color.accentColor : .primary)
+                    .background(.regularMaterial, in: .circle)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canToggle(photo))
         }
 
         private var hasPhotoAccess: Bool {

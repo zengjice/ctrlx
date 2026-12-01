@@ -20,6 +20,7 @@
             items: [ContextMenuItem]
         )
         case divider
+        indirect case destructive(ContextMenuItem)
 
         public static func button(
             title: String,
@@ -195,7 +196,7 @@
     }
 
     @MainActor
-    private func makeNSMenu(items: [ContextMenuItem]) -> NSMenu {
+    func makeNSMenu(items: [ContextMenuItem]) -> NSMenu {
         let dispatcher = ContextMenuActionDispatcher()
         let menu = StableContextMenu(dispatcher: dispatcher)
         for item in items {
@@ -210,6 +211,10 @@
         dispatcher: ContextMenuActionDispatcher
     ) -> NSMenuItem {
         switch item {
+        case let .destructive(item):
+            let nsItem = makeNSMenuItem(from: item, dispatcher: dispatcher)
+            nsItem.attributedTitle = NSAttributedString(string: nsItem.title, attributes: [.foregroundColor: NSColor.systemRed])
+            return nsItem
         case let .button(title, image, isEnabled, accessibilityLabel, action):
             let tag = dispatcher.registerAction(action)
             let nsItem = NSMenuItem(

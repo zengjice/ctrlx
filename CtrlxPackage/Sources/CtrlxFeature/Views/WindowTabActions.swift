@@ -48,10 +48,6 @@
 
         var body: some View {
             if includesWindowManagement, let window {
-                Button { choose(.window(stableID: window.stableId, operation: .rename)) } label: {
-                    Label("Rename Tab", symbol: .pencil)
-                }
-                .disabled(!isConnected)
                 Button(role: .destructive) { choose(.window(stableID: window.stableId, operation: .close)) } label: {
                     Label("Close Tab", symbol: .rectangleBadgeMinus)
                 }
@@ -60,7 +56,9 @@
             openFilesButton(window)
             openBrowserButton(window)
             openSimulatorButton(window)
-            newTabMenu(window)
+            if !includesWindowManagement {
+                newTabMenu(window)
+            }
             if includesFork, let window {
                 forkMenu(window)
             }
