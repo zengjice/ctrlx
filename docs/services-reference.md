@@ -2296,44 +2296,56 @@ primary worktree through an explicit command-line override, without changing
 local configuration. No App was installed, no iOS Simulator build was run, and
 real Agent/paired-client acceptance remains separate.
 
-### Mac quick conversation panel
+### Mac Orbie conversation window
 
-The global panel keeps one composer and the latest three exchanges. Its height
-tracks bounded content; longer conversations scroll above the composer. The title
-opens a searchable Orbie/Orbiter switcher. Opening or switching conversations
-scrolls to the latest content. Reply/status growth follows only while the previous
-viewport was at the bottom; reading earlier messages is not interrupted. Drafts
-remain in the existing role services and are never transferred or sent by
-selecting another Agent. Full
-conversation opens the existing paginated Orbie window or selected Orbiter sheet.
-Creation and Fork open the existing forms; they do not submit a task automatically.
-Fork revalidates the selected native binding and input occupancy before launch.
+The global shortcut, menu-bar entry and local notifications open the same
+`orbie-panel` window. There is no separate local full-chat window. It retains the
+floating panel presentation, starts at 640 × 680 points, and can be resized. Its
+size no longer follows reply or composer height. Losing focus keeps the window
+open; Close, Escape and the global shortcut dismiss it explicitly. Reopening via
+the shortcut preserves the selected conversation, drafts and history page.
+A notification explicitly selects its conversation and returns to the latest page.
+Its navigation ID stays pending until the role service confirms a successful
+history load. A busy rejection leaves it pending for the idle transition and
+visible-window polling to retry; failures remain visible and use the existing
+polling interval. Completion checks the current navigation and resolved
+conversation, so an older request cannot acknowledge a newer notification.
+Manual conversation changes cancel the old intent; resolving a saved identity
+alias retains it.
+
+The title opens the searchable Orbie/Orbiter switcher. At widths of at least
+840 points, the optional conversation sidebar offers the same selection. The
+terminal control and native options menu occupy the top right; model and
+reasoning selection use the accent-colored compact control in the composer.
+Earlier Messages, Newer Messages and Back to Latest Messages use the existing
+bounded history pages. Continuing from an older page sends through the original
+role service, then returns to the latest page if that conversation is still selected.
+Reply/status growth follows only while the previous viewport was at the bottom;
+reading earlier messages is not interrupted. Drafts and undo remain isolated by
+role. The Orbiters management sheet keeps its own history selection and cursor,
+so browsing its messages does not navigate the chat window.
 
 `OrbiePanelStatus` derives display text from delivery evidence and live readiness;
 it is not a second lifecycle or an input permit. Pending delivery, native work,
 reply verification, human input, uncertain results and recovery have distinct
-presentations. Human input evidence takes precedence over a generic pending
-message. The header and status card offer Open Orbie Tab or Open Orbiter Tab
-for the selected conversation. Rechecking status never resends a message.
-Stop Waiting remains a confirmed action
-and does not terminate the Agent. Sending still uses the services' original guards.
-If Agent services fail before a role is available, the panel shows the startup
-error and offers an explicit retry. This retries initialization or conversation
-activation as appropriate, preserving a workflow service that already started;
-ordinary polling does not repeatedly initialize services.
+presentations. The selected role's terminal, Resume/Restore and startup retry
+remain available. Rechecking never resends a message. Stop Waiting remains a
+confirmed action and does not terminate the Agent. Sending, Return and management
+actions retain the shared per-conversation model-switch guards. Operation errors
+remain visible even while a different reply is pending. Give to Orbie stages a
+report as its draft and selects Orbie only after staging succeeds.
 
 Return sends, Shift+Return adds a line, and native IME composition consumes its
-own Return before submission handling. Cmd-K opens actions, Cmd-J opens full
-conversation, and Escape closes a popup before dismissing the panel. Closing or
-switching preserves drafts; background completion does not activate the panel.
-External draft replacements (including clearing after send) discard native undo
-records whose text ranges are no longer valid; unchanged drafts retain undo/redo.
-Only a visible panel polls, sharing the catalog scan between the two role services.
-The bounded recent cache reads at most three records per Orbiter; full-history
-pagination remains independent. Refresh retains the previous recent messages and
-occupancy until the replacement is loaded successfully, avoiding an intermediate
-empty conversation and window collapse. Replies are selectable, can be copied in full,
-and retain saved-attachment and suggested Agent/Workflow navigation.
+own Return before submission handling. Cmd-K opens the native options menu;
+Escape closes a popup before dismissing the window. Background completion does
+not activate it. Creation and Fork open the existing forms without submitting a
+task; Fork revalidates the native binding and input occupancy before launch.
+External draft replacements discard obsolete native undo records; unchanged drafts
+retain undo/redo. Only a visible window polls, sharing the catalog scan between
+the two role services. The bounded recent cache still reads at most three records
+per Orbiter; the selected chat uses the existing paginated history. Refresh retains
+previous messages and occupancy until replacements load successfully. Replies
+retain rich content, file links, attachments and suggested Agent/Workflow navigation.
 
 ### Built-in Agent CLI version admission
 

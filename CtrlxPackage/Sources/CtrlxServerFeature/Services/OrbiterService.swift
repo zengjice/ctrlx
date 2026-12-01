@@ -92,12 +92,16 @@ final class OrbiterService {
         try await interaction.store.page(record.messageIDs, endingAt: id)
     }
 
-    func loadHistory(endingAt id: UUID?) async {
-        guard let selection = historyAgentID, (try? await begin()) != nil else { return }
+    @discardableResult
+    func loadHistory(endingAt id: UUID?, forAgentID expectedID: String? = nil) async -> Bool {
+        guard
+            let selection = historyAgentID, expectedID == nil || expectedID == selection,
+            (try? await begin()) != nil else { return false }
         defer { finishOperation() }
-        guard historyAgentID == selection, let record = agents.first(where: { $0.id == selection }) else { return }
+        guard historyAgentID == selection, let record = agents.first(where: { $0.id == selection }) else { return false }
         historyEndID = id == record.messageIDs.last ? nil : id
-        await refreshContents(inspect: false)
+        let loaded = await refreshContents(inspect: false)
+        return loaded && historyAgentID == selection && !Task.isCancelled
     }
 
     func availability(_ record: OrbiterRecord) -> String? {
@@ -136,16 +140,22 @@ final class OrbiterService {
         await refreshContents(inspect: inspect)
     }
 
-    private func refreshContents(inspect: Bool) async {
+    @discardableResult
+    private func refreshContents(inspect: Bool) async -> Bool {
         do {
             if inspect {
                 try await interaction.resumePendingReplies()
             }
             try await reconcile(inspect: inspect)
+            try Task.checkCancellation()
             issue = nil
+            return true
         } catch is CancellationError {
-            return
-        } catch { issue = error.localizedDescription }
+            return false
+        } catch {
+            issue = error.localizedDescription
+            return false
+        }
     }
 
     func saveDrafts() async {

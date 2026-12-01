@@ -3,7 +3,7 @@
 日期：2026-11-26。状态：已实现；初次实施验证见第 9 节，审查修复记录见第 10–13 节，文件引用预览及修复见第 14–17 节，打开性能优化见第 18 节。
 调研基线：`e9c0e335`，`orbie` 分支；调研开始时工作区干净。
 
-Mac Orbie 浮窗、完整对话和 Orbiter 已共用混合消息渲染器。原生窗口、工具栏与输入框保持原有职责；持续存活的 WKWebView 排版 Markdown、代码、图片与图表，repo 引用通过现有 Host 文件链路打开，HTML/CSS/JavaScript 通过 Generative Frame 的本地隔离 iframe 运行。
+Mac 统一聊天窗口（Orbie／Orbiter）和 Orbiter 管理页共用混合消息渲染器。原生窗口、工具栏与输入框保持原有职责；持续存活的 WKWebView 排版 Markdown、代码、图片与图表，repo 引用通过现有 Host 文件链路打开，HTML/CSS/JavaScript 通过 Generative Frame 的本地隔离 iframe 运行。
 
 2026-11-30 的[聊天界面改版](CHAT_REDESIGN.md)调整气泡、活动摘要及预览菜单；下文保留各轮渲染能力与原始验证记录。
 
@@ -41,8 +41,7 @@ Mac Orbie 浮窗、完整对话和 Orbiter 已共用混合消息渲染器。原�
 - 目前文件打开回调依赖工作台窗口环境。Orbie 是独立浮窗，需要补一个显式导航入口；只设置 `openURL` 并不能保证文件在正确 Agent 的工作台打开。
 
 入口源码：
-[浮窗](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbiePanelView.swift)、
-[完整对话](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbieView.swift)、
+[统一聊天窗口](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbiePanelView.swift)、
 [Orbiter](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbitersView.swift)、
 [消息服务](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/AgentInteraction/AgentMessageService.swift)、
 [repo 契约](../../../CtrlxPackage/Sources/CtrlxNetworking/Models/RepositoryFileLink.swift)、

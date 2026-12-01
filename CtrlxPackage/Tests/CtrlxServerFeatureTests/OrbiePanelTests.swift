@@ -285,14 +285,14 @@ struct OrbiePanelTests {
             coordinator.orbie = orbie
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbieView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(200))
             hosting.layoutSubtreeIfNeeded()
             #expect(orbie.isRefreshing && !orbie.isBusy)
-            let button = try #require(find("orbie-open-agent", in: hosting))
+            let button = try #require(find("orbie-panel-terminal", in: hosting))
             #expect(find("Open Orbie Tab", in: hosting) != nil)
             let selector = NSSelectorFromString("isAccessibilityEnabled")
             let implementation = try #require(button.method(for: selector))
@@ -352,7 +352,7 @@ struct OrbiePanelTests {
             coordinator.orbie = orbie
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: width, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbieView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -363,7 +363,7 @@ struct OrbiePanelTests {
                 let file = URL(fileURLWithPath: evidence).appendingPathComponent("orbie-panel-\(Int(width)).png")
                 try bitmap.representation(using: .png, properties: [:])?.write(to: file)
             }
-            for identifier in ["orbie-create", "orbie-draft", "orbie-send"] {
+            for identifier in ["orbie-panel-setup", "orbie-panel-draft", "orbie-panel-send"] {
                 let control = try #require(find(identifier, in: hosting))
                 let frameSelector = NSSelectorFromString("accessibilityFrame")
                 let implementation = try #require(control.method(for: frameSelector))
@@ -477,7 +477,7 @@ struct OrbiePanelTests {
     }
 
     @Test(arguments: [ColorScheme.light, .dark])
-    func fullChatSidebarSwitchesConversationsWithoutMovingDraftsOrSending(scheme: ColorScheme) async throws {
+    func unifiedChatSidebarSwitchesConversationsWithoutMovingDraftsOrSending(scheme: ColorScheme) async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
@@ -506,7 +506,7 @@ struct OrbiePanelTests {
             coordinator.orbiters = orbiters
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_100, height: 780), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbieView().environment(coordinator).environment(\.colorScheme, scheme))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.colorScheme, scheme))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -514,12 +514,12 @@ struct OrbiePanelTests {
             let target = try #require(find("orbie-sidebar-\(id)", in: hosting))
             target.perform(NSSelectorFromString("accessibilityPerformPress"))
             for _ in 0..<100 {
-                if find("orbiter-draft", in: hosting) != nil {
+                if (find("orbie-panel-draft", in: hosting) as? NSTextView)?.string == "Orbiter private draft" {
                     break
                 }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            let expertEditor = try #require(find("orbiter-draft", in: hosting) as? NSTextView)
+            let expertEditor = try #require(find("orbie-panel-draft", in: hosting) as? NSTextView)
             #expect(expertEditor.string == "Orbiter private draft")
             func renderer(in view: NSView) -> WKWebView? {
                 if let web = view as? WKWebView {
@@ -541,12 +541,12 @@ struct OrbiePanelTests {
             let main = try #require(find("orbie-sidebar-orbie", in: hosting))
             main.perform(NSSelectorFromString("accessibilityPerformPress"))
             for _ in 0..<100 {
-                if find("orbie-draft", in: hosting) != nil {
+                if (find("orbie-panel-draft", in: hosting) as? NSTextView)?.string == "Orbie private draft" {
                     break
                 }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            let mainEditor = try #require(find("orbie-draft", in: hosting) as? NSTextView)
+            let mainEditor = try #require(find("orbie-panel-draft", in: hosting) as? NSTextView)
             #expect(mainEditor.string == "Orbie private draft")
             #expect(orbiters.drafts[id] == "Orbiter private draft" && f.writes == writes)
             let web = try await waitForReply("This is the original Orbie reply.")
@@ -557,15 +557,34 @@ struct OrbiePanelTests {
             toggle.perform(NSSelectorFromString("accessibilityPerformPress"))
             try await Task.sleep(for: .milliseconds(80))
             let creation = try #require(orbiters.record(forChatID: id)?.creation)
-            coordinator.orbiePanel.requestFullConversation("creation/\(creation.id.uuidString)")
+            coordinator.orbiePanel.selectedAgentID = "creation/\(creation.id.uuidString)"
             _ = try await waitForReply("This is the selected Orbiter reply.")
             #expect(orbiters.historyAgentID == id)
             #expect(orbiters.drafts[id] == "Orbiter private draft" && f.writes == writes)
-            coordinator.orbiePanel.requestFullConversation(nil)
+            coordinator.orbiePanel.selectedAgentID = nil
             let currentWeb = try await waitForReply("This is the original Orbie reply.")
             let saved = try await OrbieStore(paths: f.paths, hostID: f.hostID).load()
             #expect(saved.draft == "Orbie private draft")
-            if let evidence = ProcessInfo.processInfo.environment["CTRLX_ORBIE_UI_EVIDENCE"], let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+            if let evidence = ProcessInfo.processInfo.environment["CTRLX_ORBIE_UI_EVIDENCE"] {
+                let registry = PluginRegistry()
+                await registry.enable("codex", host: MockPluginHost(), env: .init(pluginRoot: f.root, stateDir: f.root, appVersion: "test", settings: Data(#"{"export_telemetry":false}"#.utf8), marketplaceSource: f.root))
+                coordinator.pluginRegistry = registry
+                let instance = try #require(orbie.instance)
+                var pane = PaneState(paneId: instance.paneID, agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, processRuntimeID: instance.processRuntimeID), workspaceIdentity: instance.workspacePane)
+                pane.claudeSessionID = instance.conversationID
+                coordinator.windowManager.setPaneStatesForPreview([pane])
+                coordinator.agentModelDisplayCache.store(.init(runtimeID: instance.processRuntimeID, models: [.init(id: "test-model", name: "GPT-6.2-Sol", efforts: ["xhigh"], defaultEffort: "xhigh")], selection: .init(model: "test-model", effort: "xhigh"), unavailableReason: nil), for: .init(hostID: "local", pane: instance.workspacePane, pluginID: instance.pluginID, runtimeID: instance.processRuntimeID, conversationID: instance.conversationID))
+                window.setContentSize(.init(width: 640, height: 680))
+                hosting.layoutSubtreeIfNeeded()
+                window.orderBack(nil)
+                try await Task.sleep(for: .milliseconds(100))
+                let model = try #require(find("Model and reasoning effort", in: hosting))
+                model.perform(NSSelectorFromString("accessibilityPerformPress"))
+                try await Task.sleep(for: .milliseconds(150))
+                model.perform(NSSelectorFromString("accessibilityPerformPress"))
+                try await Task.sleep(for: .milliseconds(150))
+                hosting.layoutSubtreeIfNeeded()
+                let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
                 hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
                 let preview = try await currentWeb.takeSnapshot(configuration: nil)
                 let composite = NSImage(size: hosting.bounds.size)
@@ -581,11 +600,11 @@ struct OrbiePanelTests {
                 composite.unlockFocus()
                 let tiff = try #require(composite.tiffRepresentation)
                 let image = try #require(NSBitmapImageRep(data: tiff))
-                try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: evidence).appendingPathComponent("dots-native-mac-\(scheme).png"))
+                try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: evidence).appendingPathComponent("unified-native-mac-\(scheme).png"))
             }
             f.workflowOccupied = true
             await orbie.refresh(inspect: false)
-            let input = try #require(find("orbie-draft", in: hosting) as? OrbiePanelComposer.TextView)
+            let input = try #require(find("orbie-panel-draft", in: hosting) as? OrbiePanelComposer.TextView)
             let enter = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
             input.keyDown(with: enter)
             try await Task.sleep(for: .milliseconds(30))
@@ -596,7 +615,7 @@ struct OrbiePanelTests {
     }
 
     @Test(arguments: [560.0, 640.0])
-    func quickPanelKeepsDraftAndPrimaryActionsWithinItsWindow(width: Double) async throws {
+    func unifiedPanelKeepsDraftAndPrimaryActionsWithinItsWindow(width: Double) async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
@@ -613,20 +632,21 @@ struct OrbiePanelTests {
             orbie.draft = "Keep this unsent message"
             let coordinator = AppCoordinator()
             coordinator.orbie = orbie
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: width, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: width, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(200))
             hosting.layoutSubtreeIfNeeded()
-            for identifier in ["orbie-panel-switcher", "orbie-panel-actions", "orbie-panel-draft", "orbie-panel-send", "orbie-panel-close"] {
+            for identifier in ["orbie-panel-switcher", "orbie-panel-actions", "orbie-panel-draft", "orbie-panel-send"] {
                 let control = try #require(find(identifier, in: hosting))
                 let selector = NSSelectorFromString("accessibilityFrame")
                 let implementation = try #require(control.method(for: selector))
                 let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(control, selector)
                 #expect(frame.width > 0 && frame.height > 0 && window.frame.contains(frame), Comment(rawValue: "\(identifier): \(frame), window: \(window.frame)"))
             }
+            #expect(find("Full Conversation", in: hosting) == nil && find("orbie-panel-close", in: hosting) == nil)
             coordinator.orbiePanel.dismiss(restoreFocus: false)
             await orbie.saveDraft()
             #expect(orbie.draft == "Keep this unsent message")

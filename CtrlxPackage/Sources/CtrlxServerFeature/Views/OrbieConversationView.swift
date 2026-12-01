@@ -13,6 +13,7 @@ struct OrbieConversationView: View {
     var onGiveToOrbie: ((AgentMessage) -> Void)?
     var onSelectOrbiter: ((String) -> Void)?
     var originalRequestID: UUID?
+    var latestRequestID: UUID?
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
     @State private var issue: String?
@@ -53,7 +54,7 @@ struct OrbieConversationView: View {
         VStack(spacing: 0) {
             RichChatConversation(messages: presentedMessages, title: title, onAction: action, onReference: { id, path in
                 request = FileRequest(messageID: id, path: path)
-            }, imageLoader: loadImage, htmlLoader: loadHTML, onHeight: onHeight, originalRequestID: originalRequestID, pendingStatus: pendingStatus)
+            }, imageLoader: loadImage, htmlLoader: loadHTML, onHeight: onHeight, originalRequestID: originalRequestID, latestRequestID: latestRequestID, pendingStatus: pendingStatus)
             if let issue {
                 Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
             }
@@ -72,7 +73,7 @@ struct OrbieConversationView: View {
         .task(id: request) {
             guard let request else { return }
             guard let message = messages.first(where: { $0.id == request.messageID }) else {
-                issue = "The source reply is no longer in this view. Open the full conversation to use its file links."
+                issue = "The source reply is no longer in this view. Return to the message in chat history to use its file links."
                 return
             }
             do {
