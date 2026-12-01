@@ -4,6 +4,12 @@ Start with [repository rules](../AGENTS.md), [development workflow](../CONTRIBUT
 then the [current architecture](architecture.md). Read only the topics relevant
 to your task; the versioned plans are not an onboarding checklist.
 
+## Product presentation
+
+[Product demo scripts](product-demo-scripts.md) plan a 90-second video and eight
+feature GIFs around developing CtrlX with CtrlX. These are filming scripts;
+recorded media is not available yet.
+
 ## Current references
 
 | Task | Read first | Implementation entry points under `CtrlxPackage/Sources/` |

@@ -1,51 +1,62 @@
 # CtrlX
 
-[简体中文](README_ZH.md) · [Feature list](#feature-list) · [Try it on your Mac](#open-your-first-project-on-mac) · [Documentation](docs/README.md)
+CtrlX is an AI workbench for working with multiple agents. Describe what you need with context-aware dictation, have agents follow a workflow you approve, and take over from your Mac or iPhone to inspect and test the result.
 
-CtrlX is an AI workbench where you can use Codex, Claude Code, Traex and other agents side by side on your Mac. Switch to your iPhone or another Mac and pick up the same session while the work keeps running on the original Mac. Need to look up a term while writing an email? A keyboard shortcut brings up Orbie, your Mac’s global agent. We also plan to let agents on your teammates’ Macs join your projects.
+[Install on Mac](#open-your-first-project-on-mac) · [Connect an iPhone](#connect-an-iphone-or-another-mac) · [Feature list](#feature-list) · [Documentation](docs/README.md) · [简体中文](README_ZH.md)
 
-## Already using Codex or Claude Code? Try these four things
+**Apple Silicon · macOS 26+ · iOS 18+.** Agents run on your Mac with your existing CLI accounts or configured model providers.
 
-- **Have Codex build and Claude Code review.** In the **Develop, review and repair…** workflow template, choose a Codex tab and a Claude Code tab on the same Mac. When Codex marks its step complete, Claude Code reviews the change. Its findings go straight back to the original Codex conversation. [Try the template](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
-- **Try another provider on a side task.** Press ⌘F in a Codex or Claude Code tab on Mac. Under **Target Provider**, choose another provider you’ve configured for the same CLI. The new agent can investigate a bug with the conversation so far while you keep working in the original tab.
-- **Test the change yourself on iPhone.** Take control of the `localhost` page or iOS simulator the agent opened on your Mac and tap the button it just changed. If the button is in the wrong place, circle it in a screenshot and send it back to the same conversation. [Walk through an example](#add-an-export-button-to-a-report)
-- **Check both accounts’ quotas in one place.** The Dashboard shows the remaining quotas and reset times reported by Codex and Claude Code. If your home and office Macs share a quota, it appears only once.
+## Core features
+
+| Area | Features |
+| --- | --- |
+| **Agent management and orchestration** | **Agent integrations:** Codex, Claude Code, Traex, OpenCode, pi and omp; extensible through plugins. |
+| | **Reliable workflows:** follow the roles, steps and handoff conditions you confirm. |
+| **Across devices** | **Switch devices freely:** pick up the same session on Mac or iPhone while work runs on the Host. |
+| | **Cross-user agent collaboration (planned):** bring agents from different Macs into one Room. |
+| **Context** | **Context-aware dictation:** use project and terminal context to help correct names, paths and terminology. |
+| | **Quick Fork:** give another agent the discussion so far to handle a separate feature or bug. |
+| **Everyday experience** | **Workspace recovery:** restore tabs, layouts, editor drafts and resumable agent conversations. |
+| | **Built-in tools:** inspect and test results in Browser, Files and the iOS Simulator. |
+| | **Agent notes on Mac:** keep details, commands and to-dos with each agent. |
+| | **Agent updates:** check and update Codex and Claude Code. |
+| | **Tab groups:** keep an agent and its tools together. |
+| | **Split views:** compare the terminal and its results side by side. |
+| **Bots** | **Orbie, your global agent:** summon it to delegate work, check results and manage workflows. |
+| | **Specialist Orbiters:** use preset instructions for focused work, such as maintaining your speech vocabulary. |
+| | **On-demand specialist Orbiters:** start fresh or fork a conversation to handle a side task. |
 
 ## Context that carries over
 
-| What you can do |
-| --- |
-| **Dictate with project context.** Even when you mix Chinese and English, CtrlX can use the project name and terminal output to help spell branch names and filenames correctly. |
-| **Show the agent what you see.** Circle a problem in a file preview, web page or simulator and send the marked-up image back to the original conversation. |
-| **Switch devices mid-task.** Open the same terminal tab from your iPhone or another Mac to type a command or answer the agent. |
-| **Fork a side task.** When another feature or a bug needs attention, fork an agent from the current conversation. It starts with the project context you’ve already given it, and you can carry on in the original tab. |
-| **Work with a teammate’s agent (planned).** Your development agent and a teammate’s test agent could join the same Room to test an API together, each running on its own Mac. |
+**Keep the conversation with you, from the first request to testing the result.** Say you’re adding an export button to a report:
+
+1. **Describe the change on Mac.** Attach a screenshot and dictate “Add an Export PDF button next to the filters and keep the column order.” Voice correction can draw on the project and terminal context. Check the draft and send it. [Context-aware voice input](docs/terminal-quick-actions.md#context-aware-voice-input)
+2. **Fork an interruption into its own task.** Another bug comes up? Press ⌘F in a Codex or Claude Code tab. The new agent investigates with the discussion so far while you keep developing in the original conversation. Create a Git worktree from the Fork menu if you need separate code changes.
+3. **Try it yourself on iPhone.** Tap a notification to answer the agent, then take over its `localhost` page in **Browser**. Export the report and open the PDF in **Files** from the downloads list. [Browser downloads](docs/agent-browser.md#human-downloads)
+4. **Show the original agent what needs fixing.** A long heading is cut off? Circle it in the PDF, add the marked-up image to the original conversation’s draft and write “Please show the full heading.” Export again to check the fix. Web pages and simulators support the same annotation feedback. [File annotations](docs/file-browser.md#in-place-preview-annotation)
 
 ## Keep long-running tasks on track
 
-| What you can do |
-| --- |
-| **Turn a process you trust into a workflow.** Lay out the steps yourself or design them with Orbie. Before you start, you decide which agent owns each step, what it should deliver and when to hand it over. |
-| **Hand work over when it’s ready.** For example, once Codex marks development complete, one agent reviews the implementation and another checks the tests. The workflow waits for both reviews before sending the findings back to Codex for fixes. |
-| **Let a task run overnight.** Agents keep working on your Mac when your iPhone disconnects. Enable **Keep this Mac awake** for an overnight run. |
-| **Respond to questions and approval requests.** When an agent needs your input, tap its iPhone notification to go straight to that tab. |
-| **Continue after a restart.** After your Mac restarts, check the results of completed steps and choose **Continue** to resume the workflow. [Agent workflows](docs/multi-agent-design.md) |
+**Turn a process you trust into a workflow you can run again.** Lay out the steps yourself or design them with Orbie, then confirm the assignments, expected results and handoff conditions before starting.
+
+1. **Choose the roles and acceptance criteria.** Start with the **Develop, review and repair…** template. Pick Codex to develop and Claude Code to review. For the report, require matching records, unchanged column order and fully visible headings.
+2. **Finish one step before handing it over.** Review starts only when Codex marks development complete. You can also have two reviewers check the implementation and tests in parallel, waiting for both results before continuing.
+3. **Return findings to the original conversation.** Codex judges the findings and makes fixes, then the workflow runs another review as configured. Each step has a result you can inspect, and you can save the workflow to use again.
+
+[Try the development, review and repair template](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+
+Work keeps running on your Mac when your iPhone disconnects, with notifications when an agent needs your answer. Enable **Keep this Mac awake** for long runs. After a Host restart, inspect the completed steps and choose **Continue** to resume.
+
+**Let Orbie help you organize the work.** Summon Orbie from any Mac app to check progress, delegate work or manage a workflow. Use an **Orbiter** with preset instructions for specialist work, or create or fork one for an interruption, keeping Orbie’s main conversation focused.
 
 ## Product architecture
 
-**Orbie**, your global agent, and **Workflow** both run on your own **Host Mac**. Fork an **Orbiter** from a conversation with Orbie to handle a side task, or ask Orbie how a related workflow is going. You can ask Orbie to create or select Orbiters, dispatch tracked tasks, check their results, and manage local Workflow runs. Workflow controls use the same assignments, authorization limits and verified handoffs as the UI.
+Agents, **Orbie**, **Workflow** and workbench tools run on your own **Host Mac**. **Viewers** connect through the **Relay**. The diagram includes the product vision: cross-user **Rooms** and the **Android Viewer** are still planned.
 
 ![CtrlX product vision. Orbie and Workflow run on your Host. Orbie can manage local Workflow runs through verified Host commands. In the Room, the development agent uses Codex and the test agent uses Claude Code. Agents on Lin’s, Mia’s and Sam’s Macs would join through the Relay. Paired iPhones and Macs also connect through the Relay. An Android Viewer is planned.](docs/assets/ctrlx-architecture.svg)
 
 - **Remote control.** Paired iOS and macOS **Viewers** connect to your Host through the **Relay** with end-to-end encryption. An Android Viewer is planned.
 - **Collaboration across Hosts.** Today the agents in a workflow run on the same Host. The planned **Room** would bring together agents working on the same task. Teammates’ agents could join through the Relay and keep running on their own Macs.
-
-## Add an export button to a report
-
-1. **Describe the change on Mac.** Attach a screenshot of the report and dictate “Add an Export PDF button next to the filters and keep the column order.” Check the draft and send it. [Context-aware voice input](docs/terminal-quick-actions.md#context-aware-voice-input)
-2. **Try the export on iPhone.** Tap the agent’s question notification and reply “Export all records that match the filters.” In **Browser**, take over the `localhost` page the agent opened. Export the PDF and open it in **Files** from the downloads list. [Browser downloads](docs/agent-browser.md#human-downloads)
-3. **Show the original agent what needs fixing.** The long heading on the last column is cut off. Circle it in the PDF, add the marked-up image to the agent’s draft and send it with “Please show the full column heading.” [File annotations](docs/file-browser.md#in-place-preview-annotation)
-4. **Verify the fix.** In a workflow, have Claude Code review the filters and column order, then send its findings back to Codex for fixes. Export the report again on your iPhone. Check that the records match the filters, the full heading is visible and the columns are in the right order.
 
 ## Get started
 
@@ -101,6 +112,7 @@ version and source information through `/version` and `/source`. See
 | --- | --- | --- |
 | **Workspace** | Project terminals | Open a terminal in your project directory or pick up an existing tmux session on your Mac. |
 | | Agent integrations | Use Codex, Claude Code and Traex in the same project, or add OpenCode, pi and omp through plugins. |
+| | Agent updates | Check, update or repair the Codex and Claude Code CLI installations on your Mac. |
 | | Tabs and splits | Group an agent with its tool tabs and put the terminal beside the result you’re checking. |
 | | Cross-device access | Return to the same tab on iPhone or another Mac while the agent keeps running on the Host between connections. |
 | | Workspace recovery | Enable recovery to get your tabs, splits and CtrlX editor drafts back after a Mac restart. |
@@ -113,15 +125,16 @@ version and source information through `/version` and `/source`. See
 | | iPhone share sheet | Share from another app, then add photos to the chosen agent’s draft or upload files to the current Files folder. |
 | | Remote clipboard | Copy text or images from Host files to your device, or paste an image from your clipboard into a Host folder. |
 | | Screenshot annotations | Mark a problem in a file preview, web page or simulator and add the image to the agent draft you choose. |
+| | Agent notes | Save useful details, commands and to-dos for each agent on Mac, then revisit or add to them. |
 | **Working with agents** | Orbie, your global agent | Enable Orbie on your Mac and set a shortcut in **Settings → General → Orbie** to open the same conversation from any Mac app. |
 | | Orbiters | Fork an Orbiter from your conversation with Orbie so it can handle a side task independently with the context you’ve already shared. |
-| | Quick Fork | Press ⌘F in a Codex or Claude Code tab on Mac to fork a conversation in the current directory. To keep the two tasks’ code changes separate, create a Git worktree from the Fork menu. |
+| | Quick Fork | Press ⌘F in a Codex or Claude Code tab on Mac to fork a conversation. **Target Provider** lets you choose another provider configured for the same CLI. For separate code changes, create a Git worktree from the Fork menu. |
 | | Model and reasoning effort | On supported agent tabs, put your preferred models and effort levels in the status bar and switch between them when the agent is idle. |
 | | Account switching | With an official Codex or Claude Code account, sign out of the account shared by that CLI configuration on the Host and reopen the conversation to sign in manually. |
 | **Long-running tasks** | Workflows | Save a workflow to use again. Agents on the same Mac follow the roles and handoff conditions you set. |
 | | Workflow recovery | After a Host restart, inspect the completed steps and choose **Continue** to pick up the run. |
 | | Questions and approvals | Tap an iPhone lock-screen notification to open the agent tab waiting for your answer. |
-| | Usage and quotas | Check Host resource usage in the Dashboard alongside account quotas and reset times reported by the provider. |
+| | Usage and quotas | Check Host resource usage alongside quotas and reset times reported by Codex and Claude Code. A quota shared by multiple Macs appears only once. |
 | | Keep Mac awake | Prevent the Host from falling asleep due to inactivity during a long run. |
 | **Inspecting results** | Files | Browse, search and transfer Host files, follow links in Markdown previews, or play a video. |
 | | Terminal file links | Open a file link in agent output to preview an image, a Markdown document or a Mermaid diagram. |
