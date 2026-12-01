@@ -195,6 +195,14 @@ struct AgentWorkflowEditor: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             taskInput("Instructions or skill for this step", input: $node.input)
+                            Toggle("Include initial task", isOn: Binding(get: {
+                                node.initialTask != .omit
+                            }, set: { node.initialTask = $0 ? .textAndAttachments : .omit }))
+                                .accessibilityIdentifier("workflow-step-initial-task-\(node.id)")
+                            Text(node.initialTask == .text
+                                ? "Currently includes text only. Turn off and on to also include attachments."
+                                : "When enabled, includes all task text and attachments.")
+                                .font(.caption).foregroundStyle(.secondary)
                             DisclosureGroup("More options") {
                                 if node.kind == .agent {
                                     if let instance = draft.instance(for: node.agentInstanceID, in: instances) {

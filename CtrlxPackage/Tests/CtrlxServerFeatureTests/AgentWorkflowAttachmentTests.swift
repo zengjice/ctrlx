@@ -1,4 +1,5 @@
 import CryptoKit
+import CtrlxCommon
 import CtrlxNetworking
 import Foundation
 import Testing
@@ -52,6 +53,49 @@ struct AgentWorkflowAttachmentTests {
         try await restored.recoverAttachmentStorage()
         #expect(try await restored.attachmentMetadata([id]) == [attachment])
         #expect(try Data(contentsOf: file) == data)
+    }
+
+    @Test("Operator image reads are bounded and reject missing IDs, text and invalid offsets")
+    func operatorImageChunks() async throws {
+        let f = Fixture(), id = UUID()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = f.store()
+        let data = Data(repeating: 42, count: AgentWorkflowWire.attachmentChunkBytes + 17)
+        _ = try await store.uploadAttachment(.image(id: id, name: "task.png", mediaType: "image/png", data: data, sha256: hash(data)))
+        let first = try await store.attachmentChunk(id: id, offset: 0)
+        #expect(first.id == id && first.offset == 0)
+        #expect(first.data == data.prefix(AgentWorkflowWire.attachmentChunkBytes))
+        let last = try await store.attachmentChunk(id: id, offset: first.data.count)
+        #expect(last.data == data.suffix(17))
+        for offset in [-1, data.count, Int.max] {
+            await #expect(throws: AgentWorkflowError.self) { try await store.attachmentChunk(id: id, offset: offset) }
+        }
+        await #expect(throws: AgentWorkflowError.self) { try await store.attachmentChunk(id: UUID(), offset: 0) }
+        let text = try await upload(Data("text".utf8), to: store)
+        await #expect(throws: AgentWorkflowError.self) { try await store.attachmentChunk(id: text.id, offset: 0) }
+        var response = AgentWorkflowResponse(hostID: f.hostID)
+        response.attachmentChunk = first
+        #expect(try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes)
+        await store.shutdownAttachmentUploads()
+    }
+
+    @Test("Workflow image previews round-trip through the operator wire API")
+    @MainActor
+    func imageEndpointRoundTrip() async throws {
+        let f = Fixture(), id = UUID()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = f.store()
+        let bytes = Data(repeating: 42, count: AgentWorkflowWire.attachmentChunkBytes + 17)
+        let image = try #require(await store.uploadAttachment(.image(id: id, name: "task.png", mediaType: "image/png", data: bytes, sha256: hash(bytes))).attachment)
+        let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in })
+        let endpoint = AgentWorkflowEndpoint(id: "private", name: "Host", connected: { true }, supported: { true }) { command in
+            let request = try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(command))
+            let response = try await service.handle(request)
+            return try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(response))
+        }
+        #expect(try await endpoint.imageData(image, hostID: f.hostID) == bytes)
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.imageData(image, hostID: UUID()) }
+        await store.shutdownAttachmentUploads()
     }
 
     @Test(arguments: [false, true])
@@ -135,6 +179,26 @@ struct AgentWorkflowAttachmentTests {
             try await store.uploadAttachment(.begin(id: id, name: "a.txt", mediaType: "text/plain", size: 10))
         }
         #expect(try String(contentsOf: existing, encoding: .utf8) == "keep")
+        await store.shutdownAttachmentUploads()
+    }
+
+    @Test(arguments: [nil, .text] as [AgentWorkflowNode.InitialTask?])
+    func textOnlyInitialTasksPreserveTextOnlyAgentAdmission(policy: AgentWorkflowNode.InitialTask?) async throws {
+        let f = Fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = f.store(), id = UUID()
+        let data = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+        _ = try await store.uploadAttachment(.image(id: id, name: "task.png", mediaType: "image/png", data: data, sha256: hash(data)))
+        let instance = AgentWorkflowInstance(hostID: f.hostID, pluginID: "opencode", processID: 42, processRuntimeID: "fixture", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "ses_fixture", displayName: "OpenCode", workingDirectory: "/fixture", capabilities: .init(maximumInputBytes: 256 * 1_024, mediaTypes: []), readiness: .ready)
+        let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"), initialTask: .textAndAttachments)
+        let step = AgentWorkflowNode(name: "Review", agentInstanceID: instance.id, input: .init(text: "Review"), initialTask: policy)
+        var definition = AgentWorkflowDefinition(name: "Text-only reviewer", hostID: f.hostID, nodes: [entry, step], edges: [.init(source: entry.id, target: step.id, includesResult: false)], entryNodeID: entry.id, initialInput: .init(text: "Original task", attachmentIDs: [id]))
+        try await store.validateStartAttachments(definition, instances: [instance])
+        let input = AgentWorkflowPrompt.preview(definition: definition, node: step, round: 1)
+        #expect(input.text.contains("Original task") && input.attachmentIDs.isEmpty)
+        definition.nodes[1].initialTask = .textAndAttachments
+        let expanded = definition
+        await #expect(throws: AgentWorkflowError.self) { try await store.validateStartAttachments(expanded, instances: [instance]) }
         await store.shutdownAttachmentUploads()
     }
 

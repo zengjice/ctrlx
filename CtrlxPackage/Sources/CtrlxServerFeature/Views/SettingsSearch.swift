@@ -5,6 +5,7 @@ import SwiftUI
 enum SettingsSection: String {
     case diskAccess
     case orbie
+    case shortcuts
     case ipaAssociation
     case terminal
     case behavior
@@ -47,6 +48,7 @@ struct SettingsSearchItem: Identifiable {
     let tab: SettingsTab
     let section: SettingsSection?
     var keywords = ""
+    var shortcut: MacShortcutAction?
 
     var id: String {
         "\(tab.rawValue)-\(title)"
@@ -67,7 +69,8 @@ struct SettingsSearchItem: Identifiable {
 
     static let all: [Self] = [
         .init(title: "Cache Management", tab: .cache, section: .cache, keywords: "storage size capacity path folder cleanup downloads network 缓存 清理 容量 路径 下载 空间"),
-        .init(title: "Orbie Global Shortcut", tab: .general, section: .orbie, keywords: "hotkey global panel keyboard 全局 快捷键 助理"),
+        .init(title: "Keyboard Shortcuts", tab: .keyboardShortcuts, section: .shortcuts, keywords: "hotkey keys reset record 快捷键 键盘 录制"),
+        .init(title: "Orbie Global Shortcut", tab: .keyboardShortcuts, section: .orbie, keywords: "hotkey global panel keyboard 全局 快捷键 助理"),
         .init(title: "Terminal App & Scrollback", tab: .general, section: .terminal, keywords: "terminal path history lines 终端 历史"),
         .init(title: "Launch at login", tab: .general, section: .behavior, keywords: "startup 登录 启动"),
         .init(title: "Open sessions window on launch", tab: .general, section: .behavior),
@@ -111,7 +114,9 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Update Reminders", tab: .about, section: .updateReminders, keywords: "interval remind 提醒"),
         .init(title: "Version & Build", tab: .about, section: .build),
         .init(title: "Licenses", tab: .about, section: .licenses, keywords: "source origin AGPL 许可"),
-    ]
+    ] + MacShortcutAction.allCases.map {
+        .init(title: $0.title, tab: .keyboardShortcuts, section: .shortcuts, keywords: "keyboard shortcut hotkey 快捷键", shortcut: $0)
+    }
 }
 
 struct SettingsSearchRequest: Identifiable {
@@ -135,6 +140,7 @@ extension SettingsTab {
         switch self {
         case .general: .gearshape
         case .appearance: .circleLefthalfFilled
+        case .keyboardShortcuts: .keyboard
         case .browser: .globe
         case .cache: .folderBadgeGearshape
         case .sidebarLayout: .listBulletClipboard
@@ -153,6 +159,7 @@ extension SettingsTab {
         switch self {
         case .general: "General"
         case .appearance: "Appearance"
+        case .keyboardShortcuts: "Keyboard Shortcuts"
         case .browser: "Browser"
         case .cache: "Cache"
         case .sidebarLayout: "Sidebar"

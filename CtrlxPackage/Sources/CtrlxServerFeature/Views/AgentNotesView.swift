@@ -12,6 +12,7 @@ struct AgentNotesView: View {
     let registerClose: (@escaping (Bool) -> Bool) -> Void
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.macKeyboardShortcuts) private var shortcuts
     @Dependency(ClipboardClient.self) private var clipboard
     @State private var editing: Bool
     @State private var noteID: UUID?
@@ -65,16 +66,16 @@ struct AgentNotesView: View {
                 Spacer()
                 if editing {
                     Button { showList() } label: { Symbols.rectangleStack.image }
-                        .help("Show Notes (⌘⌥N)").accessibilityLabel("Show Notes")
-                        .keyboardShortcut("n", modifiers: [.command, .option])
+                        .help(shortcuts?.help("Show Notes", for: .showAgentNotes) ?? "Show Notes").accessibilityLabel("Show Notes")
+                        .macKeyboardShortcut(.showAgentNotes)
                 }
                 Button { beginNew() } label: { Symbols.plus.image }
-                    .help("New Note (⌘⇧N)").accessibilityLabel("New Note")
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .help(shortcuts?.help("New Note", for: .newAgentNote) ?? "New Note").accessibilityLabel("New Note")
+                    .macKeyboardShortcut(.newAgentNote)
                     .disabled(store.issue != nil)
                 Button { _ = finish(animated: true) } label: { Symbols.xmark.image }
                     .help("Save and close (Esc)").accessibilityLabel("Close Notes")
-                    .keyboardShortcut("w", modifiers: .command)
+                    .macKeyboardShortcut(.closeTab)
             }
             .buttonStyle(.borderless)
             .padding(20)

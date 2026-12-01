@@ -3,6 +3,21 @@ import CtrlxNetworking
 import SwiftUI
 
 extension SessionFileTabsState {
+    func placeNewHumanFilesTab(_ id: UUID, windows: [String], panes: [PaneState], shared: SharedWorkbenchTabLayout?, includeGit: Bool) {
+        let order = TabDragPayload.reconciledOrder(
+            windowIds: windows, fileTabIds: openFileTabs.map(\.id), browserTabIds: openBrowserTabs.map(\.id),
+            storedOrder: tabOrder, includeFileExplorer: false, includeGit: includeGit
+        )
+        let previous = presentedTabOrder(order, panes: panes, layout: shared?.snapshot)
+        tabOrder = previous
+        placeNewHumanFilesTab(id)
+        if
+            let shared, let index = tabOrder.firstIndex(of: .file(id)),
+            let next = tabOrder.dropFirst(index + 1).first(where: { shared.snapshot.ids[$0] != nil }) {
+            _ = shared.drop(.file(id), at: .before(next), order: previous)
+        }
+    }
+
     func sourcePaneID(for tab: TabDragPayload) -> String? {
         let source: String?
         switch tab {

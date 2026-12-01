@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxNetworking
 import Dependencies
 import Foundation
@@ -143,6 +144,38 @@ public extension AgentWorkflowEndpoint {
             throw AgentWorkflowError("The Host returned incomplete attachment information.")
         }
         return attachments
+    }
+
+    func imageData(_ attachment: AgentWorkflowAttachment, hostID: UUID) async throws -> Data {
+        guard
+            ["image/png", "image/jpeg"].contains(attachment.mediaType),
+            attachment.byteCount > 0, attachment.byteCount <= AgentWorkflowImage.maximumBytes else {
+            throw AgentWorkflowError("This attachment is not a supported workflow image.")
+        }
+        let information = try await request(.attachments([attachment.id]), hostID: hostID)
+        guard information.supportsAttachmentReading == true else {
+            throw AgentWorkflowError("Update the Host Mac to display workflow images.")
+        }
+        guard information.attachments == [attachment] else {
+            throw AgentWorkflowError("The workflow attachment changed. Reopen this run to load it again.")
+        }
+        var data = Data()
+        while data.count < attachment.byteCount {
+            try Task.checkCancellation()
+            let response = try await request(.attachmentChunk(id: attachment.id, offset: data.count), hostID: hostID)
+            guard
+                let chunk = response.attachmentChunk, chunk.id == attachment.id, chunk.offset == data.count,
+                !chunk.data.isEmpty, chunk.data.count <= AgentWorkflowWire.attachmentChunkBytes,
+                chunk.data.count <= Int(attachment.byteCount) - data.count else {
+                throw AgentWorkflowError("The Host returned an invalid workflow image chunk.")
+            }
+            data.append(chunk.data)
+        }
+        try Task.checkCancellation()
+        guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == attachment.sha256 else {
+            throw AgentWorkflowError("The workflow image checksum did not match.")
+        }
+        return data
     }
 
     private func uploadAcknowledgement(_ operation: AgentWorkflowAttachmentUpload, offset: Int, hostID: UUID) async throws {

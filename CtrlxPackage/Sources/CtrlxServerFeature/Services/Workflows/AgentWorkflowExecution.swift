@@ -27,7 +27,7 @@ struct AgentWorkflowExecution: Sendable {
         for instance in instances {
             guard
                 instance.hostID == definition.hostID, instance.processID > 1,
-                !instance.processRuntimeID.isEmpty, !instance.conversationID.isEmpty || CodexProcessSessionReader.supports(pluginID: instance.pluginID) else {
+                !instance.processRuntimeID.isEmpty, !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
                 throw AgentWorkflowStartRejection("\(instance.displayName): The Agent's process or conversation could not be verified. Edit the workflow and select a live Agent.")
             }
             if let issue = instance.capabilityIssue {
@@ -319,7 +319,7 @@ struct AgentWorkflowExecution: Sendable {
 
     func canBindFirstConversation(_ instance: AgentWorkflowInstance, invocationID: UUID? = nil) -> Bool {
         guard
-            CodexProcessSessionReader.supports(pluginID: instance.pluginID), UUID(uuidString: instance.conversationID) != nil,
+            AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID), AgentForkSource.isValidSessionID(instance.conversationID, pluginID: instance.pluginID),
             let bound = run.instances.first(where: { $0.id == instance.id }),
             bound.matchesProcess(instance), !bound.matchesBinding(instance) else { return false }
         let calls = run.invocations.filter { $0.delivery.toAgentID == instance.id }

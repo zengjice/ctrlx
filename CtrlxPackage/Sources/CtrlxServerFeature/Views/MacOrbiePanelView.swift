@@ -375,7 +375,8 @@ public struct MacOrbiePanelView: View {
     private var actionsButton: some View {
         Menu { actions } label: { Label("Conversation options", symbol: .ellipsis) }
             .menuStyle(.borderlessButton).fixedSize().labelStyle(.iconOnly)
-            .keyboardShortcut("k", modifiers: .command).help("Conversation options (⌘K)")
+            .macKeyboardShortcut(.orbieActions, settings: coordinator.settings.keyboardShortcuts)
+            .help(coordinator.settings.keyboardShortcuts.help("Conversation options", for: .orbieActions))
             .accessibilityIdentifier("orbie-panel-actions")
     }
 

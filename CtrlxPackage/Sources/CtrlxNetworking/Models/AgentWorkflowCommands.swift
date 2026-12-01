@@ -69,6 +69,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case end(UUID, expectedRevision: Int)
         case deleteRun(UUID, expectedRevision: Int)
         case attachments([UUID])
+        case attachmentChunk(id: UUID, offset: Int)
         case uploadAttachment(AgentWorkflowAttachmentUpload)
         case discardAttachments([UUID])
         case linkConversion(sourceID: UUID, outputs: [AgentWorkflowConversionOutput])
@@ -290,10 +291,24 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var invocations: AgentWorkflowPage<AgentWorkflowInvocationSummary>?
     public var text: AgentWorkflowTextPage?
     public var attachments: [AgentWorkflowAttachment]?
+    public var supportsAttachmentReading: Bool?
+    public var attachmentChunk: AgentWorkflowAttachmentChunk?
     public var uploadedOffset: Int?
     public var modelSnapshot: AgentModelSnapshot?
 
     public init(hostID: UUID) {
         self.hostID = hostID
+    }
+}
+
+public struct AgentWorkflowAttachmentChunk: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let offset: Int
+    public let data: Data
+
+    public init(id: UUID, offset: Int, data: Data) {
+        self.id = id
+        self.offset = offset
+        self.data = data
     }
 }

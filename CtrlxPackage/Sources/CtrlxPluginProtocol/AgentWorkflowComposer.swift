@@ -7,15 +7,23 @@ public struct AgentWorkflowComposer: Sendable {
     public let dimPlaceholder: String?
     public let allowsAnyDimPlaceholder: Bool
     public let enclosedByRules: Bool
+    public let enclosedByLeftBorder: Bool
     public let drawsInverseCursor: Bool
     public let pendingInputHints: [String]
+    public let allowsLeadingWhitespace: Bool
+    public let placeholderPrefix: String?
+    public let placeholderForeground: UInt8?
 
-    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = []) {
+    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil) {
         self.prompt = prompt
         self.dimPlaceholder = dimPlaceholder
         self.allowsAnyDimPlaceholder = allowsAnyDimPlaceholder
         self.enclosedByRules = enclosedByRules
+        self.enclosedByLeftBorder = enclosedByLeftBorder
         self.drawsInverseCursor = drawsInverseCursor
         self.pendingInputHints = pendingInputHints
+        self.allowsLeadingWhitespace = allowsLeadingWhitespace
+        self.placeholderPrefix = placeholderPrefix
+        self.placeholderForeground = placeholderForeground
     }
 }

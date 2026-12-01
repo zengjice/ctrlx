@@ -141,11 +141,12 @@ struct AgentWorkflowStoreTests {
         )
     }
 
-    @Test
-    func freshCodexIsSelectableAndKeepsItsUUIDWithoutNativeConversation() async throws {
+    @Test(arguments: ["codex", "opencode"])
+    func freshSupportedAgentKeepsItsInstanceIDWithoutNativeConversation(plugin: String) async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.directory) }
         var observations = f.observations
+        observations[0].pluginID = plugin
         observations[0].processRuntimeID = "new-process"
         observations[0].conversationID = ""
         let catalog = try await f.store.reconcile(observations)

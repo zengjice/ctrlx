@@ -28,6 +28,12 @@ import { randomUUID } from "node:crypto"
 const RAW_SOCK = "__CTRLX_INGRESS_SOCK__"
 const RAW_ID = "__CTRLX_PLUGIN_ID__"
 const RAW_OTLP = "__CTRLX_OTLP_ENDPOINT__"
+const BRIDGE_VERSION = "0.3.0"
+const RAW_WORKFLOW_DIR = "__CTRLX_OPENCODE_WORKFLOW_DIR__"
+const RAW_SKILLS_DIR = "__CTRLX_OPENCODE_SKILLS_DIR__"
+const WORKFLOW_DIR = RAW_WORKFLOW_DIR.startsWith("__CTRLX")
+  ? process.env.CTRLX_OPENCODE_WORKFLOW_DIR || ""
+  : RAW_WORKFLOW_DIR
 
 const SOCKET_PATH = RAW_SOCK.startsWith("__CTRLX")
   ? process.env.CTRLX_INGRESS_SOCK || path.join(os.homedir(), ".ctrlx", "state", "ingress.sock")
@@ -118,11 +124,17 @@ function forward(event, context) {
       sock.on("connect", () => {
         sock.write(Buffer.concat([prefix, body]), () => {
           try {
-            sock.end()
+            if (context.CTRLX_INGRESS_ACK !== "1") sock.end()
           } catch {}
         })
       })
       sock.on("close", done) // frame flushed + server hung up
+      // Consume the Host's receipt ACK. Leaving the socket paused would hold
+      // the FIFO until timeout even though the Host already accepted the frame.
+      sock.on("data", () => {
+        done()
+        sock.end()
+      })
       sock.on("error", () => {
         // CtrlX not running / socket gone — drop silently.
         try {
@@ -164,8 +176,8 @@ const ingressState = globalThis[Symbol.for("ctrlx.opencode.ingress")] ??= {
   sequence: 0,
   pending: Promise.resolve(),
 }
-function enqueue(event, context, summaryPromise) {
-  const ordered = { ...event, sourceSequence: ++ingressState.sequence }
+function enqueue(event, context, summaryPromise, sequence) {
+  const ordered = { ...event, sourceSequence: sequence ?? ++ingressState.sequence }
   ingressState.pending = ingressState.pending.then(async () => {
     let payload = ordered
     if (summaryPromise) {
@@ -192,6 +204,7 @@ function enqueue(event, context, summaryPromise) {
 // WORKING/CHILD tracking — kept bridge-side purely to avoid pointless fetches.
 const CHILD_IDS = new Set()
 const BUSY_IDS = new Set()
+const ASSISTANTS = new Map()
 const SUMMARY_MAX = 300
 const SUMMARY_TIMEOUT_MS = 2000
 
@@ -323,6 +336,121 @@ function emitTelemetry(info, context) {
 const LIFECYCLE_STARTED = { id: "ctrlx-started", type: "ctrlx.lifecycle.started", properties: {} }
 const LIFECYCLE_STOPPED = { id: "ctrlx-stopped", type: "ctrlx.lifecycle.stopped", properties: {} }
 
+function workflowBridge(client, context) {
+  if (!context.TMUX_PANE || !WORKFLOW_DIR || !path.isAbsolute(WORKFLOW_DIR)) return undefined
+  const sessions = new Map()
+  let pending = Promise.resolve()
+  const data = res => res?.data
+  const call = (method, args) => method.call(client.session, { ...args, signal: AbortSignal.timeout(3000) })
+  const enqueueWork = operation => {
+    pending = pending.then(operation).catch(error => debug(`workflow: ${String(error)}`))
+    return pending
+  }
+  const text = parts => (Array.isArray(parts) ? parts : [])
+    .filter(p => p?.type === "text" && !p.synthetic && !p.ignored && typeof p.text === "string")
+    .map(p => p.text).join("\n")
+  const stamp = value => new Date(value).toISOString()
+  function append(state, entry) {
+    fs.appendFileSync(state.file, JSON.stringify(entry) + "\n", { mode: 0o600 })
+  }
+  async function session(id) {
+    if (!/^ses_[A-Za-z0-9]+$/.test(id)) return undefined
+    const info = data(await call(client.session.get, { path: { id } }))
+    if (!info || info.id !== id || info.parentID) return undefined
+    if (!sessions.has(id)) {
+      fs.mkdirSync(WORKFLOW_DIR, { recursive: true, mode: 0o700 })
+      const file = path.join(WORKFLOW_DIR, `${id}-${context.OPENCODE_RUN_ID}.jsonl`)
+      fs.writeFileSync(file, JSON.stringify({ type: "session", id, version: 1 }) + "\n", { flag: "wx", mode: 0o600 })
+      sessions.set(id, { file, prepared: new Map(), users: new Set(), completed: new Set() })
+    }
+    return sessions.get(id)
+  }
+  async function commit(sid, id) {
+    const state = sessions.get(sid)
+    const prepared = state?.prepared.get(id)
+    if (!prepared || state.users.has(id)) return
+    // chat.message runs before persistence and before other plugins may edit
+    // the prompt. Read back the committed SDK record after this hook returns.
+    let entry
+    for (let attempt = 0; attempt < 30; attempt++) {
+      entry = data(await call(client.session.message, { path: { id: sid, messageID: id } }))
+      if (entry?.info?.id === id && entry.info.role === "user" && entry.parts?.length >= prepared.length) break
+      entry = undefined
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    if (!entry || entry.info.sessionID !== sid || !text(entry.parts)) return
+    const content = text(entry.parts)
+    append(state, { type: "user", id, sessionId: sid, timestamp: stamp(entry.info.time.created), content })
+    state.users.add(id)
+    state.prepared.delete(id)
+  }
+  async function prepare(input, output) {
+    const sid = input.sessionID
+    const id = output.message?.id
+    if (!/^msg_[A-Za-z0-9]+$/.test(id ?? "")) return
+    const state = await session(sid)
+    if (!state || state.prepared.has(id) || state.users.has(id) || !text(output.parts)) return
+    state.prepared.set(id, output.parts)
+    // Receipt first: the Host blocks completion until the committed SDK row
+    // below confirms the exact input. Never await that row inside chat.message,
+    // which OpenCode invokes before it can persist the user message.
+    await enqueue({ type: "ctrlx.workflow.submitted", properties: { sessionID: sid, nativeTurnID: id, transcriptPath: state.file, text: text(output.parts) } }, context)
+    enqueueWork(() => commit(sid, id))
+  }
+  async function settle(sid, expected, sequence) {
+    const state = sessions.get(sid)
+    if (!state || !expected) return
+    const entries = data(await call(client.session.messages, { path: { id: sid } }))
+    if (!Array.isArray(entries)) return
+    const end = entries.findIndex(e => e?.info?.id === expected.id && e.info.parentID === expected.parentID)
+    if (end < 0) return
+    const isExplicit = entry => entry?.info?.role === "user" && Boolean(text(entry.parts))
+    let start = end
+    while (start >= 0 && !isExplicit(entries[start])) start--
+    const user = entries[start]
+    if (!user || !state.users.has(user.info.id) || state.completed.has(user.info.id)) return
+    let next = start + 1
+    while (next < entries.length && !isExplicit(entries[next])) next++
+    const turn = entries.slice(start, next)
+    const parents = new Set(turn.filter(e => e.info?.role === "user").map(e => e.info.id))
+    const last = turn.filter(e => e.info?.role === "assistant" && parents.has(e.info.parentID)).at(-1)
+    if (last?.info?.id !== expected.id) return
+    if (!last?.info?.time?.completed || (!last.info.error && (!last.info.finish || last.info.finish === "tool-calls"))) return
+    const statuses = data(await call(client.session.status, {}))
+    if (!statuses || (next === entries.length && statuses[sid] && statuses[sid].type !== "idle")) return
+    const children = data(await call(client.session.children, { path: { id: sid } }))
+    if (!Array.isArray(children) || children.some(child => statuses[child.id] && statuses[child.id].type !== "idle")) return
+    // A subsequent explicit input is a different turn, so it must not erase
+    // this observed end. Within the same turn, retries still hold completion.
+    const current = data(await call(client.session.status, {}))
+    if (!current || (next === entries.length && current[sid] && current[sid].type !== "idle")
+        || children.some(child => current[child.id] && current[child.id].type !== "idle")) return
+    const error = last.info.error
+    const content = error ? error.data?.message || error.message || error.name || "OpenCode failed" : text(last.parts)
+    const status = error ? "failed" : "succeeded"
+    append(state, { type: "result", id: last.info.id, sessionId: sid, parentId: user.info.id, timestamp: stamp(last.info.time.completed), status, content })
+    state.completed.add(user.info.id)
+    await enqueue({ type: "ctrlx.workflow.completed", properties: { sessionID: sid, nativeTurnID: user.info.id, transcriptPath: state.file, text: content, status } }, context, undefined, sequence)
+  }
+  return {
+    message: prepare,
+    committed: info => { if (info?.role === "user") enqueueWork(() => commit(info.sessionID, info.id)) },
+    activity: (input, parentId) => {
+      enqueueWork(async () => {
+        const state = sessions.get(input.sessionID)
+        if (!state?.users.has(parentId) || typeof input.callID !== "string" || typeof input.tool !== "string") return
+        append(state, { type: "activity", id: input.callID, parentId, sessionId: input.sessionID, content: input.tool, timestamp: new Date().toISOString() })
+      })
+    },
+    idle: id => {
+      const expected = ASSISTANTS.get(id)
+      const sequence = ++ingressState.sequence
+      enqueueWork(() => settle(id, expected, sequence))
+    },
+    flush: () => pending,
+  }
+}
+
 export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, project }) => {
   // Captured once per opencode process. TMUX_PANE is how CtrlX routes the
   // event to the right pane; serverUrl lets the sidecar answer permission
@@ -332,8 +460,13 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
   const projectDir = directory || worktree || project?.worktree || ""
 
   const context = { TMUX_PANE: tmuxPane, OPENCODE_RUN_ID: randomUUID() }
+  if (WORKFLOW_DIR && path.isAbsolute(WORKFLOW_DIR)) {
+    context.CTRLX_INGRESS_ACK = "1"
+    context.CTRLX_WORKFLOW_VERSION = "1"
+  }
   if (serverURLString) context.OPENCODE_SERVER_URL = serverURLString
   if (projectDir) context.OPENCODE_PROJECT_DIR = projectDir
+  const workflow = workflowBridge(client, context)
 
   debug(`bridge loaded sock=${SOCKET_PATH} id=${PLUGIN_ID} pane=${tmuxPane} server=${serverURLString}`)
 
@@ -352,10 +485,21 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
   enqueue(LIFECYCLE_STARTED, context)
 
   return {
+    config: async config => {
+      if (RAW_SKILLS_DIR.startsWith("__CTRLX") || !RAW_SKILLS_DIR) return
+      config.skills ??= {}
+      config.skills.paths ??= []
+      if (!config.skills.paths.includes(RAW_SKILLS_DIR)) config.skills.paths.push(RAW_SKILLS_DIR)
+    },
+    "chat.message": async (input, output) => { await workflow?.message(input, output) },
+    "tool.execute.before": async input => { workflow?.activity(input, ASSISTANTS.get(input.sessionID)?.parentID) },
     event: async ({ event }) => {
       if (!event || typeof event.type !== "string") return
       debug(`event ${event.type}`)
       if (event.type === "message.updated") {
+        const info = (event.properties || {}).info
+        workflow?.committed(info)
+        if (info?.role === "assistant" && info.parentID) ASSISTANTS.set(info.sessionID, { id: info.id, parentID: info.parentID })
         // Telemetry rides the OTLP channel, not the ingress socket (see
         // emitTelemetry) — message.updated is never forwarded.
         emitTelemetry((event.properties || {}).info, context)
@@ -384,6 +528,9 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
       // enqueue() (not bare forward()) is what guarantees frames reach the
       // ingress socket in event order; the await additionally keeps this hook's
       // promise honest — it settles only once the frame has actually flushed.
+      if ((event.type === "session.status" && props.status?.type === "idle") || event.type === "session.idle") {
+        workflow?.idle(sid)
+      }
       await enqueue(event, context, summaryPromise)
     },
     // opencode runs this finalizer on a graceful shutdown (the quit command,
@@ -395,6 +542,7 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
     dispose: async () => {
       debug("dispose → lifecycle.stopped")
       try {
+        await workflow?.flush()
         await enqueue(LIFECYCLE_STOPPED, context)
       } catch {
         /* never throw out of dispose */

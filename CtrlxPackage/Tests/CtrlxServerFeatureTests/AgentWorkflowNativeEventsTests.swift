@@ -7,6 +7,7 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Darwin
 import Foundation
+import OpenCodePluginCore
 import Testing
 @testable import CtrlxServerFeature
 
@@ -1625,6 +1626,9 @@ struct AgentWorkflowNativeEventsTests {
         let router = AgentWorkflowEventRouter(store: store, runner: runner, inspect: { $0 }, provider: { plugin in
             if plugin == "claude-code" {
                 return ClaudeCodePluginCore()
+            }
+            if plugin == "opencode" {
+                return OpenCodePluginCore(sidecar: EchoPluginCore())
             }
             return CodexPluginCore()
         })
@@ -4430,6 +4434,31 @@ struct AgentWorkflowNativeEventsTests {
         #expect(accepted.status == .running && accepted.invocations[0].status == .running)
         #expect(accepted.instances[0].conversationID == conversation)
         #expect(accepted.invocations[0].hasAskedQuestion == true)
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(arguments: [false, true])
+    func firstOpenCodeReceiptBindsItsWriterWhileNativeTextRemainsUnconfirmed(acceptedText: Bool) async throws {
+        let f = try await fixture(conversation: "", plugin: "opencode", completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        var current = f.instance
+        current.conversationID = "ses_fixture"
+        _ = try await f.store.reconcile([.init(current)])
+        let input = acceptedText ? f.invocation.delivery.input.text : "Other input"
+        let user: [String: String] = ["type": "user", "id": "msg_fixture", "sessionId": "ses_fixture", "content": input, "timestamp": ISO8601DateFormatter().string(from: Date())]
+        let header = Data(#"{"type":"session","id":"ses_fixture","version":1}"#.utf8)
+        try (header + Data([10]) + JSONSerialization.data(withJSONObject: user) + Data([10])).write(to: f.transcript)
+        let receipt = PluginEvent(pluginID: "opencode", sessionID: current.conversationID, tmuxPane: "%1", workflow: .init(kind: .submitted, nativeTurnID: "msg_fixture", transcriptPath: f.transcript.path, text: f.invocation.delivery.input.text))
+        let context = try await f.router.receive(receipt, peer: f.peer)
+        #expect(context == nil) // Explicit steps wait for a real final Stop.
+        let archive = try await f.store.snapshot()
+        let saved = archive.runs[0]
+        #expect(saved.instances[0].conversationID == "ses_fixture")
+        #expect(saved.invocations[0].nativeTurnID == "msg_fixture")
+        #expect(saved.invocations[0].status == .running)
+        #expect((archive.pendingReceipts?[f.invocation.id]?.originalSubmissionStart != nil) == acceptedText)
+        #expect(saved.invocations[0].result == nil)
         await f.router.shutdown()
         await f.runner.shutdown()
     }

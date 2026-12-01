@@ -104,7 +104,7 @@ enum AgentWorkflowComposerInspection {
             capture.cursorY >= 0, capture.cursorY < capture.height else {
             return (.unavailable, "The terminal snapshot has invalid dimensions or cursor coordinates. Open the Agent tab and try again.")
         }
-        guard capture.cursorX == composer.prompt.count else {
+        guard capture.cursorX == composer.prompt.count || (composer.allowsLeadingWhitespace && capture.cursorX >= composer.prompt.count && capture.cursorX < capture.width) else {
             return (.unavailable, "The cursor is not at the start of the Agent input. Check its tab for an unsent draft or an open dialog.")
         }
         let rows = capture.ansi.components(separatedBy: "\n")
@@ -138,7 +138,10 @@ enum AgentWorkflowComposerInspection {
                 return (.unavailable, "The Agent's input cursor is not visible. Check its tab for startup or an open dialog.")
             }
         }
-        guard line == composer.prompt.trimmingCharacters(in: .whitespaces) || line.hasPrefix(composer.prompt) else {
+        let prefix = String(line.prefix(capture.cursorX)).padding(toLength: capture.cursorX, withPad: " ", startingAt: 0)
+        let matchesInset = composer.allowsLeadingWhitespace && prefix.hasSuffix(composer.prompt)
+            && prefix.dropLast(composer.prompt.count).allSatisfy { $0 == " " }
+        guard matchesInset || (!composer.allowsLeadingWhitespace && (line == composer.prompt.trimmingCharacters(in: .whitespaces) || line.hasPrefix(composer.prompt))) else {
             return (.unavailable, "The Agent's input prompt was not recognized. Open its tab to finish login, setup or any open dialog.")
         }
         for index in max(0, row - 8)..<row {
@@ -154,7 +157,45 @@ enum AgentWorkflowComposerInspection {
             }
             guard isRule(row - 1), isRule(row + 1) else { return (.draft, nil) }
         }
-        let body = String(line.dropFirst(composer.prompt.count)).trimmingCharacters(in: .whitespaces)
+        if composer.enclosedByLeftBorder {
+            // OpenCode's textarea has padding above/below it, followed by an
+            // Agent/model footer. The caret may be on any line of the draft.
+            let inset = String(prefix.dropLast(composer.prompt.count))
+            let border = inset + composer.prompt.trimmingCharacters(in: .whitespaces)
+            var first = row, last = row
+            while first > 0, text(first - 1).hasPrefix(border) {
+                first -= 1
+            }
+            while last + 1 < capture.height, text(last + 1).hasPrefix(border) {
+                last += 1
+            }
+            guard
+                first > 0, last >= first + 3, last + 1 < capture.height,
+                (first + 1..<(last - 1)).contains(row),
+                text(first).dropFirst(border.count).trimmingCharacters(in: .whitespaces).isEmpty,
+                text(last - 1).dropFirst(border.count).trimmingCharacters(in: .whitespaces).isEmpty,
+                text(last).contains(" · "),
+                text(last + 1).hasPrefix(inset + "╹"),
+                text(last + 1).dropFirst(inset.count + 1).allSatisfy({ $0 == "▀" }) else {
+                return (.unavailable, "The full Agent input area could not be verified. Open its tab and try again.")
+            }
+            // A native empty textarea has one row. Extra rows also preserve
+            // long drafts whose text has scrolled above the visible input.
+            if last - first != 3 {
+                return (.draft, nil)
+            }
+        }
+        let body = String(line.dropFirst(capture.cursorX)).trimmingCharacters(in: .whitespaces)
+        if let placeholder = composer.placeholderPrefix, !body.isEmpty {
+            guard body.hasPrefix(placeholder), let color = composer.placeholderForeground, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
+            for column in capture.cursorX..<capture.width {
+                let character = terminal.getCharacter(for: cells[column])
+                guard character != "\0", character != " " else { continue }
+                let foreground = cells[column].attribute.fg
+                guard foreground == .ansi256(code: color) || (color == 8 && foreground == .trueColor(red: 128, green: 128, blue: 128)) else { return (.draft, nil) }
+            }
+            return (.ready, nil)
+        }
         if composer.allowsAnyDimPlaceholder {
             guard !body.isEmpty, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
             // Traex rotates its suggestions. Only dim text is a placeholder;

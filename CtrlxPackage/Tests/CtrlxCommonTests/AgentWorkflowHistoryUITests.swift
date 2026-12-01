@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import CryptoKit
     import CtrlxNetworking
     import SwiftUI
     import Testing
@@ -69,7 +70,8 @@
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
-            let image = AgentWorkflowAttachment(id: UUID(), name: "original-task.png", mediaType: "image/png", byteCount: 900, sha256: String(repeating: "a", count: 64))
+            let imageData = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let image = AgentWorkflowAttachment(id: UUID(), name: "original-task.png", mediaType: "image/png", byteCount: Int64(imageData.count), sha256: SHA256.hash(data: imageData).map { String(format: "%02x", $0) }.joined())
             let node = AgentWorkflowNode(name: "Review", content: .init(text: "Step instructions", attachmentIDs: [UUID()]))
             let text = mode == "images-only" || mode == "empty" ? "" : "Fix the workflow task display.\n$review-changes\nKeep <repo:README.md> literal."
             let input = AgentWorkflowInput(text: text, attachmentIDs: mode == "empty" ? [] : [image.id])
@@ -95,6 +97,10 @@
                         throw AgentWorkflowError("Initial image temporarily unavailable")
                     }
                     response.attachments = [image]
+                    response.supportsAttachmentReading = true
+                case let .attachmentChunk(id, offset):
+                    #expect(id == image.id && offset == 0)
+                    response.attachmentChunk = .init(id: id, offset: offset, data: imageData)
                 case .run: response.run = .init(run, currentInstances: [])
                 case .invocations:
                     historyReads += 1
@@ -128,6 +134,14 @@
                 #expect(element(text, in: window, attributeName: "accessibilityValue") != nil)
             }
             #expect(element("workflow-run-retry-task", in: window) == nil)
+            if mode != "empty" {
+                try await waitUntil { element("workflow-run-image-\(image.id)", in: window) != nil }
+                let button = try #require(element("workflow-run-image-\(image.id)", in: window))
+                let selector = NSSelectorFromString("accessibilityFrame")
+                let implementation = try #require(button.method(for: selector))
+                let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(button, selector)
+                #expect(frame.width > 40 && frame.height > 40)
+            }
             try await waitUntil { element("workflow-diagram", in: window) != nil }
             #expect(element("workflow-diagram-step-\(node.id)", in: window) != nil)
             let reads = (taskReads, attachmentReads)
@@ -136,7 +150,7 @@
             try await waitUntil { historyReads > previousHistory }
             #expect(taskReads == reads.0 && attachmentReads == reads.1)
             #expect(taskReads == (mode == "task-error" ? 2 : 1))
-            #expect(attachmentReads == (mode == "empty" ? 0 : mode == "attachment-error" ? 2 : 1))
+            #expect(attachmentReads == (mode == "empty" ? 0 : mode == "attachment-error" ? 3 : 2))
             if mode == "text", let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
                 hosting.layoutSubtreeIfNeeded()
                 let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))

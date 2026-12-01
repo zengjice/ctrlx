@@ -908,7 +908,7 @@ public struct MainView: View {
         // Session info sheet (right-click a local session → "Session Info"),
         // the macOS counterpart to the iOS detail popover.
         .sheet(item: $sessionInfoSheet) { target in
-            LocalSessionInfoSheet(paneId: target.id) {
+            LocalSessionInfoSheet(remoteStore: coordinator.remoteSessionStore, hostID: target.hostID, paneId: target.paneID) {
                 sessionInfoSheet = nil
             }
         }
@@ -1061,6 +1061,7 @@ public struct MainView: View {
 
     public var body: some View {
         paneLifecycle
+            .environment(\.macKeyboardShortcuts, settings.keyboardShortcuts)
             .modifier(RemoteSessionStructureModifier(
                 structure: RemoteSessionStructure(panes: coordinator.remoteSessionStore?.paneStates ?? [:], scopes: coordinator.remoteSessionStore?.workspaceCatalogsByHost.mapValues(\.scope) ?? [:]),
                 browserCatalogs: remoteBrowserCatalogs,
@@ -1716,7 +1717,7 @@ public struct MainView: View {
 
                 if let agentPaneID = data.agentPaneID {
                     Button {
-                        sessionInfoSheet = SessionInfoSheetTarget(id: agentPaneID)
+                        sessionInfoSheet = SessionInfoSheetTarget(paneID: agentPaneID)
                     } label: {
                         Label("Session Info", symbol: .infoCircle)
                     }
@@ -1834,9 +1835,6 @@ public struct MainView: View {
                         hostID: remote.hostId,
                         fallbackDirectory: window?.activePane?.currentPath
                     ),
-                    windowMenuItems: { window in
-                        terminalTabMenuItems(hostID: remote.hostId, panes: window.panes)
-                    },
                     onRenameWindow: { window in
                         beginTerminalTabRename(hostID: remote.hostId, pane: window.activePane)
                     },
@@ -1879,7 +1877,6 @@ public struct MainView: View {
                     onCloseFileTab: { id in
                         closeRemoteFileTab(id, hostID: remote.hostId, sessionName: remote.sessionName)
                     },
-                    linkedTabActions: linkedTabActions(hostID: remote.hostId, sessionName: remote.sessionName),
                     onNewResource: supportsIndependentResources(hostID: remote.hostId) ? { openIndependentResource($0, hostID: remote.hostId, sessionName: remote.sessionName) } : nil,
                     onDetachWindow: { sourceWindow, point in
                         detachTerminal(hostID: remote.hostId, windowID: sourceWindow.stableId, position: point)
@@ -1974,9 +1971,6 @@ public struct MainView: View {
                             hostID: nil,
                             fallbackDirectory: directoryPath
                         ),
-                        windowMenuItems: { window in
-                            terminalTabMenuItems(hostID: nil, panes: localTerminalMenuPanes(for: window))
-                        },
                         onRenameWindow: { window in
                             let pane = localTerminalMenuPanes(for: window).first { $0.paneId == window.activePane?.paneId }
                             beginTerminalTabRename(hostID: nil, pane: pane)
@@ -2067,7 +2061,6 @@ public struct MainView: View {
                         onReorderBrowserTabs: { newOrder in
                             reorderBrowserTabs(in: session.sessionName, to: newOrder)
                         },
-                        linkedTabActions: linkedTabActions(hostID: nil, sessionName: session.sessionName),
                         onNewResource: { openIndependentResource($0, hostID: nil, sessionName: session.sessionName) },
                         onDetachWindow: { sourceWindow, point in
                             detachTerminal(hostID: nil, windowID: sourceWindow.stableId, position: point)
@@ -2849,7 +2842,7 @@ public struct MainView: View {
         ToolbarItem(id: "ctrlx.toolbar.agent-notes", placement: .automatic) {
             Button { showAgentNotes(newNote: false) } label: { Label("Notes", symbol: .noteText) }
                 .disabled(agentNoteTarget == nil)
-                .help("Agent Notes (⌘⌥N) · New Note (⌘⇧N)")
+                .help(settings.keyboardShortcuts.help("Agent Notes", for: .showAgentNotes) + " · " + settings.keyboardShortcuts.help("New Note", for: .newAgentNote))
                 .accessibilityIdentifier("agent-notes-open")
                 .contextMenu {
                     Button("New Note") { showAgentNotes(newNote: true) }.disabled(agentNoteTarget == nil)
@@ -2877,7 +2870,7 @@ public struct MainView: View {
                 Button { showingSessionSwitcher = true } label: {
                     Label("Switch Session", symbol: .magnifyingglass)
                 }
-                .help("Switch Session (⌘P)")
+                .help(settings.keyboardShortcuts.help("Switch Session", for: .switchSession))
                 .accessibilityIdentifier("session-switcher-button")
             }
         }
@@ -2895,116 +2888,117 @@ public struct MainView: View {
             connectionStatusView
         }
 
-        // Actions for selected window
         ToolbarItemGroup(placement: .primaryAction) {
-            if let window = selectedWindow ?? rightPaneTerminalWindow(), selectedRemoteSession == nil {
-                let claudePane = window.panes.first { windowManager.paneStates[$0.paneId]?.agentSession != nil }
-                let activePane = window.activePane
-
-                if let activePane, let pane = windowManager.paneStates[activePane.paneId], pane.agentSession != nil, let identity = pane.workspaceIdentity {
-                    AgentWorkflowControlButton(endpoint: coordinator.localWorkflowEndpoint(), pane: identity) { target in
-                        coordinator.workflowNavigation.open(target, route: "local")
-                        openWindow(id: "workflows")
-                    }
-                    .id("local:\(identity.paneID)")
-                }
-
-                // Yolo mode toggle (only for windows with active Claude sessions)
-                if let claudePane {
-                    Toggle(isOn: localYoloModeBinding(for: claudePane.paneId)) {
-                        Symbols.bolt.image
-                    }
-                    .toggleStyle(.button)
-                    .help(
-                        windowManager.isYoloModeEnabled(for: claudePane.paneId)
-                            ? "Yolo mode: auto-approving permissions (click to disable)"
-                            : "Enable yolo mode to auto-approve permissions"
-                    )
-                }
-
-                if let activePane {
-                    Button {
-                        attachToTerminal(activePane)
-                    } label: {
-                        Symbols.macwindow.image
-                    }
-                    .accessibilityLabel("Open session in terminal app")
-                    .help("Open session in terminal app")
-                }
-
-                TerminalFitButton(action: resizeVisibleTerminalsToFit)
-
-                Button {
-                    requestCloseSession(window.sessionName)
-                } label: {
-                    Symbols.xmark.image
-                }
-                .accessibilityLabel("Close session")
-                .help("Close session")
-            } else if let remote = selectedRemoteSession, let remoteWindow = selectedRemoteWindow ?? remoteRightPaneTerminalWindow() {
-                if
-                    let pane = remoteWindow.activePane, pane.agentSession != nil, let identity = pane.workspaceIdentity,
-                    let host = settings.pairedHosts.first(where: { $0.id == remote.hostId }) {
-                    AgentWorkflowControlButton(endpoint: .remote(host, manager: coordinator.viewerConnectionManager), pane: identity) { target in
-                        coordinator.workflowNavigation.open(target, route: host.id)
-                        openWindow(id: "workflows")
-                    }
-                    .id("\(remote.hostId):\(identity.paneID)")
-                }
-                // Yolo mode toggle for remote windows with active Claude sessions
-                let claudePaneId = remoteWindow.panes.first(where: { $0.agentSession != nil })?.paneId
-                if
-                    let claudePaneId,
-                    let sessionStore = coordinator.remoteSessionStore,
-                    sessionStore.session(for: claudePaneId, hostId: remote.hostId) != nil {
-                    Toggle(isOn: Binding(
-                        get: { sessionStore.isYoloModeEnabled(paneId: claudePaneId, hostId: remote.hostId) },
-                        set: { newValue in
-                            guard let manager = coordinator.viewerConnectionManager else { return }
-                            let binding = manager.connection(for: remote.hostId)?.relayClient.workspaceInputState.binding(paneID: claudePaneId) ?? .unavailable
-                            Task {
-                                _ = await manager.sendCommand(
-                                    SetYoloMode(enabled: newValue),
-                                    paneId: claudePaneId,
-                                    hostId: remote.hostId,
-                                    inputBinding: binding
-                                )
-                            }
-                        }
-                    )) {
-                        Symbols.bolt.image
-                    }
-                    .toggleStyle(.button)
-                    .help(
-                        coordinator.remoteSessionStore?.isYoloModeEnabled(paneId: claudePaneId, hostId: remote.hostId) == true
-                            ? "Yolo mode: auto-approving permissions (click to disable)"
-                            : "Enable yolo mode to auto-approve permissions"
-                    )
-                }
-
-                TerminalFitButton(action: resizeVisibleTerminalsToFit)
-
-                Button {
-                    requestCloseRemoteSession(remote.sessionName, hostId: remote.hostId)
-                } label: {
-                    Symbols.xmark.image
-                }
-                .accessibilityLabel("Close session")
-                .help("Close session")
-            }
-
-            Button {
-                Task {
-                    await refreshPanes()
-                }
-            } label: {
-                Symbols.arrowClockwise.image
-            }
-            .accessibilityLabel("Refresh session list")
-            .help("Refresh session list")
-            .keyboardShortcut("r", modifiers: .command)
-            .disabled(tmuxService.isRefreshing)
+            workbenchTabToolbar
         }
+    }
+
+    @ViewBuilder private var workbenchTabToolbar: some View {
+        if let sessionName = selectedRemoteSession?.sessionName ?? currentLocalSessionName {
+            activeWorkflowControl
+            makeTabToolbar(sessionName: sessionName)
+        }
+    }
+
+    @ViewBuilder private var activeWorkflowControl: some View {
+        let hostID = selectedRemoteSession?.hostId
+        let target = terminalSplitTarget
+        if let target, let pane = terminalMenuPane(hostID: hostID, paneID: target.paneID), pane.agentSession != nil, let identity = pane.workspaceIdentity {
+            let endpoint: AgentWorkflowEndpoint? = hostID == nil ? coordinator.localWorkflowEndpoint() : hostID.flatMap { id in
+                settings.pairedHosts.first { $0.id == id }.map { AgentWorkflowEndpoint.remote($0, manager: coordinator.viewerConnectionManager) }
+            }
+            if let endpoint {
+                AgentWorkflowControlButton(endpoint: endpoint, pane: identity) { destination in
+                    coordinator.workflowNavigation.open(destination, route: hostID ?? "local")
+                    openWindow(id: "workflows")
+                }
+                .id("\(hostID ?? "local"):\(identity.paneID)")
+            }
+        }
+    }
+
+    private func makeTabToolbar(sessionName: String) -> WorkbenchTabToolbar {
+        let hostID = selectedRemoteSession?.hostId
+        let tabs = currentSessionTabs
+        let target = terminalSplitTarget
+        let panes: [PaneState] = target.map { target in
+            hostID.map { coordinator.remoteSessionStore?.windows(for: $0).flatMap(\.panes) ?? [] }
+                .map { $0.filter { target.matchesWindow(pane: $0) } }
+                ?? windowManager.paneStates.values.filter { target.matchesWindow(pane: $0) }
+        } ?? []
+        let connected = hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.isHostConnected == true } ?? true
+        let directory = tabs?.selectedDirectoryPath(onRight: targetsRightPane) ?? target?.directory ?? (hostID == nil ? localDirectoryPath(sessionName: sessionName, window: selectedWindow, onRight: targetsRightPane) : nil)
+        let configuration = agentTabConfiguration(sessionName: sessionName, hostID: hostID, fallbackDirectory: directory, sourcePaneID: target?.paneID)
+        let linked = linkedTabActions(hostID: hostID, sessionName: sessionName)
+        let independent = supportsIndependentResources(hostID: hostID)
+        var resources: (@MainActor (ResourceTabKind) -> Void)?
+        if independent || target != nil {
+            resources = { kind in
+                if independent {
+                    openIndependentResource(kind, hostID: hostID, sessionName: sessionName, location: kind == .files ? directory : nil)
+                } else if let target {
+                    switch kind {
+                    case .files:
+                        openDirectoryTab(sessionName: sessionName, windowID: panes.first?.windowId ?? target.windowID, hostID: hostID, paneIDs: panes.map(\.paneId), fallbackPaneID: target.paneID, new: true)
+                    case .browser: linked.onOpenBrowser(target.paneID)
+                    case .simulator: linked.onOpenSimulator(target.paneID)
+                    }
+                }
+            }
+        }
+        var git: (@MainActor () -> Void)?
+        if hostID == nil {
+            git = {
+                openGitTab(sessionName: sessionName, directory: directory ?? NSHomeDirectory(), windowID: selectedWindow?.id ?? "", selectingDirectory: true)
+            }
+        }
+        let items = NewTabMenuItem.creationItems(
+            isTerminalDisabled: !canCreateTerminal,
+            onNewAgent: { pendingTerminalAgent = configuration },
+            onNewTerminal: { createTerminalTab() }, onNewResource: resources, onOpenGit: git
+        )
+        let availableItems = items.filter { item in
+            guard !independent else { return true }
+            switch item.id {
+            case .resource(.files): return linked.canOpenFiles
+            case .resource(.browser): return linked.canOpenBrowser
+            case .resource(.simulator): return linked.canOpenSimulator
+            default: return true
+            }
+        }
+        let selected = targetsRightPane ? tabs?.selectedRight
+            : tabs?.selectedFileTabId.map(TabDragPayload.file) ?? tabs?.selectedBrowserTabId.map(TabDragPayload.browser)
+        let sourcePaneID = selected.flatMap { tabs?.sourcePaneID(for: $0) }
+        let source = sourcePaneID.flatMap { terminalMenuPane(hostID: hostID, paneID: $0) }
+        let reveal: (() -> Void)? = source.map { pane in { linked.onRevealSource(pane.paneId) } }
+        return WorkbenchTabToolbar(
+            files: (tabs?.openFileTabs ?? []).compactMap { tabs?.directoryTabs[$0.id] },
+            browsers: tabs?.openBrowserTabs ?? [], creationItems: availableItems,
+            fork: AgentForkMenu(
+                sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: target?.paneID),
+                unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) },
+                sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes),
+                allowsOtherDirectory: hostID.map { coordinator.remoteSessionStore?.hostsSupportingAgentForkDirectory.contains($0) == true } ?? true
+            ) { destination in
+                pendingAgentFork = agentForkConfiguration(panes: panes, hostID: hostID, destination: destination, focusedPaneID: target?.paneID)
+            },
+            isConnected: connected, showsTerminal: target != nil,
+            canFit: hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsTerminalFit == true } ?? true,
+            sourceIsAgent: source?.agentSession != nil, revealSource: reveal,
+            select: { payload in
+                tabs?.isRightPaneFocused = tabs?.rightSide.contains(payload) == true
+                if let remote = selectedRemoteSession {
+                    selectRemoteTab(payload, remote: remote)
+                } else {
+                    switch payload {
+                    case let .file(id): selectFileTab(id, sessionName: sessionName, windowId: selectedWindow?.id)
+                    case let .browser(id): selectBrowserTab(id, sessionName: sessionName, windowId: selectedWindow?.id)
+                    default: break
+                    }
+                }
+            },
+            fit: resizeVisibleTerminalsToFit, close: handleCloseCurrentTab
+        )
     }
 
     // MARK: - Connection Status View
@@ -3763,7 +3757,7 @@ public struct MainView: View {
         guard let target = agentNoteTarget else { return }
         let scope = target.scope
         agentNotesPanel.show(
-            scope: scope, title: target.title, store: coordinator.agentNotes, newNote: newNote,
+            scope: scope, title: target.title, store: coordinator.agentNotes, newNote: newNote, shortcuts: settings.keyboardShortcuts,
             isAvailable: coordinator.agentNotes.availability(for: scope)
         )
     }
@@ -4232,44 +4226,52 @@ public struct MainView: View {
                 sourceTarget, binding: terminalMenuBinding(for: sourceTarget), windowBinding: windowBinding, action: action
             )
         }
-        func currentSourcePanes() -> [PaneState] {
-            if let clickedPane {
-                return [clickedPane]
-            }
-            if hostID != nil {
-                return selectedRemoteSessionWindows.first { $0.stableId == target.windowID }?.panes ?? []
-            }
-            return windowManager.paneStates.values.filter { target.matchesWindow(pane: $0) }
-                .sorted { $0.paneIndex < $1.paneIndex }
-        }
-        func openFiles(new: Bool) {
-            performFromSource {
-                let livePanes = currentSourcePanes()
-                guard let source = livePanes.first(where: \.isActive) ?? livePanes.first else { return }
-                openDirectoryTab(
-                    sessionName: target.sessionName, windowID: source.windowId, hostID: hostID,
-                    paneIDs: livePanes.map(\.paneId), fallbackPaneID: source.paneId,
-                    path: supportsIndependentResources(hostID: hostID) ? clickedPane?.currentPath : nil, new: new
-                )
-            }
-        }
-        let rename = terminalTabRenameAction(target, binding: windowBinding, currentName: pane.windowName)
-        let items: [ContextMenuItem] = [
-            .button(title: "Rename Tab", symbol: .pencil, isEnabled: available, action: rename),
-            .button(
-                title: "Open in Separate Window",
-                isEnabled: DetachedTerminalTarget(hostID: hostID, windowID: target.windowID) != nil
-            ) {
-                performInWindow { detachTerminal(hostID: hostID, windowID: target.windowID, position: nil) }
-            },
-            .button(title: "Open Files", symbol: .folderBadgePlus, isEnabled: available) { openFiles(new: false) },
-            .button(title: "Open Another Files Tab", symbol: .folderBadgePlus, isEnabled: available) { openFiles(new: true) },
-            .button(title: hostID == nil ? "Open Browser" : "Open Browser on Host", symbol: .globe, isEnabled: available) {
-                performFromSource {
-                    let paneID = clickedPane?.paneId ?? browserSourcePane(sessionName: target.sessionName, hostID: hostID, windowID: target.windowID)
-                    openPaneBrowser(hostID: hostID, sessionName: target.sessionName, paneID: paneID)
+        let tabs = tabStore.tabs(hostID: hostID, session: target.sessionName)
+        func resourceItem(_ title: String, symbol: Symbols, choices: [(TabDragPayload, String)]) -> ContextMenuItem {
+            let children = choices.map { payload, name in
+                ContextMenuItem.button(title: name, isEnabled: available) {
+                    performFromSource {
+                        tabs.isRightPaneFocused = tabs.rightSide.contains(payload)
+                        switch payload {
+                        case let .file(id):
+                            guard tabs.directoryTabs[id] != nil else { return }
+                            if let hostID {
+                                selectRemoteFileTab(id, hostID: hostID, sessionName: target.sessionName)
+                            } else {
+                                selectFileTab(id, sessionName: target.sessionName, windowId: selectedWindow?.id)
+                            }
+                        case let .browser(id):
+                            guard tabs.openBrowserTabs.contains(where: { $0.id == id }) else { return }
+                            if let hostID {
+                                selectRemoteBrowserTab(id, hostId: hostID, sessionName: target.sessionName)
+                            } else {
+                                selectBrowserTab(id, sessionName: target.sessionName, windowId: selectedWindow?.id)
+                            }
+                        default: break
+                        }
+                    }
                 }
-            },
+            }
+            if children.count == 1, case let .button(_, _, _, _, action) = children[0] {
+                return .button(title: title, symbol: symbol, isEnabled: available, action: action)
+            }
+            return .submenu(title: title, symbol: symbol, isEnabled: available && !children.isEmpty, items: children)
+        }
+        let items: [ContextMenuItem] = [
+            .destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
+                performInWindow {
+                    if let hostID, let window = remoteSessionWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                        requestCloseRemoteWindow(window, hostId: hostID)
+                    } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                        requestCloseWindow(window)
+                    }
+                }
+            }),
+            resourceItem("Open Files", symbol: .folder, choices: tabs.openFileTabs.compactMap { file in
+                tabs.directoryTabs[file.id].map { (.file(file.id), $0.title) }
+            }),
+            resourceItem("Open Browser", symbol: .globe, choices: tabs.openBrowserTabs.filter { !$0.isSimulator }.map { (.browser($0.id), $0.tabLabel) }),
+            resourceItem("Open iOS Simulator", symbol: .iphone, choices: tabs.openBrowserTabs.filter(\.isSimulator).map { (.browser($0.id), $0.tabLabel) }),
             AgentForkMenu(
                 sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: clickedPane?.paneId),
                 unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) } ?? unavailableReason,
@@ -4309,7 +4311,24 @@ public struct MainView: View {
         let workflow = AgentWorkflowMenu.items(panes: panes, isEnabled: available && hasCurrentHostState) { pane in
             performOnAgent(pane) { openWorkflow(for: pane, hostID: hostID) }
         }
-        return items + restart.contextMenuItems + logout.contextMenuItems + hooks + workflow
+        var sessionItems: [ContextMenuItem] = []
+        if pane.agentSession != nil {
+            let enabled = hostID.map { store?.isYoloModeEnabled(paneId: pane.paneId, hostId: $0) == true }
+                ?? windowManager.isYoloModeEnabled(for: pane.paneId)
+            sessionItems.append(.button(title: enabled ? "Disable Yolo Mode" : "Enable Yolo Mode", symbol: .bolt, isEnabled: available) {
+                performOnAgent(pane) {
+                    if let hostID, let manager = coordinator.viewerConnectionManager {
+                        Task { _ = await manager.sendCommand(SetYoloMode(enabled: !enabled), paneId: pane.paneId, hostId: hostID, inputBinding: binding) }
+                    } else {
+                        localYoloModeBinding(for: pane.paneId).wrappedValue = !enabled
+                    }
+                }
+            })
+            sessionItems.append(.button(title: "Session Info", symbol: .infoCircle, isEnabled: available) {
+                performOnAgent(pane) { sessionInfoSheet = SessionInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
+            })
+        }
+        return hooks + restart.contextMenuItems + logout.contextMenuItems + workflow + sessionItems + [.divider] + items
     }
 
     private struct TerminalPhotoDestination: Identifiable {
@@ -4362,63 +4381,18 @@ public struct MainView: View {
 
     private func terminalContentMenuItems(hostID: String?, paneID: String) -> [ContextMenuItem] {
         guard let pane = terminalMenuPane(hostID: hostID, paneID: paneID), let target = TerminalContentMenuTarget(hostID: hostID, pane: pane) else { return [] }
-        let client = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient }
         let binding = terminalMenuBinding(for: target)
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
-        let configuration = agentTabConfiguration(sessionName: target.sessionName, hostID: hostID, fallbackDirectory: target.directory, sourcePaneID: paneID)
-        let resourceID = hostID == nil
-            ? coordinator.resourceSessions.sessions.first { $0.name == target.sessionName }?.id
-            : client?.resourceSessions.first { $0.name == target.sessionName }?.id
-        var newResource: (@MainActor (ResourceTabKind) -> Void)?
-        if supportsIndependentResources(hostID: hostID), let resourceID {
-            newResource = { kind in
-                openIndependentResource(
-                    kind,
-                    hostID: hostID,
-                    sessionName: target.sessionName,
-                    location: kind == .files ? target.directory : nil,
-                    expectedSessionID: resourceID
-                )
-            }
-        }
-        var openGit: (@MainActor () -> Void)?
-        if hostID == nil, let directory = target.directory {
-            openGit = { openGitTab(sessionName: target.sessionName, directory: directory, windowID: pane.windowId, selectingDirectory: true) }
-        }
-        let actions = NewTabMenuItem.creationItems(
-            isTerminalDisabled: !canCreateTerminal,
-            onNewAgent: { pendingTerminalAgent = configuration },
-            onNewTerminal: { createTerminalTab(source: target) },
-            onNewResource: newResource, onOpenGit: openGit
-        )
         let windowPanes = hostID.map { coordinator.remoteSessionStore?.windows(for: $0).flatMap(\.panes) ?? [] }
             ?? Array(windowManager.paneStates.values)
         let panes = windowPanes.filter { $0.sessionName == target.sessionName && $0.stableWindowId == target.windowID }
             .sorted { $0.paneIndex < $1.paneIndex }
         var items = terminalTabMenuItems(hostID: hostID, panes: panes, clickedPane: pane)
         items.append(.divider)
-        items += actions.map { item in
-            ContextMenuItem.button(title: item.title, isEnabled: available && item.isEnabled) {
-                performTerminalMenuAction(target, binding: binding, windowBinding: windowBinding, action: item.action)
-            }
-        }
-        let fit = resizeRequest(
-            hostID: hostID,
-            sessionName: target.sessionName,
-            windowTarget: target.windowID,
-            width: effectiveTerminalWidth(tabs: currentSessionTabs, windowId: target.windowID)
-        )
-        items.append(.divider)
         items.append(.button(title: "Add Photos…", isEnabled: available) {
             performTerminalMenuAction(target, binding: binding, windowBinding: windowBinding) {
                 pendingTerminalPhotos = TerminalPhotoDestination(target: target, inputBinding: binding)
-            }
-        })
-        items.append(.button(title: "Fit Terminal", isEnabled: available && (hostID == nil || client?.hostSupportsTerminalFit == true)) {
-            performTerminalMenuAction(target, binding: binding, windowBinding: windowBinding) {
-                automaticTabFit.cancel()
-                Task { await performResize([fit]) }
             }
         })
         return items
@@ -5497,6 +5471,7 @@ public struct MainView: View {
             source = .local(paneID: request.paneID, tmux: tmuxService, windows: windowManager, expectedWorkspacePane: requiredWorkspacePane)
         }
         let target = ManualBrowserTarget(hostID: request.hostID, sessionName: sessionName)
+        let existingFiles = Set(manualBrowserTabs(for: target)?.openFileTabs.map(\.id) ?? [])
         let initialSelection = browserOpenSelection(for: target)
         do {
             guard
@@ -5535,7 +5510,7 @@ public struct MainView: View {
                     presentArtifactPreview(.init(link: request, context: fileContext, source: source, path: path))
                 }
             } else if let descriptor {
-                let tab = try presentHostFileTab(descriptor, hostID: request.hostID, windowID: windowID)
+                let tab = try presentHostFileTab(descriptor, hostID: request.hostID, windowID: windowID, placeAtFront: !existingFiles.contains(descriptor.id))
                 tab.openTerminalFile(destination, paneID: request.paneID)
             }
         } catch is CancellationError { }
@@ -5633,9 +5608,17 @@ public struct MainView: View {
         return tab
     }
 
-    private func presentHostFileTab(_ descriptor: HostFileTab, hostID: String?, windowID: String?) throws -> FileBrowserTab {
+    private func presentHostFileTab(_ descriptor: HostFileTab, hostID: String?, windowID: String?, placeAtFront: Bool = false) throws -> FileBrowserTab {
         let tab = try claimHostFileTab(descriptor, hostID: hostID)
         let tabs = tabStore.tabs(hostID: hostID, session: descriptor.sessionName)
+        if placeAtFront, descriptor.sourcePaneID == nil {
+            let windows = hostID.map { remoteSessionWindows(hostId: $0, sessionName: descriptor.sessionName).map(\.stableId) }
+                ?? self.windows(forSession: descriptor.sessionName).map(\.stableId)
+            tabs.placeNewHumanFilesTab(
+                tab.id, windows: windows.filter { ownsTerminal(hostID: hostID, windowID: $0) }, panes: navigationSourcePanes,
+                shared: sharedTabLayout(hostID: hostID, session: descriptor.sessionName), includeGit: hostID == nil
+            )
+        }
         let onRight = tabs.rightSide.contains(.file(tab.id))
         if hostID == nil {
             tabStore.userDidSelectTab(hostID: nil, session: descriptor.sessionName, onRight: onRight)
@@ -6386,7 +6369,7 @@ public struct MainView: View {
                 if let file = result.file {
                     _ = try claimHostFileTab(file, hostID: hostID)
                     guard browserOpenSelection(for: target) == selection else { return }
-                    let tab = try presentHostFileTab(file, hostID: hostID, windowID: nil)
+                    let tab = try presentHostFileTab(file, hostID: hostID, windowID: nil, placeAtFront: true)
                     tab.selectedFile = selectedFile
                     if focusSearch {
                         tab.searchMode = .content

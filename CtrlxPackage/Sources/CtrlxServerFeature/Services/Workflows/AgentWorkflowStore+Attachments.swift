@@ -1,5 +1,6 @@
 import CtrlxCommon
 import CtrlxNetworking
+import Darwin
 import Foundation
 import os
 
@@ -46,6 +47,31 @@ extension AgentWorkflowStore {
             }
             return item
         }
+    }
+
+    /// Operator-only reads use the stored UUID, never a caller-supplied Host path.
+    func attachmentChunk(id: UUID, offset: Int) throws -> AgentWorkflowAttachmentChunk {
+        let file = try attachmentFiles([id], instance: nil)[0]
+        guard
+            ["image/png", "image/jpeg"].contains(file.attachment.mediaType),
+            file.attachment.byteCount > 0, file.attachment.byteCount <= 20 * 1_024 * 1_024,
+            offset >= 0, offset < file.attachment.byteCount else {
+            throw AgentWorkflowError("Choose a supported workflow image and a valid read offset.")
+        }
+        let fd = Darwin.open(file.url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw AgentWorkflowError("Cannot open the workflow image.") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == file.attachment.byteCount else {
+            throw AgentWorkflowError("The workflow image changed after import.")
+        }
+        try handle.seek(toOffset: UInt64(offset))
+        let count = min(AgentWorkflowWire.attachmentChunkBytes, Int(file.attachment.byteCount) - offset)
+        guard let data = try handle.read(upToCount: count), data.count == count else {
+            throw AgentWorkflowError("The workflow image is incomplete.")
+        }
+        return .init(id: id, offset: offset, data: data)
     }
 
     func validateAttachments(_ ids: Set<UUID>, in archive: AgentWorkflowArchive) throws {

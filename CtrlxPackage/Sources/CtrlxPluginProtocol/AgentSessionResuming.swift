@@ -78,12 +78,15 @@ public struct AgentResumeDescriptor: Codable, Equatable, Sendable {
     public let automaticResumeUnavailableReason: String?
     /// Non-sensitive Provider identity recorded by the launch environment.
     public let providerID: String?
+    /// Native configuration locations only; never credentials or inline JSON.
+    public let configurationRoots: [String: String]?
 
     public init(
         pluginID: String, sessionID: String, projectPath: String, configurationRoot: String, usesDefaultConfiguration: Bool,
         executable: String? = nil, cliVersion: String? = nil, arguments: [String] = [],
         automaticResumeUnavailableReason: String? = "The original process invocation was not recorded.",
-        providerID: String? = nil
+        providerID: String? = nil,
+        configurationRoots: [String: String]? = nil
     ) {
         self.pluginID = pluginID
         self.sessionID = sessionID
@@ -95,6 +98,7 @@ public struct AgentResumeDescriptor: Codable, Equatable, Sendable {
         self.arguments = arguments
         self.automaticResumeUnavailableReason = automaticResumeUnavailableReason
         self.providerID = providerID
+        self.configurationRoots = configurationRoots
     }
 }
 

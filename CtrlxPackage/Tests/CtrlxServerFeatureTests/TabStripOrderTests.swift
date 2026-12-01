@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -294,7 +295,7 @@ struct TabStripOrderTests {
         #expect(!tabs.isGitOpen)
         tabs.selectLeftGit()
         tabs.selectLeftGit()
-        #expect(tabs.tabOrder == [.window("@1"), .git])
+        #expect(tabs.tabOrder == [.git, .window("@1")])
         #expect(tabs.isGitSelected)
         #expect(!tabs.isPrivateWorkbenchEmpty)
         _ = tabs.selectLeftTerminalWindow("@1")
@@ -308,6 +309,52 @@ struct TabStripOrderTests {
         ) == [.window("@1")])
         tabs.selectLeftGit()
         #expect(tabs.isGitOpen && tabs.isGitSelected)
+    }
+
+    @Test("Human Files start after Git and existing Files, keeping other tabs and split positions")
+    @MainActor
+    func humanFilesDefaultPosition() {
+        let tabs = SessionFileTabsState()
+        let first = UUID(), second = UUID(), agentFile = UUID(), browser = UUID()
+        tabs.directoryTabs[first] = .init(id: first, path: "/repo")
+        tabs.directoryTabs[second] = .init(id: second, path: "/other")
+        tabs.directoryTabs[agentFile] = .init(id: agentFile, path: "/agent", sourcePaneID: "%1")
+        tabs.tabOrder = [.window("@1"), .file(agentFile), .browser(browser), .file(first)]
+        tabs.rightSide = [.file(first)]
+        tabs.placeNewHumanFilesTab(first)
+        #expect(tabs.tabOrder == [.file(first), .window("@1"), .file(agentFile), .browser(browser)])
+        tabs.selectLeftGit()
+        tabs.placeNewHumanFilesTab(second)
+        #expect(tabs.tabOrder == [.git, .file(first), .file(second), .window("@1"), .file(agentFile), .browser(browser)])
+        #expect(tabs.rightSide == [.file(first)])
+        // Selecting an already open Git tab must not undo a later user reorder.
+        tabs.tabOrder = [.file(first), .window("@1"), .git, .file(second), .file(agentFile), .browser(browser)]
+        tabs.selectLeftGit()
+        #expect(tabs.tabOrder.first == .file(first))
+    }
+
+    @Test("New human Files publish their initial position before the first terminal", arguments: [UInt64(0), UInt64(5)])
+    @MainActor
+    func humanFilesSharedPosition(revision: UInt64) {
+        let tabs = SessionFileTabsState(), first = UUID(), new = UUID(), terminal = UUID(), browser = UUID()
+        for id in [first, new] {
+            tabs.directoryTabs[id] = .init(id: id, path: "/repo")
+            tabs.openFileTabs.append(.init(id: id, path: "/repo", directoryPath: "/repo", isDirectory: true))
+        }
+        let ids: [TabDragPayload: SessionTabID] = [.window("@1"): .window(terminal), .file(first): .file(first), .file(new): .file(new), .browser(browser): .browser(browser)]
+        var layout = SessionTabLayout(order: [.file(first), .window(terminal), .file(new)], revision: revision)
+        tabs.tabOrder = [.git, .file(first), .window("@1"), .file(new)]
+        var sent = false
+        let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, done in
+            sent = true
+            let changed = layout.apply(edit, catalog: [.window(terminal), .file(first), .file(new)])
+            #expect(changed)
+            done()
+        }
+        tabs.placeNewHumanFilesTab(new, windows: ["@1"], panes: [], shared: shared, includeGit: true)
+        #expect(sent)
+        #expect(tabs.tabOrder == [.git, .file(first), .file(new), .window("@1")])
+        #expect(layout.order == [.file(first), .file(new), .window(terminal)])
     }
 
     @Test("Closing right Git chooses the remaining terminal or collapses the split")

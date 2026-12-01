@@ -54,7 +54,7 @@
             #expect(menu.items.last?.isEnabled == false)
         }
 
-        @Test("Content menus reuse creation actions without triggering them while opening")
+        @Test("The toolbar and tab picker reuse creation actions without triggering them while opening")
         func sharedCreationActions() {
             var invoked: [NewTabMenuItem.ID] = []
             let items = NewTabMenuItem.creationItems(
@@ -71,6 +71,43 @@
             #expect(invoked == items.map(\.id))
             let remote = NewTabMenuItem.creationItems(onNewAgent: { }, onNewTerminal: { }, onNewResource: { _ in })
             #expect(remote.map(\.id) == Array(items.dropLast()).map(\.id))
+        }
+
+        @Test("The tab toolbar has creation and resource actions, and closes the selected tab", arguments: [true, false])
+        func toolbarActions(connected: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var closes = 0
+            var selected: [TabDragPayload] = []
+            let file = UUID(), browser = UUID()
+            let view = WorkbenchTabToolbar(
+                files: [.init(id: file, path: "/repo")], browsers: [.init(id: browser, url: URL(staticString: "about:blank"))],
+                creationItems: NewTabMenuItem.creationItems(onNewAgent: { }, onNewTerminal: { }),
+                fork: .init(sources: [], unavailableReason: nil, choose: { _ in }),
+                isConnected: connected, showsTerminal: false,
+                select: { selected.append($0) }, fit: { }, close: { closes += 1 }
+            )
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: 0, width: 800, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view)
+            window.orderBack(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+            defer { window.close() }
+            for id in ["workbench-new-tab", "workbench-open-files", "workbench-open-browser", "workbench-open-simulator"] {
+                _ = try await element(id, in: window)
+            }
+            func press(_ button: NSObject) throws {
+                let selector = NSSelectorFromString("accessibilityPerformPress")
+                let implementation = try #require(button.method(for: selector))
+                _ = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(button, selector)
+            }
+            try press(await element("workbench-open-files", in: window))
+            try press(await element("workbench-open-browser", in: window))
+            let expected: [TabDragPayload] = connected ? [.file(file), .browser(browser)] : []
+            #expect(selected == expected)
+            let close = try await element("workbench-close-tab", in: window)
+            try press(close)
+            #expect(closes == (connected ? 1 : 0))
         }
 
         @Test("Return opens Agent by default; arrows select other enabled entries", arguments: [0, 1, 2])
@@ -181,7 +218,7 @@
 
         private func find(_ identifier: String, in root: Any?) -> NSObject? {
             guard let node = root as? NSObject else { return nil }
-            for name in ["accessibilityLabel", "accessibilityValue"] {
+            for name in ["accessibilityIdentifier", "accessibilityLabel", "accessibilityValue"] {
                 let selector = NSSelectorFromString(name)
                 if node.responds(to: selector), node.perform(selector)?.takeUnretainedValue() as? String == identifier {
                     return node

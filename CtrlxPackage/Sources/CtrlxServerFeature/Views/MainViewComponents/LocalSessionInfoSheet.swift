@@ -2,13 +2,13 @@ import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
 
-/// Identifies the local session whose info sheet is open. Wraps the agent
-/// pane id so `.sheet(item:)` can drive presentation (and so the sheet always
-/// re-reads the freshest `PaneState`).
+/// Host-scoped identity for the Agent whose live information is displayed.
 struct SessionInfoSheetTarget: Identifiable {
-    /// The agent pane id, used both as the sheet identity and the lookup key
-    /// into `MirrorWindowManager.paneStates`.
-    let id: String
+    let paneID: String
+    var hostID: String?
+    var id: String {
+        "\(hostID ?? "local"):\(paneID)"
+    }
 }
 
 /// The macOS "Session Info" sheet — the desktop counterpart to the iOS detail
@@ -16,17 +16,22 @@ struct SessionInfoSheetTarget: Identifiable {
 /// this; it renders the shared ``SessionInfoView`` (recap card, identity, OTEL
 /// usage breakdown) with a title bar + Done button for the windowed context.
 ///
-/// State is read live from `windowManager.paneStates[paneId]`, so tokens, cost,
-/// and the recap keep updating while the sheet stays open. If the pane ends
+/// Reads the local pane or the Host-scoped Viewer store, so tokens, cost and
+/// the recap keep updating while the sheet stays open. If the pane ends
 /// while open, ``SessionInfoView`` falls back to its "Session Not Found" state.
 struct LocalSessionInfoSheet: View {
     @Environment(MirrorWindowManager.self) private var windowManager
 
+    var remoteStore: SessionStore?
+    var hostID: String?
     let paneId: String
     let onDone: () -> Void
 
     private var paneState: PaneState? {
-        windowManager.paneStates[paneId]
+        if let hostID {
+            return remoteStore?.paneState(for: paneId, hostId: hostID)
+        }
+        return windowManager.paneStates[paneId]
     }
 
     var body: some View {

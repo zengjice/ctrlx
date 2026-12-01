@@ -20,19 +20,35 @@ public struct AgentModelContext: Sendable {
 }
 
 public struct AgentModelTerminal: Sendable {
+    public struct Screen: Sendable {
+        public let ansi: String
+        public let width: Int
+        public let height: Int
+
+        public init(ansi: String, width: Int, height: Int) {
+            self.ansi = ansi
+            self.width = width
+            self.height = height
+        }
+    }
+
+    /// Styled cells allow native pickers to verify their highlighted option.
+    public let readScreen: @Sendable () async throws -> Screen?
+
     public let read: @Sendable () async throws -> [String]
     public let submit: @Sendable (String) async throws -> Void
     public let send: @Sendable ([TmuxKey]) async throws -> Void
 
-    public init(read: @escaping @Sendable () async throws -> [String], submit: @escaping @Sendable (String) async throws -> Void, send: @escaping @Sendable ([TmuxKey]) async throws -> Void) {
+    public init(read: @escaping @Sendable () async throws -> [String], submit: @escaping @Sendable (String) async throws -> Void, send: @escaping @Sendable ([TmuxKey]) async throws -> Void, readScreen: @escaping @Sendable () async throws -> Screen? = { nil }) {
         self.read = read
         self.submit = submit
         self.send = send
+        self.readScreen = readScreen
     }
 
     public static func commandBytes(_ command: String) throws -> Data {
         guard
-            command == "/model" || command.hasPrefix("/model "), command.utf8.count <= 1_024,
+            command == "/model" || command.hasPrefix("/model ") || command == "/models" || command == "/variants", command.utf8.count <= 1_024,
             !command.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw AgentModelError("Invalid model command.")
         }

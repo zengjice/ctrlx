@@ -696,7 +696,7 @@ class InstallTests(unittest.TestCase):
                 dest = os.path.join(proj, ".opencode", "plugin", "ctrlx.js")
                 self.assertTrue(os.path.exists(dest))
                 self.assertEqual(sc.request("install_status", {"configRoot": proj}).get("result"),
-                                 {"installed": {"version": "0.2.3"}})
+                                 {"installed": {"version": "0.3.0"}})
             finally:
                 sc.close()
 
@@ -728,7 +728,7 @@ class InstallTests(unittest.TestCase):
                 self.assertIn("CtrlXMonitor", content)
 
                 self.assertEqual(sc.request("install_status").get("result"),
-                                 {"installed": {"version": "0.2.3"}})
+                                 {"installed": {"version": "0.3.0"}})
 
                 sc.request("uninstall")
                 self.assertFalse(os.path.exists(dest))
@@ -752,6 +752,64 @@ class InstallTests(unittest.TestCase):
                 self.assertNotIn("__CTRLX_OTLP_ENDPOINT__", content)
             finally:
                 sc.close()
+
+
+    def test_install_quotes_paths_and_checks_foreign_ownership(self):
+        with tempfile.TemporaryDirectory() as base:
+            cfg = os.path.join(base, 'config "quoted"')
+            state = os.path.join(base, 'state "quoted"')
+            marketplace = os.path.join(base, "marketplace")
+            os.makedirs(os.path.join(marketplace, "ctrlx", "skills"))
+            sc = Sidecar({"XDG_CONFIG_HOME": cfg, "CTRLX_PLUGIN_ROOT": ROOT, "CTRLX_INGRESS_SOCK": "/tmp/ingress.sock"})
+            try:
+                sc.request("initialize", dict(stateDir=state, marketplaceSource=marketplace))
+                self.assertIn("result", sc.request("install"))
+                dest = os.path.join(cfg, "opencode", "plugin", "ctrlx.js")
+                with open(dest) as f:
+                    content = f.read()
+                self.assertIn(json.dumps(os.path.join(state, "workflows")), content)
+                self.assertIn(json.dumps(os.path.join(marketplace, "ctrlx", "skills")), content)
+                with open(dest, "w") as f:
+                    f.write("// Foreign plugin")
+                self.assertIn("error", sc.request("install"))
+            finally:
+                sc.close()
+
+
+class WorkflowEventsTests(unittest.TestCase):
+    def setUp(self):
+        self.sc = Sidecar()
+        self.sc.request("initialize", {})
+        self.context = dict(CTX, CTRLX_INGRESS_ACK="1", CTRLX_WORKFLOW_VERSION="1")
+        self.props = dict(sessionID="ses_native", nativeTurnID="msg_native", transcriptPath="/private/workflow/session.jsonl", text="Exact task")
+
+    def tearDown(self):
+        self.sc.close()
+
+    def test_start_confirms_bridge_without_inventing_a_conversation(self):
+        started = self.sc.translate(dict(type="ctrlx.lifecycle.started", properties={}), self.context)
+        self.assertEqual(started["sessionID"], PANE)
+        self.assertEqual(started["workflowBridgeVersion"], 1)
+        self.assertNotIn("workflow", started)
+
+    def test_durable_receipts_and_outcomes_use_native_ids_and_full_text(self):
+        received = self.sc.translate(dict(type="ctrlx.workflow.submitted", properties=self.props), self.context)
+        self.assertEqual(received["workflow"]["kind"], "submitted")
+        self.assertEqual(received["workflowBridgeVersion"], 1)
+        self.assertTrue(received["conversationStarted"])
+        answer = "Full native answer. " * 100
+        done = self.sc.translate(dict(type="ctrlx.workflow.completed", properties=dict(self.props, status="succeeded", text=answer)), self.context)
+        self.assertEqual(done["workflow"]["kind"], "stopCandidate")
+        self.assertEqual(done["workflow"]["text"], answer)
+        failed = self.sc.translate(dict(type="ctrlx.workflow.completed", properties=dict(self.props, status="failed", text="API failed")), self.context)
+        self.assertEqual(failed["workflow"]["kind"], "failed")
+
+    def test_raw_idle_error_and_malformed_proof_cannot_finish_enhanced_turns(self):
+        for kind in ("session.idle", "session.error"):
+            self.assertIsNone(self.sc.translate(dict(type=kind, properties=self.props), self.context))
+        self.assertIsNone(self.sc.translate(dict(type="session.status", properties=dict(self.props, status=dict(type="idle"))), self.context))
+        for values in (dict(nativeTurnID="not-native"), dict(transcriptPath="relative.jsonl"), dict(sessionID="not-native"), dict(status="unknown")):
+            self.assertIsNone(self.sc.translate(dict(type="ctrlx.workflow.completed", properties={**self.props, "status": "succeeded", **values}), self.context))
 
 
 class ProjectDiscoveryTests(unittest.TestCase):

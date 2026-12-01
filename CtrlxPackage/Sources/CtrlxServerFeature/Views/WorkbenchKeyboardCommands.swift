@@ -1,3 +1,4 @@
+import CtrlxCommon
 import SwiftUI
 
 /// Standard menu routing keeps shortcuts in the active workbench scene.
@@ -12,45 +13,45 @@ public struct WorkbenchKeyboardCommands: Commands {
     public var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Session") { actions?.newLocalSession?() }
-                .keyboardShortcut("n", modifiers: .command)
+                .macKeyboardShortcut(.newSession, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newLocalSession == nil)
             Button("New Terminal") { actions?.newTerminal?() }
-                .keyboardShortcut("t", modifiers: .command)
+                .macKeyboardShortcut(.newTerminal, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newTerminal == nil)
                 .help("Open a terminal below the focused pane (1:5)")
             Button("Fork in Place") { actions?.fork?() }
-                .keyboardShortcut("f", modifiers: .command)
+                .macKeyboardShortcut(.fork, settings: settings.keyboardShortcuts)
                 .disabled(actions?.fork == nil)
                 .help("Fork beside the source terminal with the same configuration")
             Divider()
             Button("New Agent Note") { actions?.newAgentNote?() }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .macKeyboardShortcut(.newAgentNote, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newAgentNote == nil)
             Button("Show Agent Notes") { actions?.showAgentNotes?() }
-                .keyboardShortcut("n", modifiers: [.command, .option])
+                .macKeyboardShortcut(.showAgentNotes, settings: settings.keyboardShortcuts)
                 .disabled(actions?.showAgentNotes == nil)
         }
         CommandGroup(before: .windowList) {
             Button("Switch Session…") { actions?.switchSession?() }
-                .keyboardShortcut("p", modifiers: .command)
+                .macKeyboardShortcut(.switchSession, settings: settings.keyboardShortcuts)
                 .disabled(actions?.switchSession == nil)
             Button("Previous Session") { actions?.selectPreviousSession?() }
-                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                .macKeyboardShortcut(.previousSession, settings: settings.keyboardShortcuts)
                 .disabled(actions?.selectPreviousSession == nil)
             Button("Next Session") { actions?.selectNextSession?() }
-                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                .macKeyboardShortcut(.nextSession, settings: settings.keyboardShortcuts)
                 .disabled(actions?.selectNextSession == nil)
             Divider()
             Button("Previous Tab") { actions?.selectPreviousTab() }
-                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                .macKeyboardShortcut(.previousTab, settings: settings.keyboardShortcuts)
                 .disabled(actions?.canSelectAdjacentTab != true)
             Button("Next Tab") { actions?.selectNextTab() }
-                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                .macKeyboardShortcut(.nextTab, settings: settings.keyboardShortcuts)
                 .disabled(actions?.canSelectAdjacentTab != true)
             Menu("Select Tab") {
                 ForEach(0..<9, id: \.self) { index in
                     Button("Tab \(index + 1)") { actions?.selectTabAtIndex(index) }
-                        .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                        .macKeyboardShortcut(MacShortcutAction.tabActions[index], settings: settings.keyboardShortcuts)
                         .disabled(index >= (actions?.tabCount ?? 0))
                 }
             }
@@ -59,27 +60,27 @@ public struct WorkbenchKeyboardCommands: Commands {
         }
         CommandGroup(after: .textEditing) {
             Button("Find in Files…") { actions?.openContentSearch() }
-                .keyboardShortcut("f", modifiers: [.command, .option])
+                .macKeyboardShortcut(.findInFiles, settings: settings.keyboardShortcuts)
                 .disabled(actions == nil)
             Button("Start / Stop Voice Input") { actions?.toggleVoiceInput?() }
-                .keyboardShortcut("m", modifiers: [.command, .option])
+                .macKeyboardShortcut(.voiceInput, settings: settings.keyboardShortcuts)
                 .disabled(actions?.toggleVoiceInput == nil)
         }
         CommandGroup(replacing: .toolbar) {
             Button("Increase Font Size") { settings.increaseFontSize() }
-                .keyboardShortcut("+", modifiers: .command)
+                .macKeyboardShortcut(.increaseFont, settings: settings.keyboardShortcuts)
             Button("Decrease Font Size") { settings.decreaseFontSize() }
-                .keyboardShortcut("-", modifiers: .command)
+                .macKeyboardShortcut(.decreaseFont, settings: settings.keyboardShortcuts)
             Button("Reset Font Size") { settings.resetFontSize() }
-                .keyboardShortcut("0", modifiers: .command)
+                .macKeyboardShortcut(.resetFont, settings: settings.keyboardShortcuts)
             Divider()
             Button("Refresh Sessions") {
                 NotificationCenter.default.post(name: .refreshPaneList, object: nil)
             }
-            .keyboardShortcut("r", modifiers: .command)
+            .macKeyboardShortcut(.refresh, settings: settings.keyboardShortcuts)
             Divider()
             Toggle("Show Status Bar", isOn: Bindable(settings).showStatusBar)
-                .keyboardShortcut("s", modifiers: [.command, .option])
+                .macKeyboardShortcut(.showStatusBar, settings: settings.keyboardShortcuts)
         }
     }
 }

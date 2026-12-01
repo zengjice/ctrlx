@@ -494,7 +494,7 @@ struct TmuxPaneMirrorApp: App {
 
             CommandGroup(replacing: .saveItem) {}
             CommandGroup(after: .newItem) {
-                CloseTabMenuItem()
+                CloseTabMenuItem(shortcuts: coordinator.settings.keyboardShortcuts)
             }
 
             // Edit menu - Copy as Rich Text / Copy with Control Sequences
@@ -713,6 +713,7 @@ private let longPlainTextContent: String = {
 /// `performClose:` to the key window — restoring the standard macOS Cmd-W
 /// behaviour on those windows.
 private struct CloseTabMenuItem: View {
+    let shortcuts: MacKeyboardShortcuts
     @FocusedValue(\.closeCurrentTabAction) private var closeCurrentTabAction
 
     var body: some View {
@@ -723,7 +724,7 @@ private struct CloseTabMenuItem: View {
                 NSApp.sendAction(#selector(NSWindow.performClose(_:)), to: nil, from: nil)
             }
         }
-        .keyboardShortcut("w", modifiers: .command)
+        .macKeyboardShortcut(.closeTab, settings: shortcuts)
     }
 }
 

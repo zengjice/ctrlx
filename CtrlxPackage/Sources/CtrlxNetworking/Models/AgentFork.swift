@@ -13,6 +13,13 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
         pluginID != "antigravity"
     }
 
+    public static func isValidSessionID(_ id: String, pluginID: String) -> Bool {
+        if pluginID == "opencode" {
+            return id.wholeMatch(of: /ses_[A-Za-z0-9]{1,128}/) != nil
+        }
+        return UUID(uuidString: id) != nil
+    }
+
     public var id: String {
         paneID
     }
@@ -21,14 +28,14 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
         if panes.contains(where: { AgentForkSource(pane: $0)?.supportsFork == true }) {
             return nil
         }
-        let supported = panes.filter { ["codex", "claude-code", "traex", "pi"].contains($0.agentSession?.pluginID ?? "") }
+        let supported = panes.filter { ["codex", "claude-code", "traex", "pi", "opencode"].contains($0.agentSession?.pluginID ?? "") }
         guard !supported.isEmpty else {
             if panes.contains(where: { $0.agentSession?.pluginID == "antigravity" }) {
                 return "Use /fork in the Antigravity CLI terminal. Automatic Fork is not available for this Agent."
             }
             return "Fork requires a recognized Agent with native session support."
         }
-        if supported.allSatisfy({ $0.claudeSessionID.flatMap(UUID.init(uuidString:)) == nil }) {
+        if supported.allSatisfy({ pane in !isValidSessionID(pane.claudeSessionID ?? "", pluginID: pane.agentSession?.pluginID ?? "") }) {
             return "The conversation ID is not verified yet. Wait for Agent activity to restore it."
         }
         return "The source Agent's working directory is unavailable."
@@ -37,8 +44,8 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
     public init?(pane: PaneState) {
         guard
             let agent = pane.agentSession,
-            ["codex", "claude-code", "traex", "pi", "antigravity"].contains(agent.pluginID),
-            let sessionID = pane.claudeSessionID, UUID(uuidString: sessionID) != nil,
+            ["codex", "claude-code", "traex", "pi", "antigravity", "opencode"].contains(agent.pluginID),
+            let sessionID = pane.claudeSessionID, Self.isValidSessionID(sessionID, pluginID: agent.pluginID),
             let directory = pane.currentPath, directory.hasPrefix("/"),
             !directory.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { return nil }

@@ -20,7 +20,7 @@ struct AgentSessionIdentity: Codable, Sendable, Equatable {
         return source.paneID == pane.paneId && sameLocation
             && source.pluginID == detected.pluginID
             && detected.processIDs == [processID]
-            && UUID(uuidString: source.sessionID) != nil
+            && AgentForkSource.isValidSessionID(source.sessionID, pluginID: source.pluginID)
             && runtimeID == self.runtimeID
     }
 

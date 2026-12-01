@@ -53,6 +53,7 @@ extension PreferencesService {
 public enum SettingsTab: String, Sendable {
     case general
     case appearance
+    case keyboardShortcuts
     case browser
     case cache
     case relay
@@ -183,6 +184,7 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
 @Observable
 @MainActor
 final public class AppSettings {
+    public let keyboardShortcuts = MacKeyboardShortcuts()
     /// Device-local library shared by all panes scenes, including remote viewers.
     let quickPhrases = QuickPhraseStore()
     let voiceCorrection = VoiceCorrectionSettings()
