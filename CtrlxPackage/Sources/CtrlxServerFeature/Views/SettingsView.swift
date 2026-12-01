@@ -86,16 +86,20 @@ public struct SettingsView: View {
                 .environment(\.settingsSearchSection, request?.item.section)
                 .environment(\.settingsSearchRequestID, request?.id)
                 .task(id: request?.id) {
-                    guard let section = request?.item.section else { return }
+                    guard let item = request?.item else { return }
                     // Let the tab mount and any matching disclosure expand before scrolling.
                     await Task.yield()
-                    proxy.scrollTo(section, anchor: .top)
+                    if let shortcut = item.shortcut {
+                        proxy.scrollTo(shortcut.rawValue, anchor: .center)
+                    } else if let section = item.section {
+                        proxy.scrollTo(section, anchor: .top)
+                    }
                 }
         }
     }
 
     private static let tabs: [SettingsTab] = [
-        .general, .appearance, .browser, .cache, .sidebarLayout, .editors,
+        .general, .appearance, .keyboardShortcuts, .browser, .cache, .sidebarLayout, .editors,
         .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .about,
     ]
 
@@ -103,6 +107,7 @@ public struct SettingsView: View {
         switch settings.selectedSettingsTab {
         case .general: GeneralSettingsView(drafts: drafts)
         case .appearance: AppearanceSettingsView()
+        case .keyboardShortcuts: KeyboardShortcutsSettingsView()
         case .browser: BrowserSettingsView()
         case .cache: CacheSettingsView()
         case .sidebarLayout: SidebarLayoutSettingsView()
@@ -128,7 +133,6 @@ public struct SettingsView: View {
 /// General settings tab
 struct GeneralSettingsView: View {
     @Environment(AppSettings.self) private var settings
-    @Environment(AppCoordinator.self) private var coordinator
 
     @Bindable var drafts: SettingsDrafts
 
@@ -143,8 +147,11 @@ struct GeneralSettingsView: View {
             FullDiskAccessSettingsSection()
                 .settingsAnchor(.diskAccess)
 
-            OrbieShortcutSettingsSection()
-                .settingsAnchor(.orbie)
+            Section("Keyboard") {
+                Button("Keyboard Shortcuts…") { settings.selectedSettingsTab = .keyboardShortcuts }
+                Text("View and customize workbench, browser and Orbie shortcuts.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             Section("Terminal") {
                 Picker("Terminal App", selection: $settings.terminalApp) {

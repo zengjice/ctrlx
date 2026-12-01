@@ -7,7 +7,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
     private(set) var window: NSPanel?
     private var closeRequest: ((Bool) -> Bool)?
 
-    func show(scope: AgentNoteScope, title: String, store: AgentNotesStore, newNote: Bool, isAvailable: @escaping @MainActor () -> Bool) {
+    func show(scope: AgentNoteScope, title: String, store: AgentNotesStore, newNote: Bool, shortcuts: MacKeyboardShortcuts? = nil, isAvailable: @escaping @MainActor () -> Bool) {
         if let old = window {
             if closeRequest?(false) == false, window === old {
                 return
@@ -36,7 +36,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
                 self.closeRequest = handler
             },
             close: { [weak self, weak panel] in self?.close(panel) }
-        ))
+        ).environment(\.macKeyboardShortcuts, shortcuts))
         let visible = parent.screen?.visibleFrame ?? parent.frame
         panel.setFrameOrigin(.init(
             x: min(max(parent.frame.midX - panel.frame.width / 2, visible.minX + 12), visible.maxX - panel.frame.width - 12),

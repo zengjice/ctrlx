@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import CtrlxCommon
 import CtrlxNetworking
 import Dependencies
 import DependenciesMacros
@@ -17,6 +18,14 @@ struct OrbieShortcut: Equatable, Sendable {
     var label: String {
         [(UInt32(controlKey), "⌃"), (UInt32(optionKey), "⌥"), (UInt32(shiftKey), "⇧"), (UInt32(cmdKey), "⌘")]
             .filter { modifiers & $0.0 != 0 }.map(\.1).joined() + keyLabel
+    }
+
+    var keyBinding: MacKeyBinding {
+        var flags: NSEvent.ModifierFlags = []
+        for (carbon, flag) in [(controlKey, NSEvent.ModifierFlags.control), (optionKey, .option), (shiftKey, .shift), (cmdKey, .command)] where modifiers & UInt32(carbon) != 0 {
+            flags.insert(flag)
+        }
+        return MacKeyBinding(keyLabel == "Space" ? " " : keyLabel, modifiers: flags)
     }
 
     init(keyCode: UInt32, modifiers: UInt32, keyLabel: String) {

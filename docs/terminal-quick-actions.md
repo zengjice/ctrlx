@@ -86,7 +86,15 @@ own editing menu. A disconnected or replaced source cannot run stale menu action
 
 ## Mac keyboard shortcuts
 
-The File, Edit, View and Window menus show the fixed shortcuts. New-session,
+**Settings → Keyboard Shortcuts** lists the application shortcuts in one place.
+Click a binding to record a replacement, clear it to disable it, or restore its
+default. Changes are device-local, persist across relaunch, and apply immediately
+to menus, Host/Viewer browsers and detached workspaces. Application bindings require
+Command. Conflicting CtrlX bindings and standard macOS editing/window shortcuts
+are rejected without replacing the old binding. Orbie's existing optional global
+shortcut is configured on this page and retains its previous saved value.
+
+The File, Edit, View and Window menus show the current shortcuts. New-session,
 new-terminal, session-search and voice buttons also show them in their help text.
 Commands target the active workbench
 window. Tab navigation, new terminals and close-tab follow the last focused side
@@ -95,7 +103,7 @@ New terminal tabs use the selected Files directory on the focused side, then the
 source terminal's current directory. Local workspaces fall back to the retained
 Git directory, then the home directory, without taking the other side's Files path.
 
-| Shortcut | Action |
+| Default shortcut | Action |
 |---|---|
 | Command-N | Open the local New Session picker |
 | Command-T | Create a shell below the focused terminal pane in the same tab; bottom : top starts at 1:5 |
@@ -122,7 +130,8 @@ bound. Extended actions use the same Command-Option modifiers as navigation.
 Command-T inherits the focused terminal's directory and focuses the new bottom
 pane. It requires a visible terminal; remote Hosts must advertise split sizing.
 Rich-text and control-sequence copy remain menu actions without default shortcuts.
-Shortcuts are fixed; Settings does not provide a shortcut editor.
+The standard macOS copy/paste, Settings, Quit and window-management shortcuts,
+plus Return/Escape inside dialogs, retain their normal behavior.
 
 ### Mac Agent notes
 
@@ -206,6 +215,9 @@ pane with no local selection, it forwards Command-C unchanged as CSI-u so Codex
 can copy its own composer/transcript selection through the existing clipboard
 path. This applies to local and remote Mac terminals, only in the focused pane;
 it never substitutes Control-C or forwards copy to an ordinary shell.
+Terminal copy/paste handles plain Command-C and Command-V. Combinations with
+additional Control, Option or Shift modifiers continue to application shortcuts,
+including custom bindings such as Command-Option-V.
 
 ## Status bar
 

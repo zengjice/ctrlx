@@ -117,4 +117,39 @@ struct OrbieHotkeyTests {
         #expect(visible.contains(frame))
         #expect(frame.midX == visible.midX && frame.midY == visible.midY)
     }
+
+    @Test("Existing global binding is retained and suspended while recording any application shortcut")
+    func recordingSuspendsGlobalBinding() async {
+        let preferences = PreferencesService.inMemory()
+        let shortcut = OrbieShortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey), keyLabel: "K")
+        preferences.setString(shortcut.rawValue, AppSettings.Keys.orbieShortcut.rawValue)
+        let backend = Backend()
+        await withDependencies {
+            $0[PreferencesService.self] = preferences
+            $0[OrbieHotkeyClient.self] = .init(register: { value, action in
+                backend.installed.append(value)
+                backend.action = action
+                return OrbieHotkeyRegistration { backend.cancelled += 1 }
+            })
+        } operation: {
+            let settings = AppSettings()
+            #expect(settings.orbieShortcutRaw == shortcut.rawValue)
+            let controller = OrbiePanelController(settings: settings, enabled: { true })
+            var presented = 0
+            controller.start { presented += 1 }
+            settings.keyboardShortcuts.isRecording = true
+            backend.action?()
+            #expect(presented == 0)
+            for _ in 0..<100 {
+                await Task.yield()
+            }
+            #expect(backend.cancelled == 1)
+            settings.keyboardShortcuts.isRecording = false
+            for _ in 0..<100 {
+                await Task.yield()
+            }
+            #expect(backend.installed == [shortcut, shortcut])
+            controller.stop()
+        }
+    }
 }

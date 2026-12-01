@@ -1553,7 +1553,8 @@
             // wrong tmux target. Only act when this pane actually has focus.
             guard window?.firstResponder === terminalView else { return false }
 
-            guard event.modifierFlags.contains(.command) else {
+            // Modified combinations belong to configurable application shortcuts.
+            guard event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else {
                 return false
             }
 
@@ -1590,7 +1591,6 @@
                 }
                 if
                     scrollingAgentID == "codex",
-                    event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                     let onRawInput {
                     // CSI-u preserves Command (Super); TmuxKey conversion would
                     // lose that modifier. Never substitute interrupting Ctrl+C.

@@ -83,6 +83,29 @@ struct BrowserKeyboardUITests {
         #expect(Set(anchors(in: root).map(ObjectIdentifier.init)) == Set(mounted.map(ObjectIdentifier.init)))
     }
 
+    @Test("Mounted browser interceptors inherit custom bindings and release the old keys without remounting")
+    func customBindings() async throws {
+        let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+        var invoked: [BrowserKeyboardShortcut] = []
+        let window = mount(Text("Browser").browserKeyboardShortcuts(isEnabled: true) { invoked.append($0) }
+            .environment(\.macKeyboardShortcuts, shortcuts))
+        defer { window.close() }
+        let root = try #require(window.contentView)
+        try await wait { self.anchors(in: root).count == 1 }
+        let anchor = try #require(anchors(in: root).first)
+        #expect(anchor.settings === shortcuts)
+        #expect(try anchor.handle(event("r", in: window)) == nil)
+        try shortcuts.set(MacKeyBinding("y", modifiers: [.command, .option]), for: .refresh)
+        let old = try event("r", in: window)
+        #expect(anchor.handle(old) === old)
+        let changed = try event("y", in: window, modifiers: [.command, .option])
+        #expect(anchor.handle(changed) == nil)
+        #expect(invoked == [.reload, .reload])
+        try shortcuts.set(nil, for: .refresh)
+        #expect(anchor.handle(changed) === changed)
+        #expect(anchors(in: root).first === anchor)
+    }
+
     private func mount(_ view: some View) -> Window {
         _ = NSApplication.shared
         let window = Window(contentRect: .init(x: -10_000, y: -10_000, width: 1_200, height: 700), styleMask: .titled, backing: .buffered, defer: false)
@@ -98,8 +121,8 @@ struct BrowserKeyboardUITests {
         (view as? BrowserKeyboardShortcutView).map { [$0] } ?? view.subviews.flatMap { anchors(in: $0) }
     }
 
-    private func event(_ key: String, in window: NSWindow) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 15))
+    private func event(_ key: String, in window: NSWindow, modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 15))
     }
 
     private func wait(_ message: String = "Browser UI did not settle", _ condition: () -> Bool) async throws {

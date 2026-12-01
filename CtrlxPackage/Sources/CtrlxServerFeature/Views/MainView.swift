@@ -1061,6 +1061,7 @@ public struct MainView: View {
 
     public var body: some View {
         paneLifecycle
+            .environment(\.macKeyboardShortcuts, settings.keyboardShortcuts)
             .modifier(RemoteSessionStructureModifier(
                 structure: RemoteSessionStructure(panes: coordinator.remoteSessionStore?.paneStates ?? [:], scopes: coordinator.remoteSessionStore?.workspaceCatalogsByHost.mapValues(\.scope) ?? [:]),
                 browserCatalogs: remoteBrowserCatalogs,
@@ -2849,7 +2850,7 @@ public struct MainView: View {
         ToolbarItem(id: "ctrlx.toolbar.agent-notes", placement: .automatic) {
             Button { showAgentNotes(newNote: false) } label: { Label("Notes", symbol: .noteText) }
                 .disabled(agentNoteTarget == nil)
-                .help("Agent Notes (⌘⌥N) · New Note (⌘⇧N)")
+                .help(settings.keyboardShortcuts.help("Agent Notes", for: .showAgentNotes) + " · " + settings.keyboardShortcuts.help("New Note", for: .newAgentNote))
                 .accessibilityIdentifier("agent-notes-open")
                 .contextMenu {
                     Button("New Note") { showAgentNotes(newNote: true) }.disabled(agentNoteTarget == nil)
@@ -2877,7 +2878,7 @@ public struct MainView: View {
                 Button { showingSessionSwitcher = true } label: {
                     Label("Switch Session", symbol: .magnifyingglass)
                 }
-                .help("Switch Session (⌘P)")
+                .help(settings.keyboardShortcuts.help("Switch Session", for: .switchSession))
                 .accessibilityIdentifier("session-switcher-button")
             }
         }
@@ -3002,7 +3003,7 @@ public struct MainView: View {
             }
             .accessibilityLabel("Refresh session list")
             .help("Refresh session list")
-            .keyboardShortcut("r", modifiers: .command)
+            .macKeyboardShortcut(.refresh, settings: settings.keyboardShortcuts)
             .disabled(tmuxService.isRefreshing)
         }
     }
@@ -3763,7 +3764,7 @@ public struct MainView: View {
         guard let target = agentNoteTarget else { return }
         let scope = target.scope
         agentNotesPanel.show(
-            scope: scope, title: target.title, store: coordinator.agentNotes, newNote: newNote,
+            scope: scope, title: target.title, store: coordinator.agentNotes, newNote: newNote, shortcuts: settings.keyboardShortcuts,
             isAvailable: coordinator.agentNotes.availability(for: scope)
         )
     }

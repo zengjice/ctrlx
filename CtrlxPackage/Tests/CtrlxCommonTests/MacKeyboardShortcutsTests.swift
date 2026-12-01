@@ -1,0 +1,85 @@
+#if os(macOS)
+    import AppKit
+    import Testing
+    @testable import CtrlxCommon
+
+    @MainActor
+    struct MacKeyboardShortcutsTests {
+        @Test("Defaults retain existing commands and have no duplicate assignments")
+        func defaults() {
+            let settings = MacKeyboardShortcuts(preferences: .inMemory())
+            let bindings = MacShortcutAction.allCases.compactMap { settings.binding(for: $0) }
+            #expect(bindings.count == MacShortcutAction.allCases.count)
+            for action in MacShortcutAction.allCases {
+                #expect(settings.conflict(for: action.defaultBinding, excluding: action) == nil)
+                #expect(action.defaultBinding.shortcut != nil)
+            }
+            #expect(settings.binding(for: .newTerminal) == MacKeyBinding("t"))
+            #expect(settings.binding(for: .fork) == MacKeyBinding("f"))
+            #expect(MacShortcutAction.tabActions.count == 9)
+        }
+
+        @Test("Custom bindings, disabled actions and resets survive reloading preferences")
+        func persistence() throws {
+            let preferences = PreferencesService.inMemory()
+            let settings = MacKeyboardShortcuts(preferences: preferences)
+            let custom = MacKeyBinding("y", modifiers: [.command, .option])
+            try settings.set(custom, for: .newTerminal)
+            try settings.set(nil, for: .fork)
+            let loaded = MacKeyboardShortcuts(preferences: preferences)
+            #expect(loaded.binding(for: .newTerminal) == custom)
+            #expect(loaded.binding(for: .fork) == nil)
+            #expect(loaded.isCustomized(.fork))
+            try loaded.set(MacShortcutAction.newTerminal.defaultBinding, for: .newTerminal)
+            #expect(!loaded.isCustomized(.newTerminal))
+            try loaded.resetAll()
+            let reset = MacKeyboardShortcuts(preferences: preferences)
+            #expect(reset.binding(for: .fork) == MacShortcutAction.fork.defaultBinding)
+            #expect(!reset.isCustomized(.fork))
+        }
+
+        @Test("Conflicts and standard editing shortcuts are rejected without replacing the old value")
+        func conflicts() throws {
+            let settings = MacKeyboardShortcuts(preferences: .inMemory())
+            for binding in [MacKeyBinding("f"), MacKeyBinding("c"), MacKeyBinding("k", modifiers: .control)] {
+                #expect(throws: ShortcutError.self) { try settings.set(binding, for: .newTerminal) }
+                #expect(settings.binding(for: .newTerminal) == MacShortcutAction.newTerminal.defaultBinding)
+            }
+            try settings.set(nil, for: .newTerminal)
+            try settings.set(MacKeyBinding("t"), for: .fork)
+            #expect(settings.binding(for: .fork) == MacKeyBinding("t"))
+            #expect(throws: ShortcutError.self) { try settings.set(MacShortcutAction.newTerminal.defaultBinding, for: .newTerminal) }
+            #expect(settings.binding(for: .newTerminal) == nil)
+        }
+
+        @Test("Shifted symbols use one canonical combination for menus, capture and conflict checks")
+        func shiftedSymbols() throws {
+            let plus = try event("+", modifiers: [.command, .shift])
+            #expect(MacKeyBinding.capture(plus) == MacShortcutAction.increaseFont.defaultBinding)
+            let settings = MacKeyboardShortcuts(preferences: .inMemory())
+            #expect(try settings.conflict(for: #require(MacKeyBinding.capture(plus))) != nil)
+            #expect(MacKeyBinding("+", modifiers: [.command, .shift]).label == "⌘+")
+            #expect(MacKeyBinding("n", modifiers: [.command, .shift]).label == "⇧⌘N")
+        }
+
+        @Test("Browser matching updates immediately and stops recognizing removed or cleared bindings")
+        func browserBindingChanges() throws {
+            let settings = MacKeyboardShortcuts(preferences: .inMemory())
+            let original = try event("l")
+            let replacement = try event("y", modifiers: [.command, .option])
+            #expect(BrowserKeyboardShortcut.matching(original, settings: settings) == .focusAddress)
+            try settings.set(MacKeyBinding("y", modifiers: [.command, .option]), for: .browserAddress)
+            #expect(BrowserKeyboardShortcut.matching(original, settings: settings) == nil)
+            #expect(BrowserKeyboardShortcut.matching(replacement, settings: settings) == .focusAddress)
+            settings.isRecording = true
+            #expect(BrowserKeyboardShortcut.matching(replacement, settings: settings) == nil)
+            settings.isRecording = false
+            try settings.set(nil, for: .browserAddress)
+            #expect(BrowserKeyboardShortcut.matching(replacement, settings: settings) == nil)
+        }
+
+        private func event(_ key: String, modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 16))
+        }
+    }
+#endif

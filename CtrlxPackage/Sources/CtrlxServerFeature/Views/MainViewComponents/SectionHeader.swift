@@ -52,7 +52,7 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
                 .disabled(isNewSessionDisabled)
                 .accessibilityLabel("Create new session")
                 .accessibilityIdentifier(newSessionButtonIdentifier ?? "")
-                .help(newSessionButtonIdentifier == "new-session-local" ? "Create new session (⌘N)" : "Create new session")
+                .macShortcutHelp("Create new session", action: newSessionButtonIdentifier == "new-session-local" ? .newSession : nil)
                 .popover(isPresented: $showingPopover) {
                     popover
                 }

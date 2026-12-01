@@ -2,22 +2,31 @@
     import AppKit
     import SwiftUI
 
-    public enum BrowserKeyboardShortcut: Equatable, Sendable {
+    public enum BrowserKeyboardShortcut: CaseIterable, Equatable, Sendable {
         case reload
         case focusAddress
         case back
         case forward
 
-        static func matching(_ event: NSEvent) -> Self? {
-            guard
-                event.type == .keyDown,
-                event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return nil }
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "r": return .reload
-            case "l": return .focusAddress
-            case "[": return .back
-            case "]": return .forward
-            default: return nil
+        private var action: MacShortcutAction {
+            switch self {
+            case .reload: .refresh
+            case .focusAddress: .browserAddress
+            case .back: .browserBack
+            case .forward: .browserForward
+            }
+        }
+
+        @MainActor
+        static func matching(_ event: NSEvent, settings: MacKeyboardShortcuts? = nil) -> Self? {
+            guard settings?.isRecording != true else { return nil }
+            return allCases.first { shortcut in
+                let binding = if let settings {
+                    settings.binding(for: shortcut.action)
+                } else {
+                    shortcut.action.defaultBinding
+                }
+                return binding?.matches(event) == true
             }
         }
     }
@@ -43,15 +52,17 @@
         let isEnabled: Bool
         let perform: @MainActor (BrowserKeyboardShortcut) -> Void
         @Environment(\.browserKeyboardActive) private var isActive
+        @Environment(\.macKeyboardShortcuts) private var settings
 
         func body(content: Content) -> some View {
-            content.background(BrowserKeyboardAnchor(isActive: isActive, isEnabled: isEnabled, perform: perform))
+            content.background(BrowserKeyboardAnchor(isActive: isActive, isEnabled: isEnabled, settings: settings, perform: perform))
         }
     }
 
     private struct BrowserKeyboardAnchor: NSViewRepresentable {
         let isActive: Bool
         let isEnabled: Bool
+        let settings: MacKeyboardShortcuts?
         let perform: @MainActor (BrowserKeyboardShortcut) -> Void
 
         func makeNSView(context: Context) -> BrowserKeyboardShortcutView {
@@ -61,6 +72,7 @@
         func updateNSView(_ view: BrowserKeyboardShortcutView, context: Context) {
             view.isActive = isActive
             view.isEnabled = isEnabled
+            view.settings = settings
             view.perform = perform
         }
 
@@ -75,6 +87,7 @@
     final class BrowserKeyboardShortcutView: NSView {
         var isActive = true
         var isEnabled = true
+        var settings: MacKeyboardShortcuts?
         var perform: @MainActor (BrowserKeyboardShortcut) -> Void = { _ in }
         private var monitor: Any?
 
@@ -96,7 +109,7 @@
             guard
                 let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil,
                 !isHiddenOrHasHiddenAncestor, isActive,
-                let shortcut = BrowserKeyboardShortcut.matching(event) else { return event }
+                let shortcut = BrowserKeyboardShortcut.matching(event, settings: settings) else { return event }
             if isEnabled {
                 perform(shortcut)
                 if shortcut == .focusAddress, let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {

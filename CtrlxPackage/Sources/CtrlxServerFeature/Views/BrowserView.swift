@@ -435,7 +435,7 @@ struct BrowserTabContentView: View {
             }
             .buttonStyle(.borderless)
             .disabled(!state.canGoBack)
-            .help("Back (⌘[)")
+            .macShortcutHelp("Back", action: .browserBack)
             .accessibilityLabel("Back")
 
             Button {
@@ -445,7 +445,7 @@ struct BrowserTabContentView: View {
             }
             .buttonStyle(.borderless)
             .disabled(!state.canGoForward)
-            .help("Forward (⌘])")
+            .macShortcutHelp("Forward", action: .browserForward)
             .accessibilityLabel("Forward")
 
             Button {
@@ -464,7 +464,7 @@ struct BrowserTabContentView: View {
                 }
             }
             .buttonStyle(.borderless)
-            .help(state.isLoading ? "Stop" : "Reload (⌘R)")
+            .macShortcutHelp(state.isLoading ? "Stop" : "Reload", action: state.isLoading ? nil : .refresh)
             .accessibilityLabel(state.isLoading ? "Stop" : "Reload")
 
             Button {

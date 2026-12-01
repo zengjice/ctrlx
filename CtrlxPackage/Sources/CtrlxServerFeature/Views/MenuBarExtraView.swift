@@ -130,7 +130,7 @@ public struct MenuBarExtraView: View {
         } label: {
             Label("Show Sessions", symbol: .terminal)
         }
-        .keyboardShortcut("p", modifiers: [.command, .option])
+        .macKeyboardShortcut(.showSessions, settings: settings.keyboardShortcuts)
 
         Button {
             NSApp.setActivationPolicy(.regular)

@@ -442,6 +442,113 @@
             }
         }
 
+        @MainActor
+        final private class ShortcutTarget: NSObject {
+            var calls = 0
+            @objc
+            func invoke(_ sender: Any?) {
+                calls += 1
+            }
+        }
+
+        @Test("Modified copy/paste keys reach the configured menu action with a focused terminal", arguments: ["copy", "text", "image"], [false, true])
+        func configuredShortcutsWithTerminalFocus(payload: String, remote: Bool) throws {
+            let image = ClipboardImage(data: Data([1, 2, 3]), format: .png)
+            var clipboard = ClipboardClient.previewValue
+            if payload == "image" {
+                clipboard.getString = { nil }
+            }
+            clipboard.getImage = { image }
+            try withDependencies { $0[ClipboardClient.self] = clipboard } operation: {
+                for extra in [NSEvent.ModifierFlags.option, .control, .shift] {
+                    let (window, panes) = makeTerminalWindow(key: true)
+                    defer { withExtendedLifetime(window) { } }
+                    let view = panes[1]
+                    try drag(in: view)
+                    view.focusTerminal()
+                    view.scrollingAgentID = "codex"
+                    clipboard.setString("clipboard marker")
+                    var input: [TmuxKey] = []
+                    var raw: [Data] = []
+                    var images: [ClipboardImage] = []
+                    view.onInput = { input += $0 }
+                    view.onRawInput = { raw.append($0) }
+                    if remote {
+                        view.onImagePaste = { images.append($0)
+                            return true
+                        }
+                    }
+
+                    let key = payload == "copy" ? "c" : "v"
+                    let binding = MacKeyBinding(key, modifiers: [.command, extra])
+                    let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+                    try shortcuts.set(binding, for: .newTerminal)
+                    let configured = try #require(shortcuts.binding(for: .newTerminal))
+                    let target = ShortcutTarget()
+                    let menu = NSMenu()
+                    menu.autoenablesItems = false
+                    let menuKey = configured.flags.contains(.shift) ? configured.key.uppercased() : configured.key
+                    let item = NSMenuItem(title: "New Terminal", action: #selector(ShortcutTarget.invoke(_:)), keyEquivalent: menuKey)
+                    item.keyEquivalentModifierMask = configured.flags
+                    item.target = target
+                    menu.addItem(item)
+                    let characters = extra == .shift ? key.uppercased() : key
+                    let event = try #require(NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: binding.flags, timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: characters,
+                        charactersIgnoringModifiers: characters, isARepeat: false, keyCode: key == "c" ? 8 : 9
+                    ))
+                    // AppKit offers key equivalents to the focused window before its menu.
+                    let handled = window.performKeyEquivalent(with: event) || menu.performKeyEquivalent(with: event)
+                    #expect(handled, "Menu must handle \(binding.label)")
+                    #expect(target.calls == 1, "Expected one action for \(binding.label)")
+                    #expect(input.isEmpty && raw.isEmpty && images.isEmpty)
+                    #expect(view.getSelectedTextTrimmed() == "pha br")
+                    if payload != "image" {
+                        #expect(clipboard.getString() == "clipboard marker")
+                    }
+                }
+            }
+        }
+
+        @Test("Plain Command-V retains text paste, local image paste and Viewer image forwarding", arguments: [false, true], [false, true])
+        func ordinaryPaste(imagePayload: Bool, remote: Bool) throws {
+            let image = ClipboardImage(data: Data([1, 2, 3]), format: .png)
+            var clipboard = ClipboardClient.previewValue
+            clipboard.getString = { imagePayload ? nil : "pasted text" }
+            clipboard.getImage = { imagePayload ? image : nil }
+            try withDependencies { $0[ClipboardClient.self] = clipboard } operation: {
+                let (window, panes) = makeTerminalWindow(key: true)
+                defer { withExtendedLifetime(window) { } }
+                let view = panes[1]
+                view.focusTerminal()
+                var input: [TmuxKey] = []
+                var images: [ClipboardImage] = []
+                view.onInput = { input += $0 }
+                if remote {
+                    view.onImagePaste = { images.append($0)
+                        return true
+                    }
+                }
+                for flags in [NSEvent.ModifierFlags.command, [.command, .capsLock]] {
+                    input.removeAll()
+                    images.removeAll()
+                    let event = try #require(NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: "v",
+                        charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9
+                    ))
+                    #expect(window.performKeyEquivalent(with: event))
+                    if imagePayload && remote {
+                        #expect(images == [image] && input.isEmpty)
+                    } else {
+                        #expect(images.isEmpty)
+                        #expect(input == (imagePayload ? [.ctrl("v")] : [.text("pasted text")]))
+                    }
+                }
+            }
+        }
+
         @Test("Window copy dispatch targets only the focused Codex pane", arguments: [0, 1], [false, true])
         func codexCopy(paneIndex: Int, localSelection: Bool) throws {
             let clipboard = ClipboardClient.previewValue
