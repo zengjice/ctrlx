@@ -33,6 +33,22 @@ Host; an older Viewer still disables the action locally from cached Working stat
 See [Codex hook approval](plugins/codex.md#approving-changed-hooks-without-leaving-the-conversation)
 for input checks and compatibility limits.
 
+## Mac tab actions
+
+The workbench toolbar follows the iOS tab toolbar: choose existing Files,
+Browser or Simulator tabs, create tabs from **+**, Fork, fit the terminal, and
+close the selected tab. These actions follow the focused side of a split and
+also work in detached workbenches. **Close Tab** uses the existing tab close
+confirmation, rather than closing the whole session.
+
+Terminal content right-click exposes Agent actions, workflow, copying terminal
+text and tab actions, following the iOS More menu. Creation choices live in the
+toolbar and tab strip's **+** picker. Individual tab titles have no context menu;
+double-click rename, split buttons and dragging into another window remain.
+Newly opened Git starts at position 0. Human Files tabs follow Git, in opening
+order; opening one does not change the placement of Agent-owned Files groups.
+Subsequent user dragging and saved ordering remain available.
+
 ## iOS terminal More menu
 
 Agent actions appear first in this order: **Trust and Refresh Hooks** (Codex),

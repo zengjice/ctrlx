@@ -32,7 +32,6 @@ struct WindowTabBar: View {
     let onNewWindow: () -> Void
     @Binding var isNewTabMenuPresented: Bool
     let agentConfiguration: NewAgentTabConfiguration
-    let windowMenuItems: (LocalTmuxWindow) -> [ContextMenuItem]
     let onRenameWindow: (LocalTmuxWindow) -> Void
     let onSelectFileBrowser: () -> Void
     /// Activates the Git tab for the current window (issue #258).
@@ -61,7 +60,6 @@ struct WindowTabBar: View {
     let onReorderFileTabs: ([UUID]) -> Void
     /// Reorders the open browser tabs.
     let onReorderBrowserTabs: ([UUID]) -> Void
-    let linkedTabActions: LinkedTabSourceActions
     var onNewResource: ((ResourceTabKind) -> Void)?
     var onDetachWindow: ((LocalTmuxWindow, CGPoint?) -> Void)?
 
@@ -445,7 +443,6 @@ struct WindowTabBar: View {
             .background(WindowTabDragSource(windowID: window.stableId, label: windowName) { point in
                 onDetachWindow?(window, point)
             })
-            .stableContextMenu { windowMenuItems(window) }
             .simultaneousGesture(TapGesture(count: 2).onEnded { onRenameWindow(window) })
 
             TabReturnToMainButton(tab: payload, name: windowName)
@@ -524,20 +521,6 @@ struct WindowTabBar: View {
             .padding(.trailing, 6)
         }
         .tabStripItemStyle(isSelected: isSelected, isOnRightSplit: tabIsOnRight, isSplit: isSplit)
-        .fileContextMenu(
-            fullPath: sessionTabs.directoryTabs[tab.id]?.path ?? tab.path,
-            directoryPath: sessionTabs.directoryTabs[tab.id]?.path ?? tab.directoryPath,
-            isDirectory: tab.isDirectory,
-            onOpenFileInNewTab: nil,
-            onShowInFileExplorer: { path in
-                if tab.isDirectory {
-                    onSelectFileTab(tab.id)
-                } else {
-                    onShowInFileExplorer(path)
-                }
-            },
-            additionalItems: linkedTabMenuItems(for: payload)
-        )
         .onHover { hovering in
             hoveredFileTabId = hovering ? tab.id : nil
         }
@@ -561,24 +544,6 @@ struct WindowTabBar: View {
             onSelect: { onSelectBrowserTab(tab.id) },
             onClose: { onCloseBrowserTab(tab.id) },
             onToggleSplit: { onToggleSplit(payload) }
-        )
-        .stableContextMenu {
-            linkedTabMenuItems(for: payload)
-        }
-    }
-
-    private func linkedTabMenuItems(for payload: TabDragPayload) -> [ContextMenuItem] {
-        let sourcePaneID = sessionTabs.sourcePaneID(for: payload)
-        let isSourceAvailable = sourcePaneID.map { paneID in
-            groupPanes.contains { $0.paneId == paneID }
-        } ?? false
-        let isAgentSource = sourcePaneID.flatMap { paneID in
-            groupPanes.first { $0.paneId == paneID }
-        }?.agentSession != nil
-        return (workbenchContext?.detachmentMenuItems(for: payload) ?? []) + linkedTabActions.menuItems(
-            paneID: sourcePaneID,
-            isSourceAvailable: isSourceAvailable,
-            isAgentSource: isAgentSource
         )
     }
 

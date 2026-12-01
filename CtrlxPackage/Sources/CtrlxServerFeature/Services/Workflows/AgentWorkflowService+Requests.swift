@@ -87,6 +87,9 @@ extension AgentWorkflowService {
             try await deleteRun(id: id, expectedRevision: revision)
         case let .attachments(ids):
             response.attachments = try await attachments(ids)
+            response.supportsAttachmentReading = true
+        case let .attachmentChunk(id, offset):
+            response.attachmentChunk = try await attachmentChunk(id: id, offset: offset)
         case let .uploadAttachment(operation):
             let uploaded = try await uploadAttachment(operation)
             response.uploadedOffset = uploaded.offset

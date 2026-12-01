@@ -110,6 +110,32 @@
             #expect(menus == 0)
         }
 
+        @Test("Copy Terminal Text reads the clicked terminal without changing its selection or sending input")
+        func copyTerminalContent() throws {
+            let (window, panes) = makeTerminalWindow()
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[1]
+            try drag(in: view)
+            let selection = view.getSelectedTextTrimmed()
+            let copied = LockIsolated("")
+            var input: [TmuxKey] = []
+            view.onInput = { input += $0 }
+            view.onContextMenu = { [.button(title: "Close Tab", action: { })] }
+            try withDependencies {
+                $0[ClipboardClient.self].setString = { copied.setValue($0) }
+            } operation: {
+                let items = try #require(view.contentMenuItems(for: rightMouse(.rightMouseDown, in: view)))
+                for item in items {
+                    if case let .button(title, _, _, _, action) = item, title == "Copy Terminal Text" {
+                        action()
+                    }
+                }
+            }
+            #expect(copied.value.contains("alpha bravo charlie"))
+            #expect(view.getSelectedTextTrimmed() == selection)
+            #expect(input.isEmpty)
+        }
+
         private func rightMouse(_ type: NSEvent.EventType, in view: InteractiveTerminalView, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
             let window = try #require(view.window)
             return try #require(NSEvent.mouseEvent(

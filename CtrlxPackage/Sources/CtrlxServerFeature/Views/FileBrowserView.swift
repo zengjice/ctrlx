@@ -410,11 +410,23 @@ final class SessionFileTabsState {
     func selectLeftGit() {
         guard !rightSide.contains(.git) else { return }
         if !isGitOpen {
-            tabOrder.append(.git)
+            tabOrder.insert(.git, at: 0)
         }
         selectedFileTabId = nil
         selectedBrowserTabId = nil
         isGitSelected = true
+    }
+
+    /// Apply the default position once on creation; later drag order is retained.
+    func placeNewHumanFilesTab(_ id: UUID) {
+        let payload = TabDragPayload.file(id)
+        tabOrder.removeAll { $0 == payload }
+        var index = tabOrder.first == .git ? 1 : 0
+        while index < tabOrder.count {
+            guard case let .file(id) = tabOrder[index], let file = directoryTabs[id], file.sourcePaneID == nil else { break }
+            index += 1
+        }
+        tabOrder.insert(payload, at: index)
     }
 
     func closeGit() {

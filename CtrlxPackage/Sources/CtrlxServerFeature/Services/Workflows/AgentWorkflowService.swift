@@ -307,6 +307,10 @@ actor AgentWorkflowService {
         try await store.attachmentMetadata(ids)
     }
 
+    func attachmentChunk(id: UUID, offset: Int) async throws -> AgentWorkflowAttachmentChunk {
+        try await store.attachmentChunk(id: id, offset: offset)
+    }
+
     func uploadAttachment(_ operation: AgentWorkflowAttachmentUpload) async throws -> (offset: Int, attachment: AgentWorkflowAttachment?) {
         try await store.uploadAttachment(operation)
     }
