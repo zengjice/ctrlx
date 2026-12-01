@@ -167,6 +167,7 @@
 
         @ObservationIgnored var agentRuntimeCatalog: AgentRuntimeCatalog?
         @ObservationIgnored var agentRoleRecovery: AgentRoleRecovery?
+        @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
@@ -175,6 +176,7 @@
         var agentWorkflowService: AgentWorkflowService?
 
         var agentWorkflowStartupError: String?
+        var orbieSessionPlacementIssue: String?
 
         var orbie: OrbieService?
         var orbiters: OrbiterService?
@@ -216,15 +218,46 @@
                         ? sourcePreferences?.defaults ?? sourcePreferences?.hidden ?? .init()
                         : forkAgentModelShortcuts(pluginID: source.pluginID, providerID: providerID)
                     let agentLaunch = try tmuxService.agentLaunch(prepared)
-                    let paneID = try await tmuxService.newWindow(
-                        sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
-                        windowName: windowName,
-                        runCommand: agentLaunch?.command,
-                        launchPayload: agentLaunch?.payload,
-                        forceLoginShell: true,
-                        expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
-                        creationID: creationID
-                    )
+                    let paneID: String
+                    if let creationID {
+                        guard let placement = orbieSessionPlacement else { throw AgentForkError("The Orbie session is unavailable.") }
+                        let identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
+                            try await validateOrbiterFork(creationID, source: source)
+                            let created: String
+                            let serverID: String
+                            if let session {
+                                created = try await tmuxService.newWindow(
+                                    sessionName: session.name, workingDirectory: prepared.workingDirectory,
+                                    windowName: windowName, runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                                    forceLoginShell: true, expectedWorkspacePane: session.identity,
+                                    expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity, creationID: creationID
+                                )
+                                serverID = session.identity.serverID
+                            } else {
+                                let new = try await tmuxService.createSession(
+                                    baseName: "Orbie", width: 120, height: 40, workingDirectory: prepared.workingDirectory,
+                                    runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                                    firstWindowName: windowName, creationID: creationID, sessionOptions: placement.sessionOptions,
+                                    expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity
+                                )
+                                created = new.paneId
+                                serverID = new.serverID
+                            }
+                            return .init(paneID: created, scope: .init(hostID: placement.hostID, serverID: serverID), pluginID: source.pluginID)
+                        }
+                        await refreshOrbieSessionPlacement(additional: [.init(hostID: placement.hostID, paneID: identity.paneID)])
+                        guard let current = tmuxService.panes.first(where: { $0.workspaceIdentity?.isSamePane(as: identity) == true }) else {
+                            throw AgentForkError("The Fork tab may have started. Refresh before retrying.")
+                        }
+                        paneID = current.paneId
+                    } else {
+                        paneID = try await tmuxService.newWindow(
+                            sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
+                            windowName: windowName, runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                            forceLoginShell: true, expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
+                            creationID: creationID
+                        )
+                    }
                     for attempt in 0..<PaneSurfaceRetry.attempts {
                         let panes = await tmuxService.refreshPanes()
                         windowManager.updatePaneStates(from: panes)

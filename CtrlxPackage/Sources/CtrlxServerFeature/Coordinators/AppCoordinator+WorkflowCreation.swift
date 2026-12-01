@@ -23,7 +23,7 @@ extension AppCoordinator {
         }
     }
 
-    func workflowAgentCreation(hostID: UUID, creationID: UUID? = nil, firstWindowName: String? = nil) async throws -> AgentWorkflowAgentCreation {
+    func workflowAgentCreation(hostID: UUID, creationID: UUID? = nil, firstWindowName: String? = nil, sessionOptions: [String: String] = [:]) async throws -> AgentWorkflowAgentCreation {
         guard await agentRuntimeCatalog?.hostID == hostID else {
             throw AgentWorkflowError(agentWorkflowStartupError ?? "The Host is unavailable or changed. Reload before creating an Agent.")
         }
@@ -50,7 +50,8 @@ extension AppCoordinator {
             let serverID: String
             if let session {
                 paneID = try await TmuxWindowCreation.create(
-                    request, core: core, tmux: tmuxService, expectedWorkspacePane: session.identity
+                    request, core: core, tmux: tmuxService, expectedWorkspacePane: session.identity,
+                    windowName: firstWindowName, creationID: creationID
                 )
                 serverID = session.identity.serverID
             } else {
@@ -64,7 +65,7 @@ extension AppCoordinator {
                     workingDirectory: prepared.workingDirectory,
                     runCommand: launch?.command, launchPayload: launch?.payload,
                     firstWindowName: firstWindowName ?? (creationID == nil ? (pluginRegistry?.manifest(pluginID)?.shortName ?? pluginID) : "Orbie"),
-                    creationID: creationID
+                    creationID: creationID, sessionOptions: sessionOptions
                 )
                 paneID = created.paneId
                 serverID = created.serverID

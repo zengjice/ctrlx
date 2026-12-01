@@ -44,6 +44,8 @@ struct WorkspaceRecoverySnapshot: Codable, Equatable, Sendable {
             Set(sessions.map(\.name)).count == sessions.count else {
             throw WorkspaceRecoveryError("Invalid or duplicate workspace session identity.")
         }
+        let orbieOwners = sessions.compactMap(\.orbieHostID)
+        guard Set(orbieOwners).count == orbieOwners.count else { throw WorkspaceRecoveryError("Multiple saved sessions claim the same Orbie Host.") }
         let resources = resourceSessions ?? []
         let files = independentFileTabs ?? []
         guard
@@ -159,6 +161,7 @@ struct WorkspaceRecoverySession: Codable, Equatable, Sendable {
     var emoji: String?
     var selectedWindowID: UUID?
     var windows: [WorkspaceRecoveryWindow]
+    var orbieHostID: UUID? = nil
 }
 
 struct WorkspaceRecoveryWindow: Codable, Equatable, Sendable {

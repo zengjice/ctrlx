@@ -39,6 +39,7 @@ final class WorkspaceRecoveryController {
     @ObservationIgnored private var stopping = false
     @ObservationIgnored private var periodicTask: Task<Void, Never>?
     @ObservationIgnored var onStateChange: (() -> Void)?
+    @ObservationIgnored var onRecoveryCompleted: (() -> Void)?
     @ObservationIgnored private var publishedRecoveryStates: [String: WorkspacePaneRecovery] = [:]
     @ObservationIgnored private var closedPaneIDs: Set<String> = []
     @ObservationIgnored private var closedPaneIdentities: Set<UUID> = []
@@ -73,6 +74,9 @@ final class WorkspaceRecoveryController {
         defer {
             operationInProgress = false
             publishRecoveryState()
+            if phase == .ready {
+                onRecoveryCompleted?()
+            }
         }
         do {
             snapshot = try await store.load()
@@ -318,6 +322,9 @@ final class WorkspaceRecoveryController {
         defer {
             operationInProgress = false
             publishRecoveryState()
+            if phase == .ready {
+                onRecoveryCompleted?()
+            }
         }
         do {
             // A failed initial read must be retried, never replaced by a new snapshot.
@@ -552,6 +559,9 @@ final class WorkspaceRecoveryController {
     static func mergingPartial(source: [WorkspaceRecoverySession], live: WorkspaceTmuxState) -> [WorkspaceRecoverySession] {
         var merged = source.map { saved in
             guard var current = live.sessions.first(where: { $0.id == saved.id }) else { return saved }
+            if let owner = saved.orbieHostID {
+                current.orbieHostID = owner
+            }
             guard live.incompleteSessionIDs.contains(saved.id) else { return current }
             let knownIDs = Set(saved.windows.map(\.id))
             let added = current.windows.filter { !knownIDs.contains($0.id) }

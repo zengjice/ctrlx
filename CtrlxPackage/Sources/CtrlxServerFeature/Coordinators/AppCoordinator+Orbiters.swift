@@ -10,6 +10,15 @@ extension AppCoordinator {
         }, forkSource: { [weak self] in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await readyOrbieForkSource()
+        }, placeAssociated: { [weak self] current in
+            guard let self, let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie session is unavailable.") }
+            _ = try await placement.associate(current.workspacePane, anchor: orbieSessionAnchor) {
+                _ = try await interaction.inspectBinding(current)
+            }
+            let panes = await tmuxService.refreshPanes()
+            windowManager.updatePaneStates(from: panes)
+            await connectedViewerManager?.pushSessionStateToAll()
+            return try await interaction.inspectBinding(current)
         }, launch: { [weak self] task in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             let created: AgentWorkflowCreatedAgent
@@ -30,8 +39,13 @@ extension AppCoordinator {
                 ), expectedWorkspacePane: current.workspacePane, creationID: task.id)
                 created = .init(paneID: paneID, scope: .init(hostID: hostID, serverID: current.workspacePane.serverID), pluginID: task.pluginID)
             } else {
-                let creation = try await workflowAgentCreation(hostID: hostID, creationID: task.id, firstWindowName: task.title)
-                created = try await creation.launch(nil, .init(sessionName: task.title, workingDirectory: task.directory, pluginID: task.pluginID, providerID: task.providerID))
+                guard let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie session is unavailable.") }
+                let pane = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
+                    let creation = try await workflowAgentCreation(hostID: hostID, creationID: task.id, firstWindowName: task.title, sessionOptions: placement.sessionOptions)
+                    return try await creation.launch(session, .init(sessionName: session?.name ?? "Orbie", workingDirectory: task.directory, pluginID: task.pluginID, providerID: task.providerID))
+                }
+                await refreshOrbieSessionPlacement(additional: [.init(hostID: hostID, paneID: pane.paneID)])
+                return pane
             }
             let panes = await tmuxService.refreshPanes()
             windowManager.updatePaneStates(from: panes)
@@ -41,7 +55,7 @@ extension AppCoordinator {
             _ = await tmuxService.refreshPanes()
             let result = try await tmuxService.runTmuxCommand(["list-panes", "-a", "-F", OrbieCreationEvidence.format])
             guard result.isSuccess else { throw AgentWorkflowError(result.stderrString) }
-            return try OrbieCreationEvidence.locate(id, output: result.stdoutString)
+            return try OrbieCreationEvidence.locate(id, output: result.stdoutString, hostID: hostID)
         })
     }
 

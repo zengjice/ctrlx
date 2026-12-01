@@ -49,7 +49,7 @@ enum WorkspaceTerminalInputGuard {
         return arguments(target: created.paneID, condition: "#{==:#{pid}:#{start_time},\(created.serverID)}", commands: commands)
     }
 
-    private static func arguments(target: String, condition: String, commands: [[String]]) -> [String] {
+    static func arguments(target: String, condition: String, commands: [[String]]) -> [String] {
         let body = commands.map { $0.map(\.posixSingleQuoted).joined(separator: " ") }.joined(separator: " ; ")
         return ["if-shell", "-F", "-t", target, condition, body, "display-message -p \(rejection)"]
     }

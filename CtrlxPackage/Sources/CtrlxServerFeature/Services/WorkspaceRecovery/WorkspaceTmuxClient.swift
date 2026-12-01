@@ -50,6 +50,7 @@ actor WorkspaceTmuxRecovery {
     static let sessionKey = "@ctrlx-recovery-session"
     static let windowKey = "@ctrlx-recovery-window"
     static let paneKey = "@ctrlx-recovery-pane"
+    static let orbieHostKey = "@ctrlx-orbie-host-id"
     static let agentPendingKey = "@ctrlx-recovery-agent-pending"
     static let agentLaunchKey = "@ctrlx-recovery-agent-launch"
     static let placeholderDirectoryKey = "@ctrlx-recovery-directory"
@@ -99,6 +100,7 @@ actor WorkspaceTmuxRecovery {
         "#{window_layout}", "#{\(windowKey)}", "#{pane_id}", paneDirectoryFormat,
         "#{pane_active}", "#{\(paneKey)}", "#{\(sessionIncompleteKey)}", "#{\(windowIncompleteKey)}",
         "#{\(agentPendingKey)}", "#{pane_dead}", "#{\(placeholderDirectoryKey)}", "#{\(agentLaunchKey)}",
+        "#{\(orbieHostKey)}",
     ].joined(separator: "\u{1f}")
 
     private func rows() async throws -> [Row] {
@@ -135,7 +137,7 @@ actor WorkspaceTmuxRecovery {
         }
         return try result.stdoutString.split(separator: "\n").map { line in
             let fields = line.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
-            guard fields.count == 23 else { throw WorkspaceRecoveryError("Incomplete tmux workspace snapshot; the previous snapshot is kept.") }
+            guard fields.count == 24 else { throw WorkspaceRecoveryError("Incomplete tmux workspace snapshot; the previous snapshot is kept.") }
             return Row(fields: fields)
         }.filter { !$0.fields[2].hasPrefix(EditorOverride.probeSessionPrefix) }
     }
@@ -215,6 +217,10 @@ actor WorkspaceTmuxRecovery {
                 id: sessionID, runtimeID: sessionRuntime, name: first.fields[2],
                 description: optional(4), color: optional(5), emoji: optional(6), windows: []
             )
+            if let owner = optional(23) {
+                guard let hostID = UUID(uuidString: owner) else { throw WorkspaceRecoveryError("The Orbie session has an invalid Host identity. The saved workspace has been kept.") }
+                session.orbieHostID = hostID
+            }
             if first.fields[17] == "1" {
                 result.incompleteSessionIDs.insert(sessionID)
             }
@@ -279,6 +285,8 @@ actor WorkspaceTmuxRecovery {
             do {
                 try Task.checkCancellation()
                 if let live = state.sessions.first(where: { $0.id == saved.id }), !state.incompleteSessionIDs.contains(live.id) {
+                    guard let serverID else { throw RestoreTargetChanged() }
+                    try await restoreOrbieOwnership(saved, live: live, serverID: serverID)
                     continue
                 }
                 if let conflict = state.sessions.first(where: { $0.name == saved.name && $0.id != saved.id }) {
@@ -293,6 +301,7 @@ actor WorkspaceTmuxRecovery {
                 }
                 guard let live else { throw WorkspaceRecoveryError("The created session could not be identified. Retry after checking tmux.") }
                 guard let serverID else { throw RestoreTargetChanged() }
+                try await restoreOrbieOwnership(saved, live: live, serverID: serverID)
                 let sessionTarget = RestoreTarget(live.runtimeID, key: Self.sessionKey, id: live.id)
                 for window in saved.windows {
                     do {
@@ -332,6 +341,15 @@ actor WorkspaceTmuxRecovery {
 
     private static func initialCommand(placeholder: Bool, shell: String) -> String {
         placeholder ? "exec /bin/sleep 2147483647" : shell
+    }
+
+    private func restoreOrbieOwnership(_ saved: WorkspaceRecoverySession, live: WorkspaceRecoverySession, serverID: String) async throws {
+        guard let owner = saved.orbieHostID, live.orbieHostID != owner else { return }
+        guard live.orbieHostID == nil else { throw WorkspaceRecoveryError("The live session's Orbie ownership changed. It has been kept.") }
+        var target = RestoreTarget(live.runtimeID, key: Self.sessionKey, id: saved.id)
+        let allowed = "#{||:#{==:#{\(Self.orbieHostKey)},},#{==:#{\(Self.orbieHostKey)},\(owner.uuidString)}}"
+        target.condition = "#{&&:\(target.condition),\(allowed)}"
+        _ = try await checked(["set-option", "-t", live.runtimeID, Self.orbieHostKey, owner.uuidString], serverID: serverID, targets: [target], orbieHostID: owner, orbieSessionID: saved.id)
     }
 
     private static func finishPlaceholder(for pane: WorkspaceRecoveryPane, target: String, placeholder: Bool) -> [String] {
@@ -407,6 +425,9 @@ actor WorkspaceTmuxRecovery {
                 args += [";", "set-option", "-t", target, key, value]
             }
         }
+        if let owner = saved.orbieHostID {
+            args += [";", "set-option", "-t", target, Self.orbieHostKey, owner.uuidString]
+        }
         if let linked {
             args += [";", "link-window", "-d", "-k", "-s", linked.runtimeID, "-t", "\(target)^"]
         } else {
@@ -436,7 +457,7 @@ actor WorkspaceTmuxRecovery {
             args += Self.finishPlaceholder(for: pane, target: target, placeholder: placeholder)
         }
         let targets = linked.map { [RestoreTarget($0.runtimeID, key: Self.windowKey, id: $0.id)] } ?? []
-        let createdServerID = try await checked(args, serverID: serverID, targets: targets).trimmingCharacters(in: .whitespacesAndNewlines)
+        let createdServerID = try await checked(args, serverID: serverID, targets: targets, orbieHostID: saved.orbieHostID).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !createdServerID.isEmpty, serverID == nil || createdServerID == serverID else { throw RestoreTargetChanged() }
         return createdServerID
     }
@@ -578,7 +599,7 @@ actor WorkspaceTmuxRecovery {
 
     private struct RestoreTarget {
         let runtimeID: String
-        let condition: String
+        var condition: String
 
         init(_ runtimeID: String, key: String, id: UUID, windowID: UUID? = nil) {
             self.runtimeID = runtimeID
@@ -593,7 +614,7 @@ actor WorkspaceTmuxRecovery {
         }
     }
 
-    private func checked(_ arguments: [String], serverID: String? = nil, targets: [RestoreTarget] = []) async throws -> String {
+    private func checked(_ arguments: [String], serverID: String? = nil, targets: [RestoreTarget] = [], orbieHostID: UUID? = nil, orbieSessionID: UUID? = nil) async throws -> String {
         let rejection = "ctrlx-workspace-restore-target-changed"
         func command(_ arguments: [String]) -> String {
             arguments.map { $0 == ";" ? ";" : $0.posixSingleQuoted }.joined(separator: " ")
@@ -611,7 +632,11 @@ actor WorkspaceTmuxRecovery {
                 guarded = ["if-shell", "-F", serverCondition, command(guarded), "display-message -p \(rejection)"]
             }
         }
+        if let orbieHostID {
+            guarded = OrbieSessionOwnership.guarding(guarded, hostID: orbieHostID, excluding: orbieSessionID, startServer: serverID == nil)
+        }
         let result = try await run(guarded)
+        try OrbieSessionOwnership.validate(output: result.stdoutString)
         if result.stdoutString.split(separator: "\n").contains(Substring(rejection)) {
             throw RestoreTargetChanged()
         }

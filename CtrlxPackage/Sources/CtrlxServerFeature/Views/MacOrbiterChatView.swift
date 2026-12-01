@@ -43,6 +43,9 @@ struct MacOrbiterChatView: View {
                     Button("Manage Orbiters…", action: manage)
                     Button("Original Replies") { originalRequestID = UUID() }
                     Button("Refresh") { Task { await service.refresh() } }
+                    if coordinator.orbieSessionPlacementIssue != nil {
+                        Button("Retry Grouping") { Task { await coordinator.refreshOrbieSessionPlacement() } }
+                    }
                     if let older = service.historyPage.olderPageEndID {
                         Button("Earlier Messages") { Task { await service.loadHistory(endingAt: older) } }
                     }
@@ -58,7 +61,7 @@ struct MacOrbiterChatView: View {
                     perform { try await service.restoreOriginalConversation(record.id) }
                 }.disabled(service.isBusy).padding(6)
             }
-            if let issue = issue ?? service.issue {
+            if let issue = issue ?? service.issue ?? coordinator.orbieSessionPlacementIssue {
                 Text(issue).font(.caption).foregroundStyle(.red).textSelection(.enabled).padding(8)
             } else if let issue = service.availability(record), !service.history(record).contains(where: \.isPending) {
                 Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)

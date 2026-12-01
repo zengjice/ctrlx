@@ -28,6 +28,7 @@ final class OrbiterService {
     @ObservationIgnored private let interaction: AgentMessageService
     @ObservationIgnored private let enabled: () -> Bool
     @ObservationIgnored private let forkSource: () async throws -> AgentWorkflowInstance
+    @ObservationIgnored private let placeAssociated: (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     @ObservationIgnored private let launch: (OrbiterCreation) async throws -> WorkspacePaneIdentity
     @ObservationIgnored private let locateCreation: (UUID) async throws -> WorkspacePaneIdentity?
 
@@ -37,6 +38,7 @@ final class OrbiterService {
         recovery: AgentRoleRecovery? = nil,
         enabled: @escaping () -> Bool,
         forkSource: @escaping () async throws -> AgentWorkflowInstance,
+        placeAssociated: @escaping (AgentWorkflowInstance) async throws -> AgentWorkflowInstance = { $0 },
         launch: @escaping (OrbiterCreation) async throws -> WorkspacePaneIdentity,
         locateCreation: @escaping (UUID) async throws -> WorkspacePaneIdentity?
     ) {
@@ -45,6 +47,7 @@ final class OrbiterService {
         self.enabled = enabled
         self.recovery = recovery
         self.forkSource = forkSource
+        self.placeAssociated = placeAssociated
         self.launch = launch
         self.locateCreation = locateCreation
     }
@@ -236,7 +239,9 @@ final class OrbiterService {
             enabled(), var updated = index, candidate.hostID == updated.hostID,
             let current = instances.first(where: { $0.matchesBinding(candidate) }),
             !agents.contains(where: { $0.agentID == current.agentID }) else { throw AgentWorkflowError("Choose a verified conversation on this Mac that isn’t already in Orbiters.") }
-        let record = OrbiterRecord(agentID: current.agentID, binding: current, pane: current.workspacePane)
+        let placed = try await placeAssociated(current)
+        guard current.matchesBinding(placed) else { throw AgentWorkflowError("The associated Agent changed during placement.") }
+        let record = OrbiterRecord(agentID: placed.agentID, binding: placed, pane: placed.workspacePane)
         updated.agents.append(record)
         try await persist(updated)
         return record.id

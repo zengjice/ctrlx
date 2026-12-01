@@ -8,6 +8,144 @@ import Testing
 
 struct WorkspaceTmuxRecoveryTests {
     @MainActor
+    @Test("Recovery cannot reclaim a Host already owned by a new Orbie session", arguments: [false, true], [false, true])
+    func orbieOwnerInAnotherSessionBlocksRestore(existingTarget: Bool, racing: Bool) async throws {
+        try await withTmux { recovery, run, directory in
+            let hostID = UUID(), currentID = UUID()
+            try #require(try await run(["new-session", "-d", "-s", "TeamRoom", "-c", directory.path, "/bin/cat", ";", "set-option", "-t", "=TeamRoom:", WorkspaceTmuxRecovery.orbieHostKey, hostID.uuidString]).isSuccess)
+            let original = try await recovery.capture()
+            let saved = try #require(original.sessions.first)
+            try #require(try await run(["kill-server"]).isSuccess)
+            if existingTarget {
+                var unowned = saved
+                unowned.orbieHostID = nil
+                try #require(try await recovery.restore([unowned]).failures.isEmpty)
+            } else if racing {
+                try #require(try await run(["new-session", "-d", "-s", "project", "/bin/cat"]).isSuccess)
+                _ = try await recovery.capture()
+            }
+            let inspection = ["list-panes", "-a", "-F", "#{session_name}|#{session_id}|#{window_id}|#{pane_id}|#{pane_pid}|#{@ctrlx-orbie-host-id}|#{@ctrlx-recovery-session}|#{@ctrlx-recovery-window}|#{@ctrlx-recovery-pane}"]
+            let before = LockIsolated("")
+            let installed = LockIsolated(false)
+            let install: @Sendable () async throws -> Void = {
+                guard
+                    !installed.withValue({ value in let previous = value
+                        value = true
+                        return previous
+                    }) else { return }
+                try #require(try await run([
+                    "new-session", "-d", "-s", "Orbie", "-c", directory.path, "/bin/cat", ";",
+                    "set-option", "-t", "=Orbie:", WorkspaceTmuxRecovery.sessionKey, currentID.uuidString, ";",
+                    "set-option", "-w", "-t", "=Orbie:", WorkspaceTmuxRecovery.windowKey, UUID().uuidString, ";",
+                    "set-option", "-p", "-t", "=Orbie:", WorkspaceTmuxRecovery.paneKey, UUID().uuidString, ";",
+                    "set-option", "-t", "=Orbie:", WorkspaceTmuxRecovery.orbieHostKey, hostID.uuidString,
+                ]).isSuccess)
+                let captured = try await run(inspection).stdoutString
+                before.setValue(captured)
+            }
+            if !racing {
+                try await install()
+            }
+            let guarded = WorkspaceTmuxRecovery(run: { args in
+                if racing, args.contains(where: { $0.contains("ctrlx-orbie-session-ownership-conflict") }) {
+                    try await install()
+                }
+                return try await run(args)
+            }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
+            for _ in 0..<2 {
+                let failed = try await guarded.restore([saved])
+                #expect(failed.failures.count == 1)
+                #expect(!failed.createdPaneIDs.contains(saved.windows[0].panes[0].id))
+                #expect(failed.failures.first?.reason.contains("already belongs") == true)
+                #expect(try await run(inspection).stdoutString == before.value)
+                #expect(try await recovery.capture().sessions.filter { $0.orbieHostID == hostID }.map(\.id) == [currentID])
+            }
+            #expect(installed.value)
+            // The conflict must leave normal Orbie operations usable, not poison discovery.
+            try await withDependencies {
+                $0[ProcessRunner.self] = .liveValue
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                let tmux = try TmuxService(tmuxPath: #require(TmuxBinaryLocator.liveValue.find()), socketPath: directory.appendingPathComponent("tmux.sock").path)
+                let placement = OrbieSessionPlacement(hostID: hostID, tmux: tmux)
+                let next = try await placement.launch(anchor: nil) { session in
+                    let session = try #require(session)
+                    let pane = try await tmux.newWindow(sessionName: session.name, expectedWorkspacePane: session.identity)
+                    return .init(paneID: pane, scope: .init(hostID: hostID, serverID: session.identity.serverID), pluginID: "codex")
+                }
+                #expect(next.sessionID == currentID)
+            }
+        }
+    }
+
+    @MainActor
+    @Test("First recovery checks ownership even when discovery found no tmux server")
+    func ownerAppearingAfterEmptyDiscovery() async throws {
+        try await withTmux { recovery, run, directory in
+            var source = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            let hostID = UUID()
+            source.orbieHostID = hostID
+            source.name = "TeamRoom"
+            source.windows[0].panes[0].directory = directory.path
+            let changed = LockIsolated(false)
+            let guarded = WorkspaceTmuxRecovery(run: { args in
+                if args.first == "start-server", !changed.value {
+                    changed.setValue(true)
+                    try #require(try await run(["new-session", "-d", "-s", "Orbie", "/bin/cat", ";", "set-option", "-t", "=Orbie:", WorkspaceTmuxRecovery.orbieHostKey, hostID.uuidString]).isSuccess)
+                }
+                return try await run(args)
+            }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
+            let failed = try await guarded.restore([source])
+            #expect(changed.value && failed.failures.count == 1)
+            #expect(!failed.createdPaneIDs.contains(source.windows[0].panes[0].id))
+            #expect(try await recovery.capture().sessions.map(\.name) == ["Orbie"])
+        }
+    }
+
+    @MainActor
+    @Test("Restoring Orbie ownership preserves live terminals and rejects conflicting owners", arguments: [false, true])
+    func orbieOwnershipRestoreGuards(racing: Bool) async throws {
+        try await withTmux { recovery, run, directory in
+            try #require(try await run(["new-session", "-d", "-s", "TeamRoom", "-c", directory.path, "/bin/cat"]).isSuccess)
+            let original = try await recovery.capture()
+            var saved = try #require(original.sessions.first)
+            let owner = UUID(), other = UUID()
+            saved.orbieHostID = owner
+            let target = saved.runtimeID
+            let before = try await run(["list-panes", "-a", "-F", "#{session_name}|#{window_id}|#{pane_id}|#{pane_pid}"]).stdoutString
+            #expect(!WorkspaceRecoveryPolicy.containsSavedStructure([saved], live: original))
+            let restored = try await recovery.restore([saved])
+            #expect(restored.failures.isEmpty && restored.createdPaneIDs.isEmpty)
+            #expect(restored.state.sessions.first?.orbieHostID == owner)
+            #expect(WorkspaceRecoveryPolicy.containsSavedStructure([saved], live: restored.state))
+            let repeated = try await recovery.restore([saved])
+            #expect(repeated.failures.isEmpty && repeated.createdPaneIDs.isEmpty)
+            try #require(try await run(["set-option", "-u", "-t", target, WorkspaceTmuxRecovery.orbieHostKey]).isSuccess)
+            let replaced = LockIsolated(false)
+            if !racing {
+                try #require(try await run(["set-option", "-t", target, WorkspaceTmuxRecovery.orbieHostKey, other.uuidString]).isSuccess)
+            }
+            let guarded = WorkspaceTmuxRecovery(run: { args in
+                if racing, args.first == "if-shell", args.contains(where: { $0.contains("set-option") && $0.contains(WorkspaceTmuxRecovery.orbieHostKey) }), !replaced.value {
+                    replaced.setValue(true)
+                    try #require(try await run(["set-option", "-t", target, WorkspaceTmuxRecovery.orbieHostKey, other.uuidString]).isSuccess)
+                }
+                return try await run(args)
+            }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
+            if racing {
+                await #expect(throws: (any Error).self) { try await guarded.restore([saved]) }
+                #expect(replaced.value)
+            } else {
+                let conflict = try await guarded.restore([saved])
+                #expect(conflict.failures.count == 1 && conflict.createdPaneIDs.isEmpty)
+            }
+            let final = try await recovery.capture()
+            #expect(final.sessions.first?.orbieHostID == other)
+            #expect(try await run(["list-panes", "-a", "-F", "#{session_name}|#{window_id}|#{pane_id}|#{pane_pid}"]).stdoutString == before)
+        }
+    }
+
+    @MainActor
     @Test("Stopped recovery panes, independent Files and model shortcuts checkpoint together")
     func stoppedPaneResourceCheckpoint() async throws {
         try await withTmux { recovery, run, directory in

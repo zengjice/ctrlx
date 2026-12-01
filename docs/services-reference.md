@@ -2173,6 +2173,115 @@ a verified snapshot of Orbie's or the selected associated Orbiter's native conve
 independent. The editable project cwd is independent of the saved material folder.
 New Orbiter creation retains the initial message as a draft for explicit Send.
 
+Orbie and its associated Orbiters share one tmux session. The Host adopts the
+existing Orbie session by persistent pane/session identity and marks it with
+`@ctrlx-orbie-host-id`; its display name may change. A same-named ordinary
+session is not ownership evidence. Destination lookup uses the persistent session
+ID and a session-qualified pane target, including when Orbie's window is linked
+into another project. The creation/Resume session anchor takes precedence over
+the live binding's display route. The UI's deduplicated pane route never establishes ownership.
+Lost creation replies retain each session route for the token's physical pane.
+A unique matching Host ownership marker can resolve linked routes; without that
+evidence, multiple routes remain pending instead of selecting the first one.
+Distinct physical panes carrying the same token remain an error even when one
+session has the expected marker.
+New Agent, Fork and closed-tab Resume create
+windows in this session, retaining their creation tokens, launch configuration,
+working directories and separate native conversations. Session inspection,
+creation and verification are serialized across role launches and associations;
+an inspection cannot outlive another operation and create a second owned session
+from a stale result. Associating an existing Agent before creating the main
+Orbie also establishes the shared session, without starting another Agent.
+Startup consolidation does the same when only registered live legacy Orbiters
+exist; no live roles means no empty session is created. Placement waits for an
+in-flight pane refresh and reads a successful, complete set of session routes;
+failed/inconclusive reads preserve the grouping retry notice instead of treating
+cached empty panes as absence. Bootstrap terminals use
+a private creation token and are cleaned on success, cancellation and failure,
+including a lost bootstrap verification reply. Cleanup rechecks that token and
+the tmux server incarnation, leaving pre-existing terminals alone.
+
+Workspace snapshots retain the optional, typed Orbie Host UUID on each session;
+older snapshots without it still decode. Recovery restores this one ownership
+option alongside the persistent session identity, including on an existing
+complete session after an interrupted restore. A different live owner is kept
+and reported as a recovery conflict; queued metadata writes recheck the server,
+session UUID and ownership. All ownership writers also check every live session
+for the same Host in the synchronous tmux queue, before creating a session or
+changing its marker. This guard is shared by recovery, new role creation and
+legacy-session adoption, so an intervening claim cannot leave duplicate owners.
+A conflicting recovery leaves current terminals unchanged and the saved intent
+retryable; workspace discovery and the current Orbie remain usable. Partial
+checkpoints retain the expected owner until
+recovery completes. This lets an Orbiter-only group keep its user-chosen session
+name and identity without requiring a main Orbie binding. Arbitrary tmux options
+and environment variables are not copied into the snapshot.
+
+On activation and after workspace recovery, registered live role tabs are
+consolidated into the shared session. Single-pane windows retain their window
+identity; an Agent sharing a split window moves alone into a new window, preserving its pane identity and
+process while leaving other panes in place. Association also applies this
+placement. Moves validate the source pane and destination session in the same
+tmux command queue, including the current window link state; linked or ambiguous
+locations are rejected even when a link was added after inspection. Drafts,
+materials and message history remain keyed by the same AgentID.
+Association revalidates the selected process and native conversation immediately
+before movement, after waiting for placement, and again after pane refresh/Viewer
+broadcast, directly before saving its live binding. A candidate copy is not
+evidence that its Agent is still current.
+Session inspection failures before a closed-tab Resume launch retain the existing
+not-launched retry semantics; failures after entering creation still reconcile
+the recorded creation token. Fork rechecks the original conversation after
+waiting for session placement. Restoring remains visible even when an old reply
+is still pending.
+
+Once a new role's own pane is verified and its creation token recorded, failure to
+consolidate an unrelated legacy role does not invalidate that creation, Fork or
+closed-tab Resume. Grouping failures are reported separately in local chat and
+Viewer snapshots. Resolve the old role's location and choose **Retry Grouping**
+on the Host; this does not relaunch Agents or replay creation requests. The new
+role's own placement/identity failures still fail the operation.
+In-place Resume prepares only the requested role before launching into its
+original pane. Read-only occupancy checks run before placement and after waiting
+for placement; a busy target is rejected without moving it. The launch repeats
+the stopped-process check inside the input queue and retains its tmux command
+guard. Unrelated consolidation follows the confirmed launch and reports
+its own failure, while the existing stopped-process/input guards remain in force.
+
+Shared-session validation uses private tmux sockets and fake/native UI fixtures:
+original session adoption and rename, same-name session isolation, process/pane
+identity, split-pane separation, concurrent creation, main-tab replacement,
+creation-token lookup, stale destination/source guards, concurrent splits/moves,
+links added after inspection (within and across sessions), first local/Viewer
+association, process/conversation replacement before movement and persistence,
+placeholder cleanup after failure/cancellation/lost bootstrap reply, legacy-only
+startup, original-pane Resume with unrelated linked roles, isolated legacy
+migration failures/retry, linked-window ownership adoption/creation (marked and
+unmarked sessions), live-binding route changes, pending/failed/inconclusive pane
+reads, busy Resume rejection without layout changes, retryable ownership
+inspection and recovery completion. Lost creation receipt tests cover marked and
+unmarked linked routes in both enumeration orders, pending intent persistence,
+and duplicate physical token holders. Orbiter-only `TeamRoom` recovery tests cover
+disk snapshots, tmux-server replacement, repeated grouping, in-place metadata
+repair, foreign ownership conflicts and queued owner replacement. Cross-session
+ownership fixtures cover new/existing recovery targets, claims made before and
+after discovery (including an absent server), and role creation/adoption after
+a concurrent recovery claim. Rejected writes preserve layout and process IDs;
+repeated recovery still reports the conflict while the current Orbie can create
+another window.
+The final serial filtered run reports 373 tests across 44 suites with no failures; the real-Agent
+`nativeOrbieFirstAndNextMessages` acceptance case is disabled by default and was
+skipped. Native fixtures wait for an inspectable shell directory before comparing
+it across migration. Original-pane Resume uses a local substitute executable and
+checks that it starts once without changing the saved pane. No live Agent input or installed-App UI
+acceptance is claimed by these fixtures.
+Mac Debug (`CtrlxServer`, arm64, `CODE_SIGNING_ALLOWED=NO`) compilation and Swift
+format, boundary and diff checks passed. Native helpers were prepared in the
+repository's prescribed order; the build reused the matching CEF SDK from the
+primary worktree through an explicit command-line override, without changing
+local configuration. No App was installed, no iOS Simulator build was run, and
+real Agent/paired-client acceptance remains separate.
+
 ### Mac quick conversation panel
 
 The global panel keeps one composer and the latest three exchanges. Its height

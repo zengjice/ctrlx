@@ -19,7 +19,7 @@ enum TmuxWindowCreation {
     }
 
     @MainActor
-    static func create(_ request: CreateTmuxWindow, core: (any PluginCore)?, tmux: TmuxService, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws -> String {
+    static func create(_ request: CreateTmuxWindow, core: (any PluginCore)?, tmux: TmuxService, expectedWorkspacePane: WorkspacePaneIdentity? = nil, windowName: String? = nil, creationID: UUID? = nil) async throws -> String {
         let identity = expectedWorkspacePane ?? tmux.panes.first { $0.sessionName == request.sessionName }?.workspaceIdentity
         let prepared = try await prepare(request, core: core)
         let name = prepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
@@ -27,11 +27,12 @@ enum TmuxWindowCreation {
         return try await tmux.newWindow(
             sessionName: request.sessionName,
             workingDirectory: prepared.workingDirectory,
-            windowName: name,
+            windowName: windowName ?? name,
             runCommand: agentLaunch?.command,
             launchPayload: agentLaunch?.payload,
             expectedWorkspacePane: identity,
-            resourceSessionID: request.resourceSessionID
+            resourceSessionID: request.resourceSessionID,
+            creationID: creationID
         )
     }
 }

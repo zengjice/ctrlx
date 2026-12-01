@@ -33,6 +33,31 @@ struct WorkspaceRecoveryStoreTests {
         #expect(loaded.independentFileTabs == nil)
     }
 
+    @MainActor
+    @Test("Orbie ownership is optional in old snapshots and retained through partial recovery")
+    func orbieOwnershipCompatibilityAndPartialRecovery() async throws {
+        var original = Self.snapshot()
+        let data = try JSONEncoder().encode(original)
+        #expect(!String(decoding: data, as: UTF8.self).contains("orbieHostID"))
+        #expect(try JSONDecoder().decode(WorkspaceRecoverySnapshot.self, from: data).sessions[0].orbieHostID == nil)
+        original.sessions[0].orbieHostID = original.hostID
+        let store = WorkspaceRecoveryStore.inMemory()
+        let saved = try await store.save(original)
+        #expect(try await store.load()?.sessions[0].orbieHostID == original.hostID)
+        for liveOwner in [nil, UUID()] {
+            var live = saved.sessions[0]
+            live.orbieHostID = liveOwner
+            let merged = WorkspaceRecoveryController.mergingPartial(source: saved.sessions, live: .init(serverID: "new-server", sessions: [live]))
+            #expect(merged[0].orbieHostID == original.hostID)
+        }
+        var duplicate = original
+        var other = original.sessions[0]
+        other.id = UUID()
+        other.name = "another owner"
+        duplicate.sessions.append(other)
+        #expect(throws: WorkspaceRecoveryError.self) { try duplicate.validate() }
+    }
+
     @Test("Snapshots survive restart and keep the preceding complete generation")
     func backupAndDeduplication() async throws {
         let dir = try directory()

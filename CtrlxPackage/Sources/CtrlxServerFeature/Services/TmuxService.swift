@@ -398,6 +398,19 @@ final public class TmuxService {
         }
     }
 
+    /// Read-only preflight; Resume repeats this check inside its input queue.
+    func stoppedRoleSnapshot(_ pane: PaneInfo) async throws -> AgentRestartTerminal.Snapshot {
+        guard let identity = pane.workspaceIdentity else { throw AgentRoleRecovery.NotLaunched(reason: "The terminal identity is unavailable.") }
+        let result = try await runWorkspaceCommand([
+            ["display-message", "-p", "-t", pane.paneId, AgentRestartTerminal.format],
+            ["show-options", "-p", "-q", "-t", pane.paneId, "remain-on-exit"],
+        ], target: pane.paneId, identity: identity)
+        let snapshot = try AgentRestartTerminal.Snapshot(output: result.stdoutString)
+        let occupants = try await processRunner.run(executable: "/bin/ps", arguments: ["-t", snapshot.tty, "-o", "pid="], environment: nil, timeout: 5)
+        try AgentRestartTerminal.validateStopped(snapshot, occupants: occupants)
+        return snapshot
+    }
+
     /// Called after explicit confirmation to replace a stopped Agent's shell.
     /// Uses the same identity guard, launch payload and input queue as Exit and Resume.
     func resumeStoppedRole(_ pane: PaneInfo, directory: String, command: AgentForkLaunch, intentID: UUID) async throws {
@@ -413,13 +426,7 @@ final public class TmuxService {
                     throw AgentRestartError("The Agent returned no Resume command.")
                 }
                 let shell = await self.recoveryShell()
-                let result = try await self.runWorkspaceCommand([
-                    ["display-message", "-p", "-t", pane.paneId, AgentRestartTerminal.format],
-                    ["show-options", "-p", "-q", "-t", pane.paneId, "remain-on-exit"],
-                ], target: pane.paneId, identity: identity)
-                let snapshot = try AgentRestartTerminal.Snapshot(output: result.stdoutString)
-                let occupants = try await self.processRunner.run(executable: "/bin/ps", arguments: ["-t", snapshot.tty, "-o", "pid="], environment: nil, timeout: 5)
-                try AgentRestartTerminal.validateStopped(snapshot, occupants: occupants)
+                let snapshot = try await self.stoppedRoleSnapshot(pane)
                 let process = AgentRestartTerminal.process(loginShell: self.loginShellPath, invocation: launch.command, prefix: self.overrideCommandPrefix(), shellCommand: shell.command)
                 let commands = try AgentRestartTerminal.launchCommands(paneID: pane.paneId, original: snapshot, ready: snapshot, directory: directory, process: process, environment: shell.environment, payload: launch.payload, roleResumeID: intentID)
                 arguments = try WorkspaceTerminalInputGuard.arguments(target: pane.paneId, identity: identity, commands: commands)
@@ -614,6 +621,7 @@ final public class TmuxService {
     /// Serializes refreshes without publishing every background poll into the
     /// SwiftUI observation graph. `isRefreshing` is UI state; this is I/O state.
     @ObservationIgnored private var refreshInFlight = false
+    @ObservationIgnored private var paneRefreshWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// A reorder spans several tmux subprocesses and therefore several actor
     /// suspension points. Reject a second transaction for the same session
@@ -721,6 +729,11 @@ final public class TmuxService {
 
         defer {
             refreshInFlight = false
+            let waiters = paneRefreshWaiters
+            paneRefreshWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
             hasCompletedInitialRefresh = true
             if reportsInitialLoading {
                 isRefreshing = false
@@ -803,6 +816,24 @@ final public class TmuxService {
         return panes
     }
 
+    /// Placement needs all session routes from a successful read, not the UI's
+    /// cached and physically deduplicated presentation.
+    func readWorkspacePanes() async throws -> [PaneInfo] {
+        while refreshInFlight {
+            await withCheckedContinuation { paneRefreshWaiters.append($0) }
+        }
+        try Task.checkCancellation()
+        guard FileManager.default.isExecutableFile(atPath: tmuxPath) else { throw TmuxError.commandFailed(message: "The tmux executable is unavailable.") }
+        switch await queryRefreshOutcome(attachedSessions: []) {
+        case let .assign(_, routes):
+            guard routes.allSatisfy({ $0.workspaceIdentity != nil }) else { throw TmuxError.commandFailed(message: "Terminal identities could not be confirmed. Retry grouping.") }
+            return routes
+        case .empty: return []
+        case let .keep(reason, error):
+            throw TmuxError.commandFailed(message: error ?? reason)
+        }
+    }
+
     /// Observation emits on assignment, not semantic change. tmux output order
     /// is not UI state, so compare as sets and preserve the current ordering when
     /// the snapshot contains the same pane metadata.
@@ -822,7 +853,7 @@ final public class TmuxService {
         panes = newPanes
     }
 
-    private static var paneListFormat: String {
+    static var paneListFormat: String {
         // Keep live routing and UI parsing on the same field contract.
         let sep = String(PaneInfo.fieldSeparator)
         return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}"
@@ -2811,6 +2842,7 @@ final public class TmuxService {
         forceLoginShell: Bool = false,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         expectedSourcePaneID: String? = nil,
+        expectedSourceIdentity: WorkspacePaneIdentity? = nil,
         resourceSessionID: UUID? = nil,
         creationID: UUID? = nil
     ) async throws -> String {
@@ -2882,7 +2914,7 @@ final public class TmuxService {
             commands.append(["set-option", "-p", "@ctrlx-creation-id", creationID.uuidString])
         }
         if let expectedSourcePaneID {
-            guard let identity = expectedWorkspacePane else { throw TmuxError.commandFailed(message: "The source terminal identity is unavailable. Reopen Fork.") }
+            guard let identity = expectedSourceIdentity ?? expectedWorkspacePane else { throw TmuxError.commandFailed(message: "The source terminal identity is unavailable. Reopen Fork.") }
             commands = try [WorkspaceTerminalInputGuard.arguments(target: expectedSourcePaneID, identity: identity, commands: commands)]
         }
         let result = try await runWorkspaceCommand(commands, target: Self.sessionTarget(sessionName), identity: identity, scope: .session)
@@ -3678,7 +3710,10 @@ final public class TmuxService {
         launchPayload: String? = nil,
         firstWindowName: String = "terminal 1",
         resourceSessionID: UUID? = nil,
-        creationID: UUID? = nil
+        creationID: UUID? = nil,
+        sessionOptions: [String: String] = [:],
+        expectedSourcePaneID: String? = nil,
+        expectedSourceIdentity: WorkspacePaneIdentity? = nil
     ) async throws -> CreatedSession {
         // Get existing session names
         let existingNames = await getExistingSessionNames()
@@ -3709,13 +3744,12 @@ final public class TmuxService {
         // `screen-256color` is chosen over `tmux-256color` because the latter's
         // terminfo entry is missing on some macOS installs. Every operation is
         // idempotent, so the same sequence is safe against an existing server.
+        var commands = [
+            ["set-environment", "-gu", "NO_COLOR"],
+            ["set-option", "-g", "default-terminal", "screen-256color"],
+            ["set-option", "-g", "default-command", defaultCommandWrapper],
+        ]
         var args = [
-            "set-environment", "-gu", "NO_COLOR",
-            ";",
-            "set-option", "-g", "default-terminal", "screen-256color",
-            ";",
-            "set-option", "-g", "default-command", defaultCommandWrapper,
-            ";",
             "new-session",
             "-d", "-P", "-F", TmuxCreatedPane.format,
             "-s", sessionName,
@@ -3732,22 +3766,39 @@ final public class TmuxService {
         if let command = await instrumentedShellCommand() {
             args.append(command)
         }
+        commands.append(args)
 
         if let resourceSessionID {
             guard resourceSessions.contains(where: { $0.id == resourceSessionID && $0.name == sessionName }) else {
                 throw TmuxError.commandFailed(message: "The resource session closed while preparing the terminal.")
             }
-            args += [";", "set-option", "-t", Self.sessionTarget(sessionName), WorkspaceTmuxRecovery.sessionKey, resourceSessionID.uuidString]
+            commands.append(["set-option", "-t", Self.sessionTarget(sessionName), WorkspaceTmuxRecovery.sessionKey, resourceSessionID.uuidString])
         }
         if let creationID {
-            args += [";", "set-option", "-p", "-t", Self.sessionTarget(sessionName), "@ctrlx-creation-id", creationID.uuidString]
+            commands.append(["set-option", "-p", "-t", Self.sessionTarget(sessionName), "@ctrlx-creation-id", creationID.uuidString])
+        }
+        for (key, value) in sessionOptions.sorted(by: { $0.key < $1.key }) {
+            commands.append(["set-option", "-t", Self.sessionTarget(sessionName), key, value])
         }
         // Create the session with specified dimensions
-        let result = try await runTmuxCommand(args)
+        var arguments: [String]
+        if let expectedSourcePaneID {
+            guard let identity = expectedSourceIdentity else { throw TmuxError.commandFailed(message: "The Fork source identity is unavailable.") }
+            arguments = try WorkspaceTerminalInputGuard.arguments(target: expectedSourcePaneID, identity: identity, commands: commands)
+        } else {
+            arguments = commands.enumerated().flatMap { ($0.offset == 0 ? [] : [";"]) + $0.element }
+        }
+        if let owner = sessionOptions[WorkspaceTmuxRecovery.orbieHostKey] {
+            guard let hostID = UUID(uuidString: owner) else { throw TmuxError.commandFailed(message: "The Orbie Host identity is invalid.") }
+            arguments = OrbieSessionOwnership.guarding(arguments, hostID: hostID, startServer: true)
+        }
+        let result = try await runTmuxCommand(arguments)
 
         guard result.isSuccess else {
             throw TmuxError.commandFailed(message: result.stderrString)
         }
+        try OrbieSessionOwnership.validate(output: result.stdoutString)
+        try WorkspaceTerminalInputGuard.validate(output: result.stdoutString)
 
         // Apply server-wide options required for extended-key and truecolor
         // passthrough so Shift+Enter (and other modified keys) and 24-bit color

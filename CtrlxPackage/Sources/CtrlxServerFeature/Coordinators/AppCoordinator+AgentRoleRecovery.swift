@@ -4,6 +4,9 @@ import Foundation
 
 extension AppCoordinator {
     func setupAgentRoleRecovery(hostID: UUID, paths: CtrlxPaths) {
+        if orbieSessionPlacement?.hostID != hostID {
+            orbieSessionPlacement = OrbieSessionPlacement(hostID: hostID, tmux: tmuxService)
+        }
         agentRoleRecovery = AgentRoleRecovery(file: paths.orbieStateRoot.appendingPathComponent("resume.json"), paneExists: { [weak self] id in
             guard let self else { throw AgentWorkflowError("The Host is unavailable.") }
             return try await self.rolePaneExists(id)
@@ -18,7 +21,7 @@ extension AppCoordinator {
                 return nil
             }
             guard result.isSuccess else { throw AgentWorkflowError(result.stderrString) }
-            return try OrbieCreationEvidence.locate(id, output: result.stdoutString)
+            return try OrbieCreationEvidence.locate(id, output: result.stdoutString, hostID: hostID)
         }, inspect: { [weak self] pane, _ in
             guard let self, let catalog = await self.agentRuntimeCatalog else { throw AgentWorkflowError("The Agent directory is unavailable.") }
             if let live = try await catalog.snapshot(refresh: true).first(where: { $0.workspacePane.isSamePane(as: pane) }) {
@@ -52,12 +55,21 @@ extension AppCoordinator {
                 agentRuntimeCatalog?.hostID == id.hostID,
                 let provider = pluginRegistry?.core(descriptor.pluginID) as? any AgentSessionResuming else { throw AgentWorkflowError("The Agent plugin or Host is unavailable.") }
             command = try await provider.commandForResume(descriptor)
-            let panes = await tmuxService.refreshPanes()
-            guard let current = panes.first(where: { $0.workspaceIdentity?.paneID == id.paneID }) else { throw AgentWorkflowError("The original terminal is unavailable. Refresh and try again.") }
-            pane = current
+            let panes = try await tmuxService.readWorkspacePanes()
+            guard
+                let current = panes.first(where: { $0.workspaceIdentity?.paneID == id.paneID }), let source = current.workspaceIdentity,
+                let placement = orbieSessionPlacement else { throw AgentWorkflowError("The original terminal is unavailable. Refresh and try again.") }
+            _ = try await tmuxService.stoppedRoleSnapshot(current)
+            _ = try await placement.associate(source, anchor: orbieSessionAnchor) { [self] in
+                _ = try await tmuxService.stoppedRoleSnapshot(current)
+            }
+            let captured = try await tmuxService.captureWorkspacePane(target: current.paneId, expectedServerID: source.serverID)
+            guard source.isSamePane(as: captured.identity) else { throw AgentWorkflowError("The original terminal changed before Resume. Refresh and try again.") }
+            pane = captured.info
         } catch { throw AgentRoleRecovery.NotLaunched(reason: error.localizedDescription) }
         try await tmuxService.resumeStoppedRole(pane, directory: descriptor.projectPath, command: command, intentID: intentID)
         guard let identity = pane.workspaceIdentity else { throw AgentWorkflowError("The terminal identity is unavailable.") }
+        await refreshOrbieSessionPlacement(additional: [id])
         return identity
     }
 
@@ -91,19 +103,31 @@ extension AppCoordinator {
             guard let prepared = try tmuxService.agentLaunch(preparation) else { throw AgentWorkflowError("The Agent did not provide a resume command.") }
             launch = prepared
         } catch { throw AgentRoleRecovery.NotLaunched(reason: error.localizedDescription) }
-        let created = try await tmuxService.createSession(
-            baseName: "Orbie",
-            width: 120,
-            height: 40,
-            workingDirectory: descriptor.projectPath,
-            runCommand: launch.command,
-            launchPayload: launch.payload,
-            firstWindowName: "Resume",
-            creationID: creationID
-        )
+        guard let placement = orbieSessionPlacement else { throw AgentRoleRecovery.NotLaunched(reason: "The Orbie session is unavailable.") }
+        let identity: WorkspacePaneIdentity
+        do {
+            identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
+                if let session {
+                    let paneID = try await tmuxService.newWindow(
+                        sessionName: session.name, workingDirectory: descriptor.projectPath,
+                        windowName: "Resume", runCommand: launch.command, launchPayload: launch.payload,
+                        expectedWorkspacePane: session.identity, creationID: creationID
+                    )
+                    return .init(paneID: paneID, scope: .init(hostID: hostID, serverID: session.identity.serverID), pluginID: descriptor.pluginID)
+                }
+                let created = try await tmuxService.createSession(
+                    baseName: "Orbie", width: 120, height: 40, workingDirectory: descriptor.projectPath,
+                    runCommand: launch.command, launchPayload: launch.payload, firstWindowName: "Resume",
+                    creationID: creationID, sessionOptions: placement.sessionOptions
+                )
+                return .init(paneID: created.paneId, scope: .init(hostID: hostID, serverID: created.serverID), pluginID: descriptor.pluginID)
+            }
+        } catch let error as OrbieSessionPlacement.NotStarted {
+            throw AgentRoleRecovery.NotLaunched(reason: error.reason)
+        }
+        await refreshOrbieSessionPlacement(additional: [.init(hostID: hostID, paneID: identity.paneID)])
         let panes = await tmuxService.refreshPanes()
         windowManager.updatePaneStates(from: panes)
-        let identity = try Self.orbiterCreatedPane(.init(paneID: created.paneId, scope: .init(hostID: hostID, serverID: created.serverID), pluginID: descriptor.pluginID), panes: panes)
         agentModelPreferences.initialize(.init(pane: identity, defaults: newAgentModelShortcuts(pluginID: descriptor.pluginID, providerID: descriptor.providerID)), hostID: "local")
         return identity
     }

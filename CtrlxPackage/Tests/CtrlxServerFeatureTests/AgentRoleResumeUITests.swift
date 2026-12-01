@@ -98,6 +98,11 @@ struct AgentRoleResumeUITests {
             #expect(orbie.draft == "Keep this draft" && f.writes.isEmpty)
             window.contentView = nil
             coordinator.orbie = nil
+            await Task.yield()
+            for _ in 0..<100 where orbie.isBusy || orbie.isRefreshing {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            await orbie.saveDraft()
             try await f.cleanup()
         }
     }
