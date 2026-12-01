@@ -106,7 +106,8 @@
                                 onReference: { id, path in openFile(id, path: path) },
                                 imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
                                 htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
-                                onLoadEarlier: { await refresh(earlier: true) }
+                                onLoadEarlier: { await refresh(earlier: true) },
+                                pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot.instance)
                             )
                         }
                     } else {

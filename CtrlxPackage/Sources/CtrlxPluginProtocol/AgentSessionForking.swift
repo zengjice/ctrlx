@@ -12,6 +12,11 @@ public extension AgentSessionForking {
     }
 }
 
+/// Locates source history without opting into source launch configuration.
+public protocol AgentSourceSessionForking: AgentSessionForking {
+    func commandForFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation) async throws -> AgentForkLaunch
+}
+
 /// Native Fork also needs to preserve an unset default configuration root.
 /// This capability does not change LaunchCommand's sidecar wire format.
 public struct AgentForkLaunch: Sendable {

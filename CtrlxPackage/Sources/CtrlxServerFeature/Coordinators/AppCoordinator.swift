@@ -204,6 +204,10 @@
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await inheritedAgentForkLaunch(source)
                 },
+                sourceInvocation: { [weak self] source in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await agentForkSourceInvocation(source)
+                },
                 launch: { [weak self] source, windowName, prepared, providerID, creationID, inheritsSource in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     if let creationID {
@@ -891,7 +895,7 @@
             // Ensure the folder-drop plugins directory exists.
             paths.ensurePluginsDir()
 
-            var pluginIDs = ["claude-code", "codex", "traex"]
+            var pluginIDs = ["claude-code", "codex", "traex", "pi"]
             #if DEBUG
                 if CommandLine.arguments.contains("--e2e-test") {
                     pluginIDs.append("echo")

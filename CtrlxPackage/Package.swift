@@ -172,6 +172,10 @@ extension Target.Dependency {
         "CodexPluginCore"
     }
 
+    static var piPluginCore: Self {
+        "PiPluginCore"
+    }
+
     static var ctrlxCommon: Self {
         "CtrlxCommon"
     }
@@ -373,6 +377,10 @@ var targets: [Target] = [
             .dependenciesMacros,
         ]
     ),
+    .target(
+        name: "PiPluginCore",
+        dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
+    ),
     // End-to-end encryption module using CryptoKit (Apple) / Swift Crypto (Linux)
     .target(
         name: "CtrlxEncryption",
@@ -402,6 +410,7 @@ var targets: [Target] = [
             .ctrlxPluginProtocol,
             .claudeCodePluginCore,
             .codexPluginCore,
+            .piPluginCore,
             .vapor,
             .dependencies,
             .dependenciesMacros,
@@ -561,6 +570,10 @@ var targets: [Target] = [
         ]
     ),
     .testTarget(
+        name: "PiPluginCoreTests",
+        dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]
+    ),
+    .testTarget(
         name: "CtrlxEmojiTests",
         dependencies: [
             .ctrlxEmoji,
@@ -598,6 +611,7 @@ var targets: [Target] = [
         name: "CtrlxServerFeatureTests",
         dependencies: [
             "CtrlxServerFeature",
+            .piPluginCore,
             .dependenciesTestSupport,
             .clocks,
             .concurrencyExtras,

@@ -1,6 +1,26 @@
 import Foundation
 
 public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
+    /// Display ownership only; command authorization still uses the original instance.
+    public struct Source: Codable, Equatable, Sendable {
+        public let agentID: AgentID
+        public let pluginID: String
+        public let conversationID: String
+        public let runtimeID: String
+
+        public init(_ instance: AgentWorkflowInstance) {
+            self.agentID = instance.agentID
+            self.pluginID = instance.pluginID
+            self.conversationID = instance.conversationID
+            self.runtimeID = instance.processRuntimeID
+        }
+
+        public func matches(_ other: Self) -> Bool {
+            guard agentID == other.agentID, pluginID == other.pluginID, conversationID == other.conversationID else { return false }
+            return !conversationID.isEmpty || runtimeID == other.runtimeID
+        }
+    }
+
     public struct Action: Codable, Equatable, Sendable {
         public let id: String
         public let title: String
@@ -49,16 +69,21 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     public let text: String
     public let answer: String?
     public let activity: [String]
+    /// Stable IDs aligned with activity; absent on older peers.
+    public let activityIDs: [String]?
+    public let source: Source?
     public let pending: Bool
     public let issue: String?
     public let actions: [Action]
     public let references: [Reference]
 
-    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = []) {
+    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil) {
         self.id = id
         self.text = text
         self.answer = answer
         self.activity = activity
+        self.activityIDs = activityIDs
+        self.source = source
         self.pending = pending
         self.issue = issue
         self.actions = actions

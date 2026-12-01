@@ -14,6 +14,88 @@ import WebKit
 @MainActor
 @Suite(.serialized)
 struct OrbieChatReviewTests {
+    @Test(arguments: [false, true])
+    func localPendingStatusTracksApprovalWithoutChangingMessages(orbiter: Bool) async throws {
+        try await withFixture { coordinator, f, orbie in
+            let service = await f.orbiters()
+            var instance = try #require(orbie.instance)
+            var orbiterID: String?
+            if orbiter {
+                service.draft = .init(title: "Expert", goal: "Review", directory: f.root.path)
+                orbiterID = try await service.create(pluginID: "codex", providerID: nil)
+                let record = try #require(service.agents.first)
+                instance = try #require(service.currentInstance(record))
+            }
+            coordinator.orbiters = service
+            var message = AgentMessage(instance: instance, text: "Pending work")
+            message.status = .running
+            let hosting = NSHostingView(rootView: OrbieConversationView(messages: [message], title: "Orbie", orbiterID: orbiterID, onStop: { _ in }).environment(coordinator))
+            let window = mount(hosting)
+            defer { window.contentView = nil
+                window.close()
+            }
+            try await wait { self.webView(in: hosting) != nil }
+            let web = try #require(webView(in: hosting))
+            func waitForLabel(_ label: String) async throws {
+                try await wait { (try? await web.callAsyncJavaScript("return document.querySelector('.activity-label')?.textContent===label", arguments: ["label": label], in: nil, contentWorld: .page)) as? Bool == true }
+            }
+            try await waitForLabel("Working…")
+            let index = try #require(f.observations.firstIndex { $0.workspacePane == instance.workspacePane })
+            f.observations[index].readiness = .awaitingHuman
+            if orbiter {
+                await service.refresh()
+            } else {
+                await orbie.refresh()
+            }
+            try await waitForLabel("Your input is needed in the Agent tab.")
+            #expect(try await web.evaluateJavaScript("getComputedStyle(document.querySelector('.status-dots span')).animationName==='none'") as? Bool == true)
+            f.observations[index].readiness = .busy
+            if orbiter {
+                await service.refresh()
+            } else {
+                await orbie.refresh()
+            }
+            try await waitForLabel("Working…")
+            #expect(f.writes.isEmpty && message.issue == nil && message.answer == nil)
+        }
+    }
+
+    @Test
+    func resettingOrbieCannotApplyNewAgentApprovalToOldPendingMessages() async throws {
+        try await withFixture { coordinator, f, orbie in
+            orbie.draft = "Agent A work"
+            await orbie.send()
+            let oldMessage = try #require(orbie.messages.last)
+            await orbie.resetBinding()
+            try await orbie.create(pluginID: "codex", providerID: nil)
+            orbie.draft = "Agent B work"
+            await orbie.send()
+            let current = try #require(orbie.instance)
+            let index = try #require(f.observations.firstIndex { $0.workspacePane == current.workspacePane })
+            f.observations[index].readiness = .awaitingHuman
+            await orbie.refresh()
+            try #require(orbie.historyPage.messages.count == 2 && orbie.historyPage.messages.allSatisfy(\.isPending))
+            coordinator.agentRuntimeCatalog = f.catalog
+            coordinator.agentMessages = f.interaction
+            let response = try await coordinator.handleOrbieChat(.init(.snapshot(conversationID: "orbie", endingAt: nil), expectedHostID: f.hostID))
+            let snapshot = try #require(response.snapshot)
+            #expect(snapshot.messages[0].source == .init(oldMessage.instance))
+            #expect(snapshot.messages[1].source == .init(current))
+            let hosting = NSHostingView(rootView: OrbieConversationView(messages: orbie.historyPage.messages, title: "Orbie", onStop: { _ in }).environment(coordinator))
+            let window = mount(hosting)
+            defer { window.contentView = nil
+                window.close()
+            }
+            try await wait { self.webView(in: hosting) != nil }
+            let web = try #require(webView(in: hosting))
+            try await wait { (try? await web.evaluateJavaScript("document.querySelectorAll('.pending-status .activity-label').length===2 && document.querySelector('article:first-child .activity-label')?.textContent==='Working…' && document.querySelector('article:last-child .activity-label')?.textContent==='Your input is needed in the Agent tab.'")) as? Bool == true }
+            f.observations[index].readiness = .busy
+            await orbie.refresh()
+            try await wait { (try? await web.evaluateJavaScript("[...document.querySelectorAll('.pending-status .activity-label')].every(e=>e.textContent==='Working…')")) as? Bool == true }
+            #expect(f.writes.count == 2 && orbie.historyPage.messages.first?.instance.agentID == oldMessage.agentID)
+        }
+    }
+
     @Test
     func remoteEmptyDraftsCannotShareUndo() async throws {
         try await withFixture { coordinator, _, _ in

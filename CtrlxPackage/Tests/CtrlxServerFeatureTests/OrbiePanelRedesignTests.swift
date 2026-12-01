@@ -345,7 +345,8 @@ struct OrbiePanelRedesignTests {
                 let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(control, selector)
                 #expect(frame.width > 0 && frame.height > 0 && window.frame.contains(frame), Comment(rawValue: "\(identifier): \(frame), window: \(window.frame)"))
             }
-            _ = try await waitForConversation(delivery == .uncertain ? "document.body.innerText.includes('Read panel.swift')" : "document.body.innerText.includes('Waiting for a verified reply')", in: hosting)
+            let expected = delivery == .uncertain ? "Read panel.swift" : "Working…"
+            _ = try await waitForConversation("document.querySelector('.pending-status .activity-label')?.textContent==='\(expected)' && document.querySelector('.reply').hidden && !!document.querySelector('.pending-actions button')", in: hosting)
             if delivery == .running {
                 #expect(find("orbie-panel-open-agent", in: hosting) == nil)
             }

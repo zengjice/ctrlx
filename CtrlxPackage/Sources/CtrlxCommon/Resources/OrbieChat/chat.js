@@ -42,6 +42,7 @@
     copy: '<path d="M8 7V4h12v13h-3M4 8h12v13H4z"/>',
     more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     expand: '<path d="M9 4H4v5m0-5 6 6m5 10h5v-5m0 5-6-6"/>',
+    stop: '<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>',
     down: '<path d="M12 4v16m-6-6 6 6 6-6"/>'
   };
   function icon(kind) {
@@ -64,13 +65,33 @@
     el.append(icon(kind), node('span', 'sr-only', label));
     return el;
   }
+  function activityKeys(model, log) {
+    if (model.activityIDs?.length === model.activity.length && new Set(model.activityIDs).size === model.activity.length) {
+      return model.activityIDs.map(id => 'id:' + id);
+    }
+    const previous = [...log.children], activity = model.activity;
+    // Keep the longest old suffix in order, allowing recovery inserts between entries.
+    for (let start = 0; start < previous.length; start++) {
+      const keys = [];
+      let index = start;
+      activity.forEach((text, position) => {
+        if (previous[index]?.textContent === text) {
+          keys[position] = previous[index++].dataset.activityKey;
+        }
+      });
+      if (index === previous.length) {
+        return activity.map((_, position) => keys[position] || 'legacy:' + ++serial);
+      }
+    }
+    return activity.map(() => 'legacy:' + ++serial);
+  }
   function positionMenu(details) {
     const summary = details.querySelector('summary'), items = details.querySelector('.menu-items');
     items.style.maxHeight = Math.max(44, innerHeight - 16) + 'px';
     const bounds = summary.getBoundingClientRect(), height = items.offsetHeight, width = items.offsetWidth;
     const below = innerHeight - bounds.bottom - 8, above = bounds.top - 8;
     const top = below < height && above > below ? bounds.top - height : bounds.bottom;
-    const left = details.closest('.actions') ? bounds.left : bounds.right - width;
+    const left = details.closest('.actions,.pending-actions') ? bounds.left : bounds.right - width;
     items.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px';
     items.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + 'px';
   }
@@ -560,7 +581,7 @@
   window.orbieChat = {
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
-    update(messages, title, isDark) {
+    update(messages, title, isDark, pendingNotices = {}) {
       const firstID = root.firstElementChild?.dataset.messageId;
       const prepends = firstID && messages.findIndex(message => message.id === firstID) > 0;
       if (prepends) {
@@ -581,14 +602,15 @@
         if (!row) {
           const element = node("article");
           element.dataset.messageId = model.id;
-          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
+          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
           row.visible = false;
           row.observer = new IntersectionObserver(entries => {
             row.visible = entries.some(entry => entry.isIntersecting);
             if(row.visible && row.renderedAnswer !== row.model?.answer) renderAnswer(row);
           }, {rootMargin:'500px'});
           row.reply.append(row.author, row.body, row.issue);
-          element.append(row.user, row.reply, row.activity, row.actions);
+          row.status.append(row.statusActions);
+          element.append(row.user, row.status, row.reply, row.activity, row.actions);
           rows.set(model.id, row);
           root.append(element);
           row.observer.observe(element);
@@ -597,7 +619,7 @@
         row.model = model;
         row.element.classList.toggle("pending", model.pending);
         if (previous?.pending !== model.pending) {
-          if (model.pending) row.element.insertBefore(row.activity, row.reply);
+          if (model.pending) row.status.prepend(row.activity);
           else row.element.append(row.activity);
         }
         if(!previous || previous.text !== model.text) row.user.textContent = model.text;
@@ -612,26 +634,90 @@
             row.body.replaceChildren(node('p', 'issue', model.answer ? 'Preparing reply…' : ''));
           }
         }
-        if (!previous || JSON.stringify(previous.activity) !== JSON.stringify(model.activity) || previous.pending !== model.pending) {
-          const open = previous?.pending === model.pending && row.activity.querySelector('details')?.open === true;
-          const history = node('details');
-          history.open = open;
-          history.append(node('summary', '', model.pending ? model.activity.at(-1) || 'Working…' : 'Agent activity'));
-          for (const item of model.activity) history.append(node('p', '', item));
-          row.activity.replaceChildren(history);
-          row.activity.hidden = !model.activity.length;
+        const waiting = model.pending && !model.answer;
+        row.status.hidden = !model.pending;
+        const notice = model.issue || (model.pending ? pendingNotices[model.id] || '' : '');
+        const noticeChanged = row.statusNotice !== notice;
+        row.statusNotice = notice;
+        row.status.classList.toggle('has-issue', !!notice);
+        row.reply.hidden = waiting;
+        row.actions.hidden = waiting;
+        if (!previous || JSON.stringify(previous.activity) !== JSON.stringify(model.activity) || previous.pending !== model.pending || JSON.stringify(previous.activityIDs) !== JSON.stringify(model.activityIDs) || noticeChanged) {
+          const samePhase = previous?.pending === model.pending;
+          const oldHistory = samePhase ? row.activity.querySelector('details') : null;
+          const open = oldHistory?.open === true;
+          const label = model.pending ? notice || model.activity.at(-1) || 'Working…' : 'Agent activity';
+          const tag = model.activity.length ? 'summary' : 'div';
+          const oldSummary = samePhase ? row.activity.querySelector('.activity-summary') : null;
+          const summary = oldSummary?.tagName.toLowerCase() === tag ? oldSummary : node(tag, 'activity-summary');
+          if (!summary.firstChild) {
+            if (model.pending) {
+              const dots = node('span', 'status-dots');
+              dots.setAttribute('aria-hidden', 'true');
+              dots.append(node('span'), node('span'), node('span'));
+              summary.append(dots);
+            }
+            const text = node('span', 'activity-label');
+            if (model.pending) {
+              text.setAttribute('role', 'status');
+              text.setAttribute('aria-live', 'polite');
+            }
+            summary.append(text);
+          }
+          summary.querySelector('.activity-label').textContent = label;
+          if (model.activity.length) {
+            const history = oldHistory || node('details');
+            const log = history.querySelector('.activity-log') || node('div', 'activity-log');
+            const top = log.getBoundingClientRect().top;
+            const anchors = open ? [...log.children].filter(p => p.getBoundingClientRect().bottom > top && p.getBoundingClientRect().top < top + log.clientHeight)
+              .map(p => ({key: p.dataset.activityKey, offset: p.getBoundingClientRect().top - top})) : [];
+            // Keep the intended subpixel offset across updates; WebKit can round scrollTop.
+            if (open && log.orbieAnchor?.scrollTop === log.scrollTop) anchors.unshift(log.orbieAnchor);
+            const previousRows = new Map([...log.children].map(p => [p.dataset.activityKey, p]));
+            const keys = activityKeys(model, log);
+            const currentRows = new Map();
+            model.activity.forEach((item, index) => {
+              const key = keys[index], paragraph = previousRows.get(key) || node('p');
+              paragraph.dataset.activityKey = key;
+              if (paragraph.textContent !== item) paragraph.textContent = item;
+              if (log.children[index] !== paragraph) log.insertBefore(paragraph, log.children[index] || null);
+              currentRows.set(key, paragraph);
+            });
+            for (const [key, paragraph] of previousRows) if (!currentRows.has(key)) paragraph.remove();
+            if (summary.parentNode !== history) history.prepend(summary);
+            if (log.parentNode !== history) history.append(log);
+            history.open = open;
+            if (history.parentNode !== row.activity) row.activity.replaceChildren(history);
+            // Preserve a surviving visible entry, including its partial-line offset.
+            const anchor = anchors.find(item => currentRows.has(item.key));
+            if (anchor) {
+              const paragraph = currentRows.get(anchor.key);
+              const target = log.scrollTop + paragraph.getBoundingClientRect().top - log.getBoundingClientRect().top - anchor.offset;
+              const bounded = Math.max(0, Math.min(target, log.scrollHeight - log.clientHeight));
+              log.scrollTop = bounded;
+              log.orbieAnchor = {key: anchor.key, scrollTop: log.scrollTop, offset: target === bounded ? anchor.offset : paragraph.getBoundingClientRect().top - log.getBoundingClientRect().top};
+            } else if (anchors.length) {
+              log.scrollTop = 0;
+              log.orbieAnchor = null;
+            }
+          } else if (summary.parentNode !== row.activity) row.activity.replaceChildren(summary);
+          row.activity.hidden = !model.pending && !model.activity.length;
         }
-        row.issue.textContent = model.issue || (!model.answer ? model.pending ? "Waiting for a verified reply\u2026" : "Stopped waiting. Check the Agent tab for work still in progress." : "");
-        if (!previous || JSON.stringify(previous.actions) !== JSON.stringify(model.actions)) {
+        row.issue.textContent = model.pending ? '' : model.issue || (!model.answer ? 'Stopped waiting. Check the Agent tab for work still in progress.' : '');
+        if (!previous || JSON.stringify(previous.actions) !== JSON.stringify(model.actions) || previous.pending !== model.pending || !!previous.answer !== !!model.answer) {
           row.actions.replaceChildren();
+          row.statusActions.replaceChildren();
           const options = menu('Reply options');
           for (const action of model.actions) {
             const invoke = () => send({ kind: 'action', messageID: model.id, target: action.id });
-            if (action.id === 'copy') row.actions.append(iconButton(action.title, 'copy', invoke));
+            if (action.id === 'stop' && model.pending) row.statusActions.append(iconButton(action.title, 'stop', invoke));
+            else if (action.id === 'copy' && !waiting) row.actions.append(iconButton(action.title, 'copy', invoke));
             else options.items.append(button(action.title, invoke));
           }
-          options.items.append(button('Original replies', () => send({ kind: 'original', messageID: model.id })));
-          row.actions.append(options.details);
+          if (!waiting || options.items.childElementCount) {
+            options.items.append(button('Original replies', () => send({ kind: 'original', messageID: model.id })));
+            (waiting ? row.statusActions : row.actions).append(options.details);
+          }
         }
         if(themeChanged) for (const widget of row.widgets.values()) widget.setTheme(OrbieWidgets.defaultThemeTokens(dark ? "dark" : "light"));
         if(themeChanged) row.redrawDiagrams.forEach(redraw => redraw());

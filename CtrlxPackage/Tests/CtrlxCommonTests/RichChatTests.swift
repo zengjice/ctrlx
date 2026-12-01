@@ -1,5 +1,8 @@
 #if os(macOS)
     import AppKit
+    import CtrlxNetworking
+    import Observation
+    import SwiftUI
     import Testing
     import WebKit
     @testable import CtrlxCommon
@@ -1294,6 +1297,256 @@
             try await wait(web, "orbieChat.activeWidgets()===1")
         }
 
+        @Test(arguments: [390.0, 680.0, 1_000.0], [false, true])
+        func pendingStatusUsesOneLineAndShowsStopWithoutAnEmptyReply(width: Double, dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            var actions: [String] = []
+            renderer.onAction = { _, action in actions.append(action) }
+            renderer.update(messages: [.init(id: id, text: "调研这三个项目，制作一个对比网页给我看", answer: nil, pending: true, actions: [.init(id: "stop", title: "Stop Waiting")])], title: "Orbie", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 400))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.pending-status .activity-label')?.textContent==='Working…'")
+            #expect(try await bool(web, "document.querySelector('.reply').hidden && document.querySelector('.actions').hidden && !document.querySelector('.pending-status').hidden && document.querySelectorAll('.status-dots span').length===3 && document.querySelectorAll('.pending-status details,.pending-status .chat-menu').length===0"))
+            #expect(try await bool(web, "!document.body.textContent.includes('Waiting for a verified reply') && document.documentElement.scrollWidth<=innerWidth && (()=>{const r=document.querySelector('.pending-actions button').getBoundingClientRect();return r.width>=44 && r.height>=44 && r.right<=innerWidth})()"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.status-dots span')).animationName===(matchMedia('(prefers-reduced-motion:reduce)').matches?'none':'status-pulse')"))
+            if width == 390 {
+                try await saveEvidence(web, name: dark ? "pending-status-narrow-dark.png" : "pending-status-narrow-light.png")
+            }
+            renderer.update(messages: [.init(id: id, text: "调研这三个项目，制作一个对比网页给我看", answer: nil, activity: [String(repeating: "正在核对项目文档与功能差异，", count: 10)], pending: true, actions: [.init(id: "stop", title: "Stop Waiting")])], title: "Orbie", dark: dark)
+            try await wait(web, "document.querySelector('.pending-status summary')?.textContent.includes('正在核对项目文档')")
+            #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth && (()=>{const label=document.querySelector('.activity-label').getBoundingClientRect(),stop=document.querySelector('.pending-actions button').getBoundingClientRect();return label.right<stop.left && label.height<30 && stop.width>=44})()"))
+            if width == 390 {
+                try await saveEvidence(web, name: dark ? "pending-progress-narrow-dark.png" : "pending-progress-narrow-light.png")
+            }
+            _ = try await web.evaluateJavaScript("document.querySelector('.pending-actions button').click()")
+            for _ in 0..<50 where actions.isEmpty {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(actions == ["stop"])
+        }
+
+        @Test
+        func pendingIssuesStopAnimatingAndCompletionRestoresReplyActions() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            var actions: [String] = []
+            renderer.onAction = { _, action in actions.append(action) }
+            renderer.update(messages: [.init(id: id, text: "Check this task", answer: nil, activity: ["Searching documentation"], pending: true, actions: [.init(id: "stop", title: "Stop Waiting"), .init(id: "attachments", title: "Saved Attachments…")])], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.pending-status summary')?.textContent==='Searching documentation'")
+            _ = try await web.evaluateJavaScript("document.querySelector('.pending-actions summary').click();[...document.querySelectorAll('.pending-actions button')].find(b=>b.textContent==='Saved Attachments…').click()")
+            for _ in 0..<50 where actions.isEmpty {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(actions == ["attachments"])
+            renderer.update(messages: [.init(id: id, text: "Check this task", answer: nil, activity: ["Searching documentation"], pending: true, issue: "This message’s result is not confirmed.", actions: [.init(id: "stop", title: "Stop Waiting")])], title: "Orbie", dark: true)
+            try await wait(web, "document.querySelector('.pending-status.has-issue .activity-label')?.textContent==='This message’s result is not confirmed.'")
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.status-dots')).display==='none' && getComputedStyle(document.querySelector('.status-dots span')).animationName==='none' && document.querySelector('.reply').hidden"))
+            renderer.update(messages: [.init(id: id, text: "Check this task", answer: "Verified reply", activity: ["Searching documentation"], actions: [.init(id: "copy", title: "Copy Reply")])], title: "Orbie", dark: true)
+            try await wait(web, "document.querySelector('.markdown-body').textContent.trim()==='Verified reply'")
+            #expect(try await bool(web, "document.querySelector('.pending-status').hidden && !document.querySelector('.reply').hidden && !document.querySelector('.actions').hidden && !document.querySelector('.activity details').open && document.querySelector('.activity summary').textContent==='Agent activity' && !document.querySelector('.pending-actions button')"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.actions button').click()")
+            for _ in 0..<50 where actions.count < 2 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(actions == ["attachments", "copy"])
+            renderer.update(messages: [.init(id: id, text: "Check this task", answer: nil, issue: "The request failed.")], title: "Orbie", dark: false)
+            try await wait(web, "document.querySelector('.reply .issue')?.textContent==='The request failed.'")
+            #expect(try await bool(web, "document.querySelector('.pending-status').hidden && !document.querySelector('.reply').hidden"))
+        }
+
+        @MainActor @Observable
+        final fileprivate class PendingContext {
+            var connected = true
+            var instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 42, processRuntimeID: "42:start", workspacePane: .init(serverID: "test", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "current", displayName: "Orbie", workingDirectory: "/repo", capabilities: .init(maximumInputBytes: 32_000), readiness: .busy)
+        }
+
+        private struct PendingContextView: View {
+            let context: PendingContext
+            let messages: [RichChatMessage]
+            var body: some View {
+                RichChatConversation(messages: messages, title: "Orbie", onAction: { _, _ in }, onReference: { _, _ in }, imageLoader: { _, _ in Data() }, htmlLoader: { _, _ in Data() }, pendingStatus: .init(isConnected: context.connected, instance: context.instance))
+            }
+        }
+
+        @Test
+        func nativeConnectionAndApprovalChangesRefreshUnchangedMessages() async throws {
+            _ = NSApplication.shared
+            let context = PendingContext()
+            var earlier = context.instance
+            earlier.workspacePane.paneID = UUID()
+            earlier.conversationID = "previous"
+            let messages: [RichChatMessage] = [.init(id: UUID(), text: "Work", answer: nil, pending: true, source: .init(context.instance)), .init(id: UUID(), text: "Other Agent", answer: nil, activity: ["Earlier Agent is working"], pending: true, source: .init(earlier)), .init(id: UUID(), text: "Legacy unknown source", answer: nil, pending: true), .init(id: UUID(), text: "Earlier", answer: "Completed reply")]
+            let hosting = NSHostingView(rootView: PendingContextView(context: context, messages: messages))
+            let window = mount(hosting)
+            defer { window.contentView = nil
+                window.close()
+            }
+            func renderer(in view: NSView) -> WKWebView? {
+                if let web = view as? WKWebView {
+                    return web
+                }
+                return view.subviews.compactMap { renderer(in: $0) }.first
+            }
+            for _ in 0..<250 where renderer(in: hosting) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let web = try #require(renderer(in: hosting))
+            try await wait(web, "document.querySelector('.pending-status .activity-label')?.textContent==='Working…'")
+            context.connected = false
+            try await wait(web, "document.querySelector('.pending-status .activity-label')?.textContent==='Host is offline. Waiting to reconnect.'")
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.status-dots span')).animationName==='none'"))
+            context.instance.readiness = .awaitingHuman
+            context.connected = true
+            try await wait(web, "document.querySelector('.pending-status .activity-label')?.textContent==='Your input is needed in the Agent tab.'")
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.status-dots span')).animationName==='none'"))
+            #expect(try await bool(web, "document.querySelector('article:nth-child(2) .activity-label').textContent==='Earlier Agent is working' && document.querySelector('article:nth-child(3) .activity-label').textContent==='Waiting for an Agent update.'"))
+            context.instance.readiness = .busy
+            try await wait(web, "document.querySelector('.pending-status .activity-label')?.textContent==='Working…'")
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.status-dots span')).animationName===(matchMedia('(prefers-reduced-motion:reduce)').matches?'none':'status-pulse') && document.querySelector('article:last-child .markdown-body').textContent.includes('Completed reply') && document.querySelector('article:last-child .pending-status').hidden"))
+        }
+
+        @Test
+        func connectionStateTakesPriorityOverApprovalUntilReconnected() {
+            var instance = PendingContext().instance
+            instance.readiness = .awaitingHuman
+            #expect(RichChatPendingStatus(isConnected: false, instance: instance) == .offline)
+            #expect(RichChatPendingStatus(instance: instance) == .awaitingHuman(.init(instance)))
+            instance.readiness = .ready
+            #expect(RichChatPendingStatus(instance: instance) == .working)
+        }
+
+        @Test(arguments: [false, true], [
+            (pattern: "unique", updates: [19, 22, 24, 25]),
+            (pattern: "sparse", updates: [19, 22, 24, 25]),
+            (pattern: "sparse", updates: [25]),
+            (pattern: "dense", updates: [22, 24, 25]),
+        ])
+        func cappedActivityAnchorsTheVisibleEntryRatherThanItsArrayIndex(withIDs: Bool, scenario: (pattern: String, updates: [Int])) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            func label(_ entry: Int) -> String {
+                if scenario.pattern == "dense" {
+                    return switch entry {
+                    case 8: "Read settings.swift"
+                    case 13,
+                         18: "Listed files"
+                    default: "Searched files"
+                    }
+                }
+                return scenario.pattern == "sparse" && [1, 8, 12].contains(entry) ? "Searched files" : "Progress \(entry)"
+            }
+            func model(_ last: Int) -> RichChatMessage {
+                let entries = Array(max(1, last - 17)...last)
+                return .init(id: id, text: "Read activity", answer: nil, activity: entries.map(label), pending: true, activityIDs: withIDs ? entries.map(String.init) : nil)
+            }
+            renderer.update(messages: [model(18)], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 500))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.activity-log p').length===18")
+            _ = try await web.evaluateJavaScript("document.querySelector('.activity details').open=true")
+            try await wait(web, "document.querySelector('.activity-log').clientHeight===180")
+            _ = try await web.evaluateJavaScript("window.log=document.querySelector('.activity-log');window.readingEntry=log.children[7];log.scrollTop+=readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top+7;window.readingOffset=readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top;void 0;")
+            #expect(try await bool(web, "Math.abs(readingOffset+7)<=1"))
+            for last in scenario.updates {
+                _ = try await web.evaluateJavaScript("window.previousTail=log.lastElementChild;void 0;")
+                renderer.update(messages: [model(last)], title: "Orbie", dark: false)
+                try await wait(web, "log.lastElementChild!==previousTail && document.querySelector('.activity-summary').textContent==='\(label(last))'")
+                let expectedIndex = 8 - max(1, last - 17)
+                let state = try await web.evaluateJavaScript("JSON.stringify({key:readingEntry.dataset.activityKey,connected:readingEntry.isConnected,children:log.children.length,open:log.closest('details').open,top:readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top,saved:readingOffset,scroll:log.scrollTop,keys:[...log.children].map(p=>p.dataset.activityKey)})") as? String ?? "No reading state"
+                #expect(try await bool(web, "log.children[\(expectedIndex)]===readingEntry && log.children.length===18 && log.closest('details').open && Math.abs(readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top-readingOffset)<=1"), Comment(rawValue: "last=\(last), \(state)"))
+            }
+            renderer.update(messages: [model(26)], title: "Orbie", dark: false)
+            try await wait(web, "!readingEntry.isConnected")
+            #expect(try await bool(web, "log.closest('details').open && log.scrollTop>=0 && log.scrollTop<=log.scrollHeight-log.clientHeight"))
+        }
+
+        @Test(arguments: [false, true], [15, 18])
+        func backfilledActivityKeepsEveryOldEntryAndItsReadingPosition(withIDs: Bool, count: Int) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            func model(backfilled: Bool) -> RichChatMessage {
+                var entries = Array(1...count)
+                if backfilled {
+                    entries.insert(0, at: 3)
+                    entries = Array(entries.suffix(18))
+                }
+                let activity = entries.map { entry -> String in
+                    if entry == 0 {
+                        return "Recovered earlier activity"
+                    }
+                    if entry == 8 {
+                        return "Read settings.swift"
+                    }
+                    if count == 18 {
+                        return [13, 16].contains(entry) ? "Listed files" : "Searched files"
+                    }
+                    return [1, 15].contains(entry) ? "Searched files" : "Activity \(entry)"
+                }
+                return .init(id: id, text: "Read activity", answer: nil, activity: activity, pending: true, activityIDs: withIDs ? entries.map(String.init) : nil)
+            }
+            renderer.update(messages: [model(backfilled: false)], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 500))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.activity-log p').length===\(count)")
+            _ = try await web.evaluateJavaScript("document.querySelector('.activity details').open=true")
+            try await wait(web, "document.querySelector('.activity-log').clientHeight===180")
+            _ = try await web.evaluateJavaScript("window.log=document.querySelector('.activity-log');window.previousRows=[...log.children];window.readingEntry=previousRows[7];log.scrollTop+=readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top+7;window.readingOffset=readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top;void 0;")
+            #expect(try await bool(web, "Math.abs(readingOffset+7)<=1"))
+            renderer.update(messages: [model(backfilled: true)], title: "Orbie", dark: false)
+            try await wait(web, "log.children.length===\(min(18, count + 1)) && [...log.children].some(entry=>entry.textContent==='Recovered earlier activity')")
+            let evicted = max(0, count + 1 - 18)
+            #expect(try await bool(web, "previousRows.slice(\(evicted)).every((entry,index)=>log.children[index+(index+\(evicted)>=3?1:0)]===entry) && log.children[\(8 - evicted)]===readingEntry"))
+            #expect(try await bool(web, "log.closest('details').open && Math.abs(readingEntry.getBoundingClientRect().top-log.getBoundingClientRect().top-readingOffset)<=1"))
+        }
+
+        @Test
+        func expandedActivityKeepsItsScrollingElementAndReadingPosition() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID(), earlierID = UUID()
+            func messages(_ count: Int, pending: Bool = true) -> [RichChatMessage] {
+                [.init(id: earlierID, text: "Earlier", answer: String(repeating: "Earlier paragraph.\n\n", count: 25)), .init(id: id, text: "Activity", answer: pending ? nil : "Completed", activity: (1...count).map { "Progress \($0): inspect project files" }, pending: pending)]
+            }
+            renderer.update(messages: messages(15), title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 500))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('article:last-child .activity-log p').length===15")
+            _ = try await web.evaluateJavaScript("document.querySelector('article:last-child .activity details').open=true")
+            try await wait(web, "document.querySelector('article:last-child .activity-log').clientHeight===180")
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));window.scrollBy(0,-20);window.savedY=scrollY;window.savedLog=document.querySelector('article:last-child .activity-log');savedLog.scrollTop=165;void 0;")
+            try #require(try await bool(web, "savedLog.scrollTop===165"))
+            renderer.update(messages: messages(16), title: "Orbie", dark: false)
+            try await wait(web, "document.querySelectorAll('article:last-child .activity-log p').length===16")
+            #expect(try await bool(web, "document.querySelector('article:last-child .activity-log')===savedLog && savedLog.closest('details').open && Math.abs(savedLog.scrollTop-165)<=1 && Math.abs(scrollY-savedY)<=1"))
+            renderer.update(messages: messages(16), title: "Orbie", dark: false, pendingStatus: .offline)
+            try await wait(web, "document.querySelector('article:last-child .activity-label')?.textContent==='Host is offline. Waiting to reconnect.'")
+            #expect(try await bool(web, "document.querySelector('article:last-child .activity-log')===savedLog && Math.abs(savedLog.scrollTop-165)<=1"))
+            renderer.update(messages: messages(16, pending: false), title: "Orbie", dark: false)
+            try await wait(web, "document.querySelector('article:last-child .activity summary')?.textContent==='Agent activity'")
+            #expect(try await bool(web, "!document.querySelector('article:last-child .activity details').open"))
+        }
+
         @Test
         func activityUsesOneLineAndKeepsTheUsersDisclosureChoice() async throws {
             _ = NSApplication.shared
@@ -1457,7 +1710,7 @@
             return try #require(image.representation(using: .png, properties: [:]))
         }
 
-        private func mount(_ web: WKWebView) -> NSWindow {
+        private func mount(_ web: NSView) -> NSWindow {
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = web

@@ -8,6 +8,60 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct WorkspaceAgentProcessTests {
+    @Test("Node process titles resolve to the CLI launcher, not the JavaScript runtime")
+    func namedScriptLauncher() throws {
+        let parsed = WorkspaceAgentProcessArguments.Parsed(arguments: ["pi", "", ""], configurationRoots: [:], environment: ["PATH": "/runtime/bin:/usr/bin", "_": "/profile/bin/pi"])
+        let original = try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: "/runtime/bin/node", parsed: parsed, isExecutable: { $0 == "/profile/bin/pi" || $0 == "/runtime/bin/pi" })
+        #expect(original == "/profile/bin/pi")
+        #expect(try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: "/runtime/bin/node", parsed: parsed, isExecutable: { $0 == "/runtime/bin/pi" }) == "/runtime/bin/pi")
+        #expect(try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: "/bin/codex", parsed: parsed, isExecutable: { _ in true }) == nil)
+        #expect(throws: WorkspaceRecoveryError.self) { try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: "/runtime/bin/node", parsed: parsed, isExecutable: { _ in false }) }
+        let plainNode = WorkspaceAgentProcessArguments.Parsed(arguments: ["node", "/source/app.js"], configurationRoots: [:], environment: ["PATH": "/runtime/bin"])
+        #expect(throws: WorkspaceRecoveryError.self) { try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: "/runtime/bin/node", parsed: plainNode, isExecutable: { _ in true }) }
+    }
+
+    @Test("A Node process titled pi remains running when its launcher is unavailable", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_PI_TEST_EXECUTABLE"] != nil))
+    func nativePiWithoutLauncher() async throws {
+        let node = try #require((ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/node" }.first { FileManager.default.isExecutableFile(atPath: $0) })
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-pi-launcher-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ready = root.appendingPathComponent("ready")
+        let script = root.appendingPathComponent("cli.js")
+        try "process.title = 'pi'; require('fs').writeFileSync(process.argv[2], 'ready'); setInterval(() => {}, 1000);".write(to: script, atomically: true, encoding: .utf8)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: node)
+        process.arguments = [script.path, ready.path]
+        process.environment = ["PATH": "/usr/bin:/bin", "_": script.path]
+        let exits = AsyncStream<Int32> { continuation in
+            process.terminationHandler = { process in
+                continuation.yield(process.terminationStatus)
+                continuation.finish()
+            }
+        }
+        try process.run()
+        do {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(3))
+            while !FileManager.default.fileExists(atPath: ready.path), clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(FileManager.default.fileExists(atPath: ready.path))
+            let pid = String(process.processIdentifier)
+            let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+            await #expect(throws: WorkspaceRecoveryError.self) { try await WorkspaceAgentProcessClient.liveValue.invocation(pid, runtime) }
+            #expect(process.isRunning)
+        } catch {
+            process.terminate()
+            var exit = exits.makeAsyncIterator()
+            _ = await exit.next()
+            throw error
+        }
+        process.terminate()
+        var exit = exits.makeAsyncIterator()
+        #expect(await exit.next() != nil)
+    }
+
     @Test("Version discovery accepts Traex's installation line without hiding unknown output")
     func versionOutput() async {
         let cases: [(String, Int32, String?)] = [

@@ -92,10 +92,16 @@ private actor WorkspaceAgentProcessReader {
         guard sysctl(&mib, UInt32(mib.count), &bytes, &length, nil, 0) == 0 else {
             throw WorkspaceRecoveryError("The Agent startup configuration could not be read.")
         }
-        let parsed = try WorkspaceAgentProcessArguments.parse(Data(bytes.prefix(length)))
+        var parsed = try WorkspaceAgentProcessArguments.parse(Data(bytes.prefix(length)))
         let executable = removed ? parsed.executable : String(bytes: path.prefix { $0 != 0 }, encoding: .utf8)
         guard let executable, executable.hasPrefix("/") else { throw WorkspaceRecoveryError("The Agent executable could not be identified.") }
         try verifyProcess(processID, runtimeID)
+        if let script = try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: executable, parsed: parsed, isExecutable: FileManager.default.isExecutableFile(atPath:)) {
+            // Node's process.title changes kernel argv to `pi` and blank slots.
+            // Invoke the CLI launcher, never `node --version` or `node --session`.
+            parsed.arguments = [script] + parsed.arguments.dropFirst().filter { !$0.isEmpty }
+            return Startup(executable: script, parsed: parsed)
+        }
         return Startup(executable: executable, parsed: parsed)
     }
 
@@ -128,6 +134,24 @@ enum WorkspaceAgentProcessArguments {
         var configurationRoots: [String: String]
         var providerID: String?
         var environment: [String: String] = [:]
+    }
+
+    static func scriptExecutable(kernelExecutable: String, parsed: Parsed, isExecutable: (String) -> Bool) throws -> String? {
+        guard ["node", "bun"].contains(URL(fileURLWithPath: kernelExecutable).lastPathComponent) else { return nil }
+        guard
+            let name = parsed.arguments.first, name.wholeMatch(of: /[a-zA-Z][a-zA-Z0-9_-]{0,63}/) != nil,
+            name != "node", name != "bun" else {
+            throw WorkspaceRecoveryError("The Agent CLI launcher could not be verified. Its JavaScript runtime cannot be used for Fork or Resume.")
+        }
+        if let original = parsed.environment["_"], original.hasPrefix("/"), URL(fileURLWithPath: original).lastPathComponent == name, isExecutable(original) {
+            return original
+        }
+        guard
+            let launcher = (parsed.environment["PATH"] ?? "").split(separator: ":").filter({ $0.hasPrefix("/") })
+                .map({ URL(fileURLWithPath: String($0)).appendingPathComponent(name).path }).first(where: isExecutable) else {
+            throw WorkspaceRecoveryError("The Agent CLI launcher could not be verified. Add its executable to this session's PATH before Fork or Resume.")
+        }
+        return launcher
     }
 
     static func parse(_ data: Data) throws -> Parsed {
@@ -175,7 +199,7 @@ enum WorkspaceAgentProcessArguments {
                 providerID = value
                 continue
             }
-            guard name == "CODEX_HOME" || name == "TRAE_HOME" || name == "CLAUDE_CONFIG_DIR" else { continue }
+            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].contains(name) else { continue }
             guard value.hasPrefix("/"), roots[name] == nil || roots[name] == value else {
                 throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
             }

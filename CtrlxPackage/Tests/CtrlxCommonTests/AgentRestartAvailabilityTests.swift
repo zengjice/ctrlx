@@ -46,6 +46,28 @@ struct AgentRestartAvailabilityTests {
             item.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed
         }
 
+        @Test("pi supports Exit and Resume without advertising provider logout")
+        func piMenuTargets() throws {
+            let pane = PaneState(
+                paneId: "%1",
+                sessionName: "work",
+                currentPath: "/repo",
+                agentSession: .init(paneId: "%1", pluginID: "pi", processRuntimeID: "pi-process"),
+                claudeSessionID: UUID().uuidString,
+                workspaceIdentity: .init(serverID: "12:34", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            )
+            var chosen: RestartAgentSession?
+            let resume = makeNSMenu(items: AgentRestartMenu(panes: [pane], choose: { chosen = $0 }).contextMenuItems)
+            #expect(try #require(resume.items.first).isEnabled)
+            resume.performActionForItem(at: 0)
+            #expect(chosen?.source.pluginID == "pi")
+            let logout = makeNSMenu(items: AgentRestartMenu(panes: [pane], logoutBeforeResume: true, choose: { _ in Issue.record("Unexpected logout") }).contextMenuItems)
+            let parent = try #require(logout.items.first)
+            let explanation = try #require(parent.submenu?.items.first)
+            #expect(!explanation.isEnabled && explanation.title.contains("terminal"))
+            #expect(isRed(parent))
+        }
+
         @Test("A verified Agent has a direct action; shells and pending restarts cannot trigger it", arguments: [false, true])
         func menuTargets(logout: Bool) throws {
             var pane = PaneState(paneId: "%1", sessionName: "work", currentPath: "/repo", workspaceIdentity: .init(serverID: "12:34", sessionID: UUID(), windowID: UUID(), paneID: UUID()))

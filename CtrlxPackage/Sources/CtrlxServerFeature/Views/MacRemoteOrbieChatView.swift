@@ -258,7 +258,8 @@ struct RemoteOrbieConversation: View {
                 onReference: { id, path in openFile(id, path: path) },
                 imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
                 htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
-                originalRequestID: originalRequestID
+                originalRequestID: originalRequestID,
+                pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot?.instance)
             ).id(conversation)
             VStack(alignment: .leading, spacing: 8) {
                 if let attempt = draft.attempt {

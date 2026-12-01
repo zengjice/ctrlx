@@ -19,6 +19,40 @@ struct AgentWorkflowComposerTests {
         #expect(AgentWorkflowComposerInspection.readiness(native, composer: core.workflowComposer) == .ready)
     }
 
+    @Test("Native pi admits an empty composer and preserves a typed draft", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_PI_UI_EVIDENCE"] != nil))
+    func nativePiCapture() throws {
+        let root = try URL(fileURLWithPath: #require(ProcessInfo.processInfo.environment["CTRLX_PI_UI_EVIDENCE"]))
+        let registry = PluginRegistry()
+        registry.attachPaths(CtrlxPaths(stateRootOverride: root.appendingPathComponent("registry")))
+        let provider = try #require(registry.makeCore("pi") as? any AgentWorkflowProviding)
+        for (file, expected) in [("composer.txt", AgentWorkflowReadiness.ready), ("draft.txt", .unavailable)] {
+            let output = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+            let native = try AgentWorkflowTerminalCapture.parse(output)
+            #expect(AgentWorkflowComposerInspection.readiness(native, composer: provider.workflowComposer) == expected)
+        }
+    }
+
+    @Test("Native pi receipts pass Host delivery and final-answer verification", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_PI_UI_EVIDENCE"] != nil))
+    func nativePiTranscript() async throws {
+        struct Turn: Decodable { let sessionID, nativeTurnID, input, answer: String }
+        let root = try URL(fileURLWithPath: #require(ProcessInfo.processInfo.environment["CTRLX_PI_UI_EVIDENCE"]))
+        let turn = try JSONDecoder().decode(Turn.self, from: Data(contentsOf: root.appendingPathComponent("turn.json")))
+        let registry = PluginRegistry()
+        registry.attachPaths(CtrlxPaths(stateRootOverride: root.appendingPathComponent("registry")))
+        let provider = try #require(registry.makeCore("pi") as? any AgentWorkflowProviding)
+        let path = root.appendingPathComponent("session.jsonl").path
+        let parser = provider.workflowTranscript(conversationID: turn.sessionID, nativeTurnID: turn.nativeTurnID, prompt: turn.input, candidate: turn.answer)
+        let reader = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+        let native = PluginWorkflowTurn(nativeTurnID: turn.nativeTurnID, transcriptPath: path)
+        let delivery = try #require(await reader.verifyDelivery(native, input: turn.input))
+        let completion = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+        #expect(try await completion.start(at: delivery))
+        let result = try #require(await completion.verifiedOutcome(at: path, hasStop: true))
+        #expect(result.0 == .succeeded(turn.answer))
+        let wrongInput = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+        #expect(try await wrongInput.verifyDelivery(native, input: "Another task") == nil)
+    }
+
     @Test("Traex's rotating dim suggestions are empty input, while typed drafts are retained")
     func traexSuggestions() {
         let composer = AgentWorkflowComposer(prompt: "❯ ", dimPlaceholder: "Ask TRAE CLI to do anything", allowsAnyDimPlaceholder: true)

@@ -23,6 +23,45 @@ struct OrbieChatClientTests {
         )
     }
 
+    private struct LegacyMessage: Codable {
+        let id: UUID
+        let text: String
+        let answer: String?
+        let activity: [String]
+        let pending: Bool
+        let issue: String?
+        let actions: [RichChatMessage.Action]
+        let references: [RichChatMessage.Reference]
+    }
+
+    @Test
+    func optionalMessageSourceAndActivityIDsPreserveOldPeerDecoding() throws {
+        let original = instance(hostID: UUID())
+        let message = RichChatMessage(id: UUID(), text: "Work", answer: nil, activity: ["Same text", "Same text"], pending: true, activityIDs: ["first", "second"], source: .init(original))
+        let data = try JSONEncoder().encode(message)
+        #expect(try JSONDecoder().decode(RichChatMessage.self, from: data) == message)
+        let oldPeer = try JSONDecoder().decode(LegacyMessage.self, from: data)
+        let legacy = try JSONDecoder().decode(RichChatMessage.self, from: JSONEncoder().encode(oldPeer))
+        #expect(legacy.activity == message.activity && legacy.source == nil && legacy.activityIDs == nil)
+        var current = original
+        current.readiness = .awaitingHuman
+        #expect(RichChatPendingStatus(instance: current).notice(for: message) != nil)
+        #expect(RichChatPendingStatus(instance: current).notice(for: legacy) == "Waiting for an Agent update.")
+        #expect(RichChatPendingStatus.offline.notice(for: legacy) != nil)
+        current.conversationID = "replacement in the same pane"
+        #expect(RichChatPendingStatus(instance: current).notice(for: message) == nil)
+        var moved = original
+        moved.workspacePane.windowID = UUID()
+        #expect(RichChatMessage.Source(moved).matches(.init(original)))
+        let resumed = AgentWorkflowInstance(hostID: original.hostID, pluginID: original.pluginID, processID: 99, processRuntimeID: "99:new", workspacePane: original.workspacePane, paneID: original.paneID, conversationID: original.conversationID, displayName: original.displayName, workingDirectory: original.workingDirectory, capabilities: original.capabilities, readiness: .awaitingHuman)
+        #expect(RichChatPendingStatus(instance: resumed).notice(for: message) != nil)
+        var unbound = original
+        unbound.conversationID = ""
+        var otherUnbound = resumed
+        otherUnbound.conversationID = ""
+        #expect(!RichChatMessage.Source(unbound).matches(.init(otherUnbound)))
+    }
+
     @Test
     func oldAndOfflineHostsNeverReceiveChatCommands() async throws {
         var connected = false, supported = false, requests = 0
@@ -171,7 +210,7 @@ struct OrbieChatClientTests {
             let service = E2EEService(keyPair: key)
             try await service.establishSession(partnerPublicKey: peer.publicKeyData, partnerKeyId: peer.keyId, pairId: "isolated-budget-test")
             var page = OrbieChatSnapshot(hostID: UUID())
-            page.messages = (0..<3).map { _ in .init(id: UUID(), text: "Question", answer: String(repeating: "x", count: 300 * 1_024)) }
+            page.messages = (0..<3).map { _ in .init(id: UUID(), text: "Question", answer: String(repeating: "x", count: 300 * 1_024), activity: ["Read"], activityIDs: ["entry"], source: .init(instance(hostID: page.hostID))) }
             let large = WebSocketMessage.commandResponse(.init(commandId: UUID(), success: true, orbieChat: .init(hostID: page.hostID, snapshot: page)))
             let terminal = WebSocketMessage.terminalStream(.init(paneId: "%1", updateType: .dataChunk(.init(data: Data("hello\r\n".utf8)))))
             let comparisonEncoder = JSONEncoder()

@@ -32,6 +32,15 @@ struct OrbieConversationView: View {
         .init(messages: messages, agentTitles: Dictionary(uniqueKeysWithValues: (coordinator.orbiters?.agents ?? []).map { ($0.id, $0.title) }), offersGiveToOrbie: onGiveToOrbie != nil)
     }
 
+    private var pendingStatus: RichChatPendingStatus {
+        if let orbiterID {
+            let service = coordinator.orbiters
+            let instance = service?.record(forChatID: orbiterID).flatMap { service?.currentInstance($0) }
+            return .init(instance: instance)
+        }
+        return .init(instance: coordinator.orbie?.instance)
+    }
+
     private struct FileRequest: Equatable {
         let id = UUID()
         let messageID: UUID
@@ -44,7 +53,7 @@ struct OrbieConversationView: View {
         VStack(spacing: 0) {
             RichChatConversation(messages: presentedMessages, title: title, onAction: action, onReference: { id, path in
                 request = FileRequest(messageID: id, path: path)
-            }, imageLoader: loadImage, htmlLoader: loadHTML, onHeight: onHeight, originalRequestID: originalRequestID)
+            }, imageLoader: loadImage, htmlLoader: loadHTML, onHeight: onHeight, originalRequestID: originalRequestID, pendingStatus: pendingStatus)
             if let issue {
                 Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
             }

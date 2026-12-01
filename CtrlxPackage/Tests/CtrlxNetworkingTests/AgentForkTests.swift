@@ -26,11 +26,11 @@ struct AgentForkTests {
         #expect(AgentForkSource.unavailableReason(panes: [pane]) == nil)
         pane.currentPath = nil
         #expect(AgentForkSource.unavailableReason(panes: [pane])?.contains("directory") == true)
-        pane.agentSession?.pluginID = "pi"
-        #expect(AgentForkSource.unavailableReason(panes: [pane])?.contains("Codex or Claude Code") == true)
+        pane.agentSession?.pluginID = "unsupported"
+        #expect(AgentForkSource.unavailableReason(panes: [pane])?.contains("native session support") == true)
     }
 
-    @Test("Only recognized native Agent conversations can be forked; window reordering preserves identity", arguments: ["codex", "claude-code", "traex"])
+    @Test("Only recognized native Agent conversations can be forked; window reordering preserves identity", arguments: ["codex", "claude-code", "traex", "pi"])
     func sourceIdentity(pluginID: String) throws {
         var pane = PaneState(
             paneId: "%12",
@@ -50,7 +50,7 @@ struct AgentForkTests {
         pane.claudeSessionID = "--last"
         #expect(AgentForkSource(pane: pane) == nil)
         pane.claudeSessionID = UUID().uuidString
-        pane.agentSession?.pluginID = "pi"
+        pane.agentSession?.pluginID = "unsupported"
         #expect(AgentForkSource(pane: pane) == nil)
     }
 
