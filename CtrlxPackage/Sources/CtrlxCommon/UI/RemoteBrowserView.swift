@@ -47,15 +47,15 @@
                     HStack(spacing: 12) {
                         Button { session.submit(.back) } label: { Label("Back", symbol: .chevronLeft) }
                         #if os(macOS)
-                            .help("Back (⌘[)")
+                            .macShortcutHelp("Back", action: .browserBack)
                         #endif
                         Button { session.submit(.forward) } label: { Label("Forward", symbol: .chevronRight) }
                         #if os(macOS)
-                            .help("Forward (⌘])")
+                            .macShortcutHelp("Forward", action: .browserForward)
                         #endif
                         Button { session.submit(.reload) } label: { Label("Reload", symbol: .arrowClockwise) }
                         #if os(macOS)
-                            .help("Reload (⌘R)")
+                            .macShortcutHelp("Reload", action: .refresh)
                         #endif
                         #if os(macOS)
                             TextField("Search Google or enter address", text: $address, selection: $addressSelection)

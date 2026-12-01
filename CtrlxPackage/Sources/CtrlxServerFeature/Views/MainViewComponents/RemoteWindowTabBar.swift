@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 ///
 /// Supports the same affordances as the local bar:
 /// - Leading "+" menu opens Agent, Terminal and Browser tabs.
-/// - Window context menus open Files rooted in that window's pane.
+/// - Double-click renames terminal tabs; actions live in the workbench toolbar.
 /// - Drag-to-reorder for tmux windows (pushed to the host via
 ///   `MoveTmuxWindows`) and client-private file/browser tabs.
 /// - Cross-divider drag/split toggle so any tab can be sent
@@ -39,7 +39,6 @@ struct RemoteWindowTabBar: View {
     let onNewWindow: () -> Void
     @Binding var isNewTabMenuPresented: Bool
     let agentConfiguration: NewAgentTabConfiguration
-    let windowMenuItems: (TmuxWindow) -> [ContextMenuItem]
     let onRenameWindow: (TmuxWindow) -> Void
     let onSelectBrowserTab: (UUID) -> Void
     let onCloseBrowserTab: (UUID) -> Void
@@ -53,7 +52,6 @@ struct RemoteWindowTabBar: View {
     let onReorderBrowserTabs: ([UUID]) -> Void
     var onSelectFileTab: ((UUID) -> Void)?
     var onCloseFileTab: ((UUID) -> Void)?
-    let linkedTabActions: LinkedTabSourceActions
     var onNewResource: ((ResourceTabKind) -> Void)?
     var onDetachWindow: ((TmuxWindow, CGPoint?) -> Void)?
 
@@ -292,9 +290,6 @@ struct RemoteWindowTabBar: View {
         }
         .tabStripItemStyle(isSelected: selected, isOnRightSplit: onRight, isSplit: isSplit)
         .workbenchDraggable(payload, label: tab.title) { TabDragPreview(label: tab.title, symbol: .folder) }
-        .stableContextMenu {
-            linkedTabMenuItems(for: payload)
-        }
     }
 
     private func windowTab(_ window: TmuxWindow) -> some View {
@@ -332,7 +327,6 @@ struct RemoteWindowTabBar: View {
             .background(WindowTabDragSource(windowID: window.stableId, label: windowName) { point in
                 onDetachWindow?(window, point)
             })
-            .stableContextMenu { windowMenuItems(window) }
             .simultaneousGesture(TapGesture(count: 2).onEnded { onRenameWindow(window) })
 
             TabReturnToMainButton(tab: payload, name: windowName)
@@ -375,20 +369,6 @@ struct RemoteWindowTabBar: View {
             onSelect: { onSelectBrowserTab(tab.id) },
             onClose: { onCloseBrowserTab(tab.id) },
             onToggleSplit: { onToggleSplit(payload) }
-        )
-        .stableContextMenu {
-            linkedTabMenuItems(for: payload)
-        }
-    }
-
-    private func linkedTabMenuItems(for payload: TabDragPayload) -> [ContextMenuItem] {
-        guard let sourcePaneID = sessionTabs?.sourcePaneID(for: payload) else { return [] }
-        let isSourceAvailable = groupPanes.contains { $0.paneId == sourcePaneID }
-        let isAgentSource = groupPanes.first { $0.paneId == sourcePaneID }?.agentSession != nil
-        return (workbenchContext?.detachmentMenuItems(for: payload) ?? []) + linkedTabActions.menuItems(
-            paneID: sourcePaneID,
-            isSourceAvailable: isSourceAvailable,
-            isAgentSource: isAgentSource
         )
     }
 

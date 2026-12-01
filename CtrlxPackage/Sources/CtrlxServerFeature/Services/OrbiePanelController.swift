@@ -158,7 +158,7 @@ final class OrbiePanelController {
 
     private func observeShortcut() {
         guard active else { return }
-        let state = withObservationTracking { (settings.orbieShortcutRaw, enabled()) } onChange: { [weak self] in
+        let state = withObservationTracking { (settings.orbieShortcutRaw, enabled() && !settings.keyboardShortcuts.isRecording) } onChange: { [weak self] in
             Task { @MainActor in self?.observeShortcut() }
         }
         let value = state.1 ? state.0 : nil
@@ -168,12 +168,12 @@ final class OrbiePanelController {
         registeredValue = value
         shortcutIssue = nil
         guard let value else { return }
-        guard let shortcut = OrbieShortcut(rawValue: value) else { shortcutIssue = "Choose a valid Orbie global shortcut in General settings."
+        guard let shortcut = OrbieShortcut(rawValue: value) else { shortcutIssue = "Choose a valid Orbie global shortcut in Keyboard Shortcuts settings."
             return
         }
         do {
             registration = try hotkeys.register(shortcut) { [weak self] in
-                guard let self, active, enabled(), registeredValue == shortcut.rawValue else { return }
+                guard let self, active, enabled(), !settings.keyboardShortcuts.isRecording, registeredValue == shortcut.rawValue else { return }
                 toggle()
             }
         } catch { shortcutIssue = error.localizedDescription }

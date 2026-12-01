@@ -50,7 +50,7 @@ struct MacVoiceInputButton: View {
             .accessibilityHidden(true)
         }
         .disabled((!context.canSend || isSuspended) && voice.phase == .idle)
-        .help("Hold to talk, release to insert. Click or ⌘⌥M to start / stop. Text is not sent automatically.")
+        .macShortcutHelp("Hold to talk, release to insert. Click to start / stop. Text is not sent automatically.", action: .voiceInput)
         .accessibilityLabel("Voice Input")
         .accessibilityValue(voice.phase.accessibilityValue)
         .accessibilityHint(voice.phase.accessibilityHint)

@@ -311,7 +311,17 @@ private struct AgentWorkflowRunTaskView: View {
                     Text("No initial task was provided for this run.").foregroundStyle(.secondary)
                 }
                 if let attachments {
-                    ForEach(attachments) { AgentWorkflowAttachmentLabel(attachment: $0) }
+                    ForEach(attachments) { attachment in
+                        #if os(macOS)
+                            if ["image/png", "image/jpeg"].contains(attachment.mediaType) {
+                                AgentWorkflowAttachmentPreview(attachment: attachment, endpoint: endpoint, hostID: hostID)
+                            } else {
+                                AgentWorkflowAttachmentLabel(attachment: attachment)
+                            }
+                        #else
+                            AgentWorkflowAttachmentLabel(attachment: attachment)
+                        #endif
+                    }
                 } else if !input.attachmentIDs.isEmpty, error == nil, endpoint.isConnected {
                     ProgressView("Loading attachments…")
                 }

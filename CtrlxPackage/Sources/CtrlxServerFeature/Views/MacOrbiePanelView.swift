@@ -253,7 +253,8 @@ public struct MacOrbiePanelView: View {
                 .help(canOpenTerminal ? openTabTitle : "The terminal is unavailable. Use the recovery controls below.")
                 .disabled(!canOpenTerminal).accessibilityIdentifier("orbie-panel-terminal")
             Button { openFull() } label: { Label("Full Conversation", symbol: .arrowUpLeftAndArrowDownRight) }
-                .keyboardShortcut("j", modifiers: .command).help("Full Conversation (⌘J)")
+                .macKeyboardShortcut(.orbieFullConversation, settings: coordinator.settings.keyboardShortcuts)
+                .help(coordinator.settings.keyboardShortcuts.help("Full Conversation", for: .orbieFullConversation))
             actionsButton
             Button { coordinator.orbiePanel.dismiss(restoreFocus: true) } label: { Label("Close", symbol: .xmark) }
                 .help("Close (Esc)").accessibilityIdentifier("orbie-panel-close")
@@ -304,8 +305,8 @@ public struct MacOrbiePanelView: View {
             coordinator.orbiePanel.setPopoverPresented(true)
             showsActions.toggle()
         } label: { Label("Actions", symbol: .ellipsis) }
-            .keyboardShortcut("k", modifiers: .command)
-            .help("Actions (⌘K)")
+            .macKeyboardShortcut(.orbieActions, settings: coordinator.settings.keyboardShortcuts)
+            .help(coordinator.settings.keyboardShortcuts.help("Actions", for: .orbieActions))
             .accessibilityIdentifier("orbie-panel-actions")
             .popover(isPresented: $showsActions, arrowEdge: .bottom) { actions }
     }

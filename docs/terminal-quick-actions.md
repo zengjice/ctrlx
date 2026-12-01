@@ -33,6 +33,22 @@ Host; an older Viewer still disables the action locally from cached Working stat
 See [Codex hook approval](plugins/codex.md#approving-changed-hooks-without-leaving-the-conversation)
 for input checks and compatibility limits.
 
+## Mac tab actions
+
+The workbench toolbar follows the iOS tab toolbar: choose existing Files,
+Browser or Simulator tabs, create tabs from **+**, Fork, fit the terminal, and
+close the selected tab. These actions follow the focused side of a split and
+also work in detached workbenches. **Close Tab** uses the existing tab close
+confirmation, rather than closing the whole session.
+
+Terminal content right-click exposes Agent actions, workflow, copying terminal
+text and tab actions, following the iOS More menu. Creation choices live in the
+toolbar and tab strip's **+** picker. Individual tab titles have no context menu;
+double-click rename, split buttons and dragging into another window remain.
+Newly opened Git starts at position 0. Human Files tabs follow Git, in opening
+order; opening one does not change the placement of Agent-owned Files groups.
+Subsequent user dragging and saved ordering remain available.
+
 ## iOS terminal More menu
 
 Agent actions appear first in this order: **Trust and Refresh Hooks** (Codex),
@@ -86,7 +102,15 @@ own editing menu. A disconnected or replaced source cannot run stale menu action
 
 ## Mac keyboard shortcuts
 
-The File, Edit, View and Window menus show the fixed shortcuts. New-session,
+**Settings → Keyboard Shortcuts** lists the application shortcuts in one place.
+Click a binding to record a replacement, clear it to disable it, or restore its
+default. Changes are device-local, persist across relaunch, and apply immediately
+to menus, Host/Viewer browsers and detached workspaces. Application bindings require
+Command. Conflicting CtrlX bindings and standard macOS editing/window shortcuts
+are rejected without replacing the old binding. Orbie's existing optional global
+shortcut is configured on this page and retains its previous saved value.
+
+The File, Edit, View and Window menus show the current shortcuts. New-session,
 new-terminal, session-search and voice buttons also show them in their help text.
 Commands target the active workbench
 window. Tab navigation, new terminals and close-tab follow the last focused side
@@ -95,7 +119,7 @@ New terminal tabs use the selected Files directory on the focused side, then the
 source terminal's current directory. Local workspaces fall back to the retained
 Git directory, then the home directory, without taking the other side's Files path.
 
-| Shortcut | Action |
+| Default shortcut | Action |
 |---|---|
 | Command-N | Open the local New Session picker |
 | Command-T | Create a shell below the focused terminal pane in the same tab; bottom : top starts at 1:5 |
@@ -122,7 +146,8 @@ bound. Extended actions use the same Command-Option modifiers as navigation.
 Command-T inherits the focused terminal's directory and focuses the new bottom
 pane. It requires a visible terminal; remote Hosts must advertise split sizing.
 Rich-text and control-sequence copy remain menu actions without default shortcuts.
-Shortcuts are fixed; Settings does not provide a shortcut editor.
+The standard macOS copy/paste, Settings, Quit and window-management shortcuts,
+plus Return/Escape inside dialogs, retain their normal behavior.
 
 ### Mac Agent notes
 
@@ -206,6 +231,9 @@ pane with no local selection, it forwards Command-C unchanged as CSI-u so Codex
 can copy its own composer/transcript selection through the existing clipboard
 path. This applies to local and remote Mac terminals, only in the focused pane;
 it never substitutes Control-C or forwards copy to an ordinary shell.
+Terminal copy/paste handles plain Command-C and Command-V. Combinations with
+additional Control, Option or Shift modifiers continue to application shortcuts,
+including custom bindings such as Command-Option-V.
 
 ## Status bar
 

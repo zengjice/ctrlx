@@ -762,7 +762,22 @@
 
         func contentMenuItems(for event: NSEvent) -> [ContextMenuItem]? {
             guard event.type == .rightMouseDown, !event.modifierFlags.contains(.option), !isEditorActive else { return nil }
-            return onContextMenu?()
+            guard var items = onContextMenu?() else { return nil }
+            guard !items.isEmpty else { return items }
+            let copy = ContextMenuItem.button(title: "Copy Terminal Text", symbol: .docOnClipboard) { [weak self] in
+                guard let self else { return }
+                let text = String(decoding: terminalView.getTerminal().getBufferAsData(), as: UTF8.self)
+                @Dependency(ClipboardClient.self) var clipboard
+                clipboard.setString(text)
+            }
+            let index = items.firstIndex {
+                if case .divider = $0 {
+                    return true
+                }
+                return false
+            } ?? items.count
+            items.insert(copy, at: index)
+            return items
         }
 
         weak var voiceInputRouter: TerminalQuickActionRouter?
@@ -1553,7 +1568,8 @@
             // wrong tmux target. Only act when this pane actually has focus.
             guard window?.firstResponder === terminalView else { return false }
 
-            guard event.modifierFlags.contains(.command) else {
+            // Modified combinations belong to configurable application shortcuts.
+            guard event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else {
                 return false
             }
 
@@ -1590,7 +1606,6 @@
                 }
                 if
                     scrollingAgentID == "codex",
-                    event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                     let onRawInput {
                     // CSI-u preserves Command (Super); TmuxKey conversion would
                     // lose that modifier. Never substitute interrupting Ctrl+C.

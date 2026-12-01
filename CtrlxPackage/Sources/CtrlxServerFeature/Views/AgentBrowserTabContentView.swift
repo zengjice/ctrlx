@@ -32,13 +32,13 @@ struct AgentBrowserTabContentView: View {
                 }
                 Button { state.service.back(state) } label: { Label("Back", symbol: .chevronLeft) }
                     .disabled(state.isRemotelyControlled)
-                    .help("Back (⌘[)")
+                    .macShortcutHelp("Back", action: .browserBack)
                 Button { state.service.forward(state) } label: { Label("Forward", symbol: .chevronRight) }
                     .disabled(state.isRemotelyControlled)
-                    .help("Forward (⌘])")
+                    .macShortcutHelp("Forward", action: .browserForward)
                 Button { state.service.reload(state) } label: { Label("Reload", symbol: .arrowClockwise) }
                     .disabled(state.isRemotelyControlled)
-                    .help("Reload (⌘R)")
+                    .macShortcutHelp("Reload", action: .refresh)
                 TextField("Search Google or enter address", text: $address, selection: $addressSelection)
                     .focused($editingAddress)
                     .onSubmit(navigate)
