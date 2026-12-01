@@ -59,6 +59,13 @@ public protocol PluginCore: Actor {
     func shutdown() async
 }
 
+/// Some native hooks run before the Agent decides whether to continue. A core
+/// may defer those frames without holding the ingress FIFO or their hook ACK.
+/// The Host retains the original kernel peer for every deferred event.
+public protocol PluginDeferredIngress: PluginCore {
+    func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool
+}
+
 // MARK: - PluginHost
 
 /// The callback channel the app hands each core at `initialize`. `Sendable` so a

@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Antigravity CLI 1.5 hook adapter. Transport from CtrlX's sidecar template."""
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.1.1"
+SETTINGS = {}
+ENV = {}
+SUBMITTED = {}
+PROJECTS = {}
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
+from hook import current_turn, user_text
+
+
+def _read_exactly(n):
+    """Read exactly n bytes from stdin, or None on EOF. A single buffer.read(n)
+    can return fewer bytes than asked (a pipe delivers data in chunks) — looping
+    here is what keeps a large body from being truncated mid-frame."""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sys.stdin.buffer.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_message():
+    """Block until one full message arrives. Returns the decoded dict, or None on EOF."""
+    header = b""
+    while b"\r\n\r\n" not in header:
+        ch = sys.stdin.buffer.read(1)
+        if not ch:
+            return None  # stdin closed → CtrlX is gone, exit the loop
+        header += ch
+    length = 0
+    for line in header.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    body = _read_exactly(length) if length else b""
+    if body is None:
+        return None  # EOF mid-body
+    return json.loads(body)
+
+
+def write_message(msg):
+    body = json.dumps(msg).encode("utf-8")
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    sys.stdout.buffer.flush()
+
+
+def respond(req_id, result):
+    """Answer a request. `result` may be any JSON value (use {} when you have nothing)."""
+    write_message({"id": req_id, "result": result})
+
+
+def fail(req_id, code, message):
+    write_message({"id": req_id, "error": {"code": code, "message": message}})
+
+
+def notify(method, params):
+    """Send a fire-and-forget notification to CtrlX (no `id` → no response)."""
+    write_message({"method": method, "params": params})
+
+
+def log(level, message):
+    """Structured log line. level ∈ {"debug","info","warn","error"}. Shows in Settings → View Logs."""
+    notify("log", {"level": level, "message": message})
+
+
+def settled_stop(payload):
+    """The native summary stays RUNNING until every Stop hook has returned.
+
+    The final native step must still be the one observed by this Stop. This
+    rejects both a previous hook-continued answer and a cached idle summary.
+    """
+    try:
+        artifact = Path(payload['artifactDirectoryPath']).resolve()
+        path = Path(payload['transcriptPath'])
+        expected = payload['nativeTranscriptTail']
+        if (artifact.name != payload['conversationId'] or not path.is_absolute()
+                or not path.resolve().is_relative_to(artifact) or type(expected.get('step')) is not int):
+            return False
+        database = artifact.parent.parent/'conversation_summaries.db'
+        connection = sqlite3.connect(database.as_uri()+'?mode=rw', uri=True, timeout=0)
+        try:
+            # macOS SQLite needs a writable handle for native WAL shared memory.
+            # rw never creates a missing database; query_only prohibits SQL writes.
+            connection.execute('PRAGMA query_only=ON')
+            def summary():
+                return connection.execute('SELECT status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?', (payload['conversationId'],)).fetchone()
+            saved = summary()
+            if not saved or saved[0] != 'CASCADE_RUN_STATUS_IDLE' or saved[1]:
+                return False
+            if saved[2] != expected['step'] + 1:
+                # agy 1.5 persists an ERROR's terminal GENERIC/DONE step only
+                # after Stop hooks finish; that step is absent from JSONL.
+                error = payload.get('error')
+                if (payload.get('terminationReason') != 'ERROR' or not isinstance(error,str) or not error
+                        or saved[2] != expected['step'] + 2):
+                    return False
+                database = artifact.parent.parent/'conversations'/(payload['conversationId']+'.db')
+                connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=rw',))
+                final = connection.execute('SELECT step_type,status,step_payload FROM native.steps WHERE idx=?', (saved[2]-1,)).fetchone()
+                if not final or final[:2] != (17,3) or not isinstance(final[2],bytes) or error.encode() not in final[2]:
+                    return False
+            def revision():
+                value=path.stat()
+                return value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns
+            before = revision()
+            with path.open('rb') as source:
+                source.seek(-1,2)
+                if source.read(1) != b'\n':
+                    return False
+            boundary = {}
+            selected = current_turn(path, boundary=boundary)
+            matched = (selected is not None and boundary == expected
+                    and 'step-' + str(selected[0]['step_index']) == payload['nativeTurnID']
+                    and user_text(selected[0].get('content') or '') == payload['input']
+                    and selected[1] == payload.get('answer')
+                    and before == revision() and saved == summary())
+            return matched
+        finally:
+            connection.close()
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return False  # Missing, busy or changed native evidence stays unverified.
+
+
+def handle_translate_event(req_id, params):
+    context = params.get('context') or {}
+    payload = params.get('payload') or {}
+    pane, conversation = context.get('TMUX_PANE'), payload.get('conversationId')
+    turn, path = payload.get('nativeTurnID'), payload.get('transcriptPath')
+    event = payload.get('hookEventName')
+    if not pane or not conversation or not turn or not path:
+        respond(req_id, None)
+        return
+    failed = payload.get('terminationReason') not in ('NO_TOOL_CALL','TERMINAL_STEP_TYPE','INJECTED_RESPONSE')
+    if event == 'Stop' and (payload.get('fullyIdle') is True or failed) and not settled_stop(payload):
+        respond(req_id, None)
+        return
+    project = payload.get('cwd')
+    if isinstance(project,str) and os.path.isabs(project):
+        PROJECTS[project] = time.time() - 978307200
+        save_projects()
+    result = dict(pluginID='antigravity', sessionID=conversation, tmuxPane=pane,
+                  projectPath=payload.get('cwd'), appActions=[],
+                  sourceSequence=payload.get('sourceSequence'))
+    bridge = context.get('CTRLX_INGRESS_ACK') == '1' and context.get('CTRLX_WORKFLOW_VERSION') == '1'
+    if bridge:
+        result['workflowBridgeVersion'] = 1
+    if event == 'SessionStart':
+        result.update(conversationStarted=True, state={'idle':{}})
+    elif event == 'PreInvocation':
+        result['state'] = {'working':{}}
+        identity = (conversation, turn, path, payload.get('input'), payload.get('nativeSubmittedAt'))
+        if bridge and SUBMITTED.get(pane) != identity:
+            result['workflow'] = dict(kind='submitted', nativeTurnID=turn, transcriptPath=path, text=payload['input'])
+            SUBMITTED[pane] = identity
+    elif event == 'Stop':
+        pending = not failed and payload.get('fullyIdle') is not True
+        answer = payload.get('answer') or ''
+        text = payload.get('error') or ('Antigravity stopped: ' + str(payload.get('terminationReason'))) if failed else answer
+        result['state'] = {'working':{}} if pending else {'doneWorking':{'summary':text or None}}
+        if not pending:
+            result['notification'] = dict(title='Antigravity CLI', body=text[:360] or 'Finished working')
+        if bridge and (failed or answer or pending):
+            result['workflow'] = dict(kind='failed' if failed else 'stopCandidate', nativeTurnID=turn,
+                                      transcriptPath=path, text=text, hasPendingWork=pending)
+        if not failed and not answer:
+            result['emptyStopTurn'] = dict(nativeTurnID=turn,transcriptPath=path)
+    else:
+        respond(req_id, None)
+        return
+    respond(req_id, result)
+
+
+def cli(params, arguments):
+    env = dict(os.environ)
+    root = (params or {}).get('configRoot')
+    if root:
+        if not os.path.isabs(root):
+            raise ValueError('Choose an absolute Antigravity Gemini configuration directory.')
+        env['ANTIGRAVITY_GEMINI_DIR'] = root
+    result = subprocess.run([SETTINGS.get('command_path') or 'agy', *arguments], env=env,
+                            input='', capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise ValueError((result.stderr or result.stdout or 'Antigravity CLI failed.')[-2000:])
+    return result.stdout
+
+
+def installed_entry(params):
+    return next((e for e in json.loads(cli(params, ['plugin','list','--json'])) if e.get('name') == 'ctrlx'), None)
+
+
+def owned(entry):
+    if not entry or not entry.get('path'):
+        return False
+    try:
+        return 'CtrlX Antigravity hook' in (Path(entry['path'])/'scripts/hook.py').read_text()
+    except OSError:
+        return False
+
+
+def handle_install(req_id, params):
+    entry = installed_entry(params)
+    if entry and not owned(entry):
+        raise ValueError('An unrelated native plugin named ctrlx is installed. Resolve that name conflict in agy before installing.')
+    root = Path(os.environ['CTRLX_PLUGIN_ROOT'])
+    with tempfile.TemporaryDirectory(prefix='ctrlx-agy-') as temporary:
+        stage = Path(temporary)
+        (stage/'.antigravity-plugin').mkdir()
+        (stage/'.antigravity-plugin/plugin.json').write_text(json.dumps(dict(name='ctrlx', displayName='CtrlX', version=VERSION, description='CtrlX terminal, files, browser and workflow integration.')))
+        script = stage/'scripts/hook.py'
+        script.parent.mkdir()
+        script.write_text((root/'scripts/hook.py').read_text().replace(repr('__CTRLX_INGRESS_SOCK__'), repr(os.environ['CTRLX_INGRESS_SOCK'])).replace(repr('__CTRLX_OTLP_ENDPOINT__'), repr(ENV.get('otlpReceiverEndpoint') or '')))
+        # Hooks run from the installed plugin root, never the temporary stage.
+        command = shlex.quote(sys.executable) + ' ./scripts/hook.py'
+        hooks = {name:[dict(type='command', command=command, timeout=10)] for name in ('SessionStart','PreInvocation','PostInvocation','Stop')}
+        (stage/'hooks.json').write_text(json.dumps({'ctrlx':dict(enabled=True, **hooks)}))
+        skills = Path(ENV.get('marketplaceSource') or '')/'ctrlx/skills'
+        if skills.is_dir():
+            shutil.copytree(skills, stage/'skills')
+        cli(params, ['plugin','validate','--strict',str(stage)])
+        cli(params, ['plugin','install',str(stage)])
+    respond(req_id, {'installed':{'message':'Antigravity CtrlX plugin installed. Restart agy to load its hooks and skills.'}})
+
+
+def handle_install_status(req_id, params):
+    try:
+        entry = installed_entry(params)
+        respond(req_id, {'installed':{'version':entry.get('version','')}} if owned(entry) and entry.get('enabled') else {'notInstalled':{}})
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        respond(req_id, {'agentUnavailable':{}})
+
+
+def publish_projects():
+    notify('set_projects', {'projects':[dict(name=os.path.basename(path) or path, path=path, pluginID='antigravity', lastUsed=used) for path,used in PROJECTS.items() if os.path.isdir(path)]})
+
+
+def load_projects():
+    if ENV.get('stateDir'):
+        try:
+            values = json.loads((Path(ENV['stateDir'])/'projects.json').read_text())
+            PROJECTS.update({p:t for p,t in values.items() if isinstance(p,str) and os.path.isabs(p) and type(t) in (int,float)})
+        except FileNotFoundError:
+            pass
+        except (OSError,ValueError,AttributeError) as error:
+            log('warning', 'Could not load Antigravity projects: ' + str(error))
+    publish_projects()
+
+
+def save_projects():
+    if not ENV.get('stateDir'):
+        return
+    try:
+        file = Path(ENV['stateDir'])/'projects.json'
+        file.parent.mkdir(parents=True,exist_ok=True)
+        temporary = file.with_suffix('.tmp')
+        temporary.write_text(json.dumps(PROJECTS))
+        temporary.replace(file)
+        publish_projects()
+    except OSError as error:
+        log('warning', 'Could not save Antigravity projects: ' + str(error))
+
+
+def handle_initialize(req_id, params):
+    ENV.update(params or {})
+    SETTINGS.update((params or {}).get('settings') or {})
+    load_projects()
+    respond(req_id, {})
+
+
+def handle_apply_settings(req_id, params):
+    SETTINGS.clear()
+    SETTINGS.update((params or {}).get('settings') or {})
+    respond(req_id, {'applied':{}})
+
+
+def handle_command_for_launch(req_id, params):
+    respond(req_id, dict(command=SETTINGS.get('command_path') or 'agy', args=[], env={}) if SETTINGS.get('auto_run', True) else None)
+
+
+def handle_uninstall(req_id, params):
+    entry = installed_entry(params)
+    if not entry:
+        respond(req_id, {})
+        return
+    if not owned(entry):
+        raise ValueError('The native ctrlx plugin is not managed by this installation.')
+    cli(params, ['plugin','uninstall','ctrlx'])
+    respond(req_id, {})
+
+
+REQUEST_HANDLERS = dict(initialize=handle_initialize, translate_event=handle_translate_event,
+                       apply_settings=handle_apply_settings, command_for_launch=handle_command_for_launch,
+                       install=handle_install, install_status=handle_install_status, uninstall=handle_uninstall,
+                       deliver_response=lambda i,p: respond(i, {}), refresh_projects=lambda i,p: (publish_projects(), respond(i, {})))
+
+def main():
+    while True:
+        try:
+            msg = read_message()
+        except Exception as exc:  # malformed frame — log and keep going
+            sys.stderr.write("read error: %s\n" % exc)
+            continue
+        if msg is None:
+            break  # EOF
+
+        method = msg.get("method")
+        req_id = msg.get("id")
+
+        # A response/notification we don't expect — ignore (we only send requests
+        # like agent_panes if you add them; their responses would land here).
+        if method is None:
+            continue
+
+        if method == "shutdown":
+            respond(req_id, {})
+            break
+
+        handler = REQUEST_HANDLERS.get(method)
+        if handler is not None:
+            try:
+                handler(req_id, msg.get("params"))
+            except Exception as exc:
+                sys.stderr.write("handler error in %s: %s\n" % (method, exc))
+                if req_id is not None:
+                    fail(req_id, "internal_error", str(exc))
+        elif req_id is not None:
+            # Unknown request → method_not_found (mirrors CtrlX's own behavior).
+            fail(req_id, "method_not_found", "Unknown method: %s" % method)
+        # Unknown notification (no id) → silently ignore.
+
+
+if __name__ == "__main__":
+    main()

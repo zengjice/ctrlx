@@ -199,7 +199,7 @@ enum WorkspaceAgentProcessArguments {
                 providerID = value
                 continue
             }
-            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].contains(name) else { continue }
+            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].contains(name) else { continue }
             guard value.hasPrefix("/"), roots[name] == nil || roots[name] == value else {
                 throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
             }

@@ -50,6 +50,17 @@ capabilities. Pi automation requires 1.7.x and its durable `agent_settled` bridg
 See [pi integration](../../plugins/pi/README.md) for admission, installation and
 native acceptance tests.
 
+Antigravity CLI is bundled with a native adapter for text workflows, model
+controls and Resume. Its hooks use `agy`’s camelCase payload and native explicit
+user `step_index`; `PreInvocation` is a model-call event, not a new user turn.
+Final answers require the real Stop, including `fullyIdle`, and the matching
+native transcript. Its native adapter implements optional `PluginDeferredIngress`
+so final-state verification does not hold the ingress FIFO. Deferred events keep
+the original kernel peer; neither sidecar JSON nor a fresh unrelated process can
+supply that evidence. Successful and failed Stops require an idle native summary
+and matching final native evidence after all Stop-hook decisions. See [Antigravity integration](../../plugins/antigravity/README.md)
+for installation, tested versions and capability boundaries.
+
 ## 1. Manifest Schema
 
 A sidecar plugin is a directory under `~/.ctrlx/plugins/<id>/` containing a

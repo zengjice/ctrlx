@@ -172,6 +172,10 @@ extension Target.Dependency {
         "CodexPluginCore"
     }
 
+    static var antigravityPluginCore: Self {
+        "AntigravityPluginCore"
+    }
+
     static var piPluginCore: Self {
         "PiPluginCore"
     }
@@ -377,6 +381,7 @@ var targets: [Target] = [
             .dependenciesMacros,
         ]
     ),
+    .target(name: "AntigravityPluginCore", dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]),
     .target(
         name: "PiPluginCore",
         dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
@@ -411,6 +416,7 @@ var targets: [Target] = [
             .claudeCodePluginCore,
             .codexPluginCore,
             .piPluginCore,
+            .antigravityPluginCore,
             .vapor,
             .dependencies,
             .dependenciesMacros,
@@ -569,6 +575,7 @@ var targets: [Target] = [
             .dependenciesTestSupport,
         ]
     ),
+    .testTarget(name: "AntigravityPluginCoreTests", dependencies: [.antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
     .testTarget(
         name: "PiPluginCoreTests",
         dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]
@@ -612,6 +619,7 @@ var targets: [Target] = [
         dependencies: [
             "CtrlxServerFeature",
             .piPluginCore,
+            .antigravityPluginCore,
             .dependenciesTestSupport,
             .clocks,
             .concurrencyExtras,

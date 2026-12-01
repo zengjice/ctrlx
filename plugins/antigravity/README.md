@@ -1,0 +1,91 @@
+# Antigravity CLI integration
+
+CtrlX bundles `antigravity` for Google's **`agy` CLI**, not the Antigravity IDE or
+Gemini CLI. The verified native version is **agy 1.5.18**; automation is admitted
+for 1.5.x. Python 3.9+ is required by the hook adapter. Hook bridge 0.1.1
+is required for completion verification; reinstall it and restart running `agy`
+processes after updating the app.
+
+## Available capabilities
+
+- Agent discovery (`agy` process), launch, settings and native plugin installation.
+- Native conversation identity from authenticated hook ingress; explicit user
+  inputs use the native `step_index`, not the model invocation counter. Native
+  `SYSTEM_SDK` message injection stays within that input; `USER_IMPLICIT` child
+  inputs remain isolated.
+- Recent-project discovery retained across Host restarts, and native token usage
+  (input/output/cache-read) via PostInvocation. No estimated cost is invented.
+- Working/completed/error state, ordinary completion notifications and the shared
+  workflow notification policy. A Stop with `fullyIdle: false` stays working.
+  Success and failure Stops wait for the native conversation summary to become
+  idle after all Stop hooks have decided, and verify the final native step.
+  Native terminal errors are also checked against their persisted error record.
+  Hook-requested continuation cannot prematurely finish or fail a workflow.
+- Text Agent messages and workflows, including explicit completion and loop
+  approval, with exact input and final Stop/native transcript corroboration.
+- Native model discovery (`agy models`) and `/model` switching. Model IDs and
+  labels come from the CLI; no provider IDs or effort levels are invented.
+- Exit and Resume / workspace recovery using `agy --conversation`, preserving
+  verified model, effort, mode, agent and safety options. A custom
+  `ANTIGRAVITY_GEMINI_DIR` is retained. Recovery verifies the native SQLite file
+  before allowing the original process to exit.
+- The installed native plugin includes CtrlX CLI, file-link, browser and iOS
+  skills from the application's bundled skill source.
+
+The main Swift adapter is `AntigravityPluginCore`; the sidecar owns installation
+and event translation. Mac and iOS use the existing shared Host protocols.
+
+## Setup
+
+1. Install `agy` using Google's installation instructions, then complete its
+   initial terminal setup and login yourself.
+2. In CtrlX Settings → Agents → Antigravity CLI, select Install. Set Command Path
+   if `agy` is not on the Host's PATH.
+3. Restart `agy` to load the native plugin, and submit a normal prompt to confirm
+   its conversation and hook before starting an automated workflow.
+
+Install/Uninstall use `agy plugin` and the native `ctrlx` plugin name. They do not
+rewrite the user's hooks/settings JSON or change permission policy. Additional
+configuration directories are **Gemini roots** (the value of
+`ANTIGRAVITY_GEMINI_DIR`), not workspace directories.
+
+## Deliberate capability boundaries
+
+- Workflow input is text-only. Image paste/attachment handling is not advertised.
+- Native `/fork` remains a terminal operation. 1.5.18 rejects `/fork` in print
+  mode and advertises no ACP Fork capability; CtrlX does not copy SQLite files
+  or expose an unverified automatic Fork command.
+- Questions and permission dialogs remain in the native terminal. They are not
+  converted into remote response forms without verified delivery keystrokes.
+- Provider login/logout, effort selection and custom app-data directories remain
+  native CLI operations. Inline `--settings` overrides cannot be captured for
+  automatic recovery because they may contain credentials.
+- This plugin is not an Orbie/Orbiter chat engine.
+- Assistant rows alone do not prove that the execution finished. If the final
+  Stop is lost, recovery waits for final evidence rather than handing an
+  intermediate answer downstream. The adapter never appends to vendor logs.
+
+## Validation
+
+```sh
+python3 -m unittest discover -s plugins/antigravity/tests -v
+CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover \
+  -s plugins/antigravity/tests -p test_native_bridge.py -v
+./scripts/unit-tests.sh -- --no-parallel --filter 'Antigravity'
+```
+
+The opt-in native test uses a private HOME/Gemini root, a fixture-only API key,
+a loopback TLS proxy and a private ingress socket. It installs/uninstalls only
+inside that temporary root, runs two real CLI rounds in one conversation and
+checks the native failure path, recovery from an API error through a Stop-hook
+continuation, two continuations with identical answers, and native `userMessage`
+injection. It does not use a personal account, a live tmux
+pane or the installed CtrlX application's socket. Interactive TUI onboarding,
+model switching, device UI and a signed full-App handoff are separate acceptance
+checks; compilation is not evidence that those UI flows ran.
+
+Official contracts:
+[CLI](https://antigravity.google/docs/cli/reference),
+[hooks](https://antigravity.google/docs/hooks),
+[plugins](https://antigravity.google/docs/build-plugins),
+[conversations](https://antigravity.google/docs/cli/conversations).

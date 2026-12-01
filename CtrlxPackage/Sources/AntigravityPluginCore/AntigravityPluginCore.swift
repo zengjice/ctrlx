@@ -1,0 +1,148 @@
+import CtrlxCommon
+import CtrlxNetworking
+import CtrlxPluginProtocol
+import Dependencies
+import Foundation
+
+/// Native automation capabilities around Antigravity CLI's native hooks.
+/// Installation, supervision, state and telemetry keep their existing owner.
+public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, PluginDeferredIngress {
+    public static let pluginID = "antigravity"
+    public nonisolated let sidecar: any PluginCore
+    var command = "agy"
+    private struct PendingStop {
+        let sequence: UInt64
+        let task: Task<Void, Never>
+    }
+
+    private var pendingStops: [String: PendingStop] = [:]
+
+    public func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool {
+        guard
+            let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
+            let event = payload["hookEventName"] as? String,
+            let pane = frame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
+        let isSuccess = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"].contains(payload["terminationReason"] as? String ?? "")
+        let needsFinalDecision = event == "Stop" && (payload["fullyIdle"] as? Bool == true || !isSuccess)
+        if let pending = pendingStops[pane], sequence <= pending.sequence {
+            // Late failures still pass the sidecar's final-state check before
+            // the workflow router checks their ownership.
+            return event == "Stop" && isSuccess
+        }
+        if event == "PreInvocation" || event == "SessionStart" || event == "Stop" {
+            pendingStops.removeValue(forKey: pane)?.task.cancel()
+        }
+        guard needsFinalDecision else { return false }
+        let sidecar = sidecar
+        let clock = ContinuousClock()
+        let task = Task { [weak self] in
+            let deadline = clock.now.advanced(by: .seconds(60))
+            while !Task.isCancelled, clock.now < deadline {
+                if let settled = await sidecar.handleIngress(frame) {
+                    guard !Task.isCancelled else { return }
+                    await self?.emitSettled(settled, pane: pane, sequence: sequence, emit: emit)
+                    return
+                }
+                try? await clock.sleep(for: .milliseconds(100))
+            }
+            await self?.expireStop(pane: pane, sequence: sequence)
+        }
+        pendingStops[pane] = .init(sequence: sequence, task: task)
+        return true
+    }
+
+    private func emitSettled(_ event: PluginEvent, pane: String, sequence: UInt64, emit: @Sendable (PluginEvent) async -> Void) async {
+        guard pendingStops[pane]?.sequence == sequence else { return }
+        pendingStops.removeValue(forKey: pane)
+        await emit(event)
+    }
+
+    private func expireStop(pane: String, sequence: UInt64) {
+        if pendingStops[pane]?.sequence == sequence {
+            pendingStops.removeValue(forKey: pane)
+        }
+    }
+
+    public init(sidecar: any PluginCore) {
+        self.sidecar = sidecar
+    }
+
+    public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
+        readSettings(env.settings)
+        try await sidecar.initialize(env, host: host)
+    }
+
+    public func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+        await sidecar.handleIngress(frame)
+    }
+
+    public func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
+        await sidecar.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+    }
+
+    public func refreshProjects() async {
+        await sidecar.refreshProjects()
+    }
+
+    public func commandForLaunch(projectPath: String) async -> LaunchCommand? {
+        await sidecar.commandForLaunch(projectPath: projectPath)
+    }
+
+    public func install(configRoot: String?) async throws -> InstallResult {
+        try await sidecar.install(configRoot: configRoot)
+    }
+
+    public func uninstall(configRoot: String?) async throws {
+        try await sidecar.uninstall(configRoot: configRoot)
+    }
+
+    public func installStatus(configRoot: String?) async -> PluginInstallStatus {
+        await sidecar.installStatus(configRoot: configRoot)
+    }
+
+    public func shutdown() async {
+        for pending in pendingStops.values {
+            pending.task.cancel()
+        }
+        pendingStops.removeAll()
+        await sidecar.shutdown()
+    }
+
+    public func applySettings(_ raw: Data) async -> SettingsResult {
+        let result = await sidecar.applySettings(raw)
+        if case .applied = result {
+            readSettings(raw)
+        }
+        return result
+    }
+
+    private func readSettings(_ data: Data) {
+        let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let value = (settings?["command_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value, !value.isEmpty {
+            command = value
+        } else {
+            command = "agy"
+        }
+    }
+
+    public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {
+        .init(maximumInputBytes: 256 * 1_024, mediaTypes: [])
+    }
+
+    public nonisolated var workflowComposer: AgentWorkflowComposer {
+        .init(prompt: ">", allowsAnyDimPlaceholder: true, enclosedByRules: true)
+    }
+
+    public nonisolated var workflowCLIVersionSupport: String? {
+        "agy 1.5.x"
+    }
+
+    public nonisolated func supportsWorkflowCLI(_ version: String) -> Bool {
+        version.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(?:agy\s+)?1\.5\.[0-9]+/) != nil
+    }
+
+    public nonisolated func workflowTranscript(conversationID: String, nativeTurnID: String, prompt: String, candidate: String) -> any AgentWorkflowTranscriptParser {
+        AntigravityWorkflowTranscript(nativeTurnID: nativeTurnID, candidate: candidate)
+    }
+}
