@@ -1,0 +1,235 @@
+"""Private agy 1.5.x acceptance. No real account, global install or live pane.
+
+CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover -s plugins/antigravity/tests -p test_native_bridge.py -v
+The loopback TLS proxy only answers Gemini requests made with the fixture key.
+"""
+import http.server
+import json
+import os
+import queue
+import concurrent.futures
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from test_sidecar import ROOT, load
+
+AGY = shutil.which('agy')
+
+
+@unittest.skipUnless(os.environ.get('CTRLX_ANTIGRAVITY_NATIVE_TESTS') == '1' and AGY, 'Enable native Antigravity acceptance explicitly with agy installed.')
+class NativeAntigravityTests(unittest.TestCase):
+    def test_native_install_execute_resume_and_failure(self):
+        self.native_case()
+
+    def test_native_stop_hooks_can_continue_twice_without_an_early_completion(self):
+        self.native_case(continue_count=2)
+
+    def test_native_user_message_injection_keeps_completion_on_the_original_input(self):
+        self.native_case(inject=True)
+
+    def test_native_error_stop_can_continue_to_success_without_failing_the_workflow(self):
+        self.native_case(recover_error=True)
+
+    def native_case(self, continue_count=0, inject=False, recover_error=False):
+        with tempfile.TemporaryDirectory(prefix='cx-agy-',dir='/tmp') as directory:
+            root = Path(directory)
+            cert, key = root/'cert.pem', root/'key.pem'
+            subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',str(key),'-out',str(cert),'-subj','/CN=generativelanguage.googleapis.com','-addext','subjectAltName=DNS:generativelanguage.googleapis.com'],check=True,capture_output=True)
+            tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert,key)
+            requests=[]
+            telemetry=[]
+            mode={'failed':False}
+            continuing=threading.Event()
+            first_stop_checked=threading.Event()
+            release=threading.Event()
+            completion_events=queue.Queue()
+
+            class Proxy(http.server.BaseHTTPRequestHandler):
+                def log_message(self,*args): pass
+                def do_CONNECT(self):
+                    if self.path != 'generativelanguage.googleapis.com:443':
+                        self.send_error(502)
+                        return
+                    self.send_response(200); self.end_headers()
+                    self.connection=tls.wrap_socket(self.connection,server_side=True)
+                    self.rfile=self.connection.makefile('rb'); self.wfile=self.connection.makefile('wb')
+                    self.close_connection=False
+                    try:
+                        self.handle_one_request()
+                    finally:
+                        self.connection.close()
+                def do_POST(self):
+                    body=self.rfile.read(int(self.headers.get('Content-Length','0')))
+                    if self.path == '/v1/logs':
+                        telemetry.append(json.loads(body));self.send_response(200);self.end_headers();self.wfile.write(b'{}');return
+                    requests.append(self.path)
+                    if mode['failed'] or (recover_error and len(requests)==1):
+                        self.send_response(400);self.send_header('Content-Type','application/json');self.end_headers()
+                        self.wfile.write(b'{"error":{"code":400,"message":"Private fixture error","status":"INVALID_ARGUMENT"}}')
+                        return
+                    if (continue_count or recover_error) and len(requests) == 2:
+                        continuing.set()
+                        release.wait(timeout=15)
+                    answer='Same answer' if continue_count else 'Fixture answer '+str(len(requests))
+                    response={'candidates':[{'content':{'role':'model','parts':[{'text':answer}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':20,'candidatesTokenCount':5,'totalTokenCount':25}}
+                    self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+                    self.wfile.write(('data: '+json.dumps(response)+'\n\n').encode())
+
+            proxy=http.server.ThreadingHTTPServer(('127.0.0.1',0),Proxy)
+            thread=threading.Thread(target=proxy.serve_forever,daemon=True);thread.start()
+            endpoint=root/'ingress.sock'
+            listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);listener.bind(str(endpoint));listener.listen()
+            listener.settimeout(.1)
+            frames=[]
+            pending={}
+            pending_lock=threading.Lock()
+            stopped=threading.Event()
+            def receive():
+                while not stopped.is_set():
+                    try: client,_=listener.accept()
+                    except socket.timeout: continue
+                    with client:
+                        client.settimeout(5)
+                        buffer=b''
+                        while len(buffer)<4:
+                            buffer+=client.recv(4-len(buffer))
+                        count=struct.unpack('>I',buffer)[0];buffer=b''
+                        while len(buffer)<count:
+                            chunk=client.recv(count-len(buffer))
+                            if not chunk: raise ValueError('truncated native frame')
+                            buffer+=chunk
+                        frame=json.loads(buffer)
+                        frames.append(frame)
+                        client.sendall(b'\x01')
+                        payload=frame['payload']
+                        with pending_lock:
+                            if payload['hookEventName']=='PreInvocation':
+                                pending.clear()
+                            if payload['hookEventName']=='Stop':
+                                sidecar.handle_translate_event(3,dict(pluginID='antigravity',context=frame['context'],payload=payload))
+                                first_stop_checked.set()
+                                if results[-1] is None:
+                                    pending['stop']=frame
+                            else:
+                                sidecar.handle_translate_event(3,dict(pluginID='antigravity',context=frame['context'],payload=payload))
+            receiver=threading.Thread(target=receive);receiver.start()
+            env={'PATH':os.environ['PATH'],'HOME':str(root),'XDG_CONFIG_HOME':str(root/'.config'),'BROWSER':'false','GEMINI_API_KEY':'fixture-only','SSL_CERT_FILE':str(cert),'HTTPS_PROXY':f'http://127.0.0.1:{proxy.server_port}','ANTIGRAVITY_GEMINI_DIR':str(root/'.gemini'),'TMUX_PANE':'%98'}
+            config=root/'.gemini/antigravity-cli';config.mkdir(parents=True)
+            (config/'settings.json').write_text(json.dumps(dict(modelProvider='gemini',model='Fixture',customModelsConfig=dict(customModels=dict(fixture=dict(modelName='gemini-api://fixture',label='Fixture',toolFormatterType='TOOL_FORMATTER_TYPE_NONE',modelFeatures=dict(supportsThinking=False)))))))
+            sidecar=load(ROOT/'bin/sidecar','agy_native_sidecar')
+            results=[]
+            def respond(i,r):
+                results.append(r)
+                if r and r.get('workflow',{}).get('kind') in ('stopCandidate','failed'):
+                    completion_events.put(r)
+            sidecar.respond=respond
+            def poll():
+                while not stopped.wait(.01):
+                    with pending_lock:
+                        frame=pending.get('stop')
+                        if frame:
+                            count=len(results)
+                            sidecar.handle_translate_event(3,dict(pluginID='antigravity',context=frame['context'],payload=frame['payload']))
+                            if len(results)>count and results[-1] is not None:
+                                pending.clear()
+            poller=threading.Thread(target=poll);poller.start()
+            sidecar.SETTINGS['command_path']=AGY
+            sidecar.ENV['marketplaceSource']=str(ROOT.parents[1]/'plugin')
+            sidecar.ENV['otlpReceiverEndpoint']=f'http://127.0.0.1:{proxy.server_port}'
+            try:
+                with patch.dict(os.environ,{**env,'CTRLX_PLUGIN_ROOT':str(ROOT),'CTRLX_INGRESS_SOCK':str(endpoint)},clear=True):
+                    sidecar.handle_install(1,{})
+                    sidecar.handle_install_status(2,{})
+                    self.assertEqual(results[-1],{'installed':{'version':'0.1.1'}})
+                if continue_count or inject or recover_error:
+                    (root/'.agents').mkdir()
+                    script=root/'fixture-hook.py'
+                    script.write_text('import json,sys\np=json.load(sys.stdin)\n'
+                                      + ('if p["hookEventName"]=="Stop" and p.get("terminationReason")=="NO_TOOL_CALL" and p.get("executionNum",0)<'+str(continue_count)+': print(json.dumps({"decision":"continue","reason":"Continue private fixture"}))\n' if continue_count else '')
+                                      + ('if p["hookEventName"]=="Stop" and p.get("terminationReason")=="ERROR" and p.get("executionNum")==0 and p.get("lastUserInput")=="First private task": print(json.dumps({"decision":"continue","reason":"Recover private fixture error"}))\n' if recover_error else '')
+                                      + ('if p["hookEventName"]=="PreInvocation": print(json.dumps({"injectSteps":[{"userMessage":"Injected private context"}]}))\n' if inject else ''))
+                    hook=dict(type='command',command='python3 '+str(script),timeout=10)
+                    (root/'.agents/hooks.json').write_text(json.dumps({'fixture':dict(enabled=True,**{'Stop':[hook],'PreInvocation':[hook]})}))
+                def run(task, conversation=None):
+                    args=[AGY,'-p',task,'--output-format','json','--model','Fixture']
+                    if conversation: args += ['--conversation',conversation]
+                    process=subprocess.run(args,cwd=root,env=env,capture_output=True,text=True,timeout=45)
+                    result=json.loads(process.stdout)
+                    return process,result
+                if continue_count or recover_error:
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        future=executor.submit(run,'First private task')
+                        try:
+                            self.assertTrue(continuing.wait(15),'Native hook did not continue')
+                            self.assertTrue(first_stop_checked.wait(5),'Initial Stop was not verified')
+                            self.assertTrue(completion_events.empty(),'An intermediate Stop completed the task')
+                        finally:
+                            release.set()
+                        first,result=future.result(timeout=45)
+                else:
+                    first,result=run('First private task')
+                self.assertEqual(first.returncode,0,first.stderr)
+                conversation=result['conversation_id']
+                first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error else 1)
+                self.assertIn(first_answer,result['response'])
+                first_completion=completion_events.get(timeout=5)
+                self.assertEqual(first_completion['workflow']['kind'],'stopCandidate')
+                self.assertEqual(first_completion['workflow']['text'],first_answer)
+                second,result=run('Second private task',conversation)
+                self.assertEqual(second.returncode,0,second.stderr)
+                self.assertEqual(result['conversation_id'],conversation)
+                second_answer='Same answer' if continue_count else 'Fixture answer '+str(3 if recover_error else 2)
+                self.assertIn(second_answer,result['response'])
+                second_completion=completion_events.get(timeout=5)
+                self.assertEqual(second_completion['workflow']['text'],second_answer)
+                catalog=subprocess.run([AGY,'models'],cwd=root,env=env,capture_output=True,text=True,timeout=15)
+                self.assertEqual(catalog.returncode,0,catalog.stderr)
+                self.assertIn('Fixture',catalog.stdout)
+                mode['failed']=True
+                failed,result=run('Failure private task',conversation)
+                self.assertNotEqual(failed.returncode,0)
+                self.assertIn('Private fixture error',result['error'])
+                self.assertEqual(completion_events.get(timeout=5)['workflow']['kind'],'failed')
+                sequences=[f['payload']['sourceSequence'] for f in frames]
+                self.assertEqual(sequences,sorted(set(sequences)), 'Hook order must span separate Python processes')
+                submitted=[f for f in frames if f['payload']['hookEventName']=='PreInvocation']
+                self.assertEqual(list(dict.fromkeys(f['payload']['input'] for f in submitted)),['First private task','Second private task','Failure private task'])
+                self.assertEqual(len({f['payload']['nativeTurnID'] for f in submitted}),3)
+                stops=[f for f in frames if f['payload']['hookEventName']=='Stop']
+                expected_reasons=['ERROR','NO_TOOL_CALL','NO_TOOL_CALL','ERROR'] if recover_error else ['NO_TOOL_CALL']*(2*(continue_count+1))+['ERROR']
+                self.assertEqual([f['payload']['terminationReason'] for f in stops],expected_reasons)
+                self.assertTrue(all(f['payload']['fullyIdle'] for f in stops))
+                self.assertEqual(stops[1 if recover_error else 0]['payload']['answer'],first_answer)
+                self.assertEqual(stops[-2]['payload']['answer'],second_answer)
+                self.assertEqual(stops[-1]['payload']['answer'],'')
+                self.assertEqual(len(telemetry),2*(continue_count+1))
+                attributes=telemetry[0]['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0]['attributes']
+                values={a['key']:a['value'] for a in attributes}
+                self.assertEqual(values['session.id']['stringValue'],conversation)
+                self.assertEqual(values['input_tokens']['intValue'],20)
+                self.assertEqual(values['output_tokens']['intValue'],5)
+                failures=[r for r in results if r and r.get('workflow',{}).get('kind')=='failed']
+                self.assertEqual(len(failures),1)
+                self.assertIn('Private fixture error',failures[0]['workflow']['text'])
+                with patch.dict(os.environ,{**env,'CTRLX_PLUGIN_ROOT':str(ROOT),'CTRLX_INGRESS_SOCK':str(endpoint)},clear=True):
+                    sidecar.handle_uninstall(4,{})
+                    sidecar.handle_install_status(5,{})
+                    self.assertEqual(results[-1],{'notInstalled':{}})
+            finally:
+                release.set()
+                proxy.shutdown();proxy.server_close();thread.join()
+                stopped.set();receiver.join(timeout=6);poller.join(timeout=6);listener.close()
+                self.assertFalse(receiver.is_alive())
+                self.assertFalse(poller.is_alive())
+
+
+if __name__ == '__main__': unittest.main()

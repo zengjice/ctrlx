@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "antigravity",
+  "display_name": "Antigravity CLI",
+  "short_name": "agy",
+  "version": "0.1.1",
+  "process_names": [
+    "agy"
+  ],
+  "runtime": "sidecar",
+  "sidecar": {
+    "executable": "bin/sidecar",
+    "default_config_root": "~/.gemini"
+  },
+  "ui": {
+    "color": "#4285F4"
+  },
+  "publisher": "ZengJice",
+  "otlp": {
+    "namespace": "antigravity",
+    "token_event": "api_request"
+  }
+}

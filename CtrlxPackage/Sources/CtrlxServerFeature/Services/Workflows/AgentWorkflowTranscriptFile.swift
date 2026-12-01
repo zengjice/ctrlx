@@ -431,7 +431,7 @@
                     previousEnd = end
                     if let id = try parser.resumedTurnID(in: line) {
                         let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-                        let timestamp = AgentTurnActivity.parseTimestamp(record?["timestamp"] as? String)
+                        let timestamp = AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String)
                         if selected != nil, selected?.1.nextOffset == nil {
                             selected?.1.nextOffset = start
                             selected?.1.nextEnd = end
@@ -640,7 +640,7 @@
                                 let end = offset - UInt64(buffered.count)
                                 do {
                                     let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-                                    let timestamp = AgentTurnActivity.parseTimestamp(record?["timestamp"] as? String)
+                                    let timestamp = AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String)
                                     let matchesRejection = try query.input != nil && parser.rejectsSubmission(line, during: .distantPast..<Date.distantFuture)
                                     invalidAnchor = try (parser.submittedTurnID(in: line) != expected.turnID && !matchesRejection)
                                         || end != expected.boundary.end || timestamp != expected.boundary.timestamp
@@ -674,7 +674,7 @@
                             if let submitted = try resumed ?? parser.submittedTurnID(in: line) {
                                 if submitted == query.turn.nativeTurnID {
                                     let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-                                    let timestamp = AgentTurnActivity.parseTimestamp(record?["timestamp"] as? String)
+                                    let timestamp = AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String)
                                     let position = SubmissionBoundary(identity: revision.identity, offset: start, end: end, timestamp: timestamp)
                                     if resumed != nil || !scan.foundTurn || (query.input != nil && scan.latestTurnID != submitted) {
                                         if resumed != nil {
@@ -724,7 +724,7 @@
                                 rejected || (scan.latestTurnID == query.turn.nativeTurnID && matchesInput) {
                                 if rejected {
                                     let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-                                    scan.nativeStart = .init(identity: revision.identity, offset: start, end: end, timestamp: AgentTurnActivity.parseTimestamp(record?["timestamp"] as? String), nextOffset: end, nextEnd: end)
+                                    scan.nativeStart = .init(identity: revision.identity, offset: start, end: end, timestamp: AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String), nextOffset: end, nextEnd: end)
                                     scan.isRejection = true
                                 } else {
                                     scan.nativeStart = scan.latestStart
@@ -870,7 +870,7 @@
                         found = try parser.submittedTurnID(in: line) == proof.turn.nativeTurnID || (proof.isRejection && parser.rejectsSubmission(line, during: .distantPast..<Date.distantFuture))
                         if let timestamp = start.timestamp {
                             let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-                            found = found && AgentTurnActivity.parseTimestamp(record?["timestamp"] as? String) == timestamp
+                            found = found && AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String) == timestamp
                         }
                     }
                     if found {

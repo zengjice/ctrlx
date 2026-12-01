@@ -45,13 +45,17 @@
         /// task per connection let a fast benign frame (e.g. `PostToolUse`) overtake
         /// a slow meaningful one (e.g. `Stop`) and clobber session status. Reads stay
         /// concurrent (no head-of-line blocking), but `handleIngress` + `dispatch`
-        /// run strictly one frame at a time, in the order frames were read.
+        /// run one frame at a time. A native core may explicitly defer final
+        /// evidence through PluginDeferredIngress, retaining this frame's peer
+        /// while later frames and ingress barriers keep moving.
         private var consumerTask: Task<Void, Never>?
         private var frameContinuation: AsyncStream<ReceivedFrame>.Continuation?
         private var barriers: [UUID: CheckedContinuation<Void, any Error>] = [:]
 
         /// A hook's ACK only confirms enqueueing. Separate API commands must
         /// wait for those already acknowledged events before reading their state.
+        /// A deferred native completion still waits for its final evidence after
+        /// this barrier; it cannot publish an unverified terminal state.
         func waitForPendingFrames() async throws {
             let id = UUID()
             try await withTaskCancellationHandler {
@@ -180,6 +184,13 @@
                     }
                     guard let core = await lookup(frame.pluginID) else {
                         logger.debug("Dropping ingress frame for unknown/disabled plugin '\(frame.pluginID)'")
+                        continue
+                    }
+                    if
+                        let deferred = core as? any PluginDeferredIngress,
+                        await deferred.deferIngress(frame, emit: { event in
+                            await dispatcher.dispatch(event, ingressPeer: peer)
+                        }) {
                         continue
                     }
                     if let event = await core.handleIngress(frame) {

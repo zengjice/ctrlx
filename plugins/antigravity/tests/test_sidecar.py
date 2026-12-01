@@ -1,0 +1,224 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import sqlite3
+from unittest.mock import patch
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class AntigravityTests(unittest.TestCase):
+    def setUp(self):
+        self.sidecar = load(ROOT/'bin/sidecar', 'agy_sidecar')
+        self.bridge = load(ROOT/'scripts/hook.py', 'agy_hook')
+        self.results = []
+        self.sidecar.respond = lambda i,r: self.results.append(r)
+
+    def translate(self, event, **values):
+        self.sidecar.handle_translate_event(1, dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'}, payload=dict(hookEventName=event, conversationId='conversation', nativeTurnID='step-0', transcriptPath='/native/log.jsonl', input='Task', **values)))
+        return self.results[-1]
+
+    def test_submission_is_one_per_real_input_not_per_invocation(self):
+        first = self.translate('PreInvocation')
+        second = self.translate('PreInvocation')
+        self.assertEqual(first['workflow']['text'], 'Task')
+        self.assertNotIn('workflow', second)
+        self.assertEqual(first['appActions'], [])
+        self.assertEqual(first['workflowBridgeVersion'], 1)
+
+    def test_pending_work_never_notifies_or_finishes(self):
+        event = self.translate('Stop', fullyIdle=False, terminationReason='NO_TOOL_CALL', answer='Proposal')
+        self.assertEqual(event['state'], {'working':{}})
+        self.assertTrue(event['workflow']['hasPendingWork'])
+        self.assertNotIn('notification', event)
+
+    def test_failure_and_final_stop(self):
+        with patch.object(self.sidecar,'settled_stop',return_value=True):
+            failed = self.translate('Stop', fullyIdle=True, terminationReason='USER_CANCELED', error='Interrupted')
+        self.assertEqual(failed['workflow']['kind'], 'failed')
+        self.assertEqual(failed['workflow']['text'], 'Interrupted')
+        with patch.object(self.sidecar,'settled_stop',return_value=True):
+            success = self.translate('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Final')
+        self.assertEqual(success['workflow']['kind'], 'stopCandidate')
+        self.assertEqual(success['workflow']['text'], 'Final')
+
+    def test_failure_also_waits_for_the_final_hook_decision(self):
+        for fully_idle in (False,True):
+            with patch.object(self.sidecar,'settled_stop',return_value=False) as verify:
+                self.assertIsNone(self.translate('Stop',fullyIdle=fully_idle,terminationReason='ERROR',error='Retryable error'))
+                verify.assert_called_once()
+            with patch.object(self.sidecar,'settled_stop',return_value=True):
+                failed=self.translate('Stop',fullyIdle=fully_idle,terminationReason='ERROR',error='Final error')
+                self.assertEqual(failed['workflow']['kind'],'failed')
+                self.assertFalse(failed['workflow']['hasPendingWork'])
+                self.assertIn('doneWorking',failed['state'])
+
+    def test_terminal_native_error_is_verified_after_hooks_finish(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            artifact=root/'brain'/'conversation'
+            artifact.mkdir(parents=True)
+            file=artifact/'transcript.jsonl'
+            user=dict(step_index=0,type='USER_INPUT',source='USER_EXPLICIT',content='Task')
+            file.write_text(json.dumps(user)+'\n')
+            connection=sqlite3.connect(root/'conversation_summaries.db')
+            connection.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            connection.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)',('conversation','CASCADE_RUN_STATUS_RUNNING',1,0,'first'))
+            connection.commit()
+            (root/'conversations').mkdir()
+            native=sqlite3.connect(root/'conversations/conversation.db')
+            native.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native.execute('INSERT INTO steps VALUES(?,?,?,?)',(1,17,3,b'Agent execution terminated: Private fixture error'))
+            native.commit()
+            payload=dict(hookEventName='Stop',conversationId='conversation',nativeTurnID='step-0',transcriptPath=str(file),artifactDirectoryPath=str(artifact),fullyIdle=True,terminationReason='ERROR',error='Private fixture error',answer='',input='Task',nativeTranscriptTail=self.bridge.record_boundary(user))
+            def emit():
+                self.sidecar.handle_translate_event(1,dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'},payload=payload))
+                return self.results[-1]
+            self.assertIsNone(emit())
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=2")
+            connection.commit()
+            self.assertEqual(emit()['workflow']['text'],'Private fixture error')
+            native.execute('UPDATE steps SET step_payload=?',(b'Different failure',))
+            native.commit()
+            self.assertIsNone(emit())
+            native.execute('UPDATE steps SET step_payload=?',(b'Private fixture error',))
+            native.commit()
+            file.write_text(file.read_text()+json.dumps(dict(step_index=2,type='SYSTEM_MESSAGE',content='Hook continued'))+'\n')
+            self.assertIsNone(emit())
+            native.close()
+            connection.close()
+
+    def test_stop_waits_for_native_idle_and_the_same_final_step(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            artifact=root/'brain'/'conversation'
+            artifact.mkdir(parents=True)
+            file=artifact/'transcript.jsonl'
+            user=dict(step_index=0,type='USER_INPUT',source='USER_EXPLICIT',content='Task')
+            first=dict(step_index=1,type='PLANNER_RESPONSE',status='DONE',content='Same answer')
+            def write(rows): file.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            write([user,first])
+            connection=sqlite3.connect(root/'conversation_summaries.db')
+            connection.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            connection.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)',('conversation','CASCADE_RUN_STATUS_RUNNING',1,2,'first'))
+            connection.commit()
+            payload=dict(hookEventName='Stop',conversationId='conversation',nativeTurnID='step-0',transcriptPath=str(file),artifactDirectoryPath=str(artifact),fullyIdle=True,terminationReason='NO_TOOL_CALL',answer='Same answer',input='Task',nativeTranscriptTail=self.bridge.record_boundary(first))
+            def emit():
+                self.sidecar.handle_translate_event(1,dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'},payload=payload))
+                return self.results[-1]
+            self.assertIsNone(emit())  # Another hook can still continue.
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=0")
+            connection.commit()
+            self.assertIsNone(emit())  # A prior cached idle is insufficient.
+            connection.execute('UPDATE conversation_summaries SET step_count=2')
+            connection.commit()
+            self.assertEqual(emit()['workflow']['kind'],'stopCandidate')
+            continued=dict(step_index=3,type='PLANNER_RESPONSE',status='DONE',content='Same answer')
+            write([user,first,dict(step_index=2,type='SYSTEM_MESSAGE'),continued])
+            connection.execute('UPDATE conversation_summaries SET step_count=4')
+            connection.commit()
+            self.assertIsNone(emit())  # Even identical answer text is another end.
+            payload['nativeTranscriptTail']=self.bridge.record_boundary(continued)
+            self.assertEqual(emit()['workflow']['text'],'Same answer')
+            connection.close()
+
+    def test_system_sdk_injection_belongs_to_the_explicit_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            file=Path(temporary)/'native.jsonl'
+            rows=[dict(step_index=0,type='USER_INPUT',source='USER_EXPLICIT',content='Task'),dict(step_index=1,type='USER_INPUT',source='SYSTEM_SDK',content='Injected context')]
+            file.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            boundary={}
+            selected=self.bridge.current_turn(file,boundary=boundary)
+            self.assertEqual(selected[0]['step_index'],0)
+            self.assertEqual(self.bridge.current_turn(file,requested_input='Injected context')[0]['step_index'],0)
+            self.assertIsNone(self.bridge.current_turn(file,requested_input='Unrelated input'))
+            self.assertTrue(self.bridge.matches_invocation(selected[0],dict(hookEventName='PreInvocation',invocationNum=0,initialNumSteps=2),boundary))
+            with file.open('a') as output:
+                output.write(json.dumps(dict(step_index=2,type='PLANNER_RESPONSE',status='DONE',content='Final answer'))+'\n')
+            self.assertEqual(self.bridge.current_turn(file)[1],'Final answer')
+            with file.open('a') as output:
+                output.write(json.dumps(dict(step_index=3,type='USER_INPUT',source='USER_IMPLICIT',content='Child input'))+'\n')
+            self.assertIsNone(self.bridge.current_turn(file))
+
+    def test_an_old_identical_input_cannot_supply_a_new_invocations_step(self):
+        payload=dict(hookEventName='PreInvocation',invocationNum=0,initialNumSteps=4)
+        self.assertFalse(self.bridge.matches_invocation(dict(step_index=0),payload))
+        self.assertTrue(self.bridge.matches_invocation(dict(step_index=3),payload))
+        payload['invocationNum']=1
+        self.assertTrue(self.bridge.matches_invocation(dict(step_index=3),payload))
+
+    def test_no_turn_evidence_cannot_bind_or_finish(self):
+        self.sidecar.handle_translate_event(1, {'context':{'TMUX_PANE':'%1'},'payload':{'hookEventName':'Stop','conversationId':'child'}})
+        self.assertIsNone(self.results[-1])
+
+    def test_reverse_scan_ignores_internal_and_large_tool_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            file = Path(temporary)/'log.jsonl'
+            rows = [dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask\n</USER_REQUEST>\nmetadata'), dict(type='GENERIC', content='x'*(3*1024*1024)), dict(type='PLANNER_RESPONSE', status='DONE', content='Final')]
+            file.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            user, answer = self.bridge.current_turn(file)
+            self.assertEqual(user['step_index'], 0)
+            self.assertEqual(self.bridge.user_text(user['content']), 'Task')
+            self.assertEqual(answer, 'Final')
+            with file.open('a') as output:
+                output.write(json.dumps(dict(type='USER_INPUT',source='USER_IMPLICIT',content='child'))+'\n')
+            self.assertIsNone(self.bridge.current_turn(file))
+
+    def test_partial_records_and_tool_calls_cannot_reuse_an_earlier_answer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            file=Path(temporary)/'log.jsonl'
+            user=dict(type='USER_INPUT',source='USER_EXPLICIT',step_index=0,content='Task')
+            old=dict(type='PLANNER_RESPONSE',status='DONE',content='Proposal')
+            tool=dict(type='PLANNER_RESPONSE',status='DONE',content='Executing',tool_calls=[dict(name='run_command')],input_tokens=123)
+            file.write_text(''.join(json.dumps(r)+'\n' for r in [user,old,tool])+json.dumps(dict(type='USER_INPUT',source='USER_EXPLICIT',step_index=9,content='Incomplete')))
+            usage={}
+            record,answer=self.bridge.current_turn(file,usage)
+            self.assertEqual(record['step_index'],0)
+            self.assertEqual(answer,'')
+            self.assertEqual(usage['input_tokens'],123)
+
+    def test_empty_background_stop_still_reaches_the_workflow(self):
+        result=self.translate('Stop',fullyIdle=False,terminationReason='NO_TOOL_CALL',answer='')
+        self.assertTrue(result['workflow']['hasPendingWork'])
+        self.assertEqual(result['emptyStopTurn']['nativeTurnID'],'step-0')
+
+    def test_install_does_not_overwrite_an_unrelated_native_plugin(self):
+        from unittest.mock import patch
+        with patch.object(self.sidecar,'installed_entry',return_value=dict(name='ctrlx',path='/missing/foreign')):
+            with self.assertRaisesRegex(ValueError,'unrelated'):
+                self.sidecar.handle_install(1,{})
+            with self.assertRaisesRegex(ValueError,'not managed'):
+                self.sidecar.handle_uninstall(1,{})
+
+    def test_stdio_initialize_translate_unknown_and_eof(self):
+        requests = [dict(id=1,method='initialize',params={'settings':{}}),dict(id=2,method='translate_event',params={'context':{},'payload':{}}),dict(id=3,method='missing',params={})]
+        body = b''
+        for r in requests:
+            value=json.dumps(r).encode();body += b'Content-Length: '+str(len(value)).encode()+b'\r\n\r\n'+value
+        process=subprocess.run([sys.executable,str(ROOT/'bin/sidecar')],input=body,capture_output=True,timeout=5)
+        self.assertEqual(process.returncode,0)
+        self.assertIn(b'"result": null',process.stdout)
+        self.assertIn(b'method_not_found',process.stdout)
+
+    def test_bundle_matches_canonical_plugin(self):
+        bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
+        for name in ('plugin.json','bin/sidecar','scripts/hook.py'):
+            self.assertEqual((ROOT/name).read_bytes(),(bundled/name).read_bytes())
+
+
+if __name__ == '__main__':
+    unittest.main()

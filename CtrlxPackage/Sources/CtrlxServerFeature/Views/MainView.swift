@@ -4271,7 +4271,7 @@ public struct MainView: View {
                 }
             },
             AgentForkMenu(
-                sources: panes.compactMap(AgentForkSource.init(pane:)),
+                sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: clickedPane?.paneId),
                 unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) } ?? unavailableReason,
                 sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes),
                 allowsOtherDirectory: hostID.map { store?.hostsSupportingAgentForkDirectory.contains($0) == true } ?? true,
@@ -4279,7 +4279,7 @@ public struct MainView: View {
                     performFromSource {
                         let sources = panes.compactMap { pane -> PaneState? in
                             guard
-                                let expected = AgentForkSource(pane: pane),
+                                let expected = AgentForkSource(pane: pane), expected.supportsFork,
                                 let live = terminalMenuPane(hostID: hostID, paneID: pane.paneId),
                                 let current = AgentForkSource(pane: live), expected.matches(current) else { return nil }
                             return live
