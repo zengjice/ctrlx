@@ -38,6 +38,26 @@ button:focus-visible,a:focus-visible,summary:focus-visible { outline:2px solid v
 .activity summary { padding:4px 8px; max-width:100%; }
 .activity:not(:has(details[open])) summary { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .activity details[open] { padding:8px 12px; border:1px solid var(--line); border-radius:14px; background:var(--surface); }
+.pending-status { display:flex; align-items:flex-start; gap:8px; min-height:44px; margin:8px 0; padding:0 16px; color:var(--muted); font-size:13px; }
+.pending-status .activity { flex:1; min-width:0; margin:0; font-size:inherit; }
+.pending-status .activity-summary { display:flex; align-items:center; gap:12px; min-height:44px; padding:0; list-style:none; }
+.pending-status summary::-webkit-details-marker { display:none; }
+.pending-status summary::after { content:''; flex:none; width:6px; height:6px; margin:0 8px 0 0; border-right:1.5px solid; border-top:1.5px solid; transform:rotate(45deg); }
+.pending-status details[open] summary::after { transform:rotate(135deg); }
+.pending-status .activity-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pending-status .activity details[open] { padding:0; border:0; background:transparent; }
+.pending-status .activity-log { max-height:180px; overflow-y:auto; padding-left:40px; }
+.pending-actions { display:flex; align-items:center; gap:4px; flex:none; }
+.pending-actions .icon-button,.pending-actions .chat-menu>summary { width:44px; height:44px; }
+.pending-actions .icon-button { background:var(--soft); }
+.status-dots { display:inline-flex; align-items:center; gap:4px; width:28px; flex:none; }
+.status-dots span { width:5px; height:5px; border-radius:50%; background:var(--accent); opacity:.3; animation:status-pulse 1.4s ease-in-out infinite; }
+.status-dots span:nth-child(2) { animation-delay:.16s; }
+.status-dots span:nth-child(3) { animation-delay:.32s; }
+@keyframes status-pulse { 0%,70%,100% { opacity:.3; } 35% { opacity:1; } }
+.pending-status.has-issue .status-dots { display:none; }
+.pending-status.has-issue .status-dots span { animation:none; }
+.pending-status.has-issue .activity-label { white-space:pre-wrap; overflow:visible; color:var(--text); }
 .issue,.card-error { color:var(--muted); font-size:12px; white-space:pre-wrap; }
 .issue:empty,.card-error:empty { display:none; } .issue { margin-top:6px; }
 .card { position:relative; border:1px solid var(--line); border-radius:15px; margin:14px 0; background:var(--surface); min-width:0; }
@@ -62,7 +82,7 @@ summary { cursor:pointer; color:var(--muted); font-size:12px; padding:8px 12px; 
 .menu-items button:hover { background:var(--soft); }
 #latest { position:fixed; right:16px; bottom:12px; z-index:10; width:40px; height:40px; padding:8px; border:1px solid var(--line); border-radius:50%; box-shadow:0 2px 12px #0001; color:var(--accent); background:var(--surface); }
 [hidden] { display:none!important; }
-@media (prefers-reduced-motion:reduce) { * { scroll-behavior:auto!important; } }
+@media (prefers-reduced-motion:reduce) { * { scroll-behavior:auto!important; } .status-dots span { animation:none; opacity:.65; } }
 @media (max-width:600px) {
   body { font-size:16px; -webkit-text-size-adjust:100%; }
   main { padding:16px 16px 24px; } article { margin-bottom:24px; }

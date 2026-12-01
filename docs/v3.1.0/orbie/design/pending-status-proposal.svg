@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="650" viewBox="0 0 1080 650">
+  <defs>
+    <style>
+      text { font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue',sans-serif; fill:#292724; }
+      .muted { fill:#716c66; }
+      .small { font-size:16px; }
+      .label { font-size:19px; font-weight:600; }
+    </style>
+  </defs>
+  <rect width="1080" height="650" fill="#f6f4f0"/>
+  <text x="48" y="58" font-size="27" font-weight="650">Orbie · 等待状态优化</text>
+  <text x="48" y="90" class="muted small">界面方案示意 · 暖铜色动态点以静态画面表示</text>
+  <g transform="translate(40,124)">
+    <rect width="488" height="424" rx="24" fill="#fff" stroke="#e6e2dc"/>
+    <text x="28" y="43" class="label">刚发送，还没有活动</text>
+    <path d="M28 65H460" stroke="#e6e2dc"/>
+    <circle cx="44" cy="105" r="18" fill="#f2eae4"/>
+    <text x="34" y="112" font-size="23" style="fill:#a96c4d">✦</text>
+    <text x="74" y="112" font-size="22" font-weight="600">Orbie</text>
+    <rect x="112" y="151" width="348" height="91" rx="23" fill="#ecd6c5"/>
+    <text x="132" y="185" font-size="19">调研这三个项目，</text>
+    <text x="132" y="214" font-size="19">制作一个对比网页给我看</text>
+    <g transform="translate(36,289)">
+      <circle cx="4" cy="0" r="3.5" fill="#a96c4d"/>
+      <circle cx="16" cy="0" r="3.5" fill="#a96c4d" opacity=".55"/>
+      <circle cx="28" cy="0" r="3.5" fill="#a96c4d" opacity=".25"/>
+      <text x="49" y="6" font-size="18" class="muted">Working…</text>
+    </g>
+    <rect x="414" y="267" width="44" height="44" rx="12" fill="#f6f4f0"/>
+    <rect x="430" y="283" width="12" height="12" rx="2.5" fill="#716c66"/>
+    <text x="28" y="377" class="muted small">单行状态，与回复正文左侧对齐</text>
+    <text x="28" y="401" class="muted small">右侧保留“停止等待”操作</text>
+  </g>
+  <g transform="translate(552,124)">
+    <rect width="488" height="424" rx="24" fill="#fff" stroke="#e6e2dc"/>
+    <text x="28" y="43" class="label">收到实时活动</text>
+    <path d="M28 65H460" stroke="#e6e2dc"/>
+    <circle cx="44" cy="105" r="18" fill="#f2eae4"/>
+    <text x="34" y="112" font-size="23" style="fill:#a96c4d">✦</text>
+    <text x="74" y="112" font-size="22" font-weight="600">Orbie</text>
+    <rect x="112" y="151" width="348" height="91" rx="23" fill="#ecd6c5"/>
+    <text x="132" y="185" font-size="19">调研这三个项目，</text>
+    <text x="132" y="214" font-size="19">制作一个对比网页给我看</text>
+    <g transform="translate(36,289)">
+      <circle cx="4" cy="0" r="3.5" fill="#a96c4d"/>
+      <circle cx="16" cy="0" r="3.5" fill="#a96c4d" opacity=".55"/>
+      <circle cx="28" cy="0" r="3.5" fill="#a96c4d" opacity=".25"/>
+      <text x="49" y="6" font-size="18" class="muted">正在核对项目文档…</text>
+      <path d="M247-3L252 2L247 7" fill="none" stroke="#716c66" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <rect x="414" y="267" width="44" height="44" rx="12" fill="#f6f4f0"/>
+    <rect x="430" y="283" width="12" height="12" rx="2.5" fill="#716c66"/>
+    <text x="28" y="377" class="muted small">状态行显示最新一条真实活动（上为示例）</text>
+    <text x="28" y="401" class="muted small">点击展开记录，刷新保持展开选择</text>
+  </g>
+  <text x="48" y="594" font-size="18" font-weight="600">回复完成</text>
+  <text x="152" y="594" font-size="18" class="muted">状态行原位替换为正文气泡，随后显示复制与更多操作。</text>
+  <text x="48" y="623" class="muted small">失败、连接异常或需要人工处理时，显示明确提示；不继续播放等待动画。</text>
+</svg>
