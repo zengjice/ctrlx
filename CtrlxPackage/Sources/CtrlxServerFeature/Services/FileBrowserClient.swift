@@ -174,9 +174,23 @@ actor HostFileBrowser {
             throw FileBrowserError.message("The source Agent's workspace root is unavailable.")
         }
         let root = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
-        let target = URL(fileURLWithPath: root).appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL.path
-        guard target == root || target.hasPrefix(root == "/" ? root : root + "/") else {
-            throw FileBrowserError.message("The file is outside the source Agent's workspace.")
+        let candidate = URL(fileURLWithPath: root).appendingPathComponent(path)
+        let target = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = root == "/" ? root : root + "/"
+        guard target == root || target.hasPrefix(prefix) else {
+            let parent = candidate.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+            let link = URL(fileURLWithPath: parent).appendingPathComponent(candidate.lastPathComponent).path
+            var linkMetadata = stat()
+            guard
+                parent == root || parent.hasPrefix(prefix),
+                Self.kind(for: link) == .unsupported,
+                lstat(link, &linkMetadata) == 0, linkMetadata.st_mode & S_IFMT == S_IFLNK,
+                try metadata(link).st_mode & S_IFMT == S_IFREG else {
+                throw FileBrowserError.message("The file is outside the source Agent's workspace.")
+            }
+            // External build artifacts open through their workspace link in Files.
+            // Previewable documents and directory escapes retain canonical containment.
+            return try entry(path: link)
         }
         return try entry(path: target)
     }

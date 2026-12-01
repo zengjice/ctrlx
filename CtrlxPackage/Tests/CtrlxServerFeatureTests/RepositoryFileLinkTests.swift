@@ -7,6 +7,66 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct RepositoryFileLinkTests {
+    @Test("External build artifacts open through workspace file symlinks without allowing preview or directory escapes")
+    @MainActor
+    func externalArtifactSymlinks() async throws {
+        let files = FileManager.default
+        let fixture = files.temporaryDirectory.appendingPathComponent("artifact-links-\(UUID())")
+        let project = fixture.appendingPathComponent("project")
+        let dist = project.appendingPathComponent("dist")
+        let releases = fixture.appendingPathComponent("releases")
+        try files.createDirectory(at: dist, withIntermediateDirectories: true)
+        try files.createDirectory(at: releases, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: fixture) }
+        let data = Data("build artifact".utf8)
+        for name in ["App.dmg", "App.zip", "secret.md", "secret.txt", "secret.png", "secret.svg", "secret.mmd"] {
+            let target = releases.appendingPathComponent(name)
+            try data.write(to: target)
+            try files.createSymbolicLink(atPath: dist.appendingPathComponent(name).path, withDestinationPath: target.path)
+        }
+        try files.createSymbolicLink(atPath: dist.appendingPathComponent("outside").path, withDestinationPath: releases.path)
+        try files.createSymbolicLink(atPath: dist.appendingPathComponent("folder.zip").path, withDestinationPath: releases.path)
+        try files.createSymbolicLink(atPath: dist.appendingPathComponent("missing.dmg").path, withDestinationPath: releases.appendingPathComponent("missing.dmg").path)
+
+        try await withDependencies {
+            $0[ProcessRunner.self] = .liveValue
+            $0.continuousClock = ContinuousClock()
+        } operation: {
+            _ = try await ProcessRunner.liveValue.runOrThrow(executable: "/usr/bin/git", arguments: ["-C", project.path, "init", "-q"])
+            let host = HostFileBrowser()
+            let root = project.resolvingSymlinksInPath().path
+            let context = RepositoryFileContext(pluginID: "codex", sessionID: "build", projectDirectory: project.path)
+            let source = FileBrowserSource(id: "Host", paneID: "%1", localFileURL: { try await host.localFileURL($0) }) { operation in
+                if case let .repositoryInfo(path, received) = operation {
+                    #expect(received == context)
+                    return try await .info(host.repositoryFile(path: path, projectDirectory: received.projectDirectory))
+                }
+                return try await host.request(operation)
+            }
+            for name in ["App.dmg", "App.zip"] {
+                let relative = "dist/" + name
+                let info = try await host.repositoryFile(path: relative, projectDirectory: project.path)
+                #expect(info.path == root + "/" + relative)
+                #expect(info.isSymbolicLink && info.kind == .unsupported && info.size == data.count)
+                let destination = try await TerminalFileDestination.resolve(path: relative, context: context, source: source)
+                #expect(destination.directory == root + "/dist" && destination.file == info.path)
+                #expect(!TerminalArtifactPreview.supports(path: destination.file))
+                #expect(try await host.localFileURL(info).path == info.path)
+                let response = try await host.request(.download(path: info.path, offset: 0, revision: info.revision))
+                guard case let .chunk(chunk) = response else {
+                    Issue.record("Expected an explicit artifact download")
+                    continue
+                }
+                #expect(chunk.data == data)
+            }
+            for invalid in ["dist/secret.md", "dist/secret.txt", "dist/secret.png", "dist/secret.svg", "dist/secret.mmd", "dist/outside/App.dmg", "dist/folder.zip", "dist/missing.dmg", "../releases/App.dmg"] {
+                await #expect(throws: (any Error).self) {
+                    try await host.repositoryFile(path: invalid, projectDirectory: project.path)
+                }
+            }
+        }
+    }
+
     @Test("A child Git project opens from a non-Git workspace, and failures identify the actual Host path")
     @MainActor
     func childProjectFileLink() async throws {

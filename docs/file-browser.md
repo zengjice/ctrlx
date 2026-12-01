@@ -496,8 +496,15 @@ the canonical project directory and each ancestor. Any marker (including a
 worktree pointer file or dangling symlink), or any lookup error other than
 `ENOENT`, prevents fallback. Git permission/configuration errors, bare repositories
 and timeouts fail rather than silently changing the root.
-Missing context, missing files and links outside the workspace fail clearly:
-there is no shell-cwd fallback or alternate-directory search. Remote clients gate
+Missing context, missing files and links outside the workspace fail clearly.
+An exception for externally stored build artifacts permits a final file symlink
+such as `dist/App.dmg` or `dist/App.zip`: its canonical parent must remain inside
+the workspace, its target must be a regular file, and its type must not support
+inline document/image preview. It opens through the workspace symlink in Files,
+preserving the artifact name and existing open/download actions. External directory
+symlinks and previewable documents/images remain subject to canonical containment;
+this does not expand Markdown embedded-image reads. There is no shell-cwd fallback
+or alternate-directory search. Remote clients gate
 the operation on `supportsRepositoryFileLinks`; an older Host is not sent an
 undecodable request. No Relay implementation/deployment change is needed.
 Resolution errors include the requested relative path and captured Agent workspace.
