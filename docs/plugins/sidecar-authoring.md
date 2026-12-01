@@ -39,7 +39,7 @@ sender, rejects replay/downgrade, and permits a newer native start to resume a
 retired conversation. It is event-order evidence, not another Agent identifier.
 OpenCode's synthetic pane-only launch is followed by a real root binding;
 child events and delayed completions must not rebind it. The bundled pi 0.2.0,
-omp 0.1.2 and OpenCode 0.2.3 bridges implement this contract. Existing running
+omp 0.1.2 and OpenCode 0.3.0 bridges implement this contract. Existing running
 extensions need the updated bridge loaded (restart/reload); updating only the
 Host does not add a sequence to an already-loaded old bridge.
 
@@ -60,6 +60,16 @@ the original kernel peer; neither sidecar JSON nor a fresh unrelated process can
 supply that evidence. Successful and failed Stops require an idle native summary
 and matching final native evidence after all Stop-hook decisions. See [Antigravity integration](../../plugins/antigravity/README.md)
 for installation, tested versions and capability boundaries.
+
+OpenCode is bundled with `OpenCodePluginCore` for text workflows, tracked Agent
+messages, model/variant controls, native Fork and Resume. Bridge 0.3.0 uses the
+1.18.x in-process SDK to corroborate root user `msg_*` IDs and final assistant
+results, writing a private Host-side journal without editing the native SQLite
+store. The ACK-backed receipt precedes native persistence; the Host still requires
+the committed input and final result. Native sessions use `ses_*`, not UUIDs.
+Recovery descriptors optionally retain non-sensitive configuration root paths;
+older descriptors decode without that field. See [OpenCode integration](../../plugins/opencode/README.md)
+for supported TUI layouts, version gates, installation and isolated native tests.
 
 ## 1. Manifest Schema
 

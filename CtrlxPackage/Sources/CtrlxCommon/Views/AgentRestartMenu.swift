@@ -29,7 +29,7 @@ public struct AgentRestartMenu: View {
         panes.compactMap { pane in
             guard
                 let source = AgentForkSource(pane: pane), source.workspaceIdentity != nil,
-                !logoutBeforeResume || !["pi", "antigravity"].contains(source.pluginID),
+                !logoutBeforeResume || !["pi", "antigravity", "opencode"].contains(source.pluginID),
                 let runtime = pane.agentSession?.processRuntimeID else { return nil }
             return Source(agent: source, runtimeID: runtime)
         }
@@ -43,7 +43,7 @@ public struct AgentRestartMenu: View {
         if let unavailableReason {
             return unavailableReason
         }
-        if logoutBeforeResume, sources.isEmpty, panes.contains(where: { ["pi", "antigravity"].contains($0.agentSession?.pluginID ?? "") }) {
+        if logoutBeforeResume, sources.isEmpty, panes.contains(where: { ["pi", "antigravity", "opencode"].contains($0.agentSession?.pluginID ?? "") }) {
             return "Manage this Agent’s provider login in its terminal. Exit and Resume remains available."
         }
         return sources.isEmpty ? "Resume requires a verified Agent conversation and process identity." : nil

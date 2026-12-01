@@ -25,6 +25,7 @@ Run requirements: Python 3.9+. No third-party packages.
 """
 import json
 import os
+import re
 import sqlite3
 import subprocess  # only for `git worktree list` (project scan → primary worktree)
 import sys
@@ -367,11 +368,48 @@ def handle_translate_event(req_id, params):
 
     etype = payload.get("type")
     props = payload.get("properties") or {}
+    workflow_bridge = context.get("CTRLX_WORKFLOW_VERSION") == "1" and context.get("CTRLX_INGRESS_ACK") == "1"
 
     info = props.get("info") if isinstance(props.get("info"), dict) else {}
     session_id = props.get("sessionID") or info.get("id") or tmux_pane or "unknown"
     if not project_path:
         project_path = info.get("directory")
+
+    if workflow_bridge and etype in ("ctrlx.workflow.submitted", "ctrlx.workflow.completed"):
+        turn = props.get("nativeTurnID")
+        transcript = props.get("transcriptPath")
+        text = props.get("text")
+        if (not re.fullmatch(r"ses_[A-Za-z0-9]+", session_id)
+                or not isinstance(turn,str) or not re.fullmatch(r"msg_[A-Za-z0-9]+", turn)
+                or not isinstance(transcript,str) or not os.path.isabs(transcript) or not isinstance(text,str)):
+            respond(req_id,None)
+            return
+        submitted = etype == "ctrlx.workflow.submitted"
+        failed = props.get("status") == "failed"
+        if not submitted and props.get("status") not in ("succeeded","failed"):
+            respond(req_id,None)
+            return
+        result = dict(pluginID=plugin_id,sessionID=session_id,tmuxPane=tmux_pane,projectPath=project_path,
+                      sourceSequence=sequence,workflowBridgeVersion=1,appActions=[],
+                      state=state_working() if submitted else state_done(text or None))
+        if submitted and run_key is not None:
+            result['conversationStarted'] = RUN_SESSIONS.get(run_key) != session_id
+            RUN_SESSIONS[run_key] = session_id
+        result['workflow'] = dict(kind='submitted' if submitted else 'failed' if failed else 'stopCandidate',
+                                 nativeTurnID=turn,transcriptPath=transcript,text=text,hasPendingWork=False)
+        if not submitted:
+            result['notification'] = dict(title='OpenCode',body=text[:360] or 'Finished working')
+            if not text and not failed:
+                result['emptyStopTurn'] = dict(nativeTurnID=turn,transcriptPath=transcript)
+        respond(req_id,result)
+        return
+
+    # New bridges separately corroborate durable results with the native SDK.
+    # A raw idle/error event cannot finish a workflow or notify ahead of that.
+    if workflow_bridge and (etype in ('session.idle','session.error')
+                            or (etype == 'session.status' and props.get('status',{}).get('type') == 'idle')):
+        respond(req_id,None)
+        return
 
     # Subagent handling (issue #670). opencode runs each task-tool subagent in a
     # CHILD session whose info carries a parentID; that child emits its own
@@ -519,6 +557,7 @@ def handle_translate_event(req_id, params):
         "pluginID": plugin_id,
         "sessionID": session_id,
         "sourceSequence": sequence,
+        "workflowBridgeVersion": 1 if workflow_bridge and etype == "ctrlx.lifecycle.started" else None,
         "conversationStarted": conversation_started,
         "state": state,
         "notification": notification,
@@ -687,9 +726,17 @@ def handle_install(req_id, params):
     try:
         with open(template, "r", encoding="utf-8") as f:
             content = f.read()
-        content = content.replace("__CTRLX_INGRESS_SOCK__", sock)
-        content = content.replace("__CTRLX_PLUGIN_ID__", plugin_id)
-        content = content.replace("__CTRLX_OTLP_ENDPOINT__", OTLP_ENDPOINT)
+        content = content.replace(json.dumps("__CTRLX_INGRESS_SOCK__"), json.dumps(sock))
+        content = content.replace(json.dumps("__CTRLX_PLUGIN_ID__"), json.dumps(plugin_id))
+        content = content.replace(json.dumps("__CTRLX_OTLP_ENDPOINT__"), json.dumps(OTLP_ENDPOINT))
+        state_dir = ENV.get('stateDir') or (os.path.join(os.path.dirname(sock),'plugins','opencode') if os.path.isabs(sock) else '')
+        content = content.replace(json.dumps("__CTRLX_OPENCODE_WORKFLOW_DIR__"), json.dumps(os.path.join(state_dir,'workflows') if state_dir else ''))
+        skills = os.path.join(ENV.get('marketplaceSource') or '', 'ctrlx','skills')
+        content = content.replace(json.dumps("__CTRLX_OPENCODE_SKILLS_DIR__"), json.dumps(skills if os.path.isdir(skills) else ''))
+        if os.path.isfile(dest):
+            with open(dest,'r',encoding='utf-8') as existing:
+                if 'CtrlXMonitor' not in existing.read():
+                    raise ValueError('An unrelated OpenCode plugin already occupies the CtrlX bridge path.')
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         tmp = dest + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -714,11 +761,13 @@ def handle_install_status(req_id, params):
     dest = _bridge_dest((params or {}).get("configRoot"))
     try:
         with open(dest, "r", encoding="utf-8") as f:
-            installed = "CtrlXMonitor" in f.read()
+            content = f.read()
+            installed = "CtrlXMonitor" in content
     except OSError:
         installed = False
     if installed:
-        respond(req_id, {"installed": {"version": PLUGIN_VERSION}})
+        match = re.search(r'const BRIDGE_VERSION = "([0-9.]+)"',content)
+        respond(req_id, {"installed": {"version": match.group(1) if match else "0.2.3"}})
     else:
         respond(req_id, {"notInstalled": {}})
 
@@ -843,7 +892,8 @@ def handle_refresh_projects(req_id, params):
 # ---------------------------------------------------------------------------
 # Remaining RPC handlers.
 # ---------------------------------------------------------------------------
-PLUGIN_VERSION = "0.2.3"
+PLUGIN_VERSION = "0.3.0"
+ENV = {}
 
 
 def _store_settings(value):
@@ -854,6 +904,7 @@ def _store_settings(value):
 
 def handle_initialize(req_id, params):
     global OTLP_ENDPOINT
+    ENV.update(params or {})
     _store_settings((params or {}).get("settings"))
     OTLP_ENDPOINT = (params or {}).get("otlpReceiverEndpoint") or ""
     log("info", "opencode sidecar initialized (app %s)" % (params or {}).get("appVersion", "?"))

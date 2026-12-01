@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "opencode",
+  "display_name": "OpenCode",
+  "short_name": "opencode",
+  "version": "0.3.0",
+  "process_names": ["opencode"],
+  "runtime": "sidecar",
+  "sidecar": {
+    "executable": "bin/sidecar",
+    "default_config_root": "~/.config/opencode"
+  },
+  "otlp": {
+    "namespace": "opencode",
+    "token_event": "api_request"
+  },
+  "ui": {
+    "color": "#10B981"
+  },
+  "publisher": "ZengJice"
+}

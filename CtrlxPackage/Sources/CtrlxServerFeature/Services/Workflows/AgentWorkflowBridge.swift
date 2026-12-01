@@ -3,6 +3,12 @@ import CtrlxPluginProtocol
 import Foundation
 
 struct AgentWorkflowBridgeEvidence: Codable, Equatable, Sendable {
+    /// These CLIs allocate their first native conversation only after input.
+    /// Binding still requires the authenticated writer and exact delivered text.
+    static func createsConversationOnFirstInput(pluginID: String) -> Bool {
+        CodexProcessSessionReader.supports(pluginID: pluginID) || pluginID == "opencode"
+    }
+
     let pluginID: String
     let conversationID: String
     let paneID: String

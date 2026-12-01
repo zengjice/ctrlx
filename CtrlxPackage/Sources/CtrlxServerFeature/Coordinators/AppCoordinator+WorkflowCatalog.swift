@@ -52,8 +52,8 @@ extension AppCoordinator {
                 let native, binding.matches(native),
                 windowManager.paneStates[paneID].flatMap(AgentForkSource.init(pane:)) == native.source {
                 conversation = native.source.sessionID
-            } else if CodexProcessSessionReader.supports(pluginID: candidate.pluginID), known?.conversationID.isEmpty ?? true {
-                // A fresh Codex process creates its first native record only
+            } else if AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: candidate.pluginID), known?.conversationID.isEmpty ?? true {
+                // A fresh process may create its first native record only
                 // after input. Its first authenticated task receipt binds it.
                 conversation = ""
             } else {

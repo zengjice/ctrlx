@@ -895,7 +895,7 @@
             // Ensure the folder-drop plugins directory exists.
             paths.ensurePluginsDir()
 
-            var pluginIDs = ["claude-code", "codex", "traex", "pi", "antigravity"]
+            var pluginIDs = ["claude-code", "codex", "traex", "pi", "antigravity", "opencode"]
             #if DEBUG
                 if CommandLine.arguments.contains("--e2e-test") {
                     pluginIDs.append("echo")

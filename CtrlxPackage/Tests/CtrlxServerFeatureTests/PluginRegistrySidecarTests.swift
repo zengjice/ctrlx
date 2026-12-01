@@ -47,11 +47,11 @@
 
             let manifest = PluginManifest(
                 schemaVersion: 1,
-                id: "opencode",
-                displayName: "OpenCode",
-                shortName: "OpenCode",
+                id: "sample-sidecar",
+                displayName: "Sample Sidecar",
+                shortName: "Sample Sidecar",
                 version: "1.2.0",
-                processNames: ["opencode"],
+                processNames: ["sample-sidecar"],
                 ui: .init(icon: nil, color: "#3a7fcb"),
                 runtime: .sidecar,
                 sidecar: .init(executable: "bin/sidecar")
@@ -61,9 +61,9 @@
             registry.attachPaths(CtrlxPaths(stateRootOverride: root.appendingPathComponent("state")))
             registry.registerSidecar(manifest: manifest, root: root, source: .folder)
 
-            let core = registry.makeCore("opencode")
+            let core = registry.makeCore("sample-sidecar")
             #expect(core is SidecarPluginCore)
-            #expect(registry.listEntries().first(where: { $0.id == "opencode" })?.source == "folder")
+            #expect(registry.listEntries().first(where: { $0.id == "sample-sidecar" })?.source == "folder")
         }
     }
 #endif

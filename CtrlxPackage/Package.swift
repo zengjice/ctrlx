@@ -172,6 +172,10 @@ extension Target.Dependency {
         "CodexPluginCore"
     }
 
+    static var openCodePluginCore: Self {
+        "OpenCodePluginCore"
+    }
+
     static var antigravityPluginCore: Self {
         "AntigravityPluginCore"
     }
@@ -381,6 +385,7 @@ var targets: [Target] = [
             .dependenciesMacros,
         ]
     ),
+    .target(name: "OpenCodePluginCore", dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros, .swiftTerm]),
     .target(name: "AntigravityPluginCore", dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]),
     .target(
         name: "PiPluginCore",
@@ -417,6 +422,7 @@ var targets: [Target] = [
             .codexPluginCore,
             .piPluginCore,
             .antigravityPluginCore,
+            .openCodePluginCore,
             .vapor,
             .dependencies,
             .dependenciesMacros,
@@ -575,6 +581,7 @@ var targets: [Target] = [
             .dependenciesTestSupport,
         ]
     ),
+    .testTarget(name: "OpenCodePluginCoreTests", dependencies: [.openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
     .testTarget(name: "AntigravityPluginCoreTests", dependencies: [.antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
     .testTarget(
         name: "PiPluginCoreTests",
@@ -620,6 +627,7 @@ var targets: [Target] = [
             "CtrlxServerFeature",
             .piPluginCore,
             .antigravityPluginCore,
+            .openCodePluginCore,
             .dependenciesTestSupport,
             .clocks,
             .concurrencyExtras,

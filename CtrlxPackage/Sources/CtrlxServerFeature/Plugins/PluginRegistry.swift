@@ -6,6 +6,7 @@
     import CtrlxPluginProtocol
     import Foundation
     import Logging
+    import OpenCodePluginCore
     import PiPluginCore
 
     /// Owns the agent-blind plugin runtime's compile-time factory table, the
@@ -69,7 +70,7 @@
 
             var manifests: [String: PluginManifest] = [:]
             var roots: [String: URL] = [:]
-            for id in Array(factories.keys) + [PiPluginCore.pluginID, AntigravityPluginCore.pluginID] {
+            for id in Array(factories.keys) + [PiPluginCore.pluginID, AntigravityPluginCore.pluginID, OpenCodePluginCore.pluginID] {
                 guard let root = Self.pluginRoot(for: id, in: bundle) else {
                     // Tolerate a missing bundle (e.g. echo ships no manifest) —
                     // skip it; the registry simply can't enable it.
@@ -109,7 +110,7 @@
             // (e.g. a folder named `claude-code` carrying `runtime: sidecar`) could
             // otherwise spoof the bundled plugin's display metadata and be persisted
             // as a removable `.folder`/`.url` source. Refuse the registration.
-            guard factories[manifest.id] == nil, manifest.id != PiPluginCore.pluginID, manifest.id != AntigravityPluginCore.pluginID else {
+            guard factories[manifest.id] == nil, manifest.id != PiPluginCore.pluginID, manifest.id != AntigravityPluginCore.pluginID, manifest.id != OpenCodePluginCore.pluginID else {
                 logger.warning(
                     "Refusing to register sidecar '\(manifest.id)': id collides with a bundled plugin"
                 )
@@ -179,6 +180,7 @@
                 let supervisor = SidecarSupervisor(manifest: manifest, layout: layout)
                 let sidecar = SidecarPluginCore(manifest: manifest, layout: layout, supervisor: supervisor)
                 switch id {
+                case OpenCodePluginCore.pluginID: return OpenCodePluginCore(sidecar: sidecar)
                 case PiPluginCore.pluginID: return PiPluginCore(sidecar: sidecar)
                 case AntigravityPluginCore.pluginID: return AntigravityPluginCore(sidecar: sidecar)
                 default: return sidecar

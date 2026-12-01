@@ -297,7 +297,7 @@ extension AppCoordinator {
         } else {
             @Dependency(AgentSessionIdentityClient.self) var identities
             let workflowAllowsBinding = try await agentWorkflowStore?.allowsInitialConversationBinding(for: live) == true
-            let allowsInitialBinding = CodexProcessSessionReader.supports(pluginID: live.pluginID) && live.conversationID.isEmpty || workflowAllowsBinding
+            let allowsInitialBinding = AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: live.pluginID) && live.conversationID.isEmpty || workflowAllowsBinding
             let issue = await identities.workflowInputIssue(for: live, allowsInitialBinding: allowsInitialBinding)
             try Task.checkCancellation()
             if let issue {
@@ -347,7 +347,7 @@ extension AppCoordinator {
             guard await identities.codexOwnsSession(String(instance.processID), instance.processRuntimeID, instance.conversationID) else {
                 throw AgentWorkflowInspectionUnavailable()
             }
-        } else if !instance.conversationID.isEmpty || !CodexProcessSessionReader.supports(pluginID: instance.pluginID) {
+        } else if !instance.conversationID.isEmpty || !AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) {
             guard let state = windowManager.paneStates[instance.paneID] else { throw AgentWorkflowInspectionUnavailable() }
             guard
                 let native = await identities.currentIdentity(in: state, detected: current),

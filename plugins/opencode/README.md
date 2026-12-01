@@ -1,16 +1,79 @@
-# opencode plugin for CtrlX
+# OpenCode integration for CtrlX
 
-A CtrlX **sidecar plugin** that teaches the CtrlX (Ctrlx) Mac app to
-monitor [opencode](https://opencode.ai) sessions running in tmux panes: track
-working / done / idle, raise the attention badge, fire notifications on turn
-completion, render opencode's permission prompts as interactive CtrlX/iOS
-forms that answer back into opencode, and surface a per-session token / cost /
-latency / model meter via OTLP telemetry.
+OpenCode ships with CtrlX as a sidecar plus a native `OpenCodePluginCore` adapter.
+It supports launching/discovering sessions, interactive permission and question
+forms, telemetry, text workflows, tracked Agent messages, model/variant controls,
+native Fork, Exit and Resume, and workspace recovery on the Host. Mac and iOS
+Viewers use the same Host capabilities.
+
+## Native capability boundary
+
+OpenCode 1.18 routes Fork to the source session's directory regardless of the
+launch directory. CtrlX rejects other-directory/worktree Fork before creating
+a process; it does not silently resume in the wrong project.
+
+Automation is verified against **OpenCode 1.18.21** and admitted for **1.18.x**.
+Use the full-screen TUI with its default composer layout/colors. `--mini`, custom
+layouts and unrecognized drafts are not automatically pasted into. Workflow
+input is **text only** (up to 256 KiB); images are not advertised as supported.
+The complete framed input region must be empty; an empty caret line inside a
+multiline draft is not idle input. Model changes verify the native highlighted
+option and navigate to the exact name before confirming it. Unknown or truncated
+picker/input layouts are rejected.
+
+Provider setup/login stays in OpenCode's native configuration; CtrlX does not
+copy credentials or inline `OPENCODE_CONFIG_CONTENT` into recovery records.
+
+| Capability | Native evidence / behavior |
+|---|---|
+| Workflow / tracked message | Exact SDK-persisted root user `msg_*` plus final assistant, matching session and user parent |
+| Completion | Completed assistant, non-tool-call finish, root idle and no active child work; errors require the same final checks |
+| Fork | Native `--session ses_* --fork`; current directory only, without editing the source database |
+| Resume / recovery | Verify `export --pure ses_*` before stopping the old process; preserve storage/config roots and safe startup options |
+| Model / variant | Native `models --pure --verbose`, `/models`, `/variants`; duplicate display names require native terminal selection |
+| Skills | Install exposes CtrlX's bundled skills with the native `config.skills.paths` hook |
+
+### Durable workflow evidence
+
+OpenCode owns its SQLite database. The bridge **does not modify that database**.
+It writes a private JSONL journal under the Host plugin state `workflows/` directory,
+mirroring only records verified through OpenCode's in-process SDK. Each file has
+a native `ses_*` header and native `msg_*` user/assistant IDs. Tool activity stores
+tool names, not arguments or credentials. This journal lets the shared Host
+transcript verifier recover a completed invocation after Host restart.
+
+A fresh TUI announces its bridge protocol without inventing a native conversation.
+Its first authenticated receipt binds that process to the SDK-persisted session.
+
+`chat.message` runs before OpenCode commits the user record. The bridge therefore
+sends an ACK-backed `submitted` receipt first, then verifies the actual SDK record
+and journals its exact text after the hook returns. A receipt alone cannot prove the final result; native input corroboration is
+still required before downstream handoff. Final outcomes retain the original user's ID even when
+a newer input arrives while verification is pending; synthetic compaction input
+remains in its original logical turn. Child sessions never become workflow roots.
+
+Re-run **Install** for OpenCode in Agents settings and restart its existing
+processes to load bridge **0.3.0**. Updating the Host alone cannot upgrade an
+already loaded native plugin. Old bridges retain monitoring but do not advertise
+workflow evidence. Configuration locations (`OPENCODE_CONFIG`,
+`OPENCODE_CONFIG_DIR`, `OPENCODE_DB`, XDG config/data/state/cache roots) follow the
+source process for Fork and recovery. Unsupported startup options fail before
+Exit and Resume destroys the current process.
+
+The native contract is pinned to the [1.18.21 plugin interface](https://github.com/anomalyco/opencode/blob/v1.18.21/packages/plugin/src/index.ts),
+[session persistence](https://github.com/anomalyco/opencode/blob/v1.18.21/packages/opencode/src/session/prompt.ts)
+and [full-screen prompt](https://github.com/anomalyco/opencode/blob/v1.18.21/packages/tui/src/component/prompt/index.tsx).
 
 ## Architecture
 
+The bundled native adapter wraps the sidecar transport and implements optional
+Host capability protocols; arbitrary folder-installed sidecars do not gain these
+capabilities merely by using the same manifest fields.
+
+
 opencode removed config-based shell hooks (the old `experimental.hook`), so this
-plugin observes opencode through its **plugin system** instead. Two pieces:
+plugin observes opencode through its **plugin system** instead. The adapter uses
+two processes:
 
 ```
  opencode (Bun)                      CtrlX (Mac app)
@@ -40,7 +103,7 @@ plugin observes opencode through its **plugin system** instead. Two pieces:
    forms by injecting keystrokes into the pane (opencode's TUI has no reachable
    HTTP endpoint).
 
-## Event mapping
+## Event mapping (legacy monitoring bridge)
 
 | opencode event | → CtrlX state |
 |---|---|
@@ -55,6 +118,10 @@ plugin observes opencode through its **plugin system** instead. Two pieces:
 | `permission.replied` | `working` (form cleared) |
 | `question.asked` | `awaitingReplies` (form) + notification |
 | `ctrlx.lifecycle.stopped` (synthetic, on `dispose`) | `sessionEnded` (session removed) |
+
+Bridge 0.3.0 suppresses raw idle/error completion notifications; only its
+SDK-verified `ctrlx.workflow.completed` produces a final Stop or failure.
+The following legacy mapping applies when workflow evidence is not advertised.
 
 The sidecar keeps a per-session `working`/`seen` flag so a turn-ending `idle`
 becomes `doneWorking` (raising attention) while a brand-new session's first
@@ -292,9 +359,19 @@ works out of the box:
 ## Test
 
 ```bash
-python3 tests/test_sidecar.py     # 42 tests: mapping, lifecycle, subagents, forms, install, telemetry, projects
+python3 tests/test_sidecar.py
+node --test tests/workflow_bridge.test.mjs
 node --check opencode-bridge/ctrlx.js
+# Optional: real CLI + private fake API/config/DB/socket/tmux, no user credentials
+CTRLX_OPENCODE_NATIVE_TESTS=1 python3 tests/test_native.py
+# Also drive real ambiguous model/variant menus with the Swift adapter
+CTRLX_OPENCODE_NATIVE_TESTS=1 CTRLX_OPENCODE_SWIFT_PICKER_TESTS=1 python3 tests/test_native.py
 ```
+
+The first isolated native run may install OpenCode's own plugin dependencies.
+The native tests require the pinned CLI, Node-compatible SDK dependencies and tmux
+for the TUI/model-picker case. Swift parser, Fork/recovery and Host integration
+checks live in `OpenCodePluginCoreTests` and `OpenCodeIntegrationTests`.
 
 ## Debugging the bridge
 
@@ -328,7 +405,7 @@ plugins/opencode/
   key re-stamps on every reported event), so it resets visually when you switch
   sessions inside one TUI; the baked OTLP endpoint goes stale if the receiver
   later binds a different port (re-run Install to re-bake).
-- Live event names confirmed against opencode v1.17.11; the bridge forwards a
+- Monitoring event names were originally confirmed against opencode v1.17.11; the bridge forwards a
   broad allowlist (both `permission.asked` and the SDK-typed `permission.updated`)
   to stay correct across versions.
 - Formal E2E-suite integration (the Swift `macStageSidecarFixture` path only

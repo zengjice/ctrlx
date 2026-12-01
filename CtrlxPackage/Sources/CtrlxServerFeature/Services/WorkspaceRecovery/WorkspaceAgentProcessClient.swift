@@ -47,6 +47,9 @@ private actor WorkspaceAgentProcessReader {
 
     func invocation(processID: String, runtimeID: String) async throws -> AgentResumeInvocation {
         let startup = try readStartup(processID: processID, runtimeID: runtimeID)
+        if URL(fileURLWithPath: startup.executable).lastPathComponent == "opencode", startup.parsed.environment["OPENCODE_CONFIG_CONTENT"]?.isEmpty == false {
+            throw WorkspaceRecoveryError("OpenCode inline configuration cannot be recorded safely. Use a configuration file before Fork or Resume.")
+        }
         let cliVersion = await version(startup.executable)
         try verifyProcess(processID, runtimeID)
         return invocation(startup, version: cliVersion)
@@ -199,7 +202,7 @@ enum WorkspaceAgentProcessArguments {
                 providerID = value
                 continue
             }
-            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].contains(name) else { continue }
+            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_DB", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].contains(name) else { continue }
             guard value.hasPrefix("/"), roots[name] == nil || roots[name] == value else {
                 throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
             }

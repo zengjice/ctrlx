@@ -166,6 +166,14 @@ extension AppCoordinator {
                     },
                     send: { [self] keys in
                         try await sendAgentModelKeys(keys, paneID: paneID, identity: request.workspacePane, processID: pid, runtimeID: runtime, gate: gate, claim: claim, workflowInput: workflowInput, validateConversation: validateConversation)
+                    },
+                    readScreen: { [self] in
+                        try await MainActor.run {
+                            try gate.validate(claim)
+                            try validateConversation()
+                        }
+                        let capture = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: request.workspacePane)
+                        return .init(ansi: capture.ansi, width: capture.width, height: capture.height)
                     }
                 )
                 // Recheck the composer immediately before entering the sequence.
