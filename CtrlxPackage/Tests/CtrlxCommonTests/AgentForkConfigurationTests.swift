@@ -68,7 +68,7 @@ struct AgentForkConfigurationTests {
         shell.agentSession = nil
         var unidentified = pane("%3", index: 3)
         unidentified.claudeSessionID = nil
-        let sources = AgentForkConfiguration.orderedSources(panes: [shell, unidentified, pane("%4", index: 4, agent: "pi"), valid], focusedPaneID: "%2")
+        let sources = AgentForkConfiguration.orderedSources(panes: [shell, unidentified, pane("%4", index: 4, agent: "unsupported"), valid], focusedPaneID: "%2")
         #expect(sources.map(\.paneID) == ["%1"])
     }
 

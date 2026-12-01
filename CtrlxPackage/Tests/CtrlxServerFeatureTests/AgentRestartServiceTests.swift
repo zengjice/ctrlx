@@ -7,11 +7,27 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+import PiPluginCore
 import Testing
 @testable import CtrlxServerFeature
 
 @MainActor
 struct AgentRestartServiceTests {
+    @Test("pi rejects an unverified launcher before requesting exit")
+    func piRuntimeCannotExitTheSource() async throws {
+        let identity = try proof(plugin: "pi")
+        try await withDependencies {
+            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/runtime/node", arguments: [], version: "v22.0.0") }
+        } operation: {
+            let core = PiPluginCore(sidecar: EchoPluginCore())
+            var exits = 0
+            let service = AgentRestartService(capture: { _, _ in identity }, core: { _ in core }, resume: { _, _ in exits += 1 })
+            await #expect(throws: AgentResumeConfigurationError.self) { try await service.restart(.init(source: identity.source, runtimeID: identity.runtimeID)) }
+            #expect(exits == 0)
+        }
+    }
+
     @Test("Only verified process tokens replace the session's last known owner")
     func publishesProcessIncarnation() async throws {
         let runtime = LockIsolated<String?>("first")

@@ -5,6 +5,7 @@
     import CtrlxPluginProtocol
     import Foundation
     import Logging
+    import PiPluginCore
 
     /// Owns the agent-blind plugin runtime's compile-time factory table, the
     /// bundled manifests, and the enabled-core lifecycle (spec §4.1). This is the
@@ -67,7 +68,7 @@
 
             var manifests: [String: PluginManifest] = [:]
             var roots: [String: URL] = [:]
-            for id in factories.keys {
+            for id in Array(factories.keys) + [PiPluginCore.pluginID] {
                 guard let root = Self.pluginRoot(for: id, in: bundle) else {
                     // Tolerate a missing bundle (e.g. echo ships no manifest) —
                     // skip it; the registry simply can't enable it.
@@ -107,7 +108,7 @@
             // (e.g. a folder named `claude-code` carrying `runtime: sidecar`) could
             // otherwise spoof the bundled plugin's display metadata and be persisted
             // as a removable `.folder`/`.url` source. Refuse the registration.
-            guard factories[manifest.id] == nil else {
+            guard factories[manifest.id] == nil, manifest.id != PiPluginCore.pluginID else {
                 logger.warning(
                     "Refusing to register sidecar '\(manifest.id)': id collides with a bundled plugin"
                 )
@@ -175,7 +176,8 @@
                     appVersion: VersionCompatibility.currentAppVersion
                 )
                 let supervisor = SidecarSupervisor(manifest: manifest, layout: layout)
-                return SidecarPluginCore(manifest: manifest, layout: layout, supervisor: supervisor)
+                let sidecar = SidecarPluginCore(manifest: manifest, layout: layout, supervisor: supervisor)
+                return id == PiPluginCore.pluginID ? PiPluginCore(sidecar: sidecar) : sidecar
             }
         }
 
@@ -291,8 +293,7 @@
         /// factory-table entries and the `PluginRegistryEntry.Source.rawValue` for
         /// sidecar entries registered via `registerSidecar`.
         public func listEntries() -> [CLIEntry] {
-            // Union of factory ids and sidecar-registered ids, sorted.
-            let allIDs = Set(factories.keys).union(sources.keys).sorted()
+            let allIDs = registeredIDs
             return allIDs.map { id in
                 CLIEntry(
                     id: id,
@@ -303,10 +304,9 @@
             }
         }
 
-        /// All registered plugin ids (factory-table keys plus runtime-registered
-        /// sidecar ids), sorted.
+        /// All registered plugin ids, including bundled and runtime sidecars.
         public var registeredIDs: [String] {
-            Set(factories.keys).union(sources.keys).sorted()
+            Set(factories.keys).union(manifests.keys).sorted()
         }
 
         /// Whether `id` is a registered plugin — either has a factory (in-process)
@@ -383,7 +383,7 @@
                 // Spec §10: for sidecar cores, forward arbitrary method strings over
                 // the sidecar transport rather than refusing with .unknownMethod.
                 // In-process cores (not SidecarPluginCore) still return .unknownMethod.
-                if let sidecar = core as? SidecarPluginCore {
+                if let sidecar = (core as? SidecarPluginCore) ?? ((core as? PiPluginCore)?.sidecar as? SidecarPluginCore) {
                     do {
                         let params: JSONValue?
                         if let json {

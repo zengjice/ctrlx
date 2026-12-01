@@ -31,11 +31,15 @@ import os from "node:os"
 import path from "node:path"
 import fs from "node:fs"
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import { VERSION } from "@earendil-works/pi-coding-agent"
 
 // --- Baked-in identity (install substitutes these exact tokens) ---------------
 const RAW_SOCK = "__CTRLX_INGRESS_SOCK__"
 const RAW_ID = "__CTRLX_PLUGIN_ID__"
 const RAW_OTLP = "__CTRLX_OTLP_ENDPOINT__"
+const BRIDGE_VERSION = "0.2.0"
+const [piMajor, piMinor] = VERSION.split(".").map(Number)
+const durableSettled = piMajor === 1 && piMinor >= 7
 
 const SOCKET_PATH = RAW_SOCK.startsWith("__CTRLX")
   ? process.env.CTRLX_INGRESS_SOCK || path.join(os.homedir(), ".ctrlx", "state", "ingress.sock")
@@ -79,21 +83,23 @@ const ingressState = (globalThis as any)[Symbol.for("ctrlx.pi.ingress")] ??= {
   sequence: 0,
   pending: Promise.resolve(),
 }
-function forward(payload: Record<string, unknown>, context: Record<string, string>): Promise<void> {
+function forward(payload: Record<string, unknown>, context: Record<string, string>): Promise<boolean> {
   const ordered = { ...payload, sourceSequence: ++ingressState.sequence }
-  ingressState.pending = ingressState.pending.then(() => sendFrame(ordered, context))
-  return ingressState.pending
+  const receipt = ingressState.pending.then(() => sendFrame(ordered, context))
+  ingressState.pending = receipt.then(() => {})
+  return receipt
 }
 
-function sendFrame(payload: Record<string, unknown>, context: Record<string, string>): Promise<void> {
+function sendFrame(payload: Record<string, unknown>, context: Record<string, string>): Promise<boolean> {
   return new Promise((resolve) => {
-    if (!context.TMUX_PANE) return resolve() // no pane → nothing to route
+    if (!context.TMUX_PANE) return resolve(false) // no pane → nothing to route
     let sock: net.Socket | undefined
     let settled = false
+    let acknowledged = false
     const done = () => {
       if (settled) return
       settled = true
-      resolve()
+      resolve(acknowledged)
     }
     try {
       const body = Buffer.from(JSON.stringify({ plugin_id: PLUGIN_ID, context, payload }), "utf8")
@@ -108,6 +114,7 @@ function sendFrame(payload: Record<string, unknown>, context: Record<string, str
           } catch {}
         })
       })
+      sock.on("data", bytes => { acknowledged ||= bytes[0] === 1 })
       sock.on("close", done) // frame flushed + server hung up
       sock.on("error", () => {
         // CtrlX not running / socket gone — drop silently.
@@ -237,7 +244,7 @@ export default function CtrlXPiBridge(pi: ExtensionAPI) {
   let assistantStartedAt: number | undefined
 
   const contextFor = (ctx: any): Record<string, string> => {
-    const context: Record<string, string> = { TMUX_PANE: tmuxPane }
+    const context: Record<string, string> = { TMUX_PANE: tmuxPane, CTRLX_INGRESS_ACK: "1", CTRLX_WORKFLOW_VERSION: durableSettled ? "1" : "0" }
     try {
       if (ctx && typeof ctx.cwd === "string" && ctx.cwd) context.PI_PROJECT_DIR = ctx.cwd
     } catch {}
@@ -252,6 +259,54 @@ export default function CtrlXPiBridge(pi: ExtensionAPI) {
     return tmuxPane || "unknown"
   }
 
+  const currentInput = (ctx: any): any => {
+    const entries = ctx.sessionManager.getBranch()
+    return [...entries].reverse().find((entry: any) => entry.type === "message" && entry.message?.role === "user")
+  }
+  const textOf = (message: any): string => {
+    if (typeof message?.content === "string") return message.content
+    const parts = message?.content ?? []
+    const images = message?.role === "user" ? parts.filter((part: any) => part.type === "image").map((_: any, index: number) => `[Image #${index + 1}]`).join(" ") : ""
+    return images + parts.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n")
+  }
+  const startup = (): { arguments: string[], complete: boolean } => {
+    const values = new Set(["--provider", "--model", "--thinking", "--tools", "--extension", "--skill", "--prompt-template", "--theme", "--agent-dir", "--session-dir"])
+    const flags = new Set(["--no-tools", "--no-skills", "--no-prompt-templates", "--no-themes"])
+    const aliases: Record<string, string> = { "-e": "--extension", "-c": "--continue", "-r": "--resume", "-n": "--name" }
+    const ignoredValues = new Set(["--session", "--session-id", "--fork", "--name"])
+    const ignoredFlags = new Set(["--continue", "--resume"])
+    const source = process.argv.slice(2)
+    const args: string[] = []
+    let complete = true
+    for (let i = 0; i < source.length; i++) {
+      const [rawKey, inline] = source[i].split(/=(.*)/s, 2)
+      const key = aliases[rawKey] ?? rawKey
+      if (key === "--") break
+      if (!key.startsWith("-")) continue // positional prompts never become launch metadata
+      if (ignoredValues.has(key)) { if (inline === undefined) i++; continue }
+      if (ignoredFlags.has(key)) continue
+      if (flags.has(key)) { args.push(key); continue }
+      if (!values.has(key)) { complete = false; continue }
+      const value = inline ?? source[++i]
+      if (!value || value.length > 4096 || /[\x00-\x1f]/.test(value)) { complete = false; continue }
+      const resource = ["--extension", "--skill", "--prompt-template", "--theme", "--agent-dir", "--session-dir"].includes(key)
+      // Only local resources have a stable inherited path. Do not turn a
+      // package/URL specifier into a different filesystem resource.
+      if (resource && /^[a-z][a-z0-9+.-]*:/i.test(value)) { complete = false; continue }
+      const expanded = value === "~" ? os.homedir() : value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value
+      args.push(key, resource ? path.resolve(expanded) : value)
+    }
+    return { arguments: args, complete }
+  }
+  let submittedID: string | undefined
+  const submitCurrent = async (ctx: any) => {
+    const input = currentInput(ctx)
+    const transcriptPath = ctx.sessionManager.getSessionFile()
+    if (!input || input.id === submittedID || !transcriptPath) return
+    const accepted = await forward({ type: "submitted", sessionId: sessionIdOf(ctx), nativeTurnID: input.id, transcriptPath, input: textOf(input.message) }, contextFor(ctx))
+    if (accepted) submittedID = input.id
+  }
+
   debug(`bridge loaded sock=${SOCKET_PATH} id=${PLUGIN_ID} pane=${tmuxPane} otlp=${OTLP_ENDPOINT || "(off)"}`)
 
   // Session appears (idle) the moment a session starts — on launch, /new,
@@ -259,6 +314,8 @@ export default function CtrlXPiBridge(pi: ExtensionAPI) {
   // AgentState.idle and stamps the pane↔session mapping.
   pi.on("session_start", async (event: any, ctx: any) => {
     try {
+      submittedID = undefined
+      pi.appendEntry("ctrlx.launch", { ...startup(), bridgeVersion: BRIDGE_VERSION })
       debug(`session_start reason=${event?.reason}`)
       forward(
         { type: "session_start", sessionId: sessionIdOf(ctx), reason: event?.reason },
@@ -274,20 +331,41 @@ export default function CtrlXPiBridge(pi: ExtensionAPI) {
     } catch {}
   })
 
-  // Loop finished (clean, error, or user-aborted) → doneWorking + attention.
+  // Older Pi versions still receive the existing monitoring behavior; they do
+  // not advertise automation without the durable settled event.
   pi.on("agent_end", async (event: any, ctx: any) => {
+    if (durableSettled) return
+    const last = [...(event.messages ?? [])].reverse().find((message: any) => message.role === "assistant")
+    await forward({ type: "agent_end", sessionId: sessionIdOf(ctx), summary: summarize(event.messages), stopReason: last?.stopReason, errorMessage: last?.errorMessage }, contextFor(ctx))
+  })
+
+  // Loop finished (clean, error, or user-aborted) → doneWorking + attention.
+  pi.on("agent_settled", async (event: any, ctx: any) => {
     try {
-      const messages = event?.messages
+      await submitCurrent(ctx)
+      const input = currentInput(ctx)
+      const transcriptPath = ctx.sessionManager.getSessionFile()
+      const entries = ctx.sessionManager.getBranch()
+      const inputIndex = entries.findIndex((entry: any) => entry.id === input?.id)
+      const messages = entries.slice(inputIndex + 1).filter((entry: any) => entry.type === "message").map((entry: any) => entry.message)
       const last = Array.isArray(messages)
         ? [...messages].reverse().find((m: any) => m && m.role === "assistant")
         : undefined
-      forward(
+      const failed = event.aborted || !last || ["error", "aborted", "length"].includes(last.stopReason)
+      const answer = failed ? (last?.errorMessage || (event.aborted ? "Interrupted" : "pi ended without a final answer.")) : textOf(last)
+      if (input && transcriptPath) {
+        pi.appendEntry("ctrlx.turn_end", { nativeTurnID: input.id, outcome: failed ? "failed" : "succeeded", text: answer })
+      }
+      await forward(
         {
           type: "agent_end",
           sessionId: sessionIdOf(ctx),
           summary: summarize(messages),
-          stopReason: last?.stopReason,
+          stopReason: failed ? (event.aborted ? "aborted" : "error") : "stop",
           errorMessage: typeof last?.errorMessage === "string" ? last.errorMessage : undefined,
+          nativeTurnID: input?.id,
+          transcriptPath,
+          answer,
         },
         contextFor(ctx),
       )
@@ -298,7 +376,12 @@ export default function CtrlXPiBridge(pi: ExtensionAPI) {
   // one OTLP record when it finalizes. Never forwarded to the ingress socket.
   pi.on("message_start", async (event: any, _ctx: any) => {
     try {
-      if (event?.message?.role === "assistant") assistantStartedAt = Date.now()
+      if (event?.message?.role === "assistant") {
+        // turn_start precedes the first user entry; user message_end precedes
+        // persistence. Assistant start is the first durable submission boundary.
+        await submitCurrent(_ctx)
+        assistantStartedAt = Date.now()
+      }
     } catch {}
   })
 

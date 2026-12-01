@@ -10,6 +10,7 @@ final class AgentForkService {
     private let core: @MainActor (String) -> (any AgentSessionForking)?
     private let refresh: @MainActor () async -> Void
     private let inherit: @MainActor (AgentForkSource) async throws -> AgentForkLaunch
+    private let sourceInvocation: @MainActor (AgentForkSource) async throws -> AgentResumeInvocation
     private let launch: @MainActor (AgentForkSource, String, SessionLaunchPreparation, String?, UUID?, Bool) async throws -> String
     private var operations: [UUID: (request: ForkAgentSession, source: AgentForkSource, task: Task<String, Error>)] = [:]
     private var completed: [UUID] = []
@@ -19,12 +20,14 @@ final class AgentForkService {
         core: @escaping @MainActor (String) -> (any AgentSessionForking)?,
         refresh: @escaping @MainActor () async -> Void,
         inherit: @escaping @MainActor (AgentForkSource) async throws -> AgentForkLaunch = { _ in throw AgentForkError("Source configuration is unavailable.") },
+        sourceInvocation: @escaping @MainActor (AgentForkSource) async throws -> AgentResumeInvocation = { _ in throw AgentForkError("The source Agent process configuration is unavailable.") },
         launch: @escaping @MainActor (AgentForkSource, String, SessionLaunchPreparation, String?, UUID?, Bool) async throws -> String
     ) {
         self.source = source
         self.core = core
         self.refresh = refresh
         self.inherit = inherit
+        self.sourceInvocation = sourceInvocation
         self.launch = launch
     }
 
@@ -32,7 +35,7 @@ final class AgentForkService {
         await refresh()
         let captured = try validatedSource(expected, identity: expectedWorkspacePane)
         let agent = try validate(captured)
-        _ = try await forkCommand(agent, sessionID: captured.sessionID, projectPath: captured.workingDirectory, targetProviderID: nil)
+        _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
         let providers: [AgentProviderOption]
         if let selecting = agent as? any AgentProviderSelecting {
             providers = await selecting.providerOptions()
@@ -95,7 +98,7 @@ final class AgentForkService {
             directory = resolved
         }
         let command = try await request.inheritsSourceConfiguration == true ? inherit(source) : forkCommand(
-            agent, sessionID: source.sessionID, projectPath: directory, targetProviderID: request.targetProviderID
+            agent, source: source, projectPath: directory, targetProviderID: request.targetProviderID
         )
         _ = try validate(source)
         if let worktree = request.worktree {
@@ -109,7 +112,7 @@ final class AgentForkService {
             // Only the new pane receives this command. Source state and keys are untouched.
             let forkCommand = request.worktree == nil ? command : try await forkCommand(
                 agent,
-                sessionID: source.sessionID,
+                source: source,
                 projectPath: directory,
                 targetProviderID: request.targetProviderID
             )
@@ -129,13 +132,13 @@ final class AgentForkService {
 
     private func forkCommand(
         _ agent: any AgentSessionForking,
-        sessionID: String,
+        source: AgentForkSource,
         projectPath: String,
         targetProviderID: String?
     ) async throws -> AgentForkLaunch {
         if let selecting = agent as? any AgentProviderForking {
             return try await selecting.commandForFork(
-                sessionID: sessionID,
+                sessionID: source.sessionID,
                 projectPath: projectPath,
                 targetProviderID: targetProviderID
             )
@@ -143,7 +146,11 @@ final class AgentForkService {
         guard targetProviderID == nil else {
             throw AgentProviderError("This Agent does not support Forking into a different Provider.")
         }
-        return try await agent.commandForFork(sessionID: sessionID, projectPath: projectPath)
+        if let locating = agent as? any AgentSourceSessionForking {
+            let invocation = try await sourceInvocation(source)
+            return try await locating.commandForFork(sessionID: source.sessionID, projectPath: projectPath, locatingWith: invocation)
+        }
+        return try await agent.commandForFork(sessionID: source.sessionID, projectPath: projectPath)
     }
 
     private func validatedSource(_ expected: AgentForkSource, identity: WorkspacePaneIdentity? = nil) throws -> AgentForkSource {

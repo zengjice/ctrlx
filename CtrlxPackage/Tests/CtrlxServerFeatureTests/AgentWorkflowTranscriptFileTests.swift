@@ -11,6 +11,19 @@ import Testing
 
 struct AgentWorkflowTranscriptFileTests {
     @Test
+    func nativeTreeSubmissionMetadataRetainsIdentityAndMessageRole() throws {
+        var record = AgentWorkflowTranscriptRecord(turnMetadataOnly: true, retainSubmissionText: true)
+        let input = Data(#"{"type":"message","id":"input-id","parentId":"parent-id","message":{"role":"user","content":[{"type":"text","text":"Exact task"}]}}"#.utf8)
+        try record.append(input[...])
+        let result = try #require(JSONSerialization.jsonObject(with: record.finish()) as? [String: Any])
+        #expect(result["id"] as? String == "input-id")
+        #expect(result["parentId"] as? String == "parent-id")
+        let message = try #require(result["message"] as? [String: Any])
+        #expect(message["role"] as? String == "user")
+        #expect((message["content"] as? [[String: String]])?.first?["text"] == "Exact task")
+    }
+
+    @Test
     func originalSubmissionDiscoveryStopsBeforeUnrelatedFutureInput() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-original-submission-\(UUID()).jsonl")
         defer { try? FileManager.default.removeItem(at: file) }

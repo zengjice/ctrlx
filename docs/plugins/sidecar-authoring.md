@@ -38,10 +38,17 @@ sidecar passes this counter through; the Host scopes it to the kernel-observed
 sender, rejects replay/downgrade, and permits a newer native start to resume a
 retired conversation. It is event-order evidence, not another Agent identifier.
 OpenCode's synthetic pane-only launch is followed by a real root binding;
-child events and delayed completions must not rebind it. The bundled pi 0.1.1,
+child events and delayed completions must not rebind it. The bundled pi 0.2.0,
 omp 0.1.2 and OpenCode 0.2.3 bridges implement this contract. Existing running
 extensions need the updated bridge loaded (restart/reload); updating only the
 Host does not add a sequence to an already-loaded old bridge.
+
+Pi is bundled as a sidecar with a native `PiPluginCore` adapter for optional
+workflow, model, Fork and recovery protocols. The adapter preserves the sidecar
+wire contract; declaring `runtime: sidecar` alone does not grant those native
+capabilities. Pi automation requires 1.7.x and its durable `agent_settled` bridge.
+See [pi integration](../../plugins/pi/README.md) for admission, installation and
+native acceptance tests.
 
 ## 1. Manifest Schema
 

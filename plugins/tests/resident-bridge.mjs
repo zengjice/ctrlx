@@ -24,7 +24,7 @@ const bridgeURL = pathToFileURL(process.argv[2])
 async function load(suffix) {
   const { default: bridge } = await import(`${bridgeURL}?${suffix}`)
   const handlers = new Map()
-  bridge({ on: (name, handler) => handlers.set(name, handler) })
+  bridge({ on: (name, handler) => handlers.set(name, handler), appendEntry: () => {} })
   return (name, id, event = {}) => {
     nativeCalls.push(name)
     return handlers.get(name)(event, context(id))

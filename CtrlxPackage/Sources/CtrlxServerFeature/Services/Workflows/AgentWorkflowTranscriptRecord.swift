@@ -104,8 +104,9 @@ struct AgentWorkflowTranscriptRecord {
                         let key = containers.last?.key
                         let parentKey = containers.dropLast().last?.key
                         if turnMetadataOnly {
-                            let isRecordField = containers.count == 1 && (key == "type" || key == "sessionId" || key == "promptId" || key == "timestamp" || key == "uuid" || key == "parentUuid")
+                            let isRecordField = containers.count == 1 && (key == "type" || key == "id" || key == "parentId" || key == "sessionId" || key == "promptId" || key == "timestamp" || key == "uuid" || key == "parentUuid")
                             let isTurnField = containers.count == 2 && parentKey == "payload" && (key == "type" || key == "turn_id" || key == "id" || key == "role")
+                            let isMessageRole = containers.count == 2 && parentKey == "message" && key == "role"
                             let isMessageContent = containers.count >= 2 && (containers[0].key == "message" || (retainSubmissionText && containers[0].key == "payload")) && containers[1].key == "content"
                             let isContentKind = isMessageContent && containers.count == 4 && key == "type"
                             let isContentText = isMessageContent && (containers.count == 2 || (containers.count == 4 && key == "text"))
@@ -117,7 +118,7 @@ struct AgentWorkflowTranscriptRecord {
                                 stringKind = retainSubmissionText ? .text : .asciiPrefix
                                 prefixBytes = 0
                             } else {
-                                stringKind = isRecordField || isTurnField || isRejectionField || isContentKind ? .text : .discardedText
+                                stringKind = isRecordField || isTurnField || isMessageRole || isRejectionField || isContentKind ? .text : .discardedText
                             }
                         } else if key == "data", parentKey == "source" {
                             stringKind = .image
