@@ -130,14 +130,23 @@ final class OrbieService {
         } catch { refreshIssue = error.localizedDescription }
     }
 
-    func loadHistory(endingAt id: UUID?) async {
-        guard await beginOperation() else { return }
+    @discardableResult
+    func loadHistory(endingAt id: UUID?) async -> Bool {
+        guard await beginOperation() else { return false }
         defer { finishOperation() }
+        guard record != nil else { return false }
         historyEndID = id == record?.messageIDs.last ? nil : id
         do {
             try await reconcile(inspect: false)
+            try Task.checkCancellation()
             issue = nil
-        } catch { issue = error.localizedDescription }
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            issue = error.localizedDescription
+            return false
+        }
     }
 
     func create(pluginID: String, providerID: String?) async throws {

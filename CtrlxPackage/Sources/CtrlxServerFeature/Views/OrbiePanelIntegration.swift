@@ -106,14 +106,11 @@ extension AppCoordinator {
 
 struct OrbiePanelWindowAttachment: NSViewRepresentable {
     let controller: OrbiePanelController
-    var preferredHeight: CGFloat = 590
     func makeNSView(context: Context) -> Anchor {
         Anchor(controller: controller)
     }
 
-    func updateNSView(_ view: Anchor, context: Context) {
-        controller.resizeContent(height: preferredHeight)
-    }
+    func updateNSView(_ view: Anchor, context: Context) { }
 
     static func dismantleNSView(_ view: Anchor, coordinator: ()) {
         NotificationCenter.default.removeObserver(view)
@@ -140,18 +137,12 @@ struct OrbiePanelWindowAttachment: NSViewRepresentable {
             guard let window else { return }
             controller.attach(window)
             NotificationCenter.default.addObserver(self, selector: #selector(becameKey), name: NSWindow.didBecomeKeyNotification, object: window)
-            NotificationCenter.default.addObserver(self, selector: #selector(resigned), name: NSWindow.didResignKeyNotification, object: window)
             NotificationCenter.default.addObserver(self, selector: #selector(closed), name: NSWindow.willCloseNotification, object: window)
         }
 
         @objc
         private func becameKey() {
             controller.becameKey()
-        }
-
-        @objc
-        private func resigned() {
-            controller.resignedKey()
         }
 
         @objc

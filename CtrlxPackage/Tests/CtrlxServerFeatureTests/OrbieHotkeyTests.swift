@@ -19,12 +19,57 @@ struct OrbieHotkeyTests {
             controller.showConversation("orbiter")
             #expect(controller.selectedAgentID == "orbiter")
             let first = controller.navigationID
+            #expect(controller.latestHistoryRequestID == first)
+            controller.completeLatestHistoryRequest(UUID())
+            #expect(controller.latestHistoryRequestID == first)
+            controller.completeLatestHistoryRequest(first)
+            #expect(controller.latestHistoryRequestID == nil)
             controller.showConversation(nil)
             #expect(controller.selectedAgentID == nil && controller.navigationID != first)
             let second = controller.navigationID
             controller.showConversation(nil)
             #expect(controller.navigationID != second && presented == 3)
+            controller.completeLatestHistoryRequest(second)
+            #expect(controller.latestHistoryRequestID == controller.navigationID)
+            controller.completeLatestHistoryRequest(controller.navigationID)
+            controller.dismiss(restoreFocus: false)
+            let navigation = controller.navigationID
+            controller.show()
+            #expect(controller.navigationID == navigation && controller.latestHistoryRequestID == nil)
             controller.stop()
+        }
+    }
+
+    @Test
+    func manualSelectionCancelsPendingNavigationButIdentityResolutionKeepsIt() {
+        withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
+            let controller = OrbiePanelController(settings: AppSettings(), enabled: { true })
+            controller.requestConversation("creation/expert")
+            let request = controller.navigationID
+            controller.resolveSelectedAgentID("expert")
+            #expect(controller.selectedAgentID == "expert" && controller.latestHistoryRequestID == request)
+            controller.selectedAgentID = nil
+            controller.selectedAgentID = "expert"
+            controller.completeLatestHistoryRequest(request)
+            #expect(controller.latestHistoryRequestID == nil)
+        }
+    }
+
+    @Test
+    func attachmentPreservesUserWindowSize() {
+        withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
+            _ = NSApplication.shared
+            let controller = OrbiePanelController(settings: AppSettings(), enabled: { true })
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let original = window.frame
+            controller.attach(window)
+            #expect(window.frame == original)
+            window.setContentSize(.init(width: 900, height: 740))
+            let resized = window.frame
+            controller.attach(window)
+            #expect(window.frame == resized && window.level == .floating)
         }
     }
 

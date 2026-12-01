@@ -11,8 +11,8 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct AgentRoleResumeUITests {
-    @Test(arguments: [false, true], [false, true])
-    func stoppedAgentHasVisibleRecovery(tabClosed: Bool, compact: Bool) async throws {
+    @Test(arguments: [false, true])
+    func stoppedAgentHasVisibleRecovery(tabClosed: Bool) async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
@@ -54,7 +54,7 @@ struct AgentRoleResumeUITests {
             coordinator.orbie = orbie
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let content = compact ? AnyView(MacOrbiePanelView()) : AnyView(MacOrbieView())
+            let content = MacOrbiePanelView()
             let hosting = NSHostingView(rootView: content.environment(coordinator))
             window.contentView = hosting
             window.orderBack(nil)
@@ -82,15 +82,7 @@ struct AgentRoleResumeUITests {
                 #expect(find("Restoring the original conversation…", in: hosting) != nil)
                 #expect(find(label, in: hosting) == nil)
                 ready.setValue(true)
-                if compact {
-                    await orbie.refresh()
-                } else {
-                    // The full conversation's own timer must keep inspecting,
-                    // even with an unconfirmed message for the old AgentID.
-                    for _ in 0..<80 where orbie.instance == nil {
-                        try await Task.sleep(for: .milliseconds(100))
-                    }
-                }
+                await orbie.refresh()
                 #expect(orbie.instance?.conversationID == binding.conversationID)
                 #expect(orbie.record?.target?.agentID != binding.agentID)
                 #expect(!orbie.canRestore && f.launches.count == 2)

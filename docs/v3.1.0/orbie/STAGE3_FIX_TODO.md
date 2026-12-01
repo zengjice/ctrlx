@@ -24,7 +24,7 @@ Orbie／Orbiter 界面与 Workflow 编排分别调用共用 Agent 交互能力�
 | 初始化与目录 | [AppCoordinator+Workflows](../../../CtrlxPackage/Sources/CtrlxServerFeature/Coordinators/AppCoordinator+Workflows.swift)、[WorkflowCatalog](../../../CtrlxPackage/Sources/CtrlxServerFeature/Coordinators/AppCoordinator+WorkflowCatalog.swift)、[WorkflowCreation](../../../CtrlxPackage/Sources/CtrlxServerFeature/Coordinators/AppCoordinator+WorkflowCreation.swift) | 提取共用的初始化、运行态观察与创建能力，Orbie 不再等待 Workflow 存储加载成功 |
 | 投递与回执 | [Runner](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/Workflows/AgentWorkflowRunner.swift)、[TerminalTransport](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/Workflows/AgentWorkflowTerminalTransport.swift)、[InputGate](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/Workflows/AgentWorkflowInputGate.swift)、[EventRouter](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/Workflows/AgentWorkflowEventRouter.swift)、[CompletionMonitor](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/Workflows/AgentWorkflowCompletionMonitor.swift) | 提取可靠消息交互，保留一份写入保护、事件关联和原生回复核验逻辑；图推进留在 Workflow |
 | 查询与 CLI | [OrbieAgentCatalog](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieAgentCatalog.swift)、[OrbieQueryService](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieQueryService.swift)、[OrbieCommands](../../../CtrlxPackage/Sources/CtrlxCLI/Commands/OrbieCommands.swift) | 以 Agent／Workflow 查询替换 Task 查询，保留调用方授权、有界输出及目标复核 |
-| 界面 | [MacOrbieView](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbieView.swift)、[MacOrbiePanelView](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbiePanelView.swift)、[MacOrbitersView](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbitersView.swift)、[AgentWorkflowsView](../../../CtrlxPackage/Sources/CtrlxCommon/UI/Workflows/AgentWorkflowsView.swift) | Orbiters 列表、普通对话状态及独立 Workflow 列表／标签 |
+| 界面 | [MacOrbiePanelView](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbiePanelView.swift)、[MacOrbitersView](../../../CtrlxPackage/Sources/CtrlxServerFeature/Views/MacOrbitersView.swift)、[AgentWorkflowsView](../../../CtrlxPackage/Sources/CtrlxCommon/UI/Workflows/AgentWorkflowsView.swift) | Orbiters 列表、普通对话状态及独立 Workflow 列表／标签 |
 | 迁移 | [AgentWorkflowStore](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/Workflows/AgentWorkflowStore.swift)、[CtrlxPaths](../../../CtrlxPackage/Sources/CtrlxServerFeature/Plugins/CtrlxPaths.swift) | 按真实关联转换旧内部执行与 Task 索引，保留原生会话、普通流程、附件及材料 |
 
 共用实现位于 `Services/AgentInteraction/`：运行目录、输入保护、原生回复核验和普通消息技术记录。Workflow 继续持有图／节点执行记录，普通消息不再持有对应 Workflow。只提取两个真实消费者所需的能力。
@@ -328,3 +328,13 @@ Orbie／Orbiter 界面与 Workflow 编排分别调用共用 Agent 交互能力�
 - [x] 同配置合成短回复各测 5 次，第 2–5 次中位数：独立渲染器主线程启动 51.2→3.6 ms，正文可见 203.6→105.0 ms；完整浮窗重复打开正文可见 269.0→152.0 ms。记录位于 `.build-local/orbie-performance/`，不是用户 10 秒卡顿的复现。
 - [x] `regression.log` 的 86 项定向测试／7 套件通过；Mac Debug workspace 编译、包内 12 个资源一致性、Swift 格式、JS 语法、品牌／技术边界及差异检查通过。临时基准测试已移出正式测试目录。
 - 用户暂不方便同步复现，先保留本轮优化；真实 10 秒卡顿根因和安装后效果待验证。未进行完整 Mac App E2E、iOS 构建、安装或提交。
+
+
+### 2026-12-01：统一 Mac 聊天窗口
+
+- [x] 以快捷浮窗承载持续聊天与 Earlier／Newer／Latest 分页，移除独立完整窗口。
+- [x] 默认 640×680、可调整尺寸；失焦保持打开，快捷键／关闭／Esc 收起。
+- [x] 合入完整窗口的终端／菜单、模型与 reasoning 样式，保留宽屏侧栏和独立管理页分页。
+- [x] 完成统一窗口的原生分页、草稿隔离及 Mac 编译验证：138 项定向回归／13 个套件通过，Mac Debug（arm64）编译通过；离屏浅深色截图已检查，未安装验收。
+
+- [x] 修复统一窗口审查 #12：通知最新页请求成功后确认，忙碌期间保留并重试；按导航与会话隔离过期请求，并保留身份别名恢复。

@@ -52,6 +52,22 @@
             #expect(settings.binding(for: .newTerminal) == nil)
         }
 
+        @Test("Retired full-conversation bindings do not reserve shortcuts in the unified Orbie window")
+        func retiredFullConversationBinding() throws {
+            let preferences = PreferencesService.inMemory()
+            try preferences.setData(JSONSerialization.data(withJSONObject: [
+                "orbieFullConversation": ["binding": ["key": "j", "modifiers": NSEvent.ModifierFlags.command.rawValue]],
+            ]), "macKeyboardShortcuts.v1")
+            let settings = MacKeyboardShortcuts(preferences: preferences)
+            #expect(!MacShortcutAction.allCases.contains { $0.rawValue == "orbieFullConversation" })
+            #expect(settings.conflict(for: MacKeyBinding("j")) == nil)
+            #expect(settings.binding(for: .orbieActions) == MacKeyBinding("k"))
+            try settings.set(MacKeyBinding("j"), for: .orbieActions)
+            let loaded = MacKeyboardShortcuts(preferences: preferences)
+            #expect(loaded.binding(for: .orbieActions) == MacKeyBinding("j"))
+            #expect(loaded.help("Conversation options", for: .orbieActions) == "Conversation options (⌘J)")
+        }
+
         @Test("Shifted symbols use one canonical combination for menus, capture and conflict checks")
         func shiftedSymbols() throws {
             let plus = try event("+", modifiers: [.command, .shift])

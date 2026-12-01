@@ -83,7 +83,7 @@ struct OrbiePanelRedesignTests {
             try await service.create(pluginID: "codex", providerID: nil)
             let coordinator = AppCoordinator()
             coordinator.orbie = service
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
@@ -183,7 +183,7 @@ struct OrbiePanelRedesignTests {
             let web = try await waitForConversation("[...document.querySelectorAll('.actions button')].some(b=>b.textContent==='Suggested expert')", in: hosting)
             _ = try await web.evaluateJavaScript("[...document.querySelectorAll('.actions button')].find(b=>b.textContent==='Suggested expert').click()")
             _ = try await waitForConversation("document.body.textContent.includes('Expert conversation')", in: hosting)
-            #expect(orbiters.historyAgentID == nil)
+            #expect(orbiters.historyAgentID == id)
             #expect(coordinator.detachedWindows.sourcePaneRequest == nil)
             #expect(textView(in: hosting)?.string == "Expert draft")
             #expect(orbie.draft == "Orbie draft")
@@ -218,7 +218,7 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = main
             coordinator.orbiters = service
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
@@ -443,7 +443,7 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = main
             coordinator.orbiters = service
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
@@ -513,19 +513,22 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = service
             coordinator.orbiters = orbiters
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting
             defer { window.close() }
-            try await Task.sleep(for: .milliseconds(250))
+            hosting.layoutSubtreeIfNeeded()
             window.orderBack(nil)
+            try await Task.sleep(for: .milliseconds(250))
             var web = try await waitForConversation("document.getElementById('messages')?.scrollHeight > innerHeight + 200", in: hosting)
+            _ = try await waitForConversation("window.scrollY + innerHeight >= document.documentElement.scrollHeight - 28", in: hosting)
             #expect(try await atBottom(web), "Opening a conversation must reveal its latest exchange")
 
             service.draft = "New question"
             await service.send()
-            _ = try await waitForConversation("document.body.innerText.includes('New question')", in: hosting)
+            try #require(service.messages.last?.text == "New question", Comment(rawValue: service.issue ?? service.availability ?? "The new message was not sent"))
+            _ = try await waitForConversation("document.body.textContent.includes('New question') && window.scrollY + innerHeight >= document.documentElement.scrollHeight - 28", in: hosting)
             #expect(try await atBottom(web), "The new message and pending status must stay visible")
             let latest = try #require(service.messages.last)
             try await f.complete(latest, answer: String(repeating: "Long new reply\n", count: 45))
@@ -575,7 +578,9 @@ struct OrbiePanelRedesignTests {
             }
             try await Task.sleep(for: .milliseconds(30))
         }
-        throw NSError(domain: "OrbieConversationTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Conversation did not satisfy: \(condition)"])
+        let web = conversationWebView(in: view)
+        let state = try? await web?.evaluateJavaScript("JSON.stringify({y:scrollY,height:innerHeight,scroll:document.documentElement.scrollHeight,latest:document.getElementById('latest')?.hidden,text:document.body.textContent.slice(-400)})")
+        throw NSError(domain: "OrbieConversationTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Conversation did not satisfy: \(condition). Visible: \(view.window?.isVisible == true). \(String(describing: state))"])
     }
 
     private func atBottom(_ web: WKWebView) async throws -> Bool {
@@ -610,7 +615,7 @@ struct OrbiePanelRedesignTests {
             try #require(coordinator.orbie == nil)
             let issue = try #require(coordinator.agentWorkflowStartupError)
             let existingWorkflows = coordinator.agentWorkflowService
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
             window.contentView = hosting

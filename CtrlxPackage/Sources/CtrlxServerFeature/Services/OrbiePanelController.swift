@@ -8,17 +8,21 @@ import Observation
 final class OrbiePanelController {
     private(set) var isVisible = false
     private(set) var shortcutIssue: String?
-    var selectedAgentID: String?
+    var selectedAgentID: String? {
+        didSet {
+            if selectedAgentID != oldValue {
+                latestHistoryRequestID = nil
+            }
+        }
+    }
+
     private(set) var navigationID = UUID()
-    private(set) var fullConversationID: String?
-    private(set) var fullNavigationID = UUID()
+    private(set) var latestHistoryRequestID: UUID?
     @ObservationIgnored private weak var window: NSWindow?
     @ObservationIgnored private var previousApp: NSRunningApplication?
     @ObservationIgnored private var presentWindow: (() -> Void)?
     @ObservationIgnored private var active = false
     @ObservationIgnored private var desiredVisible = false
-    @ObservationIgnored private var popoverPresented = false
-    @ObservationIgnored private var contentHeight: CGFloat = 350
     @ObservationIgnored private var registration: OrbieHotkeyRegistration?
     @ObservationIgnored private var registeredValue: String?
     @ObservationIgnored private let settings: AppSettings
@@ -67,15 +71,25 @@ final class OrbiePanelController {
     }
 
     func showConversation(_ id: String?) {
-        selectedAgentID = id
-        navigationID = UUID()
+        requestConversation(id)
         show()
     }
 
-    func requestFullConversation(_ id: String?) {
-        fullConversationID = id
-        fullNavigationID = UUID()
-        dismiss(restoreFocus: false)
+    func requestConversation(_ id: String?) {
+        selectedAgentID = id
+        navigationID = UUID()
+        latestHistoryRequestID = navigationID
+    }
+
+    func resolveSelectedAgentID(_ id: String) {
+        let request = latestHistoryRequestID
+        selectedAgentID = id
+        latestHistoryRequestID = request
+    }
+
+    func completeLatestHistoryRequest(_ id: UUID) {
+        guard latestHistoryRequestID == id, navigationID == id else { return }
+        latestHistoryRequestID = nil
     }
 
     func attach(_ window: NSWindow) {
@@ -83,7 +97,6 @@ final class OrbiePanelController {
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.setAccessibilityIdentifier("orbie-panel")
-        resizeContent(height: contentHeight, force: true)
         if desiredVisible {
             display(window)
         } else {
@@ -101,38 +114,6 @@ final class OrbiePanelController {
         if restoreFocus, ownedFocus, let restoreTo, !restoreTo.isTerminated {
             restoreTo.activate()
         }
-    }
-
-    func resignedKey() {
-        if desiredVisible, !popoverPresented, window?.attachedSheet == nil {
-            dismiss(restoreFocus: false)
-        }
-    }
-
-    func setPopoverPresented(_ presented: Bool) {
-        popoverPresented = presented
-        if !presented {
-            Task { @MainActor [weak self] in
-                await Task.yield()
-                guard let self, !popoverPresented, window?.isKeyWindow != true else { return }
-                resignedKey()
-            }
-        }
-    }
-
-    func resizeContent(height: CGFloat, force: Bool = false) {
-        guard force || contentHeight != height else { return }
-        contentHeight = height
-        guard let window else { return }
-        let maximum = (window.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
-        var frame = window.frame
-        let desired = min(window.frameRect(forContentRect: .init(x: 0, y: 0, width: frame.width, height: height)).height, maximum - 32)
-        frame.origin.y += frame.height - desired
-        frame.size.height = desired
-        if let screen = window.screen, frame.minY < screen.visibleFrame.minY {
-            frame.origin.y = screen.visibleFrame.minY
-        }
-        window.setFrame(frame, display: true)
     }
 
     func becameKey() {

@@ -98,7 +98,6 @@
         case browserAddress
         case browserBack
         case browserForward
-        case orbieFullConversation
         case orbieActions
 
         public var id: String {
@@ -140,7 +139,6 @@
             case .browserAddress: "Focus Browser Address"
             case .browserBack: "Browser Back"
             case .browserForward: "Browser Forward"
-            case .orbieFullConversation: "Full Conversation"
             case .orbieActions: "Orbie Actions"
             }
         }
@@ -168,8 +166,7 @@
                  .decreaseFont,
                  .resetFont,
                  .showStatusBar: .appearance
-            case .orbieFullConversation,
-                 .orbieActions: .orbiePanel
+            case .orbieActions: .orbiePanel
             default: .workbench
             }
         }
@@ -207,7 +204,6 @@
             case .browserAddress: .init("l")
             case .browserBack: .init("[")
             case .browserForward: .init("]")
-            case .orbieFullConversation: .init("j")
             case .orbieActions: .init("k")
             }
         }

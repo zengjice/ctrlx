@@ -530,13 +530,6 @@ struct TmuxPaneMirrorApp: App {
         .defaultSize(width: 720, height: 760)
         .defaultLaunchBehavior(.suppressed)
 
-        Window("Orbie", id: "orbie") {
-            MacOrbieView().environment(coordinator)
-        }
-        .defaultSize(width: 640, height: 680)
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-
         Window("Remote Orbie", id: "remote-orbie") {
             MacRemoteOrbieChatView().environment(coordinator)
         }
@@ -544,11 +537,11 @@ struct TmuxPaneMirrorApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 
-        Window("Orbie Panel", id: "orbie-panel") {
+        Window("Orbie", id: "orbie-panel") {
             MacOrbiePanelView().environment(coordinator)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 680, height: 350)
+        .defaultSize(width: 640, height: 680)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 

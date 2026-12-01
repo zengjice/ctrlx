@@ -14,6 +14,7 @@
         let messages: [RichChatMessage]
         let title: String
         let originalRequestID: UUID?
+        let latestRequestID: UUID?
         let pendingStatus: RichChatPendingStatus
         let onAction: (UUID, String) -> Void
         let onReference: (UUID, String) -> Void
@@ -33,11 +34,13 @@
             onHeight: @escaping (CGFloat) -> Void = { _ in },
             onLoadEarlier: (@MainActor () async -> Void)? = nil,
             originalRequestID: UUID? = nil,
+            latestRequestID: UUID? = nil,
             pendingStatus: RichChatPendingStatus = .working
         ) {
             self.messages = messages
             self.title = title
             self.originalRequestID = originalRequestID
+            self.latestRequestID = latestRequestID
             self.pendingStatus = pendingStatus
             self.onAction = onAction
             self.onReference = onReference
@@ -100,6 +103,11 @@
             .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
             .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
             .onChange(of: pendingStatus) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
+            .onChange(of: latestRequestID) { _, request in
+                if request != nil {
+                    renderer.showLatest()
+                }
+            }
             .onChange(of: originalRequestID) { _, request in
                 if request != nil {
                     renderer.showOriginal()
@@ -125,6 +133,7 @@
         @ObservationIgnored private var dark = false
         @ObservationIgnored private var pendingStatus = RichChatPendingStatus.working
         @ObservationIgnored private var generation = UUID()
+        @ObservationIgnored private var latestRequest: UUID?
         @ObservationIgnored private var updateTask: Task<Void, Never>?
         @ObservationIgnored private var loadingTask: Task<Void, Never>?
         @ObservationIgnored private var mermaidTask: Task<Void, Never>?
@@ -195,6 +204,7 @@
             let messages = messages
             let title = title
             let dark = dark
+            let latestRequest = latestRequest
             let pendingNotices = Dictionary(uniqueKeysWithValues: messages.compactMap { message -> (String, String)? in
                 guard let notice = pendingStatus.notice(for: message) else { return nil }
                 return (message.id.uuidString, notice)
@@ -213,10 +223,13 @@
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
                     _ = try await webView.callAsyncJavaScript(
-                        "window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices);",
-                        arguments: ["messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices],
+                        "window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices); if (showLatest) document.getElementById('latest')?.click();",
+                        arguments: ["messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "showLatest": latestRequest != nil],
                         in: nil, contentWorld: .page
                     )
+                    if self.latestRequest == latestRequest {
+                        self.latestRequest = nil
+                    }
                 } catch {
                     guard let self, generation == token, !Task.isCancelled else { return }
                     fail("The conversation preview stopped. Your original reply is available below.")
@@ -227,6 +240,7 @@
         func stop() {
             generation = UUID()
             ready = false
+            latestRequest = nil
             updateTask?.cancel()
             loadingTask?.cancel()
             loadingTask = nil
@@ -248,6 +262,11 @@
         private func fail(_ reason: String) {
             stop()
             error = reason
+        }
+
+        func showLatest() {
+            latestRequest = UUID()
+            publish()
         }
 
         func showOriginal() {
