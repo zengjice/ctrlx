@@ -3,6 +3,10 @@ import Foundation
 import Testing
 @testable import CtrlxCommon
 
+#if os(macOS)
+    import AppKit
+#endif
+
 @MainActor
 struct AgentRestartAvailabilityTests {
     @Test("Restart support is Host scoped and cleared on downgrade or disconnect")
@@ -38,6 +42,10 @@ struct AgentRestartAvailabilityTests {
     }
 
     #if os(macOS)
+        private func isRed(_ item: NSMenuItem) -> Bool {
+            item.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed
+        }
+
         @Test("pi supports Exit and Resume without advertising provider logout")
         func piMenuTargets() throws {
             let pane = PaneState(
@@ -49,22 +57,15 @@ struct AgentRestartAvailabilityTests {
                 workspaceIdentity: .init(serverID: "12:34", sessionID: UUID(), windowID: UUID(), paneID: UUID())
             )
             var chosen: RestartAgentSession?
-            let resume = AgentRestartMenu(panes: [pane], choose: { chosen = $0 }).contextMenuItems
-            guard case let .button(_, _, enabled, _, action) = try #require(resume.first) else {
-                Issue.record("Expected a direct pi resume action")
-                return
-            }
-            #expect(enabled)
-            action()
+            let resume = makeNSMenu(items: AgentRestartMenu(panes: [pane], choose: { chosen = $0 }).contextMenuItems)
+            #expect(try #require(resume.items.first).isEnabled)
+            resume.performActionForItem(at: 0)
             #expect(chosen?.source.pluginID == "pi")
-            let logout = AgentRestartMenu(panes: [pane], logoutBeforeResume: true, choose: { _ in Issue.record("Unexpected logout") }).contextMenuItems
-            guard
-                case let .submenu(_, _, _, _, children) = try #require(logout.first),
-                case let .button(reason, _, canLogout, _, _) = try #require(children.first) else {
-                Issue.record("Expected an explanation for unavailable pi logout")
-                return
-            }
-            #expect(!canLogout && reason.contains("terminal"))
+            let logout = makeNSMenu(items: AgentRestartMenu(panes: [pane], logoutBeforeResume: true, choose: { _ in Issue.record("Unexpected logout") }).contextMenuItems)
+            let parent = try #require(logout.items.first)
+            let explanation = try #require(parent.submenu?.items.first)
+            #expect(!explanation.isEnabled && explanation.title.contains("terminal"))
+            #expect(isRed(parent))
         }
 
         @Test("A verified Agent has a direct action; shells and pending restarts cannot trigger it", arguments: [false, true])
@@ -74,33 +75,45 @@ struct AgentRestartAvailabilityTests {
             pane.agentSession = .init(paneId: "%1", pluginID: "codex", processRuntimeID: "original")
             pane.claudeSessionID = UUID().uuidString
             var chosen: RestartAgentSession?
-            let items = AgentRestartMenu(panes: [pane], logoutBeforeResume: logout, choose: { chosen = $0 }).contextMenuItems
-            guard case let .button(title, _, enabled, _, action) = try #require(items.first) else {
-                Issue.record("Expected a direct restart action")
-                return
-            }
-            #expect(enabled)
-            #expect(title == (logout ? "Log Out and Log In" : "Exit and Resume"))
-            action()
+            let menu = makeNSMenu(items: AgentRestartMenu(panes: [pane], logoutBeforeResume: logout, choose: { chosen = $0 }).contextMenuItems)
+            let item = try #require(menu.items.first)
+            #expect(item.isEnabled)
+            #expect(item.title == (logout ? "Log Out and Log In" : "Exit and Resume"))
+            #expect(isRed(item) == logout)
+            menu.performActionForItem(at: 0)
             #expect(chosen?.source.paneID == "%1" && chosen?.source.sessionID == pane.claudeSessionID)
             #expect(chosen?.logoutBeforeResume == logout)
             let firstRequestID = try #require(chosen?.requestID)
-            action()
+            menu.performActionForItem(at: 0)
             #expect(chosen?.requestID != firstRequestID)
-            let busy = AgentRestartMenu(panes: [pane], busyPaneIDs: ["%1"], logoutBeforeResume: logout, choose: { _ in }).contextMenuItems
-            guard case let .button(_, _, busyEnabled, _, _) = try #require(busy.first) else {
-                Issue.record("Expected a disabled restart action")
-                return
+            let busy = makeNSMenu(items: AgentRestartMenu(panes: [pane], busyPaneIDs: ["%1"], logoutBeforeResume: logout, choose: { _ in }).contextMenuItems)
+            #expect(try !#require(busy.items.first).isEnabled)
+            let unavailable = makeNSMenu(items: AgentRestartMenu(panes: [pane], unavailableReason: "Update this Host", logoutBeforeResume: logout, choose: { _ in }).contextMenuItems)
+            let parent = try #require(unavailable.items.first)
+            #expect(isRed(parent) == logout)
+            let child = try #require(parent.submenu?.items.first)
+            #expect(!child.isEnabled)
+            #expect(isRed(child) == logout)
+        }
+
+        @Test("Every source in the logout submenu is red and targets the chosen pane", arguments: [false, true])
+        func multipleSources(logout: Bool) throws {
+            let panes = (1...2).map { index -> PaneState in
+                var pane = PaneState(paneId: "%\(index)", sessionName: "work", paneIndex: index - 1, currentPath: "/repo", workspaceIdentity: .init(serverID: "12:34", sessionID: UUID(), windowID: UUID(), paneID: UUID()))
+                pane.agentSession = .init(paneId: pane.paneId, pluginID: "codex", processRuntimeID: "original-\(index)")
+                pane.claudeSessionID = UUID().uuidString
+                return pane
             }
-            #expect(!busyEnabled)
-            let unavailable = AgentRestartMenu(panes: [pane], unavailableReason: "Update this Host", logoutBeforeResume: logout, choose: { _ in }).contextMenuItems
-            guard
-                case let .submenu(_, _, _, _, children) = try #require(unavailable.first),
-                case let .button(_, _, available, _, _) = try #require(children.first) else {
-                Issue.record("Expected an unavailable action")
-                return
-            }
-            #expect(!available)
+            var chosen: RestartAgentSession?
+            let menu = makeNSMenu(items: AgentRestartMenu(panes: panes, logoutBeforeResume: logout, choose: { chosen = $0 }).contextMenuItems)
+            let parent = try #require(menu.items.first)
+            #expect(isRed(parent) == logout)
+            let children = try #require(parent.submenu)
+            #expect(children.items.count == 2)
+            #expect(children.items.allSatisfy { isRed($0) == logout })
+            children.performActionForItem(at: 1)
+            #expect(chosen?.source.paneID == "%2")
+            #expect(chosen?.logoutBeforeResume == logout)
         }
     #endif
 }

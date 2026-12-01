@@ -3,7 +3,6 @@
     import CtrlxNetworking
     import CtrlxShare
     import Dependencies
-    import PhotosUI
     import SwiftUI
     import UniformTypeIdentifiers
 
@@ -25,9 +24,8 @@
 
         @State private var targetPaneId: String?
         @State private var targetBinding = ViewerWorkspaceInputBinding.unavailable
-        @State private var selectedPhotos: [PhotoSelection] = []
+        @State private var selectedPhotos: [PhotoLibraryPhoto] = []
         @State private var isPhotoPickerPresented = false
-        @State private var usesSystemPhotoPicker = false
         @State private var isFileImporterPresented = false
         @State private var isCameraPresented = false
         @State private var capturedPhoto: Data?
@@ -41,22 +39,10 @@
         @State private var uploadErrorMessage: String?
         @State private var sharedImport: SharedPhotoImport?
 
-        private enum PhotoSelection {
-            case library(PhotoLibraryPhoto)
-            case provider(NSItemProvider)
-        }
-
         var body: some View {
             Menu {
                 Button(action: choosePhotos) {
                     Label("Photo Library…", symbol: .photoBadgePlus)
-                }
-
-                Button {
-                    choosePhotos()
-                    usesSystemPhotoPicker = isPhotoPickerPresented
-                } label: {
-                    Label("System Photo Picker…", symbol: .photo)
                 }
 
                 Button(action: chooseFiles) {
@@ -89,15 +75,8 @@
             .accessibilityLabel("Attachments")
             .accessibilityIdentifier("terminal-attachment-control")
             .sheet(isPresented: $isPhotoPickerPresented, onDismiss: photoPickerDidDismiss) {
-                if usesSystemPhotoPicker {
-                    AttachmentPhotoPicker(selectionLimit: Self.maximumImages) { results in
-                        selectedPhotos = results.map { .provider($0.itemProvider) }
-                        isPhotoPickerPresented = false
-                    }
-                } else {
-                    PhotoLibraryPicker(limit: Self.maximumImages) { photos in
-                        selectedPhotos = photos.map(PhotoSelection.library)
-                    }
+                PhotoLibraryPicker(limit: Self.maximumImages) { photos in
+                    selectedPhotos = photos
                 }
             }
             .fileImporter(
@@ -255,7 +234,6 @@
         private func photoPickerDidDismiss() {
             let items = selectedPhotos
             selectedPhotos = []
-            usesSystemPhotoPicker = false
             guard !items.isEmpty, let currentOperationID = beginOperation() else {
                 cancelAttachmentSelection()
                 return
@@ -268,10 +246,7 @@
                     for (index, item) in items.enumerated() {
                         try Task.checkCancellation()
                         let name = "Photo \(index + 1)"
-                        let data = switch item {
-                        case let .library(photo): try await photo.load()
-                        case let .provider(provider): try await loadPhoto(provider, name: name)
-                        }
+                        let data = try await item.load()
                         sources.append(ImageUploadSource(
                             displayName: name,
                             data: data
@@ -285,13 +260,6 @@
                 }
                 finishOperation(currentOperationID)
             }
-        }
-
-        private func loadPhoto(_ provider: NSItemProvider, name: String) async throws -> Data {
-            guard let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) else {
-                throw ImageUploadError.unreadable(name)
-            }
-            return try await AttachmentPhotoRead().load(provider, type: type, missingData: ImageUploadError.unreadable(name))
         }
 
         private func handleFileSelection(_ result: Result<[URL], Error>) {
@@ -563,40 +531,6 @@
 
         private func finishSharedImport() {
             sharedImport = nil
-        }
-    }
-
-    /// Both confirmation and cancellation arrive through the same delegate callback.
-    private struct AttachmentPhotoPicker: UIViewControllerRepresentable {
-        let selectionLimit: Int
-        let onSelection: @MainActor ([PHPickerResult]) -> Void
-
-        func makeCoordinator() -> Coordinator {
-            Coordinator(onSelection: onSelection)
-        }
-
-        func makeUIViewController(context: Context) -> PHPickerViewController {
-            var configuration = PHPickerConfiguration()
-            configuration.filter = .images
-            configuration.selectionLimit = selectionLimit
-            configuration.preferredAssetRepresentationMode = .automatic
-            let picker = PHPickerViewController(configuration: configuration)
-            picker.delegate = context.coordinator
-            return picker
-        }
-
-        func updateUIViewController(_: PHPickerViewController, context _: Context) { }
-
-        final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-            let onSelection: @MainActor ([PHPickerResult]) -> Void
-
-            init(onSelection: @escaping @MainActor ([PHPickerResult]) -> Void) {
-                self.onSelection = onSelection
-            }
-
-            func picker(_: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-                onSelection(results)
-            }
         }
     }
 

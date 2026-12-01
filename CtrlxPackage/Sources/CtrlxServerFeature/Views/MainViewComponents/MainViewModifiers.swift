@@ -131,6 +131,7 @@ struct AlertsModifier: ViewModifier {
     @Binding var attachError: String?
     @Binding var hookTrustMessage: String?
     @Binding var closeConfirmation: CloseConfirmation?
+    @Binding var logoutConfirmation: AgentLogoutConfirmation?
     let onPerformClose: (CloseConfirmation.Target) -> Void
 
     func body(content: Content) -> some View {
@@ -183,5 +184,6 @@ struct AlertsModifier: ViewModifier {
                     secondaryButton: .cancel()
                 )
             }
+            .agentLogoutConfirmation($logoutConfirmation)
     }
 }
