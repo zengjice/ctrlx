@@ -58,6 +58,12 @@ extension AppCoordinator {
             guard let manager = self?.connectedViewerManager else { return }
             Task { await manager.pushSessionStateToAll() }
         }
+        recovery.onRecoveryCompleted = { [weak self] in
+            Task { [weak self] in
+                guard let self else { return }
+                await refreshOrbieSessionPlacement()
+            }
+        }
         remoteEditorContentStore.onClear = { [weak self, weak recovery] key, submittedText in
             guard let self else { return }
             recoveredWorkspaceDrafts.captureRemote(editors: remoteEditorContentStore)

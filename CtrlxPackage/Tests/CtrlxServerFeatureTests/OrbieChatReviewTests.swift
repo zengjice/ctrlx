@@ -439,7 +439,7 @@ struct OrbieChatReviewTests {
             if let managementWindow {
                 try await wait { self.find("Send", in: managementWindow).map(self.enabled) == true }
                 try press(await control("Send", in: managementWindow))
-                try await wait { f.writes.count == 1 && service.drafts[id]?.isEmpty == true }
+                try await wait { !service.isBusy && f.writes.count == 1 && service.drafts[id]?.isEmpty == true }
                 #expect(service.messages.last?.text == "Keep this draft")
             }
             if retry {

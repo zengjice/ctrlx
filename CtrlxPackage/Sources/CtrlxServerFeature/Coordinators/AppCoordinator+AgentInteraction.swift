@@ -97,5 +97,6 @@ extension AppCoordinator {
         })
         await orbie?.refresh(inspect: false)
         await orbiters.loadAssociations()
+        await refreshOrbieSessionPlacement()
     }
 }

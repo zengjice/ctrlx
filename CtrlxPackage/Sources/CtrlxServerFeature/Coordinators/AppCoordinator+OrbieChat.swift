@@ -252,7 +252,7 @@ extension AppCoordinator {
             state.binding = orbie.record?.binding
             state.directory = orbie.directory
             state.availability = orbie.availability
-            state.issue = orbie.issue
+            state.issue = orbie.issue ?? orbieSessionPlacementIssue
             state.status = orbie.panelStatus.title
             state.isBusy = orbie.isBusy
             state.canRestore = orbie.canRestore
@@ -272,7 +272,7 @@ extension AppCoordinator {
             state.binding = record.binding
             state.directory = record.directory
             state.availability = service.availability(record)
-            state.issue = service.issue
+            state.issue = service.issue ?? orbieSessionPlacementIssue
             state.status = service.panelStatus(record).title
             state.isBusy = service.isBusy
             state.canRestore = state.instance == nil && record.agentID != nil && record.agentID.map { !service.restoringAgents.contains($0) } == true

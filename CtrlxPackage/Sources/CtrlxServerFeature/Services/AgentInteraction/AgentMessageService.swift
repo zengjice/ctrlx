@@ -47,6 +47,17 @@ actor AgentMessageService {
         self.onFailure = onFailure
     }
 
+    func inspectBinding(_ expected: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        guard let observed = try await catalog.snapshot(refresh: true).first(where: { $0.matchesBinding(expected) }) else {
+            throw AgentWorkflowError("The Agent process or conversation changed. Refresh before associating it.")
+        }
+        let current = try await inspect(observed)
+        guard expected.matchesBinding(current) else {
+            throw AgentWorkflowError("The Agent process or conversation changed. Refresh before associating it.")
+        }
+        return current
+    }
+
     func start() async throws {
         monitor = AgentReplyMonitor(state: { [weak self] context in
             guard let self else { throw CancellationError() }

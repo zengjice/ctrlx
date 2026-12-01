@@ -127,6 +127,9 @@
                             .accessibilityIdentifier("orbie-tasks")
                         Button("Original Replies") { originalRequestID = UUID() }
                         Button("Refresh") { Task { await orbie.refresh() } }.disabled(orbie.isBusy)
+                        if coordinator.orbieSessionPlacementIssue != nil {
+                            Button("Retry Grouping") { Task { await coordinator.refreshOrbieSessionPlacement() } }
+                        }
                         if let record = orbie.record {
                             Toggle("Enabled on this Mac", isOn: Binding(get: { record.enabled }, set: { value in Task { await orbie.setEnabled(value) } }))
                                 .disabled(orbie.isBusy)
@@ -154,10 +157,10 @@
                 } else if orbie.canRestore {
                     AgentRoleResumeButton(tabClosed: orbie.tabClosed) { Task { await orbie.restoreOriginalConversation() } }.disabled(orbie.isBusy).padding(8)
                 }
-                if let issue = orbie.issue ?? orbie.legacyIssue {
+                if let issue = orbie.issue ?? orbie.legacyIssue ?? coordinator.orbieSessionPlacementIssue {
                     Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
                 }
-                if let availability = orbie.availability, !orbie.hasPendingMessage || orbie.instance?.readiness == .awaitingHuman {
+                if let availability = orbie.availability, !orbie.hasPendingMessage || orbie.isRestoring || orbie.instance?.readiness == .awaitingHuman {
                     Text(availability).font(.caption).foregroundStyle(.secondary).padding(8)
                 }
                 if orbie.historyPage.newerPageEndID != nil {

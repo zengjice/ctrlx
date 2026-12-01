@@ -91,6 +91,25 @@ struct WorkspaceRecoveryControllerTests {
         )
     }
 
+    @Test
+    func completionCallbackRunsAfterRecoveryAndNotOnCheckpoints() async {
+        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let backend = Backend(store: .inMemory(original))
+        let recovery = controller(backend, boot: "new-boot")
+        var completed = 0
+        recovery.onRecoveryCompleted = { completed += 1 }
+        await recovery.start(periodic: false)
+        #expect(recovery.phase == .ready && completed == 1)
+        await recovery.checkpoint()
+        #expect(completed == 1)
+        backend.state = .init(serverID: nil, sessions: [])
+        await recovery.checkpoint()
+        #expect(recovery.phase == .needsRecovery && completed == 1)
+        await recovery.retry()
+        #expect(recovery.phase == .ready && completed == 2)
+        await recovery.stop()
+    }
+
     @Test("A restored deferred slot cannot undo a user move before the next checkpoint")
     func checkpointConsumesRestoredDeferredSlot() async throws {
         var original = WorkspaceRecoveryStoreTests.snapshot()
@@ -266,9 +285,12 @@ struct WorkspaceRecoveryControllerTests {
         await recovery.stop()
     }
 
-    @Test("Unfinished recovery still reconstructs a changed server or incomplete structure", arguments: ["server", "boot", "missing-pane", "incomplete-window"])
+    @Test("Unfinished recovery still reconstructs a changed server or incomplete structure", arguments: ["server", "boot", "missing-pane", "incomplete-window", "orbie-owner"])
     func unfinishedStructure(change: String) async {
         var original = WorkspaceRecoveryStoreTests.snapshot()
+        if change == "orbie-owner" {
+            original.sessions[0].orbieHostID = original.hostID
+        }
         original.recovery = .init(bootID: original.bootID, pendingAgentPaneIDs: [])
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
@@ -276,12 +298,14 @@ struct WorkspaceRecoveryControllerTests {
         case "server": backend.state.serverID = "replacement-server"
         case "missing-pane": backend.state.sessions[0].windows[0].panes = []
         case "incomplete-window": backend.state.incompleteWindowIDs = [original.sessions[0].windows[0].id]
+        case "orbie-owner": backend.state.sessions[0].orbieHostID = nil
         default: break
         }
         let recovery = controller(backend, boot: change == "boot" ? "new-boot" : original.bootID)
         await recovery.start(periodic: false)
         #expect(backend.restores == 1)
         #expect(recovery.phase == .ready && recovery.error == nil)
+        #expect(backend.state.sessions[0].orbieHostID == original.sessions[0].orbieHostID)
         await recovery.stop()
     }
 

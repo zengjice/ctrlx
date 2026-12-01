@@ -72,6 +72,9 @@ struct MacOrbitersView: View {
                 Text("Orbiters").font(.title2.bold())
                 Spacer()
                 Button("Workflows…") { openWindow(id: "workflows") }
+                if coordinator.orbieSessionPlacementIssue != nil {
+                    Button("Retry Grouping") { Task { await coordinator.refreshOrbieSessionPlacement() } }
+                }
                 Button { Task { await service.refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }.labelStyle(.iconOnly)
                 Button { dismiss() } label: { Label("Close", symbol: .xmark) }.labelStyle(.iconOnly).keyboardShortcut(.cancelAction)
             }.padding()
@@ -100,7 +103,7 @@ struct MacOrbitersView: View {
                     }
                 }.padding().frame(minWidth: 220, maxWidth: 300)
                 VStack(alignment: .leading, spacing: 14) {
-                    if let issue = service.issue {
+                    if let issue = service.issue ?? coordinator.orbieSessionPlacementIssue {
                         Text(issue).foregroundStyle(.red).textSelection(.enabled)
                     }
                     if let notice {

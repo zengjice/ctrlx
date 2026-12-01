@@ -136,7 +136,7 @@ public struct MacOrbiePanelView: View {
     }
 
     private var serviceIssue: String? {
-        selectedID == nil ? coordinator.orbie?.issue : coordinator.orbiters?.issue
+        (selectedID == nil ? coordinator.orbie?.issue : coordinator.orbiters?.issue) ?? coordinator.orbieSessionPlacementIssue
     }
 
     private var startupIssue: String? {
@@ -163,8 +163,13 @@ public struct MacOrbiePanelView: View {
                     statusCard.padding(.horizontal, 22).padding(.vertical, 10)
                 }
                 if let issue = notice ?? serviceIssue {
-                    DisclosureGroup("Details") { Text(issue).textSelection(.enabled).font(.caption) }
-                        .foregroundStyle(.secondary).padding(.horizontal, 22)
+                    DisclosureGroup("Details") {
+                        Text(issue).textSelection(.enabled).font(.caption)
+                        if coordinator.orbieSessionPlacementIssue != nil {
+                            Button("Retry Grouping") { Task { await coordinator.refreshOrbieSessionPlacement() } }
+                        }
+                    }
+                    .foregroundStyle(.secondary).padding(.horizontal, 22)
                 }
                 Divider()
             }
