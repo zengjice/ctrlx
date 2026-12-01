@@ -105,7 +105,7 @@ public enum WorkspaceContentRecoveryScenario {
         TestStep.macClickButton(titled: "Draft 1")
         TestStep.macWaitForElementQuery(.allOf([.role("AXTextArea"), .valueContains("Unsent recovery prompt:")]), timeout: 5)
         TestStep.macClickButton(titled: "Copy")
-        TestStep.readFile(path: NSTemporaryDirectory() + "ctrlx-e2e-clipboard-0.txt", storeAs: "copiedDraft")
+        TestStep.readFile(path: E2ETemporaryDirectory.path + "ctrlx-e2e-clipboard-0.txt", storeAs: "copiedDraft")
         TestStep.assertStoredContains(key: "copiedDraft", substring: "Unsent recovery prompt: inspect the chosen file, do not execute anything.")
         TestStep.macScreenshot(label: "recovered-draft", compare: false)
         TestStep.macClickButton(titled: "Done")

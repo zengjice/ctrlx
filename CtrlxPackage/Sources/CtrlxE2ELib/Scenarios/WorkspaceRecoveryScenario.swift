@@ -146,7 +146,7 @@ public enum WorkspaceRecoveryScenario {
             // Use the isolated clipboard so the user's active IME cannot compose
             // this fixture command. The echo does not contain the expected output.
             TestStep.writeFile(
-                path: NSTemporaryDirectory() + "ctrlx-e2e-clipboard-0.txt",
+                path: E2ETemporaryDirectory.path + "ctrlx-e2e-clipboard-0.txt",
                 content: "printf 'WR_%s\\n' 'input_\(index)'"
             )
             TestStep.macPaste()

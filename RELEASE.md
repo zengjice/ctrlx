@@ -370,7 +370,7 @@ scan another worktree; `system-temp` has a separate current-user scope and lock.
 | `idle` | Compilation caches, indexes, redundant dependencies, older managed copies and verified downloads | Signed apps, Swift Build products, packages and shared downloads |
 | `ios-simulator` | Compilation caches, indexes and redundant dependencies in the standard `.build-local/DerivedData/iOS-Simulator` | Mac/device caches, built apps, packages, shared downloads and other DerivedData paths |
 | `deep` | Known worktree build/cache directories, including built apps and downloaded build dependencies | `dist/`, signing config, installed apps, browser profiles and `.build-local/cef-sdk/` |
-| `system-temp` | Allowlisted stale macOS signing clones and legacy E2E compilation caches | Active/recent clones, two inactive clones per bundle ID, products and unrelated temporary data |
+| `system-temp` | Allowlisted stale macOS signing clones, legacy E2E compilation caches and old empty updater directories | Active/recent clones, two inactive clones per bundle ID, products and nonempty updater data |
 
 ### Packaging and test cleanup
 
@@ -505,7 +505,7 @@ python3 scripts/clean-build.py system-temp --yes  # Apply after stopping E2E bui
 
 It locates `/private/var/folders/.../T` through `getconf DARWIN_USER_TEMP_DIR`;
 the inherited `TMPDIR` may instead point into a live updater's staging directory.
-Only these two kinds of data are eligible:
+Only these three kinds of data are eligible:
 
 - Sibling `X/<bundle-id>.code_sign_clone/code_sign_clone.<six characters>`
   directories for `com.gravtice.ctrlx.macos` (also the legacy
@@ -519,6 +519,22 @@ Only these two kinds of data are eligible:
 - Legacy `T/ctrlx-e2e-derived-data` compilation/module/SDK caches and indexes.
   The directory and selected cache trees must be older than 24 hours, including
   nested cache files. Keep `Build/Products`, `SourcePackages` and logs.
+- Empty `T/ctrlx-app-update-<UUID>` directories older than 24 hours, after checking
+  open files, process commands and other current-user processes' inherited
+  `TMPDIR` values. Full environment contents are not logged. Deletion uses
+  `rmdir`, so a new payload arriving after inspection is preserved. Nonempty
+  updater directories may hold running builds, logs or verification evidence;
+  they require a separate audit after their consumers stop and are never
+  recursively deleted by this mode. Test directories and unknown suffixes stay.
+
+The in-app updater keeps its private download path shell-local rather than
+exporting it to the new App. Its detached launcher removes only the empty outer
+directory after the signed installer's cleanup finishes. The App repairs legacy
+updater `TMPDIR` inheritance before services start, but cannot rewrite the
+environment of an already running tmux server, shell or Agent. Let those tasks
+finish normally; do not kill sessions or delete their temporary directories to
+reclaim space. Existing nonempty updater trees are not installation garbage by
+name alone.
 
 E2E builds default to worktree-local `.build-local/DerivedData/E2E`, whose
 compilation caches are covered by `idle`. `REPORT_DERIVED_DATA` takes precedence
