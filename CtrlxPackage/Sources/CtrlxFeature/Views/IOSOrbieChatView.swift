@@ -108,7 +108,8 @@
                                 imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
                                 htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
                                 onLoadEarlier: { await refresh(earlier: true) },
-                                originalRequestID: originalRequestID
+                                originalRequestID: originalRequestID,
+                                pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot.instance)
                             )
                         }
                     } else {

@@ -14,6 +14,7 @@
         let messages: [RichChatMessage]
         let title: String
         let originalRequestID: UUID?
+        let pendingStatus: RichChatPendingStatus
         let onAction: (UUID, String) -> Void
         let onReference: (UUID, String) -> Void
         let imageLoader: (UUID, String) async throws -> Data
@@ -31,11 +32,13 @@
             htmlLoader: @escaping (UUID, String) async throws -> Data,
             onHeight: @escaping (CGFloat) -> Void = { _ in },
             onLoadEarlier: (@MainActor () async -> Void)? = nil,
-            originalRequestID: UUID? = nil
+            originalRequestID: UUID? = nil,
+            pendingStatus: RichChatPendingStatus = .working
         ) {
             self.messages = messages
             self.title = title
             self.originalRequestID = originalRequestID
+            self.pendingStatus = pendingStatus
             self.onAction = onAction
             self.onReference = onReference
             self.imageLoader = imageLoader
@@ -57,7 +60,7 @@
                             LazyVStack(alignment: .leading, spacing: 16) {
                                 ForEach(messages) { message in
                                     Text(message.text).font(.headline)
-                                    Text(message.answer ?? message.issue ?? "Waiting for a verified reply…")
+                                    Text(message.answer ?? message.issue ?? pendingStatus.notice(for: message) ?? "Waiting for a verified reply…")
                                         .textSelection(.enabled)
                                     ForEach(message.actions, id: \.id) { action in
                                         Button(action.title) { onAction(message.id, action.id) }
@@ -92,10 +95,11 @@
                 renderer.imageLoader = imageLoader
                 renderer.htmlLoader = htmlLoader
                 renderer.onHeight = onHeight
-                renderer.update(messages: messages, title: title, dark: colorScheme == .dark)
+                renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus)
             }
-            .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark) }
-            .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark) }
+            .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
+            .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
+            .onChange(of: pendingStatus) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
             .onChange(of: originalRequestID) { _, request in
                 if request != nil {
                     renderer.showOriginal()
@@ -119,6 +123,7 @@
         @ObservationIgnored private var messages: [RichChatMessage] = []
         @ObservationIgnored private var title = "Orbie"
         @ObservationIgnored private var dark = false
+        @ObservationIgnored private var pendingStatus = RichChatPendingStatus.working
         @ObservationIgnored private var generation = UUID()
         @ObservationIgnored private var updateTask: Task<Void, Never>?
         @ObservationIgnored private var loadingTask: Task<Void, Never>?
@@ -172,10 +177,11 @@
             }
         }
 
-        func update(messages: [RichChatMessage], title: String, dark: Bool) {
+        func update(messages: [RichChatMessage], title: String, dark: Bool, pendingStatus: RichChatPendingStatus = .working) {
             self.messages = messages
             self.title = title
             self.dark = dark
+            self.pendingStatus = pendingStatus
             publish()
         }
 
@@ -189,6 +195,10 @@
             let messages = messages
             let title = title
             let dark = dark
+            let pendingNotices = Dictionary(uniqueKeysWithValues: messages.compactMap { message -> (String, String)? in
+                guard let notice = pendingStatus.notice(for: message) else { return nil }
+                return (message.id.uuidString, notice)
+            })
             updateTask = Task { [weak self] in
                 do {
                     let encoding = Task.detached(priority: .userInitiated) {
@@ -203,8 +213,8 @@
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
                     _ = try await webView.callAsyncJavaScript(
-                        "window.orbieChat.update(JSON.parse(messages), title, dark);",
-                        arguments: ["messages": encoded, "title": title, "dark": dark],
+                        "window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices);",
+                        arguments: ["messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices],
                         in: nil, contentWorld: .page
                     )
                 } catch {
