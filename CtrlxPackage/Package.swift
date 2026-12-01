@@ -467,6 +467,7 @@ var targets: [Target] = [
         name: "CtrlxE2E",
         dependencies: [
             .ctrlxE2ELib,
+            .ctrlxServerFeature,
         ] + macOnlyTargetDependencies(for: "CtrlxE2E")
     ),
     // CLI for controlling CtrlX from the command line (API + editor).
@@ -616,6 +617,7 @@ var targets: [Target] = [
         dependencies: [
             .ctrlxNetworking,
             .ctrlxE2ELib,
+            "CtrlxE2E",
         ]
     ),
 ]

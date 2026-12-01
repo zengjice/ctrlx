@@ -1,5 +1,6 @@
 import ArgumentParser
 import CtrlxE2ELib
+import CtrlxServerFeature
 import Dispatch
 import Foundation
 #if canImport(Darwin)
@@ -9,6 +10,13 @@ import Foundation
 #endif
 
 @main
+enum CtrlxE2EEntry {
+    static func main() async {
+        guard AppTemporaryDirectoryClient.prepareForLaunch() else { _Exit(1) }
+        await CtrlxE2ECommand.main()
+    }
+}
+
 struct CtrlxE2ECommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "CtrlxE2E",
@@ -28,7 +36,7 @@ struct CtrlxE2ECommand: AsyncParsableCommand {
     var scenario: String?
 
     @Option(name: .long, help: "Directory for screenshots")
-    var screenshotsDir = NSTemporaryDirectory() + "e2e-screenshots"
+    var screenshotsDir = E2ETemporaryDirectory.path + "e2e-screenshots"
 
     @Option(name: .long, help: "Directory for screenshot baselines (comparison reference images)")
     var baselinesDir = "E2ETests"
@@ -90,7 +98,7 @@ struct CtrlxE2ECommand: AsyncParsableCommand {
         }
 
         // Redirect verbose swift-log output to a file so the terminal stays clean
-        let logPath = logFile ?? (NSTemporaryDirectory() + "ctrlx-e2e/e2e.log")
+        let logPath = logFile ?? (E2ETemporaryDirectory.path + "ctrlx-e2e/e2e.log")
         let logDir = (logPath as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         E2ELogging.bootstrapFileLogging(to: logPath)

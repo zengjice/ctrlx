@@ -68,7 +68,7 @@ public enum WorkspaceViewerRecoveryScenario {
         TestStep.macCGClickElement(query: .identifier("terminal-${viewerSourcePane}"), instance: 1)
         TestStep.wait(seconds: 1)
         TestStep.writeFile(
-            path: NSTemporaryDirectory() + "ctrlx-e2e-clipboard-1.txt",
+            path: E2ETemporaryDirectory.path + "ctrlx-e2e-clipboard-1.txt",
             content: "printf 'VIEWER_%s\\n' 'RECOVERY_INPUT'"
         )
         TestStep.macPaste(instance: 1)

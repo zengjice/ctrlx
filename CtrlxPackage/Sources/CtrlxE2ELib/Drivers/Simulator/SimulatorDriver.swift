@@ -93,7 +93,9 @@ public actor SimulatorDriver {
                     break
                 }
             }
-            if foundUDID != nil { break }
+            if foundUDID != nil {
+                break
+            }
         }
 
         guard let udid = foundUDID else {
@@ -329,7 +331,7 @@ public actor SimulatorDriver {
             "-destination", "id=\(udid)",
         ]
         // Pipe xcodebuild output to a log file for debugging
-        let logPath = NSTemporaryDirectory() + "e2e-runner-xcodebuild.log"
+        let logPath = E2ETemporaryDirectory.path + "e2e-runner-xcodebuild.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         let logHandle = FileHandle(forWritingAtPath: logPath)
         process.standardOutput = logHandle ?? FileHandle.nullDevice
