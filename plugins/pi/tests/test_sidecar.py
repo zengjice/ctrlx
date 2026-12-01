@@ -131,6 +131,25 @@ class TranslateEventTests(unittest.TestCase):
             payload.update(extra)
         return self.sc.translate(payload, ctx if ctx is not None else CTX)
 
+    def test_native_submission_and_settled_result_keep_full_text_and_identity(self):
+        context = {**CTX, "CTRLX_INGRESS_ACK": "1", "CTRLX_WORKFLOW_VERSION": "1"}
+        native = {"nativeTurnID": "user1", "transcriptPath": "/tmp/pi-session.jsonl"}
+        event = self.evt("submitted", {**native, "input": "Exact task"}, context)
+        self.assertEqual(event["workflowBridgeVersion"], 1)
+        self.assertEqual(event["workflow"], {"kind": "submitted", **native, "text": "Exact task"})
+        answer = "Full answer " * 100
+        event = self.evt("agent_end", {**native, "answer": answer, "summary": "Short preview", "stopReason": "stop"}, context)
+        self.assertEqual(event["workflow"]["text"], answer)
+        self.assertEqual(event["workflow"]["kind"], "stopCandidate")
+        self.assertFalse(event["workflow"]["hasPendingWork"])
+
+    def test_failure_is_not_a_success_and_legacy_frames_have_no_workflow(self):
+        native = {"nativeTurnID": "user1", "transcriptPath": "/tmp/pi-session.jsonl", "answer": "Interrupted", "stopReason": "aborted"}
+        self.assertNotIn("workflow", self.evt("agent_end", native))
+        event = self.evt("agent_end", native, {**CTX, "CTRLX_INGRESS_ACK": "1", "CTRLX_WORKFLOW_VERSION": "1"})
+        self.assertEqual(event["workflow"]["kind"], "failed")
+        self.assertEqual(event["workflow"]["text"], "Interrupted")
+
     @unittest.skipUnless(shutil.which("node"), "Node with TypeScript support is required")
     def test_real_bridge_resume_and_reload_keep_process_order(self):
         support = subprocess.run([shutil.which("node"), "--experimental-strip-types", "-e", ""],
@@ -141,7 +160,14 @@ class TranslateEventTests(unittest.TestCase):
             env = {**os.environ, "CTRLX_INGRESS_SOCK": os.path.join(root, "ingress.sock"),
                    "TMUX_PANE": PANE, "CTRLX_PLUGIN_ID": "pi", "CTRLX_OTLP_ENDPOINT": ""}
             script = os.path.join(ROOT, "..", "tests", "resident-bridge.mjs")
-            bridge = os.path.join(ROOT, "pi-bridge", "ctrlx.ts")
+            # Supply the native version export alongside the mocked extension API.
+            module = os.path.join(root, "node_modules", "@earendil-works", "pi-coding-agent")
+            os.makedirs(module)
+            with open(os.path.join(module, "package.json"), "w") as f:
+                json.dump({"type": "module", "exports": "./index.js"}, f)
+            with open(os.path.join(module, "index.js"), "w") as f:
+                f.write('export const VERSION = "0.80.3";')
+            bridge = shutil.copyfile(os.path.join(ROOT, "pi-bridge", "ctrlx.ts"), os.path.join(root, "ctrlx.ts"))
             output = subprocess.run([shutil.which("node"), "--experimental-strip-types", script, bridge], env=env,
                                     check=True, capture_output=True, text=True, timeout=15)
             trace = json.loads(output.stdout)
@@ -332,7 +358,7 @@ class InstallTests(unittest.TestCase):
         self.assertIn("CtrlXPiBridge", content)
 
         r = self.sc.request("install_status", {"configRoot": None})
-        self.assertEqual(r["result"], {"installed": {"version": "0.1.1"}})
+        self.assertEqual(r["result"], {"installed": {"version": "0.2.0"}})
 
         r = self.sc.request("uninstall", {"configRoot": None})
         self.assertEqual(r["result"], {})
@@ -348,7 +374,7 @@ class InstallTests(unittest.TestCase):
         local = os.path.join(project, ".pi", "extensions", "ctrlx.ts")
         self.assertTrue(os.path.exists(local))
         r = self.sc.request("install_status", {"configRoot": project})
-        self.assertEqual(r["result"], {"installed": {"version": "0.1.1"}})
+        self.assertEqual(r["result"], {"installed": {"version": "0.2.0"}})
         # The global row is unaffected.
         r = self.sc.request("install_status", {"configRoot": None})
         self.assertEqual(r["result"], {"notInstalled": {}})
@@ -356,6 +382,34 @@ class InstallTests(unittest.TestCase):
     def test_uninstall_missing_bridge_is_fine(self):
         r = self.sc.request("uninstall", {"configRoot": None})
         self.assertEqual(r["result"], {})
+
+    def test_skill_installation_and_cleanup_keep_unrelated_files(self):
+        marketplace = os.path.join(self.home, "marketplace")
+        source = os.path.join(marketplace, "ctrlx", "skills")
+        os.makedirs(source)
+        self.sc.request("initialize", {"marketplaceSource": marketplace})
+        target = os.path.join(self.home, ".pi", "agent", "skills", "ctrlx")
+        self.assertIn("installed", self.sc.request("install", {})["result"])
+        self.assertTrue(os.path.islink(target))
+        self.assertEqual(os.path.realpath(target), os.path.realpath(source))
+        # An extension removed independently must not strand our owned link.
+        os.remove(self.bridge_path())
+        self.assertEqual(self.sc.request("uninstall", {})["result"], {})
+        self.assertFalse(os.path.lexists(target))
+        os.makedirs(target)
+        sentinel = os.path.join(target, "user-skill.txt")
+        with open(sentinel, "w") as f:
+            f.write("keep")
+        self.assertEqual(self.sc.request("install", {})["error"]["code"], "install_error")
+        self.assertFalse(os.path.exists(self.bridge_path()))
+        self.sc.request("uninstall", {})
+        self.assertTrue(os.path.isfile(sentinel))
+
+    def test_old_bridge_version_is_not_reported_as_updated(self):
+        os.makedirs(os.path.dirname(self.bridge_path()), exist_ok=True)
+        with open(self.bridge_path(), "w") as f:
+            f.write("// CtrlXPiBridge\n")
+        self.assertEqual(self.sc.request("install_status", {})["result"], {"installed": {"version": "0.1.1"}})
 
     def test_install_json_escapes_special_chars_in_socket_path(self):
         # A socket path holding a quote/backslash must be JSON-escaped into the

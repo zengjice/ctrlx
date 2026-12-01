@@ -425,6 +425,7 @@ public struct MainView: View {
     @State private var detailPaneSize: CGSize = .zero
     @State private var automaticTabFit = TerminalTabFit()
     @State private var closeConfirmation: CloseConfirmation?
+    @State private var logoutConfirmation: AgentLogoutConfirmation?
 
     @State private var showingDisconnectConfirmation = false
 
@@ -843,6 +844,7 @@ public struct MainView: View {
             attachError: $attachError,
             hookTrustMessage: $hookTrustMessage,
             closeConfirmation: $closeConfirmation,
+            logoutConfirmation: $logoutConfirmation,
             onPerformClose: { performClose($0) }
         ))
         .sheet(item: $pendingBrowserURLPrompt) { prompt in
@@ -4269,7 +4271,7 @@ public struct MainView: View {
                 }
             },
             AgentForkMenu(
-                sources: panes.compactMap(AgentForkSource.init(pane:)),
+                sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: clickedPane?.paneId),
                 unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) } ?? unavailableReason,
                 sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes),
                 allowsOtherDirectory: hostID.map { store?.hostsSupportingAgentForkDirectory.contains($0) == true } ?? true,
@@ -4277,7 +4279,7 @@ public struct MainView: View {
                     performFromSource {
                         let sources = panes.compactMap { pane -> PaneState? in
                             guard
-                                let expected = AgentForkSource(pane: pane),
+                                let expected = AgentForkSource(pane: pane), expected.supportsFork,
                                 let live = terminalMenuPane(hostID: hostID, paneID: pane.paneId),
                                 let current = AgentForkSource(pane: live), expected.matches(current) else { return nil }
                             return live
@@ -7854,6 +7856,16 @@ public struct MainView: View {
     }
 
     private func restartAgent(_ request: RestartAgentSession, hostID: String?) {
+        if request.logoutBeforeResume {
+            logoutConfirmation = AgentLogoutConfirmation(request: request) {
+                performAgentRestart(request, hostID: hostID)
+            }
+        } else {
+            performAgentRestart(request, hostID: hostID)
+        }
+    }
+
+    private func performAgentRestart(_ request: RestartAgentSession, hostID: String?) {
         let source = request.source
         let key = PaneKey(pairId: hostID ?? "local", paneId: source.paneID)
         guard restartingAgents.insert(key).inserted else { return }

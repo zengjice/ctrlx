@@ -61,6 +61,7 @@ SIGNING_CLONE_IDS = (
 )
 SIGNING_CLONE_NAME = re.compile(r"code_sign_clone\.[A-Za-z0-9]{6}")
 SYSTEM_TEMP_MIN_AGE = 24 * 60 * 60
+APP_UPDATE_TEMP_NAME = re.compile(r"ctrlx-app-update-[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 
 
 def validate_system_temp_path(root, path):
@@ -104,7 +105,14 @@ def system_temp_activity():
         raise ValueError(f"Cannot inspect open temporary files; keeping caches: {opened.stderr.strip()}")
     if not commands.strip():
         raise ValueError("Cannot inspect running processes; keeping temporary caches")
+    environments = subprocess.check_output(
+        ["/bin/ps", "eww", "-U", str(os.getuid()), "-o", "pid=,command="], text=True, timeout=10,
+    )
+    if not environments.strip():
+        raise ValueError("Cannot inspect process temporary environments; keeping temporary caches")
     paths = [temp_path_alias(row[1:]) for row in opened.stdout.splitlines() if row.startswith("n/")]
+    # Only retain temporary paths, never log or return full process environments.
+    paths.extend(temp_path_alias(value) for value in re.findall(r"(?:^|\s)TMPDIR=(\S+)", environments))
     paths.extend(temp_path_alias(str(Path(value).absolute())) for value in
                  (os.getcwd(), os.environ.get("TMPDIR", "/tmp")))
     return paths, [temp_path_alias(row) for row in commands.splitlines()]
@@ -176,6 +184,19 @@ def system_temp_targets(root, activity, now):
                 validate_system_temp_path(root, path)
                 if path.is_dir() and temp_tree_is_old(path, cutoff):
                     targets.append(path)
+
+    for path in sorted((root / "T").glob("ctrlx-app-update-*")):
+        if not APP_UPDATE_TEMP_NAME.fullmatch(path.name):
+            continue
+        validate_system_temp_path(root, path)
+        if not path.is_dir() or path.stat().st_mtime >= cutoff:
+            continue
+        if temp_path_in_use(path, activity):
+            print(f"Skipping active updater temporary directory: {path}")
+        elif any(path.iterdir()):
+            print(f"Keeping nonempty updater temporary directory for inspection: {path}")
+        else:
+            targets.append(path)
     return targets
 
 
@@ -201,7 +222,8 @@ def clean_system_temp(apply):
             targets = [path for path in targets if path in current]
         for path in targets:
             validate_system_temp_path(root, path)
-        clean(root, targets, apply)
+        empty_updates = {path for path in targets if APP_UPDATE_TEMP_NAME.fullmatch(path.name)}
+        clean(root, targets, apply, empty_directories=empty_updates)
 
 
 def check_space(path):
@@ -506,14 +528,19 @@ def completed_targets(root):
     return targets
 
 
-def clean(root, targets, apply):
+def clean(root, targets, apply, empty_directories=()):
     # Validate the entire plan before deleting anything.
     for path in targets:
         validate_path(root, path)
     for path in targets:
         print(f"{'Removing' if apply else 'Would remove'}: {path}", flush=True)
         if apply:
-            if path.is_dir():
+            if path in empty_directories:
+                try:
+                    path.rmdir()
+                except OSError as error:
+                    print(f"Keeping updater temporary directory: {path}: {error}", file=sys.stderr)
+            elif path.is_dir():
                 shutil.rmtree(path)
             else:
                 path.unlink()

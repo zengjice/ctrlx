@@ -44,7 +44,7 @@
             var pasted: [AgentWorkflowImageSource] = []
             let root = AgentWorkflowTaskInput(
                 title: "Initial task", text: Binding(get: { text }, set: { text = $0 }), ids: [], attachments: [:],
-                add: { }, photos: { }, systemPhotoPicker: nil, canAddPhotos: true,
+                add: { }, photos: { }, canAddPhotos: true,
                 receive: { pasted = $0 }, remove: { _ in }, progress: nil, error: nil
             ).padding().frame(width: 500, height: 300)
             let host = NSHostingView(rootView: root)

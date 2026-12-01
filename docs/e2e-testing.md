@@ -573,6 +573,13 @@ If the scenario fails, fix the issue and re-run until it passes. Never commit a 
 
 Scripts live in `CtrlxE2ELib/Scenarios/Scripts/` as plain files (Python, shell, etc.). They are bundled as SPM resources and copied to `$TMPDIR` at runtime. Reference them in tmux commands as `$TMPDIR/<name>`. Cleanup is automatic, even on test failure.
 
+The coordinator repairs an inherited updater `TMPDIR` before parsing options.
+`E2ETemporaryDirectory.path` resolves the same policy for script injection, App
+launches and tmux sessions, preserving healthy custom isolation directories.
+All three therefore use the same root even when the runner was launched from
+an old updater environment; Foundation's temporary-directory defaults are not
+used to infer that explicit environment override.
+
 ### General
 
 | Step | Description |

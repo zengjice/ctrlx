@@ -29,6 +29,7 @@ public struct AgentRestartMenu: View {
         panes.compactMap { pane in
             guard
                 let source = AgentForkSource(pane: pane), source.workspaceIdentity != nil,
+                !logoutBeforeResume || !["pi", "antigravity"].contains(source.pluginID),
                 let runtime = pane.agentSession?.processRuntimeID else { return nil }
             return Source(agent: source, runtimeID: runtime)
         }
@@ -39,7 +40,13 @@ public struct AgentRestartMenu: View {
     }
 
     private var reason: String? {
-        unavailableReason ?? (sources.isEmpty ? "Resume requires a verified Codex or Claude Code conversation and process identity." : nil)
+        if let unavailableReason {
+            return unavailableReason
+        }
+        if logoutBeforeResume, sources.isEmpty, panes.contains(where: { ["pi", "antigravity"].contains($0.agentSession?.pluginID ?? "") }) {
+            return "Manage this Agent’s provider login in its terminal. Exit and Resume remains available."
+        }
+        return sources.isEmpty ? "Resume requires a verified Agent conversation and process identity." : nil
     }
 
     private var actionTitle: String {
@@ -58,18 +65,19 @@ public struct AgentRestartMenu: View {
     public var body: some View {
         if panes.contains(where: { $0.agentSession != nil }) {
             if sources.count == 1, let source = sources.first, reason == nil {
-                Button { choose(source) } label: { Label(actionTitle, symbol: .arrowClockwise) }
+                Button(role: logoutBeforeResume ? .destructive : nil) { choose(source) } label: { Label(actionTitle, symbol: .arrowClockwise) }
                     .disabled(busyPaneIDs.contains(source.id))
                     .accessibilityIdentifier("\(accessibilityPrefix).\(source.id)")
             } else {
                 Menu {
                     ForEach(sources) { source in
-                        Button(title(source)) { choose(source) }.disabled(reason != nil || busyPaneIDs.contains(source.id))
+                        Button(title(source), role: logoutBeforeResume ? .destructive : nil) { choose(source) }.disabled(reason != nil || busyPaneIDs.contains(source.id))
                     }
                     if let reason {
                         Text(reason)
                     }
                 } label: { Label(actionTitle, symbol: .arrowClockwise) }
+                    .foregroundStyle(logoutBeforeResume ? Color.red : .accentColor)
                     .accessibilityIdentifier("\(accessibilityPrefix).menu")
             }
         }
@@ -77,12 +85,17 @@ public struct AgentRestartMenu: View {
 
     #if os(macOS)
         public var contextMenuItems: [ContextMenuItem] {
+            menuItems.map { logoutBeforeResume ? .destructive($0) : $0 }
+        }
+
+        private var menuItems: [ContextMenuItem] {
             guard panes.contains(where: { $0.agentSession != nil }) else { return [] }
             if sources.count == 1, let source = sources.first, reason == nil {
                 return [.button(title: actionTitle, symbol: .arrowClockwise, isEnabled: !busyPaneIDs.contains(source.id)) { choose(source) }]
             }
             var items = sources.map { source in
-                ContextMenuItem.button(title: title(source), isEnabled: reason == nil && !busyPaneIDs.contains(source.id)) { choose(source) }
+                let item = ContextMenuItem.button(title: title(source), isEnabled: reason == nil && !busyPaneIDs.contains(source.id)) { choose(source) }
+                return logoutBeforeResume ? .destructive(item) : item
             }
             if let reason {
                 items.append(.button(title: reason, isEnabled: false) { })

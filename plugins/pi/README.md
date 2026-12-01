@@ -1,16 +1,23 @@
 # pi plugin for CtrlX
 
-A CtrlX **sidecar plugin** that teaches the CtrlX (Ctrlx) Mac app to
-monitor [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)
-coding-agent sessions running in tmux panes: track working / done / idle, raise
-the attention badge, fire notifications on turn completion, and surface a
-per-session token / cost / latency / model meter via OTLP telemetry.
+A bundled CtrlX integration for
+[pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)
+sessions in tmux. The Python sidecar owns installation, state, projects and
+OTLP telemetry; the native `PiPluginCore` adapter adds verified text workflows,
+tracked Agent messages, model/thinking controls, Fork, Exit and Resume, and
+workspace recovery. These capabilities are available to Mac and iOS Viewers
+through their Host.
+
+Automation and model controls require **pi 1.7.x** and bridge **0.2.0**. Older
+pi 0.80.3 retains lifecycle/telemetry monitoring, without workflow admission.
+Pi itself and Python 3 must already be installed; CtrlX does not install the
+Pi CLI or change its provider credentials.
 
 ## Architecture
 
 pi has a first-class **extension system** (TypeScript modules loaded via jiti
 from `~/.pi/agent/extensions/`) with a rich lifecycle event bus, so this plugin
-observes pi through an extension. Two pieces:
+observes pi through an extension. Three pieces:
 
 ```
  pi (Node)                           CtrlX (Mac app)
@@ -32,13 +39,19 @@ observes pi through an extension. Two pieces:
    *ingress socket*. It bakes in the socket path, plugin id, and OTLP endpoint
    at install time and passes through `TMUX_PANE` (routing) and the project dir.
 2. **`bin/sidecar`** — the long-lived Python process CtrlX spawns. It maps
-   the bridge's frames to CtrlX's `AgentState`.
+   the bridge's frames to CtrlX's `AgentState` and native workflow events.
+3. **`CtrlxPackage/Sources/PiPluginCore/`** — optional native capabilities around
+   `SidecarPluginCore`; the shared runtime still uses the plugin protocols.
+   Canonical assets in this folder are mirrored into
+   `CtrlxServerFeature/PluginBundles/plugins/pi/`. The resource parity test
+   prevents the shipped bridge from drifting from this source.
 
 Unlike opencode, **no synthetic lifecycle frames are needed**: pi fires real
 events at both ends of a session's life (`session_start` on launch and on
 `/new` / `/resume` / `/fork`; `session_shutdown` on quit — including Ctrl+C,
 Ctrl+D, SIGHUP, and SIGTERM), and brackets every prompt with
-`agent_start`/`agent_end`. That also means the sidecar needs no working/seen
+`agent_start`/`agent_settled` on pi 1.7. `agent_end` may precede queued work or
+retries and is not a completion boundary on that version. The sidecar needs no working/seen
 state machine — the mapping is a pure function of the incoming frame.
 
 ## Event mapping
@@ -47,14 +60,43 @@ state machine — the mapping is a pure function of the incoming frame.
 |---|---|
 | `session_start` (launch, `/new`, `/resume`, `/fork`, `/reload`) | `idle` (session appears / attention cleared) |
 | `agent_start` (user prompt submitted) | `working` |
-| `agent_end`, `stopReason: stop` | `doneWorking(summary)` + "Finished — <project>" notification |
-| `agent_end`, `stopReason: error` | `doneWorking(errorMessage)` + error notification |
-| `agent_end`, `stopReason: aborted` (Esc) | `doneWorking("Interrupted")` + notification |
+| assistant `message_start`, after the user entry is durable | exact native submission receipt + `working` |
+| `agent_settled`, successful final assistant | `doneWorking(summary)` + native Stop candidate |
+| `agent_settled`, error or aborted (Esc) | `doneWorking(errorMessage)` + native failure |
 | `session_shutdown`, `reason: quit` | `sessionEnded` (session removed) |
 | `session_shutdown`, other reasons | ignored — a `session_start` follows immediately |
 
-The `agent_end` summary is the last assistant message's visible text (trimmed to
-300 chars by the bridge).
+The bridge's wire event remains named `agent_end`. Its notification summary is
+trimmed to 300 characters; workflow evidence keeps the full answer and native
+user-entry ID. The Host's ordinary workflow notification policy applies.
+
+## Native automation
+
+- **Text workflows and Agent messages:** receipts use the persisted user entry
+  ID, exact input and absolute transcript path. Submission is emitted at the
+  first assistant start, because pi's user `message_end` precedes persistence.
+  At `agent_settled`, the extension appends `ctrlx.turn_end` to the native JSONL
+  session tree. Completion requires the correct session/branch, matching native
+  assistant text and successful stop reason, and the Host's Stop evidence.
+  Individual assistant messages cannot prematurely hand off queued work.
+- **Models:** discovery uses pi's structured `get_available_models` RPC in an
+  isolated, sessionless process with extensions disabled. Provider identity and
+  supported thinking levels are retained. Selection uses the native `/model`
+  command and verifies the actual TUI footer; a draft is never overwritten.
+- **Fork/recovery:** `ctrlx.launch` captures safe startup options in the session.
+  Native `--fork` / `--session` preserve the source executable, provider/model,
+  resource paths and configuration/session directories. Unknown or sensitive
+  startup flags and package/URL resource specifiers block inheritance instead of
+  being silently discarded or converted into local paths. Sessions
+  predating the new bridge need `/reload` before their options can be inherited.
+  Use `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` for custom roots so
+  the Host can locate them after pi rewrites its process title.
+  Ordinary Fork uses the verified source roots to find history while retaining
+  the target launch defaults; source-configuration Fork also inherits the source
+  executable and environment. An unresolvable CLI is rejected before Exit and
+  Resume can terminate the source; Node/Bun cannot stand in for the pi launcher.
+- **Skills:** Install also links the bundled CtrlX skills into pi's `skills/ctrlx`
+  directory. An unrelated existing path is preserved and reported as a conflict.
 
 ## Session lifecycle (start / exit)
 
@@ -111,15 +153,18 @@ never rides the ingress socket.
   at install, an empty endpoint is baked and telemetry stays off. Re-run
   **Install** after the fact (or after the receiver's port changes) to re-bake.
 
-## Install (development)
+## Install
 
 ```bash
-./scripts/dev-install.sh          # copy into ~/.ctrlx/plugins/pi/
-# restart CtrlX, then in Settings enable the plugin and click Install
-# (drops pi-bridge/ctrlx.ts into ~/.pi/agent/extensions/ctrlx.ts)
+# In CtrlX Settings → Agents → pi, click Install.
+# Then restart pi or use /reload in its terminal.
+# Default extension: ~/.pi/agent/extensions/ctrlx.ts
+# Default skills link: ~/.pi/agent/skills/ctrlx
 ```
 
-`ctrlx plugin list` should show `pi` (source `folder`). Start pi in a
+`ctrlx plugin list` shows `pi` (source `bundled`). A folder-dropped plugin cannot
+shadow the bundled Pi adapter. `scripts/dev-install.sh` remains useful with
+older Hosts that do not bundle pi. Start pi in a
 CtrlX-managed pane (`pi`) and drive a turn — the session appears in the
 sidebar, flips to working while the model streams, and to "needs attention"
 when the turn finishes.
@@ -157,7 +202,14 @@ panel works out of the box:
 ## Test
 
 ```bash
-python3 tests/test_sidecar.py     # 30 tests: mapping, lifecycle, install, projects, settings
+python3 plugins/pi/tests/test_sidecar.py
+python3 plugins/omp/tests/test_sidecar.py  # shared resident bridge harness
+./scripts/unit-tests.sh -- --filter 'PiWorkflowTranscriptTests|PiSessionsTests'
+
+# Native JSON/TUI/RPC acceptance uses an owned tmux socket, a temporary home,
+# and a local fixture model server. No personal provider credentials are used.
+CTRLX_PI_TEST_EXECUTABLE=/absolute/path/to/pi \
+  python3 plugins/pi/tests/test_native_bridge.py
 ```
 
 For a live smoke test of the bridge without CtrlX, load it explicitly and
@@ -189,12 +241,9 @@ plugins/pi/
 
 ## Known limitations / follow-ups
 
-- **Process detection**: pi runs as a Node script, so its `ps` comm is `node`,
-  not `pi` — the manifest's `process_names: ["pi"]` won't match a running pi at
-  CtrlX startup. In practice this doesn't matter for live sessions (the
-  bridge's `session_start`/`agent_start` frames stamp the pane), but a pi that
-  was already sitting idle when CtrlX launched stays undetected until its
-  next event. `rich_pane_detection` could close this once the host wires it.
+- Pi 1.7 sets its process title to `pi`; the Host detects that process and
+  resolves its CLI from the original shell environment. An unresolvable CLI or
+  unverified configuration blocks automation instead of invoking `node` as pi.
 - A **hard kill** of pi (`SIGKILL`/crash) skips its shutdown handlers, so no
   `session_shutdown` frame is sent and the session lingers in the sidebar until
   CtrlX next reconciles (graceful quit paths are covered).
@@ -203,11 +252,12 @@ plugins/pi/
 - No `awaitingPermission`/`awaitingReplies` forms — core pi has no interactive
   gating to surface. If a popular pi extension adds permission prompts with a
   stable event surface, the bridge could forward those too.
-- Event names confirmed against pi v0.80.3 (`@earendil-works/pi-coding-agent`).
-- Formal E2E-suite integration: the Swift `macStageSidecarFixture` path only
-  stages the bundled Swift `EchoPluginSidecar`, and a real-pi scenario would
-  depend on live model calls (nondeterministic in CI) — so this plugin is
-  covered by the standalone Python tests plus live verification instead. The
+- Workflow attachments, image-paste actions, provider logout and pi as an
+  Orbie/Orbiter chat engine are not advertised. Pi's native image paste inserts
+  file paths rather than Codex-style attachment chips. Extension-only custom
+  providers are not loaded by model metadata discovery.
+- Lifecycle compatibility is tested against pi 0.80.3; native JSON/TUI/RPC
+  acceptance uses pi 1.7.0 with a deterministic local provider. The
   host pipeline itself (ingress → `translate_event` → sidebar state /
   `sessionEnded`, and declared-namespace OTLP → meter) has E2E coverage via the
   echo fixture (`PluginSidecarIngressScenario`,

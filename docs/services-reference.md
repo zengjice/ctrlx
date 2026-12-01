@@ -1047,7 +1047,9 @@ configuration. No user dotfiles are modified.
 
 Mac Host and Viewer tab menus and the iOS **More** menu also offer **Log Out and
 Log In** for Codex and Claude Code. This uses the same verified Exit and Resume
-flow: after the old process exits, run `codex logout` or `claude auth logout`, then reopen the exact
+flow. The action is red and asks for confirmation before stopping the Agent or
+signing out; Cancel leaves it running. After the old process exits, run
+`codex logout` or `claude auth logout`, then reopen the exact
 conversation in that pane. The user completes the CLI's login flow manually;
 CtrlX does not run a login command or provide credentials. Logout and Resume use
 the same executable and scoped configuration environment. Logout failure prints
@@ -1555,10 +1557,22 @@ exposed to the Mac app, Viewer, and iOS clients.
   reported to local and remote clients with its title (or parent window title
   when available), before starting the installer. Close it on the Host and use
   **Check Again** to restore installation availability.
-- Gives the detached installer a private `TMPDIR` and follows the DMG file's
+- Gives the detached installer a private, shell-local `TMPDIR` and follows the DMG file's
   actual growth against the HTTPS `Content-Length` so the foreground update
   window and About settings show determinate download progress. If either
   size cannot be determined, they fall back to an indeterminate indicator.
+  That variable is not exported: installer child processes, including the
+  relaunched App, use the normal system temporary directory. A separate launcher
+  waits for the signed installer and removes its empty outer directory even
+  after the old App exits. The installer's own EXIT cleanup and exit status
+  remain intact; nonempty directories are preserved, including on cancellation.
+- Before identity migration, CEF or SwiftUI startup, the Mac entry point repairs
+  inherited `TMPDIR` values containing a `ctrlx-app-update-<UUID>` component using
+  `confstr(_CS_DARWIN_USER_TEMP_DIR)`. Intentional temporary directories, including
+  E2E overrides, are preserved. New tmux panes inherit the repaired App setting;
+  already running shells and Agents retain their original process environments.
+  An absent or empty `TMPDIR` is also initialized to the system location so new
+  panes override a reused tmux server's stale temporary environment.
 - Viewers with the separate `supportsCtrlXAppUpdateCheck` capability can ask the
   Host to refresh the feed on demand, then request the exact resulting
   version/build. Both check and install requests use the bounded file-request

@@ -172,6 +172,14 @@ extension Target.Dependency {
         "CodexPluginCore"
     }
 
+    static var antigravityPluginCore: Self {
+        "AntigravityPluginCore"
+    }
+
+    static var piPluginCore: Self {
+        "PiPluginCore"
+    }
+
     static var ctrlxCommon: Self {
         "CtrlxCommon"
     }
@@ -373,6 +381,11 @@ var targets: [Target] = [
             .dependenciesMacros,
         ]
     ),
+    .target(name: "AntigravityPluginCore", dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]),
+    .target(
+        name: "PiPluginCore",
+        dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
+    ),
     // End-to-end encryption module using CryptoKit (Apple) / Swift Crypto (Linux)
     .target(
         name: "CtrlxEncryption",
@@ -402,6 +415,8 @@ var targets: [Target] = [
             .ctrlxPluginProtocol,
             .claudeCodePluginCore,
             .codexPluginCore,
+            .piPluginCore,
+            .antigravityPluginCore,
             .vapor,
             .dependencies,
             .dependenciesMacros,
@@ -467,6 +482,7 @@ var targets: [Target] = [
         name: "CtrlxE2E",
         dependencies: [
             .ctrlxE2ELib,
+            .ctrlxServerFeature,
         ] + macOnlyTargetDependencies(for: "CtrlxE2E")
     ),
     // CLI for controlling CtrlX from the command line (API + editor).
@@ -559,6 +575,11 @@ var targets: [Target] = [
             .dependenciesTestSupport,
         ]
     ),
+    .testTarget(name: "AntigravityPluginCoreTests", dependencies: [.antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
+    .testTarget(
+        name: "PiPluginCoreTests",
+        dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]
+    ),
     .testTarget(
         name: "CtrlxEmojiTests",
         dependencies: [
@@ -597,6 +618,8 @@ var targets: [Target] = [
         name: "CtrlxServerFeatureTests",
         dependencies: [
             "CtrlxServerFeature",
+            .piPluginCore,
+            .antigravityPluginCore,
             .dependenciesTestSupport,
             .clocks,
             .concurrencyExtras,
@@ -616,6 +639,7 @@ var targets: [Target] = [
         dependencies: [
             .ctrlxNetworking,
             .ctrlxE2ELib,
+            "CtrlxE2E",
         ]
     ),
 ]

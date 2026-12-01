@@ -475,11 +475,13 @@
                     try signedInstaller(manifest(version: "3.0.99", build: "32"), using: privateKey)
                 },
                 installationPreflight: { blocker },
-                launchInstaller: { _, logURL, _ in
+                launchInstaller: { _, logURL, downloadRoot in
                     try "Error: CtrlX did not finish its cleanup; existing app was not replaced\n".write(to: logURL, atomically: true, encoding: .utf8)
                     if dialogOpened {
                         blocker = "Close the New Agent dialog on the Host Mac."
                     }
+                    // The exited installer owns cleanup, including in this test double.
+                    try FileManager.default.removeItem(at: downloadRoot)
                     return Int32.max
                 },
                 loadDownloadSize: { _ in nil },

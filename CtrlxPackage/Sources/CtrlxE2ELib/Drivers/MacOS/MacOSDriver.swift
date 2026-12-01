@@ -74,7 +74,7 @@ public actor MacOSDriver {
         // creates (e.g. via "New Terminal" → TmuxService) resolve `$TMPDIR/<script>`
         // to where `injectScript` copies — otherwise scripts run in app-created
         // panes are "not found" (the app inherits a different sandbox temp dir).
-        configuration.environment = ["LOG_LEVEL": "debug", "TMPDIR": NSTemporaryDirectory()]
+        configuration.environment = ["LOG_LEVEL": "debug", "TMPDIR": E2ETemporaryDirectory.path]
 
         let runningApp = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         appPID = runningApp.processIdentifier

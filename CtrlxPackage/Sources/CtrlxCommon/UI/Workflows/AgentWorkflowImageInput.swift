@@ -7,9 +7,6 @@ import UniformTypeIdentifiers
 #else
     import UIKit
 #endif
-#if os(iOS)
-    import PhotosUI
-#endif
 
 @MainActor
 struct AgentWorkflowImageInput: View {
@@ -34,10 +31,6 @@ struct AgentWorkflowImageInput: View {
     @State private var error: String?
     @State private var showingFiles = false
     @State private var showingPhotoLibrary = false
-    #if os(iOS)
-        @State private var showingSystemPhotoPicker = false
-        @State private var photos: [PhotosPickerItem] = []
-    #endif
 
     private struct Import {
         let id = UUID()
@@ -49,7 +42,7 @@ struct AgentWorkflowImageInput: View {
             AgentWorkflowTaskInput(
                 title: title, text: $text, ids: ids, attachments: attachments,
                 add: { showingFiles = true }, photos: { showingPhotoLibrary = true },
-                systemPhotoPicker: systemPhotoAction, canAddPhotos: remainingPhotoSlots > 0,
+                canAddPhotos: remainingPhotoSlots > 0,
                 receive: receive, remove: { id in ids.removeAll { $0 == id } },
                 progress: request == nil ? nil : (name, progress), error: error,
                 thumbnails: thumbnails
@@ -86,14 +79,6 @@ struct AgentWorkflowImageInput: View {
             case let .failure(failure): error = failure.localizedDescription
             }
         }
-        #if os(iOS)
-        .photosPicker(isPresented: $showingSystemPhotoPicker, selection: $photos, maxSelectionCount: max(1, remainingPhotoSlots), matching: .images)
-        .onChange(of: photos) {
-            guard !photos.isEmpty else { return }
-            receive(photos.map(AgentWorkflowImageSource.photo))
-            photos = []
-        }
-        #endif
         .onChange(of: importing) {
             if !importing {
                 request = nil
@@ -108,14 +93,6 @@ struct AgentWorkflowImageInput: View {
 
     private var remainingPhotoSlots: Int {
         max(0, AgentWorkflowWire.maximumAttachments - max(ids.count, totalImageCount ?? ids.count) - pendingCount - queuedSources.count)
-    }
-
-    private var systemPhotoAction: (() -> Void)? {
-        #if os(iOS)
-            { showingSystemPhotoPicker = true }
-        #else
-            nil
-        #endif
     }
 
     private func receive(_ sources: [AgentWorkflowImageSource]) {

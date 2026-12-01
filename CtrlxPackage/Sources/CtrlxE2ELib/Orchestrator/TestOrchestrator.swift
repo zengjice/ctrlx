@@ -119,7 +119,7 @@ public actor TestOrchestrator {
         iosAppPath: String? = nil,
         macOSAppPath: String,
         simulatorName: String = "iPhone 16",
-        screenshotsDir: String = NSTemporaryDirectory() + "e2e-screenshots",
+        screenshotsDir: String = E2ETemporaryDirectory.path + "e2e-screenshots",
         baselinesDir: String = "E2ETests",
         tmuxSocket: String? = nil,
         e2eRunnerPath: String? = nil,
@@ -141,7 +141,7 @@ public actor TestOrchestrator {
             : nil
         self.reporter = reporter
         self.ctrlxStateRootBase = ctrlxStateRootBase
-            ?? (NSTemporaryDirectory() + "ctrlx-e2e-ctrlx")
+            ?? (E2ETemporaryDirectory.path + "ctrlx-e2e-ctrlx")
     }
 
     // MARK: - Run Scenarios
@@ -169,7 +169,7 @@ public actor TestOrchestrator {
         injectedScriptPaths.removeAll()
 
         // Pre-populate context with orchestrator configuration
-        context.set("tmuxSocket", value: tmuxSocket ?? NSTemporaryDirectory() + "ctrlx-e2e.sock")
+        context.set("tmuxSocket", value: tmuxSocket ?? E2ETemporaryDirectory.path + "ctrlx-e2e.sock")
         context.set("notificationLogPath", value: notificationLogPath(for: 0))
         // Instance 1's notification log. Two-Mac scenarios assert that a
         // connected Mac *viewer* materialized a host-pushed agent notification
@@ -311,7 +311,7 @@ public actor TestOrchestrator {
     /// Run multiple scenarios, cleaning up after each one
     public func runAll(_ scenarios: [TestScenario]) async -> [ScenarioResult] {
         // Reset the shared ctrlx state-root base once before the suite runs.
-        // `<base>` defaults to a stable `NSTemporaryDirectory()` path reused across
+        // `<base>` defaults to a stable `E2ETemporaryDirectory.path` path reused across
         // runs, so without this a prior run's leftover installed plugin (e.g.
         // `ziptest-sidecar` from `AgentsInstallZipAutoSelectScenario`) would leak a
         // phantom agent into the *next* run's first plugin scenario. Per-scenario
@@ -1038,7 +1038,7 @@ public actor TestOrchestrator {
             // being set to non-zero values which would change pane targets).
             // Set DISABLE_AUTO_UPDATE to suppress oh-my-zsh update prompts that block the shell.
             // Pin TMPDIR to the runner's temp dir so `injectScript` (which copies to
-            // NSTemporaryDirectory()) and the pane's `$TMPDIR/<script>` references resolve to the
+            // E2ETemporaryDirectory.path) and the pane's `$TMPDIR/<script>` references resolve to the
             // SAME directory. We used to rely on the tmux server inheriting the runner's TMPDIR, but
             // that breaks when the runner and the tmux server have different temp dirs (e.g. under a
             // sandbox), leaving injected scripts unfindable.
@@ -1048,7 +1048,7 @@ public actor TestOrchestrator {
             let zdotDir = try ensureZDotDirShim()
             _ = try await runner.runOrThrow(
                 "tmux",
-                arguments: ["-f", "/dev/null", "-S", socket, "new-session", "-d", "-s", resolvedName, "-x", "\(width)", "-y", "\(height)", "-c", NSHomeDirectory(), "-e", "DISABLE_AUTO_UPDATE=true", "-e", "DISABLE_UPDATE_PROMPT=true", "-e", "TMPDIR=\(NSTemporaryDirectory())", "-e", "ZDOTDIR=\(zdotDir)"]
+                arguments: ["-f", "/dev/null", "-S", socket, "new-session", "-d", "-s", resolvedName, "-x", "\(width)", "-y", "\(height)", "-c", NSHomeDirectory(), "-e", "DISABLE_AUTO_UPDATE=true", "-e", "DISABLE_UPDATE_PROMPT=true", "-e", "TMPDIR=\(E2ETemporaryDirectory.path)", "-e", "ZDOTDIR=\(zdotDir)"]
             )
 
         case let .tmuxStorePaneDimensions(target, widthKey, heightKey):
@@ -1261,11 +1261,9 @@ public actor TestOrchestrator {
 
         // Scripts
         case let .injectScript(name):
-            // NOTE: The script is copied to NSTemporaryDirectory() and later executed inside
-            // tmux via `$TMPDIR/<name>`. This works because the tmux server inherits the test
-            // runner's environment, so `$TMPDIR` resolves to the same directory. If the tmux
-            // server were started independently (different env), this assumption would break.
-            let destPath = NSTemporaryDirectory() + name
+            // App launches and tmuxCreateSession explicitly use this same root for TMPDIR,
+            // including when an existing tmux server inherited a different environment.
+            let destPath = E2ETemporaryDirectory.path + name
             guard
                 let sourceURL = Bundle.module.url(
                     forResource: name,
@@ -1602,7 +1600,7 @@ public actor TestOrchestrator {
     /// local sessions (important for Mac-to-Mac pairing tests where the viewer
     /// must only see the host's sessions via the relay, not locally).
     private func tmuxSocketPath(for instance: Int) -> String {
-        let base = tmuxSocket ?? NSTemporaryDirectory() + "ctrlx-e2e.sock"
+        let base = tmuxSocket ?? E2ETemporaryDirectory.path + "ctrlx-e2e.sock"
         return instance == 0 ? base : "\(base)-\(instance)"
     }
 
@@ -1619,7 +1617,7 @@ public actor TestOrchestrator {
     /// pinned to the runner's, see `MacOSDriver.launchApp`) and across runs,
     /// so zsh reuses the `.zcompdump-*` completion cache written here.
     private var zdotDirShimPath: String {
-        NSTemporaryDirectory() + "ctrlx-e2e-zdotdir"
+        E2ETemporaryDirectory.path + "ctrlx-e2e-zdotdir"
     }
 
     /// Create (or refresh) the ZDOTDIR shim and return its path. Idempotent:
@@ -1706,7 +1704,7 @@ public actor TestOrchestrator {
     /// The macOS app writes terminal notifications here during E2E tests
     /// so scenarios can verify notification delivery via `readFile`.
     private func notificationLogPath(for instance: Int) -> String {
-        let base = NSTemporaryDirectory() + "ctrlx-e2e-notifications.log"
+        let base = E2ETemporaryDirectory.path + "ctrlx-e2e-notifications.log"
         return instance == 0 ? base : "\(base)-\(instance)"
     }
 
@@ -1714,7 +1712,7 @@ public actor TestOrchestrator {
     /// The macOS app writes push notification sends here during E2E tests
     /// so scenarios can verify push delivery or suppression via `readFile`.
     private func pushLogPath(for instance: Int) -> String {
-        let base = NSTemporaryDirectory() + "ctrlx-e2e-push.log"
+        let base = E2ETemporaryDirectory.path + "ctrlx-e2e-push.log"
         return instance == 0 ? base : "\(base)-\(instance)"
     }
 
@@ -1722,20 +1720,20 @@ public actor TestOrchestrator {
     /// Each app instance writes clipboard contents here instead of using NSPasteboard,
     /// isolating clipboards between instances on the same machine.
     func clipboardFilePath(for instance: Int) -> String {
-        NSTemporaryDirectory() + "ctrlx-e2e-clipboard-\(instance).txt"
+        E2ETemporaryDirectory.path + "ctrlx-e2e-clipboard-\(instance).txt"
     }
 
     /// Sentinel file toggling the Git tab's mock between clean and dirty
     /// (issue #573). The `setGitMockChanges(_:)` step writes "1"/"0" here; the
     /// app's `E2EGitProvider` reads it.
     func gitChangesFilePath(for instance: Int) -> String {
-        NSTemporaryDirectory() + "ctrlx-e2e-git-changes-\(instance).txt"
+        E2ETemporaryDirectory.path + "ctrlx-e2e-git-changes-\(instance).txt"
     }
 
     /// Return the path scenarios should read to verify the fake editor was
     /// invoked with a given file. Each "Open in Editor" appends a line.
     public static func fakeEditorLogPath(for instance: Int = 0) -> String {
-        NSTemporaryDirectory() + "ctrlx-e2e-fake-editor-\(instance).log"
+        E2ETemporaryDirectory.path + "ctrlx-e2e-fake-editor-\(instance).log"
     }
 
     private func fakeEditorLogPath(for instance: Int) -> String {
@@ -1747,7 +1745,7 @@ public actor TestOrchestrator {
     /// `NSWorkspace.shared.open` so scenarios can verify
     /// `.alwaysInDefaultBrowser` clicks without launching the real browser.
     func defaultBrowserLogPath(for instance: Int) -> String {
-        NSTemporaryDirectory() + "ctrlx-e2e-default-browser-\(instance).log"
+        E2ETemporaryDirectory.path + "ctrlx-e2e-default-browser-\(instance).log"
     }
 
     /// Return the browser downloads directory for the given instance number.
@@ -1756,7 +1754,7 @@ public actor TestOrchestrator {
     /// unattended runner. The app wipes it on launch so collision-naming
     /// assertions start clean.
     func downloadsDirPath(for instance: Int) -> String {
-        NSTemporaryDirectory() + "ctrlx-e2e-downloads-\(instance)"
+        E2ETemporaryDirectory.path + "ctrlx-e2e-downloads-\(instance)"
     }
 
     // MARK: - Script Cleanup

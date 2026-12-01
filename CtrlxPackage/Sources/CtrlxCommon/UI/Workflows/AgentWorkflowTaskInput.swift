@@ -10,7 +10,6 @@ struct AgentWorkflowTaskInput: View {
     let attachments: [UUID: AgentWorkflowAttachment]
     let add: () -> Void
     let photos: () -> Void
-    let systemPhotoPicker: (() -> Void)?
     let canAddPhotos: Bool
     let receive: ([AgentWorkflowImageSource]) -> Void
     let remove: (UUID) -> Void
@@ -31,9 +30,6 @@ struct AgentWorkflowTaskInput: View {
             HStack(spacing: 16) {
                 Menu {
                     Button("Photo Library…", action: photos).disabled(!canAddPhotos)
-                    if let systemPhotoPicker {
-                        Button("System Photo Picker…", action: systemPhotoPicker).disabled(!canAddPhotos)
-                    }
                     Button("Choose image files…", action: add)
                 } label: { Label("Add images", symbol: .photoBadgePlus) }
                 #if os(macOS)

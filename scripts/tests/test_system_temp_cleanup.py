@@ -159,6 +159,48 @@ class SystemTempCleanupTests(unittest.TestCase):
         self.assertTrue(all(path.exists() for path in keep))
         self.assertTrue(derived.exists())
 
+    def test_only_old_empty_inactive_updater_roots_are_removed(self):
+        roots = [self.root / "T" / f"ctrlx-app-update-00000000-0000-0000-0000-{i:012d}" for i in range(5)]
+        for path in roots:
+            path.mkdir()
+            os.utime(path, (1, 1))
+        payload = roots[1] / "build-evidence.log"
+        payload.write_text("keep this investigation")
+        os.utime(roots[1], (1, 1))
+        os.utime(roots[2], (self.now, self.now))
+        unknown = self.root / "T/ctrlx-app-update-tests-fixture"
+        unknown.mkdir()
+        self.activity = ([str(roots[3]) + "/inherited", str(roots[4])], [])
+        self.assertIn("Would remove", self.run_cleanup())
+        self.assertTrue(roots[0].exists())
+        self.run_cleanup(apply=True)
+        self.assertFalse(roots[0].exists())
+        self.assertTrue(all(path.exists() for path in [*roots[1:], unknown, payload]))
+
+    def test_updater_cleanup_does_not_recursively_delete_a_new_payload(self):
+        path = self.root / "T/ctrlx-app-update-00000000-0000-0000-0000-000000000000"
+        path.mkdir()
+        os.utime(path, (1, 1))
+        original = Path.rmdir
+
+        def became_busy(directory):
+            (directory / "new.log").write_text("keep")
+            original(directory)
+
+        with mock.patch.object(Path, "rmdir", became_busy), contextlib.redirect_stderr(io.StringIO()):
+            self.run_cleanup(apply=True)
+        self.assertTrue((path / "new.log").exists())
+
+    def test_other_process_tmpdir_is_an_activity_reference_without_exposing_its_environment(self):
+        base = "/private/var/folders/aa/user/T"
+        opened = subprocess.CompletedProcess([], 0, "p123\nn/another/file\n", "")
+        with mock.patch.object(storage.subprocess, "check_output", side_effect=[
+            "123 worker\n", f"123 worker TMPDIR=/var/folders/aa/user/T/update/private TOKEN=secret\n",
+        ]), mock.patch.object(storage.subprocess, "run", return_value=opened):
+            activity = storage.system_temp_activity()
+        self.assertTrue(storage.temp_path_in_use(Path(base) / "update", activity))
+        self.assertNotIn("TOKEN=secret", repr(activity))
+
     def test_legacy_open_product_protects_all_compilation_caches(self):
         _, caches, keep = self.legacy_cache()
         self.activity = ([str(keep[0])], [])

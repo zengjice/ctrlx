@@ -38,10 +38,28 @@ sidecar passes this counter through; the Host scopes it to the kernel-observed
 sender, rejects replay/downgrade, and permits a newer native start to resume a
 retired conversation. It is event-order evidence, not another Agent identifier.
 OpenCode's synthetic pane-only launch is followed by a real root binding;
-child events and delayed completions must not rebind it. The bundled pi 0.1.1,
+child events and delayed completions must not rebind it. The bundled pi 0.2.0,
 omp 0.1.2 and OpenCode 0.2.3 bridges implement this contract. Existing running
 extensions need the updated bridge loaded (restart/reload); updating only the
 Host does not add a sequence to an already-loaded old bridge.
+
+Pi is bundled as a sidecar with a native `PiPluginCore` adapter for optional
+workflow, model, Fork and recovery protocols. The adapter preserves the sidecar
+wire contract; declaring `runtime: sidecar` alone does not grant those native
+capabilities. Pi automation requires 1.7.x and its durable `agent_settled` bridge.
+See [pi integration](../../plugins/pi/README.md) for admission, installation and
+native acceptance tests.
+
+Antigravity CLI is bundled with a native adapter for text workflows, model
+controls and Resume. Its hooks use `agy`’s camelCase payload and native explicit
+user `step_index`; `PreInvocation` is a model-call event, not a new user turn.
+Final answers require the real Stop, including `fullyIdle`, and the matching
+native transcript. Its native adapter implements optional `PluginDeferredIngress`
+so final-state verification does not hold the ingress FIFO. Deferred events keep
+the original kernel peer; neither sidecar JSON nor a fresh unrelated process can
+supply that evidence. Successful and failed Stops require an idle native summary
+and matching final native evidence after all Stop-hook decisions. See [Antigravity integration](../../plugins/antigravity/README.md)
+for installation, tested versions and capability boundaries.
 
 ## 1. Manifest Schema
 

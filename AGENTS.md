@@ -240,8 +240,9 @@ preview by default; inspect that output before adding `--yes`.
   or ongoing simulator environment. Failed/unmarked copies remain; never bulk-adopt
   them. See [artifact retention](RELEASE.md#verification-copies-and-local-install-backups).
 - `python3 scripts/clean-build.py system-temp` is a separate, current-user macOS
-  scope shared across worktrees. It selects only recognized signing clones and
-  legacy E2E compilation caches; it is never invoked by packaging or `idle`.
+  scope shared across worktrees. It selects only recognized signing clones,
+  legacy E2E compilation caches and old empty inactive updater directories;
+  it never recursively deletes updater payloads and is not invoked by packaging or `idle`.
   Stop E2E builds/tests before applying it. See [scope, retention and exclusions](RELEASE.md#macos-user-temporary-caches).
 
 E2E builds default to `.build-local/DerivedData/E2E`; worktree `idle` covers its

@@ -28,9 +28,10 @@ Run requirements: Python 3.9+. No third-party packages.
 """
 import json
 import os
+import re
 import sys
 
-PLUGIN_VERSION = "0.1.1"
+PLUGIN_VERSION = "0.2.0"
 
 # Marker the bridge file carries; install_status greps for it to tell an
 # installed CtrlX bridge from any other extension the user may have.
@@ -118,6 +119,7 @@ SETTINGS = {}
 # POST telemetry to it (issue #617). Empty when the receiver failed to bind: the
 # install then bakes an empty endpoint and telemetry stays off.
 OTLP_ENDPOINT = ""
+MARKETPLACE_SOURCE = ""
 
 
 # ---------------------------------------------------------------------------
@@ -129,8 +131,7 @@ OTLP_ENDPOINT = ""
 # "quit" today, plus any signal-driven reason a future pi might name differently
 # (SIGHUP → "hangup", say) — is treated as terminal. Inverting the test this way
 # keeps the finite, well-known set on the safe side: a renamed quit path clears
-# the row instead of stranding it (there's no process-scan fallback to reconcile
-# a missed teardown — pi's `comm` is `node`, so process_names never matches).
+# the row instead of stranding it until the next Host process reconciliation).
 _REPLACEMENT_SHUTDOWN_REASONS = frozenset({"new", "resume", "fork", "reload"})
 
 
@@ -180,7 +181,7 @@ def handle_translate_event(req_id, params):
         # mapping and makes the sidebar row appear before the first turn.
         state = state_idle()
 
-    elif etype == "agent_start":
+    elif etype in ("agent_start", "submitted"):
         state = state_working()
 
     elif etype == "agent_end":
@@ -208,7 +209,7 @@ def handle_translate_event(req_id, params):
     # Decodable requires the key (the memberwise default is not used at decode).
     # Omitting it makes the host's `decode(PluginEvent.self)` throw and silently
     # drop the whole event, so the session state never updates. Always send it.
-    respond(req_id, {
+    result = {
         "pluginID": plugin_id,
         "sessionID": session_id,
         "sourceSequence": sequence,
@@ -218,7 +219,19 @@ def handle_translate_event(req_id, params):
         "appActions": app_actions,
         "tmuxPane": tmux_pane,
         "projectPath": project_path,
-    })
+    }
+    turn = payload.get("nativeTurnID")
+    transcript = payload.get("transcriptPath")
+    bridge = context.get("CTRLX_INGRESS_ACK") == "1" and context.get("CTRLX_WORKFLOW_VERSION") == "1"
+    if bridge:
+        result["workflowBridgeVersion"] = 1
+    if bridge and isinstance(turn, str) and turn and isinstance(transcript, str) and transcript.startswith("/"):
+        if etype == "submitted" and isinstance(payload.get("input"), str):
+            result["workflow"] = {"kind": "submitted", "nativeTurnID": turn, "transcriptPath": transcript, "text": payload["input"]}
+        elif etype == "agent_end" and isinstance(payload.get("answer"), str):
+            kind = "failed" if payload.get("stopReason") in ("error", "aborted") else "stopCandidate"
+            result["workflow"] = {"kind": kind, "nativeTurnID": turn, "transcriptPath": transcript, "text": payload["answer"], "hasPendingWork": False}
+    respond(req_id, result)
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +254,12 @@ def _bridge_dest(config_root=None):
     return os.path.join(_pi_agent_dir(), "extensions", "ctrlx.ts")
 
 
+def _skills_location(config_root=None):
+    source = os.path.join(MARKETPLACE_SOURCE, "ctrlx", "skills") if MARKETPLACE_SOURCE else ""
+    root = os.path.join(os.path.expanduser(config_root), ".pi") if config_root else _pi_agent_dir()
+    return source, os.path.join(root, "skills", "ctrlx")
+
+
 def handle_install(req_id, params):
     sock = os.environ.get("CTRLX_INGRESS_SOCK", "")
     plugin_id = os.environ.get("CTRLX_PLUGIN_ID", "pi")
@@ -248,6 +267,9 @@ def handle_install(req_id, params):
     template = os.path.join(plugin_root, "pi-bridge", "ctrlx.ts")
     dest = _bridge_dest((params or {}).get("configRoot"))
     try:
+        source, skills = _skills_location((params or {}).get("configRoot"))
+        if os.path.isdir(source) and os.path.lexists(skills) and not (os.path.islink(skills) and os.path.realpath(skills) == os.path.realpath(source)):
+            raise ValueError("The pi skills/ctrlx path already exists and is not managed by this installation.")
         with open(template, "r", encoding="utf-8") as f:
             content = f.read()
         # Substitute each placeholder as a JSON string literal so a value holding
@@ -265,6 +287,9 @@ def handle_install(req_id, params):
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(content)
         os.replace(tmp, dest)
+        if os.path.isdir(source) and not os.path.lexists(skills):
+            os.makedirs(os.path.dirname(skills), exist_ok=True)
+            os.symlink(source, skills, target_is_directory=True)
         respond(req_id, {"installed": {"message": "pi bridge installed at %s" % dest}})
     except Exception as exc:
         fail(req_id, "install_error", str(exc))
@@ -276,7 +301,17 @@ def handle_uninstall(req_id, params):
     except FileNotFoundError:
         pass
     except Exception as exc:
-        sys.stderr.write("uninstall error: %s\n" % exc)
+        fail(req_id, "uninstall_error", str(exc))
+        return
+    try:
+        source, skills = _skills_location((params or {}).get("configRoot"))
+        if source and os.path.islink(skills) and os.path.realpath(skills) == os.path.realpath(source):
+            os.remove(skills)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        fail(req_id, "uninstall_error", str(exc))
+        return
     respond(req_id, {})
 
 
@@ -284,11 +319,13 @@ def handle_install_status(req_id, params):
     dest = _bridge_dest((params or {}).get("configRoot"))
     try:
         with open(dest, "r", encoding="utf-8") as f:
-            installed = BRIDGE_MARKER in f.read()
+            content = f.read()
+            installed = BRIDGE_MARKER in content
     except OSError:
         installed = False
     if installed:
-        respond(req_id, {"installed": {"version": PLUGIN_VERSION}})
+        version = re.search(r'const BRIDGE_VERSION = "([0-9.]+)"', content)
+        respond(req_id, {"installed": {"version": version.group(1) if version else "0.1.1"}})
     else:
         respond(req_id, {"notInstalled": {}})
 
@@ -408,9 +445,10 @@ def _store_settings(value):
 
 
 def handle_initialize(req_id, params):
-    global OTLP_ENDPOINT
+    global OTLP_ENDPOINT, MARKETPLACE_SOURCE
     _store_settings((params or {}).get("settings"))
     OTLP_ENDPOINT = (params or {}).get("otlpReceiverEndpoint") or ""
+    MARKETPLACE_SOURCE = (params or {}).get("marketplaceSource") or ""
     log("info", "pi sidecar initialized (app %s)" % (params or {}).get("appVersion", "?"))
     respond(req_id, {})
     _emit_projects()  # seed the sidebar before the first refresh tick

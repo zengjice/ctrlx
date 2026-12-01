@@ -10,6 +10,40 @@
     @Suite("Tmux terminal environment")
     @MainActor
     struct TmuxTerminalEnvironmentTests {
+        @Test("A new window uses the App TMPDIR even when the existing server still has an updater directory")
+        func overridesStaleServerTemporaryDirectory() async throws {
+            let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())
+            let suffix = UUID().uuidString.lowercased()
+            let socketPath = "/tmp/ctrlx-temp-\(suffix.prefix(8)).sock"
+            let sessionName = "ctrlx-temp-\(suffix)"
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("tmux-temp-\(suffix)")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer {
+                killTmuxServer(tmuxPath: tmuxPath, socketPath: socketPath)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let output = root.appendingPathComponent("pane-temp")
+            let stale = root.appendingPathComponent("ctrlx-app-update-\(UUID())").path
+            let expected = try #require(ProcessInfo.processInfo.environment["TMPDIR"])
+            let runner = ProcessRunner.liveValue
+            let quotedOutput = "'" + output.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            try await withDependencies {
+                $0[ProcessRunner.self] = runner
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                let started = try await runner.run(tmuxPath, ["-S", socketPath, "new-session", "-d", "-s", sessionName], ["TMPDIR": stale], 5)
+                try #require(started.isSuccess)
+                let service = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
+                _ = try await service.newWindow(sessionName: sessionName, runCommand: "printf '%s' \"$TMPDIR\" > \(quotedOutput); exec /bin/sleep 30")
+                for _ in 0..<100 where !FileManager.default.fileExists(atPath: output.path) {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(try String(contentsOf: output, encoding: .utf8) == expected)
+                let global = try await runner.run(tmuxPath, ["-S", socketPath, "show-environment", "-g", "TMPDIR"], nil, 5)
+                #expect(global.stdoutString.trimmingCharacters(in: .newlines) == "TMPDIR=\(stale)")
+            }
+        }
+
         @Test("A new session does not inherit NO_COLOR from the app")
         func clearsInheritedNoColor() async throws {
             let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())

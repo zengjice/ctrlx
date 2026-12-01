@@ -33,7 +33,7 @@ public struct AgentForkConfiguration: Identifiable {
             let leftRank = $0.paneId == focusedPaneID ? 0 : ($0.isActive ? 1 : 2)
             let rightRank = $1.paneId == focusedPaneID ? 0 : ($1.isActive ? 1 : 2)
             return leftRank == rightRank ? $0.paneIndex < $1.paneIndex : leftRank < rightRank
-        }.compactMap(AgentForkSource.init(pane:))
+        }.compactMap(AgentForkSource.init(pane:)).filter(\.supportsFork)
     }
 
     func worktreeRequest(

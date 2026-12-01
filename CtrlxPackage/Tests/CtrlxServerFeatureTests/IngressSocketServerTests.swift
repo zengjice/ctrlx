@@ -37,6 +37,64 @@
         }
     }
 
+    private actor DeferredEchoCore: PluginCore, PluginDeferredIngress {
+        private let base = EchoPluginCore()
+        private var pending: (IngressFrame, @Sendable (PluginEvent) async -> Void)?
+        func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) -> Bool {
+            guard frame.context["DEFER"] == "1" else { return false }
+            pending = (frame, emit)
+            return true
+        }
+
+        func finish() async {
+            guard let (frame, emit) = pending else { return }
+            pending = nil
+            if let event = await base.handleIngress(frame) {
+                await emit(event)
+            }
+        }
+
+        func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
+            try await base.initialize(env, host: host)
+        }
+
+        func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+            await base.handleIngress(frame)
+        }
+
+        func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
+            await base.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+        }
+
+        func refreshProjects() async {
+            await base.refreshProjects()
+        }
+
+        func commandForLaunch(projectPath: String) async -> LaunchCommand? {
+            await base.commandForLaunch(projectPath: projectPath)
+        }
+
+        func install(configRoot: String?) async throws -> InstallResult {
+            try await base.install(configRoot: configRoot)
+        }
+
+        func uninstall(configRoot: String?) async throws {
+            try await base.uninstall(configRoot: configRoot)
+        }
+
+        func installStatus(configRoot: String?) async -> PluginInstallStatus {
+            await base.installStatus(configRoot: configRoot)
+        }
+
+        func applySettings(_ data: Data) async -> SettingsResult {
+            await base.applySettings(data)
+        }
+
+        func shutdown() async {
+            await base.shutdown()
+        }
+    }
+
     @Suite("IngressSocketServer")
     struct IngressSocketServerTests {
         // MARK: - Helpers
@@ -161,6 +219,55 @@
                 #expect(peer.processes.first?.processID == getpid())
                 #expect(peer.processes.first?.userID == getuid())
                 #expect(await waitForEvents(collector, atLeast: 1).count == 1)
+                await server.stop()
+            }
+        }
+
+        @Test("deferred completion preserves the kernel peer without holding the ingress barrier")
+        func deferredCompletionKeepsItsOriginalPeerAndLetsOtherFramesThrough() async throws {
+            let captured = Mutex<PluginIngressPeer?>(nil)
+            let delivered = Mutex<PluginIngressPeer?>(nil)
+            try await withDependencies {
+                $0[PluginIngressPeerClient.self].capture = { fd in
+                    let peer = PluginIngressPeerClient.liveValue.capture(fd)
+                    captured.withLock {
+                        if $0 == nil {
+                            $0 = peer
+                        }
+                    }
+                    return peer
+                }
+            } operation: {
+                let collector = EventCollector()
+                let core = DeferredEchoCore()
+                let dispatcher = PluginEventDispatcher(onState: { plugin, session, state, pane, project, _ in
+                    await collector.record(.init(pluginID: plugin, sessionID: session, state: state, tmuxPane: pane, projectPath: project))
+                }, withCurrentEvent: { event, peer, operation in
+                    if event.sessionID == "deferred" {
+                        delivered.withLock { $0 = peer }
+                    }
+                    await operation()
+                    return true
+                })
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                defer { Task { await server.stop() } }
+                let first = try #require(connectClient(to: await pathOf(server), deadline: Date().addingTimeInterval(5)))
+                try #require(writeAll(first, echoFrameData(directive: .init(sessionID: "deferred", state: .doneWorking(summary: "Final")), context: ["DEFER": "1", "CTRLX_INGRESS_ACK": "1"])))
+                try await awaitIngressAcknowledgement(first)
+                close(first)
+                try await server.waitForPendingFrames()
+                #expect(await collector.events.isEmpty)
+                let second = try #require(connectClient(to: await pathOf(server), deadline: Date().addingTimeInterval(5)))
+                defer { close(second) }
+                try #require(writeAll(second, echoFrameData(directive: .init(sessionID: "normal", state: .working), context: ["CTRLX_INGRESS_ACK": "1"])))
+                try await awaitIngressAcknowledgement(second)
+                try await server.waitForPendingFrames()
+                #expect(await collector.events.map(\.sessionID) == ["normal"])
+                await core.finish()
+                #expect(await collector.events.map(\.sessionID) == ["normal", "deferred"])
+                #expect(delivered.withLock { $0 } == captured.withLock { $0 })
+                #expect(delivered.withLock { $0?.processes.first?.processID } == getpid())
                 await server.stop()
             }
         }

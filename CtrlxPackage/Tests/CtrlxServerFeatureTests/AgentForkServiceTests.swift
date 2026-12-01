@@ -3,6 +3,7 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+import PiPluginCore
 import Testing
 @testable import CtrlxServerFeature
 
@@ -113,6 +114,42 @@ private actor ForkBackgroundCaller {
 
 @MainActor
 struct AgentForkServiceTests {
+    @Test("Ordinary pi Fork locates history for preparation and every destination", arguments: ["default", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"], ["same", "other", "worktree"])
+    func piSourceHistory(environmentKey: String, destination: String) async throws {
+        let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "source", tmuxWindowId: "@1", currentPath: "/source", agentSession: .init(paneId: "%1", pluginID: "pi"), claudeSessionID: UUID().uuidString)))
+        let history = environmentKey == "default" ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent/sessions").path : environmentKey == "PI_CODING_AGENT_DIR" ? "/profile/sessions" : "/profile"
+        try await withDependencies {
+            $0[PiSessionClient.self].find = { id, directory in
+                #expect(id == source.sessionID && directory == history)
+                return .init(id: id, path: history + "/source.jsonl", cwd: "/source", startupArguments: [])
+            }
+            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].inspect = { _ in .init(repositoryRoot: "/source", primaryRoot: "/source", head: "abc", relativeDirectory: "", hasUncommittedChanges: false) }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in "/worktree" }
+        } operation: {
+            let core = PiPluginCore(sidecar: EchoPluginCore())
+            var captures = 0
+            var launches = 0
+            let service = AgentForkService(source: { _ in source }, core: { _ in core }, refresh: { }, sourceInvocation: { actual in
+                #expect(actual == source)
+                captures += 1
+                return .init(executable: "/source/bin/pi", arguments: [], configurationRoots: environmentKey == "default" ? [:] : [environmentKey: "/profile"])
+            }, launch: { _, _, preparation, _, _, inherited in
+                launches += 1
+                #expect(!inherited)
+                #expect(preparation.workingDirectory == (destination == "other" ? "/other" : destination == "worktree" ? "/worktree" : "/source"))
+                #expect(preparation.launch?.command == "pi")
+                #expect(preparation.launch?.args == ["--fork", history + "/source.jsonl"])
+                return "%2"
+            })
+            _ = try await service.prepare(source)
+            let request = ForkAgentSession(source: source, worktree: destination == "worktree" ? .init(name: "new", expectedHead: "abc") : nil, workingDirectory: destination == "other" ? "/other" : nil)
+            #expect(try await service.fork(request) == "%2")
+            #expect(launches == 1)
+            #expect(captures == (destination == "worktree" ? 3 : 2))
+        }
+    }
+
     @Test("Inherited Fork is idempotent and rechecks source after configuration capture", arguments: [false, true])
     func inheritedFork(sourceChanges: Bool) async throws {
         let fixture = try ForkFixture()

@@ -165,6 +165,7 @@
 
         /// Close confirmation state for showing alert with running processes
         @State private var closeConfirmation: TerminalCloseConfirmation<TmuxWindow>?
+        @State private var logoutConfirmation: AgentLogoutConfirmation?
 
         /// Error message from failed window commands
         @State private var commandError: String?
@@ -433,7 +434,7 @@
             isViewVisible && visibleTerminalWindow != nil && scenePhase == .active
                 && !showsTabPanel && copySnapshotPaneID == nil && !creationSheetIsPresented && sessionInfoSource == nil
                 && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
-                && closeConfirmation == nil && commandError == nil && hookTrustMessage == nil
+                && closeConfirmation == nil && logoutConfirmation == nil && commandError == nil && hookTrustMessage == nil
                 && terminalLinkOrAlertPaneIDs.isEmpty && !attachmentPresentationIsActive && pendingBrowserLink == nil
         }
 
@@ -899,6 +900,7 @@
                         secondaryButton: .cancel()
                     )
                 }
+                .agentLogoutConfirmation($logoutConfirmation)
                 .alert("Error", isPresented: .init(
                     get: { commandError != nil },
                     set: {
@@ -1322,9 +1324,25 @@
                     // of bleeding behind the bar buttons (#600).
                     .frame(maxWidth: principalTitleMaxWidth)
                 }
+                .highPriorityGesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { gesture in
+                    switch gesture {
+                    case .first:
+                        if terminalIsVisible, relayClient.isHostConnected, let visibleTerminalWindow {
+                            performWindowTabAction(.window(stableID: visibleTerminalWindow.stableId, operation: .rename))
+                        } else {
+                            openWindowTabs()
+                        }
+                    case .second: openWindowTabs()
+                    }
+                })
                 .modifier(PaneLinkedTabTitleSwipe(selected: selectedLinkedTab, onSwitch: selectAdjacentLinkedTab))
                 .accessibilityLabel("Tabs: \(navigationTitle)")
                 .accessibilityIdentifier("window-tabs-picker")
+                .accessibilityAction(named: Text("Rename Tab")) {
+                    if terminalIsVisible, relayClient.isHostConnected, let visibleTerminalWindow {
+                        performWindowTabAction(.window(stableID: visibleTerminalWindow.stableId, operation: .rename))
+                    }
+                }
             }
             if terminalIsVisible, let window {
                 if
@@ -1465,6 +1483,15 @@
                         .disabled(!relayClient.isHostConnected || isResizing || resizeToFitRequest == nil)
                         .accessibilityHint("Changes the window size on the Host and all Viewers")
                         .accessibilityIdentifier("terminal-fit-to-screen")
+                        if let window {
+                            Button(role: .destructive) {
+                                performWindowTabAction(.window(stableID: window.stableId, operation: .close))
+                            } label: {
+                                Label("Close Tab", symbol: .xmark)
+                            }
+                            .disabled(!relayClient.isHostConnected)
+                            .accessibilityIdentifier("terminal-tab-close")
+                        }
                     } else if let selectedLinkedTab {
                         closeLinkedTabButton(selectedLinkedTab)
                     }
@@ -1919,6 +1946,16 @@
         }
 
         private func restartAgent(_ request: RestartAgentSession) {
+            if request.logoutBeforeResume {
+                logoutConfirmation = AgentLogoutConfirmation(request: request) {
+                    performAgentRestart(request)
+                }
+            } else {
+                performAgentRestart(request)
+            }
+        }
+
+        private func performAgentRestart(_ request: RestartAgentSession) {
             let source = request.source
             guard restartingAgentPaneIDs.insert(source.paneID).inserted else { return }
             let binding = relayClient.workspaceInputState.binding(paneID: source.paneID)

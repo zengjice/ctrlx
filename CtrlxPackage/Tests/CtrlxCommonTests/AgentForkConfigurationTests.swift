@@ -61,6 +61,36 @@ struct AgentForkConfigurationTests {
         #expect(AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: "%removed").map(\.paneID) == ["%1", "%2", "%3"])
     }
 
+    @Test("Antigravity retains a verified Resume identity without advertising automatic Fork")
+    func antigravityResumeIdentity() throws {
+        let agy = pane("%9", index: 9, agent: "antigravity")
+        let source = try #require(AgentForkSource(pane: agy))
+        #expect(source.pluginID == "antigravity" && !source.supportsFork)
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").isEmpty)
+        #expect(AgentForkSource.unavailableReason(panes: [agy])?.contains("/fork") == true)
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy, pane("%1", index: 1)], focusedPaneID: "%9").map(\.paneID) == ["%1"])
+    }
+
+    #if os(macOS)
+        @Test("Mac native Fork menus filter Resume-only Agents before enabling destinations")
+        func nativeMenuFiltersResumeOnlyAgents() {
+            let agy = pane("%9", index: 9, agent: "antigravity")
+            for mixed in [false, true] {
+                let panes = mixed ? [agy, pane("%1", index: 1)] : [agy]
+                let sources = AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: "%9")
+                let menu = AgentForkMenu(sources: sources, unavailableReason: nil, sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes), choose: { _ in })
+                guard case let .submenu(_, _, _, _, items) = menu.contextMenuItem else { Issue.record("Missing native Fork submenu")
+                    return
+                }
+                let buttons = items.compactMap(buttonParts)
+                #expect(buttons.prefix(3).count == 3)
+                #expect(buttons.prefix(3).allSatisfy { $0.isEnabled == mixed })
+                #expect(sources.map(\.pluginID) == (mixed ? ["codex"] : []))
+                #expect(AgentForkSource(pane: agy) != nil)
+            }
+        }
+    #endif
+
     @Test("A focused shell, unknown Agent or missing native UUID cannot become the Fork source")
     func unrecognizedSources() {
         let valid = pane("%1", index: 1, agent: "claude-code")
@@ -68,7 +98,7 @@ struct AgentForkConfigurationTests {
         shell.agentSession = nil
         var unidentified = pane("%3", index: 3)
         unidentified.claudeSessionID = nil
-        let sources = AgentForkConfiguration.orderedSources(panes: [shell, unidentified, pane("%4", index: 4, agent: "pi"), valid], focusedPaneID: "%2")
+        let sources = AgentForkConfiguration.orderedSources(panes: [shell, unidentified, pane("%4", index: 4, agent: "unsupported"), valid], focusedPaneID: "%2")
         #expect(sources.map(\.paneID) == ["%1"])
     }
 

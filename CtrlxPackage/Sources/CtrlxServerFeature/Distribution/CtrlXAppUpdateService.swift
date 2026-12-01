@@ -4,6 +4,7 @@
     import CtrlxCommon
     import CtrlxNetworking
     import Darwin
+    import Dependencies
     import Foundation
     import Observation
 
@@ -90,6 +91,7 @@
         }
 
         typealias ScriptLoader = @MainActor (URL) async throws -> InstallerScript
+        /// Owns the download root once invoked; nil means no installer was started.
         typealias InstallerLauncher = @MainActor (URL, URL, URL) throws -> Int32?
         typealias DownloadSizeLoader = @MainActor (URL) async -> Int64?
 
@@ -285,7 +287,6 @@
             downloadProgress = nil
             defer { isInstalling = false }
 
-            var downloadRoot: URL?
             do {
                 if let reason = installationPreflight() {
                     throw CtrlXAppUpdateError.installationUnavailable(reason)
@@ -305,7 +306,6 @@
                 let scriptURL = try persistInstallerScript(installer.script.body, release: release)
                 let logURL = try makeInstallerLogURL(release: release)
                 let root = try makeDownloadRoot()
-                downloadRoot = root
                 let installerPID = try launchInstaller(scriptURL, logURL, root)
 
                 state = CtrlXAppUpdateState(
@@ -321,13 +321,10 @@
                 if let installerPID {
                     monitorInstaller(pid: installerPID, logURL: logURL, release: release, downloadRoot: root)
                 } else {
-                    try? FileManager.default.removeItem(at: root)
+                    Self.removeEmptyDownloadRoot(root)
                 }
             } catch {
                 downloadProgress = nil
-                if let downloadRoot {
-                    try? FileManager.default.removeItem(at: downloadRoot)
-                }
                 let message = Self.userFacingMessage(error)
                 installationError = message
                 setState(
@@ -346,7 +343,6 @@
         private func monitorInstaller(pid: Int32, logURL: URL, release: InstallerRelease, downloadRoot: URL) {
             installerMonitorTask?.cancel()
             installerMonitorTask = Task { @MainActor [weak self] in
-                defer { try? FileManager.default.removeItem(at: downloadRoot) }
                 var expectedBytes: Int64?
                 if let self, let downloadURL = Self.downloadURL(for: release) {
                     expectedBytes = await self.loadDownloadSize(downloadURL)
@@ -397,7 +393,8 @@
         }
 
         private func makeDownloadRoot() throws -> URL {
-            let root = FileManager.default.temporaryDirectory
+            @Dependency(AppTemporaryDirectoryClient.self) var temporary
+            let root = try temporary.directory()
                 .appendingPathComponent("ctrlx-app-update-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(
                 at: root,
@@ -405,6 +402,11 @@
                 attributes: [.posixPermissions: 0o700]
             )
             return root
+        }
+
+        private static func removeEmptyDownloadRoot(_ root: URL) {
+            // The installer owns its payload; cancellation must not delete an active download.
+            _ = rmdir(root.path)
         }
 
         private var currentVersion: String {
@@ -769,23 +771,43 @@
             return errno != ESRCH
         }
 
-        private static func launchDetachedInstaller(
+        static let installerRunner = #"""
+        download_root=$1
+        shift
+        trap '/bin/rmdir -- "$download_root" 2>/dev/null || true' EXIT
+        export -n TMPDIR
+        TMPDIR=$download_root
+        (
+            . "$0"
+        )
+        """#
+
+        static func launchDetachedInstaller(
             scriptURL: URL,
             logURL: URL,
             downloadRoot: URL
         ) throws -> Int32 {
+            var started = false
+            defer {
+                if !started {
+                    removeEmptyDownloadRoot(downloadRoot)
+                }
+            }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = [
                 "-c",
-                "nohup /bin/bash \"$1\" >>\"$2\" 2>&1 </dev/null & printf '%s\\n' \"$!\"",
+                "nohup /bin/bash -c \"$3\" \"$1\" \"$4\" >>\"$2\" 2>&1 </dev/null & printf '%s\\n' \"$!\"",
                 "ctrlx-app-update",
                 scriptURL.path,
                 logURL.path,
+                installerRunner,
+                downloadRoot.path,
             ]
             var environment = ProcessInfo.processInfo.environment
             environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-            environment["TMPDIR"] = downloadRoot.path
+            @Dependency(AppTemporaryDirectoryClient.self) var temporary
+            environment["TMPDIR"] = try temporary.directory().path + "/"
             process.environment = environment
 
             let outputPipe = Pipe()
@@ -793,6 +815,7 @@
             process.standardOutput = outputPipe
             process.standardError = errorPipe
             try process.run()
+            started = true
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
                 let data = errorPipe.fileHandleForReading.readDataToEndOfFile()

@@ -2,11 +2,6 @@ import CtrlxNetworking
 import Foundation
 import UniformTypeIdentifiers
 
-#if os(iOS)
-    import PhotosUI
-    import SwiftUI
-#endif
-
 /// Providers stay on the UI actor; only their immutable bytes cross to decoding.
 @MainActor
 enum AgentWorkflowImageSource {
@@ -14,9 +9,6 @@ enum AgentWorkflowImageSource {
     case image(ClipboardImage)
     case provider(NSItemProvider)
     case libraryPhoto(PhotoLibraryPhoto)
-    #if os(iOS)
-        case photo(PhotosPickerItem)
-    #endif
 
     static let contentTypes: [UTType] = [.image, .fileURL]
 
@@ -48,11 +40,6 @@ enum AgentWorkflowImageSource {
             }
             let data = try await representation(provider, type: type)
             return try await AgentWorkflowImage.prepare(data, name: provider.suggestedName ?? "Image")
-        #if os(iOS)
-            case let .photo(item):
-                guard let data = try await item.loadTransferable(type: Data.self) else { throw AgentWorkflowError("The selected photo could not be read.") }
-                return try await AgentWorkflowImage.prepare(data, name: "Photo")
-        #endif
         }
     }
 

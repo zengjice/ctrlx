@@ -39,6 +39,10 @@ Agent actions appear first in this order: **Trust and Refresh Hooks** (Codex),
 **Exit and Resume**, then **Log Out and Log In**. Logout uses the Host's existing
 logout-and-resume flow and requires its advertised support; custom API Providers
 show the Host's "Do not log out" message and keep the Agent running.
+**Log Out and Log In** is red, like **Close Tab**, and opens a confirmation alert
+after the action list closes. It runs only after confirmation; Cancel does nothing.
+Its alert has a separate presenter so Close Tab/Session, error and Hook Approval
+alerts remain available on the same workbench.
 
 The terminal toolbar's **More** button opens a scrollable action list. Secondary
 choices such as **Fork** open from their list rows. The list refreshes when
@@ -47,8 +51,14 @@ opening the next form or running the chosen action, and closes if its source
 terminal goes away. Yolo actions, Copy Terminal Text and Session Info use the
 pane selected by the user. Closing a tab asks for a fresh confirmation if its
 scope changes between tab and session. Agent completions remain unread until
-the live terminal is visible again, including while its text snapshot is open.
+the live terminal is visible again, including while its text snapshot or the
+Log Out and Log In confirmation is open.
 Restart request IDs are created when an action is chosen.
+
+On iOS, tap the page title to open Tabs, or double-tap a terminal/Agent title to
+rename that tab. The shortcut row includes **Close Tab** (`×`), using the same
+close checks and confirmation as the action list. **Rename Tab** and the **New Tab**
+submenu are omitted from More; creation remains in the shortcut row's `＋` menu.
 
 ## Mac terminal content menu
 
@@ -416,6 +426,13 @@ switching targets cancels the batch rather than redirecting it. Capable Viewers
 attach this identity to `SendDroppedFiles`; the Host checks it on receipt and
 atomically with the final tmux paste. Both clients need the updated upload path;
 Hosts without workspace input identity retain legacy behavior.
+
+Photo Library opens the in-app **Recent Photos** browser; there is no separate
+System Photo Picker option in terminal attachments or Workflow image inputs.
+On iOS, tapping a photo opens an inner preview sheet. Its top-right circle uses
+the same selection control and selection limit as the grid, with no bottom
+Select Photo button. Back or a downward sheet dismissal returns to the photo
+browser with the selection intact; **Add** there confirms the batch.
 
 The iOS **Tabs** sheet supports native long-press dragging within **Windows**
 and **Files**. Terminal/Agent windows use the same Host `MoveTmuxWindows` command

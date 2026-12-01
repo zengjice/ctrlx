@@ -25,7 +25,6 @@
         @State private var working = false
         @State private var presentationTask: Task<Void, Never>?
         @State private var error: String?
-        @State private var originalRequestID: UUID?
         @State private var creation: NewAgentTabConfiguration?
         @State private var confirmsReset = false
         @State private var confirmsClear = false
@@ -108,7 +107,6 @@
                                 imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
                                 htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
                                 onLoadEarlier: { await refresh(earlier: true) },
-                                originalRequestID: originalRequestID,
                                 pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot.instance)
                             )
                         }
@@ -331,12 +329,8 @@
 
         private var options: some View {
             Menu {
-                Button("Original Replies") { originalRequestID = UUID() }
                 Button { Task { await refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }
-                Button("Earlier Messages") { Task { await refresh(earlier: true) } }
-                    .disabled(snapshot?.olderPageEndID == nil || refreshing || working || !endpoint.isConnected)
                 Button { openAgent() } label: { Label("Open Agent Tab", symbol: .terminal) }.disabled(snapshot?.instance == nil || working)
-                Button("Model and Reasoning…") { loadModels() }.disabled(!canOperate || snapshot?.instance == nil)
                 Button("New Orbiter / Add Existing…") { prepareOrbiters() }.disabled(!canOperate || snapshot?.enabled != true)
                 if conversation == OrbieChatWire.mainConversation, let snapshot {
                     Toggle("Enabled on Host", isOn: Binding(get: { snapshot.enabled }, set: { run(.setEnabled($0)) })).disabled(!canOperate)
