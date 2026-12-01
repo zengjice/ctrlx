@@ -473,6 +473,63 @@
         }
 
         @Test
+        func addingExistingAgentsKeepsEachBindingAndNeverLoadsCreation() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let instances = (0..<3).map { index in
+                AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: Int32(index + 42), processRuntimeID: "runtime-\(index)", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%\(index)", conversationID: "conversation-\(index)", displayName: "Agent \(index)", workingDirectory: "/fixture/\(index)", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)
+            }
+            let node = AgentWorkflowNode(name: "Instructions", content: .init(text: "Task"), initialTask: .omit)
+            let definition = AgentWorkflowDefinition(name: "Repeated Agent selection", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var creationReads = 0
+            var saved: [AgentWorkflowDefinition] = []
+            let endpoint = AgentWorkflowEndpoint(id: "participant-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .catalog: response.instances = .init(items: instances, nextOffset: nil)
+                case .attachments: response.attachments = []
+                case let .save(value, _):
+                    try AgentWorkflowWire.validate(value)
+                    saved.append(value)
+                    response.definition = value
+                default: Issue.record("Unexpected participant request")
+                }
+                return response
+            }
+            let host = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: definition, isNew: false, createAgent: { _ in
+                creationReads += 1
+                throw AgentWorkflowError("Existing Agent selection must not load new-Agent options")
+            }, initialInstances: instances))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            try await click("workflow-agents-toggle", in: window)
+            for index in 0..<2 {
+                try await addExistingAgent(instances[index], in: window)
+                #expect(creationReads == 0)
+                try await click("workflow-editor-save", in: window)
+                try await wait { saved.count == index + 1 }
+                let value = saved[index]
+                #expect(value.agents.count == index + 1)
+                #expect(value.agents.compactMap { value.instance(for: $0.id, in: instances)?.id } == Array(instances.prefix(index + 1)).map(\.id))
+                #expect(value.nodes == [node])
+                if index == 1 {
+                    #expect(value.agents.first?.id == saved[0].agents.first?.id)
+                }
+            }
+            try await click("workflow-add-existing-agent", in: window)
+            try await wait { element("workflow-choose-agent-\(instances[2].id)", in: window) != nil }
+            #expect(element("workflow-choose-agent-\(instances[0].id)", in: window) == nil)
+            #expect(element("workflow-choose-agent-\(instances[1].id)", in: window) == nil)
+            try await click("workflow-agent-picker-cancel", in: window)
+            try await wait { window.sheets.isEmpty }
+            #expect(creationReads == 0)
+        }
+
+        @Test
         func copiedStepsBindSameNamedAgentsByDirectoryAndPane() async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

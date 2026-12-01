@@ -121,6 +121,8 @@ struct AgentWorkflowEditor: View {
                                         Text(loadedInstances || agentError != nil ? "Agent unavailable · choose a replacement" : "Checking Agent…").tag(participant.id)
                                     }
                                 }
+                                .pickerStyle(.menu)
+                                .accessibilityIdentifier("workflow-participant-agent-\(participant.id)")
                                 Button("Remove Agent", role: .destructive) {
                                     draft.participants?.removeAll { $0.id == participant.id }
                                 }.disabled(draft.nodes.contains { $0.agentInstanceID == participant.id })
@@ -180,7 +182,9 @@ struct AgentWorkflowEditor: View {
                                         if !draft.agents.contains(where: { $0.id == node.agentInstanceID }) {
                                             Text("Choose a participating Agent").tag(node.agentInstanceID)
                                         }
-                                    }.accessibilityIdentifier("workflow-step-agent-\(node.id)")
+                                    }
+                                    .pickerStyle(.menu)
+                                    .accessibilityIdentifier("workflow-step-agent-\(node.id)")
                                 }
                                 if let instance = draft.instance(for: node.agentInstanceID, in: instances) {
                                     if let issue = instance.capabilityIssue {
@@ -756,7 +760,10 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
                 }
             }
             if configuration.isExpanded {
-                configuration.content.padding(.leading, 20)
+                // Expanded controls share one Form row; keep each button independently tappable.
+                configuration.content
+                    .buttonStyle(.borderless)
+                    .padding(.leading, 20)
             }
         }
     }
