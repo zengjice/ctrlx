@@ -1,5 +1,6 @@
 import ClaudeCodePluginCore
 import CodexPluginCore
+import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxPluginProtocol
 import Dependencies
@@ -8,6 +9,31 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct WorkspaceAgentProcessTests {
+    @Test("An unsuccessful version probe is retried without changing the executable", arguments: [
+        ProcessResult(exitCode: 1, stdout: Data(), stderr: Data()),
+        ProcessResult(exitCode: 0, stdout: Data(), stderr: Data()),
+    ])
+    func retriesFailedVersionProbe(_ initial: ProcessResult) async {
+        let executable = "/fixture/\(UUID())/codex"
+        let calls = LockIsolated(0)
+        await withDependencies {
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                #expect(arguments == ["--version"])
+                let call = calls.withValue {
+                    $0 += 1
+                    return $0
+                }
+                return call == 1 ? initial : .init(exitCode: 0, stdout: Data("codex-cli 0.173.0\n".utf8), stderr: Data())
+            }
+        } operation: {
+            let client = WorkspaceAgentProcessClient.liveValue
+            #expect(await client.version(executable) == nil)
+            #expect(await client.version(executable) == "codex-cli 0.173.0")
+            #expect(await client.version(executable) == "codex-cli 0.173.0")
+            #expect(calls.value == 2)
+        }
+    }
+
     @Test("Node process titles resolve to the CLI launcher, not the JavaScript runtime")
     func namedScriptLauncher() throws {
         let parsed = WorkspaceAgentProcessArguments.Parsed(arguments: ["pi", "", ""], configurationRoots: [:], environment: ["PATH": "/runtime/bin:/usr/bin", "_": "/profile/bin/pi"])

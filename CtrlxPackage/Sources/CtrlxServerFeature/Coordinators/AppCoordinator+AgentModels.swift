@@ -96,6 +96,9 @@ extension AppCoordinator {
             do {
                 let context = try await processes.modelContext(pid, runtime, captured.info.currentPath, provider.modelDiscoveryCommand)
                 if let issue = provider.modelRuntimeIssue(context) {
+                    guard context.discoveryVersion?.isEmpty == false else {
+                        throw AgentModelError(issue)
+                    }
                     if cache?.runtimeID == runtime, cache?.models.isEmpty == false {
                         throw AgentModelError(issue)
                     }

@@ -5,9 +5,10 @@
 ## 已知来源与拟分发方式
 
 - CtrlX 是 Gallager 的独立衍生分发，基线 `919c7772928531d4d0bb266bdf275691d361901e`（2026-08-14），见 `ProductIdentity.swift` 与项目 README。
+- 本地为浅克隆。GitHub 公共 API 从[本地浅边界的上游提交](https://github.com/gpambrozio/Gallager/commit/c7916df76208a47e829f78d0873d8abda18c4a7b)向前枚举出 754 个提交，作者字段包含多种身份和自动化账户。提交记录有助于追溯代码来源，不能据此认定各代码段的版权归属或授权范围。
 - 根目录 `LICENSE` 是 GNU AGPL v3 文本，保留原有声明。计划通过 Apple App Store / TestFlight 分发 iOS 二进制，首发中国大陆和美国，免费下载、无 App 内注册或购买。
 - Mac 不通过 Mac App Store 分发，继续现有独立 Host / Viewer 路径。iOS 通过所选 Relay 连接 Mac；源码、构建说明和相应版本关联仍需要正确提供。
-- 本地工程基于 `db29e39d` 的未提交工作树，不能把这个旧提交链接当成本轮全部修改的对应源码。正式候选须先有可取得的完整源码、准确版本链接与构建材料。
+- 当前可供审查的发布源码为 [`v3.1.13`](https://github.com/zengjice/ctrlx/tree/v3.1.13)（`d592d9bd47995c59a5a3987cd32df89a27378fde`）。正式上架时以实际 Store 构建为准，提供与该构建对应的源码和构建材料。
 - 上传限制记录于 `docs/v3.0.0/ISSUES.md`、`RELEASE.md` 与 `scripts/testflight.sh`，本轮没有删除或绕过它们。
 
 ## 提交给审查方的附件清单
@@ -30,9 +31,18 @@
 
 ## 供维护者审阅的授权询问信草稿
 
-本轮没有发送邮件、GitHub issue 或消息。发送前应由维护者确认收件方、权利范围与措辞。
+先询问 Gallager 维护者 [Gustavo Ambrozio](https://github.com/gpambrozio)。Gallager 的[仓库](https://github.com/gpambrozio/Gallager)和[网站](https://gallager.app/)公开链接了其 iOS TestFlight。可以向他了解已有的分发安排，并确认他能授权的范围及其他应联系的权利人。App Store 与 TestFlight 分别确认，首发可以先只处理 App Store。本轮未对外发送。
 
-> We maintain CtrlX, an independent derivative of Gallager based on commit 919c7772928531d4d0bb266bdf275691d361901e. We are preparing a free iOS App Store and TestFlight distribution, initially in mainland China and the United States, with no in-app registration or purchases. We retain the existing AGPL notices and intend to provide complete corresponding source and reproducible build information. Before distribution, we would like to confirm the rights and obligations for this channel and whether any additional permission is needed. Could you identify the relevant rights holders and indicate whether an appropriately scoped written distribution permission or exception can be considered? We can provide the exact candidate revision, changes, dependencies and applicable Apple terms for review. We are not treating silence or this request as permission.
+> Hi Gustavo,
+>
+> I maintain CtrlX, a fork of Gallager. We are preparing a free iOS release on the App Store and plan to keep the AGPL-3.0 notices and the complete corresponding source available. The source for our current release is https://github.com/zengjice/ctrlx/tree/v3.1.13.
+>
+> I saw that Gallager links to a TestFlight beta. Have you reviewed how Apple's distribution terms apply to Gallager's AGPL code, and is there an arrangement or exception you can share?
+>
+> If an exception is needed, would you consider written permission for CtrlX to distribute the iOS build and subsequent updates through the App Store, limited to the rights you control? Could you also point me to any other rights holders whose permission we should obtain? We can review TestFlight separately if we decide to use it.
+>
+> Thanks,
+> ZengJice
 
 ## 关闭条件
 

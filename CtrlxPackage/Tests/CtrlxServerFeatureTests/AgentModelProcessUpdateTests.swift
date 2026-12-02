@@ -40,7 +40,8 @@ struct AgentModelProcessUpdateTests {
             try process.run()
             do {
                 // Unlink only after dyld has loaded the fixture, as a real update would.
-                for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while !FileManager.default.fileExists(atPath: ready.path), process.isRunning, ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(10))
                 }
                 try #require(FileManager.default.fileExists(atPath: ready.path))

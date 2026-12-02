@@ -23,7 +23,7 @@ extension WorkspaceAgentProcessClient: DependencyKey {
 
 private actor WorkspaceAgentProcessReader {
     @Dependency(ProcessRunner.self) private var processes
-    private var versions: [String: (modified: Date?, size: UInt64, value: String?)] = [:]
+    private var versions: [String: (modified: Date?, size: UInt64, value: String)] = [:]
 
     func version(_ executable: String) async -> String? {
         let attributes = try? FileManager.default.attributesOfItem(atPath: executable)
@@ -37,8 +37,12 @@ private actor WorkspaceAgentProcessReader {
             let text = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
             let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             let traexInstallation = lines.count == 2 && lines[0].hasPrefix("traecli ") && lines[1].hasPrefix("installation: ")
-            let value = result.isSuccess && text.count <= 100 && (lines.count == 1 || traexInstallation) ? lines[0] : nil
-            versions[executable] = (modified, size, value)
+            let value = result.isSuccess && !text.isEmpty && text.count <= 100 && (lines.count == 1 || traexInstallation) ? lines[0] : nil
+            if let value {
+                versions[executable] = (modified, size, value)
+            } else {
+                versions[executable] = nil
+            }
             return value
         } catch {
             return nil

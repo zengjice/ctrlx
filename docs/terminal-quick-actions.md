@@ -318,7 +318,7 @@ its `debug models` catalog, rather than requiring an exact CLI release number.
 Unknown discovery-CLI identity, failed discovery and incompatible catalogs report distinct
 reasons; discovery errors include the metadata helper's version. Isolated native
 checks cover catalog discovery and session-only model/effort switching in Codex CLI
-0.164.0 and 0.165.0. Claude Code's native adapter was verified on 2.1.310;
+0.164.0, 0.165.0 and 0.173.0. Claude Code's native adapter was verified on 2.1.310;
 other versions must provide compatible metadata and recognized native picker,
 effort and session-only confirmation controls rather than match that exact version.
 Codex reads `debug models` with the running process's configuration;
@@ -335,6 +335,10 @@ The metadata helper's executable/version are separate from the running invocatio
 its version is never assigned to the old process. Process-instance checks remain
 in force before and after discovery. Failed refreshes retain a valid catalog
 for the same process with a nonblocking warning, cleared by a successful refresh.
+A failed or empty version probe is not cached as an unsupported runtime. Ordinary
+reads retry it, so an existing tab can recover after a CLI update without restarting
+the Agent or requiring an explicit catalog refresh. Successful version probes remain
+cached until the executable's file metadata changes.
 A missing/incompatible helper recommends native `/model` without requiring a
 conversation restart. Recovery launch recording retains its separate executable checks.
 Claude sessions with a forced

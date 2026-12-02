@@ -11,7 +11,7 @@ import Testing
 
 @MainActor
 struct AgentModelCatalogRefreshTests {
-    @Test("Catalog refresh preserves only the same process's valid list", arguments: ["failed", "unsupported", "replaced", "cancelled", "conversation"])
+    @Test("Catalog refresh preserves only the same process's valid list", arguments: ["failed", "unsupported", "replaced", "cancelled", "conversation", "missing-version"])
     func refresh(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-catalog-refresh-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -40,7 +40,7 @@ struct AgentModelCatalogRefreshTests {
                     throw AgentModelError("Process replaced")
                 case "cancelled": throw CancellationError()
                 case "failed": throw AgentModelError("Metadata CLI temporarily unavailable")
-                default: return .init(invocation: .init(executable: "/removed/codex", arguments: []), environment: [:], directory: "/fixture", discoveryExecutable: "/installed/codex", discoveryVersion: behavior.value == "unsupported" ? "unknown CLI" : "codex-cli 0.999.0")
+                default: return .init(invocation: .init(executable: "/removed/codex", arguments: []), environment: [:], directory: "/fixture", discoveryExecutable: "/installed/codex", discoveryVersion: behavior.value == "missing-version" ? nil : behavior.value == "unsupported" ? "unknown CLI" : "codex-cli 0.999.0")
                 }
             }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
@@ -73,9 +73,19 @@ struct AgentModelCatalogRefreshTests {
             try await registry.enable("codex", host: MockPluginHost(), env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: JSONEncoder().encode(CodexSettings(exportTelemetry: false)), marketplaceSource: root))
             coordinator.pluginRegistry = registry
             coordinator.windowManager.setPaneStatesForPreview([.init(paneId: "%1", agentSession: .init(paneId: "%1", pluginID: "codex"), workspaceIdentity: identity)])
-            coordinator.agentModelCatalogs["%1"] = .init(runtimeID: "runtime", models: models, pluginID: "codex")
+            if mode != "missing-version" {
+                coordinator.agentModelCatalogs["%1"] = .init(runtimeID: "runtime", models: models, pluginID: "codex")
+            }
             do {
-                if mode == "replaced" || mode == "cancelled" || mode == "conversation" {
+                if mode == "missing-version" {
+                    await #expect(throws: AgentModelError.self) { try await coordinator.handleAgentModels(.init(workspacePane: identity), paneID: "%1") }
+                    #expect(coordinator.agentModelCatalogs["%1"] == nil)
+                    behavior.setValue("success")
+                    let recovered = try await coordinator.handleAgentModels(.init(workspacePane: identity), paneID: "%1")
+                    #expect(recovered.models == models)
+                    #expect(recovered.unavailableReason == nil)
+                    #expect(calls.value == 2)
+                } else if mode == "replaced" || mode == "cancelled" || mode == "conversation" {
                     await #expect(throws: (any Error).self) { try await coordinator.handleAgentModels(.init(workspacePane: identity, refresh: true), paneID: "%1") }
                     #expect(coordinator.agentModelCatalogs["%1"]?.catalogWarning == nil)
                 } else {

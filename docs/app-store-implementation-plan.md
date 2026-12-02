@@ -133,7 +133,7 @@ python3 "$COMPLIANCE_ROOT/scripts/release-audit.py" "$AUDIT_SOURCE" --metadata "
 ### 已确认的交付范围
 
 - 用户最终决定取消 Mac 商店版，继续 iOS 上架准备。此前关于 Mac 商店版独立 Bundle ID 共存的安排随之取消；独立分发的 Host / Viewer 继续保留。
-- 正式政策使用 [https://ctrlx.zengjice.com:7001/docs/privacy](https://ctrlx.zengjice.com:7001/docs/privacy)，公开联系邮箱由用户指定为 `jicezeng@gmail.com`。
+- 正式政策使用 [https://ctrlx.zengjice.com:7001/docs/privacy](https://ctrlx.zengjice.com:7001/docs/privacy)。公开联系邮箱按用户要求与 App Store Connect 审核邮箱一致，以[共用政策文案](../CtrlxPackage/Sources/CtrlxCommon/Resources/PrivacyPolicy.json)为准。
 - 用户授权现有网站增加政策页并部署，随后确认采用独立静态发布：只增加两个精确政策路由，发布自包含 HTML，并热加载 Nginx。没有发布 Relay / Mac 二进制。
 
 ### API 与 bundle 对照
