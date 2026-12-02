@@ -195,14 +195,8 @@ actor TmuxControlClient {
     private var skippingInitialBlock = false
     private var receivedInitialResponse = false
 
-    /// AsyncStream for ordered data processing from readabilityHandler.
-    /// Same pattern as PipePaneReader: yield from dispatch queue, consume in single task.
-    private struct Input: Sendable {
-        let data: Data
-        let sample: HostPerformanceMetrics.Sample?
-    }
-
-    private var dataContinuation: AsyncStream<Input>.Continuation?
+    /// Only wakeups are coalesced; the input buffer retains every byte in order.
+    private var dataContinuation: AsyncStream<Void>.Continuation?
     private var consumerTask: Task<Void, Never>?
     private var ingressID: UUID?
 
@@ -324,21 +318,24 @@ actor TmuxControlClient {
         let ingressID = UUID()
         self.ingressID = ingressID
         metrics.openStream(ingressID)
-        let (stream, continuation) = AsyncStream<Input>.makeStream()
+        let inputBuffer = TmuxControlInputBuffer(streamID: ingressID, metrics: metrics)
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         dataContinuation = continuation
 
         handle.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            let sample = metrics.enqueue(ingressID, bytes: data.count)
-            continuation.yield(Input(data: data, sample: sample))
+            inputBuffer.append(data)
+            continuation.yield()
         }
 
         consumerTask = Task { [weak self] in
             defer { metrics.closeStream(ingressID) }
-            for await input in stream {
-                metrics.dequeue(ingressID, bytes: input.data.count, sample: input.sample)
-                await self?.processIncomingData(input.data)
+            for await _ in stream {
+                while !Task.isCancelled, let data = inputBuffer.takeBatch() {
+                    guard let self else { return }
+                    await self.processIncomingData(data, generation: generation)
+                }
             }
         }
 
@@ -531,34 +528,48 @@ actor TmuxControlClient {
         continuation?.resume(throwing: TmuxControlError.timeout)
     }
 
-    private func processIncomingData(_ data: Data) async {
+    private func processIncomingData(_ data: Data, generation: UInt64) async {
+        guard !Task.isCancelled, processGeneration == generation else { return }
         // Append raw bytes to buffer first (handles chunk splitting)
         byteBuffer.append(data)
+        var outputs: [OutputDelivery] = []
+        var outputBytes = 0
 
         // Process complete lines (ending with newline byte 0x0A)
         let newlineByte: UInt8 = 0x0A
 
         while let newlineIndex = byteBuffer.firstIndex(of: newlineByte) {
+            guard !Task.isCancelled, processGeneration == generation else { return }
             let lineData = Data(byteBuffer[..<newlineIndex])
             byteBuffer = Data(byteBuffer[(newlineIndex + 1)...])
 
+            if currentCommandNumber == nil, let output = TmuxControlOutputDecoder.decode(lineData) {
+                guard let delivery = prepareOutput(output) else { continue }
+                if outputs.count >= 64 || outputBytes + delivery.data.count > 64 * 1_024 || delivery.didExitAlternateScreen {
+                    await flushOutputs(&outputs)
+                    outputBytes = 0
+                    guard !Task.isCancelled, processGeneration == generation else { return }
+                }
+                outputs.append(delivery)
+                outputBytes += delivery.data.count
+                if delivery.didExitAlternateScreen {
+                    await flushOutputs(&outputs)
+                    outputBytes = 0
+                }
+                continue
+            }
+            // Snapshots, layout changes and exits cannot overtake preceding output.
+            await flushOutputs(&outputs)
+            outputBytes = 0
+            guard !Task.isCancelled, processGeneration == generation else { return }
             await parseLine(lineData)
         }
+        await flushOutputs(&outputs)
     }
 
     // MARK: - Line Parsing
 
     private func parseLine(_ lineData: Data) async {
-        // A notification never occurs inside a command output block. Treat all
-        // non-terminator lines there as command text, even if captured pane text
-        // itself begins with a control-looking `%output` prefix.
-        if
-            currentCommandNumber == nil,
-            let output = TmuxControlOutputDecoder.decode(lineData) {
-            await handleOutput(output)
-            return
-        }
-
         // Only tmux's textual control records and capture-pane response lines
         // require UTF-8. A `%output` payload is an arbitrary byte stream and may
         // legally end in the middle of a scalar.
@@ -586,7 +597,13 @@ actor TmuxControlClient {
         }
     }
 
-    private func handleOutput(_ output: TmuxControlOutput) async {
+    private struct OutputDelivery: Sendable {
+        let paneID: String
+        let data: Data
+        let didExitAlternateScreen: Bool
+    }
+
+    private func prepareOutput(_ output: TmuxControlOutput) -> OutputDelivery? {
         // Track every pane even while delivery is disabled. A subscriber may be
         // enabled between the prefix and suffix of one terminal token; retaining
         // that tiny prefix is what makes its first snapshot boundary safe.
@@ -595,19 +612,29 @@ actor TmuxControlClient {
         let didExitAlternateScreen = framer.didExitAlternateScreen
         outputFramers[output.paneId] = framer
 
-        guard outputEnabledPaneIds.contains(output.paneId), !framedData.isEmpty else { return }
+        guard outputEnabledPaneIds.contains(output.paneId), !framedData.isEmpty else { return nil }
         var sanitizer = outputSanitizers[output.paneId] ?? TerminalOutputSanitizer()
         let data = sanitizer.sanitize(framedData)
         outputSanitizers[output.paneId] = sanitizer
-        guard !data.isEmpty else { return }
-        guard let onOutput = _onOutput else { return }
+        guard !data.isEmpty else { return nil }
+        return OutputDelivery(paneID: output.paneId, data: data, didExitAlternateScreen: didExitAlternateScreen)
+    }
+
+    private func flushOutputs(_ outputs: inout [OutputDelivery]) async {
+        guard !outputs.isEmpty else { return }
+        let batch = outputs
+        outputs.removeAll(keepingCapacity: true)
+        guard !Task.isCancelled, let onOutput = _onOutput else { return }
         let metrics = performanceMetrics
         let waiting = metrics.begin()
         await MainActor.run {
+            guard !Task.isCancelled else { return }
             metrics.record(.outputMainActorWait, since: waiting)
             let delivering = metrics.begin()
             defer { metrics.record(.outputCallback, since: delivering) }
-            onOutput(output.paneId, data, didExitAlternateScreen)
+            for output in batch {
+                onOutput(output.paneID, output.data, output.didExitAlternateScreen)
+            }
         }
     }
 
@@ -863,7 +890,7 @@ actor TmuxControlClient {
 
     /// Feeds synthetic control-mode bytes through the parser. Tests only.
     func testProcessIncomingData(_ data: Data) async {
-        await processIncomingData(data)
+        await processIncomingData(data, generation: processGeneration)
     }
 
     /// Enqueues a continuation that would be resumed by a `%end` or `%error` block.

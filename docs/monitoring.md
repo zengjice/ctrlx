@@ -164,6 +164,17 @@ measure local send to Relay feedback, not remote display latency. Existing termi
 rendering metrics remain the display-side measure. Never subtract clocks from
 different devices without synchronization.
 
+On Mac, **Settings → General → Diagnostics → Debug Mode** also emits these
+aggregates directly to the system log (`com.jicezeng.ctrlx`, category
+`relay-traffic`) at notice level, without restarting with `LOG_LEVEL=debug`.
+Reports include the current aggregate pending-send count across connections.
+Byte and wait counters are cumulative since the switch was enabled; switching
+it off clears them and stops notice-level reporting. Existing debug-level logs
+remain available. Source-queue wait covers both the legacy Host sender and the
+version-2 scheduler; command RTT and forwarding ACK remain separate measures.
+Only fixed categories, counts, bytes and durations are logged, never payloads or
+device/session identifiers.
+
 Compare idle, terminal bursts, static/dynamic previews, audio and file transfers,
 then repeat with multiple Viewers and both directions active. Cross-check Relay
 bytes against account usage and NIC egress; proxy/TLS/TCP/heartbeat/APNs traffic

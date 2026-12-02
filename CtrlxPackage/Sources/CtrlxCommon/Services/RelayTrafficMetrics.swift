@@ -1,7 +1,7 @@
 import CtrlxNetworking
 import Foundation
 import Logging
-import os.lock
+import os
 
 /// Bounded, content-free aggregates. No account, pane, URL or command labels.
 final public class RelayTrafficMetrics: Sendable {
@@ -23,13 +23,36 @@ final public class RelayTrafficMetrics: Sendable {
     private struct State {
         var snapshot = Snapshot()
         var nextEmission = ContinuousClock.now
+        var diagnosticsEnabled = false
     }
 
     public static let shared = RelayTrafficMetrics()
     public static let bucketsMilliseconds = [1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, Int.max]
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let logger = Logger(label: "com.jicezeng.ctrlx.relaytraffic")
-    public init() { }
+    private static let logger = Logging.Logger(label: "com.jicezeng.ctrlx.relaytraffic")
+    private static let systemLogger = os.Logger(subsystem: "com.jicezeng.ctrlx", category: "relay-traffic")
+    private let reportInterval: Duration
+    private let emit: @Sendable (Snapshot, Bool) -> Void
+
+    public convenience init() {
+        self.init(reportInterval: .seconds(10), emit: Self.log)
+    }
+
+    init(reportInterval: Duration, emit: @escaping @Sendable (Snapshot, Bool) -> Void) {
+        self.reportInterval = reportInterval
+        self.emit = emit
+    }
+
+    /// Enable system-log reports without restarting the App with LOG_LEVEL=debug.
+    public func setDiagnosticsEnabled(_ enabled: Bool) {
+        state.withLock {
+            guard $0.diagnosticsEnabled != enabled else { return }
+            $0.diagnosticsEnabled = enabled
+            $0.snapshot = Snapshot()
+            $0.nextEmission = .now + reportInterval
+        }
+    }
+
     public func snapshot() -> Snapshot {
         state.withLock { $0.snapshot }
     }
@@ -61,17 +84,26 @@ final public class RelayTrafficMetrics: Sendable {
     }
 
     private func emitIfNeeded() {
-        let snapshot: Snapshot? = state.withLock {
+        let report: (Snapshot, Bool)? = state.withLock {
             guard ContinuousClock.now >= $0.nextEmission else { return nil }
-            $0.nextEmission = .now + .seconds(10)
-            return $0.snapshot
+            $0.nextEmission = .now + reportInterval
+            return ($0.snapshot, $0.diagnosticsEnabled)
         }
-        guard let snapshot else { return }
+        guard let report else { return }
+        emit(report.0, report.1)
+    }
+
+    private static func log(_ snapshot: Snapshot, diagnosticsEnabled: Bool) {
         let bytes = RelayTrafficClass.allCases.compactMap { kind -> String? in
             guard let value = snapshot.bytes[kind] else { return nil }
             return "\(kind.rawValue)=\(value.messages)/\(value.rawSamples):\(value.raw)/\(value.json)/\(value.sealed)/\(value.wire)"
         }.joined(separator: " ")
         let waits = Wait.allCases.compactMap { kind in snapshot.waits[kind].map { "\(kind.rawValue)=\($0)" } }.joined(separator: " ")
-        logger.debug("Relay traffic messages/rawSamples:raw/json/sealed/wire: \(bytes); wait buckets ms: \(waits)")
+        if diagnosticsEnabled {
+            let queue = TerminalTransportMetrics.shared.snapshot().queues[.webSocketSend]
+            systemLogger.notice("Relay traffic messages/rawSamples:raw/json/sealed/wire: \(bytes, privacy: .public); wait buckets ms: \(waits, privacy: .public); pending sends: \(queue?.currentDepth ?? 0)")
+        } else {
+            logger.debug("Relay traffic messages/rawSamples:raw/json/sealed/wire: \(bytes); wait buckets ms: \(waits)")
+        }
     }
 }

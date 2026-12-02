@@ -212,6 +212,16 @@ in the system temporary directory for normal temporary-file cleanup.
 - Captures history, visible cells and cursor in one non-blocking tmux command list; the boundary callback runs at its last `%end`, before parsing later `%output`
 - Completes a command list early on `%error` (tmux skips its remaining commands); timed-out requests retain FIFO tombstones so late responses cannot complete a different request
 
+Already-queued control reads are combined into batches of at most 64 chunks /
+64 KiB, without a timer or waiting for more data. A single oversized read is
+consumed intact. The parser delivers consecutive live output in one MainActor
+hop, up to 64 notifications / 64 KiB (one oversized framed notification remains
+intact). Per-pane bytes and cross-pane notification order are preserved.
+Command/snapshot responses, control events and alternate-screen exits flush
+preceding output first. An incomplete trailing line does not hold back complete
+output, and disconnect cancels undelivered batches. Only wakeups are coalesced;
+terminal bytes are never dropped and total ingress capacity is unchanged.
+
 `TmuxControlClientManager` coalesces concurrent connection creation per owning session. A stable pane target such as `%7` is **not** a session lookup key: subscription, capture and unsubscribe all use the reader's `sessionName`. An on-demand reader resolves the session from tmux before connecting. This prevents separate snapshot/output connections and leftover enabled sources when a pane is reopened.
 
 ### Host scheduling diagnostics
@@ -224,25 +234,30 @@ Turning the setting off clears measurements; pending samples from an earlier
 enable cycle cannot contaminate a later one. No pane text, titles, paths or
 session names are recorded.
 
-- `ingress`: total chunks/bytes waiting in the control connection's `AsyncStream`,
-  plus their interval maxima. This excludes the chunk already being parsed and
+- `ingress`: total chunks/bytes waiting in the control connection's input buffer,
+  plus their interval maxima. This excludes the batch already being parsed and
   incomplete protocol bytes in the parser. Collection starts when Debug Mode is
   enabled; already-queued chunks are not counted retroactively.
 - `controlIngressWait`: time from enqueue to the single consumer taking a chunk.
 - `outputMainActorWait` and `responseMainActorWait`: time from the parser requesting
   its main-actor callback to entry into that callback, separated for live bytes
-  and command/snapshot boundaries.
-- `outputCallback`: synchronous output callback execution time, including local
+  and command/snapshot boundaries. Live-output counts represent batches, not
+  individual notifications.
+- `outputCallback`: synchronous output batch execution time, including local
   subscriber dispatch, separately from actor scheduling wait.
 - `windowGrouping` and `sessionGrouping`: cache-miss grouping calls, total and maximum grouping
   durations. Session timing excludes its preceding window grouping to avoid
   counting the same work twice. All timing fields use `count/total us/max us`.
 
 These measurements preserve the existing ordered delivery and snapshot barriers.
-They do not move forwarding off MainActor, bound the upstream control stream,
-or change the downstream 16ms batching and 512KiB resync threshold. High actor
+Batch delivery does not move forwarding off MainActor, bound the total upstream
+backlog, or change the downstream 16ms batching and 512KiB resync threshold. High actor
 wait with low grouping totals calls for investigating other main-thread work;
 high grouping totals identify repeated view computation worth reducing.
+
+The same Debug Mode switch also enables system-log `relay-traffic` reports;
+see [transport observations](monitoring.md#transport-observations) for category
+bytes, send-queue waits, pending sends and command round trips.
 
 ### 2. Local Stream Management (Mac)
 
