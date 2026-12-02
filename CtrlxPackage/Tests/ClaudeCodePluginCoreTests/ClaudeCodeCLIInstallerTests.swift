@@ -170,6 +170,24 @@ struct ClaudeCodeCLIInstallerTests {
         }
     }
 
+    @Test("A timed-out installation check remains a check error")
+    func failedCheck() async {
+        let installer = ClaudeCodeCLIInstaller(processRunner: ProcessRunner { _, _, _, _ in throw ProcessRunnerError.timeout }, command: "claude", marketplaceSource: URL(fileURLWithPath: "/bundle"))
+        #expect(await installer.installStatus(configRoot: nil) == .checkFailed(message: ProcessRunnerError.timeout.localizedDescription))
+    }
+
+    @Test("A failed check retains its exit code without CLI diagnostics", arguments: ["", " \n"])
+    func emptyCheckDiagnostic(stderr: String) async {
+        let installer = ClaudeCodeCLIInstaller(processRunner: ProcessRunner { _, _, _, _ in
+            ProcessResult(exitCode: 2, stdout: Data(), stderr: Data(stderr.utf8))
+        }, command: "claude", marketplaceSource: URL(fileURLWithPath: "/bundle"))
+        guard case let .checkFailed(message) = await installer.installStatus(configRoot: nil) else {
+            Issue.record("A failed CLI check must not report an installed plugin")
+            return
+        }
+        #expect(message.contains("code 2"))
+    }
+
     @Test("Uninstall removes only the two user-owned components, tolerating an absent component", arguments: [false, true])
     func uninstall(_ both: Bool) async throws {
         let fixture = InstallerFixture(both ? ["ctrlx@ctrlx": "2.0.0", "ctrlx-hooks@ctrlx": "1.0.0"] : ["ctrlx@ctrlx": "1.0.0"])

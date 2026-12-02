@@ -932,10 +932,11 @@ Successful queries with invalid JSON or an unsupported schema report the failing
 command and expected format; replacement does not proceed without source verification.
 Codex 0.162.1 `plugin add` refreshes
 even a same-version cache; an `already installed` response is not treated as a
-reinstall. Claude Code 2.1.276 has no force flag: refresh the local marketplace,
-uninstall the exact user-scoped `ctrlx@ctrlx` with `--keep-data`, then install
-and verify it. If the install fails after removal, the error explicitly reports
-the partial operation and settings re-queries the remaining state for retry.
+reinstall. Claude Code refreshes the verified local marketplace and installs or
+updates only missing or older user-scoped `ctrlx@ctrlx` and `ctrlx-hooks@ctrlx`
+components. It upgrades legacy skills first and preserves an unchanged or newer
+Hook plugin. Both component versions are read back before success; a partial
+migration can be retried without removing the successfully updated component.
 Other plugins, authentication and running Agent sessions are not removed or
 restarted. After a successful Codex install/reinstall, settings explains that
 new CtrlX-managed launches bypass trust checks for all enabled hooks and that

@@ -165,7 +165,7 @@ struct FileBrowserOfficeDocumentTests {
             size: FileBrowserLimits.chunkBytes + 1,
             revision: "1"
         )
-        let (started, notify) = AsyncStream<Void>.makeStream()
+        let (started, notify) = AsyncStream<URL>.makeStream()
         let (gate, release) = AsyncStream<Void>.makeStream()
         defer { notify.finish()
             release.finish()
@@ -178,7 +178,6 @@ struct FileBrowserOfficeDocumentTests {
                 throw FileBrowserError.message("Unexpected operation")
             }
             if offset > 0 {
-                notify.yield()
                 for await _ in gate {
                     break
                 }
@@ -193,7 +192,10 @@ struct FileBrowserOfficeDocumentTests {
         try await withDependencies {
             $0[FileBrowserDownloadClient.self] = .init(
                 begin: { try await files.begin(name: $0, size: $1) },
-                append: { try await files.append($1, to: $0) },
+                append: {
+                    try await files.append($1, to: $0)
+                    notify.yield($0)
+                },
                 finish: { try await files.finish($0) },
                 discard: { await files.discard($0) },
                 retain: { try await files.retain($0) },
@@ -210,10 +212,10 @@ struct FileBrowserOfficeDocumentTests {
                     maximumRemoteBytes: FileBrowserOfficeDocument.maximumPreviewBytes
                 )
             }
-            for await _ in started {
+            for await partial in started {
+                #expect(try Data(contentsOf: partial).count == FileBrowserLimits.chunkBytes)
                 break
             }
-            #expect(transfer.receivedBytes == FileBrowserLimits.chunkBytes)
             task.cancel()
             await #expect(throws: CancellationError.self) { try await task.value }
             #expect(!transfer.isPreparing)

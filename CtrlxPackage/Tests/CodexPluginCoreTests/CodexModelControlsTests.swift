@@ -110,9 +110,12 @@ struct CodexModelControlsTests {
     @Test
     func modelInputRejectsControlCharactersAndOtherCommands() throws {
         #expect(throws: AgentModelError.self) { try AgentModelTerminal.commandBytes("/model a\nrm -rf") }
-        #expect(throws: AgentModelError.self) { try AgentModelTerminal.commandBytes("/models") }
+        #expect(throws: AgentModelError.self) { try AgentModelTerminal.commandBytes("/compact") }
         #expect(throws: AgentModelError.self) { try AgentModelTerminal.commandBytes("/model a\u{1b}[201~") }
         #expect(try AgentModelTerminal.commandBytes("/model a --reasoning=high") == Data("\u{1b}[200~/model a --reasoning=high\u{1b}[201~\r".utf8))
+        for command in ["/models", "/variants"] {
+            #expect(try AgentModelTerminal.commandBytes(command) == Data("\u{1b}[200~\(command)\u{1b}[201~\r".utf8))
+        }
     }
 
     private let models = [AgentModelOption(id: "test-model", name: "Test Model", efforts: ["low", "high"], defaultEffort: "low")]

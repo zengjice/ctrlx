@@ -31,6 +31,11 @@
   regressions, 7 script tests, iOS device SDK builds, SwiftFormat, documentation
   links and repository boundary/diff checks passed. Native UI interaction,
   public-network audio and iPhone acceptance are not implied by these checks.
+- Align legacy Viewer, file-transfer cancellation, UI teardown, model-command
+  and native-plugin test fixtures with the current contracts. The release
+  sweep found these stale expectations; 117 focused follow-up tests passed.
+  The real Apple Intelligence evaluation is excluded at the maintainer's
+  request and is not recorded as validated.
 
 ## 3.1.11 — Global attention and Agent read synchronization
 

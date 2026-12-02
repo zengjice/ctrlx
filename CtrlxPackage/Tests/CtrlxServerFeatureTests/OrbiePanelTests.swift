@@ -609,7 +609,11 @@ struct OrbiePanelTests {
             input.keyDown(with: enter)
             try await Task.sleep(for: .milliseconds(30))
             #expect(f.writes == writes && orbie.issue == nil && orbie.draft == "Orbie private draft")
+            coordinator.orbie = nil
+            coordinator.orbiters = nil
             window.contentView = nil
+            await orbie.saveDraft()
+            await orbiters.saveDrafts()
             try await f.cleanup()
         }
     }

@@ -1102,6 +1102,7 @@
                     let windowManager = withDependencies {
                         $0[PreferencesService.self] = .inMemory()
                         $0[LoginItemService.self] = .previewValue
+                        $0[LayoutStore.self] = .inMemory()
                     } operation: {
                         MirrorWindowManager(
                             settings: AppSettings(), tmuxService: tmux,
