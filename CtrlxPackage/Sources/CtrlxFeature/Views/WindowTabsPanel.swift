@@ -14,6 +14,8 @@
         let selectedFileID: UUID?
         var selectedBrowserID: UUID?
         var selectedSimulatorID: UUID?
+        let selectedRoomTab: RoomTabID?
+        let lastSelectedGroupTabs: [RoomTabGroup: RoomTabID]
         var canCloseSimulator = false
         var canCreateIndependentResources = false
         let isConnected: Bool
@@ -155,9 +157,13 @@
             ForEach(linkedTabs.groups.filter { $0.id != nil }) { group in
                 if let pane = group.id {
                     let id = RoomTabGroup.pane(pane)
+                    let members = group.items.map(\.roomTabID)
+                    let member = groupTitleMember(id, members: members)
+                    let title = member.flatMap { id in group.items.first { $0.roomTabID == id } }.map(resourceTitle)
+                        ?? linkedTabs.title(for: pane)
                     Section {
                         IOSTabGroupHeader(isExpanded: expansion(id)) {
-                            groupLabel(linkedTabs.title(for: pane), count: group.items.count, colorKey: linkedTabs.colorKey(for: pane))
+                            groupLabel(title, count: group.items.count, colorKey: linkedTabs.colorKey(for: pane))
                         }
                         if expandedGroup == id {
                             ForEach(group.items, id: \.self) { linkedRow($0) }
@@ -196,7 +202,9 @@
                     case let .group(group, tabs):
                         if let first = tabs.first {
                             VStack(spacing: 0) {
-                                let title = group.paneID.map { linkedTabs.title(for: $0) } ?? tabTitle(first, windows: windows, resources: resources)
+                                let title = groupTitleMember(group, members: tabs).map { tabTitle($0, windows: windows, resources: resources) }
+                                    ?? group.paneID.map { linkedTabs.title(for: $0) }
+                                    ?? tabTitle(first, windows: windows, resources: resources)
                                 let key = group.paneID.flatMap { linkedTabs.colorKey(for: $0) } ?? String(describing: group)
                                 let panes = tabs.compactMap { windows[$0] }.flatMap(\.panes)
                                 let attention = AgentAttention(panes: panes)
@@ -273,12 +281,21 @@
             if let window = windows[tab] {
                 return window.windowName.isEmpty ? "Window \(window.windowIndex)" : window.windowName
             }
-            switch resources[tab] {
+            return resources[tab].map(resourceTitle) ?? "Tabs"
+        }
+
+        private func resourceTitle(_ resource: PaneLinkedTabID) -> String {
+            switch resource {
             case let .file(id): return files.first { $0.id == id }?.title ?? "Files"
-            case let .browser(id): return browsers.first { $0.id == id }?.title ?? "Browser"
+            case let .browser(id):
+                let title = browsers.first { $0.id == id }?.title ?? ""
+                return title.isEmpty ? "Browser" : title
             case let .simulator(id): return simulators.first { $0.id == id }?.title ?? "Simulator"
-            case nil: return "Tabs"
             }
+        }
+
+        private func groupTitleMember(_ group: RoomTabGroup, members: [RoomTabID]) -> RoomTabID? {
+            RoomTabEntry.titleMember(in: members, selected: selectedRoomTab, lastSelected: lastSelectedGroupTabs[group])
         }
 
         private func groupLabel(_ title: String, count: Int, colorKey: String?, attention: AgentAttention? = nil) -> some View {

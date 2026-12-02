@@ -27,6 +27,18 @@ struct IOSPaneLinkedTabs {
         PaneLinkedTabs.groups(items: items, paneOrder: windows.flatMap(\.panes).map(\.paneId), sourcePane: sourcePaneID)
     }
 
+    func groupSelection(_ selection: RoomTabID?, layout: RoomTabLayout?, topLevelOrder: [IOSTopLevelTabID]) -> RoomTabGroupSelection<RoomTabID>? {
+        guard let selection else { return nil }
+        if case .window = selection, layout?.groups[selection] == nil {
+            return nil
+        }
+        if let layout {
+            return RoomTabEntry.groupSelection(selection, in: sharedEntries(layout, topLevelOrder: topLevelOrder))
+        }
+        guard let resource = items.first(where: { $0.roomTabID == selection }), let pane = sourcePaneID(resource) else { return nil }
+        return .init(group: .pane(pane), tab: selection)
+    }
+
     func adjacentLinkedTab(_ tab: PaneLinkedTabID, direction: Int, layout: RoomTabLayout?) -> PaneLinkedTabs.Destination<PaneLinkedTabID>? {
         guard let layout else { return PaneLinkedTabs.adjacent(to: tab, direction: direction, groups: groups) }
         let id = tab.roomTabID

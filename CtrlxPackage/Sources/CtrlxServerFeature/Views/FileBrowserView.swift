@@ -288,6 +288,7 @@ final class FileBrowserState {
 final class RoomFileTabsState {
     /// Device-local keyboard target; never persisted or sent to the Host.
     var isRightPaneFocused = false
+    var lastSelectedGroupTabs: [Bool: [RoomTabGroup: TabDragPayload]] = [:]
 
     static func migrateSession(_ rename: RoomRenameMapping, in sessions: inout [String: RoomFileTabsState]) {
         guard let tabs = sessions.removeValue(forKey: rename.oldName) else { return }
@@ -1212,6 +1213,9 @@ final class RoomFileTabsState {
         rightSide = Set(rightSide.map { $0.remappingWindowID(using: mapping) })
         selectedRight = selectedRight?.remappingWindowID(using: mapping)
         tabOrder = tabOrder.map { $0.remappingWindowID(using: mapping) }
+        lastSelectedGroupTabs = lastSelectedGroupTabs.mapValues { groups in
+            groups.mapValues { $0.remappingWindowID(using: mapping) }
+        }
         manualTabGroups = Dictionary(manualTabGroups.map { ($0.key.remappingWindowID(using: mapping), $0.value) }, uniquingKeysWith: { first, _ in first })
     }
 

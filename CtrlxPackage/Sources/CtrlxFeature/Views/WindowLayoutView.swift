@@ -303,6 +303,14 @@
             return fileWorkspace.selectedID.map(PaneLinkedTabID.file)
         }
 
+        private var selectedRoomTab: RoomTabID? {
+            selectedLinkedTab?.roomTabID ?? window?.roomTabID
+        }
+
+        private var selectedGroupTab: RoomTabGroupSelection<RoomTabID>? {
+            linkedTabs.groupSelection(selectedRoomTab, layout: sharedTabLayout, topLevelOrder: fileWorkspace.topLevelTabOrder)
+        }
+
         private var selectedLinkedTabShortcuts: (window: TmuxWindow?, scope: WindowShortcutScope)? {
             guard let selectedLinkedTab else { return nil }
             let source = linkedTabs.returnTarget(for: selectedLinkedTab, openedFrom: nil)
@@ -819,6 +827,11 @@
                 }
                 .onChange(of: fileWorkspace.recoverySnapshots) { _, _ in saveFileWorkspace() }
                 .onChange(of: fileWorkspace.selectedID) { _, _ in saveFileWorkspace() }
+                .onChange(of: selectedGroupTab, initial: true) { _, selection in
+                    if let selection {
+                        fileWorkspace.lastSelectedGroupTabs[selection.group] = selection.tab
+                    }
+                }
                 .onChange(of: relayClient.simulatorTabs) { _, _ in
                     let shouldFit = simulatorSelection.syncTabs(Set(roomSimulators.map(\.id)))
                     if shouldFit, terminalIsVisible, relayClient.isHostConnected, scenePhase == .active {
@@ -850,6 +863,8 @@
                         selectedFileID: fileWorkspace.selectedID,
                         selectedBrowserID: browserSelection.selectedID,
                         selectedSimulatorID: simulatorSelection.selectedID,
+                        selectedRoomTab: selectedRoomTab,
+                        lastSelectedGroupTabs: fileWorkspace.lastSelectedGroupTabs,
                         canCloseSimulator: relayClient.hostSupportsSimulatorClosing,
                         canCreateIndependentResources: relayClient.hostSupportsIndependentResources,
                         isConnected: relayClient.isHostConnected,
