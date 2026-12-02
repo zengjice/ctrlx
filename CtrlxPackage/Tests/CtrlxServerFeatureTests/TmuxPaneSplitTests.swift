@@ -19,6 +19,7 @@ struct TmuxPaneSplitTests {
             do {
                 let before = await service.refreshPanes()
                 let source = try #require(before.first { $0.paneId == created.paneId })
+                try #require(try await waitForCurrentPath(of: source.paneId, in: service, expected: directory) == directory.resolvingSymlinksInPath())
                 let identity = try #require(source.workspaceIdentity)
                 let executor = TmuxCommandExecutor(tmuxService: service)
                 let command = CommandMessage(paneId: source.paneId, command: SplitTmuxPane(direction: horizontal ? .horizontal : .vertical, sizeFraction: fraction).commandType, expectedWorkspacePane: identity)

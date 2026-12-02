@@ -17,6 +17,8 @@ struct TmuxAgentRestartTests {
     func terminalLifecycle(mode: String) async throws {
         let directory = URL(fileURLWithPath: "/tmp/ctrlx-restart-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Shell shutdown must not race fixture removal by writing history.
+        try Data("unset HISTFILE\n".utf8).write(to: directory.appendingPathComponent(".zshrc"))
         let socket = directory.appendingPathComponent("tmux.sock").path
         let binary = try #require(TmuxBinaryLocator.liveValue.find())
         let runner = ProcessRunner.liveValue
@@ -114,7 +116,7 @@ struct TmuxAgentRestartTests {
                 let marker = directory.appendingPathComponent("resumed.txt")
                 if mode == "environment" {
                     for file in [".bash_profile", ".zshrc"] {
-                        try Data("export CTRLX_RESTART_UPDATED_ENV=fresh\n".utf8).write(to: directory.appendingPathComponent(file))
+                        try Data("unset HISTFILE\nexport CTRLX_RESTART_UPDATED_ENV=fresh\n".utf8).write(to: directory.appendingPathComponent(file))
                     }
                 }
                 let output = mode == "environment" ? #"printf 'resumed[%s]' "$CTRLX_RESTART_UPDATED_ENV""# : "printf resumed"

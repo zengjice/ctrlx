@@ -76,7 +76,14 @@ struct BrowserExtensionControlTests {
         let (service, _, source) = try await RemoteBrowserControlTests().fixture()
         var framesAfterStore = 0
         let session = RemoteBrowserSession(tab: source, managesExtensions: true) { request in
-            let response = try await service.handleBrowser(request, viewerID: "legacy")
+            // Legacy Viewers do not opt in to responses without image bytes.
+            let legacyRequest = BrowseBrowser(
+                sessionName: request.sessionName, tabID: request.tabID, surfaceID: request.surfaceID,
+                controlID: request.controlID, generation: request.generation,
+                frameMaxDimension: request.frameMaxDimension, selectMenus: request.selectMenus,
+                operation: request.operation, sourcePaneID: request.sourcePaneID
+            )
+            let response = try await service.handleBrowser(legacyRequest, viewerID: "legacy")
             if response.extensions?.openedStoreTab != nil {
                 framesAfterStore += 1
             }

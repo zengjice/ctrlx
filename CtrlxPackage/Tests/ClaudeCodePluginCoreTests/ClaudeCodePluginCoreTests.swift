@@ -93,8 +93,9 @@ struct ClaudeCodePluginCoreTests {
     func nativeFork() async throws {
         let id = UUID().uuidString
         try await withDependencies {
-            $0[ProcessRunner.self].runWithExactEnvironment = { _, arguments, _, _, _, _ in
-                #expect(Array(arguments.prefix(2)) == ["-C", "/Host/new repo"])
+            $0[ProcessRunner.self].runWithExactEnvironment = { executable, arguments, _, _, _, _ in
+                #expect(executable == "/usr/bin/script")
+                #expect(Array(arguments.prefix(5)) == ["-q", "/dev/null", "/usr/bin/env", "-C", "/Host/new repo"])
                 #expect(arguments.last?.contains("'/tools/my claude' '-p'") == true)
                 return try ProcessResult(exitCode: 0, stdout: ClaudeForkDefaultModelTests.response(model: "claude-default-model"), stderr: Data())
             }
