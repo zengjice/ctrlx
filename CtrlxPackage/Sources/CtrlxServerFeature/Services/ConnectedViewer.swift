@@ -1300,7 +1300,8 @@ final public class ConnectedViewer: Identifiable {
     private func enqueueEncrypted(_ message: WebSocketMessage, isValid: @escaping @MainActor () -> Bool = { true }, onSent: @escaping @Sendable (Bool) -> Void = { _ in }) -> Task<Void, Never> {
         let generation = connectionGeneration.current
         let sendId = UUID()
-        pendingSendEnqueuedAt[sendId] = ContinuousClock.now
+        let queuedAt = ContinuousClock.now
+        pendingSendEnqueuedAt[sendId] = queuedAt
         recordSendQueue()
 
         if
@@ -1353,6 +1354,7 @@ final public class ConnectedViewer: Identifiable {
                 onSent(false)
                 return
             }
+            RelayTrafficMetrics.shared.recordWait(.sourceQueue, since: queuedAt)
             let sent = await self.performEncryptedSend(message, generation: generation)
             onSent(sent)
         }
