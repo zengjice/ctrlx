@@ -52,7 +52,7 @@ func macOnlyTargetDependencies(for target: String) -> [Target.Dependency] {
         case "CtrlxServerFeatureTests":
             return [.swiftTerm, .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS]))]
         case "CtrlxExternalServerTests":
-            return [.swiftTerm, "CtrlxCommon"]
+            return [.swiftTerm, "CtrlxCommon", "CtrlxServerFeature", .dependenciesTestSupport]
         case "CtrlxE2E":
             return [.argumentParser]
         case "CtrlxCLI":
@@ -329,6 +329,7 @@ var targets: [Target] = [
         name: "CtrlxNetworking",
         dependencies: [
             .ctrlxEncryption,
+            .crypto,
         ]
     ),
     // The durable plugin contract: PluginCore / PluginHost / IngressFrame /

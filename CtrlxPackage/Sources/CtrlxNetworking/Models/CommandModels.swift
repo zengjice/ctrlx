@@ -1482,6 +1482,8 @@ public struct CommandMessage: Codable, Sendable, Identifiable {
     public let paneId: String
     public let command: CommandType
     public let timestamp: Date
+    public let knownResponseID: String?
+    public let readLifetimeMilliseconds: Int?
 
     /// Optional, capability-gated identity for terminal input, layout/selection, close and source-bound Files.
     /// Window actions compare server/window identity, independently of the active pane.
@@ -1493,12 +1495,16 @@ public struct CommandMessage: Codable, Sendable, Identifiable {
         paneId: String,
         command: CommandType,
         timestamp: Date = Date(),
-        expectedWorkspacePane: WorkspacePaneIdentity? = nil
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        knownResponseID: String? = nil,
+        readLifetimeMilliseconds: Int? = nil
     ) {
         self.id = id
         self.paneId = paneId
         self.command = command
         self.timestamp = timestamp
+        self.knownResponseID = knownResponseID
+        self.readLifetimeMilliseconds = readLifetimeMilliseconds
         self.expectedWorkspacePane = expectedWorkspacePane
     }
 }
@@ -1520,6 +1526,8 @@ public struct RunningProcessInfo: Codable, Sendable, Equatable {
 
 /// Response to a command execution
 public struct CommandResponseMessage: Codable, Sendable {
+    public let unchangedResponseID: String?
+    public let responseGeneratedAt: Date?
     public let commandId: UUID
     public let success: Bool
     public let error: String?
@@ -1581,8 +1589,12 @@ public struct CommandResponseMessage: Codable, Sendable {
         agentModelShortcutPreferences: AgentModelShortcutPreferences? = nil,
         agentHookTrust: AgentHookTrustResult? = nil,
         agentHooksRefreshed: Bool? = nil,
-        codexQuestionsHandled: Bool? = nil
+        codexQuestionsHandled: Bool? = nil,
+        unchangedResponseID: String? = nil,
+        responseGeneratedAt: Date? = nil
     ) {
+        self.unchangedResponseID = unchangedResponseID
+        self.responseGeneratedAt = responseGeneratedAt
         self.commandId = commandId
         self.success = success
         self.error = error

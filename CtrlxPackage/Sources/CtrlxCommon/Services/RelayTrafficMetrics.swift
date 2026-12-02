@@ -1,0 +1,77 @@
+import CtrlxNetworking
+import Foundation
+import Logging
+import os.lock
+
+/// Bounded, content-free aggregates. No account, pane, URL or command labels.
+final public class RelayTrafficMetrics: Sendable {
+    public enum Wait: String, CaseIterable, Sendable { case sourceQueue, encoding, encryption, decryption, decoding, forwarding, commandRoundTrip }
+    public struct Bytes: Sendable, Equatable {
+        public var rawSamples = 0
+        public var raw = 0
+        public var messages = 0
+        public var json = 0
+        public var sealed = 0
+        public var wire = 0
+    }
+
+    public struct Snapshot: Sendable {
+        public var bytes: [RelayTrafficClass: Bytes] = [:]
+        public var waits: [Wait: [Int]] = [:]
+    }
+
+    private struct State {
+        var snapshot = Snapshot()
+        var nextEmission = ContinuousClock.now
+    }
+
+    public static let shared = RelayTrafficMetrics()
+    public static let bucketsMilliseconds = [1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, Int.max]
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let logger = Logger(label: "com.jicezeng.ctrlx.relaytraffic")
+    public init() { }
+    public func snapshot() -> Snapshot {
+        state.withLock { $0.snapshot }
+    }
+
+    public func recordMessage(_ kind: RelayTrafficClass, jsonBytes: Int, sealedBytes: Int, rawBytes: Int? = nil) {
+        state.withLock {
+            if let rawBytes {
+                $0.snapshot.bytes[kind, default: Bytes()].rawSamples += 1
+                $0.snapshot.bytes[kind, default: Bytes()].raw += rawBytes
+            }
+            $0.snapshot.bytes[kind, default: Bytes()].messages += 1
+            $0.snapshot.bytes[kind, default: Bytes()].json += jsonBytes
+            $0.snapshot.bytes[kind, default: Bytes()].sealed += sealedBytes
+        }
+    }
+
+    public func recordWire(_ kind: RelayTrafficClass, bytes: Int) {
+        state.withLock { $0.snapshot.bytes[kind, default: Bytes()].wire += bytes }
+        emitIfNeeded()
+    }
+
+    public func recordWait(_ kind: Wait, since start: ContinuousClock.Instant) {
+        let duration = start.duration(to: .now).components
+        let milliseconds = Int(duration.seconds * 1_000 + duration.attoseconds / 1_000_000_000_000_000)
+        let index = Self.bucketsMilliseconds.firstIndex { milliseconds <= $0 } ?? Self.bucketsMilliseconds.count - 1
+        state.withLock {
+            $0.snapshot.waits[kind, default: Array(repeating: 0, count: Self.bucketsMilliseconds.count)][index] += 1
+        }
+    }
+
+    private func emitIfNeeded() {
+        let snapshot: Snapshot? = state.withLock {
+            guard ContinuousClock.now >= $0.nextEmission else { return nil }
+            $0.nextEmission = .now + .seconds(10)
+            return $0.snapshot
+        }
+        guard let snapshot else { return }
+        let bytes = RelayTrafficClass.allCases.compactMap { kind -> String? in
+            guard let value = snapshot.bytes[kind] else { return nil }
+            return "\(kind.rawValue)=\(value.messages)/\(value.rawSamples):\(value.raw)/\(value.json)/\(value.sealed)/\(value.wire)"
+        }.joined(separator: " ")
+        let waits = Wait.allCases.compactMap { kind in snapshot.waits[kind].map { "\(kind.rawValue)=\($0)" } }.joined(separator: " ")
+        logger.debug("Relay traffic messages/rawSamples:raw/json/sealed/wire: \(bytes); wait buckets ms: \(waits)")
+    }
+}

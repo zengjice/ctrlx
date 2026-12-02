@@ -43,6 +43,74 @@ graph TB
     TS --> IV
 ```
 
+## Shared Relay transport (version 2)
+
+Host registration, Viewer registration and the encrypted `peerHello` all advertise
+`relayTransportVersion = 2`. Use the binary path only after the Relay and both peers
+support it and the local hello has been sent. A missing version keeps the existing
+JSON envelope; no minimum App version bump or E2EE downgrade is required. Deploy
+Relay first, then clients. A rollback to an older Relay selects the legacy path.
+Presence messages carry a Relay socket `connectionID`: registration refreshes keep
+it, a replacement socket gets a new ID. Repeated hello/presence must not clear
+partial messages, pending reads or a healthy peer's capabilities. Device keys are
+also compared; the socket ID does not replace E2EE authentication.
+
+`RelayPeerTransport` encodes each business message, optionally applies bounded LZ4
+compression to text/state, encrypts it with the existing per-pair E2EE session, then
+splits the binary ciphertext envelope into 16 KiB chunks. The 29-byte `CXR2` header
+carries a message UUID, offset and total, never plaintext business metadata. JPEG,
+AAC and file replies do not get another general-purpose compression pass. Inner
+business JSON still represents binary fields as Base64; this removes the **outer**
+Base64 layer, not both layers. Plaintext expansion and ciphertext message size are
+bounded below/at 1 MiB, respectively.
+
+At most four chunks per sender await Relay forwarding. The Relay writes each chunk
+to the current paired destination, checks that neither socket was replaced, then
+returns a 29-byte ACK. The account is paced and charged for **both** chunk and ACK.
+ACK means a socket write completed, not that the peer decrypted, rendered or
+executed the operation. Pings remain liveness probes, not forwarding progress.
+RPC deadlines and socket liveness remain separate: a deliberately low account rate
+can legitimately delay ACKs, so there is no fixed per-fragment disconnect timer.
+Fire-and-forget terminal keys and browser audio return after the socket write,
+without waiting for one Relay round trip per batch. Fully written messages can
+pipeline in socket order while their ACKs still occupy the four forwarding credits.
+Terminal output and file replies continue waiting for forwarding feedback.
+
+The sender admits at most 256 jobs / 4 MiB plaintext, reserving 32 jobs / 1 MiB
+for interactive, terminal and audio traffic. Scheduling preserves each terminal,
+input/write flow, upload and state sequence, gives small interactive work priority,
+and grants the oldest eligible work every eighth turn. Unstarted audio older than
+500 ms may be dropped; partial messages and terminal bytes are never dropped.
+Unstarted cancelled jobs are removed. Once transmission starts it completes or the
+connection fails; cancellation/timeout does not prove a write was not executed.
+Disposable reads carry a relative lifetime, measured on Host receipt, allowing an
+expired reply to be dropped before transmission without comparing device clocks.
+
+The receiver bounds partial reassembly to eight messages / 4 MiB and business
+dispatch to 1,024 queued entries / 4 MiB. Forwarding ACKs are handled outside that
+FIFO so a business handler awaiting a send cannot deadlock the receive loop.
+Disconnect/replacement clears credits, reassembly, conditional-read and state bases.
+Relay admission additionally bounds all queued/active frames of one account to
+8 MiB / 4,096 entries across pairings and directions; the existing per-socket bound
+still applies. Its shared rate limiter yields between at most 50 ms of prepaid
+bandwidth, including legacy envelopes/APNs, so another connection's small message
+can progress without waiting for an entire large envelope. This is an account
+ceiling, not a guaranteed bandwidth reservation or a global egress shaper.
+
+Session broadcasts share one in-flight snapshot build. Every Viewer retains its
+own latest pending snapshot and independent authorization/encryption. Version-2
+snapshots can use a smaller authenticated patch containing changed/removed panes
+and top-level fields. A mismatched base requests one full snapshot; reconnect also
+starts full. Legacy peers always receive full snapshots. Dashboard, chat and
+workflow reads keep their existing cursor APIs and use content IDs for unchanged
+replies; identical concurrent reads share one request per Host connection, target,
+identity and timeout. Cancellation is per consumer. Host authorization still runs
+on each actual request. Concurrent-read sharing requires the Relay socket identity;
+older Relays retain independent reads. No general-purpose subscription broker is introduced.
+
+See [the audit and implementation evidence](relay-communication-audit.md#11-本轮落地与验收)
+and [transport monitoring](monitoring.md#transport-observations).
+
 ## Subscription identity during workspace recovery
 
 `StartTerminalStream` and `StopTerminalStream` carry the Viewer's lease UUID.

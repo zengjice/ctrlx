@@ -209,6 +209,7 @@ extension AgentBrowserService {
             guard frame.isValid else { throw RemoteBrowserError.message("Invalid or oversized browser frame.") }
             let lease = renewBrowserControl(request, viewerID: viewerID)
             return RemoteBrowserResponse(tab: descriptor(tab), frame: frame, controlID: lease?.id)
+                .omittingUnchangedFrame(knownID: request.knownFrameID)
         default:
             guard let lease = renewBrowserControl(request, viewerID: viewerID) else {
                 throw RemoteBrowserError.message("Control expired. Take Control again.")

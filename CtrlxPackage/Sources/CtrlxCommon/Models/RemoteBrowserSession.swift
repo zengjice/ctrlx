@@ -41,6 +41,7 @@ final public class RemoteBrowserSession {
     @ObservationIgnored private var inputEpoch = UUID()
     @ObservationIgnored private let controlReleases: RemoteBrowserControlReleases
     @ObservationIgnored public var frameMaxDimension: Int?
+    @ObservationIgnored private let previewPoller = RemotePreviewPoller()
 
     public convenience init(
         tab: RemoteBrowserTab,
@@ -110,7 +111,8 @@ final public class RemoteBrowserSession {
             generation: generation ?? frame?.generation,
             frameMaxDimension: operation == .frame ? frameMaxDimension : nil,
             selectMenus: managesExtensions ? nil : true,
-            operation: scoped(operation)
+            operation: scoped(operation),
+            knownFrameID: operation == .frame ? frame?.contentID : nil
         )
     }
 
@@ -190,10 +192,11 @@ final public class RemoteBrowserSession {
                 do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
                 continue
             }
+            let cachedFrame = frame
             let sent = request(.frame)
             let sentInputEpoch = inputEpoch
             do {
-                let response = try await send(sent)
+                let response = try await send(sent).restoringFrame(from: cachedFrame, requestedID: sent.knownFrameID)
                 try Task.checkCancellation()
                 if managesExtensions, epoch == current, sent.controlID != controlID {
                     continue
@@ -212,6 +215,7 @@ final public class RemoteBrowserSession {
                     return
                 }
                 guard let frame = response.frame, frame.isValid else { return }
+                previewPoller.received(unchanged: self.frame == frame)
                 if self.frame != frame {
                     self.frame = frame
                 }
@@ -246,11 +250,12 @@ final public class RemoteBrowserSession {
                     }
                 }
             }
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            await previewPoller.wait()
         }
     }
 
     public func stop() {
+        previewPoller.wake()
         watching = false
         epoch = UUID()
         releaseControl()
@@ -494,6 +499,7 @@ final public class RemoteBrowserSession {
     }
 
     public func submit(_ operation: RemoteBrowserOperation, generation: UInt64) {
+        previewPoller.wake()
         guard watching, let controlID else { return }
         if selectMenu != nil, case let .pointer(pointer) = operation, pointer.kind != .up {
             return
@@ -550,6 +556,7 @@ final public class RemoteBrowserSession {
                 let (operation, generation) = self.inputs.removeFirst()
                 do {
                     let response = try await self.send(self.request(operation, generation: generation))
+                    previewPoller.wake()
                     guard
                         !Task.isCancelled, self.epoch == current, self.inputEpoch == inputGeneration,
                         self.controlID == controlID else { return }

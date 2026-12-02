@@ -197,8 +197,12 @@ actor ConnectionHub {
         var host = 0
         var viewer = 0
         for pairConnections in connections.values {
-            if pairConnections[.host] != nil { host += 1 }
-            if pairConnections[.viewer] != nil { viewer += 1 }
+            if pairConnections[.host] != nil {
+                host += 1
+            }
+            if pairConnections[.viewer] != nil {
+                viewer += 1
+            }
         }
         return ConnectionCounts(host: host, viewer: viewer)
     }
@@ -209,6 +213,41 @@ actor ConnectionHub {
     }
 
     // MARK: - Sending Messages
+
+    func setTransportVersion(_ version: Int?, pairId: String, deviceType: DeviceType) {
+        connections[pairId]?[deviceType]?.relayTransportVersion = version
+    }
+
+    func supportsTransport(pairId: String, deviceType: DeviceType) -> Bool {
+        connections[pairId]?[deviceType]?.relayTransportVersion == RelayTransportFrame.version
+    }
+
+    /// Never ACK a missing/replaced destination or a failed write. The sender
+    /// must recover the connection, rather than treating a lost frame as sent.
+    func forwardTransportChunk(
+        _ data: Data,
+        frame: RelayTransportFrame,
+        pairId: String,
+        sender: DeviceType,
+        source: WebSocket,
+        expectedTarget: WebSocket
+    ) async throws -> Bool {
+        let target: DeviceType = sender == .host ? .viewer : .host
+        guard
+            isCurrent(pairId: pairId, deviceType: sender, webSocket: source),
+            let destination = connections[pairId]?[target],
+            destination.relayTransportVersion == RelayTransportFrame.version,
+            destination.webSocket === expectedTarget else { return false }
+        do { try await destination.webSocket.send(raw: data, opcode: .binary) }
+        catch { throw RelayTransportError.disconnected }
+        guard
+            isCurrent(pairId: pairId, deviceType: sender, webSocket: source),
+            isCurrent(pairId: pairId, deviceType: target, webSocket: destination.webSocket) else { return false }
+        let acknowledgement = try frame.acknowledgement.encode()
+        do { try await source.send(raw: acknowledgement, opcode: .binary) }
+        catch { throw RelayTransportError.disconnected }
+        return true
+    }
 
     /// Send a message to a specific device
     func send(_ message: WebSocketMessage, to pairId: String, deviceType: DeviceType) async {
@@ -233,6 +272,7 @@ actor ConnectionHub {
 
     /// Sends a validated encrypted frame without decoding and re-encoding its
     /// base64 ciphertext. The bytes received from the sender remain unchanged.
+    @discardableResult
     func sendRawEncryptedFrame(
         _ data: Data,
         kind: RelayFrameKind,
@@ -240,11 +280,11 @@ actor ConnectionHub {
         deviceType: DeviceType,
         sender: DeviceType,
         sourceWebSocket: WebSocket
-    ) async {
+    ) async -> Bool {
         // Recheck at the actual send boundary. A replacement can arrive while
         // envelope validation or RelayService's actor calls are suspended.
-        guard isCurrent(pairId: pairId, deviceType: sender, webSocket: sourceWebSocket) else { return }
-        await sendEncoded(
+        guard isCurrent(pairId: pairId, deviceType: sender, webSocket: sourceWebSocket) else { return false }
+        return await sendEncoded(
             data,
             to: pairId,
             deviceType: deviceType,
@@ -253,20 +293,21 @@ actor ConnectionHub {
         )
     }
 
+    @discardableResult
     private func sendEncoded(
         _ data: Data,
         to pairId: String,
         deviceType: DeviceType,
         messageType: String,
         frameKind: RelayFrameKind? = nil
-    ) async {
+    ) async -> Bool {
         guard let connection = connections[pairId]?[deviceType] else {
             logger.warning("Cannot send message - no connection", metadata: [
                 "pairId": "\(pairId)",
                 "targetDevice": "\(deviceType)",
                 "messageType": "\(messageType)",
             ])
-            return
+            return false
         }
 
         do {
@@ -280,6 +321,7 @@ actor ConnectionHub {
                 "targetDevice": "\(deviceType)",
                 "messageType": "\(messageType)",
             ])
+            return true
         } catch {
             logger.error("Failed to send message, cleaning up dead connection", metadata: [
                 "pairId": "\(pairId)",
@@ -293,13 +335,14 @@ actor ConnectionHub {
             // was failing on the old one. Evicting by (pairId, deviceType) here would
             // drop the fresh connection and falsely notify the peer of a disconnect.
             let removed = unregisterIfCurrent(pairId: pairId, deviceType: deviceType, webSocket: connection.webSocket)
-            guard removed else { return }
+            guard removed else { return false }
             connection.close()
 
             // Notify the peer device that this device disconnected
             let peerDevice: DeviceType = deviceType == .host ? .viewer : .host
             let disconnectMessage: WebSocketMessage = deviceType == .host ? .hostDisconnected : .viewerDisconnected
             await send(disconnectMessage, to: pairId, deviceType: peerDevice)
+            return false
         }
     }
 
@@ -308,7 +351,9 @@ actor ConnectionHub {
         guard let pairConnections = connections[pairId] else { return }
 
         for (deviceType, _) in pairConnections {
-            if deviceType == excluding { continue }
+            if deviceType == excluding {
+                continue
+            }
             // Use send() which handles dead connection cleanup
             await send(message, to: pairId, deviceType: deviceType)
         }

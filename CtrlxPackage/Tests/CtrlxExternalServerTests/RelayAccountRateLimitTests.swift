@@ -135,4 +135,24 @@ struct RelayAccountRateLimitTests {
     }
 
     private struct Denied: Error { }
+
+    @Test("A small same-account operation gets a turn during a large transfer")
+    func smallMessagesDoNotWaitForWholeFrames() async throws {
+        let limiter = RelayAccountRateLimiter()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let large = Task {
+            try await limiter.wait(account: "alice", bytes: 932_300) {
+                signal.yield()
+                return 2_500_000
+            }
+        }
+        for await _ in started {
+            break
+        }
+        let start = ContinuousClock.now
+        try await limiter.wait(account: "alice", bytes: 512) { 2_500_000 }
+        #expect(start.duration(to: .now) < .milliseconds(500))
+        large.cancel()
+        await #expect(throws: CancellationError.self) { try await large.value }
+    }
 }

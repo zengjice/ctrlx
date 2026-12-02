@@ -119,6 +119,8 @@ overwrites untrusted incoming forwarding headers; see
 Monthly traffic is shared across the account's Hosts and paired Viewers. Months
 start at 00:00 in Asia/Shanghai. Each admitted encrypted forwarding counts its
 complete application envelope once; both directions and each Viewer count.
+Negotiated v2 forwarding also charges the chunk headers and the Relay ACKs sent
+back to the source; these are public egress too.
 APNs delivery counts the encoded notification body. Controlled pairing, status
 and heartbeat traffic is free and rate-limited. These bytes exclude TCP/TLS
 overhead and do not equal the cloud provider's network bill.
@@ -127,9 +129,14 @@ Each account also has a shared bandwidth limit, default **2.5 Mbps** (decimal
 2,500,000 bits/s, or 312,500 bytes/s). All pairings, both forwarding directions
 and APNs bodies share it; opening more connections does not multiply the limit.
 Traffic waits asynchronously before forwarding, without accumulating an idle
-burst. Messages retain their per-connection order. This shapes application
-payloads, not TCP/TLS overhead or a strict instantaneous network-interface rate:
-WebSocket messages remain whole, up to the existing 1 MiB frame limit.
+burst, yielding the account turn every at most 50 ms of bandwidth prepayment.
+Messages retain each ordered stream's order. This shapes application payloads,
+not TCP/TLS overhead or a strict instantaneous network-interface rate. Legacy
+WebSocket envelopes remain whole (up to 1 MiB). When the Relay and both peers
+advertise transport v2, each encrypted message instead uses 16 KiB chunks and
+at most four unacknowledged chunks per sender. Account-wide queued/active work
+is limited to 8 MiB / 4,096 frames across connections. These changes need no new
+operator setting; see [the transport contract](streaming-architecture.md#shared-relay-transport-version-2).
 Heartbeats use a separate bounded lane so a bulk transfer cannot block liveness.
 The existing bounded inbound queues still disconnect an overflowing producer
 instead of dropping terminal bytes or growing memory without limit. Open mode

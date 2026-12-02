@@ -3,6 +3,8 @@ import Vapor
 
 /// Represents an active WebSocket connection
 struct Connection: Sendable {
+    let id = UUID()
+
     /// The pair this connection belongs to
     let pairId: String
 
@@ -15,6 +17,7 @@ struct Connection: Sendable {
     /// The WebSocket connection
     let webSocket: WebSocket
 
+    var relayTransportVersion: Int? = nil
     var principal: RelayPrincipal? = nil
 
     /// Stop and discard the old inbound FIFO when a reconnect replaces it.

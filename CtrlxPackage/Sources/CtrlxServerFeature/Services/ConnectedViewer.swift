@@ -146,6 +146,16 @@ final public class ConnectedViewer: Identifiable {
     private var reconnectionDelayTask: Task<Void, Never>?
 
     /// Task for receiving messages
+    private let peerTransport = RelayPeerTransport()
+    private let messageInbox = RelayMessageInbox()
+    private var relaySupportsTransport = false
+    private var peerSupportsTransport = false
+    private var localTransportHelloSent = false
+    private var peerConnection: ViewerConnectedMessage?
+    private var statePush: Task<Void, Never>?
+    private var statePushRequested = false
+    private var pendingStateSnapshot: SessionStateMessage?
+
     private var receiveTask: Task<Void, Never>?
 
     /// Task for ping/pong keep-alive
@@ -582,25 +592,46 @@ final public class ConnectedViewer: Identifiable {
         )
         await sendEncrypted(.peerHello(hello))
         if connectionGeneration.isCurrent(generation), state.isConnected {
+            localTransportHelloSent = true
             quickPhraseSync?.didSendHello()
         }
     }
 
     /// Proactively push current session state to viewer
-    public func pushSessionState() async {
-        guard state.isConnected, isViewerConnected else {
-            logger.debug("Not connected to viewer, skipping session state push")
-            return
-        }
+    public func pushSessionState(_ snapshot: SessionStateMessage? = nil) async {
+        await enqueueSessionState(snapshot).value
+    }
 
-        guard let onSessionStateRequest else {
-            logger.warning("Cannot push session state: no handler set")
-            return
+    func enqueueSessionState(_ snapshot: SessionStateMessage? = nil) -> Task<Void, Never> {
+        statePushRequested = true
+        pendingStateSnapshot = snapshot
+        if let statePush {
+            return statePush
         }
-
-        let sessionState = await onSessionStateRequest().withPairId(id)
-        logger.info("Pushing session state to viewer: \(viewerName)")
-        await sendEncrypted(.sessionState(sessionState))
+        let generation = connectionGeneration.current
+        let push = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                statePushRequested = false
+                guard state.isConnected, isViewerConnected, connectionGeneration.isCurrent(generation) else { break }
+                let snapshot = pendingStateSnapshot
+                pendingStateSnapshot = nil
+                let state: SessionStateMessage?
+                if let snapshot {
+                    state = snapshot
+                } else {
+                    state = await onSessionStateRequest?()
+                }
+                guard connectionGeneration.isCurrent(generation), let state else { break }
+                await sendEncrypted(.sessionState(state.withPairId(id)))
+            } while
+                statePushRequested && !Task.isCancelled
+            if connectionGeneration.isCurrent(generation) {
+                statePush = nil
+            }
+        }
+        statePush = push
+        return push
     }
 
     /// Push the complete enabled-plugin presentation set to this viewer
@@ -752,8 +783,50 @@ final public class ConnectedViewer: Identifiable {
         do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
+            if RelayTransportFrame.recognizes(data) {
+                let frame = try RelayTransportFrame(decoding: data)
+                if frame.isAcknowledgement {
+                    _ = try peerTransport.receive(data)
+                } else {
+                    guard
+                        messageInbox.enqueue(bytes: data.count, handle: { [weak self] in
+                            guard let self else { return }
+                            do {
+                                guard self.relaySupportsTransport else { throw RelayTransportError.invalidFrame }
+                                if let assembled = try self.peerTransport.receive(data) {
+                                    await self.handleWebSocketMessage(assembled)
+                                }
+                            } catch {
+                                self.logger.error("Invalid Relay transport frame: \(error)")
+                                if let socket = self.webSocketTask {
+                                    await self.handleDisconnection(failedTask: socket)
+                                }
+                            }
+                        }) else {
+                        if let socket = webSocketTask {
+                            await handleDisconnection(failedTask: socket)
+                        }
+                        return
+                    }
+                }
+                return
+            }
             let wsMessage = try decoder.decode(WebSocketMessage.self, from: data)
-            await handleWebSocketMessage(wsMessage)
+            let size: Int
+            if case let .encrypted(envelope) = wsMessage {
+                size = envelope.payload.ciphertext.count
+            } else {
+                size = data.count
+            }
+            guard
+                messageInbox.enqueue(wsMessage, bytes: size, handle: { [weak self] message in
+                    await self?.handleWebSocketMessage(message)
+                }) else {
+                if let task = webSocketTask {
+                    await handleDisconnection(failedTask: task)
+                }
+                return
+            }
         } catch {
             logger.error("Failed to decode WebSocket message: \(error)")
         }
@@ -765,7 +838,7 @@ final public class ConnectedViewer: Identifiable {
         let decryptedMessage: WebSocketMessage
         if case .encrypted = message {
             do {
-                decryptedMessage = try await message.decrypt(using: e2eeService)
+                decryptedMessage = try await peerTransport.decrypt(message, using: e2eeService)
                 logger.trace("Decrypted message", metadata: ["type": "\(decryptedMessage.messageType)"])
             } catch {
                 logger.error("Failed to decrypt message: \(error)")
@@ -777,6 +850,7 @@ final public class ConnectedViewer: Identifiable {
 
         switch decryptedMessage {
         case let .hostRegistered(response):
+            relaySupportsTransport = response.relayTransportVersion == RelayTransportFrame.version
             registrationRetryTask?.cancel()
             registrationRetryTask = nil
 
@@ -823,6 +897,8 @@ final public class ConnectedViewer: Identifiable {
             }
 
         case let .command(command):
+            let readDeadline = command.readDeadline
+            let replyIsCurrent: @MainActor () -> Bool = { readDeadline.map { ContinuousClock.now < $0 } ?? true }
             let isPreviewFrame: Bool? = switch command.command {
             case let .browseBrowser(request): request.operation == .frame || request.operation == .extensions(.frame)
             case .browseSimulator: true
@@ -840,9 +916,12 @@ final public class ConnectedViewer: Identifiable {
                 }
                 let generation = connectionGeneration.current
                 if
-                    !browserRequests.enqueue(command, execute: onCommand, reply: { [weak self] response in
+                    !browserRequests.enqueue(command, execute: { command in
+                        guard replyIsCurrent() else { return nil }
+                        return await onCommand(command)
+                    }, reply: { [weak self] response in
                         guard let self, self.connectionGeneration.isCurrent(generation) else { return }
-                        await self.sendEncrypted(.commandResponse(response))
+                        await self.enqueueEncrypted(.commandResponse(response.omittingUnchangedRead(for: command)), isValid: replyIsCurrent).value
                     }) {
                     await sendEncrypted(.commandResponse(.failure(for: command.id, error: "Too many preview requests.")))
                 }
@@ -873,6 +952,7 @@ final public class ConnectedViewer: Identifiable {
                 let uploads = fileUploads
                 if
                     !fileRequests.enqueue(command, execute: { command in
+                        guard replyIsCurrent() else { return nil }
                         if case let .browseFiles(spec) = command.command, case let .upload(operation) = spec.operation {
                             do {
                                 let response = try await uploads.request(operation)
@@ -882,7 +962,7 @@ final public class ConnectedViewer: Identifiable {
                         return await onCommand(command)
                     }, reply: { [weak self] response in
                         guard let self, self.connectionGeneration.isCurrent(generation) else { return }
-                        await self.sendEncrypted(.commandResponse(response))
+                        await self.enqueueEncrypted(.commandResponse(response.omittingUnchangedRead(for: command)), isValid: replyIsCurrent).value
                     }) {
                     await sendEncrypted(.commandResponse(.failure(for: command.id, error: "Too many file requests. Please retry.")))
                 }
@@ -942,11 +1022,22 @@ final public class ConnectedViewer: Identifiable {
         case let .viewerConnected(connectedMessage):
             logger.info("Viewer device connected")
 
+            let sameConnection = connectedMessage.isSameConnection(as: peerConnection)
+            if peerConnection?.connectionID != nil, !sameConnection {
+                await markViewerUnavailableAndInvalidateWork()
+            }
+            peerConnection = connectedMessage
+
             // Persist the viewer name to settings if the relay included one,
             // so a renamed iOS device propagates to the macOS UI.
             if let deviceName = connectedMessage.deviceName {
                 connectedViewerDeviceName = deviceName
                 await onPartnerDeviceNameReceived?(deviceName)
+            }
+
+            if sameConnection, isViewerConnected {
+                await sendPeerHello()
+                return
             }
 
             // `isViewerConnected` stays false until peerHello validation succeeds —
@@ -982,6 +1073,7 @@ final public class ConnectedViewer: Identifiable {
                 // session-state push will fire when the viewer requests it.
                 isViewerConnected = true
                 if case .encrypted = message, connectionGeneration.isCurrent(generation) {
+                    peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
                     supportsStableAgentNotifications = peerHello.supportsStableAgentNotifications == true
                     onStableAgentNotificationsReceived?(supportsStableAgentNotifications, partnerPublicKey, partnerPublicKeyId)
                     quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
@@ -1008,8 +1100,9 @@ final public class ConnectedViewer: Identifiable {
             await onUnpaired?()
 
         case .requestSessionState:
+            peerTransport.forceFullState()
             logger.info("Viewer requested session state")
-            await pushSessionState()
+            _ = enqueueSessionState()
 
         case .ping:
             await send(.pong)
@@ -1152,7 +1245,7 @@ final public class ConnectedViewer: Identifiable {
     }
 
     @discardableResult
-    private func send(_ message: WebSocketMessage, generation: UInt64) async -> Bool {
+    private func send(_ message: WebSocketMessage, generation: UInt64, trafficClass: RelayTrafficClass? = nil) async -> Bool {
         guard connectionGeneration.isCurrent(generation) else { return false }
         guard let task = webSocketTask else {
             logger.debug("No WebSocket task, cannot send message")
@@ -1187,6 +1280,9 @@ final public class ConnectedViewer: Identifiable {
         let sendStart = ContinuousClock.now
         do {
             try await task.send(.data(data))
+            if let trafficClass {
+                RelayTrafficMetrics.shared.recordWire(trafficClass, bytes: data.count)
+            }
             TerminalTransportMetrics.shared.recordDuration(.webSocketSend, since: sendStart)
             return true
         } catch {
@@ -1201,29 +1297,64 @@ final public class ConnectedViewer: Identifiable {
         await enqueueEncrypted(message).value
     }
 
-    private func enqueueEncrypted(_ message: WebSocketMessage, onSent: @escaping @Sendable (Bool) -> Void = { _ in }) -> Task<Void, Never> {
+    private func enqueueEncrypted(_ message: WebSocketMessage, isValid: @escaping @MainActor () -> Bool = { true }, onSent: @escaping @Sendable (Bool) -> Void = { _ in }) -> Task<Void, Never> {
         let generation = connectionGeneration.current
         let sendId = UUID()
         pendingSendEnqueuedAt[sendId] = ContinuousClock.now
         recordSendQueue()
 
+        if
+            relaySupportsTransport, peerSupportsTransport, localTransportHelloSent, message.shouldEncrypt,
+            message.messageType != "peerHello", let socket = webSocketTask {
+            peerTransport.onFailure = { [weak self, weak socket] in
+                guard let self, let socket else { return }
+                await self.handleDisconnection(failedTask: socket)
+            }
+            let legacyTail = pendingSend
+            // Audio must keep up with capture across Relay round trips. Written
+            // batches still occupy forwarding credits until their ACK arrives.
+            let waitForForwarding = if case .browserAudio = message {
+                false
+            } else {
+                true
+            }
+            let transfer = peerTransport.enqueue(message, isValid: isValid, waitForForwarding: waitForForwarding, encode: { [e2eeService] data in
+                try await e2eeService.encrypt(data)
+            }, send: { [weak self, weak socket] data in
+                // Drain pre-negotiation messages before the first v2 fragment,
+                // outside the encryption measurement.
+                await legacyTail?.value
+                guard let self, let socket, self.connectionGeneration.isCurrent(generation), self.webSocketTask === socket else { return false }
+                do { try await socket.send(.data(data))
+                    return true
+                } catch { return false }
+            })
+            return Task { [weak self] in
+                let sent = await transfer.value
+                onSent(sent)
+                guard let self, self.connectionGeneration.isCurrent(generation) else { return }
+                self.pendingSendEnqueuedAt.removeValue(forKey: sendId)
+                self.recordSendQueue()
+            }
+        }
         let previous = pendingSend
         let task = Task { [weak self] in
             _ = await previous?.value
-            guard
-                !Task.isCancelled,
-                let self,
-                self.connectionGeneration.isCurrent(generation)
-            else {
+            guard let self else { onSent(false)
+                return
+            }
+            defer {
+                if self.connectionGeneration.isCurrent(generation) {
+                    self.pendingSendEnqueuedAt.removeValue(forKey: sendId)
+                    self.recordSendQueue()
+                }
+            }
+            guard !Task.isCancelled, self.connectionGeneration.isCurrent(generation), isValid() else {
                 onSent(false)
                 return
             }
-
             let sent = await self.performEncryptedSend(message, generation: generation)
             onSent(sent)
-            guard self.connectionGeneration.isCurrent(generation) else { return }
-            self.pendingSendEnqueuedAt.removeValue(forKey: sendId)
-            self.recordSendQueue()
         }
         pendingSend = task
         return task
@@ -1238,13 +1369,9 @@ final public class ConnectedViewer: Identifiable {
         guard connectionGeneration.isCurrent(generation), !Task.isCancelled else { return false }
 
         do {
-            let encryptionStart = ContinuousClock.now
-            defer {
-                TerminalTransportMetrics.shared.recordDuration(.encryption, since: encryptionStart)
-            }
-            let encryptedMessage = try await message.encrypt(using: e2eeService)
+            let encryptedMessage = try await RelayPeerTransport.encryptLegacy(message, using: e2eeService)
             guard connectionGeneration.isCurrent(generation), !Task.isCancelled else { return false }
-            return await send(encryptedMessage, generation: generation)
+            return await send(encryptedMessage, generation: generation, trafficClass: message.trafficClass)
         } catch {
             logger.error("Failed to encrypt message: \(error)")
             return false
@@ -1256,7 +1383,7 @@ final public class ConnectedViewer: Identifiable {
             .webSocketSend,
             id: "host:\(id)",
             depth: pendingSendEnqueuedAt.count,
-            bytes: pendingSendBytes
+            bytes: pendingSendBytes + peerTransport.pendingBytes
         )
     }
 
@@ -1312,6 +1439,8 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func cleanupConnection() async {
+        messageInbox.reset()
+        relaySupportsTransport = false
         awaitingPong = false
 
         invalidateConnectionWork()
@@ -1351,6 +1480,14 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func invalidateConnectionWork() {
+        peerConnection = nil
+        statePush?.cancel()
+        statePush = nil
+        pendingStateSnapshot = nil
+        statePushRequested = false
+        localTransportHelloSent = false
+        peerTransport.reset()
+        peerSupportsTransport = false
         fileRequests.cancelAll()
         let oldUploads = fileUploads
         fileUploads = HostFileUploads()

@@ -32,6 +32,7 @@ recorded media is not available yet.
 | Notifications and actionable replies | [Current notification delivery](services-reference.md#push-notifications), [push design/history](push-notifications-plan.md) | `CtrlxCommon/Services/`, `CtrlxFeature/Services/`, `CtrlxExternalServerLib/Services/APNsService.swift` |
 | Build, test, install or publish | [Contributing](../CONTRIBUTING.md), [E2E](e2e-testing.md), [release](../RELEASE.md) | Repository `scripts/`, `Config/`, `Ctrlx.xcworkspace` |
 | Relay operations | [Self-hosting](self-hosting.md), [monitoring](monitoring.md), [staging](staging-relay.md) | `CtrlxExternalServerLib/configure.swift`, repository `sbin/` |
+| Client–Relay communication, traffic amplification and queueing | [Communication audit and root-cause analysis](relay-communication-audit.md) | `CtrlxCommon/Services/ViewerRelayClient.swift`, `CtrlxServerFeature/Services/ConnectedViewer.swift`, `CtrlxExternalServerLib/Routes/WebSocketController.swift` |
 | CLI or common Swift patterns | [CLI API](ctrlx-cli-api.md), [Swift patterns](swift-patterns.md), [emoji](emoji-search.md) | `CtrlxCLI/`, `CtrlxCommon/`, `CtrlxEmoji/` |
 
 ## Active product backlog

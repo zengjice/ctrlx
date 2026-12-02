@@ -9,8 +9,8 @@ import VaporTesting
 extension EnvSerializedSuites {
     @Suite("Metered Relay transport", .serialized)
     struct RelayAccessTransportTests {
-        @Test("One account shapes text and binary traffic across pairings and both directions, preserving each stream's order")
-        func sharedAccountBandwidth() async throws {
+        @Test("One account shapes text and binary traffic across pairings and both directions, preserving each stream's order", arguments: [false, true])
+        func sharedAccountBandwidth(binary: Bool) async throws {
             try await withRelay { app, port in
                 let service = try #require(app.relayAccess)
                 let key = try await service.createAccount(name: "alice", monthlyBytes: 1_000_000, rateLimitBitsPerSecond: 800_000)
@@ -28,17 +28,35 @@ extension EnvSerializedSuites {
                     let b = await app.connectionHub.isViewerConnected(pairId: pairB.id)
                     return a && b
                 })
-                let frames = (0..<4).map { bandwidthFrame(id: $0) }
+                if binary {
+                    try await registerBinary(hostA, viewerA, pairID: pairA.id)
+                    try await registerBinary(hostB, viewerB, pairID: pairB.id)
+                    try #require(await wait {
+                        let a = await app.connectionHub.supportsTransport(pairId: pairA.id, deviceType: .viewer)
+                        let b = await app.connectionHub.supportsTransport(pairId: pairB.id, deviceType: .viewer)
+                        return a && b
+                    })
+                }
+                let frames = try (0..<4).map { id in
+                    binary ? try RelayTransportFrame(id: UUID(), offset: 0, total: 16_384, bytes: Data(repeating: UInt8(id), count: 16_384)).encode() : bandwidthFrame(id: id)
+                }
                 let start = ContinuousClock.now
-                try await hostA.send(raw: frames[0], opcode: .text)
-                try await hostA.send(raw: frames[1], opcode: .text)
-                try await viewerA.send(raw: frames[2], opcode: .text)
+                try await hostA.send(raw: frames[0], opcode: binary ? .binary : .text)
+                try await hostA.send(raw: frames[1], opcode: binary ? .binary : .text)
+                try await viewerA.send(raw: frames[2], opcode: binary ? .binary : .text)
                 try await hostB.send(raw: frames[3], opcode: .binary)
-                try #require(await wait { viewerAFrames.encryptedCount == 2 && hostAFrames.encryptedCount == 1 && viewerBFrames.encryptedCount == 1 })
-                let total = frames.reduce(0) { $0 + $1.count }
+                try #require(await wait {
+                    binary ? (viewerAFrames.chunks.count == 2 && hostAFrames.chunks.count == 1 && viewerBFrames.chunks.count == 1)
+                        : (viewerAFrames.encryptedCount == 2 && hostAFrames.encryptedCount == 1 && viewerBFrames.encryptedCount == 1)
+                })
+                let total = frames.reduce(0) { $0 + $1.count + (binary ? RelayTransportFrame.headerBytes : 0) }
                 let minimum = Double(total) / 100_000
                 #expect(start.duration(to: .now) >= .seconds(minimum * 0.95))
-                #expect(viewerAFrames.encryptedMessages == frames.prefix(2).map { String(decoding: $0, as: UTF8.self) })
+                if binary {
+                    #expect(viewerAFrames.chunks == Array(frames.prefix(2)))
+                } else {
+                    #expect(viewerAFrames.encryptedMessages == frames.prefix(2).map { String(decoding: $0, as: UTF8.self) })
+                }
                 #expect(try await service.status(token: key.key).usedBytes == Int64(total))
                 #expect(hostAFrames.failures().isEmpty && viewerAFrames.failures().isEmpty && viewerBFrames.failures().isEmpty)
                 try await hostA.close()
@@ -81,6 +99,96 @@ extension EnvSerializedSuites {
                 #expect(!viewer.isClosed)
                 try await viewer.close()
             }
+        }
+
+        @Test("Negotiated binary chunks forward unchanged, ACK only after forwarding, and charge both egress directions")
+        func binaryChunksAndQuota() async throws {
+            try await withRelay { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "binary", monthlyBytes: 1_000_000)
+                let (pair, hostKey, viewerKey) = try await makePair(service: service, key: key.key, code: "BIN001")
+                await app.pairingService.installPair(pair)
+                let hostFrames = WireFrames(), viewerFrames = WireFrames()
+                let host = try await connect(port: port, pairID: pair.id, role: "host", device: "host", token: hostKey, frames: hostFrames)
+                let viewer = try await connect(port: port, pairID: pair.id, role: "viewer", device: "viewer", token: viewerKey, frames: viewerFrames)
+                defer { host.close(promise: nil)
+                    viewer.close(promise: nil)
+                }
+                try await registerBinary(host, viewer, pairID: pair.id)
+                try #require(await wait { await app.connectionHub.supportsTransport(pairId: pair.id, deviceType: .viewer) })
+                let body = try RelayTransportFrame.envelope(.init(ciphertext: Data(repeating: 42, count: 80_000), senderKeyId: "host-id"))
+                let id = UUID()
+                var sent: [Data] = []
+                for offset in stride(from: 0, to: body.count, by: RelayTransportFrame.chunkBytes) {
+                    let chunk = RelayTransportFrame(
+                        id: id,
+                        offset: offset,
+                        total: body.count,
+                        bytes: body.subdata(in: offset..<min(offset + RelayTransportFrame.chunkBytes, body.count))
+                    )
+                    let data = try chunk.encode()
+                    sent.append(data)
+                    try await host.send(raw: data, opcode: .binary)
+                }
+                try #require(await wait { hostFrames.binary.count == sent.count && viewerFrames.binary.count == sent.count })
+                #expect(viewerFrames.binary == sent)
+                #expect(try hostFrames.binary.map { try RelayTransportFrame(decoding: $0).isAcknowledgement }.allSatisfy { $0 })
+                let charged = sent.reduce(0) { $0 + $1.count + RelayTransportFrame.headerBytes }
+                #expect(try await service.status(token: key.key).usedBytes == Int64(charged))
+                #expect(hostFrames.failures().isEmpty && viewerFrames.failures().isEmpty)
+                let remaining = try await service.status(token: key.key).remainingBytes
+                let principal = try await service.authenticate(hostKey)
+                _ = try await service.admit(principal, bytes: Int(remaining - 1))
+                let usage = try await service.status(token: key.key).usedBytes
+                try await host.send(raw: sent[0], opcode: .binary)
+                try #require(await wait { hostFrames.failures().contains { $0.code == .quotaExceeded } })
+                #expect(viewerFrames.binary.count == sent.count)
+                #expect(hostFrames.binary.count == sent.count)
+                #expect(try await service.status(token: key.key).usedBytes == usage)
+            }
+        }
+
+        @Test("Binary transport cannot deliver to a legacy recipient")
+        func binaryRequiresBothRegistrations() async throws {
+            try await withRelay { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "legacy", monthlyBytes: 100_000)
+                let (pair, hostKey, viewerKey) = try await makePair(service: service, key: key.key, code: "BIN002")
+                await app.pairingService.installPair(pair)
+                let hostFrames = WireFrames(), viewerFrames = WireFrames()
+                let host = try await connect(port: port, pairID: pair.id, role: "host", device: "host", token: hostKey, frames: hostFrames)
+                let viewer = try await connect(port: port, pairID: pair.id, role: "viewer", device: "viewer", token: viewerKey, frames: viewerFrames)
+                defer { host.close(promise: nil)
+                    viewer.close(promise: nil)
+                }
+                try await registerBinary(host, viewer, pairID: pair.id, viewerVersion: nil)
+                try #require(await wait { await app.connectionHub.supportsTransport(pairId: pair.id, deviceType: .host) })
+                let chunk = RelayTransportFrame(id: UUID(), offset: 0, total: 100, bytes: Data(count: 100))
+                try await host.send(raw: chunk.encode(), opcode: .binary)
+                try #require(await wait { host.isClosed })
+                #expect(hostFrames.binary.isEmpty && viewerFrames.binary.isEmpty)
+                #expect(try await service.status(token: key.key).usedBytes == 0)
+                #expect(viewerFrames.failures().isEmpty)
+            }
+        }
+
+        private func registerBinary(_ host: WebSocket, _ viewer: WebSocket, pairID: String, viewerVersion: Int? = RelayTransportFrame.version) async throws {
+            try await host.send(raw: RelayPayloadLimits.encodeFrame(.registerHost(.init(
+                pairId: pairID,
+                deviceId: "host",
+                deviceName: "Host",
+                publicKey: "host-key",
+                publicKeyId: "host-id",
+                username: "tester"
+            ))), opcode: .binary)
+            try await viewer.send(raw: RelayPayloadLimits.encodeFrame(.registerViewer(.init(
+                pairId: pairID,
+                deviceId: "viewer",
+                deviceName: "Viewer",
+                publicKey: "viewer-key",
+                publicKeyId: "viewer-id",
+                relayTransportVersion: viewerVersion
+            ))), opcode: .binary)
         }
 
         private func bandwidthFrame(id: Int) -> Data {
@@ -313,7 +421,7 @@ extension EnvSerializedSuites {
             }
         }
 
-        @Test("Default account bandwidth may delay APNs beyond 15 seconds without losing pushes or blocking another device")
+        @Test("Small APNs pushes pass a 16-second bulk backlog without losing device order or bypassing the account budget")
         func pushBandwidthWait() async throws {
             let log = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-shaped-push-\(UUID().uuidString).jsonl")
             defer { try? FileManager.default.removeItem(at: log) }
@@ -368,15 +476,15 @@ extension EnvSerializedSuites {
                     try await app.injectE2EPush(pairId: pairBID, hostBadge: 7, silent: true)
                     try #require(await wait { records().contains { $0.pairId == pairBID } })
                     #expect(otherStarted.duration(to: .now) < .seconds(3))
-                    #expect(records().filter { $0.deviceToken == "device-a" }.isEmpty)
                     try #require(await wait(timeout: .seconds(25)) { records().filter { $0.deviceToken == "device-a" }.count == 3 })
-                    #expect(started.duration(to: .now) >= .seconds(16))
+                    #expect(started.duration(to: .now) < .seconds(3))
                     let deviceA = records().filter { $0.deviceToken == "device-a" }
                     #expect(deviceA.map(\.aggregatedBadge) == [1, 3, 2])
                     #expect(deviceA.map(\.pairId) == [pairAID, siblingID, pairAID])
                     #expect(try await service.status(token: keyA.key).usedBytes > 0)
                     #expect(try await service.status(token: keyB.key).usedBytes > 0)
                     try await group.waitForAll()
+                    #expect(started.duration(to: .now) >= .seconds(16))
                 }
             }
         }
@@ -463,7 +571,7 @@ extension EnvSerializedSuites {
                 on: MultiThreadedEventLoopGroup.singleton
             ) { socket in
                 socket.onText { _, text in frames.append(text) }
-                socket.onBinary { _, buffer in frames.append(String(buffer: buffer)) }
+                socket.onBinary { _, buffer in frames.appendBinary(Data(buffer.readableBytesView)) }
                 continuation.yield(socket)
                 continuation.finish()
             }.whenFailure { continuation.finish(throwing: $0) }
@@ -502,7 +610,24 @@ extension EnvSerializedSuites {
 }
 
 final private class WireFrames: Sendable {
+    var chunks: [Data] {
+        binary.filter { (try? RelayTransportFrame(decoding: $0).isAcknowledgement) == false }
+    }
+
     private let storage = Mutex<[String]>([])
+    private let binaryStorage = Mutex<[Data]>([])
+    var binary: [Data] {
+        binaryStorage.withLock { $0 }
+    }
+
+    func appendBinary(_ data: Data) {
+        if RelayTransportFrame.recognizes(data) {
+            binaryStorage.withLock { $0.append(data) }
+        } else {
+            append(String(decoding: data, as: UTF8.self))
+        }
+    }
+
     func append(_ text: String) {
         storage.withLock { $0.append(text) }
     }
