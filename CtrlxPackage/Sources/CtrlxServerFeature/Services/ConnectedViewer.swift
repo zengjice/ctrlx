@@ -377,7 +377,8 @@ final public class ConnectedViewer: Identifiable {
     public func sendAgentSessionStatus(
         sessionId: String,
         pluginId: String,
-        state: AgentState
+        state: AgentState,
+        completionTurn: PluginWorkflowTurn? = nil
     ) async {
         guard self.state.isConnected else {
             logger.debug("Not connected to \(viewerName), cannot send agent session status")
@@ -389,7 +390,8 @@ final public class ConnectedViewer: Identifiable {
                 sessionId: sessionId,
                 pluginId: pluginId,
                 state: state,
-                timestamp: Date()
+                timestamp: Date(),
+                completionTurn: completionTurn
             )
         )
         await sendEncrypted(message)

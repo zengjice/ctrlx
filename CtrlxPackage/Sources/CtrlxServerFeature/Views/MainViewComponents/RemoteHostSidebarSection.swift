@@ -93,7 +93,8 @@ struct RemoteHostSidebarSection: View {
                     sessions: sortedSessions, sessionName: \.sessionName,
                     selection: { .remote(hostID: host.id, sessionName: $0.sessionName) },
                     onMove: moveSession, rowBackground: sessionBackground,
-                    onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil
+                    onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil,
+                    canReorder: { !$0.isOrbie }
                 ) { session in
                     remoteSessionButton(session)
                 }
@@ -300,9 +301,10 @@ struct RemoteHostSidebarSection: View {
     }
 
     private func sessionBackground(_ session: TmuxSession) -> Color? {
-        guard settings.highlightSelectedSidebarSession,
-              selectedRemoteSession?.sessionName == session.sessionName,
-              selectedRemoteSession?.hostId == host.id else { return nil }
+        guard
+            settings.highlightSelectedSidebarSession,
+            selectedRemoteSession?.sessionName == session.sessionName,
+            selectedRemoteSession?.hostId == host.id else { return nil }
         return settings.theme.selectedSidebarRowBackgroundColor
     }
 
@@ -321,10 +323,18 @@ struct RemoteHostSidebarSection: View {
 
     private var hostStatusColor: Color {
         guard let connection else { return .gray }
-        if connection.hostSubscriptionInactive { return .orange }
-        if connection.versionMismatch != nil { return .orange }
-        if connection.isHostConnected { return .green }
-        if connection.isRelayConnected { return .yellow }
+        if connection.hostSubscriptionInactive {
+            return .orange
+        }
+        if connection.versionMismatch != nil {
+            return .orange
+        }
+        if connection.isHostConnected {
+            return .green
+        }
+        if connection.isRelayConnected {
+            return .yellow
+        }
         return .red
     }
 }
@@ -342,7 +352,7 @@ enum RemoteHostDropTarget {
         for hostID in orderedHostIDs where hostID != sourceID {
             guard let frame = headerFrames[hostID] else { continue }
             let horizontalTarget = frame.insetBy(dx: -8, dy: 0)
-            guard horizontalTarget.minX ... horizontalTarget.maxX ~= location.x else { continue }
+            guard horizontalTarget.minX...horizontalTarget.maxX ~= location.x else { continue }
 
             let distance = max(max(frame.minY - location.y, location.y - frame.maxY), 0)
             guard distance <= max(frame.height, 28) else { continue }

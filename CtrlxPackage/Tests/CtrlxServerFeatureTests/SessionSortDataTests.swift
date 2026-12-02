@@ -7,6 +7,40 @@
 
     @Suite("SessionSortData.forLocalSession")
     struct SessionSortDataForLocalSessionTests {
+        @Test("The owned Orbie session stays last after every automatic or saved order", arguments: SidebarSortMode.allCases)
+        func orbieStaysAtBottom(mode: SidebarSortMode) {
+            let panes = ["Orbie", "project", "TeamRoom"].enumerated().map { index, name in
+                PaneInfo(
+                    paneId: "%\(index)",
+                    target: "\(name):0.0",
+                    sessionName: name,
+                    windowIndex: 0,
+                    paneIndex: 0,
+                    command: "zsh",
+                    currentPath: "/tmp",
+                    width: 80,
+                    height: 24,
+                    isActive: true,
+                    orbieHostID: name == "TeamRoom" ? UUID() : nil
+                )
+            }
+            let sessions = LocalTmuxSession.groupWindows(LocalTmuxWindow.groupPanes(panes))
+            let states = Dictionary(uniqueKeysWithValues: panes.map { ($0.paneId, $0.makePaneState()) })
+            func order(_ preferred: [String]) -> [String] {
+                SessionSortData.sortedLocalSessions(
+                    sessions,
+                    mode: mode,
+                    paneStates: states,
+                    lastActivity: { _ in nil },
+                    sidebarFields: sidebarFields,
+                    sidebarTerminalFields: terminalFields,
+                    preferredSessionNames: preferred
+                ).map(\.sessionName)
+            }
+            #expect(order([]).last == "TeamRoom")
+            #expect(order(["TeamRoom", "project", "Orbie"]) == ["project", "Orbie", "TeamRoom"])
+        }
+
         private let sidebarFields: [SidebarField] = [.customDescription, .projectName, .sessionName]
         private let terminalFields: [SidebarField] = [.customDescription, .currentPath, .sessionName]
 

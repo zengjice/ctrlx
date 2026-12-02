@@ -518,6 +518,7 @@
 
                     ForEach(sortedSessions) { session in
                         sessionRow(session)
+                            .moveDisabled(session.isOrbie)
                     }
                     .onMove(perform: moveSessions)
                 } else {

@@ -721,7 +721,17 @@ final public class MirrorWindowManager {
         if pane.claudeSessionID != event.sessionID {
             replaceAgentConversation(event.sessionID, binding: current)
         }
-        return AgentEventContext(binding: current, conversationID: event.sessionID)
+        let completion: PluginWorkflowTurn?
+        if case .doneWorking = event.state {
+            if let failed = event.workflow, failed.kind == .failed {
+                completion = .init(nativeTurnID: failed.nativeTurnID, transcriptPath: failed.transcriptPath)
+            } else {
+                completion = event.completionTurn
+            }
+        } else {
+            completion = nil
+        }
+        return AgentEventContext(binding: current, conversationID: event.sessionID, completionTurn: completion)
     }
 
     /// Adopt a new conversation only while the pane still matches the verified read.
@@ -1252,7 +1262,8 @@ final public class MirrorWindowManager {
         tmuxPane: String?,
         projectPath: String?,
         permissionMode: String? = nil,
-        receivedAt: Date = Date()
+        receivedAt: Date = Date(),
+        completionTurn: PluginWorkflowTurn? = nil
     ) {
         guard let paneId = tmuxPane, !paneId.isEmpty else {
             logger.debug("Dropping plugin state with no tmuxPane", metadata: [
@@ -1279,6 +1290,11 @@ final public class MirrorWindowManager {
                 session.detectedProjectPath = projectPath
             }
             session.state = state
+            if case .doneWorking = state {
+                session.completionTurn = completionTurn
+            } else {
+                session.completionTurn = nil
+            }
         }
 
         // A new turn started — drop any end-of-turn recap (issue #598) so the
@@ -1412,8 +1428,11 @@ final public class MirrorWindowManager {
     /// so it survives viewing — the guard now lives inside `AgentSession.markHandled`.
     /// - Parameter paneId: The pane ID whose session should be marked handled
     @discardableResult
-    public func markSessionHandled(paneId: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Bool {
+    public func markSessionHandled(paneId: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil, completion: MarkHandled? = nil) -> Bool {
         if let expectedWorkspacePane, paneStates[paneId]?.workspaceIdentity?.isSamePane(as: expectedWorkspacePane) != true {
+            return false
+        }
+        if let completion, let pane = paneStates[paneId], !completion.matches(pane) {
             return false
         }
         paneStates[paneId]?.agentSession?.markHandled()

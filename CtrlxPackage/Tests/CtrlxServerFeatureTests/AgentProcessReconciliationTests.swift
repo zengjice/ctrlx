@@ -11,6 +11,34 @@
     @MainActor
     @Suite
     struct AgentProcessReconciliationTests {
+        @Test("Verified completion events retain their native turn for chat reads", arguments: ["stop", "failure", "empty"])
+        func completionEventIdentity(kind: String) throws {
+            let conversation = UUID().uuidString
+            let process = PluginIngressPeer.Process(processID: 101, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            let peer = try #require(PluginIngressPeer.capture(peerPID: 101, userID: 501, inspect: { _ in process }))
+            try withDependencies {
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in process.runtimeID }
+            } operation: {
+                let manager = makeWindowManager()
+                var pane = try #require(manager.paneStates["%5"])
+                pane.workspaceIdentity = .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                manager.setPaneStatesForPreview([pane])
+                _ = manager.reconcileDetectedAgentSessions(detected())
+                let binding = try #require(manager.currentAgentBinding(forPane: "%5"))
+                let turn = PluginWorkflowTurn(nativeTurnID: UUID().uuidString, transcriptPath: "/fixture/rollout.jsonl")
+                let workflow: PluginWorkflowEvent? = kind == "empty" ? nil : .init(kind: kind == "failure" ? .failed : .stopCandidate, nativeTurnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath, text: "Finished")
+                let state = AgentState.doneWorking(summary: "Finished")
+                var event = PluginEvent(pluginID: "codex", sessionID: conversation, state: state, tmuxPane: "%5", workflow: workflow)
+                event.emptyStopTurn = kind == "empty" ? turn : nil
+                let context = try #require(manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nil))
+                #expect(context.completionTurn == turn)
+                manager.applyState(pluginID: "codex", sessionID: conversation, state: state, tmuxPane: "%5", projectPath: nil, completionTurn: context.completionTurn)
+                #expect(manager.paneStates["%5"]?.agentSession?.completionTurn == turn)
+                let status = AgentSessionStatusMessage(pairId: "", sessionId: "%5", pluginId: "codex", state: state, timestamp: Date(), completionTurn: turn).withPairId("office")
+                #expect(try JSONDecoder().decode(AgentSessionStatusMessage.self, from: JSONEncoder().encode(status)).completionTurn == turn)
+            }
+        }
+
         @Test("Resolved questions clear attention without clearing another question or a replacement session", arguments: [false, true], [false, true])
         func reconcilesResolvedQuestion(replaced: Bool, allResolved: Bool) async throws {
             let conversation = UUID().uuidString, next = UUID().uuidString

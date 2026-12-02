@@ -9,6 +9,13 @@ struct AgentEventContext: Sendable {
 
     let binding: AgentProcessBinding
     let conversationID: String
+    let completionTurn: PluginWorkflowTurn?
+
+    init(binding: AgentProcessBinding, conversationID: String, completionTurn: PluginWorkflowTurn? = nil) {
+        self.binding = binding
+        self.conversationID = conversationID
+        self.completionTurn = completionTurn
+    }
 
     func matches(_ pane: PaneState?, runtimeID: (String) -> String?) -> Bool {
         guard let pane else { return false }

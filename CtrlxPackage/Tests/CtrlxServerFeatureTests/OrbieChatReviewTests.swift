@@ -15,6 +15,60 @@ import WebKit
 @Suite(.serialized)
 struct OrbieChatReviewTests {
     @Test(arguments: [false, true])
+    func latestChatReplyClearsTheAgentTabAndGlobalCount(orbiter: Bool) async throws {
+        try await withFixture { coordinator, f, orbie in
+            let instance: AgentWorkflowInstance
+            let messages: [AgentMessage]
+            var id: String?
+            if orbiter {
+                let service = await f.orbiters()
+                service.draft = .init(title: "Vocabulary", goal: "Collect words", directory: f.root.path)
+                let createdID = try await service.create(pluginID: "codex", providerID: nil)
+                id = createdID
+                service.drafts[createdID] = "Read this reply"
+                try await service.send(createdID)
+                try await f.complete(#require(service.messages.last))
+                await service.refresh()
+                coordinator.orbiters = service
+                instance = try #require(service.agents.first.flatMap { service.currentInstance($0) })
+                messages = service.messages
+            } else {
+                orbie.draft = "Read this reply"
+                await orbie.send()
+                try await f.complete(#require(orbie.messages.last))
+                await orbie.refresh()
+                instance = try #require(orbie.instance)
+                messages = orbie.messages
+            }
+            coordinator.windowManager.setPaneStatesForPreview([
+                .init(
+                    paneId: instance.paneID,
+                    sessionName: "Orbie",
+                    agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, state: .doneWorking(summary: "Finished"), completionTurn: messages.last?.completionTurn),
+                    claudeSessionID: instance.conversationID,
+                    workspaceIdentity: instance.workspacePane
+                ),
+                .init(paneId: "%other", sessionName: "project", agentSession: .init(paneId: "%other", state: .doneWorking(summary: "Unread"))),
+            ])
+            @MainActor
+            func content(latest: Bool) -> some View {
+                OrbieConversationView(messages: messages, title: "Orbie", orbiterID: id, onStop: { _ in }, isLatestPage: latest)
+                    .environment(coordinator).environment(\.scenePhase, .active)
+            }
+            let hosting = NSHostingView(rootView: content(latest: false)), window = mount(hosting)
+            defer { window.contentView = nil
+                window.close()
+            }
+            try await waitForReply("verified answer", in: hosting)
+            #expect(coordinator.windowManager.paneStates[instance.paneID]?.agentSession?.needsAttention == true)
+            hosting.rootView = content(latest: true)
+            try await wait { coordinator.windowManager.paneStates[instance.paneID]?.agentSession?.state == .idle }
+            #expect(Array(coordinator.windowManager.paneStates.values).pendingSessionCount == 1)
+            #expect(coordinator.windowManager.paneStates["%other"]?.agentSession?.needsAttention == true)
+        }
+    }
+
+    @Test(arguments: [false, true])
     func localPendingStatusTracksApprovalWithoutChangingMessages(orbiter: Bool) async throws {
         try await withFixture { coordinator, f, orbie in
             let service = await f.orbiters()

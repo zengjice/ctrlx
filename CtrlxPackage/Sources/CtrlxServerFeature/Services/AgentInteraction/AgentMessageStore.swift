@@ -25,6 +25,11 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     var completedAt: Date?
     var issue: String?
 
+    var completionTurn: PluginWorkflowTurn? {
+        guard let nativeEvent, nativeEvent.kind != .submitted else { return nil }
+        return .init(nativeTurnID: nativeEvent.nativeTurnID, transcriptPath: nativeEvent.transcriptPath)
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id
         case createdAt

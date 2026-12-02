@@ -16,7 +16,7 @@ final class HostResourceSessionStore {
         for pane in panes {
             guard let id = pane.workspaceIdentity?.sessionID, !closedIDs.contains(id) else { continue }
             if live[id]?.directory.hasPrefix("/") != true {
-                live[id] = .init(id: id, name: pane.sessionName, directory: pane.currentPath)
+                live[id] = .init(id: id, name: pane.sessionName, directory: pane.currentPath, orbieHostID: pane.orbieHostID)
             }
         }
         terminalIDs = Set(live.keys)

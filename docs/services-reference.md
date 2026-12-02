@@ -1738,6 +1738,12 @@ shared by Mac Viewer and iOS, not an iOS-only `RelayClient`.
 - Applies session snapshots and agent-state updates; disconnect handling clears
   Host-specific live state/capabilities.
 - Keeps last-turn summaries through the handled-state transition.
+- Foreground Orbie/Orbiter chat readers acknowledge the current conversation's
+  latest verified reply through the same `MarkHandled` path as Agent tabs.
+  Session rows, attention lists and badge counts read that shared state. Chat
+  reads carry the expected native conversation, pane/process identity and task
+  activity time; a changed target is not acknowledged. History pages, offline
+  snapshots and background readers do not consume the latest completion.
 - Caches grouped windows/sessions per Host until pane or resource data is assigned.
   Cached getters retain observation; targeted session lookups never cross Host IDs.
 
@@ -1938,6 +1944,22 @@ An async tool's `accepted` acknowledgment does not mean the question was answere
 Changing the native conversation clears its old questions; viewing a pane or a
 working update does not dismiss unanswered asynchronous questions.
 Neither question marks nor Agent bells claim that a Workflow has completed.
+
+Viewing a finished Orbie/Orbiter reply in chat clears its Agent completion as
+viewing the Agent terminal does. Chat reads match the verified reply and current
+Agent state by native turn ID and transcript path, in addition to Host/pane,
+process and native conversation identity. Activity timestamps remain sorting
+metadata; consecutive completions within one second cannot acknowledge each
+other. High-frequency status pushes and full snapshots carry the same completion
+identity. Missing completion evidence leaves the reply unread.
+
+Remote chat reads require the Host to advertise `supportsConditionalMarkHandled`.
+Missing/false capability prevents both optimistic local clearing and command
+transmission; disconnects and older Host snapshots reset the capability. Queued
+conditional commands retain the Host connection epoch and recheck support before
+transmission. Ordinary Agent-terminal `MarkHandled()` remains available to older
+Hosts. The Host broadcasts the updated state and badge decrease to paired
+Viewers. Open approvals and unanswered questions remain pending.
 
 Workflow questions carry the workflow and step names and open the asking Agent.
 Permission/plan approvals atomically pause the run and save one actionable

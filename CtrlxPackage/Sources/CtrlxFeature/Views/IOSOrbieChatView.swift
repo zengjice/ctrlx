@@ -109,6 +109,7 @@
                                 onLoadEarlier: { await refresh(earlier: true) },
                                 pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot.instance)
                             )
+                            .onRemoteAgentReplyRead(snapshot: snapshot, store: sessions, connection: connection)
                         }
                     } else {
                         Spacer()

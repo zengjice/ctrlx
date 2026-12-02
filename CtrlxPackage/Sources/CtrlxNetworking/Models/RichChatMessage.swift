@@ -72,18 +72,20 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     /// Stable IDs aligned with activity; absent on older peers.
     public let activityIDs: [String]?
     public let source: Source?
+    public let completionTurn: PluginWorkflowTurn?
     public let pending: Bool
     public let issue: String?
     public let actions: [Action]
     public let references: [Reference]
 
-    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil) {
+    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil) {
         self.id = id
         self.text = text
         self.answer = answer
         self.activity = activity
         self.activityIDs = activityIDs
         self.source = source
+        self.completionTurn = completionTurn
         self.pending = pending
         self.issue = issue
         self.actions = actions
