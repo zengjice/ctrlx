@@ -1,51 +1,62 @@
 # CtrlX
 
-[English](README.md) · [功能清单](#功能清单) · [在 Mac 上试一次](#在-mac-上打开第一个项目) · [使用文档](docs/README.md)
+CtrlX 是一款面向多 Agent 协作的 AI 工作台。用带上下文的语音把需求说清，让 Agent 按你确认的流程协作，再从 Mac 或 iPhone 接手查看、操作和验收。
 
-CtrlX 是一款 AI 工作台，让你在自己的 Mac 上同时使用 Codex、Claude Code、Traex 等 Agent。换到 iPhone 或另一台 Mac，你仍能回到同一个会话，任务继续在原机上运行。写邮件时想查个术语，可以一键唤起 Mac 上的全局 Agent Orbie。我们还计划让同事 Mac 上的 Agent 加入你的项目。
+[安装 Mac 版](#在-mac-上打开第一个项目) · [连接 iPhone](#从-iphone-或另一台-mac-连接) · [功能清单](#功能清单) · [使用文档](docs/README.md) · [English](README.md)
 
-## 已经在用 Codex 或 Claude Code？先试这四件事
+**Apple Silicon · macOS 26+ · iOS 18+**。Agent 在你的 Mac 上运行，使用你已有的 CLI 账号或配置的模型服务。
 
-- **让 Codex 开发，Claude Code 评审。** 在同一台 Mac 上，用 Workflow 的「开发／评审／修复」模板选好两个 Agent 标签。Codex 明确完成后，Claude Code 开始评审，意见自动交回原来的 Codex 对话。[试用这个模板](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
-- **给临时任务换一家模型服务。** 在 Mac 版 CtrlX 的 Codex 或 Claude Code 标签按 ⌘F，从 **Target Provider** 选同一款 CLI 已配置的另一家服务。新 Agent 带着已有讨论去查 bug，你在原对话继续开发。
-- **在 iPhone 上亲手验收。** 接管 Agent 在 Mac 上打开的 `localhost` 网页或 iOS 模拟器，点一下刚改的按钮。发现位置偏了，就在截图上圈出来，发回原对话。[看一次完整验收](#比如给报表加一个导出按钮)
-- **一起看两家的账号额度。** Dashboard 把 Codex 和 Claude Code 提供的剩余额度和重置时间列在一起。办公室和家里的 Mac 共用同一份额度时，只显示一次。
+## 核心特性
+
+| 大类 | 特性 |
+| --- | --- |
+| **多 Agent 管理与调度** | **多种 Agent**：Codex、Claude Code、Traex、OpenCode、pi、omp，可通过插件扩展。 |
+| | **可靠的 Workflow**：按你确认的分工、步骤和交接条件执行。 |
+| **跨端能力** | **自由切换设备**：Mac、iPhone 接续同一会话，任务留在 Host 上运行。 |
+| | **跨用户 Agent 协作（规划中）**：不同 Mac 上的 Agent 加入同一 Room。 |
+| **上下文增强** | **上下文语音输入**：结合项目和终端内容，辅助纠正名称、路径和术语。 |
+| | **快速 Fork**：带着已有讨论，分出 Agent 处理另一项需求或 bug。 |
+| **体验增强** | **工作区恢复**：找回标签、布局、编辑器草稿和可恢复的 Agent 对话。 |
+| | **自带工作台**：Browser、Files、iOS 模拟器中直接操作和验收。 |
+| | **便签（Mac）**：随 Agent 保存要点、命令和待办。 |
+| | **Agent 升级**：检查、更新 Codex 和 Claude Code。 |
+| | **标签组**：Agent 与关联工具放在一起。 |
+| | **分栏**：并排对照终端和运行结果。 |
+| **Bots** | **Orbie · 全局管理 Agent**：随时唤起，委派工作、查询结果、管理 Workflow。 |
+| | **Orbiter · 专家 Agent**：按预设职责处理专门事项，如词库整理。 |
+| | **Orbiter · 临时专家 Agent**：按需新建或 Fork，独立处理支线。 |
 
 ## 连贯的上下文
 
-| 你能做什么 |
-| --- |
-| **带现场上下文的语音输入。** 中英文混着说需求时，CtrlX 会参考你当前的项目名和终端输出，帮你写对分支名和文件名。 |
-| **跨操作区人机协作。** 在文件预览、网页或模拟器里圈出问题，把标注图发回原对话，让 Agent 照着改。 |
-| **跨设备控制。** 换到 iPhone 或另一台 Mac，仍能打开开发机上的同一个终端标签，继续输入命令或答复 Agent。 |
-| **快速 Fork。** 临时要开发另一个需求或排查 bug 时，从当前对话分出一个 Agent。它带着已有的项目背景接手，你在原对话继续手头的工作。 |
-| **跨用户 Agent 协作（规划中）。** 你的开发 Agent 和同事的测试 Agent 各自在本机运行，也能加入同一个 Room 一起联调接口。 |
+**从说清需求到亲手验收，始终接着已有的讨论。** 比如，给报表加一个导出按钮：
+
+1. **在 Mac 上说需求。** 附上截图，口述「在筛选器旁边加一个导出 PDF 按钮，保留列顺序」。语音纠错参考当前项目与终端内容；核对草稿后再发。[上下文语音输入](docs/terminal-quick-actions.md#context-aware-voice-input)
+2. **临时需求，Fork 出去。** 另一个 bug 插进来时，在 Codex 或 Claude Code 标签按 ⌘F。新 Agent 带着已有讨论排查，你在原对话继续开发。需要隔离代码改动时，可从 Fork 菜单新建 Git worktree。
+3. **换到 iPhone 亲手试。** 点通知答复 Agent，在 **Browser** 接手它打开的 `localhost` 页面，点导出，再从下载记录进入 **Files** 查看 PDF。[浏览器下载](docs/agent-browser.md#human-downloads)
+4. **把问题指给原 Agent。** 长列名被截断？在 PDF 上圈出来，把标注图放进原对话的草稿，加一句「请显示完整列名」。修好后再导出验证；网页和模拟器也支持标注反馈。[文件标注](docs/file-browser.md#in-place-preview-annotation)
 
 ## 可靠的长程任务
 
-| 你能做什么 |
-| --- |
-| **把经验编成可靠的 Workflow。** 你可以亲自编排，也可以和 Orbie 一起设计步骤。启动前，由你确认哪个 Agent 负责哪一步、要交付什么、何时交接。 |
-| **按约定自动交接。** 比如，等 Codex 明确完成开发，再让两个 Agent 分别检查实现和测试。两份评审意见到齐后，Workflow 才把问题交回 Codex 修复。 |
-| **任务持续运行。** iPhone 断开后，Agent 仍在开发机上工作。任务要跑一整晚时，可开启「保持 Mac 唤醒」。 |
-| **提问与审批通知。** Agent 需要你答复时，点 iPhone 上的通知就能回到对应标签。 |
-| **重启后接着做。** 开发机重启后，查看已完成步骤的结果，点 **Continue** 继续工作流。[工作流说明](docs/multi-agent-design.md) |
+**把你信任的做事方法，变成可重复执行的 Workflow。** 你可以亲自编排，也可以和 Orbie 一起设计；启动前确认分工、交付内容和交接条件。
+
+1. **定好分工与验收标准。** 从「开发／评审／修复」模板开始，选 Codex 开发、Claude Code 评审。例如要求导出的记录符合筛选条件、列顺序不变、长标题完整显示。
+2. **完成一步，再交下一步。** Codex 明确完成后才进入评审。也可以安排两个评审 Agent 并行检查实现和测试，等两份结果到齐再继续。
+3. **意见回到原对话。** 评审结果交回原来的 Codex 判断、修复，再按设定的流程复查。每步都有结果可查，常用流程可保存复用。
+
+[试用开发／评审／修复模板](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+
+iPhone 断开后，任务继续在 Mac 上运行；需要答复时会通知你。长任务可开启「保持 Mac 唤醒」。Host 重启后，查看已完成步骤的结果，点 **Continue** 接着执行。
+
+**让 Orbie 帮你安排。** 从任意 Mac App 唤起 Orbie，查进展、委派工作或管理 Workflow。专门事项交给预设职责的 **Orbiter**，临时需求就新建或 Fork 一个 Orbiter，保留 Orbie 的主线讨论。
 
 ## 产品架构
 
-全局 Agent **Orbie** 和 **Workflow** 都运行在你自己的 **Host Mac** 上。你可以从 Orbie 的对话中分出 **Orbiter** 处理支线，也可以请 Orbie 查看关联工作流的进展。你可以让 Orbie 创建或选择 Orbiter、派发可追踪的任务、查询结果，并管理本机 Workflow 的运行。工作流控制沿用界面的分工、授权范围和原生结果核验。
+Agent、**Orbie**、**Workflow** 和工作台工具都运行在你自己的 **Host Mac** 上；**Viewer** 通过 **Relay** 接入。下图包含目标形态：跨用户 **Room** 和 **Android Viewer** 仍在规划中。
 
 ![CtrlX 目标架构。Orbie 和 Workflow 位于你的 Host 上，Orbie 可通过经过核验的 Host 命令管理本机 Workflow。Room 内的开发 Agent 使用 Codex，测试 Agent 使用 Claude Code。Lin、Mia 和 Sam 的 Agent 将经 Relay 从各自的 Host 加入。已配对的 iPhone 和 Mac 也通过 Relay 接入，Android Viewer 在规划中。](docs/assets/ctrlx-architecture.svg)
 
 - **远程控制。** iOS 和 macOS **Viewer** 已支持通过 **Relay** 端到端加密接入你的 Host。Android Viewer 在规划中。
 - **跨 Host 协作。** 目前，同一工作流的 Agent 在同一台 Host 上执行任务。规划中的 **Room** 把做同一件事的 Agent 聚在一起，同事的 Agent 可以经 Relay 加入，仍在各自的 Mac 上工作。
-
-## 比如，给报表加一个导出按钮
-
-1. **在 Mac 上提需求。** 附上报表截图，口述「在筛选器旁边加一个导出 PDF 的按钮，保留列顺序」。看一眼草稿再发。[上下文语音输入](docs/terminal-quick-actions.md#context-aware-voice-input)
-2. **在 iPhone 试一次导出。** 点提问通知，答「导出所有符合筛选条件的记录」。在 **Browser** 接手 Agent 打开的 `localhost` 页面，点导出，从下载记录进入 **Files** 查看 PDF。[浏览器下载](docs/agent-browser.md#human-downloads)
-3. **把问题指给原 Agent。** 发现最右边的长列名被截断，就在 PDF 上圈出来，把标注图放进原 Agent 的草稿，加一句「请显示完整列名」再发。[文件标注](docs/file-browser.md#in-place-preview-annotation)
-4. **修完再验收。** 在 Workflow 里让 Claude Code 评审筛选条件和列顺序，把问题交回 Codex 修复。回到 iPhone 再导出一次，确认记录符合筛选条件、长列名显示完整、列顺序正确。
 
 ## 开始使用
 
@@ -98,6 +109,7 @@ CtrlX 以 [GNU AGPL-3.0](LICENSE) 发布。已发布二进制和托管中继服�
 | --- | --- | --- |
 | **工作区** | 项目终端 | 在项目目录打开终端，或接着使用 Mac 上已有的 tmux 会话。 |
 | | 多种 Agent | 在同一项目里使用 Codex、Claude Code、Traex，或通过插件接入 OpenCode、pi、omp。 |
+| | Agent 升级 | 在 Mac 中检查、更新或修复 Codex、Claude Code 的 CLI 安装。 |
 | | 标签与分屏 | 把 Agent 和它打开的工具标签放在一组，分屏对照终端与运行结果。 |
 | | 跨设备接续 | 从 iPhone 或另一台 Mac 回到同一标签继续输入，断开后 Agent 仍在 Host 上运行。 |
 | | 工作区恢复 | 启用后，Mac 重启也能找回标签、分屏和 CtrlX 编辑器里的草稿。 |
@@ -110,15 +122,16 @@ CtrlX 以 [GNU AGPL-3.0](LICENSE) 发布。已发布二进制和托管中继服�
 | | iPhone 系统分享 | 从其他 App 分享后，可把照片加入所选 Agent 的草稿，或把文件上传到当前 Files 目录。 |
 | | 远程剪贴板 | 复制 Host 文件里的文字或图片到当前设备，也可把剪贴板图片粘贴到 Host 目录。 |
 | | 截图标注 | 在文件预览、网页或模拟器里圈出问题，把标注图放进所选 Agent 的输入框。 |
+| | Agent 便签 | 在 Mac 上为各 Agent 保存要点、命令和待办，随时查看或补充。 |
 | **Agent 协作** | 全局 Agent · Orbie | 在本机启用 Orbie，到 **Settings → General → Orbie** 设好快捷键，就能从任意 Mac App 唤起同一段对话。 |
 | | 任务分身 · Orbiter | 从 Orbie 的对话分出一个 Orbiter，让它带着已有上下文独立处理支线。 |
-| | 快速 Fork | 在 Mac 的 Codex 或 Claude Code 标签按 ⌘F 可在当前目录分出新对话。要隔离两项任务的代码改动，可从 Fork 菜单新建 Git worktree。 |
+| | 快速 Fork | 在 Mac 的 Codex 或 Claude Code 标签按 ⌘F 分出新对话，可在 **Target Provider** 选择同一 CLI 已配置的另一家服务。要隔离代码改动，可从 Fork 菜单新建 Git worktree。 |
 | | 模型与推理强度 | 在支持模型切换的 Agent 标签里，把常用模型和推理强度放到状态栏，等 Agent 空闲时点选切换。 |
 | | 账号切换 | 使用 Codex 或 Claude Code 官方账号时，可登出 Host 上该 CLI 配置共用的账号，再回到原对话手动登录。 |
 | **长程任务** | Workflow 编排 | 保存常用流程，下次仍可让同一台 Mac 上的 Agent 按你设定的分工和交接条件执行。 |
 | | 工作流续跑 | Host 重启后查看已完成步骤的结果，点 **Continue** 接着执行。 |
 | | 提问与审批通知 | 在 iPhone 锁屏上点通知，直接回到等待你答复的 Agent 标签。 |
-| | 用量与额度 | 在 Dashboard 查看 Host 资源用量，以及服务商提供的账号额度和重置时间。 |
+| | 用量与额度 | 在 Dashboard 查看 Host 资源用量、Codex 和 Claude Code 提供的账号额度与重置时间；多台 Mac 共用的额度只显示一次。 |
 | | 保持 Mac 唤醒 | 长任务运行期间可阻止 Host 因空闲而睡眠。 |
 | **查看与验收** | 项目文件 · Files | 浏览、搜索和传输 Host 文件，点开 Markdown 链接读文档，也能直接播放视频。 |
 | | 终端文件链接 | 点开 Agent 输出里的文件链接，直接预览图片、Markdown 或 Mermaid 图。 |

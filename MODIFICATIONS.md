@@ -7,6 +7,26 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.10 — Native Agent integrations and unified Orbie
+
+- Add native pi, OpenCode and Google Antigravity support for Workflows, tracked
+  messages, Fork, Resume, model controls and workspace recovery.
+- Unify ongoing Orbie and Orbiter conversations in the Mac floating window,
+  including paginated history, notification navigation and one Host-owned tmux
+  session while preserving existing panes and conversations.
+- Add configurable Mac keyboard shortcuts with conflict detection, clearing and
+  default restoration. Align tab actions across Mac and iOS and add Workflow
+  image previews plus explicit per-step initial-task content controls.
+- Allow workspace file links to open external build artifacts while retaining
+  containment for previewable documents, images and traversal.
+- Prevent updater `TMPDIR` leaks and stale staging roots, and expand the public
+  product guide and production demo scripts.
+- Validation: targeted Agent Workflow and coordinated file-upload regressions
+  passed in isolated reruns (8 parameterized cases). SwiftFormat, Markdown links,
+  CtrlX brand/technical boundary and Git diff checks passed.
+- This release builds and publishes macOS only. No local Mac installation,
+  iPhone installation or Relay deployment is included.
+
 ## 3.1.9 — Orbie redesign and Workflow maps
 
 - Redesign Orbie chat across macOS and iOS with a shared warm-copper message

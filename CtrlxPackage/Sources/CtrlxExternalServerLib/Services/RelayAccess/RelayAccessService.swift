@@ -16,11 +16,24 @@ public struct RelayAccountKey: Codable, Sendable {
     public let key: String
 }
 
+public struct RelayAccountConfiguration: Codable, Sendable {
+    public let accountID: String
+    public let name: String
+    public let enabled: Bool
+    public let monthlyBytes: Int64
+    public let rateLimitBitsPerSecond: Int64
+    public var rateLimitMbps: Double {
+        Double(rateLimitBitsPerSecond) / 1_000_000
+    }
+}
+
 /// All database work runs on one dedicated pool thread, never the network loop
 /// or Swift's cooperative executor. Transactions also coordinate admin processes.
 final public class RelayAccessService: Sendable {
+    public static let defaultRateLimitBitsPerSecond: Int64 = 2_500_000
     private let pool: NIOThreadPool
     private let database: RelaySQLite
+    private let rateLimiter = RelayAccountRateLimiter()
 
     private init(pool: NIOThreadPool, database: RelaySQLite) {
         self.pool = pool
@@ -94,30 +107,30 @@ final public class RelayAccessService: Sendable {
     func admit(_ principal: RelayPrincipal, bytes: Int, now: Date = Date()) async throws -> RelayQuotaStatus {
         guard bytes >= 0 else { throw RelaySQLite.Failure(description: "Invalid traffic size") }
         return try await perform { db in
-            let current = try db.principal(hash: principal.credentialHash)
-            guard
-                current.accountID == principal.accountID, current.pairID == principal.pairID,
-                current.role == principal.role, current.deviceID == principal.deviceID else {
-                throw RelayAccessFailure(code: .accessDenied, message: "Relay credential changed. Pair this device again.")
-            }
-            try db.requireEnabled(current.accountID)
-            let status = try db.quota(account: current.accountID, now: now)
-            guard Int64(bytes) <= status.remainingBytes else {
-                throw RelayAccessFailure(
-                    code: .quotaExceeded,
-                    message: "Relay traffic quota is insufficient. Add quota or wait for the monthly reset.",
-                    quota: status,
-                    requiredBytes: Int64(bytes)
-                )
-            }
+            let status = try db.allowance(principal, bytes: bytes, now: now)
             if bytes > 0 {
                 try db.query(
                     "UPDATE usage SET used_bytes=used_bytes+? WHERE account_id=? AND period=?",
-                    [.integer(Int64(bytes)), .text(current.accountID), .text(status.period)]
+                    [.integer(Int64(bytes)), .text(principal.accountID), .text(status.period)]
                 )
-                try db.bump(current.accountID)
+                try db.bump(principal.accountID)
             }
-            return try db.quota(account: current.accountID, now: now)
+            return try db.quota(account: principal.accountID, now: now)
+        }
+    }
+
+    func pace(_ principal: RelayPrincipal, bytes: Int) async throws {
+        guard bytes >= 0 else { throw RelaySQLite.Failure(description: "Invalid traffic size") }
+        try await rateLimiter.wait(account: principal.accountID, bytes: bytes) {
+            try await self.perform { db in
+                _ = try db.allowance(principal, bytes: bytes, now: Date())
+                guard
+                    let row = try db.query("SELECT rate_limit_bps FROM accounts WHERE id=?", [.text(principal.accountID)]).first,
+                    let rate = row["rate_limit_bps"].flatMap(Int64.init), rate > 0 else {
+                    throw RelaySQLite.Failure(description: "Invalid account rate limit")
+                }
+                return rate
+            }
         }
     }
 
@@ -131,16 +144,16 @@ final public class RelayAccessService: Sendable {
         }
     }
 
-    public func createAccount(name: String, monthlyBytes: Int64) async throws -> RelayAccountKey {
-        guard !name.isEmpty, name.utf8.count <= 128, monthlyBytes >= 0 else {
-            throw RelaySQLite.Failure(description: "Invalid account name or quota")
+    public func createAccount(name: String, monthlyBytes: Int64, rateLimitBitsPerSecond: Int64 = defaultRateLimitBitsPerSecond) async throws -> RelayAccountKey {
+        guard !name.isEmpty, name.utf8.count <= 128, monthlyBytes >= 0, rateLimitBitsPerSecond > 0 else {
+            throw RelaySQLite.Failure(description: "Invalid account name, quota or rate limit")
         }
         let key = Self.newKey()
         let account = UUID().uuidString
         return try await perform { db in
             try db.query(
-                "INSERT INTO accounts(id,name,monthly_bytes) VALUES(?,?,?)",
-                [.text(account), .text(name), .integer(monthlyBytes)]
+                "INSERT INTO accounts(id,name,monthly_bytes,rate_limit_bps) VALUES(?,?,?,?)",
+                [.text(account), .text(name), .integer(monthlyBytes), .integer(rateLimitBitsPerSecond)]
             )
             try db.query(
                 "INSERT INTO credentials(hash,account_id,role) VALUES(?,?,'account')",
@@ -152,6 +165,19 @@ final public class RelayAccessService: Sendable {
 
     public func accountStatus(account: String, now: Date = Date()) async throws -> RelayQuotaStatus {
         try await perform { db in try db.quota(account: db.accountID(account), now: now) }
+    }
+
+    public func accountConfiguration(account: String) async throws -> RelayAccountConfiguration {
+        try await perform { db in
+            let id = try db.accountID(account)
+            guard
+                let row = try db.query("SELECT * FROM accounts WHERE id=?", [.text(id)]).first,
+                let name = row["name"], let monthly = row["monthly_bytes"].flatMap(Int64.init),
+                let rate = row["rate_limit_bps"].flatMap(Int64.init) else {
+                throw RelaySQLite.Failure(description: "Invalid account configuration")
+            }
+            return RelayAccountConfiguration(accountID: id, name: name, enabled: row["enabled"] == "1", monthlyBytes: monthly, rateLimitBitsPerSecond: rate)
+        }
     }
 
     public func addQuota(
@@ -207,8 +233,9 @@ final public class RelayAccessService: Sendable {
         }
     }
 
-    public func setAccount(account: String, enabled: Bool? = nil, monthlyBytes: Int64? = nil) async throws {
+    public func setAccount(account: String, enabled: Bool? = nil, monthlyBytes: Int64? = nil, rateLimitBitsPerSecond: Int64? = nil) async throws {
         guard monthlyBytes.map({ $0 >= 0 }) ?? true else { throw RelaySQLite.Failure(description: "Invalid monthly quota") }
+        guard rateLimitBitsPerSecond.map({ $0 > 0 }) ?? true else { throw RelaySQLite.Failure(description: "Invalid account rate limit") }
         try await perform { db in
             let account = try db.accountID(account)
             if let enabled {
@@ -218,6 +245,9 @@ final public class RelayAccessService: Sendable {
                 // Freeze this month's original base before changing the next-month setting.
                 _ = try db.quota(account: account, now: Date())
                 try db.query("UPDATE accounts SET monthly_bytes=? WHERE id=?", [.integer(monthlyBytes), .text(account)])
+            }
+            if let rateLimitBitsPerSecond {
+                try db.query("UPDATE accounts SET rate_limit_bps=? WHERE id=?", [.integer(rateLimitBitsPerSecond), .text(account)])
             }
             try db.bump(account)
         }
@@ -280,13 +310,16 @@ extension RelaySQLite {
     func installSchema() throws {
         try transaction {
             let version = try query("PRAGMA user_version").first?["user_version"]
-            guard version == "0" || version == "1" else { throw Failure(description: "Unsupported Relay database schema") }
+            guard version == "0" || version == "1" || version == "2" else { throw Failure(description: "Unsupported Relay database schema") }
             try query("CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL DEFAULT 1,monthly_bytes INTEGER NOT NULL CHECK(monthly_bytes>=0),revision INTEGER NOT NULL DEFAULT 0)")
             try query("CREATE TABLE IF NOT EXISTS credentials(hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),pair_id TEXT,role TEXT NOT NULL CHECK(role IN ('account','host','viewer')),device_id TEXT)")
             try query("CREATE TABLE IF NOT EXISTS access_pairs(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),code_hash TEXT UNIQUE,expires_at INTEGER NOT NULL,registration TEXT NOT NULL,pair_json TEXT)")
             try query("CREATE TABLE IF NOT EXISTS usage(account_id TEXT NOT NULL REFERENCES accounts(id),period TEXT NOT NULL,base_bytes INTEGER NOT NULL CHECK(base_bytes>=0),extra_bytes INTEGER NOT NULL DEFAULT 0 CHECK(extra_bytes>=0),used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes>=0 AND used_bytes<=base_bytes+extra_bytes),PRIMARY KEY(account_id,period))")
             try query("CREATE TABLE IF NOT EXISTS adjustments(request_id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),period TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes>0),reason TEXT NOT NULL,created_at INTEGER NOT NULL)")
-            try query("PRAGMA user_version=1")
+            if version != "2" {
+                try query("ALTER TABLE accounts ADD COLUMN rate_limit_bps INTEGER NOT NULL DEFAULT 2500000 CHECK(rate_limit_bps>0)")
+            }
+            try query("PRAGMA user_version=2")
         }
     }
 
@@ -312,6 +345,26 @@ extension RelaySQLite {
             throw Failure(description: "Unknown Relay account")
         }
         return id
+    }
+
+    func allowance(_ principal: RelayPrincipal, bytes: Int, now: Date) throws -> RelayQuotaStatus {
+        let current = try self.principal(hash: principal.credentialHash)
+        guard
+            current.accountID == principal.accountID, current.pairID == principal.pairID,
+            current.role == principal.role, current.deviceID == principal.deviceID else {
+            throw RelayAccessFailure(code: .accessDenied, message: "Relay credential changed. Pair this device again.")
+        }
+        try requireEnabled(current.accountID)
+        let status = try quota(account: current.accountID, now: now)
+        guard Int64(bytes) <= status.remainingBytes else {
+            throw RelayAccessFailure(
+                code: .quotaExceeded,
+                message: "Relay traffic quota is insufficient. Add quota or wait for the monthly reset.",
+                quota: status,
+                requiredBytes: Int64(bytes)
+            )
+        }
+        return status
     }
 
     func requireEnabled(_ account: String) throws {

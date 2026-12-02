@@ -1,3 +1,4 @@
+import CtrlxEncryption
 import CtrlxNetworking
 import Foundation
 import Synchronization
@@ -8,6 +9,84 @@ import VaporTesting
 extension EnvSerializedSuites {
     @Suite("Metered Relay transport", .serialized)
     struct RelayAccessTransportTests {
+        @Test("One account shapes text and binary traffic across pairings and both directions, preserving each stream's order")
+        func sharedAccountBandwidth() async throws {
+            try await withRelay { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "alice", monthlyBytes: 1_000_000, rateLimitBitsPerSecond: 800_000)
+                let (pairA, hostAKey, viewerAKey) = try await makePair(service: service, key: key.key, code: "RATE01")
+                let (pairB, hostBKey, viewerBKey) = try await makePair(service: service, key: key.key, code: "RATE02")
+                await app.pairingService.installPair(pairA)
+                await app.pairingService.installPair(pairB)
+                let hostAFrames = WireFrames(), viewerAFrames = WireFrames(), viewerBFrames = WireFrames()
+                let hostA = try await connect(port: port, pairID: pairA.id, role: "host", device: "host", token: hostAKey, frames: hostAFrames)
+                let viewerA = try await connect(port: port, pairID: pairA.id, role: "viewer", device: "viewer", token: viewerAKey, frames: viewerAFrames)
+                let hostB = try await connect(port: port, pairID: pairB.id, role: "host", device: "host", token: hostBKey, frames: WireFrames())
+                let viewerB = try await connect(port: port, pairID: pairB.id, role: "viewer", device: "viewer", token: viewerBKey, frames: viewerBFrames)
+                try #require(await wait {
+                    let a = await app.connectionHub.isViewerConnected(pairId: pairA.id)
+                    let b = await app.connectionHub.isViewerConnected(pairId: pairB.id)
+                    return a && b
+                })
+                let frames = (0..<4).map { bandwidthFrame(id: $0) }
+                let start = ContinuousClock.now
+                try await hostA.send(raw: frames[0], opcode: .text)
+                try await hostA.send(raw: frames[1], opcode: .text)
+                try await viewerA.send(raw: frames[2], opcode: .text)
+                try await hostB.send(raw: frames[3], opcode: .binary)
+                try #require(await wait { viewerAFrames.encryptedCount == 2 && hostAFrames.encryptedCount == 1 && viewerBFrames.encryptedCount == 1 })
+                let total = frames.reduce(0) { $0 + $1.count }
+                let minimum = Double(total) / 100_000
+                #expect(start.duration(to: .now) >= .seconds(minimum * 0.95))
+                #expect(viewerAFrames.encryptedMessages == frames.prefix(2).map { String(decoding: $0, as: UTF8.self) })
+                #expect(try await service.status(token: key.key).usedBytes == Int64(total))
+                #expect(hostAFrames.failures().isEmpty && viewerAFrames.failures().isEmpty && viewerBFrames.failures().isEmpty)
+                try await hostA.close()
+                try await viewerA.close()
+                try await hostB.close()
+                try await viewerB.close()
+            }
+        }
+
+        @Test("Heartbeats bypass a waiting transfer, live rate changes apply, and disconnect cancels without charging")
+        func shapingLiveness() async throws {
+            try await withRelay { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "alice", monthlyBytes: 1_000_000, rateLimitBitsPerSecond: 8_000)
+                let (pair, hostKey, viewerKey) = try await makePair(service: service, key: key.key, code: "RATE03")
+                await app.pairingService.installPair(pair)
+                let hostFrames = WireFrames(), viewerFrames = WireFrames()
+                let host = try await connect(port: port, pairID: pair.id, role: "host", device: "host", token: hostKey, frames: hostFrames)
+                let viewer = try await connect(port: port, pairID: pair.id, role: "viewer", device: "viewer", token: viewerKey, frames: viewerFrames)
+                try #require(await wait { await app.connectionHub.isViewerConnected(pairId: pair.id) })
+                let raw = bandwidthFrame(id: 1)
+                try await host.send(raw: raw, opcode: .text)
+                try await host.send(#"{"type":"ping"}"#)
+                try #require(await wait { hostFrames.pongCount == 1 })
+                #expect(viewerFrames.encryptedCount == 0)
+                #expect(try await service.status(token: key.key).usedBytes == 0)
+                try await service.setAccount(account: "alice", rateLimitBitsPerSecond: 8_000_000)
+                try #require(await wait { viewerFrames.encryptedCount == 1 })
+                #expect(try await service.status(token: key.key).usedBytes == Int64(raw.count))
+
+                try await service.setAccount(account: "alice", rateLimitBitsPerSecond: 8_000)
+                try await host.send(raw: raw, opcode: .text)
+                try await Task.sleep(for: .milliseconds(100))
+                try await host.close()
+                try #require(await wait { await !app.connectionHub.isHostConnected(pairId: pair.id) })
+                #expect(viewerFrames.encryptedCount == 1)
+                #expect(try await service.status(token: key.key).usedBytes == Int64(raw.count))
+                try await viewer.send(#"{"type":"ping"}"#)
+                try #require(await wait { viewerFrames.pongCount == 1 })
+                #expect(!viewer.isClosed)
+                try await viewer.close()
+            }
+        }
+
+        private func bandwidthFrame(id: Int) -> Data {
+            Data("{\"type\":\"encrypted\",\"payload\":{\"payload\":{\"ciphertext\":\"\(String(repeating: "A", count: 20_000))\",\"senderKeyId\":\"\(id)\",\"version\":1}}}".utf8)
+        }
+
         @Test("Credentials cannot cross roles, devices or pairings; a rejected socket cannot replace a valid one")
         func scopesAndReplacement() async throws {
             try await withRelay { app, port in
@@ -234,6 +313,108 @@ extension EnvSerializedSuites {
             }
         }
 
+        @Test("Default account bandwidth may delay APNs beyond 15 seconds without losing pushes or blocking another device")
+        func pushBandwidthWait() async throws {
+            let log = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-shaped-push-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: log) }
+            try await withRelay(env: ["APNS_E2E_LOG_PATH": log.path]) { app, port in
+                let service = try #require(app.relayAccess)
+                let keyA = try await service.createAccount(name: "busy", monthlyBytes: 20_000_000)
+                let keyB = try await service.createAccount(name: "other", monthlyBytes: 20_000_000)
+                var (pairA, hostAKey, _) = try await makePair(service: service, key: keyA.key, code: "APS001")
+                var (sibling, siblingKey, _) = try await makePair(service: service, key: keyA.key, code: "APS002")
+                var (pairB, hostBKey, _) = try await makePair(service: service, key: keyB.key, code: "APS003")
+                pairA.pushToken = "device-a"
+                sibling.pushToken = "device-a"
+                pairB.pushToken = "device-b"
+                await app.pairingService.installPair(pairA)
+                await app.pairingService.installPair(sibling)
+                await app.pairingService.installPair(pairB)
+                let hostA = try await connect(port: port, pairID: pairA.id, role: "host", device: "host", token: hostAKey, frames: WireFrames())
+                let hostSibling = try await connect(port: port, pairID: sibling.id, role: "host", device: "host", token: siblingKey, frames: WireFrames())
+                let hostB = try await connect(port: port, pairID: pairB.id, role: "host", device: "host", token: hostBKey, frames: WireFrames())
+                defer {
+                    hostA.close(promise: nil)
+                    hostSibling.close(promise: nil)
+                    hostB.close(promise: nil)
+                }
+                let pairAID = pairA.id, siblingID = sibling.id, pairBID = pairB.id
+                try #require(await wait {
+                    let a = await app.connectionHub.isHostConnected(pairId: pairAID)
+                    let sibling = await app.connectionHub.isHostConnected(pairId: siblingID)
+                    let b = await app.connectionHub.isHostConnected(pairId: pairBID)
+                    return a && sibling && b
+                })
+                func records() -> [APNsPushLogEntry] {
+                    guard let text = try? String(contentsOf: log, encoding: .utf8) else { return [] }
+                    return text.split(separator: "\n").compactMap {
+                        try? JSONDecoder().decode(APNsPushLogEntry.self, from: Data($0.utf8))
+                    }
+                }
+                let caller = try await service.authenticate(keyA.key)
+                let started = ContinuousClock.now
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    // Five concurrent 1 MiB transfers occupy the default account
+                    // budget for at least 16.7 seconds, matching the reported case.
+                    for _ in 0..<5 {
+                        group.addTask { try await service.pace(caller, bytes: 1 << 20) }
+                    }
+                    defer { group.cancelAll() }
+                    try await Task.sleep(for: .milliseconds(100))
+                    try await app.injectE2EPush(pairId: pairAID, hostBadge: 1, silent: false)
+                    try await app.injectE2EPush(pairId: siblingID, hostBadge: 2, silent: true)
+                    try await app.injectE2EPush(pairId: pairAID, hostBadge: 0, silent: true)
+                    let otherStarted = ContinuousClock.now
+                    try await app.injectE2EPush(pairId: pairBID, hostBadge: 7, silent: true)
+                    try #require(await wait { records().contains { $0.pairId == pairBID } })
+                    #expect(otherStarted.duration(to: .now) < .seconds(3))
+                    #expect(records().filter { $0.deviceToken == "device-a" }.isEmpty)
+                    try #require(await wait(timeout: .seconds(25)) { records().filter { $0.deviceToken == "device-a" }.count == 3 })
+                    #expect(started.duration(to: .now) >= .seconds(16))
+                    let deviceA = records().filter { $0.deviceToken == "device-a" }
+                    #expect(deviceA.map(\.aggregatedBadge) == [1, 3, 2])
+                    #expect(deviceA.map(\.pairId) == [pairAID, siblingID, pairAID])
+                    #expect(try await service.status(token: keyA.key).usedBytes > 0)
+                    #expect(try await service.status(token: keyB.key).usedBytes > 0)
+                    try await group.waitForAll()
+                }
+            }
+        }
+
+        @Test("A token changed during bandwidth admission cannot redirect a queued push or consume its quota")
+        func pushTokenChangeDuringWait() async throws {
+            let log = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-rerouted-push-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: log) }
+            try await withRelay(env: ["APNS_E2E_LOG_PATH": log.path]) { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "push", monthlyBytes: 100_000, rateLimitBitsPerSecond: 1)
+                var (pair, hostKey, _) = try await makePair(service: service, key: key.key, code: "TOK001")
+                pair.pushToken = "old-device"
+                await app.pairingService.installPair(pair)
+                let host = try await connect(port: port, pairID: pair.id, role: "host", device: "host", token: hostKey, frames: WireFrames())
+                defer { host.close(promise: nil) }
+                let pairID = pair.id
+                try #require(await wait { await app.connectionHub.isHostConnected(pairId: pairID) })
+                try await app.injectE2EPush(pairId: pairID, hostBadge: 1, silent: true)
+                try await Task.sleep(for: .milliseconds(100))
+                pair.pushToken = "new-device"
+                await app.pairingService.installPair(pair)
+                try await service.setAccount(account: key.accountID, rateLimitBitsPerSecond: 8_000_000)
+                try await app.injectE2EPush(pairId: pairID, hostBadge: 2, silent: true)
+                try #require(await wait { (try? String(contentsOf: log, encoding: .utf8).split(separator: "\n").count) == 1 })
+                let records = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map {
+                    try JSONDecoder().decode(APNsPushLogEntry.self, from: Data($0.utf8))
+                }
+                #expect(records.map(\.deviceToken) == ["new-device"])
+                #expect(records.map(\.hostBadge) == [2])
+                let placeholder = EncryptedPayload(ciphertext: Data(), senderKeyId: "e2e-synthetic")
+                let encoded = try JSONEncoder().encode(placeholder).base64EncodedString()
+                let notification = EncryptedBadgeNotification(badge: 2, payload: EncryptedCtrlxPayload(encrypted: encoded, pairId: pairID))
+                #expect(try await service.status(token: key.key).usedBytes == Int64(JSONEncoder().encode(notification).count))
+                #expect(!host.isClosed)
+            }
+        }
+
         private func withRelay(env: [String: String] = [:], _ body: (Application, Int) async throws -> Void) async throws {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-metered-transport-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -278,9 +459,11 @@ extension EnvSerializedSuites {
             WebSocket.connect(
                 to: "ws://127.0.0.1:\(port)/api/ws?pairId=\(pairID)&deviceType=\(role)&deviceId=\(device)",
                 headers: ["Authorization": "Bearer \(token)"],
+                configuration: .init(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes),
                 on: MultiThreadedEventLoopGroup.singleton
             ) { socket in
                 socket.onText { _, text in frames.append(text) }
+                socket.onBinary { _, buffer in frames.append(String(buffer: buffer)) }
                 continuation.yield(socket)
                 continuation.finish()
             }.whenFailure { continuation.finish(throwing: $0) }
@@ -305,8 +488,8 @@ extension EnvSerializedSuites {
             return (data, http.statusCode, http.value(forHTTPHeaderField: "Cache-Control"))
         }
 
-        private func wait(_ condition: () async -> Bool) async -> Bool {
-            let deadline = ContinuousClock.now + .seconds(5)
+        private func wait(timeout: Duration = .seconds(5), _ condition: () async -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now + timeout
             while ContinuousClock.now < deadline {
                 if await condition() {
                     return true
@@ -326,6 +509,10 @@ final private class WireFrames: Sendable {
 
     var encryptedCount: Int {
         storage.withLock { $0.filter { $0.contains("\"type\":\"encrypted\"") }.count }
+    }
+
+    var encryptedMessages: [String] {
+        storage.withLock { $0.filter { $0.contains("\"type\":\"encrypted\"") } }
     }
 
     var pongCount: Int {
