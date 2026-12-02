@@ -199,12 +199,12 @@
             Task {
                 defer { changing = false }
                 do {
-                    _ = try await request(.init(
+                    let value = try await request(.init(
                         workspacePane: captured.pane, runtimeID: snapshot.runtimeID,
                         selection: selection, expectedSelection: snapshot.selection
                     ))
                     try Task.checkCancellation()
-                    close()
+                    self.snapshot = value
                 } catch is CancellationError { return }
                 catch {
                     guard !Task.isCancelled else { return }
