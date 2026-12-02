@@ -88,6 +88,22 @@ class IOSStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'only permits a local'):
             store.export_options(self.root, 'TEAM', self.bundles, self.selected, 'IDENTITY')
 
+    def test_overlapping_export_is_rejected_before_creating_or_copying(self):
+        original = (self.archive / 'Info.plist').read_bytes()
+        outputs = [self.archive / 'export', self.archive]
+        alias = self.archive.with_name(self.archive.name.upper())
+        if alias.exists():
+            outputs.append(alias / 'export')
+        for output in outputs:
+            with self.subTest(output=output), \
+                    patch.object(store, 'signing_inputs', return_value=('TEAM', self.bundles, self.selected, 'IDENTITY')), \
+                    patch.object(store.shutil, 'copytree') as copy:
+                with self.assertRaisesRegex(ValueError, 'outside its source archive'):
+                    store.export_archive(self.root, self.archive, output)
+                copy.assert_not_called()
+                self.assertFalse((self.archive / 'export').exists())
+                self.assertEqual((self.archive / 'Info.plist').read_bytes(), original)
+
     def test_local_export_preserves_original_and_verifies_staged_and_exported_apps(self):
         selected = {}
         for role, item in self.selected.items():

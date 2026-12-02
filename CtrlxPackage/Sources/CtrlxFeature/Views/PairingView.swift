@@ -361,6 +361,9 @@
 
         private func completePairing(code: String, serverURL: String) async throws -> PairingResponse {
             let serverURL = serverURL.httpURL
+            if ReviewInvitation.token(from: code) != nil {
+                try RelayCredentials.requireSecureTransport(serverURL)
+            }
 
             guard let url = URL(string: "\(serverURL)/api/pairing/complete") else {
                 throw PairingError.invalidURL

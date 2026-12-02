@@ -565,6 +565,9 @@ private struct AddHostSheet: View {
 
     private func completePairing(code: String) async throws -> PairingResponse {
         let serverURL = settings.externalServerURL.httpURL
+        if ReviewInvitation.token(from: code) != nil {
+            try RelayCredentials.requireSecureTransport(serverURL)
+        }
         guard let url = URL(string: "\(serverURL)/api/pairing/complete") else {
             throw HostPairingError.invalidURL
         }

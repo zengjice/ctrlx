@@ -157,6 +157,8 @@ def export_archive(root, archive, output, team=None, preflight=False):
     validate_path(root, output)
     if not output.is_relative_to(root / '.build-local'):
         raise ValueError('Keep Store exports and provisioning material under this worktree .build-local directory.')
+    if any(parent.exists() and parent.samefile(archive) for parent in (output, *output.parents)):
+        raise ValueError('Store export directory must be outside its source archive.')
     output.mkdir(parents=True, exist_ok=False)
     staged = output / 'CtrlX.xcarchive'
     shutil.copytree(archive, staged, symlinks=True)

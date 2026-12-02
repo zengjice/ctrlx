@@ -231,7 +231,7 @@ Monitor 成功取回公告并生成 42 条模板结果，本次没有 `mock.inva
 - 用户授权并登录 Apple Developer 后，已创建、下载和安装主 App / 通知扩展 / 分享扩展的三份 Store profile。旧 Development / Ad Hoc profile 保持原样。
 - 实际执行本地导出成功：先复制归档，再签名及 `xcodebuild -exportArchive`；最终核对三个 bundle 的签名、具体 profile、权限、版本及共享政策。导出选项固定本地 `destination=export`，不允许自动改版本或改成上传。原始 archive 保留。
 - 审核邀请改动前已验证归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-071654.xcarchive`；对应 IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-Store-Final/package/CtrlX.ipa`，SHA-256 `6f017ddaadb5df1dc90b8af857e6f8b8404501be0fd50f740d3ff9a05d3826f9`。加入邀请后须重新归档，不能把此包当作新功能的验证。本地签名和资源通过不等于 Apple 上传／审核通过。
-- 包含审核邀请的最新归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-100739.xcarchive` 已完成本地 Store 签名导出；IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-ReviewInvitation-Final/package/CtrlX.ipa`，SHA-256 `d3926dc1292413903bffeea871a57119a36088327b4e64123158b394665bede4`，源码指纹 `ee23d4020993d2a0bd69dc77d99b5adf8d5be36db0c1c4269473ee7d23774f84`。仍为未提交工作树产物，`uploaded=false`、`distributionReady=false`。
+- 第一轮复审修复前最后验证的归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-100739.xcarchive` 已完成本地 Store 签名导出；IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-ReviewInvitation-Final/package/CtrlX.ipa`，SHA-256 `d3926dc1292413903bffeea871a57119a36088327b4e64123158b394665bede4`，源码指纹 `ee23d4020993d2a0bd69dc77d99b5adf8d5be36db0c1c4269473ee7d23774f84`。该包的 `uploaded=false`、`distributionReady=false`；复审修复已使源码指纹变化，审查通过后须按最终源码重建，现有包仅保留为历史验证证据。
 - 首先移除未经核验的固定加密豁免声明，随后实际检查 iPhoneOS 的 swift-crypto 编译条件、链接输入及三个 bundle 的符号，确认使用系统 CryptoKit，而非 Linux 使用的 BoringSSL。按 Apple 的 OS-only 文档规则保留 `ITSAppUsesNonExemptEncryption = NO`；技术依据见 Review Notes，没有上传加密文档或添加虚构分类／合规代码。该判断不替代地区材料和政府许可。
 - [中英文商店字段](app-store/metadata/)、[Review Notes、截图与真机步骤](app-store/REVIEW_NOTES.md)、[许可证审查与询问信草稿](app-store/LICENSE_REVIEW.md) 已准备。没有向他人发送咨询或授权请求。
 - 已创建 iOS App Store Connect 条目 `6841834552`（`com.gravtice.ctrlx`，SKU `ctrlx-ios`），展示名 `CtrlX-Control Agents Workspace`，版本 3.1.11，Prepare for Submission。保存中英文介绍、Developer Tools 主分类、免费定价、中国大陆／美国可用地区和手动发布；关闭 iOS App 的 Apple Silicon Mac／Vision Pro 分发。
@@ -274,3 +274,6 @@ Monitor 成功取回公告并生成 42 条模板结果，本次没有 `mock.inva
 - Linux 解析另发现原有 OpenCode 目标无条件引用 Apple-only SwiftTerm，已改用现有条件依赖 helper。修改前后 Apple `dump-package` 完全相同，Linux lock 重新生成后没有版本变化。Linux amd64 镜像已构建通过，镜像 ID `sha256:795532f75a96ef7393eb510f70f815cabf6aa09956a05fdddda33650f6130ca5`。
 - 私有回环 Linux 容器的实际 HTTP 测试通过：访问密钥认证、30 天兑换期限、重启后兑换、单次消费、公钥保留、撤销后凭证失效及普通六字符配对回归。容器已清理，没有修改生产服务。首次构建因 Docker RPC EOF 中断，首次冒烟脚本未容忍容器就绪前的短暂连接关闭；修正测试启动等待后重跑通过，保留失败日志，没有把失败记为通过。
 - 本地 iOS 打包首次因旧 App wrapper 中的共享资源 Bundle 未更新而失败。失败的未签名产物保留为诊断；重新构建 App wrapper 后政策资源、签名与权限均通过，没有手工塞入资源来绕过校验。
+- 第一轮复审 #1：iOS 和 Mac Viewer 在发送审核邀请前复用 `requireSecureTransport`，拒绝远程明文传输；保留 WSS、loopback 与普通六位码的既有行为。两端实际请求前置代码的 14 组隔离场景通过，分别换回修复前的入口时均能检出回归。
+- 第一轮复审 #2：Store 导出在创建输出目录或复制前，用文件系统身份拒绝归档自身及内部目录，包含本机大小写别名。正常同级导出和只读预检保持通过。
+- 本轮 26 项 Swift 定向测试、48 项打包脚本测试，以及上述传输场景通过；iOS 设备 Release 构建、Ad Hoc 签名、资源与权限检查通过。未做真机点击验收，未提交修复、合并分支或发布。
