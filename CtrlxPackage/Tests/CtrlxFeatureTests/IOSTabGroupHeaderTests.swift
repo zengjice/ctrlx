@@ -16,6 +16,7 @@
             var ungrouped = false
             let header = IOSTabGroupHeader(
                 isExpanded: .init(get: { expanded }, set: { expanded = $0 }),
+                progress: .indeterminate,
                 onUngroup: manual ? { ungrouped = true } : nil
             ) {
                 HStack {
@@ -39,6 +40,7 @@
             }
             hosting.layoutSubtreeIfNeeded()
             let toggle = try #require(element("tab-group-toggle", in: hosting))
+            #expect(attribute("accessibilityValue", from: toggle) as? String == "Collapsed, Terminal progress in progress")
             let toggleFrame = try frame(toggle)
             let rowFrame = window.convertToScreen(hosting.convert(hosting.bounds, to: nil))
             #expect(abs(toggleFrame.minX - rowFrame.minX) < 1)
@@ -80,7 +82,7 @@
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             var selected = false, closed = false, ungrouped = false
             let view = VStack(spacing: 0) {
-                IOSTabGroupHeader(isExpanded: .constant(true), onUngroup: { ungrouped = true }) {
+                IOSTabGroupHeader(isExpanded: .constant(true), progress: .indeterminate, onUngroup: { ungrouped = true }) {
                     HStack {
                         Text("Group")
                         Spacer()
@@ -111,6 +113,7 @@
             }
             hosting.layoutSubtreeIfNeeded()
             let group = try #require(element("tab-group-toggle", in: hosting))
+            #expect(attribute("accessibilityValue", from: group) as? String == "Expanded")
             let tab = try #require(element("tab-select", in: hosting))
             let ungroup = try #require(element("tab-group-ungroup", in: hosting))
             let close = try #require(element("tab-select-close", in: hosting))

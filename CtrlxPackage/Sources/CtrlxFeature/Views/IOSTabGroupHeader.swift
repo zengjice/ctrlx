@@ -1,14 +1,17 @@
 import CtrlxCommon
+import CtrlxNetworking
 import SwiftUI
 
 @MainActor
 struct IOSTabGroupHeader<Content: View>: View {
     @Binding var isExpanded: Bool
+    var progress: TerminalProgressState?
     var canUngroup = true
     var onUngroup: (() -> Void)?
     @ViewBuilder var content: () -> Content
 
     var body: some View {
+        let collapsedProgress = isExpanded ? nil : progress
         HStack(spacing: 0) {
             Button { isExpanded.toggle() } label: {
                 HStack {
@@ -19,10 +22,15 @@ struct IOSTabGroupHeader<Content: View>: View {
                 }
                 .padding(.trailing, onUngroup == nil ? IOSTabRowMetrics.actionWidth : 0)
                 .frame(maxWidth: .infinity, minHeight: 44)
+                .overlay(alignment: .bottom) {
+                    if let collapsedProgress {
+                        TerminalProgressBar(state: collapsedProgress).allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            .accessibilityValue(collapsedProgress.map { "Collapsed, Terminal progress \($0.accessibilityValueString)" } ?? (isExpanded ? "Expanded" : "Collapsed"))
             .accessibilityIdentifier("tab-group-toggle")
 
             if let onUngroup {

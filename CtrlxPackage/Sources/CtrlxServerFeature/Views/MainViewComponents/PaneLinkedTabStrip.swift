@@ -405,6 +405,8 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         }
         let isSelected = selection.map(members.contains) ?? false
         let countLabel = members.count == 1 ? "1 tab" : "\(members.count.formatted()) tabs"
+        let windowIDs = Set(members.compactMap(\.windowId))
+        let progress = expandedGroup == id ? nil : panes.lazy.filter { windowIDs.contains($0.stableWindowId) }.effectiveProgress
         return Button { expandedGroup = expandedGroup == id ? nil : id } label: {
             HStack(spacing: 5) {
                 Text(name).lineLimit(1).frame(maxWidth: 125)
@@ -416,12 +418,22 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(color.opacity(isSelected ? 0.18 : 0.07), in: .rect(cornerRadius: 6))
             .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(color.opacity(0.55)).allowsHitTesting(false) }
+            .overlay(alignment: .bottom) {
+                if let progress {
+                    TerminalProgressBar(state: progress)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 1)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 3).padding(.vertical, 3)
         .help("\(name) · \(countLabel)")
         .accessibilityLabel("\(name), \(countLabel)")
+        .accessibilityValue(progress.map { "Terminal progress \($0.accessibilityValueString)" } ?? "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if id.paneID == nil {
