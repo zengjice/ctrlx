@@ -280,6 +280,7 @@ struct RemoteOrbieConversation: View {
                                     Text("Message \(snapshot?.title ?? "Orbie")…").foregroundStyle(.tertiary).padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
                                 }
                             }
+                            .frame(minHeight: OrbieSendButton.minimumHitSize)
                         OrbieSendButton(enabled: canSend, send: send)
                     }
                     if let instance = snapshot?.instance {

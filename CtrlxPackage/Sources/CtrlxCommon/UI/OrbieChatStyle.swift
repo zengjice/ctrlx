@@ -34,6 +34,8 @@ public struct OrbieChatIdentity: View {
 }
 
 public struct OrbieSendButton: View {
+    package static let minimumHitSize: CGFloat = 44
+
     let enabled: Bool
     let send: () -> Void
 
@@ -48,7 +50,7 @@ public struct OrbieSendButton: View {
                 .foregroundStyle(enabled ? Color.white : Color.secondary)
                 .frame(width: 40, height: 40)
                 .background(enabled ? OrbieChatStyle.accent : Color.secondary.opacity(0.1), in: Circle())
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: Self.minimumHitSize, minHeight: Self.minimumHitSize)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)

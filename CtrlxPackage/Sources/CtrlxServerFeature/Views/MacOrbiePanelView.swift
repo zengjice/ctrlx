@@ -348,6 +348,7 @@ public struct MacOrbiePanelView: View {
                                 .foregroundStyle(.tertiary).padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
+                    .frame(minHeight: OrbieSendButton.minimumHitSize)
                 OrbieSendButton(enabled: canSend, send: send)
                     .help("Send (Return)").accessibilityIdentifier("orbie-panel-send")
             }

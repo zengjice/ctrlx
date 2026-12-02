@@ -196,6 +196,52 @@ struct OrbieChatReviewTests {
         }
     }
 
+    @Test("Short Mac Orbie drafts align with Send and multiline drafts grow above it", arguments: [false, true])
+    func composerAlignment(remote: Bool) async throws {
+        try await withFixture { coordinator, f, _ in
+            let content: AnyView
+            if remote {
+                let manager = try await ViewerConnectionManager(), host = remoteHost
+                let endpoint = OrbieChatEndpoint(id: host.id, name: host.displayName, connected: { true }, supported: { true }) { request in
+                    guard case .snapshot = request.operation else { throw AgentWorkflowError("Unexpected mutation") }
+                    var response = OrbieChatResponse(hostID: f.hostID)
+                    response.snapshot = OrbieChatSnapshot(hostID: f.hostID)
+                    return response
+                }
+                content = AnyView(RemoteOrbieConversation(host: host, target: .init(pairID: host.id), manager: manager, endpoint: endpoint))
+            } else {
+                content = AnyView(MacOrbiePanelView())
+            }
+            let hosting = NSHostingView(rootView: content.environment(coordinator))
+            let window = mount(hosting)
+            defer { window.contentView = nil
+                window.close()
+            }
+            let editor = try await editor(remote ? "remote-orbie-draft" : "orbie-panel-draft", in: hosting)
+            let scroll = try #require(editor.enclosingScrollView)
+            let send = try await control(remote ? "Send message" : "orbie-panel-send", in: hosting)
+            let frameSelector = NSSelectorFromString("accessibilityFrame")
+            let implementation = try #require(send.method(for: frameSelector))
+            let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)
+            func editorFrame() -> CGRect {
+                window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+            }
+
+            let emptyCenterOffset = editorFrame().midY - frame(send, frameSelector).midY
+            #expect(abs(emptyCenterOffset) <= 1)
+            editor.insertText("A short draft", replacementRange: .init(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(80))
+            hosting.layoutSubtreeIfNeeded()
+            let shortCenterOffset = editorFrame().midY - frame(send, frameSelector).midY
+            #expect(abs(shortCenterOffset) <= 1)
+
+            editor.insertText("First line\nSecond line\nThird line\nLast line", replacementRange: .init(location: 0, length: editor.string.utf16.count))
+            try await wait { scroll.bounds.height > frame(send, frameSelector).height }
+            let multilineBottomOffset = editorFrame().minY - frame(send, frameSelector).minY
+            #expect(abs(multilineBottomOffset) <= 3)
+        }
+    }
+
     @Test(arguments: ["selected-management", "new-management", "alias-management", "other-management"])
     func managementPreservesTheUnifiedChatHistory(surface: String) async throws {
         try await withFixture { coordinator, f, orbie in
