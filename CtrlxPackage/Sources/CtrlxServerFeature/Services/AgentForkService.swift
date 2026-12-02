@@ -11,7 +11,7 @@ final class AgentForkService {
     private let refresh: @MainActor () async -> Void
     private let inherit: @MainActor (AgentForkSource) async throws -> AgentForkLaunch
     private let sourceInvocation: @MainActor (AgentForkSource) async throws -> AgentResumeInvocation
-    private let launch: @MainActor (AgentForkSource, String, SessionLaunchPreparation, String?, UUID?, Bool) async throws -> String
+    private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     private var operations: [UUID: (request: ForkAgentSession, source: AgentForkSource, task: Task<String, Error>)] = [:]
     private var completed: [UUID] = []
 
@@ -21,7 +21,7 @@ final class AgentForkService {
         refresh: @escaping @MainActor () async -> Void,
         inherit: @escaping @MainActor (AgentForkSource) async throws -> AgentForkLaunch = { _ in throw AgentForkError("Source configuration is unavailable.") },
         sourceInvocation: @escaping @MainActor (AgentForkSource) async throws -> AgentResumeInvocation = { _ in throw AgentForkError("The source Agent process configuration is unavailable.") },
-        launch: @escaping @MainActor (AgentForkSource, String, SessionLaunchPreparation, String?, UUID?, Bool) async throws -> String
+        launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     ) {
         self.source = source
         self.core = core
@@ -86,7 +86,7 @@ final class AgentForkService {
 
     private func perform(_ request: ForkAgentSession, source: AgentForkSource, creationID: UUID?) async throws -> String {
         let agent = try validate(source)
-        @Dependency(SessionDirectoryClient.self) var directories
+        @Dependency(RoomDirectoryClient.self) var directories
         let sourceDirectory: String?
         var directory: String
         if let workingDirectory = request.workingDirectory {
@@ -118,7 +118,7 @@ final class AgentForkService {
             )
             _ = try validate(source)
             let windowName = request.windowName ?? request.worktree?.name ?? (forkCommand.command.command as NSString).lastPathComponent.appending(" fork")
-            return try await launch(source, windowName, SessionLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
+            return try await launch(source, windowName, RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
         } catch {
             throw AgentForkError(error.localizedDescription + (request.worktree == nil ? "" : "\nThe new worktree is kept at \(directory). Check it before retrying."))
         }

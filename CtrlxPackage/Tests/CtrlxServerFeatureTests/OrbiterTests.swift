@@ -23,7 +23,7 @@ struct OrbiterTests {
         await service.loadAssociations()
         #expect(service.agents == [record] && service.drafts[record.id] == "Keep saved draft")
         #expect(f.scanCount == scans && f.launches.isEmpty && f.writes.isEmpty)
-        #expect(HostSessionStateSnapshot.orbieChatTargets(orbie: nil, orbiters: service.agents).first?.conversationID == record.id)
+        #expect(HostRoomStateSnapshot.orbieChatTargets(orbie: nil, orbiters: service.agents).first?.conversationID == record.id)
         try await f.cleanup()
     }
 

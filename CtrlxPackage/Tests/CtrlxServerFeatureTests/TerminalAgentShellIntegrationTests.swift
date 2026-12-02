@@ -201,7 +201,7 @@ struct TerminalAgentShellIntegrationTests {
         let fixture = try Fixture(extraRC: "export CODEX_HOME='/wrong root'\n\(rc)")
         defer { fixture.cleanup() }
         let root = #"/chosen 'root'; $(touch SHOULD_NOT_EXIST)"#
-        let prepared = SessionLaunchPreparation(workingDirectory: fixture.root.path, fork: AgentForkLaunch(
+        let prepared = RoomLaunchPreparation(workingDirectory: fixture.root.path, fork: AgentForkLaunch(
             command: LaunchCommand(command: "codex", args: ["fork", "exact-session"], env: ["CODEX_HOME": root, "CODEX_FIXTURE_EXIT": "37"])
         ))
         let tmux = try FakeTmuxLaunchEnvironment()
@@ -235,7 +235,7 @@ struct TerminalAgentShellIntegrationTests {
         export CTRLX_AGENT_PROVIDER_ID='wrong-provider'
         """)
         defer { fixture.cleanup() }
-        let prepared = SessionLaunchPreparation(workingDirectory: fixture.root.path, launch: LaunchCommand(
+        let prepared = RoomLaunchPreparation(workingDirectory: fixture.root.path, launch: LaunchCommand(
             command: "codex",
             args: ["--version"],
             env: [
@@ -281,7 +281,7 @@ struct TerminalAgentShellIntegrationTests {
         function claude() { print -r -- "CLAUDE_CONFIG_SET=${+CLAUDE_CONFIG_DIR}"; }
         """)
         defer { fixture.cleanup() }
-        let prepared = SessionLaunchPreparation(workingDirectory: fixture.root.path, fork: AgentForkLaunch(
+        let prepared = RoomLaunchPreparation(workingDirectory: fixture.root.path, fork: AgentForkLaunch(
             command: LaunchCommand(command: "claude", args: ["--resume", "exact-session", "--fork-session"]),
             unsetEnvironment: ["CLAUDE_CONFIG_DIR"]
         ))
@@ -302,7 +302,7 @@ struct TerminalAgentShellIntegrationTests {
     @MainActor
     func recoveryEnvironment() throws {
         let secret = "fixture-secret-value"
-        let prepared = SessionLaunchPreparation(workingDirectory: "/repo", fork: AgentForkLaunch(
+        let prepared = RoomLaunchPreparation(workingDirectory: "/repo", fork: AgentForkLaunch(
             command: LaunchCommand(command: "codex", env: ["CODEX_API_KEY": secret])
         ))
         let launch = try #require(try prepared.agentLaunch(shell: "/bin/zsh", tmuxExecutable: "/fixture/tmux"))
@@ -617,7 +617,7 @@ struct TerminalAgentShellIntegrationTests {
         } operation: {
             let tmux = TmuxService(tmuxPath: "/fixture/tmux")
             tmux.terminalCodexArguments = { telemetry == "disabled" ? [] : defaults }
-            let prepared = SessionLaunchPreparation(workingDirectory: "/repo", fork: AgentForkLaunch(
+            let prepared = RoomLaunchPreparation(workingDirectory: "/repo", fork: AgentForkLaunch(
                 command: LaunchCommand(command: "codex", args: ["fork", "exact-session"], env: ["CODEX_HOME": "/fork root"])
             ))
             let agentLaunch = try #require(try tmux.agentLaunch(prepared))

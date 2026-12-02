@@ -657,7 +657,7 @@
         private func parseColor(
             _ value: JSONValue?,
             warnings: inout [String]
-        ) throws -> SessionColor? {
+        ) throws -> RoomColor? {
             guard let value else { return nil }
             if case .null = value { return nil }
             guard case let .string(raw) = value else {
@@ -671,8 +671,8 @@
             // fail strictly (or warn under --lenient) rather than silently
             // landing on no color.
             if raw.isEmpty { return nil }
-            if let parsed = SessionColor.parse(raw) { return parsed }
-            let valid = SessionColor.allCases.map(\.rawValue).joined(separator: ", ")
+            if let parsed = RoomColor.parse(raw) { return parsed }
+            let valid = RoomColor.allCases.map(\.rawValue).joined(separator: ", ")
             let msg = "Unknown color '\(raw)'. Valid colors: \(valid)."
             if lenient {
                 warnings.append("color: \(msg)")

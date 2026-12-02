@@ -25,7 +25,7 @@ struct IndependentResourceTests {
 
     @Test("Missing directories retain only the same session's known directory", arguments: ["", "relative"])
     func missingDirectoryPreservesKnown(directory: String) throws {
-        let store = HostResourceSessionStore(), id = UUID()
+        let store = HostResourceRoomStore(), id = UUID()
         store.update([pane(session: id, directory: "/original")])
         store.update([pane(session: id, name: "renamed", directory: directory)])
         #expect(try store.resolve(id).directory == "/original")
@@ -36,7 +36,7 @@ struct IndependentResourceTests {
 
     @Test("An unavailable first pane does not hide another pane's valid directory", arguments: [false, true])
     func availablePaneDirectory(reverse: Bool) throws {
-        let store = HostResourceSessionStore(), id = UUID()
+        let store = HostResourceRoomStore(), id = UUID()
         store.restore([.init(id: id, name: "work", directory: "/previous")])
         let panes = [pane(session: id, directory: ""), pane(session: id, directory: "/current")]
         store.update(reverse ? Array(panes.reversed()) : panes)
@@ -45,7 +45,7 @@ struct IndependentResourceTests {
 
     @Test("Unknown directories wait for a saved identity and never adopt a same-named session")
     func unknownDirectoryWaitsForIdentity() throws {
-        let store = HostResourceSessionStore(), old = UUID(), current = UUID()
+        let store = HostResourceRoomStore(), old = UUID(), current = UUID()
         store.update([pane(session: old, directory: "/old")])
         store.retainResources(in: [old])
         store.update([pane(session: current, directory: "")])
@@ -60,20 +60,20 @@ struct IndependentResourceTests {
 
     @Test
     func resourceKeepsSessionAfterLastTerminal() throws {
-        let store = HostResourceSessionStore()
+        let store = HostResourceRoomStore()
         let id = UUID()
         store.update([pane(session: id)])
         store.retainResources(in: [id])
         store.update([])
         #expect(try store.resolve(id).name == "work")
-        #expect(LocalTmuxSession.groupWindows([], resources: store.sessions).first?.windows.isEmpty == true)
+        #expect(LocalRoom.groupWindows([], resources: store.sessions).first?.windows.isEmpty == true)
         store.retainResources(in: [])
         #expect(store.sessions.isEmpty)
     }
 
     @Test
     func reusedNameDoesNotAdoptOldResources() throws {
-        let store = HostResourceSessionStore()
+        let store = HostResourceRoomStore()
         let old = UUID(), current = UUID()
         store.update([pane(session: old)])
         store.retainResources(in: [old])
@@ -85,7 +85,7 @@ struct IndependentResourceTests {
 
     @Test
     func restoredResourceSessionWithReusedNameRetainsItsOwnIdentity() throws {
-        let store = HostResourceSessionStore(), old = UUID(), current = UUID()
+        let store = HostResourceRoomStore(), old = UUID(), current = UUID()
         store.update([pane(session: current)])
         store.restore([.init(id: old, name: "work", directory: "/old")])
         let restored = try store.resolve(old)
@@ -100,7 +100,7 @@ struct IndependentResourceTests {
 
     @Test
     func asynchronousOpenReservesIdentityButCloseInvalidatesIt() throws {
-        let store = HostResourceSessionStore()
+        let store = HostResourceRoomStore()
         let id = UUID()
         store.update([pane(session: id)])
         _ = try store.reserve(id)
@@ -115,7 +115,7 @@ struct IndependentResourceTests {
     @Test
     func everyManualOpenIsNewAndSurvivesSourceRemoval() throws {
         let service = HostFileTabService()
-        let session = ResourceSession(id: UUID(), name: "work", directory: "/tmp")
+        let session = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
         let first = try service.open(session: session)
         let second = try service.open(session: session)
         #expect(first.id != second.id)
@@ -134,7 +134,7 @@ struct IndependentResourceTests {
         let descriptor = HostFileTab(sessionName: "work", isPrimary: false, initialDirectory: "/tmp", resourceSessionID: UUID())
         let tab = FileBrowserTab(hostTab: descriptor)
         tab.restoreSourcePane("%7")
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.directoryTabs[tab.id] = tab
         let order: [TabDragPayload] = [.window("@1"), .file(tab.id), .window("@2")]
         for paneID in ["%7", "%8"] {
@@ -156,21 +156,21 @@ struct IndependentResourceTests {
 
             let fileTabs: [File]
         }
-        let session = ResourceSession(id: UUID(), name: "work", directory: "/tmp")
+        let session = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
         let linked = HostFileTab(sessionName: "work", windowID: "@1", sourcePaneID: "%1", isPrimary: true, initialDirectory: "/tmp")
         let independent = HostFileTab(sessionName: "work", isPrimary: false, initialDirectory: "/tmp", resourceSessionID: session.id)
-        let state = SessionStateMessage(pairId: "host", paneStates: [:], fileTabs: [linked], independentResources: .init(sessions: [session], files: [independent]))
+        let state = SessionStateMessage(pairId: "host", paneStates: [:], fileTabs: [linked], independentResources: .init(rooms: [session], files: [independent]))
         let data = try JSONEncoder().encode(state)
         #expect(try JSONDecoder().decode(Legacy.self, from: data).fileTabs.count == 1)
         let decoded = try JSONDecoder().decode(SessionStateMessage.self, from: data)
         #expect(decoded.fileTabs?.count == 2)
         #expect(decoded.withPairId("other").fileTabs?.count == 2)
-        #expect(decoded.independentResources?.sessions == [session])
+        #expect(decoded.independentResources?.rooms == [session])
     }
 
     @Test
     func topLevelResourcesRetainMixedOrder() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = HostFileTab(sessionName: "work", isPrimary: false, initialDirectory: "/tmp", resourceSessionID: UUID())
         tabs.directoryTabs[file.id] = .init(hostTab: file)
         let order: [TabDragPayload] = [.window("@1"), .file(file.id), .window("@2")]
@@ -180,7 +180,7 @@ struct IndependentResourceTests {
 
     @Test
     func restoringLinkedOrderKeepsTopLevelWindowsInPlace() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let first = UUID(), delayed = UUID(), second = UUID()
         tabs.tabOrder = [.window("@1"), .file(first), .window("@2"), .browser(delayed), .file(second)]
         tabs.restoreLinkedTabOrder([.file(second), .browser(delayed), .file(first)])
@@ -191,7 +191,7 @@ struct IndependentResourceTests {
 
     @Test
     func closedSessionCannotBeResurrectedByLateSnapshot() throws {
-        let store = HostResourceSessionStore(), id = UUID()
+        let store = HostResourceRoomStore(), id = UUID()
         let live = pane(session: id)
         store.update([live])
         store.beginClosing(id)
@@ -220,8 +220,8 @@ struct IndependentResourceTests {
 
     @Test
     func resourceCatalogResolvesSessionWithoutInventingPane() throws {
-        let resource = ResourceSession(id: UUID(), name: "work", directory: "/tmp")
-        let state = SessionStateMessage(pairId: "host", paneStates: [:], workspaceIdentity: .init(hostID: UUID(), serverID: nil), independentResources: .init(sessions: [resource]))
+        let resource = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
+        let state = SessionStateMessage(pairId: "host", paneStates: [:], workspaceIdentity: .init(hostID: UUID(), serverID: nil), independentResources: .init(rooms: [resource]))
         let catalog = try #require(ViewerWorkspaceCatalog(state: state))
         let reference = try #require(catalog.reference(sessionName: "work"))
         #expect(catalog.sessionName(for: reference) == "work")

@@ -3,7 +3,7 @@
     import CtrlxNetworking
     import Foundation
 
-    /// Translates between the live, in-memory `SessionFileTabsState` (+ its
+    /// Translates between the live, in-memory `RoomFileTabsState` (+ its
     /// `FileBrowserState`) and the serializable `SavedFolderLayout`.
     ///
     /// The two directions are not symmetric: capturing reads the live runtime
@@ -94,7 +94,7 @@
         ///   dropped from the snapshot.
         @MainActor
         static func snapshot(
-            from tabs: SessionFileTabsState,
+            from tabs: RoomFileTabsState,
             fileBrowser: FileBrowserState?,
             includeHostFiles: Bool = false,
             includeUnavailableFiles: Bool = false,
@@ -225,7 +225,7 @@
 
         @MainActor
         static func privateTabAdditions(
-            _ additions: Set<TabDragPayload>, from tabs: SessionFileTabsState, includeSelection: Bool = false,
+            _ additions: Set<TabDragPayload>, from tabs: RoomFileTabsState, includeSelection: Bool = false,
             windowIndexForId: (String) -> Int? = { _ in nil }
         ) -> SavedFolderLayout {
             let resources = tabs.openFileTabs.map { TabDragPayload.file($0.id) } + tabs.openBrowserTabs.map { .browser($0.id) }
@@ -472,7 +472,7 @@
         @MainActor
         static func apply(
             _ layout: SavedFolderLayout,
-            to tabs: SessionFileTabsState,
+            to tabs: RoomFileTabsState,
             fileBrowser: FileBrowserState?,
             includeHostFiles: Bool = false,
             includeGit: Bool = true,

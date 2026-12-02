@@ -117,14 +117,14 @@ struct DetachedResourceTabsTests {
         // The later Host catalog must update the adopted tab, not create one in main.
         if simulator {
             let descriptor = RemoteSimulatorTab(id: tab.id, sessionName: "work", title: "Phone", runtime: "iOS", isPrimary: false, resourceSessionID: UUID())
-            for (id, state) in [(nil, main), (group.id, tabs)] as [(UUID?, SessionFileTabsState)] {
+            for (id, state) in [(nil, main), (group.id, tabs)] as [(UUID?, RoomFileTabsState)] {
                 state.syncHostSimulatorTabs([descriptor].filter {
                     manager.browserOwner(hostID: host, session: "work", id: $0.id, windowID: $0.windowID) == id
                 }, sessionWindowIDs: ["@1"])
             }
         } else {
             let descriptor = RemoteBrowserTab(id: tab.id, sessionName: "work", title: "Page", url: tab.url.absoluteString, isLoading: false, isAgentOwned: false, resourceSessionID: UUID())
-            for (id, state) in [(nil, main), (group.id, tabs)] as [(UUID?, SessionFileTabsState)] {
+            for (id, state) in [(nil, main), (group.id, tabs)] as [(UUID?, RoomFileTabsState)] {
                 state.syncHostBrowserTabs([descriptor].filter {
                     manager.browserOwner(hostID: host, session: "work", id: $0.id, windowID: $0.windowID) == id
                 }, sessionWindowIDs: ["@1"])
@@ -208,7 +208,7 @@ struct DetachedResourceTabsTests {
         #expect(main.selectedFileTabId == existing.id && detached.selectedFileTabId == nil)
     }
 
-    private func resource(_ kind: Kind, in tabs: SessionFileTabsState) -> TabDragPayload {
+    private func resource(_ kind: Kind, in tabs: RoomFileTabsState) -> TabDragPayload {
         if kind == .files {
             let file = FileBrowserTab(path: "/fixture", sourcePaneID: "%1")
             file.query = "retained query"

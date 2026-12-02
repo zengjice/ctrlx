@@ -137,7 +137,7 @@ struct TerminalQuickActionButtons: View {
     private var pane: PaneState? {
         guard let endpoint = router.active, endpoint.isMounted else { return nil }
         if let host = endpoint.hostID {
-            return coordinator.remoteSessionStore?.paneState(for: endpoint.paneID, hostId: host)
+            return coordinator.remoteRoomStore?.paneState(for: endpoint.paneID, hostId: host)
         }
         return windowManager.paneStates[endpoint.paneID]
     }
@@ -264,7 +264,7 @@ private struct MacAgentCommandPanel: View {
                     ForEach(sections) { section in
                         if section.id == .sessionActions {
                             Divider()
-                            Text("Session Actions").font(.subheadline.weight(.semibold))
+                            Text("Room Actions").font(.subheadline.weight(.semibold))
                         }
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))], spacing: 8) {
                             ForEach(section.commands) { command in

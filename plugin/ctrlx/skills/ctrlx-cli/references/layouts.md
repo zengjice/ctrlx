@@ -2,7 +2,7 @@
 
 ## Idempotent creation
 
-`ctrlx new-session --name work --if-missing --json` returns `.result.created`.
+`ctrlx new-room --name work --if-missing --json` returns `.result.created`.
 When false, reuse the existing session; do not blindly re-send startup commands
 or create another set of panes. Discover new pane IDs from responses/listings,
 never from assumed indexes such as `%5`.
@@ -60,4 +60,4 @@ tmux resize-pane -Z -t '%3'
 Confirm the read-only result matches the requested local target before mutation.
 Local tmux commands cannot operate on a remote host merely because its session
 is visible in a CtrlX viewer. CtrlX observes tmux changes, but raw tmux focus is
-not a substitute for `ctrlx select-session` / `select-window` UI navigation.
+not a substitute for `ctrlx select-room` / `select-window` UI navigation.

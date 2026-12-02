@@ -70,13 +70,13 @@
                 host: DashboardHost(id: "local", name: "This Mac", isLocal: true, isConnected: true, isSupported: true),
                 read: { try await self.dashboardSnapshot() }
             )] + settings.pairedHosts.map {
-                .remote($0, manager: viewerConnectionManager, usage: remoteSessionStore?.usageOverview(for: $0.id))
+                .remote($0, manager: viewerConnectionManager, usage: remoteRoomStore?.usageOverview(for: $0.id))
             }
         }
 
         let hostFileTabs = HostFileTabService()
-        let resourceSessions = HostResourceSessionStore()
-        let sessionTabLayouts = HostSessionTabLayouts()
+        let resourceRooms = HostResourceRoomStore()
+        let sessionTabLayouts = HostRoomTabLayouts()
         var workspaceRecovery: WorkspaceRecoveryController?
         let recoveredWorkspaceDrafts = WorkspaceRecoveryDrafts()
         let viewerWorkspaceRecovery: WorkspaceViewerRecovery
@@ -94,7 +94,7 @@
         public private(set) var viewerConnectionManager: ViewerConnectionManager?
 
         /// Session store for remote host sessions (viewer mode)
-        public private(set) var remoteSessionStore: SessionStore?
+        public private(set) var remoteRoomStore: RoomStore?
 
         /// Error message if service setup failed (e.g., E2EE initialization)
         public private(set) var setupError: String?
@@ -224,7 +224,7 @@
                     let agentLaunch = try tmuxService.agentLaunch(prepared)
                     let paneID: String
                     if let creationID {
-                        guard let placement = orbieSessionPlacement else { throw AgentForkError("The Orbie session is unavailable.") }
+                        guard let placement = orbieSessionPlacement else { throw AgentForkError("The Orbie room is unavailable.") }
                         let identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
                             try await validateOrbiterFork(creationID, source: source)
                             let created: String
@@ -1665,13 +1665,13 @@
         /// Launch choices for this Mac. Provider metadata comes from the same
         /// settings the remote presentation uses, so local and Viewer pickers
         /// cannot drift.
-        public func localAgentLaunchAgents() -> [SessionLaunchAgent] {
+        public func localAgentLaunchAgents() -> [RoomLaunchAgent] {
             _ = pluginSettingsRevision
             guard let registry = pluginRegistry else { return [] }
             return registry.active.keys.compactMap { id in
                 guard let manifest = registry.manifest(id) else { return nil }
                 let providers = agentProviderPresentation(id: id)
-                return SessionLaunchAgent(
+                return RoomLaunchAgent(
                     id: id,
                     name: manifest.displayName,
                     providers: providers.options,
@@ -2580,8 +2580,8 @@
             requireAgentLaunch: Bool = false,
             worktree: ForkAgentSession.Worktree? = nil,
             providerID: String? = nil
-        ) async throws -> SessionLaunchPreparation {
-            try await SessionLaunchPreparation.prepare(
+        ) async throws -> RoomLaunchPreparation {
+            try await RoomLaunchPreparation.prepare(
                 path: projectPath,
                 pluginID: pluginID,
                 requireAgentLaunch: requireAgentLaunch,
@@ -2667,7 +2667,7 @@
                         let panes = tmux.panes
                         let attached = tmux.attachedSessionNames
                         let allWindows = LocalTmuxWindow.groupPanes(panes)
-                        let grouped = LocalTmuxSession.groupWindows(allWindows)
+                        let grouped = LocalRoom.groupWindows(allWindows)
                         return grouped.map { session in
                             APISessionInfo(
                                 id: session.sessionName,
@@ -2690,7 +2690,7 @@
                         let attached = await MainActor.run { tmux.attachedSessionNames }
                         let windowCount = LocalTmuxWindow.groupPanes(panes)
                             .filter { $0.sessionName == requestedName }.count
-                        return LiveAPIRequestRouter.SessionCreateResult(
+                        return LiveAPIRequestRouter.RoomCreateResult(
                             info: APISessionInfo(
                                 id: requestedName,
                                 name: requestedName,
@@ -2715,7 +2715,7 @@
                     if let color {
                         try await winManager.setSessionColor(color, for: sessionName, expectedWorkspacePane: target.identity)
                     }
-                    return LiveAPIRequestRouter.SessionCreateResult(
+                    return LiveAPIRequestRouter.RoomCreateResult(
                         info: APISessionInfo(
                             id: sessionName,
                             name: sessionName,
@@ -2743,7 +2743,7 @@
                     // MainView's follow-active-window logic is scoped to the
                     // already-selected session and never crosses to a different
                     // one, so without this the app stays on the old session.
-                    await self?.revealLocalSession(sessionId, identity: target.identity)
+                    await self?.revealLocalRoom(sessionId, identity: target.identity)
                 },
                 onSessionCurrent: { [tmux] in
                     await MainActor.run {
@@ -2767,12 +2767,12 @@
                     try await tmux.killSession(sessionId)
                 },
                 onSessionSetState: { [tmux, winManager, weak self] state, paneId, sessionId in
-                    guard let parsed = CLISessionState.parse(state) else {
+                    guard let parsed = CLIRoomState.parse(state) else {
                         throw APIError.notFound(
                             "Unknown state '\(state)'. Use working, idle, waiting, or clear."
                         )
                     }
-                    let override: CLISessionState? = switch parsed {
+                    let override: CLIRoomState? = switch parsed {
                     case let .set(value): value
                     case .clear: nil
                     }
@@ -3141,7 +3141,7 @@
                         env: launch?.env ?? [:],
                         unsetEnvironment: launch?.unsetEnvironment ?? []
                     )
-                    let preparation = SessionLaunchPreparation(workingDirectory: url.path, launch: command)
+                    let preparation = RoomLaunchPreparation(workingDirectory: url.path, launch: command)
                     let agentLaunch = try await MainActor.run { try tmux.agentLaunch(preparation) }
                     let runCommand = agentLaunch?.command ?? commandPath.posixSingleQuoted
                     let created = try await tmux.createSession(
@@ -3521,7 +3521,7 @@
 
             // Outgoing pushes carry the host's current needs-attention count as
             // the iOS app icon badge. The same provider feeds silent badge
-            // updates broadcast on markSessionHandled.
+            // updates broadcast on markRoomHandled.
             connectionManager.pendingSessionCountProvider = { [windowManager] in
                 windowManager.pendingSessionCount
             }
@@ -3603,23 +3603,23 @@
                 connectionManager: connectionManager,
                 paneStreamManager: paneStreamManager
             )
-            agentBrowser.resolveResourceSession = { [weak self] id in
+            agentBrowser.resolveResourceRoom = { [weak self] id in
                 guard let self else { throw CancellationError() }
-                return try self.resourceSessions.resolve(id)
+                return try self.resourceRooms.resolve(id)
             }
             agentBrowser.onTabsChanged = { [weak self, weak connectionManager] in
-                self?.refreshResourceSessions()
+                self?.refreshResourceRooms()
                 Task { await connectionManager?.pushSessionStateToAll() }
             }
             agentBrowser.sendBrowserAudio = { [weak connectionManager] viewerID, message in
                 await connectionManager?.connection(for: viewerID)?.sendBrowserAudio(message)
             }
             hostFileTabs.onChange = { [weak self, weak connectionManager] in
-                self?.refreshResourceSessions()
+                self?.refreshResourceRooms()
                 Task { await connectionManager?.pushSessionStateToAll() }
             }
             agentSimulator.onTabsChanged = { [weak self, weak connectionManager] in
-                self?.refreshResourceSessions()
+                self?.refreshResourceRooms()
                 Task { await connectionManager?.pushSessionStateToAll() }
             }
             connectionManager.onViewerUnavailable = { [weak terminalStreamService, weak self] viewerId in
@@ -3652,7 +3652,7 @@
 
             // Start notification-only readers for all discovered panes
             let initialPanes = await tmuxService.refreshPanes()
-            updateResourceSessions(initialPanes)
+            updateResourceRooms(initialPanes)
             agentBrowser.updateBrowserRoutes(initialPanes)
             hostFileTabs.updateRoutes(initialPanes)
             agentSimulator.updateSimulatorRoutes(initialPanes)
@@ -3678,7 +3678,7 @@
             controlClientManager.setOnPanesChanged { [weak self] in
                 Task {
                     let panes = await tmuxForCleanup.refreshPanes()
-                    self?.updateResourceSessions(panes)
+                    self?.updateResourceRooms(panes)
                     self?.agentBrowser.updateBrowserRoutes(panes)
                     self?.hostFileTabs.updateRoutes(panes)
                     self?.agentSimulator.updateSimulatorRoutes(panes)
@@ -3784,7 +3784,7 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .browseSimulator(spec) = command.command {
-                    guard let self, self.resourceSessions.sessions.contains(where: { $0.name == spec.sessionName }) else {
+                    guard let self, self.resourceRooms.sessions.contains(where: { $0.name == spec.sessionName }) else {
                         return .failure(for: command.id, error: "Session no longer exists.")
                     }
                     do {
@@ -3807,7 +3807,7 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .browseBrowser(spec) = command.command {
-                    guard let self, self.resourceSessions.sessions.contains(where: { $0.name == spec.sessionName }) else {
+                    guard let self, self.resourceRooms.sessions.contains(where: { $0.name == spec.sessionName }) else {
                         return .failure(for: command.id, error: "Session no longer exists.")
                     }
                     do {
@@ -3816,14 +3816,14 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .listSessionDirectories(spec) = command.command {
-                    return await SessionDirectoryResolver.respond(to: command, request: spec)
+                    return await RoomDirectoryResolver.respond(to: command, request: spec)
                 }
                 if case let .createSessionDirectory(spec) = command.command {
-                    return await SessionDirectoryResolver.respond(to: command, request: spec)
+                    return await RoomDirectoryResolver.respond(to: command, request: spec)
                 }
                 if case let .prepareSessionWorktree(spec) = command.command {
                     do {
-                        let plan = try await SessionLaunchPreparation.inspectWorktree(path: spec.path)
+                        let plan = try await RoomLaunchPreparation.inspectWorktree(path: spec.path)
                         return CommandResponseMessage(commandId: command.id, success: true, sessionWorktree: plan)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -3862,7 +3862,7 @@
                 if case let .editSessionTabLayout(spec) = command.command {
                     do {
                         guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
-                        try await self.editSessionTabLayout(spec)
+                        try await self.editRoomTabLayout(spec)
                         return .success(for: command.id)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -3895,7 +3895,7 @@
                 // Handle create session command
                 if case let .createTmuxSession(spec) = command.command {
                     do {
-                        let preparation = try await SessionLaunchPreparation.prepare(
+                        let preparation = try await RoomLaunchPreparation.prepare(
                             path: spec.workingDirectory,
                             pluginID: spec.pluginID,
                             requireAgentLaunch: spec.requireAgentLaunch,
@@ -3971,7 +3971,7 @@
                 // Handle mark session as handled
                 if case .markHandled = command.command {
                     let wasNeeding = winManager.paneStates[command.paneId]?.agentSession?.needsAttention == true
-                    guard winManager.markSessionHandled(paneId: command.paneId, expectedWorkspacePane: command.expectedWorkspacePane) else {
+                    guard winManager.markRoomHandled(paneId: command.paneId, expectedWorkspacePane: command.expectedWorkspacePane) else {
                         return .failure(for: command.id, error: "The terminal changed. Select the restored terminal and try again.")
                     }
                     if wasNeeding {
@@ -4042,7 +4042,7 @@
                 // pushSessionStateToAll() runs via onSessionMetadataChanged, not here.
                 if case let .setSessionState(spec) = command.command {
                     guard winManager.setCLISessionState(spec.state, forSession: spec.sessionName, expectedWorkspacePane: command.expectedWorkspacePane) else {
-                        return .failure(for: command.id, error: "The session changed. Select the restored session and try again.")
+                        return .failure(for: command.id, error: "The room changed. Select the restored room and try again.")
                     }
                     // A pin that lowers the pending count (pin-to-Idle, unpin)
                     // has no notification — carry the iOS badge down with it.
@@ -4237,12 +4237,12 @@
                 // A Viewer snapshot is a read path. Periodic/control-event
                 // discovery keeps these models current; refreshing and writing
                 // them here made every remote read invalidate the Host UI.
-                let paneStates = await HostSessionStateSnapshot.make(
+                let paneStates = await HostRoomStateSnapshot.make(
                     windowManager: windowManager,
                     editorManager: editorManager,
                     recovery: self?.workspaceRecovery
                 )
-                let authoritativePanes = await HostSessionStateSnapshot.isAuthoritative(paneStates, tmux: self?.tmuxService)
+                let authoritativePanes = await HostRoomStateSnapshot.isAuthoritative(paneStates, tmux: self?.tmuxService)
 
                 // The merged per-plugin project list (the cores own scanning now).
                 let agentProjects = await self?.currentAgentProjects() ?? []
@@ -4253,7 +4253,7 @@
                 let usageOverview = await self?.currentUsageOverview()
                 let sharedTerminalLayouts = await windowManager.sharedTerminalLayoutsForViewers()
                 let recoveryHostID = await self?.workspaceRecovery?.hostID
-                let workspaceIdentity = HostSessionStateSnapshot.workspaceIdentity(hostID: recoveryHostID, panes: paneStates)
+                let workspaceIdentity = HostRoomStateSnapshot.workspaceIdentity(hostID: recoveryHostID, panes: paneStates)
 
                 // Open response forms ride `AgentSession.state` in `paneStates`, so a
                 // viewer connecting after a form opened still renders it from the
@@ -4351,7 +4351,7 @@
             }
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
-                self?.updateResourceSessions(panes)
+                self?.updateResourceRooms(panes)
                 if self?.tmuxService.hasAuthoritativePaneSnapshot == true, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
                     self?.agentNotes.reconcile(hostID: nil, livePanes: Set(panes.compactMap { $0.workspaceIdentity?.paneID }))
                 }
@@ -4538,7 +4538,7 @@
         func resolveNotificationSelection(_ selection: PendingMenuBarSelection) -> PendingMenuBarSelection? {
             guard case let .agent(id, pairID) = selection else { return selection }
             if let pairID {
-                guard let route = remoteSessionStore?.workspaceCatalogsByHost[pairID]?.resolve(agentID: id, pairID: pairID).value else { return nil }
+                guard let route = remoteRoomStore?.workspaceCatalogsByHost[pairID]?.resolve(agentID: id, pairID: pairID).value else { return nil }
                 return .remote(hostId: pairID, hostName: settings.getHostPairing(id: pairID)?.displayName ?? pairID, paneId: route.paneID)
             }
             guard
@@ -4548,7 +4548,7 @@
         }
 
         var orbieChatTargets: [OrbieChatTarget] {
-            HostSessionStateSnapshot.orbieChatTargets(orbie: orbie?.record, orbiters: orbiters?.agents ?? [])
+            HostRoomStateSnapshot.orbieChatTargets(orbie: orbie?.record, orbiters: orbiters?.agents ?? [])
         }
 
         func openAgentNotification(_ agentID: AgentID?, pairID: String?) {
@@ -4557,7 +4557,7 @@
                 return
             }
             let conversation: String? = if let pairID {
-                remoteSessionStore?.workspaceCatalogsByHost[pairID]?.orbieConversation(agentID: agentID, pairID: pairID)
+                remoteRoomStore?.workspaceCatalogsByHost[pairID]?.orbieConversation(agentID: agentID, pairID: pairID)
             } else {
                 agentID.resolve(in: orbieChatTargets, identity: { $0.agentID }).value?.conversationID
             }
@@ -4589,7 +4589,7 @@
         private func showUnavailableNotificationTarget(hostID: String?) {
             pendingMenuBarSelection = nil
             let host = hostID.flatMap { settings.getHostPairing(id: $0)?.displayName } ?? "this Mac"
-            notificationNavigationIssue = "This notification's Agent is unavailable on \(host). Choose its tab from the session list."
+            notificationNavigationIssue = "This notification's Agent is unavailable on \(host). Choose its tab from the room list."
             NSApp.setActivationPolicy(.regular)
             NotificationCenter.default.post(name: .openPanesWindow, object: nil)
             forceActivate(workspaceID: nil)
@@ -4607,7 +4607,7 @@
                 return
             }
             let workspaceID = detachedWindows.reveal(
-                resolved, localPanes: tmuxService.panes, remoteSessions: remoteSessionStore
+                resolved, localPanes: tmuxService.panes, remoteSessions: remoteRoomStore
             ) {
                 pendingMenuBarSelection = selection
                 NotificationCenter.default.post(name: .openPanesWindow, object: nil)
@@ -4620,7 +4620,7 @@
         /// tracked (e.g. it was closed between the request and now). Used by the
         /// CLI `select-session` command, which targets a session by name.
         @MainActor
-        private func revealLocalSession(_ sessionName: String, identity: WorkspacePaneIdentity) {
+        private func revealLocalRoom(_ sessionName: String, identity: WorkspacePaneIdentity) {
             guard
                 let pane = tmuxService.sessions
                     .first(where: { $0.sessionName == sessionName })?
@@ -4681,7 +4681,7 @@
         private static func handleCreateSession(
             command: CommandMessage,
             spec: CreateTmuxSession,
-            preparation: SessionLaunchPreparation,
+            preparation: RoomLaunchPreparation,
             defaultCommand: String?,
             modelShortcutDefaults: AgentModelShortcuts?,
             modelPreferences: AgentModelPreferences?,
@@ -4763,7 +4763,7 @@
                     if
                         let cached = tmuxService.panes.first(where: { $0.sessionName == spec.sessionName })?.workspaceIdentity,
                         !cached.isSameSession(as: identity) {
-                        throw WorkspaceRecoveryError("The session changed while updating its layout. Try again.")
+                        throw WorkspaceRecoveryError("The room changed while updating its layout. Try again.")
                     }
                 } catch { return .failure(for: command.id, error: error.localizedDescription) }
             }
@@ -4916,7 +4916,7 @@
                 response = .failure(for: command.id, error: error.localizedDescription)
             }
             let panes = tmuxService.panes
-            updateResourceSessions(panes)
+            updateResourceRooms(panes)
             windowManager.updatePaneStates(from: panes)
             await connectedViewerManager?.pushSessionStateToAll()
             return response
@@ -5126,8 +5126,8 @@
                 viewerConnectionManager = manager
 
                 // Create session store for remote sessions
-                let store = SessionStore()
-                remoteSessionStore = store
+                let store = RoomStore()
+                remoteRoomStore = store
 
                 // Wire per-session status updates from remote hosts (the plugin
                 // status path replaces the old hook-event forwarding).
@@ -5209,7 +5209,7 @@
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
                     }
-                    store?.clearSessions(for: hostId)
+                    store?.clearRooms(for: hostId)
                 }
 
                 // A viewer-side transport interruption has the same UI effect
@@ -5220,7 +5220,7 @@
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
                     }
-                    store?.clearSessions(for: hostId)
+                    store?.clearRooms(for: hostId)
                 }
 
                 // Handle unpair notifications from remote hosts
@@ -5245,19 +5245,19 @@
         }
 
         /// Routes a host's pushed plugin presentation set into the viewer's
-        /// `SessionStore`, keeping the (non-persisted) presentation cache the
+        /// `RoomStore`, keeping the (non-persisted) presentation cache the
         /// remote UI reads from in sync with the host's enabled plugins.
         ///
         /// Extracted from `setupViewerConnectionManager` so the sink can be
         /// unit-tested: issue #705 was a *missing* sink — the Mac viewer never
-        /// stored presentations, so `SessionStore.presentation(forPluginID:)`
+        /// stored presentations, so `RoomStore.presentation(forPluginID:)`
         /// always returned nil and every remote project-row badge fell back to
         /// the raw plugin id ("claude-code") instead of the plugin's
         /// `short_name` ("claude"). iOS wires the identical sink in
         /// `ContentView.setupConnectionManagerHandlers`.
         static func wirePresentationSink(
             on manager: ViewerConnectionManager,
-            into store: SessionStore
+            into store: RoomStore
         ) {
             manager.onPluginPresentations = { [weak store] presentations in
                 store?.handlePluginPresentations(presentations)

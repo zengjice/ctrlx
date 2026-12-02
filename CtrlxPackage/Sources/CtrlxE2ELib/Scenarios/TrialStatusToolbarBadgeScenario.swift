@@ -58,7 +58,7 @@ public enum TrialStatusToolbarBadgeScenario {
         TestStep.macReadClipboard(storeAs: "pairingCode")
 
         TestStep.iosType(text: "${pairingCode}")
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 15)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 15)
         TestStep.iosWaitForElement(.label("Connected"), timeout: 15)
         TestStep.verifyServerHasPairings(count: 1)
         TestStep.waitForHostConnected(timeout: 15)

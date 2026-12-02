@@ -10,7 +10,7 @@
     /// Proves the viewer-side presentation sink that
     /// `AppCoordinator.setupViewerConnectionManager` installs via
     /// `wirePresentationSink`: a host's pushed `PluginPresentationsMessage`
-    /// lands in the remote `SessionStore`, so a remote project-row agent badge
+    /// lands in the remote `RoomStore`, so a remote project-row agent badge
     /// resolves the plugin's `short_name` ("claude") instead of falling back to
     /// the raw plugin id ("claude-code").
     ///
@@ -35,7 +35,7 @@
 
         /// The badge text `RemoteHostSidebarSection` renders for a project row:
         /// the presentation `short_name`, with the plugin id as fallback.
-        private func badge(_ store: SessionStore, pluginID: String) -> String {
+        private func badge(_ store: RoomStore, pluginID: String) -> String {
             store.presentation(forPluginID: pluginID)?.shortName ?? pluginID
         }
 
@@ -52,7 +52,7 @@
         @Test("the wired sink routes a host's presentations into the store, so the badge resolves to the short_name")
         func sinkRoutesPresentationsIntoStore() async throws {
             let manager = try await makeManager()
-            let store = SessionStore()
+            let store = RoomStore()
 
             AppCoordinator.wirePresentationSink(on: manager, into: store)
 
@@ -78,7 +78,7 @@
         @Test("the sink full-replaces the store's presentation set on every push")
         func sinkFullReplacesOnEachPush() async throws {
             let manager = try await makeManager()
-            let store = SessionStore()
+            let store = RoomStore()
 
             AppCoordinator.wirePresentationSink(on: manager, into: store)
             let sink = try #require(manager.onPluginPresentations)

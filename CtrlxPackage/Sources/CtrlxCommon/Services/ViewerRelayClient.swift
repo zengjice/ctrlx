@@ -97,7 +97,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsSessionWorktrees = false
     public private(set) var hostSupportsFileBrowsing = false
     public private(set) var hostSupportsPaneFiles = false
-    public private(set) var resourceSessions: [ResourceSession] = []
+    public private(set) var resourceRooms: [ResourceRoom] = []
     public private(set) var hostSupportsIndependentResources = false
     public private(set) var hostSupportsResourceAuthorization = false
     public private(set) var fileTabs: [HostFileTab] = []
@@ -402,7 +402,7 @@ final public class ViewerRelayClient {
         if self.pairId != pairId {
             simulatorTabs = []
             fileTabs = []
-            resourceSessions = []
+            resourceRooms = []
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -648,9 +648,9 @@ final public class ViewerRelayClient {
         case .createSessionDirectory where !hostSupportsDirectoryCreation:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to create folders"))
         case .prepareSessionWorktree where !hostSupportsSessionWorktrees:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to start sessions in new worktrees"))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to start rooms in new worktrees"))
         case let .createTmuxSession(spec) where spec.worktree != nil && !hostSupportsSessionWorktrees:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to start sessions in new worktrees"))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to start rooms in new worktrees"))
         case .expandCodexQuestions where !hostSupportsCodexQuestionAcknowledgement:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to automatically expand Codex questions"))
         case .pasteTerminalText where !hostSupportsTerminalPaste:
@@ -1308,7 +1308,7 @@ final public class ViewerRelayClient {
             hostSupportsFileBrowsing = sessionState.supportsFileBrowsing == true
             hostSupportsPaneFiles = sessionState.supportsPaneFiles == true
             fileTabs = sessionState.fileTabs ?? []
-            resourceSessions = sessionState.independentResources?.sessions ?? []
+            resourceRooms = sessionState.independentResources?.rooms ?? []
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true

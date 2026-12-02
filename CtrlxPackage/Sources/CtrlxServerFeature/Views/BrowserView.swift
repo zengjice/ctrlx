@@ -9,7 +9,7 @@ import SwiftUI
 ///
 /// The tab struct is a value type — the actual `WKWebView` instance lives on a
 /// matching `BrowserTabState` keyed by the tab's `id` in
-/// `SessionFileTabsState.browserStates`. That separation lets SwiftUI re-render
+/// `RoomFileTabsState.browserStates`. That separation lets SwiftUI re-render
 /// the tab list cheaply (the struct is `Equatable`) while preserving the live
 /// page state (history, scroll, JS context) across tab switches.
 ///
@@ -82,7 +82,7 @@ struct BrowserTab: Identifiable, Equatable {
 /// values mirrored back from its KVO properties so SwiftUI can drive the URL
 /// field, navigation buttons, and progress indicator.
 ///
-/// One instance per `BrowserTab.id`, stored in `SessionFileTabsState.browserStates`
+/// One instance per `BrowserTab.id`, stored in `RoomFileTabsState.browserStates`
 /// so the page survives tab/window/session switches that destroy and rebuild
 /// the SwiftUI view tree.
 @Observable

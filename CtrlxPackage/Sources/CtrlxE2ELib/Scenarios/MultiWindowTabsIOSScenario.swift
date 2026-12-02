@@ -95,7 +95,7 @@ public enum MultiWindowTabsIOSScenario {
         // ── Stage 5: Go back on iOS, switch tmux to window 0, re-enter ──
 
         TestStep.log("Stage 5: Go back to iOS session list, switch tmux to window 0, re-enter")
-        TestStep.iosTap(.label("Sessions"))
+        TestStep.iosTap(.label("Rooms"))
         TestStep.wait(seconds: 2)
 
         // Switch tmux to window 0
@@ -114,7 +114,7 @@ public enum MultiWindowTabsIOSScenario {
         // ── Stage 6: Go back on iOS, switch tmux to window 1, re-enter ──
 
         TestStep.log("Stage 6: Go back, switch tmux to window 1, re-enter")
-        TestStep.iosTap(.label("Sessions"))
+        TestStep.iosTap(.label("Rooms"))
         TestStep.wait(seconds: 2)
 
         // Switch tmux to window 1

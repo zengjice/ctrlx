@@ -5,7 +5,7 @@
     @MainActor
     struct IOSDashboardView: View {
         let openSession: (String, String) -> Void
-        @Environment(SessionStore.self) private var sessionStore
+        @Environment(RoomStore.self) private var roomStore
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(IOSSettings.self) private var settings
         @Environment(DashboardStore.self) private var dashboardStore
@@ -20,12 +20,12 @@
 
         private func endpoints() -> [DashboardEndpoint] {
             settings.pairedHosts.map { host in
-                DashboardEndpoint.remote(host, manager: connectionManager, usage: sessionStore.usageOverview(for: host.id))
+                DashboardEndpoint.remote(host, manager: connectionManager, usage: roomStore.usageOverview(for: host.id))
             }
         }
 
-        private func sessions(_ host: String) -> [DashboardSessionLink] {
-            sessionStore.sessions(for: host).map { DashboardSessionLink(id: $0.sessionName, title: $0.sessionName) }
+        private func sessions(_ host: String) -> [DashboardRoomLink] {
+            roomStore.rooms(for: host).map { DashboardRoomLink(id: $0.sessionName, title: $0.sessionName) }
         }
     }
 #endif

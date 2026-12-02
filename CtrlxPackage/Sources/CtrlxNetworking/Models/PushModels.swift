@@ -146,7 +146,7 @@ public struct EncryptedPushPayload: Codable, Sendable, Equatable {
 
     /// When `true`, server sends a badge-only APNs alert push: no banner,
     /// sound, background wake or Notification Service Extension.
-    /// Used to update the badge after `markSessionHandled` clears a session.
+    /// Used to update the badge after `markRoomHandled` clears a session.
     public let silent: Bool
 
     public init(

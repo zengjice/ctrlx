@@ -27,7 +27,7 @@
 
             for (trigger, title, confirm) in [
                 ("close-running", "Close Tab?", "Close Anyway"),
-                ("close-last", "Close Session?", "Close Session"),
+                ("close-last", "Close Room?", "Close Room"),
                 ("agentLogout.%7", "Log Out and Log In?", "Log Out and Log In"),
             ] {
                 for confirms in [false, true] {

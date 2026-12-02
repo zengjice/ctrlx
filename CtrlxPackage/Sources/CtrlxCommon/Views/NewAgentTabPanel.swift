@@ -17,15 +17,15 @@ public struct NewAgentTabConfiguration: Identifiable {
 
     public nonisolated let id: Destination
     let initialDirectory: String
-    let agents: [SessionLaunchAgent]
-    let directorySource: SessionDirectorySource
+    let agents: [RoomLaunchAgent]
+    let directorySource: RoomDirectorySource
     let unavailableReason: String?
     let allowsDirectorySelection: Bool
     let start: @MainActor (CreateTmuxWindow) async throws -> Void
 
     public init(
-        id: Destination, initialDirectory: String, agents: [SessionLaunchAgent],
-        directorySource: SessionDirectorySource, unavailableReason: String?, allowsDirectorySelection: Bool = true,
+        id: Destination, initialDirectory: String, agents: [RoomLaunchAgent],
+        directorySource: RoomDirectorySource, unavailableReason: String?, allowsDirectorySelection: Bool = true,
         start: @escaping @MainActor (CreateTmuxWindow) async throws -> Void
     ) {
         self.id = id
@@ -37,7 +37,7 @@ public struct NewAgentTabConfiguration: Identifiable {
         self.start = start
     }
 
-    var orderedAgents: [SessionLaunchAgent] {
+    var orderedAgents: [RoomLaunchAgent] {
         agents.sorted {
             if ($0.id == AgentLaunchDefaults.pluginID) != ($1.id == AgentLaunchDefaults.pluginID) {
                 return $0.id == AgentLaunchDefaults.pluginID
@@ -53,7 +53,7 @@ public struct NewAgentTabConfiguration: Identifiable {
         guard let agent = agents.first(where: { $0.id == agentID }) else {
             throw LaunchError("This agent is no longer available on the selected Host.")
         }
-        guard SessionDirectoryPath.isValid(directory) else {
+        guard RoomDirectoryPath.isValid(directory) else {
             throw LaunchError("Choose an absolute directory or ~/… on the Host.")
         }
         return CreateTmuxWindow(
@@ -165,9 +165,9 @@ public struct NewAgentTabPanel: View {
 /// card cannot overwrite another card's path. Directory browsing is opt-in.
 @MainActor
 private struct AgentTabLaunchCard: View {
-    let agent: SessionLaunchAgent
+    let agent: RoomLaunchAgent
     let allowsDirectorySelection: Bool
-    let directorySource: SessionDirectorySource
+    let directorySource: RoomDirectorySource
     let isDisabled: Bool
     let isLaunching: Bool
     let onStart: (String, String?) -> Void
@@ -177,10 +177,10 @@ private struct AgentTabLaunchCard: View {
     @State private var isCreatingDirectory = false
 
     init(
-        agent: SessionLaunchAgent,
+        agent: RoomLaunchAgent,
         initialDirectory: String,
         allowsDirectorySelection: Bool,
-        directorySource: SessionDirectorySource,
+        directorySource: RoomDirectorySource,
         isDisabled: Bool,
         isLaunching: Bool,
         onStart: @escaping (String, String?) -> Void
@@ -218,7 +218,7 @@ private struct AgentTabLaunchCard: View {
             if allowsDirectorySelection {
                 DisclosureGroup("Choose Directory…", isExpanded: $showsDirectories) {
                     if showsDirectories {
-                        SessionDirectoryBrowser(path: $directory, source: directorySource, isCreatingDirectory: $isCreatingDirectory)
+                        RoomDirectoryBrowser(path: $directory, source: directorySource, isCreatingDirectory: $isCreatingDirectory)
                             .padding(.top, 8)
                     }
                 }
@@ -233,7 +233,7 @@ private struct AgentTabLaunchCard: View {
                     onStart(directory, providerID)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!SessionDirectoryPath.isValid(directory))
+                .disabled(!RoomDirectoryPath.isValid(directory))
                 .accessibilityIdentifier("new-agent-start-\(agent.id)")
             }
         }

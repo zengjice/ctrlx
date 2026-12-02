@@ -66,7 +66,7 @@ public enum WindowDescriptionSyncScenario {
         TestStep.log("Host adding description via context menu")
 
         TestStep.macContextMenuClick(elementTitle: "e2e-desc", menuItem: "Add Description")
-        TestStep.macWaitForElement(titled: "Session Description", timeout: 5)
+        TestStep.macWaitForElement(titled: "Room Description", timeout: 5)
         // Let the sheet's entrance animation settle before capturing, or the
         // screenshot lands a few pixels off from the baseline.
         TestStep.wait(seconds: 0.5)
@@ -90,7 +90,7 @@ public enum WindowDescriptionSyncScenario {
         TestStep.log("Mac viewer editing description via context menu")
 
         TestStep.macContextMenuClick(elementTitle: "My Test Description", menuItem: "Edit Description", instance: 1)
-        TestStep.macWaitForElement(titled: "Session Description", timeout: 5, instance: 1)
+        TestStep.macWaitForElement(titled: "Room Description", timeout: 5, instance: 1)
         // Let the sheet's entrance animation settle before capturing, or the
         // screenshot lands a few pixels off from the baseline.
         TestStep.wait(seconds: 0.5)
@@ -136,7 +136,7 @@ public enum WindowDescriptionSyncScenario {
         TestStep.log("Re-adding description and restarting host to verify persistence")
 
         TestStep.macContextMenuClick(elementTitle: "e2e-desc", menuItem: "Add Description")
-        TestStep.macWaitForElement(titled: "Session Description", timeout: 5)
+        TestStep.macWaitForElement(titled: "Room Description", timeout: 5)
         TestStep.wait(seconds: 0.5)
         TestStep.macType(text: "Persist Across Restart", pressReturn: false)
         TestStep.macClickButton(titled: "Save")

@@ -187,7 +187,7 @@ struct OrbieWorkflowsShowCommand: ParsableCommand {
 }
 
 private func validateOrbieTargets(_ options: GlobalOptions) throws {
-    guard options.pane == nil, options.session == nil, options.window == nil else { throw ValidationError("Orbie queries authenticate the calling Agent. Target overrides are not supported.") }
+    guard options.pane == nil, options.room == nil, options.window == nil else { throw ValidationError("Orbie queries authenticate the calling Agent. Target overrides are not supported.") }
 }
 
 private func validOrbieAgentID(_ id: String) -> Bool {

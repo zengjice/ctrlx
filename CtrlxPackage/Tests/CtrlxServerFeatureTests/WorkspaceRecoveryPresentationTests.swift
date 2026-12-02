@@ -53,7 +53,7 @@ struct WorkspaceRecoveryPresentationTests {
             #expect(scenes.first?.sessions.first?.sharedTerminalLayout?.splitRatio == 0.58)
         }
         let request = WorkspaceRecoveryPresentationMapper.restoredSharedTerminalRequest(
-            from: scenes.first?.sessions.first, session: session, tabs: SessionFileTabsState(), current: edited,
+            from: scenes.first?.sessions.first, session: session, tabs: RoomFileTabsState(), current: edited,
             previouslyPresented: Set(partial.windows.map(\.id)), preferredLeft: nil
         )
         #expect(request?.leftWindowId == edited.leftWindowId)
@@ -96,13 +96,13 @@ struct WorkspaceRecoveryPresentationTests {
             }
             scenes = snapshot.scenes
             let reopened = WorkspaceRecoveryPresentationMapper.restoredSharedTerminalRequest(
-                from: scenes.first?.sessions.first, session: session, tabs: SessionFileTabsState(), current: nil,
+                from: scenes.first?.sessions.first, session: session, tabs: RoomFileTabsState(), current: nil,
                 previouslyPresented: [], preferredLeft: nil
             )
             #expect(reopened?.rightWindowIds == ["@1", "@2"])
         }
         let request = WorkspaceRecoveryPresentationMapper.restoredSharedTerminalRequest(
-            from: scenes.first?.sessions.first, session: session, tabs: SessionFileTabsState(), current: edited,
+            from: scenes.first?.sessions.first, session: session, tabs: RoomFileTabsState(), current: edited,
             previouslyPresented: Set(partial.windows.map(\.id)), preferredLeft: nil
         )
         #expect(request?.leftWindowId == "@3")

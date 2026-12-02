@@ -181,7 +181,7 @@ struct WorkbenchTabSwipeRoutingTests {
 final private class SwipeFixture {
     let window: SwipeTestWindow
     let view = WorkbenchTabSwipeView(frame: NSRect(x: 100, y: 50, width: 800, height: 500))
-    let tabs = SessionFileTabsState()
+    let tabs = RoomFileTabsState()
     var switches: [(direction: Int, onRight: Bool)] = []
 
     init() {

@@ -79,7 +79,7 @@ public enum TerminalTitleInitialConnectionScenario {
         TestStep.iosType(text: "${pairingCode}")
 
         // Verify pairing succeeded
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 15)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 15)
         TestStep.iosWaitForElement(.labelContains("Connected"), timeout: 15)
         TestStep.verifyServerHasPairings(count: 1)
         TestStep.waitForHostConnected(timeout: 15)

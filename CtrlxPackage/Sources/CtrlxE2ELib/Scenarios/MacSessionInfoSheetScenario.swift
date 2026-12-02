@@ -1,17 +1,17 @@
 import Foundation
 
-/// E2E scenario: the macOS "Session Info" sheet (the desktop counterpart to the
+/// E2E scenario: the macOS "Agent Info" sheet (the desktop counterpart to the
 /// iOS detail popover).
 ///
-/// Proves the right-click → "Session Info" → shared ``SessionInfoView`` path on
+/// Proves the right-click → "Agent Info" → shared ``SessionInfoView`` path on
 /// the host, reusing the #597/#598 OTEL channel so the sheet has real token /
 /// cost numbers to render:
 /// 1. A tmux session is created and bound to a Claude `session.id` via a
 ///    synthetic `SessionStart` (+ `UserPromptSubmit` carrying the project path),
-///    so the pane has an agent session — the gate for the "Session Info" item.
+///    so the pane has an agent session — the gate for the "Agent Info" item.
 /// 2. A synthetic OTLP/JSON `api_request` is POSTed to the Mac-local receiver
 ///    from the pane's own shell, giving the pane live `SessionTelemetry`.
-/// 3. Right-clicking the sidebar row and choosing "Session Info" opens the sheet,
+/// 3. Right-clicking the sidebar row and choosing "Agent Info" opens the sheet,
 ///    which reads the pane's live state and shows the usage breakdown.
 public enum MacSessionInfoSheetScenario {
     /// `api_request` log: 30 000 input + 1 000 output tokens, $1.23, opus-4.8.
@@ -65,13 +65,13 @@ public enum MacSessionInfoSheetScenario {
         TestStep.wait(seconds: 2)
 
         // The sidebar row surfaces the *project* name as its stable AX leaf
-        // (`SessionAccessibilityOverlay`) — the session name lives in the row
+        // (`RoomAccessibilityOverlay`) — the session name lives in the row
         // button's AXValue, which a "working" row swallows into its busy
         // indicator. Target the project name, which survives that collapse.
         TestStep.macWaitForElement(titled: "InfoProject", timeout: 30)
 
-        // 4. Right-click the session row → "Session Info" opens the sheet.
-        TestStep.macContextMenuClick(elementTitle: "InfoProject", menuItem: "Session Info")
+        // 4. Right-click the session row → "Agent Info" opens the sheet.
+        TestStep.macContextMenuClick(elementTitle: "InfoProject", menuItem: "Agent Info")
 
         // 5. The sheet renders the shared usage breakdown — the "Tokens
         //    (input + output)" row proves the live telemetry made it through.

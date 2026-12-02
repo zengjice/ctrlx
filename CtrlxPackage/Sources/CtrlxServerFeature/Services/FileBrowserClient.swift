@@ -31,7 +31,7 @@ extension FileBrowserSource {
     static func local(paneID: String?, tmux: TmuxService, windows: MirrorWindowManager, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Self {
         let identity = expectedWorkspacePane ?? paneID.flatMap { windows.paneStates[$0]?.workspaceIdentity }
         return Self(id: "local", paneID: paneID, createDirectory: { request in
-            @Dependency(SessionDirectoryClient.self) var client
+            @Dependency(RoomDirectoryClient.self) var client
             return try await client.create(request)
         }, localFileURL: { info in
             @Dependency(FileBrowserClient.self) var client
@@ -88,7 +88,7 @@ extension FileBrowserSource {
                         candidates.append(path)
                     }
                     candidates.append("~/")
-                    @Dependency(SessionDirectoryClient.self) var directories
+                    @Dependency(RoomDirectoryClient.self) var directories
                     var directory: String?
                     for candidate in candidates {
                         do { directory = try await directories.resolve(candidate)
@@ -243,7 +243,7 @@ actor HostFileBrowser {
     private func resolve(_ input: String) throws -> String {
         guard
             input.utf8.count <= 4_096,
-            let path = SessionDirectoryPath.expanded(input, hostHome: files.homeDirectoryForCurrentUser.path)
+            let path = RoomDirectoryPath.expanded(input, hostHome: files.homeDirectoryForCurrentUser.path)
         else { throw FileBrowserError.message("Enter an absolute Host path or ~/….") }
         return (path as NSString).standardizingPath
     }

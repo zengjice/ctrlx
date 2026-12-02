@@ -298,7 +298,7 @@ final public class TmuxService {
         Self.userShellPath
     }
 
-    func agentLaunch(_ preparation: SessionLaunchPreparation) throws -> SessionLaunchPreparation.AgentLaunch? {
+    func agentLaunch(_ preparation: RoomLaunchPreparation) throws -> RoomLaunchPreparation.AgentLaunch? {
         try preparation.agentLaunch(shell: loginShellPath, tmuxExecutable: tmuxPath)
     }
 
@@ -354,7 +354,7 @@ final public class TmuxService {
         let process: [String]
         var launchPayload: String?
         if let command {
-            let preparation = SessionLaunchPreparation(workingDirectory: pane.directory, fork: command)
+            let preparation = RoomLaunchPreparation(workingDirectory: pane.directory, fork: command)
             guard let launch = try agentLaunch(preparation) else { throw WorkspaceRecoveryError("The Agent did not provide a resume command.") }
             launchPayload = launch.payload
             process = Self.recoveryProcess(
@@ -420,7 +420,7 @@ final public class TmuxService {
         try await gate.human(paneID: pane.paneId) {
             let arguments: [String]
             do {
-                @Dependency(SessionDirectoryClient.self) var directories
+                @Dependency(RoomDirectoryClient.self) var directories
                 let directory = try await directories.resolve(directory)
                 guard let launch = try self.agentLaunch(.init(workingDirectory: directory, fork: command)) else {
                     throw AgentRestartError("The Agent returned no Resume command.")
@@ -458,7 +458,7 @@ final public class TmuxService {
     private func performAgentRestart(_ proof: AgentSessionIdentity, command: AgentForkLaunch, validate: @MainActor @Sendable () async throws -> Void) async throws {
         let source = proof.source
         guard let workspace = source.workspaceIdentity else { throw AgentRestartError("The Agent terminal identity is not verified.") }
-        let preparation = SessionLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
+        let preparation = RoomLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
         guard let launch = try agentLaunch(preparation) else { throw AgentRestartError("The Agent returned no Resume command.") }
         let shell = await recoveryShell()
         let process = AgentRestartTerminal.process(loginShell: loginShellPath, invocation: launch.command, prefix: overrideCommandPrefix(), shellCommand: shell.command)
@@ -534,7 +534,7 @@ final public class TmuxService {
     public private(set) var panes: [PaneInfo] = [] {
         didSet {
             cachedWindows = nil
-            cachedSessions = nil
+            cachedRooms = nil
         }
     }
 
@@ -542,7 +542,7 @@ final public class TmuxService {
     @ObservationIgnored private(set) var layoutPanes: [PaneInfo] = []
 
     @ObservationIgnored private var cachedWindows: [LocalTmuxWindow]?
-    @ObservationIgnored private var cachedSessions: [LocalTmuxSession]?
+    @ObservationIgnored private var cachedRooms: [LocalRoom]?
 
     // Host-wide deduplication: local and remote Macs share the same opener.
     @ObservationIgnored var codexQuestionStates: [String: CodexQuestionExpansionState] = [:]
@@ -563,37 +563,37 @@ final public class TmuxService {
     }
 
     /// Windows grouped by tmux session (derived from windows)
-    public var resourceSessions: [ResourceSession] = [] {
+    public var resourceRooms: [ResourceRoom] = [] {
         didSet {
-            if oldValue != resourceSessions {
-                cachedSessions = nil
+            if oldValue != resourceRooms {
+                cachedRooms = nil
             }
         }
     }
 
-    public var sessions: [LocalTmuxSession] {
+    public var sessions: [LocalRoom] {
         // Cache hits must retain observation of both source collections.
         _ = panes
-        let resources = resourceSessions
-        if let cachedSessions {
-            return cachedSessions
+        let resources = resourceRooms
+        if let cachedRooms {
+            return cachedRooms
         }
         let windows = windows
         let sample = HostPerformanceMetrics.shared.begin()
         defer { HostPerformanceMetrics.shared.record(.sessionGrouping, since: sample) }
-        let result = LocalTmuxSession.groupWindows(windows, resources: resources)
-        cachedSessions = result
+        let result = LocalRoom.groupWindows(windows, resources: resources)
+        cachedRooms = result
         return result
     }
 
-    func session(named name: String) -> LocalTmuxSession? {
+    func room(named name: String) -> LocalRoom? {
         let panes = panes
-        let resources = resourceSessions
-        if let cachedSessions {
-            return cachedSessions.first { $0.sessionName == name }
+        let resources = resourceRooms
+        if let cachedRooms {
+            return cachedRooms.first { $0.sessionName == name }
         }
         let selected = panes.filter { $0.sessionName == name }
-        return LocalTmuxSession.groupWindows(
+        return LocalRoom.groupWindows(
             LocalTmuxWindow.groupPanes(selected), resources: resources.filter { $0.name == name }
         ).first
     }
@@ -601,9 +601,9 @@ final public class TmuxService {
     /// Selection-only lookups do not need to construct every window and session.
     func containsSession(named name: String) -> Bool {
         let panes = panes
-        let resources = resourceSessions
-        if let cachedSessions {
-            return cachedSessions.contains { $0.sessionName == name }
+        let resources = resourceRooms
+        if let cachedRooms {
+            return cachedRooms.contains { $0.sessionName == name }
         }
         return panes.contains { $0.sessionName == name } || resources.contains { $0.name == name }
     }
@@ -2849,9 +2849,9 @@ final public class TmuxService {
         let identity = expectedWorkspacePane ?? panes.first { $0.sessionName == sessionName }?.workspaceIdentity
         if let resourceSessionID {
             guard
-                let resource = resourceSessions.first(where: { $0.id == resourceSessionID && $0.name == sessionName }),
+                let resource = resourceRooms.first(where: { $0.id == resourceSessionID && $0.name == sessionName }),
                 identity == nil || identity?.sessionID == resourceSessionID else {
-                throw TmuxError.commandFailed(message: "The resource session changed. Select it again.")
+                throw TmuxError.commandFailed(message: "The room changed. Select it again.")
             }
             if identity == nil {
                 let created = try await createSession(
@@ -3238,7 +3238,7 @@ final public class TmuxService {
             if spec.scope == .session, keepsResources {
                 throw WorkspaceRecoveryCloseRequest.scopeChanged
             }
-            return try await request.closedTarget(runTmuxCommand(request.arguments(keepingResourceSession: keepsResources)))
+            return try await request.closedTarget(runTmuxCommand(request.arguments(keepingResourceRoom: keepsResources)))
         }
         await refreshPanes()
     }
@@ -3309,7 +3309,7 @@ final public class TmuxService {
     /// - Parameters:
     ///   - color: The color, or `nil` to clear the option.
     ///   - sessionName: The tmux session name.
-    public func setSessionColor(_ color: SessionColor?, for sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+    public func setSessionColor(_ color: RoomColor?, for sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         try await setSessionOption(Self.colorOptionKey, value: color?.rawValue, in: sessionName, expectedWorkspacePane: expectedWorkspacePane)
     }
 
@@ -3680,7 +3680,7 @@ final public class TmuxService {
         }
     }
 
-    public struct CreatedSession: Sendable {
+    public struct CreatedRoom: Sendable {
         public let sessionName: String
         public let paneId: String
         public let serverID: String
@@ -3714,13 +3714,13 @@ final public class TmuxService {
         sessionOptions: [String: String] = [:],
         expectedSourcePaneID: String? = nil,
         expectedSourceIdentity: WorkspacePaneIdentity? = nil
-    ) async throws -> CreatedSession {
+    ) async throws -> CreatedRoom {
         // Get existing session names
         let existingNames = await getExistingSessionNames()
 
         if let resourceSessionID {
-            guard resourceSessions.contains(where: { $0.id == resourceSessionID && $0.name == baseName }), !existingNames.contains(baseName) else {
-                throw TmuxError.commandFailed(message: "The session changed while opening the terminal. Refresh and try again.")
+            guard resourceRooms.contains(where: { $0.id == resourceSessionID && $0.name == baseName }), !existingNames.contains(baseName) else {
+                throw TmuxError.commandFailed(message: "The room changed while opening the terminal. Refresh and try again.")
             }
         }
         // Find a unique name
@@ -3769,7 +3769,7 @@ final public class TmuxService {
         commands.append(args)
 
         if let resourceSessionID {
-            guard resourceSessions.contains(where: { $0.id == resourceSessionID && $0.name == sessionName }) else {
+            guard resourceRooms.contains(where: { $0.id == resourceSessionID && $0.name == sessionName }) else {
                 throw TmuxError.commandFailed(message: "The resource session closed while preparing the terminal.")
             }
             commands.append(["set-option", "-t", Self.sessionTarget(sessionName), WorkspaceTmuxRecovery.sessionKey, resourceSessionID.uuidString])
@@ -3812,26 +3812,26 @@ final public class TmuxService {
         let paneId = created.paneID
 
         do {
-            if let resourceSessionID, !resourceSessions.contains(where: { $0.id == resourceSessionID }) {
+            if let resourceSessionID, !resourceRooms.contains(where: { $0.id == resourceSessionID }) {
                 throw TmuxError.commandFailed(message: "The resource session closed while opening the terminal.")
             }
             try await setLaunchPayload(launchPayload, paneID: created.paneID)
             try await runInitialCommand(runCommand, in: created)
             await refreshPanes()
             try await runCreatedPaneCommand([["display-message", "-p", "-t", paneId, "#{pane_id}"]], created: created)
-            if let resourceSessionID, !resourceSessions.contains(where: { $0.id == resourceSessionID }) {
+            if let resourceSessionID, !resourceRooms.contains(where: { $0.id == resourceSessionID }) {
                 throw TmuxError.commandFailed(message: "The resource session closed while opening the terminal.")
             }
         } catch {
             await clearLaunchPayload(paneID: created.paneID)
-            if let resourceSessionID, !resourceSessions.contains(where: { $0.id == resourceSessionID }) {
+            if let resourceSessionID, !resourceRooms.contains(where: { $0.id == resourceSessionID }) {
                 do { try await runCreatedPaneCommand([["kill-window", "-t", paneId]], created: created) }
                 catch { logger.warning("Could not retire the terminal created for a closed resource session: \(error)") }
             }
             throw error
         }
 
-        return CreatedSession(sessionName: sessionName, paneId: paneId, serverID: created.serverID)
+        return CreatedRoom(sessionName: sessionName, paneId: paneId, serverID: created.serverID)
     }
 
     /// Both new sessions and agent windows must retain plugin arguments/env,
@@ -4096,7 +4096,7 @@ final public class TmuxService {
     /// never appear in a tmux client's process arguments or another pane.
     private func setLaunchPayload(_ payload: String?, paneID: String) async throws {
         guard let payload else { return }
-        let command = ["set-option", "-p", "-t", paneID, SessionLaunchPreparation.launchPayloadOption, payload]
+        let command = ["set-option", "-p", "-t", paneID, RoomLaunchPreparation.launchPayloadOption, payload]
             .map(\.posixSingleQuoted).joined(separator: " ")
         var arguments = ["source-file", "-"]
         if let socketPath {
@@ -4114,7 +4114,7 @@ final public class TmuxService {
 
     private func clearLaunchPayload(paneID: String) async {
         _ = try? await runTmuxCommand([
-            "set-option", "-pu", "-t", paneID, SessionLaunchPreparation.launchPayloadOption,
+            "set-option", "-pu", "-t", paneID, RoomLaunchPreparation.launchPayloadOption,
         ])
     }
 }

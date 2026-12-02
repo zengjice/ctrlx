@@ -64,7 +64,7 @@ public struct TmuxWindow: Identifiable, Sendable {
     ///
     /// See `customDescription` — same session-scoped option, same any-pane
     /// fallback.
-    public var customColor: SessionColor? {
+    public var customColor: RoomColor? {
         panes.compactMap(\.customColor).first
     }
 

@@ -11,7 +11,7 @@ import Testing
 struct AgentRestartAvailabilityTests {
     @Test("Restart support is Host scoped and cleared on downgrade or disconnect")
     func capabilityGate() {
-        let store = SessionStore()
+        let store = RoomStore()
         #expect(store.agentRestartUnavailableReason(hostID: "one", isConnected: true) != nil)
         store.handleStateUpdate(.init(pairId: "one", paneStates: [:], supportsAgentRestart: true))
         store.handleStateUpdate(.init(pairId: "two", paneStates: [:]))
@@ -21,13 +21,13 @@ struct AgentRestartAvailabilityTests {
         store.handleStateUpdate(.init(pairId: "one", paneStates: [:]))
         #expect(store.agentRestartUnavailableReason(hostID: "one", isConnected: true) != nil)
         store.handleStateUpdate(.init(pairId: "one", paneStates: [:], supportsAgentRestart: true))
-        store.clearSessions(for: "one")
+        store.clearRooms(for: "one")
         #expect(!store.hostsSupportingAgentRestart.contains("one"))
     }
 
     @Test("Logout requires its own capability even when the Host can restart")
     func logoutCapabilityGate() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "one", paneStates: [:], supportsAgentRestart: true, supportsAgentLogout: true))
         store.handleStateUpdate(.init(pairId: "two", paneStates: [:], supportsAgentRestart: true))
         #expect(store.agentRestartUnavailableReason(hostID: "one", isConnected: true, logoutBeforeResume: true) == nil)
@@ -37,7 +37,7 @@ struct AgentRestartAvailabilityTests {
         store.handleStateUpdate(.init(pairId: "one", paneStates: [:], supportsAgentRestart: true))
         #expect(store.agentRestartUnavailableReason(hostID: "one", isConnected: true, logoutBeforeResume: true) != nil)
         store.handleStateUpdate(.init(pairId: "one", paneStates: [:], supportsAgentRestart: true, supportsAgentLogout: true))
-        store.clearSessions(for: "one")
+        store.clearRooms(for: "one")
         #expect(!store.hostsSupportingAgentLogout.contains("one"))
     }
 

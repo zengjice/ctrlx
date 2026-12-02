@@ -63,7 +63,7 @@ public enum StopHookSummaryScenario {
         TestStep.iosWaitForElement(.labelContains("Reply to the agent"), timeout: 5)
 
         // 9. Navigate back to session list
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
 
         // 9b. Re-enter the same session (issue #707). Viewing it flipped the
         //     state doneWorking → idle (markHandled), which drops the summary
@@ -76,7 +76,7 @@ public enum StopHookSummaryScenario {
         TestStep.iosWaitForElement(.identifier("summary-text"), timeout: 5)
         TestStep.iosWaitForElement(.labelContains("Reply to the agent"), timeout: 5)
         TestStep.iosScreenshot(label: "ios-stop-summary-after-reentry")
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
 
         // 10. Verify macOS Panes window shows the session in the sidebar
         //     Note: The sidebar subtitle text (lastAssistantMessage) is not

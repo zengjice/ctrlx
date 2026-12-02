@@ -23,7 +23,7 @@ public struct RemoteAccessSettingsView: View {
             } header: {
                 Text("Connection Status")
             } footer: {
-                Text("Allow paired devices to view sessions running on this Mac.")
+                Text("Allow paired devices to view rooms on this Mac.")
                 Button("Relay Settings…") { settings.selectedSettingsTab = .relay }
             }
 

@@ -6,38 +6,38 @@ import Foundation
 
 extension AppCoordinator {
     var independentResourceCatalog: IndependentResourceCatalog {
-        let sessions = resourceSessions.sessions
-        let ids = Set(sessions.map(\.id))
-        // Native close callbacks can outlive the session's explicit removal.
+        let rooms = resourceRooms.sessions
+        let ids = Set(rooms.map(\.id))
+        // Native close callbacks can outlive the room's explicit removal.
         return .init(
-            sessions: sessions,
+            rooms: rooms,
             files: hostFileTabs.tabs.filter { $0.resourceSessionID.map(ids.contains) == true },
             browsers: agentBrowser.sharedBrowserTabs.filter { $0.resourceSessionID.map(ids.contains) == true },
             simulators: agentSimulator.sharedSimulatorTabs.filter { $0.resourceSessionID.map(ids.contains) == true }
         )
     }
 
-    func updateResourceSessions(_ panes: [PaneInfo]) {
-        resourceSessions.update(panes)
-        refreshResourceSessions()
-        hostFileTabs.updateResourceSessions(resourceSessions.sessions)
-        agentBrowser.updateResourceSessions(resourceSessions.sessions)
-        agentSimulator.updateResourceSessions(resourceSessions.sessions)
+    func updateResourceRooms(_ panes: [PaneInfo]) {
+        resourceRooms.update(panes)
+        refreshResourceRooms()
+        hostFileTabs.updateResourceRooms(resourceRooms.sessions)
+        agentBrowser.updateResourceRooms(resourceRooms.sessions)
+        agentSimulator.updateResourceRooms(resourceRooms.sessions)
     }
 
-    func refreshResourceSessions() {
+    func refreshResourceRooms() {
         let ids = hostFileTabs.tabs.compactMap(\.resourceSessionID)
             + agentBrowser.sharedBrowserTabs.compactMap(\.resourceSessionID)
             + agentSimulator.sharedSimulatorTabs.compactMap(\.resourceSessionID)
-        resourceSessions.retainResources(in: Set(ids))
-        tmuxService.resourceSessions = resourceSessions.sessions.filter { (try? resourceSessions.resolve($0.id)) != nil }
+        resourceRooms.retainResources(in: Set(ids))
+        tmuxService.resourceRooms = resourceRooms.sessions.filter { (try? resourceRooms.resolve($0.id)) != nil }
     }
 
     func handleResourceTab(_ request: ResourceTabRequest) async throws -> ResourceTabResponse {
-        let session = try resourceSessions.reserve(request.sessionID)
+        let session = try resourceRooms.reserve(request.sessionID)
         defer {
-            resourceSessions.release(session.id)
-            refreshResourceSessions()
+            resourceRooms.release(session.id)
+            refreshResourceRooms()
         }
         switch request.operation {
         case let .open(kind, location):
@@ -55,9 +55,9 @@ extension AppCoordinator {
                     url = nil
                 }
                 let tab = try await agentBrowser.openResourceBrowser(session: session, url: url)
-                do { _ = try resourceSessions.resolve(session.id) }
+                do { _ = try resourceRooms.resolve(session.id) }
                 catch {
-                    agentBrowser.closeResourceSession(session.id)
+                    agentBrowser.closeResourceRoom(session.id)
                     throw error
                 }
                 guard let descriptor = agentBrowser.sharedBrowserTabs.first(where: { $0.id == tab.id }) else {
@@ -67,11 +67,11 @@ extension AppCoordinator {
             case .simulator:
                 return try await .init(simulator: agentSimulator.openResourceSimulator(session: session) { [weak self] in
                     guard let self else { throw CancellationError() }
-                    _ = try self.resourceSessions.resolve(session.id)
+                    _ = try self.resourceRooms.resolve(session.id)
                 })
             }
         case .closeSession:
-            try await closeResourceSession(session)
+            try await closeResourceRoom(session)
             return .init()
         case let .sendPath(tabID, path, agentID):
             @Dependency(SimulatorSystemClient.self) var system
@@ -120,7 +120,7 @@ extension AppCoordinator {
             let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true) else {
             throw FileBrowserError.message("Cannot inspect running Agents. Try again after the Host is ready.")
         }
-        _ = try resourceSessions.resolve(sessionID)
+        _ = try resourceRooms.resolve(sessionID)
         return detected.keys.sorted().compactMap { paneID in
             guard
                 let candidate = detected[paneID], candidate.processIDs.count == 1,
@@ -133,7 +133,7 @@ extension AppCoordinator {
 
     private func authorizeResource(_ kind: ResourceTabKind, tabID: UUID, sessionID: UUID, agentID: String) async throws {
         guard let target = try await resourceAgents(in: sessionID).first(where: { $0.agent.id == agentID }) else {
-            throw FileBrowserError.message("The chosen Agent is no longer running in this session.")
+            throw FileBrowserError.message("The chosen Agent is no longer running in this room.")
         }
         let conversation = await resourceIdentity(for: target.owner)
         switch kind {
@@ -165,27 +165,27 @@ extension AppCoordinator {
         }
     }
 
-    func closeResourceSession(_ session: ResourceSession) async throws {
+    func closeResourceRoom(_ session: ResourceRoom) async throws {
         let sourcePanes = Set(tmuxService.panes.filter { $0.workspaceIdentity?.sessionID == session.id }.map(\.paneId))
         let browserIDs = Set(agentBrowser.sharedBrowserTabs.filter { $0.sourcePaneID.map(sourcePanes.contains) == true }.map(\.id))
         let simulatorIDs = Set(agentSimulator.sharedSimulatorTabs.filter { $0.sourcePaneID.map(sourcePanes.contains) == true }.map(\.id))
-        resourceSessions.beginClosing(session.id)
-        refreshResourceSessions()
+        resourceRooms.beginClosing(session.id)
+        refreshResourceRooms()
         do {
             if let pane = tmuxService.panes.first(where: { $0.workspaceIdentity?.sessionID == session.id }) {
                 try await tmuxService.killSession(pane.sessionName, expectedWorkspacePane: pane.workspaceIdentity)
             }
         } catch {
-            resourceSessions.cancelClosing(session)
-            updateResourceSessions(tmuxService.panes)
+            resourceRooms.cancelClosing(session)
+            updateResourceRooms(tmuxService.panes)
             throw error
         }
-        resourceSessions.remove(session.id)
+        resourceRooms.remove(session.id)
         let layoutRemoval = Result { try sessionTabLayouts.remove(session.id) }
         hostFileTabs.closeSession(session.id)
-        agentBrowser.closeResourceSession(session.id, including: browserIDs)
-        await agentSimulator.closeResourceSession(session.id, including: simulatorIDs)
-        refreshResourceSessions()
+        agentBrowser.closeResourceRoom(session.id, including: browserIDs)
+        await agentSimulator.closeResourceRoom(session.id, including: simulatorIDs)
+        refreshResourceRooms()
         try layoutRemoval.get()
     }
 }

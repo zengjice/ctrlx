@@ -8,7 +8,7 @@ struct NewAgentTabTests {
     @Test("Agent cards select the configured default while explicit choices are preserved", arguments: ["codex", "claude-code"])
     func initialProvider(pluginID: String) throws {
         let providerID = pluginID == "codex" ? "openai" : "anthropic"
-        let agent = SessionLaunchAgent(
+        let agent = RoomLaunchAgent(
             id: pluginID, name: pluginID,
             providers: [.init(id: "custom", name: "Custom"), .init(id: providerID, name: "Official login")],
             defaultProviderID: "custom"
@@ -27,7 +27,7 @@ struct NewAgentTabTests {
         let providers: [AgentProviderOption] = [
             .init(id: "openai", name: "OpenAI"), .init(id: "ark", name: "Ark"), .init(id: "plan", name: "Agent Plan"),
         ]
-        let agent = SessionLaunchAgent(id: "codex", name: "Codex", providers: providers, defaultProviderID: "plan")
+        let agent = RoomLaunchAgent(id: "codex", name: "Codex", providers: providers, defaultProviderID: "plan")
         #expect(agent.orderedProviders.map(\.id) == ["plan", "openai", "ark"])
         #expect(agent.orderedProviders.map(\.name) == ["Agent Plan", "OpenAI", "Ark"])
         #expect(agent.orderedProviders.count == providers.count)
@@ -38,14 +38,14 @@ struct NewAgentTabTests {
     @Test("Missing or stale default metadata preserves official-login and CLI choices", arguments: ["codex", "claude-code"], [nil, "removed"] as [String?])
     func providerFallback(pluginID: String, defaultID: String?) {
         let official = pluginID == "codex" ? "openai" : "anthropic"
-        let agent = SessionLaunchAgent(id: pluginID, name: pluginID, providers: [.init(id: "custom", name: "Custom"), .init(id: official, name: "Official")], defaultProviderID: defaultID)
+        let agent = RoomLaunchAgent(id: pluginID, name: pluginID, providers: [.init(id: "custom", name: "Custom"), .init(id: official, name: "Official")], defaultProviderID: defaultID)
         #expect(agent.defaultProvider == nil)
         #expect(agent.orderedProviders == agent.providers)
         #expect(agent.initialProviderID == official)
         #expect(agent.providerID(for: nil) == nil)
     }
 
-    private func configuration(host: String? = nil, agents: [SessionLaunchAgent], reason: String? = nil) -> NewAgentTabConfiguration {
+    private func configuration(host: String? = nil, agents: [RoomLaunchAgent], reason: String? = nil) -> NewAgentTabConfiguration {
         NewAgentTabConfiguration(
             id: .init(hostID: host, sessionName: "work"), initialDirectory: "/Host/repo",
             agents: agents,
@@ -60,7 +60,7 @@ struct NewAgentTabTests {
 
     @Test("One card per supplied Host agent, Codex first without hard-coded catalog entries")
     func dynamicAgents() {
-        let agents = [SessionLaunchAgent(id: "claude", name: "Claude Code"), .init(id: "pi", name: "Pi"), .init(id: "codex", name: "Codex")]
+        let agents = [RoomLaunchAgent(id: "claude", name: "Claude Code"), .init(id: "pi", name: "Pi"), .init(id: "codex", name: "Codex")]
         #expect(configuration(agents: agents).orderedAgents.map(\.id) == ["codex", "claude", "pi"])
         #expect(configuration(agents: [.init(id: "pi", name: "Pi")]).orderedAgents.map(\.id) == ["pi"])
         #expect(configuration(agents: []).orderedAgents.isEmpty)
@@ -85,7 +85,7 @@ struct NewAgentTabTests {
 
     @Test("Offline/old hosts, missing agents and malformed paths never become shell requests")
     func invalidRequests() {
-        let agents = [SessionLaunchAgent(id: "codex", name: "Codex")]
+        let agents = [RoomLaunchAgent(id: "codex", name: "Codex")]
         for reason in ["Host offline", "Update Host"] {
             #expect(throws: NewAgentTabConfiguration.LaunchError.self) {
                 try configuration(agents: agents, reason: reason).request(agentID: "codex", directory: "/repo", providerID: nil)

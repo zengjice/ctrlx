@@ -51,7 +51,7 @@ struct IOSDashboardStatus {
     }
 
     @MainActor
-    static func badgeCount(pairedHostIDs: Set<String>, refreshedHostIDs: Set<String>, store: SessionStore) -> Int? {
+    static func badgeCount(pairedHostIDs: Set<String>, refreshedHostIDs: Set<String>, store: RoomStore) -> Int? {
         // An absent/disconnected Host is unknown, not an empty snapshot.
         guard
             pairedHostIDs.isSubset(of: refreshedHostIDs),

@@ -7,9 +7,9 @@ import Observation
 ///
 /// This service encapsulates business logic for displaying and interacting with a session,
 /// including terminal snapshots, response state management, and command sending.
-/// It provides a live view of the session data from SessionStore, avoiding staleness issues.
+/// It provides a live view of the session data from RoomStore, avoiding staleness issues.
 ///
-/// The service uses `withObservationTracking` to reactively observe changes in `SessionStore`
+/// The service uses `withObservationTracking` to reactively observe changes in `RoomStore`
 /// and automatically update response state when the session's latest event changes.
 @Observable
 @MainActor
@@ -24,7 +24,7 @@ final public class SessionDetailService {
     public let hostId: String
 
     /// Reference to the session store for live session data
-    private let sessionStore: SessionStore
+    private let roomStore: RoomStore
 
     /// Reference to the relay client for communication
     private let relayClient: ViewerRelayClient
@@ -44,35 +44,35 @@ final public class SessionDetailService {
 
     /// Live session from store (always up-to-date via observation tracking)
     public var session: AgentSession? {
-        sessionStore.session(for: paneId, hostId: hostId)
+        roomStore.session(for: paneId, hostId: hostId)
     }
 
     /// Whether the pane is currently active
     public var isPaneActive: Bool {
-        sessionStore.isPaneActive(paneId: paneId, hostId: hostId)
+        roomStore.isPaneActive(paneId: paneId, hostId: hostId)
     }
 
     /// Live OTEL telemetry for this pane (issue #597), or `nil` if none has
     /// arrived yet.
     public var telemetry: SessionTelemetry? {
-        sessionStore.paneState(for: paneId, hostId: hostId)?.telemetry
+        roomStore.paneState(for: paneId, hostId: hostId)?.telemetry
     }
 
     /// Live permission mode for this pane (issue #597), or `nil` if no mode
     /// change has been observed.
     public var permissionMode: String? {
-        sessionStore.paneState(for: paneId, hostId: hostId)?.permissionMode
+        roomStore.paneState(for: paneId, hostId: hostId)?.permissionMode
     }
 
     /// What triggered the latest permission-mode change, if known.
     public var permissionModeTrigger: String? {
-        sessionStore.paneState(for: paneId, hostId: hostId)?.permissionModeTrigger
+        roomStore.paneState(for: paneId, hostId: hostId)?.permissionModeTrigger
     }
 
     /// End-of-turn recap for this pane (issue #598), or `nil` when the agent is
     /// mid-turn or has produced no telemetry.
     public var recap: SessionRecap? {
-        sessionStore.paneState(for: paneId, hostId: hostId)?.recap
+        roomStore.paneState(for: paneId, hostId: hostId)?.recap
     }
 
     /// Whether the host is connected to the relay
@@ -82,7 +82,7 @@ final public class SessionDetailService {
 
     /// Whether yolo mode is enabled for this pane (as reported by the host)
     public var isYoloModeEnabled: Bool {
-        sessionStore.isYoloModeEnabled(paneId: paneId, hostId: hostId)
+        roomStore.isYoloModeEnabled(paneId: paneId, hostId: hostId)
     }
 
     /// The relay client for this session (needed for environment injection)
@@ -100,14 +100,14 @@ final public class SessionDetailService {
     public init(
         paneId: String,
         hostId: String,
-        sessionStore: SessionStore,
+        roomStore: RoomStore,
         relayClient: ViewerRelayClient,
         onDraftChange: (@MainActor (UUID, String) -> Void)? = nil,
         onDraftSubmitted: (@MainActor (UUID, String) -> Void)? = nil
     ) {
         self.paneId = paneId
         self.hostId = hostId
-        self.sessionStore = sessionStore
+        self.roomStore = roomStore
         self.relayClient = relayClient
         self.onDraftChange = onDraftChange
         self.onDraftSubmitted = onDraftSubmitted
@@ -115,13 +115,13 @@ final public class SessionDetailService {
 
         // Perform initial update and start observation
         updateResponseState()
-        startObservingSessionStore()
+        startObservingRoomStore()
     }
 
     // MARK: - Observation
 
-    /// Starts observing SessionStore for changes using withObservationTracking
-    private func startObservingSessionStore() {
+    /// Starts observing RoomStore for changes using withObservationTracking
+    private func startObservingRoomStore() {
         // Cancel any existing observation task
         observationTask?.cancel()
 
@@ -130,14 +130,14 @@ final public class SessionDetailService {
 
             withObservationTracking {
                 // Observe the session; its `state` carries the open response form.
-                _ = self.sessionStore.session(for: self.paneId, hostId: self.hostId)
+                _ = self.roomStore.session(for: self.paneId, hostId: self.hostId)
             } onChange: {
                 // Schedule update on main actor when store changes
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.updateResponseState()
                     // Re-register for next change (withObservationTracking is single-shot)
-                    self.startObservingSessionStore()
+                    self.startObservingRoomStore()
                 }
             }
         }
@@ -159,7 +159,7 @@ final public class SessionDetailService {
     /// iOS-side only and deliberately does NOT ride `openForm`, which is reserved
     /// for blocking forms that gate host-side attention.
     private func updateResponseState() {
-        let session = sessionStore.session(for: paneId, hostId: hostId)
+        let session = roomStore.session(for: paneId, hostId: hostId)
         if let open = session?.state.openForm {
             applyForm(open.request, requestID: open.requestID, pluginID: session?.pluginID ?? "")
         } else if let session, let reply = replyForm(for: session.state) {
@@ -195,7 +195,7 @@ final public class SessionDetailService {
     /// independent of telemetry — then the end-of-turn recap, which covers a
     /// fresh reconnect where the cache hasn't been populated yet.
     private var persistedSummary: String? {
-        sessionStore.lastTurnSummary(for: paneId, hostId: hostId) ?? recap?.summary
+        roomStore.lastTurnSummary(for: paneId, hostId: hostId) ?? recap?.summary
     }
 
     /// Builds `ResponseState` for a form, but only when the request id changes so
@@ -208,15 +208,15 @@ final public class SessionDetailService {
             // Clear legacy optimistic feedback so navigating back never replaces
             // the composer with a stale "Prompt submitted" row.
             if case .replyAfterStop = request {
-                sessionStore.setResponse(nil, forRequestID: requestID)
+                roomStore.setResponse(nil, forRequestID: requestID)
             }
         #endif
-        // Pass sessionStore so ResponseState can persist/restore responses.
+        // Pass roomStore so ResponseState can persist/restore responses.
         responseState = ResponseState(
             request: request,
             pluginID: pluginID,
             requestID: requestID,
-            sessionStore: sessionStore
+            roomStore: roomStore
         )
         if let state = responseState {
             state.onReplyDraftChange = { [onDraftChange, id = state.recoveryDraftID] text in onDraftChange?(id, text) }
@@ -233,7 +233,7 @@ final public class SessionDetailService {
         responseState?.onReplyDraftChange = nil
         responseState?.replyDraft = ""
         #if os(iOS)
-            sessionStore.setResponse(nil, forRequestID: replyAfterStopRequestID)
+            roomStore.setResponse(nil, forRequestID: replyAfterStopRequestID)
         #endif
         lastProcessedRequestID = nil
         responseState = nil
@@ -247,7 +247,7 @@ final public class SessionDetailService {
         do {
             _ = try inputBinding.expectedPane(current: relayClient.workspaceInputState.binding(paneID: paneId))
         } catch { return }
-        sessionStore.markSessionHandled(paneId: paneId, hostId: hostId)
+        roomStore.markRoomHandled(paneId: paneId, hostId: hostId)
         Task { [relayClient, paneId, inputBinding] in
             _ = await relayClient.sendCommand(MarkHandled(), paneId: paneId, inputBinding: inputBinding)
         }

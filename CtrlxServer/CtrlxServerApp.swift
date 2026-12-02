@@ -596,7 +596,7 @@ struct TmuxPaneMirrorApp: App {
         } label: {
             MenuBarStatusLabel(
                 windowManager: coordinator.windowManager,
-                remoteStore: coordinator.remoteSessionStore,
+                remoteStore: coordinator.remoteRoomStore,
                 dashboard: coordinator.dashboardStore
             )
             .handleIPAFileRequests(ipaFiles)

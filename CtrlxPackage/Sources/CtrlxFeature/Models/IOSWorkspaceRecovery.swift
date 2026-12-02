@@ -27,7 +27,7 @@ struct IOSWorkspaceRecoverySnapshot: Codable, Equatable, Sendable {
             throw IOSWorkspaceRecoveryError("Invalid saved draft source. The saved file has been kept.")
         }
         if let selectedSession, !sessions.contains(where: { $0.reference == selectedSession }) {
-            throw IOSWorkspaceRecoveryError("The saved selected session is unavailable. The saved file has been kept.")
+            throw IOSWorkspaceRecoveryError("The selected room is unavailable. The saved file has been kept.")
         }
     }
 }

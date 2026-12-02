@@ -667,7 +667,7 @@ split commands retain their original startup behavior. See
 Two **aggregate** consumers built on the same OTEL stream, surfacing data that outlives a live session.
 
 - **End-of-session recap** — `SessionRecap` (`CtrlxNetworking`) is a snapshot of the session's accumulated telemetry (tokens, cost, commits, active time, tools, lines). `AppCoordinator` stamps it onto `PaneState.recap` when a turn finishes (`doneWorking`) — cleared when a new turn starts (`working`) or the session ends — and pushes a one-shot recap notification on `sessionEnd` (`finalizeEndedSession`, reusing `NotificationSpec` → `handlePluginNotification`). The recap card renders in iOS `SessionInfoView`; the Mac surfaces it via the desktop-notification push. Shared formatting (`recapDetailLine`) lives in `CtrlxCommon`.
-- **iOS reply-after-stop summary persistence (issue #707)** — the agent's last-message summary shown in the iOS reply box (`StopResponseView`) rides the transient `AgentState.doneWorking(summary:)`, which viewing the session flips to `.idle` (`markHandled`), so navigating away and back used to lose it. `SessionStore.lastTurnSummaryByPane` caches it per pane with the **same lifecycle as `PaneState.recap`** (set on `doneWorking`, cleared on `working`/session-end) so it survives the handled-flip and re-entry; `SessionDetailService.replyForm` falls back to that cache, then to `recap.summary` for a fresh reconnect where the cache is empty. Telemetry-independent, so it works even when no recap was stamped. (The expanded summary also scrolls within a capped height so a long message isn't cropped.)
+- **iOS reply-after-stop summary persistence (issue #707)** — the agent's last-message summary shown in the iOS reply box (`StopResponseView`) rides the transient `AgentState.doneWorking(summary:)`, which viewing the session flips to `.idle` (`markHandled`), so navigating away and back used to lose it. `RoomStore.lastTurnSummaryByPane` caches it per pane with the **same lifecycle as `PaneState.recap`** (set on `doneWorking`, cleared on `working`/session-end) so it survives the handled-flip and re-entry; `SessionDetailService.replyForm` falls back to that cache, then to `recap.summary` for a fresh reconnect where the cache is empty. Telemetry-independent, so it works even when no recap was stamped. (The expanded summary also scrolls within a capped height so a long message isn't cropped.)
 - **Cost/usage overview** — `UsageAggregationStore` (`CtrlxServerFeature/Telemetry/UsageAggregationStore.swift`) is an `actor` persisting per-`(project, day)` totals as JSON under `~/.ctrlx/state/usage-aggregates.json` (so they survive session end **and** app restart). It folds each telemetry snapshot into the bucket as a *delta* against a persisted per-session baseline — cumulative OTEL counters are attributed to the day they occur, with no double-counting across a restart. `overview(asOf:)` builds the wire `UsageOverview` (today totals, a top-N per-project ranking, a per-day trend). It rides the existing `SessionStateMessage` as an optional field (`usageOverview`, `decodeIfPresent`-friendly like `agentProjects`), is shown atop the iOS session list and Mac sidebar as a collapsed one-line "Today" cell (`UsageOverviewView` in `CtrlxCommon` — a disclosure chevron expands it in place to the Projects/Recent-days details, transient state, always starts collapsed), and powers the Mac menu-bar "today" total.
 
 ### Dashboard
@@ -1318,7 +1318,7 @@ The Mac local, Mac Viewer and iOS directory browsers offer **New Folder** beside
 enabled only for an exact, successfully listed directory on a Host advertising
 `supportsDirectoryCreation`; older Hosts show an update hint and receive no
 creation command. The name prompt displays the chosen parent. Creation is an
-acknowledged `CreateSessionDirectory` filesystem operation on the Host actor,
+acknowledged `CreateRoomDirectory` filesystem operation on the Host actor,
 not terminal input: it accepts one literal child name, creates no intermediate
 parents, and fails for existing files/directories/symlinks or insufficient
 permissions. Success enters the new directory without launching a session.
@@ -1337,7 +1337,7 @@ without an agent identity retain their historical Claude decoding behavior.
 `SessionLaunchRequest` and `DirectorySessionForm` are shared in `CtrlxCommon`.
 Remote choices use presentations cached **per Host**, so connecting to Home
 cannot overwrite Office's available-agent list. `SessionLaunchPreparation` is
-the common Host-side path for local/remote creation: `SessionDirectoryClient`
+the common Host-side path for local/remote creation: `RoomDirectoryClient`
 expands `~`, validates directory access on an actor, and calls the selected
 plugin's existing `commandForLaunch` before any tmux mutation. Command, arguments
 and environment are preserved, including Codex's runtime OTEL overrides when
@@ -1361,7 +1361,7 @@ untouched. After migration, all explicit name changes are preserved, including
 Directory browsing uses `ListSessionDirectories` / the optional
 `CommandResponseMessage.directoryListing` over the existing encrypted command
 channel, not a shell command or a recursive filesystem scan. Both local and
-remote requests use `SessionDirectoryClient.list` on the Host's filesystem
+remote requests use `RoomDirectoryClient.list` on the Host's filesystem
 actor; only direct child directories and directory symlinks are returned, no
 file content. Replies are capped at 200 entries / 128 KiB of encoded entries;
 truncated results ask the user to refine the path. Permission and missing-path
@@ -1393,9 +1393,9 @@ browsing; no Relay deployment, SwiftTerm change, or agent-launch change is neede
 
 Regression coverage: `SessionLaunchRequestTests`, `SessionLaunchAgentTests`,
 `DirectorySessionCommandTests`, `SessionLaunchPreparationTests`,
-`SessionDirectoryResolverTests`, `SessionDirectoryBrowsingTests`,
-`SessionDirectoryListingTests`, `SessionDirectoryBrowseStateTests`,
-`SessionDirectoryCapabilityTests`, `SessionWorktreeStateTests`,
+`RoomDirectoryResolverTests`, `SessionDirectoryBrowsingTests`,
+`RoomDirectoryListingTests`, `RoomDirectoryBrowseStateTests`,
+`SessionDirectoryCapabilityTests`, `RoomWorktreeStateTests`,
 `SessionWorktreePreparationTests`, `AgentForkWorktreeTests`,
 `TerminalPasteTransportTests`, and the existing Codex OTEL/launch tests.
 
@@ -1462,7 +1462,7 @@ readers also require a connected host/relay and scope pane IDs by host.
 `VisiblePaneAttention` rechecks the live store and only clears `doneWorking` to
 `idle`; permission/question/plan forms and manual Set State overrides remain
 untouched. A real local clear pushes the existing session snapshot/badge update;
-a remote clear updates `SessionStore` and sends the existing `MarkHandled`
+a remote clear updates `RoomStore` and sends the existing `MarkHandled`
 command to its host. Dock totals and task markers continue to derive from these
 same stores. Regression coverage: `VisiblePaneAttentionTests`.
 
@@ -1691,7 +1691,7 @@ show master comparisons as unavailable instead of labeling them as main.
 A changed count or base triggers a Viewer push even when the terminal's
 branch name did not change. These fields are additive; old snapshots omit them,
 old Viewers ignore them, and no new command or Relay change is required.
-`SessionStore` scopes this metadata by Host pair ID and clears it on downgrade
+`RoomStore` scopes this metadata by Host pair ID and clears it on downgrade
 or disconnect. Viewers never inspect those paths on their own filesystem.
 
 Mac local/Viewer sidebars and the iOS session list show a compact status button
@@ -1729,7 +1729,7 @@ shared by Mac Viewer and iOS, not an iOS-only `RelayClient`.
 - Negotiate peer compatibility and invalidate pending work on connection changes.
 - Expose separate Host-presence and Relay-transport interruption callbacks.
 
-### SessionStore (`CtrlxCommon/Services/SessionStore.swift`)
+### RoomStore (`CtrlxCommon/Services/RoomStore.swift`)
 
 `@Observable @MainActor` state received from multiple Hosts.
 

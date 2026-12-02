@@ -296,11 +296,11 @@
             defer { parent.close()
                 sheet.close()
             }
-            parent.title = "Sessions"
+            parent.title = "Rooms"
             sheet.title = title
             parent.testSheet = sheet
             let reason = try #require(CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [parent]))
-            #expect(reason.contains(title.isEmpty ? "Sessions" : title))
+            #expect(reason.contains(title.isEmpty ? "Rooms" : title))
             #expect(parent.attachedSheet === sheet)
 
             parent.testSheet = nil

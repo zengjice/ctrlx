@@ -481,7 +481,7 @@ public actor MacOSDriver {
             tell (first process whose unix id is \(requirePID()))
                 click menu bar item 1 of menu bar 2
                 delay 0.5
-                click menu item "Show Sessions" of menu 1 of menu bar item 1 of menu bar 2
+                click menu item "Show Rooms" of menu 1 of menu bar item 1 of menu bar 2
             end tell
         end tell
         delay 1
@@ -498,7 +498,7 @@ public actor MacOSDriver {
                 tell menu 1 of menu bar item 1 of menu bar 2
                     if not (exists menu item "Needs attention") then error "Missing attention section"
                     if not (exists menu item "Accounts") then error "Missing accounts section"
-                    if not (exists menu item "All Sessions") then error "Missing session submenu"
+                    if not (exists menu item "All Rooms") then error "Missing session submenu"
                     click menu item "Dashboard…"
                 end tell
             end tell

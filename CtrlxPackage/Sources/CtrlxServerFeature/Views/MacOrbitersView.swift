@@ -45,18 +45,18 @@ struct MacOrbitersView: View {
         selectedID.flatMap { service.record(forChatID: $0) }
     }
 
-    private var engines: [SessionLaunchAgent] {
+    private var engines: [RoomLaunchAgent] {
         coordinator.workflowAgentLaunchOptions().filter { ["codex", "claude-code", "traex"].contains($0.id) }
     }
 
-    private var selectedEngine: SessionLaunchAgent? {
+    private var selectedEngine: RoomLaunchAgent? {
         let options = engines
         return options.first { $0.id == engineID }
             ?? options.first { $0.id == AgentLaunchDefaults.pluginID }
             ?? options.first
     }
 
-    private var forkEngine: SessionLaunchAgent? {
+    private var forkEngine: RoomLaunchAgent? {
         let pluginID = requestedForkSource?.pluginID ?? coordinator.orbie?.instance?.pluginID ?? coordinator.orbie?.record?.creation?.pluginID
         return coordinator.localAgentLaunchAgents().first { $0.id == pluginID }
     }
@@ -178,7 +178,7 @@ struct MacOrbitersView: View {
             TextField("Project directory", text: $service.draft.directory).accessibilityIdentifier("orbiter-directory")
             DisclosureGroup("Choose Directory…", isExpanded: $showsDirectories) {
                 if showsDirectories {
-                    SessionDirectoryBrowser(path: $service.draft.directory, source: coordinator.workflowAgentDirectorySource, isCreatingDirectory: $isCreatingDirectory)
+                    RoomDirectoryBrowser(path: $service.draft.directory, source: coordinator.workflowAgentDirectorySource, isCreatingDirectory: $isCreatingDirectory)
                 }
             }
             DisclosureGroup("Source and selected materials") {
@@ -205,7 +205,7 @@ struct MacOrbitersView: View {
     }
 
     @ViewBuilder
-    private func launchOptions(_ engine: SessionLaunchAgent?) -> some View {
+    private func launchOptions(_ engine: RoomLaunchAgent?) -> some View {
         if let engine {
             if creationSource == .fork {
                 LabeledContent("Engine", value: engine.name)
@@ -227,7 +227,7 @@ struct MacOrbitersView: View {
         }
     }
 
-    private func providerPicker(_ engine: SessionLaunchAgent, selection: Binding<String?>, defaultLabel: String) -> some View {
+    private func providerPicker(_ engine: RoomLaunchAgent, selection: Binding<String?>, defaultLabel: String) -> some View {
         Picker("Provider", selection: selection) {
             Text(defaultLabel).tag(String?.none)
             ForEach(engine.providers) { Text($0.name).tag(Optional($0.id)) }
@@ -374,7 +374,7 @@ struct AgentMaterialFilesView: View {
     let files: AgentMaterialFiles
     @Environment(\.dismiss) private var dismiss
     @State private var browser = FileBrowserState()
-    @State private var tabs = SessionFileTabsState()
+    @State private var tabs = RoomFileTabsState()
 
     var body: some View {
         VStack(spacing: 0) {

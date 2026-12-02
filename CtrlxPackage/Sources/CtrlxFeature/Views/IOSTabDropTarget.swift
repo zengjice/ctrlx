@@ -4,12 +4,12 @@ import UniformTypeIdentifiers
 
 @MainActor
 struct IOSTabDropTarget: ViewModifier, DropDelegate {
-    typealias HoverHandler = ((source: SessionTabID, action: IOSSessionTabDrop.Action)?) -> Void
+    typealias HoverHandler = ((source: RoomTabID, action: IOSRoomTabDrop.Action)?) -> Void
 
-    let drop: IOSSessionTabDrop
+    let drop: IOSRoomTabDrop
     let onHover: HoverHandler
-    let apply: @MainActor @Sendable (IOSSessionTabDrop.Action) -> Void
-    let onFailure: @MainActor @Sendable (IOSSessionTabDrop.Rejection) -> Void
+    let apply: @MainActor @Sendable (IOSRoomTabDrop.Action) -> Void
+    let onFailure: @MainActor @Sendable (IOSRoomTabDrop.Rejection) -> Void
     @State private var height: CGFloat = 0
     @State private var isGrouping = false
 
@@ -34,7 +34,7 @@ struct IOSTabDropTarget: ViewModifier, DropDelegate {
                 }
             }
             .onGeometryChange(for: CGFloat.self, of: \.size.height) { height = $0 }
-            .onDrop(of: [IOSSessionTabDrag.contentType], delegate: self)
+            .onDrop(of: [IOSRoomTabDrag.contentType], delegate: self)
             .onDisappear { onHover(nil) }
     }
 
@@ -47,7 +47,7 @@ struct IOSTabDropTarget: ViewModifier, DropDelegate {
     }
 
     func dropUpdated(position: CGFloat, height: CGFloat) -> DropProposal {
-        let hover = IOSSessionTabDrag.active.flatMap { drag -> (source: SessionTabID, action: IOSSessionTabDrop.Action)? in
+        let hover = IOSRoomTabDrag.active.flatMap { drag -> (source: RoomTabID, action: IOSRoomTabDrop.Action)? in
             guard case let .success(action?) = drop.plan(drag, position: position, height: height) else { return nil }
             return (source: drag.tab, action: action)
         }
@@ -67,7 +67,7 @@ struct IOSTabDropTarget: ViewModifier, DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         defer { dropExited(info: info) }
-        return performDrop(info.itemProviders(for: [IOSSessionTabDrag.contentType]), position: info.location.y, height: height)
+        return performDrop(info.itemProviders(for: [IOSRoomTabDrag.contentType]), position: info.location.y, height: height)
     }
 
     func performDrop(_ providers: [NSItemProvider], position: CGFloat, height: CGFloat) -> Bool {

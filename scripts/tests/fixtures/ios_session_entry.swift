@@ -21,7 +21,7 @@ struct Creation {
 
 @MainActor final class Workspace {
     var hasPendingTerminalSelection = false
-    var isResourceOnlySession = false
+    var isResourceOnlyRoom = false
     var topLevelTabOrder: [String] = []
     var restoredWindowID: String?
     var restoredPaneID: String?
@@ -47,7 +47,7 @@ struct LinkedTabs {
 
 @MainActor final class Probe {
     let hostId = "host", sessionName = "work"
-    let relayClient = Relay(), sessionStore = Store(), windowCreation = Creation()
+    let relayClient = Relay(), roomStore = Store(), windowCreation = Creation()
     let fileWorkspace = Workspace(), fileWorkspaces = EntryStore()
     var linkedTabs = LinkedTabs()
     var selectedWindowId: String?, activePaneId: String?
@@ -92,12 +92,12 @@ struct LinkedTabs {
 
         let resources = Probe()
         resources.reconcileWindowSelection(candidates: [])
-        resources.fileWorkspace.isResourceOnlySession = true
+        resources.fileWorkspace.isResourceOnlyRoom = true
         resources.reconcileWindowSelection(candidates: [])
         precondition(resources.selectedLinkedTab == "files")
 
         let lateResources = Probe()
-        lateResources.fileWorkspace.isResourceOnlySession = true
+        lateResources.fileWorkspace.isResourceOnlyRoom = true
         lateResources.linkedTabs.items = []
         lateResources.reconcileWindowSelection(candidates: [])
         precondition(lateResources.selectedLinkedTab == nil)
@@ -106,7 +106,7 @@ struct LinkedTabs {
         precondition(lateResources.selectedLinkedTab == "files")
 
         let closedTerminal = Probe()
-        closedTerminal.fileWorkspace.isResourceOnlySession = true
+        closedTerminal.fileWorkspace.isResourceOnlyRoom = true
         closedTerminal.fileWorkspace.hasPendingTerminalSelection = true
         closedTerminal.fileWorkspace.selectedID = "files"
         closedTerminal.reconcileWindowSelection(candidates: [])

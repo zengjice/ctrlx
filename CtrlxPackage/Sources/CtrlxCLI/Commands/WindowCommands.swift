@@ -11,7 +11,7 @@ struct ListWindowsCommand: ParsableCommand {
 
     func run() throws {
         var params: [String: JSONValue] = [:]
-        if let session = options.session {
+        if let session = options.room {
             params["session_id"] = .string(session)
         } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
@@ -52,7 +52,7 @@ struct NewWindowCommand: ParsableCommand {
 
     func run() throws {
         var params: [String: JSONValue] = [:]
-        if let session = options.session {
+        if let session = options.room {
             params["session_id"] = .string(session)
         } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)

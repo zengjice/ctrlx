@@ -16,11 +16,11 @@ public enum SidebarSortMode: String, Codable, Sendable, CaseIterable, Identifiab
     public var displayName: String {
         switch self {
         case .alphabetical: "Alphabetical (by primary label)"
-        case .claudeFirst: "Agent sessions first"
+        case .claudeFirst: "Agent rooms first"
         case .statusPriority: "Status priority (attention > working > idle)"
         case .statusPriorityIdleFirst: "Status priority (attention > idle > working)"
         case .recentActivity: "Most recent activity"
-        case .sessionName: "Session name"
+        case .sessionName: "Room name"
         }
     }
 }
@@ -50,7 +50,7 @@ public enum SidebarField: String, Codable, Sendable, CaseIterable, Identifiable 
         switch self {
         case .customDescription: "Custom Description"
         case .projectName: "Project Name"
-        case .sessionName: "Tmux Session Name"
+        case .sessionName: "Room Name"
         case .windowName: "Tmux Window Name"
         case .terminalTitle: "Terminal Title"
         case .command: "Current Command"

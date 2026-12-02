@@ -100,7 +100,7 @@
             let workspace = SimulatorWorkspace()
             var created: [SimulatorTabState] = []
             var detached: [UUID] = []
-            var sessionTabs: [String: SessionFileTabsState] = [:]
+            var sessionTabs: [String: RoomFileTabsState] = [:]
             init(attach: Bool = true, recording: SimulatorRecordingClient = .testValue) throws {
                 _ = NSApplication.shared
                 self.pane = Self.pane(session: "work", window: 0)
@@ -205,7 +205,7 @@
                 service.updateSimulatorRoutes([pane])
                 workspace.onCreate = { [unowned self] state in
                     self.created.append(state)
-                    let tabs = self.sessionTabs[state.sessionName] ?? SessionFileTabsState()
+                    let tabs = self.sessionTabs[state.sessionName] ?? RoomFileTabsState()
                     self.sessionTabs[state.sessionName] = tabs
                     tabs.attachSimulator(state)
                 }
@@ -460,7 +460,7 @@
         func independentAuthorization() async throws {
             let fixture = try Fixture()
             fixture.workspace.acceptsSession = { $0 == "work" }
-            let session = ResourceSession(id: UUID(), name: "work", directory: "/fixture")
+            let session = ResourceRoom(id: UUID(), name: "work", directory: "/fixture")
             let descriptor = try await fixture.service.openResourceSimulator(session: session, validateSession: { })
             let state = try #require(fixture.created.first)
             let parameters: [String: JSONValue] = ["device": .string(descriptor.id.uuidString)]
@@ -735,7 +735,7 @@
             defer { window.close() }
             window.foreground = context != "inactive"
             fixture.workspace.window = context == "missing" ? nil : window
-            fixture.workspace.selectedLocalSession = {
+            fixture.workspace.selectedLocalRoom = {
                 context == "remote" ? nil : context == "other" ? "other" : "work"
             }
             let select = fixture.workspace.onSelect
@@ -769,7 +769,7 @@
             defer { window.close() }
             fixture.workspace.window = window
             var selectedSession: String? = "work"
-            fixture.workspace.selectedLocalSession = { selectedSession }
+            fixture.workspace.selectedLocalRoom = { selectedSession }
             var selections = 0
             let select = fixture.workspace.onSelect
             fixture.workspace.onSelect = { state, split in
@@ -1121,9 +1121,9 @@
                         stableID: oldPane.tmuxWindowId, paneID: oldPane.paneId,
                         identity: oldPane.workspaceIdentity
                     )
-                    let rename = try #require(SessionRenameMapping.detect(from: [oldPane], to: [fixture.pane]).first)
+                    let rename = try #require(RoomRenameMapping.detect(from: [oldPane], to: [fixture.pane]).first)
                     if migrateBeforeRefresh {
-                        SessionFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
+                        RoomFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
                     }
 
                     // Bypass the app's rename/layout handlers; only ordinary discovery runs.
@@ -1131,7 +1131,7 @@
                     let panes = await tmux.refreshPanes()
                     try await wait { broadcasts.withLock { !$0.isEmpty } }
                     if !migrateBeforeRefresh {
-                        SessionFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
+                        RoomFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
                     }
 
                     #expect(panes.count == 1 && panes.first?.sessionName == "renamed")
@@ -1192,17 +1192,17 @@
             tabs.tabOrder = [.window(fixture.pane.windowId), .browser(state.id), .browser(extraState.id)]
             let oldPane = fixture.pane
             fixture.pane = Fixture.pane(session: "renamed", window: 0)
-            let rename = try #require(SessionRenameMapping.detect(from: [oldPane], to: [fixture.pane]).first)
+            let rename = try #require(RoomRenameMapping.detect(from: [oldPane], to: [fixture.pane]).first)
 
             if migrateBeforeRoutes {
-                SessionFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
+                RoomFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
             }
             if openFirst {
                 let reused = await fixture.action("open")
                 #expect(reused.ok && reused.result?["device"] == first.result?["device"])
             }
             fixture.service.updateSimulatorRoutes([fixture.pane])
-            SessionFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
+            RoomFileTabsState.migrateSession(rename, in: &fixture.sessionTabs)
             fixture.service.register(fixture.workspace)
 
             #expect(fixture.sessionTabs["work"] == nil)

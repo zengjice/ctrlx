@@ -24,8 +24,26 @@ struct WorkspaceRecoverySnapshot: Codable, Equatable, Sendable {
     var fileTabs: [WorkspaceRecoveryFileTab] = []
     var recovery: WorkspaceRecoveryAttempt?
     var viewerScenes: [WorkspaceRecoveryScene]?
-    var resourceSessions: [ResourceSession]?
+    var resourceRooms: [ResourceRoom]?
     var independentFileTabs: [HostFileTab]?
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case generation
+        case savedAt
+        case hostID
+        case bootID
+        case serverID
+        case sessions
+        case sessionOrder
+        case scenes
+        case drafts
+        case fileTabs
+        case recovery
+        case viewerScenes
+        case independentFileTabs
+        case resourceRooms = "resourceSessions"
+    }
 
     /// Metadata changes alone must not turn the two-second capture into disk churn.
     func hasSameContents(as other: Self) -> Bool {
@@ -46,7 +64,7 @@ struct WorkspaceRecoverySnapshot: Codable, Equatable, Sendable {
         }
         let orbieOwners = sessions.compactMap(\.orbieHostID)
         guard Set(orbieOwners).count == orbieOwners.count else { throw WorkspaceRecoveryError("Multiple saved sessions claim the same Orbie Host.") }
-        let resources = resourceSessions ?? []
+        let resources = resourceRooms ?? []
         let files = independentFileTabs ?? []
         guard
             Set(resources.map(\.id)).count == resources.count,

@@ -14,7 +14,7 @@
     public struct ContentView: View {
         @State private var settings = IOSSettings()
         @State private var connectionManager: ViewerConnectionManager?
-        @State private var sessionStore = SessionStore()
+        @State private var roomStore = RoomStore()
         @State private var dashboardStore = DashboardStore()
         @State private var fileWorkspaces = IOSFileBrowserWorkspaceStore()
         @State private var initializationError: String?
@@ -61,7 +61,7 @@
                 }
             }
             .environment(settings)
-            .environment(sessionStore)
+            .environment(roomStore)
             .environment(dashboardStore)
             .environment(fileWorkspaces)
             .environment(shareInbox)
@@ -104,7 +104,7 @@
                 guard scenePhase == .active else { return }
                 await dashboardStore.monitor {
                     settings.pairedHosts.map {
-                        .remote($0, manager: connectionManager, usage: sessionStore.usageOverview(for: $0.id))
+                        .remote($0, manager: connectionManager, usage: roomStore.usageOverview(for: $0.id))
                     }
                 }
             }
@@ -140,7 +140,7 @@
             guard scenePhase == .active else { return nil }
             let pairedHostIDs = Set(settings.pairedHosts.map(\.id))
             return IOSDashboardStatus.badgeCount(
-                pairedHostIDs: pairedHostIDs, refreshedHostIDs: foregroundBadgeHosts, store: sessionStore
+                pairedHostIDs: pairedHostIDs, refreshedHostIDs: foregroundBadgeHosts, store: roomStore
             )
         }
 
@@ -181,16 +181,16 @@
 
             // High-frequency per-session state updates drive the sidebar badges.
             // The `AgentState` carries the open response form (no separate channel).
-            connectionManager.onAgentSessionStatus = { [sessionStore] status in
+            connectionManager.onAgentSessionStatus = { [roomStore] status in
                 Task { @MainActor in
-                    sessionStore.handleAgentStatus(status)
+                    roomStore.handleAgentStatus(status)
                 }
             }
 
             // The complete enabled-plugin presentation set (icons/names/colors).
-            connectionManager.onPluginPresentations = { [sessionStore] presentations in
+            connectionManager.onPluginPresentations = { [roomStore] presentations in
                 Task { @MainActor in
-                    sessionStore.handlePluginPresentations(presentations)
+                    roomStore.handlePluginPresentations(presentations)
                 }
             }
 
@@ -209,10 +209,10 @@
                 }
             #endif
 
-            connectionManager.onSessionState = { [weak connectionManager, sessionStore, fileWorkspaces] state in
+            connectionManager.onSessionState = { [weak connectionManager, roomStore, fileWorkspaces] state in
                 guard let client = connectionManager?.connection(for: state.pairId)?.relayClient else { return }
                 fileWorkspaces.update(state, client: client)
-                sessionStore.handleStateUpdate(state)
+                roomStore.handleStateUpdate(state)
                 if UIApplication.shared.applicationState == .active {
                     foregroundBadgeHosts.insert(state.pairId)
                 }
@@ -233,20 +233,20 @@
                 }
             }
 
-            connectionManager.onHostDisconnected = { [sessionStore, fileWorkspaces] hostId in
+            connectionManager.onHostDisconnected = { [roomStore, fileWorkspaces] hostId in
                 fileWorkspaces.suspendHost(hostId)
-                sessionStore.clearSessions(for: hostId)
+                roomStore.clearRooms(for: hostId)
             }
 
-            connectionManager.onTransportInterrupted = { [sessionStore, fileWorkspaces] hostId in
+            connectionManager.onTransportInterrupted = { [roomStore, fileWorkspaces] hostId in
                 fileWorkspaces.suspendHost(hostId)
-                sessionStore.clearSessions(for: hostId)
+                roomStore.clearRooms(for: hostId)
             }
 
             connectionManager.onUnpaired = {
-                [settings, sessionStore, fileWorkspaces] hostId in
+                [settings, roomStore, fileWorkspaces] hostId in
                 fileWorkspaces.removeHost(hostId)
-                sessionStore.clearSessions(for: hostId)
+                roomStore.clearRooms(for: hostId)
                 settings.removePairing(id: hostId)
             }
         }
@@ -328,20 +328,20 @@
     struct MainView: View {
         @Environment(IOSSettings.self) private var settings
         @Environment(ViewerConnectionManager.self) private var connectionManager
-        @Environment(SessionStore.self) private var sessionStore
+        @Environment(RoomStore.self) private var roomStore
 
-        @State private var sessionsNavigationPath = NavigationPath()
+        @State private var roomsNavigationPath = NavigationPath()
         @State private var notificationNavigationIssue: String?
         @State private var showingSettings = false
         @State private var showingDashboard = false
-        @State private var dashboardDestination: SessionNavigation?
+        @State private var dashboardDestination: RoomNavigation?
         @State private var showingAttention = false
         @State private var workflowNavigation = AgentWorkflowNavigation()
-        @State private var workflowDestination: SessionNavigation?
+        @State private var workflowDestination: RoomNavigation?
         @State private var orbieChat: OrbieChatNavigation?
         @State private var pendingOrbieChat: OrbieChatNavigation?
         @State private var notificationSheetIsDismissing = false
-        @State private var orbieSessionDestination: SessionNavigation?
+        @State private var orbieSessionDestination: RoomNavigation?
         @State private var opensWorkflowsAfterOrbie = false
 
         @State private var pushService = PushNotificationService.shared
@@ -352,9 +352,9 @@
             // so dismissing the Settings sheet and pushing onto the nav
             // stack don't fight each other (avoids a sleep workaround in
             // handleDeepLink).
-            NavigationStack(path: $sessionsNavigationPath) {
-                SessionListView(
-                    navigationPath: $sessionsNavigationPath,
+            NavigationStack(path: $roomsNavigationPath) {
+                RoomListView(
+                    navigationPath: $roomsNavigationPath,
                     onOpenSettings: {
                         pushService.pendingWorkflow = nil
                         _ = pushService.consumePendingDeepLink()
@@ -381,7 +381,7 @@
             .sheet(item: $orbieChat, onDismiss: {
                 if let destination = orbieSessionDestination {
                     orbieSessionDestination = nil
-                    sessionsNavigationPath = NavigationPath([destination])
+                    roomsNavigationPath = NavigationPath([destination])
                 } else if opensWorkflowsAfterOrbie {
                     opensWorkflowsAfterOrbie = false
                     workflowNavigation.isPresented = true
@@ -444,14 +444,14 @@
             .sheet(isPresented: $showingDashboard, onDismiss: {
                 if let destination = dashboardDestination {
                     dashboardDestination = nil
-                    sessionsNavigationPath = NavigationPath()
-                    sessionsNavigationPath.append(destination)
+                    roomsNavigationPath = NavigationPath()
+                    roomsNavigationPath.append(destination)
                 }
                 openWorkflowNotification()
                 completeNotificationSheetDismissal()
             }) {
                 IOSDashboardView { host, session in
-                    dashboardDestination = SessionNavigation(sessionName: session, hostId: host)
+                    dashboardDestination = RoomNavigation(sessionName: session, hostId: host)
                 }
                 .presentationDetents([.large])
             }
@@ -468,8 +468,8 @@
             .sheet(isPresented: $workflowNavigation.isPresented, onDismiss: {
                 if let destination = workflowDestination {
                     workflowDestination = nil
-                    sessionsNavigationPath = NavigationPath()
-                    sessionsNavigationPath.append(destination)
+                    roomsNavigationPath = NavigationPath()
+                    roomsNavigationPath.append(destination)
                 }
                 if pushService.pendingDashboard {
                     openDashboardNotification()
@@ -492,7 +492,7 @@
                 }
                 await connectIfNeeded()
             }
-            .onChange(of: sessionsNavigationPath) {
+            .onChange(of: roomsNavigationPath) {
                 _ = pushService.consumePendingDeepLink()
             }
             .task(id: pushService.pendingDeepLink) {
@@ -568,7 +568,7 @@
             pushService.pendingWorkflow = nil
             _ = pushService.consumePendingDeepLink()
             let items = IOSPendingAttention.items(
-                hosts: settings.pairedHosts, paneStates: sessionStore.paneStates, catalogs: sessionStore.workspaceCatalogsByHost
+                hosts: settings.pairedHosts, paneStates: roomStore.paneStates, catalogs: roomStore.workspaceCatalogsByHost
             )
             let connectedHostIDs = Set(connectionManager.activeConnections.filter(\.isHostConnected).map(\.id))
             if let item = IOSPendingAttention.directTarget(in: items, connectedHostIDs: connectedHostIDs) {
@@ -602,13 +602,13 @@
             workflowNavigation.isPresented = false
             notificationNavigationIssue = nil
 
-            let result: Result<SessionNavigation, NotificationNavigation.Issue>
+            let result: Result<RoomNavigation, NotificationNavigation.Issue>
             do {
                 result = try await NotificationNavigation.resolve(agentID: deepLink.agentID, hostID: deepLink.hostId) {
                     .init(
                         isConnected: connectionManager.connection(for: deepLink.hostId)?.isHostConnected == true,
-                        id: sessionStore.sessionSnapshotIDsByHost[deepLink.hostId],
-                        catalog: sessionStore.workspaceCatalogsByHost[deepLink.hostId]
+                        id: roomStore.sessionSnapshotIDsByHost[deepLink.hostId],
+                        catalog: roomStore.workspaceCatalogsByHost[deepLink.hostId]
                     )
                 } requestSnapshot: {
                     await connectionManager.connection(for: deepLink.hostId)?.requestSessionState() ?? false
@@ -624,7 +624,7 @@
             switch result {
             case let .success(destination):
                 if let conversationID = destination.orbieConversationID {
-                    sessionsNavigationPath = NavigationPath()
+                    roomsNavigationPath = NavigationPath()
                     let chat = OrbieChatNavigation(pairID: destination.hostId, conversationID: conversationID, hostID: deepLink.agentID?.hostID)
                     if notificationSheetIsDismissing {
                         pendingOrbieChat = chat
@@ -632,18 +632,18 @@
                         orbieChat = chat
                     }
                 } else {
-                    sessionsNavigationPath = NavigationPath([destination])
+                    roomsNavigationPath = NavigationPath([destination])
                 }
             case let .failure(issue):
                 Logger(label: "com.jicezeng.ctrlx.notificationnavigation").warning("Notification navigation failed", metadata: [
                     "reason": "\(issue.rawValue)", "pairId": "\(deepLink.hostId)",
                     "hasAgentID": "\(deepLink.agentID != nil)",
-                    "hasCatalog": "\(sessionStore.workspaceCatalogsByHost[deepLink.hostId] != nil)",
+                    "hasCatalog": "\(roomStore.workspaceCatalogsByHost[deepLink.hostId] != nil)",
                     "agentHostID": "\(deepLink.agentID?.hostID.uuidString ?? "none")",
                     "agentPaneID": "\(deepLink.agentID?.paneID.uuidString ?? "none")",
-                    "catalogHostID": "\(sessionStore.workspaceCatalogsByHost[deepLink.hostId]?.scope.hostID.uuidString ?? "none")",
+                    "catalogHostID": "\(roomStore.workspaceCatalogsByHost[deepLink.hostId]?.scope.hostID.uuidString ?? "none")",
                 ])
-                sessionsNavigationPath = NavigationPath()
+                roomsNavigationPath = NavigationPath()
                 notificationNavigationIssue = issue.message
             }
         }

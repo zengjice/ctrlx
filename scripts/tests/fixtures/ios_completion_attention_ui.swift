@@ -12,7 +12,7 @@ struct Session { var state: State }
 @MainActor @Observable final class Store {
     var value = Session(state: .working)
     var acknowledgements = 0
-    func markSessionHandled(paneId _: String, hostId _: String) {
+    func markRoomHandled(paneId _: String, hostId _: String) {
         if case .doneWorking = value.state {
             value.state = .idle
             acknowledgements += 1
@@ -46,13 +46,13 @@ struct MarkHandled {}
 
 /// Only store/transport dependencies are inert. The acknowledgement method is production code.
 @MainActor final class Service {
-    let sessionStore = Store()
+    let roomStore = Store()
     let relayClient = Client()
     let inputBinding = InputBinding()
     let paneId = "%fixture"
     let hostId = "fixture-host"
     var session: Session? {
-        sessionStore.value
+        roomStore.value
     }
     // PRODUCTION_SERVICE_METHOD
 }
@@ -191,7 +191,7 @@ struct ProbeView: View {
 
     private let copySnapshotPaneID: String? = nil
     private let creationSheetIsPresented = false
-    private let sessionInfoSource: Int? = nil
+    private let roomInfoSource: Int? = nil
 
     private var artifactPreviewIsPresented: Bool {
         get { presentation.artifactPreviewIsPresented }
@@ -224,7 +224,7 @@ struct ProbeView: View {
         presentation.phase
     }
 
-    private var activeSessionHasBlockingForm: Bool {
+    private var activeRoomHasBlockingForm: Bool {
         false
     }
 
@@ -314,15 +314,15 @@ struct ProbeView: View {
 
         func checkAlert(_ name: String, transition: () -> Void = {}, dismiss: () -> Void) async throws {
             let count = service.relayClient.commands
-            service.sessionStore.value.state = .doneWorking(summary: "Finished behind \(name)")
+            service.roomStore.value.state = .doneWorking(summary: "Finished behind \(name)")
             try await settle(host)
             transition()
             try await settle(host)
             presentation.request?()
-            try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged behind \(name)")
+            try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged behind \(name)")
             dismiss()
             try await settle(host)
-            try require(service.sessionStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after dismissing \(name)")
+            try require(service.roomStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after dismissing \(name)")
         }
 
         let operationID = UUID()
@@ -364,16 +364,16 @@ struct ProbeView: View {
             } else {
                 presentation.pendingFileLink = "direct-files"
             }
-            service.sessionStore.value.state = .doneWorking(summary: "Finished during \(transition)")
+            service.roomStore.value.state = .doneWorking(summary: "Finished during \(transition)")
             try await settle(host)
-            try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged while starting \(transition)")
+            try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged while starting \(transition)")
             if transition == .rename {
                 presentation.pendingWindowMenuAction = { [weak presentation] in presentation?.renamingWindow = "tab" }
                 presentation.windowActionsDidDismiss()
                 try require(presentation.renamingWindow != nil && presentation.windowActionsSource == nil, "More did not hand off to Rename Tab")
                 try await settle(host)
                 presentation.request?()
-                try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged during Rename Tab")
+                try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged during Rename Tab")
                 presentation.renamingWindow = nil
             } else {
                 if transition == .openFiles {
@@ -382,12 +382,12 @@ struct ProbeView: View {
                 presentation.pendingFileLink = nil
                 if transition == .openFiles {
                     try await settle(host)
-                    try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged in Files")
+                    try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged in Files")
                     presentation.terminalVisible = true
                 }
             }
             try await settle(host)
-            try require(service.sessionStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after \(transition)")
+            try require(service.roomStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after \(transition)")
         }
 
         let alerts: [(String, ReferenceWritableKeyPath<Presentation, String?>)] = [
@@ -398,13 +398,13 @@ struct ProbeView: View {
         for (name, state) in alerts {
             let count = service.relayClient.commands
             presentation[keyPath: state] = name
-            service.sessionStore.value.state = .doneWorking(summary: "Finished behind \(name)")
+            service.roomStore.value.state = .doneWorking(summary: "Finished behind \(name)")
             try await settle(host)
             presentation.request?()
-            try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged behind \(name)")
+            try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged behind \(name)")
             presentation[keyPath: state] = nil
             try await settle(host)
-            try require(service.sessionStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after dismissing \(name)")
+            try require(service.roomStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after dismissing \(name)")
         }
     }
 
@@ -434,9 +434,9 @@ struct ProbeView: View {
                     try require(presentation.isCameraPresented, "Camera did not open")
                     presentation.pageVisible = false
                 }
-                service.sessionStore.value.state = .doneWorking(summary: "Finished during attachment selection")
+                service.roomStore.value.state = .doneWorking(summary: "Finished during attachment selection")
                 try await settle(host)
-                try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged while choosing an attachment")
+                try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged while choosing an attachment")
 
                 // The picker binding can clear before its result or cancellation callback.
                 presentation.isPhotoPickerPresented = false
@@ -444,7 +444,7 @@ struct ProbeView: View {
                 presentation.isCameraPresented = false
                 presentation.pageVisible = true
                 try await settle(host)
-                try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged during the picker handoff")
+                try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged during the picker handoff")
                 if picker == .camera {
                     presentation.capturedPhoto = opensPreview ? Data([1]) : nil
                     presentation.cameraDidDismiss()
@@ -452,12 +452,12 @@ struct ProbeView: View {
                 }
                 if opensPreview {
                     try await settle(host)
-                    try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged before attachment preparation finished")
+                    try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged before attachment preparation finished")
                     presentation.presentPreview()
                     presentation.setAttachmentSelectionActive(false)
                     presentation.isPreviewPresented = false
                     try await settle(host)
-                    try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged before the upload preview finished dismissing")
+                    try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged before the upload preview finished dismissing")
                     presentation.previewCoversTerminal = false
                     presentation.publishAttachmentPresentation()
                 } else {
@@ -465,7 +465,7 @@ struct ProbeView: View {
                 }
                 count += 1
                 try await settle(host)
-                try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was not acknowledged once after returning from the attachment picker")
+                try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was not acknowledged once after returning from the attachment picker")
             }
         }
     }
@@ -491,10 +491,10 @@ struct ProbeView: View {
                 presentation.terminalLinkOrAlertPaneIDs = [service.paneId]
             }
             try await settle(host)
-            service.sessionStore.value.state = .doneWorking(summary: "Finished behind \(panel)")
+            service.roomStore.value.state = .doneWorking(summary: "Finished behind \(panel)")
             try await settle(host)
             presentation.request?()
-            try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged behind \(panel)")
+            try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged behind \(panel)")
 
             if panel == .linkToHostBrowser {
                 presentation.pendingBrowserLink = "host-browser"
@@ -509,15 +509,15 @@ struct ProbeView: View {
             }
             if panel == .linkToHostBrowser {
                 try await settle(host)
-                try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged while opening the Host browser")
+                try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged while opening the Host browser")
                 presentation.terminalVisible = false
                 presentation.pendingBrowserLink = nil
                 try await settle(host)
-                try require(service.sessionStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged in the Host browser")
+                try require(service.roomStore.acknowledgements == count && service.relayClient.commands == count, "Completion was acknowledged in the Host browser")
                 presentation.terminalVisible = true
             }
             try await settle(host)
-            try require(service.sessionStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after returning from \(panel)")
+            try require(service.roomStore.acknowledgements == count + 1 && service.relayClient.commands == count + 1, "Completion was not acknowledged once after returning from \(panel)")
         }
     }
 
@@ -538,51 +538,51 @@ struct ProbeView: View {
             presentation.artifactPreviewIsPresented = true
             try await settle(host)
         }
-        service.sessionStore.value.state = .doneWorking(summary: "Finished")
+        service.roomStore.value.state = .doneWorking(summary: "Finished")
         try await settle(host)
         let visible = page && terminal && active && previewExit == nil
-        try require(service.sessionStore.acknowledgements == (visible ? 1 : 0), "Hidden/inactive completion was acknowledged")
+        try require(service.roomStore.acknowledgements == (visible ? 1 : 0), "Hidden/inactive completion was acknowledged")
         try require(service.relayClient.commands == (visible ? 1 : 0), "Hidden/inactive acknowledgement reached transport")
         if let previewExit {
             if previewExit == .files {
                 presentation.previewFilesLink = "preview-file"
             }
             presentation.request?()
-            try require(service.sessionStore.acknowledgements == 0, "A delayed callback acknowledged a completion during preview dismissal")
+            try require(service.roomStore.acknowledgements == 0, "A delayed callback acknowledged a completion during preview dismissal")
             try require(presentation.dismissPreview != nil, "Preview dismissal callback did not attach")
             presentation.dismissPreview?()
             if previewExit == .files {
                 try await settle(host)
                 try require(presentation.pendingFileLink == "preview-file", "Dismissal did not hand the preview off to Files")
                 try require(presentation.previewFilesLink == nil, "Preview handoff did not consume the Files request")
-                try require(service.sessionStore.acknowledgements == 0 && service.relayClient.commands == 0, "Completion was acknowledged while opening Files from the preview")
+                try require(service.roomStore.acknowledgements == 0 && service.relayClient.commands == 0, "Completion was acknowledged while opening Files from the preview")
                 presentation.terminalVisible = false
                 presentation.previewFilesLink = nil
                 presentation.pendingFileLink = nil
                 try await settle(host)
-                try require(service.sessionStore.acknowledgements == 0 && service.relayClient.commands == 0, "Completion was acknowledged in Files")
+                try require(service.roomStore.acknowledgements == 0 && service.relayClient.commands == 0, "Completion was acknowledged in Files")
             }
         }
         presentation.pageVisible = true
         presentation.terminalVisible = true
         presentation.phase = .active
         try await settle(host)
-        try require(service.sessionStore.value.state == .idle && service.sessionStore.acknowledgements == 1 && service.relayClient.commands == 1, "Read-on-return failed or duplicated")
+        try require(service.roomStore.value.state == .idle && service.roomStore.acknowledgements == 1 && service.relayClient.commands == 1, "Read-on-return failed or duplicated")
         for state in [State.working, .idle, .awaitingPermission, .awaitingReplies, .awaitingPlanApproval] {
-            service.sessionStore.value.state = state
+            service.roomStore.value.state = state
             presentation.request?()
             try await settle(host)
-            try require(service.sessionStore.value.state == state && service.relayClient.commands == 1, "Non-completion was acknowledged")
+            try require(service.roomStore.value.state == state && service.relayClient.commands == 1, "Non-completion was acknowledged")
         }
-        service.sessionStore.value.state = .doneWorking(summary: "Viewed now")
+        service.roomStore.value.state = .doneWorking(summary: "Viewed now")
         presentation.request?()
-        try require(service.sessionStore.value.state == .idle, "Local acknowledgement was deferred")
+        try require(service.roomStore.value.state == .idle, "Local acknowledgement was deferred")
         presentation.pageVisible = false
         try await settle(host)
         try require(service.relayClient.commands == 2, "Accepted acknowledgement did not finish after leaving")
         presentation.pageVisible = true
         // A delayed view callback must recheck eligibility before acknowledging.
-        service.sessionStore.value.state = .doneWorking(summary: "Delayed")
+        service.roomStore.value.state = .doneWorking(summary: "Delayed")
         Task { @MainActor in presentation.request?() }
         presentation.pageVisible = false
         try await settle(host)

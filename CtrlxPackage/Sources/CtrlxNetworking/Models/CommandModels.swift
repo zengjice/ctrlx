@@ -756,9 +756,9 @@ public struct SetSessionColor: CommandSpec, Equatable {
     public let sessionName: String
 
     /// The color, or nil to clear
-    public let color: SessionColor?
+    public let color: RoomColor?
 
-    public init(sessionName: String, color: SessionColor?) {
+    public init(sessionName: String, color: RoomColor?) {
         self.sessionName = sessionName
         self.color = color
     }
@@ -802,9 +802,9 @@ public struct SetSessionState: CommandSpec, Equatable {
     public let sessionName: String
 
     /// The state override, or nil to clear (revert to automatic)
-    public let state: CLISessionState?
+    public let state: CLIRoomState?
 
-    public init(sessionName: String, state: CLISessionState?) {
+    public init(sessionName: String, state: CLIRoomState?) {
         self.sessionName = sessionName
         self.state = state
     }
@@ -1214,9 +1214,9 @@ public enum CommandType: Codable, Sendable, Equatable {
     /// Create a new tmux session
     case createTmuxSession(CreateTmuxSession)
     /// Browse/complete directories without creating a session or reading files.
-    case listSessionDirectories(ListSessionDirectories)
-    case createSessionDirectory(CreateSessionDirectory)
-    case prepareSessionWorktree(PrepareSessionWorktree)
+    case listSessionDirectories(ListRoomDirectories)
+    case createSessionDirectory(CreateRoomDirectory)
+    case prepareSessionWorktree(PrepareRoomWorktree)
     case browseFiles(BrowseFiles)
     case browseBrowser(BrowseBrowser)
     case browseSimulator(BrowseSimulator)
@@ -1228,7 +1228,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     case resizeTmuxPane(ResizeTmuxPane)
     /// Set the shared terminal-window layout for a tmux session
     case setSharedTerminalLayout(SetSharedTerminalLayout)
-    case editSessionTabLayout(EditSessionTabLayout)
+    case editSessionTabLayout(EditRoomTabLayout)
     /// Set yolo mode (auto-approve permissions) for a pane
     case setYoloMode(SetYoloMode)
     /// Mark a session as handled (user has seen it)
@@ -1352,7 +1352,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     }
 
     /// Create a setSessionColor command
-    public static func setSessionColor(sessionName: String, color: SessionColor?) -> CommandType {
+    public static func setSessionColor(sessionName: String, color: RoomColor?) -> CommandType {
         .setSessionColor(SetSessionColor(sessionName: sessionName, color: color))
     }
 
@@ -1362,7 +1362,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     }
 
     /// Create a setSessionState command
-    public static func setSessionState(sessionName: String, state: CLISessionState?) -> CommandType {
+    public static func setSessionState(sessionName: String, state: CLIRoomState?) -> CommandType {
         .setSessionState(SetSessionState(sessionName: sessionName, state: state))
     }
 
@@ -1506,7 +1506,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let createdPaneScope: WorkspaceIdentityScope?
     /// Running processes returned by `checkRunningProcesses` command
     public let runningProcesses: [RunningProcessInfo]?
-    public let directoryListing: SessionDirectoryListing?
+    public let directoryListing: RoomDirectoryListing?
     public let createdDirectory: String?
     public let forkPreparation: AgentForkPreparation?
     public let sessionWorktree: AgentForkWorktree?
@@ -1539,7 +1539,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         paneId: String? = nil,
         createdPaneScope: WorkspaceIdentityScope? = nil,
         runningProcesses: [RunningProcessInfo]? = nil,
-        directoryListing: SessionDirectoryListing? = nil,
+        directoryListing: RoomDirectoryListing? = nil,
         createdDirectory: String? = nil,
         forkPreparation: AgentForkPreparation? = nil,
         sessionWorktree: AgentForkWorktree? = nil,

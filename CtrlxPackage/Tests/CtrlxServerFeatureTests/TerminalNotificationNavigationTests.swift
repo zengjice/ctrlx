@@ -143,8 +143,8 @@ struct TerminalNotificationNavigationTests {
         )
     }
 
-    private func remoteSessions(stableID: String? = "@1") -> SessionStore {
-        let store = SessionStore()
+    private func remoteSessions(stableID: String? = "@1") -> RoomStore {
+        let store = RoomStore()
         for host in ["host-a", "host-b"] {
             store.handleStateUpdate(SessionStateMessage(pairId: host, paneStates: [
                 "%1": PaneState(paneId: "%1", sessionName: "renamed", windowIndex: 7, tmuxWindowId: stableID),

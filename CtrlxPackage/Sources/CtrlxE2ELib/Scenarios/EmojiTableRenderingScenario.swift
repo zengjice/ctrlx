@@ -79,7 +79,7 @@ public enum EmojiTableRenderingScenario {
         TestStep.log("Forcing re-capture via pane re-selection")
         TestStep.macClickButton(titled: "emoji-helper")
         TestStep.wait(seconds: 1)
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.wait(seconds: 2)
         TestStep.macClickButton(titled: "emoji-tbl")
         TestStep.wait(seconds: 3)

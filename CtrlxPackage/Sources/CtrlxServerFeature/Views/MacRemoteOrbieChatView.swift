@@ -478,7 +478,7 @@ struct RemoteOrbieConversation: View {
                 try Task.checkCancellation()
                 if link.opensNewTab {
                     guard
-                        let pane = coordinator.remoteSessionStore?.paneState(for: link.paneID, hostId: host.id),
+                        let pane = coordinator.remoteRoomStore?.paneState(for: link.paneID, hostId: host.id),
                         RepositoryFileContext(pane: pane) == preview.context, let identity = pane.workspaceIdentity,
                         let target = DetachedTerminalTarget(hostID: host.id, windowID: pane.stableWindowId) else { throw AgentWorkflowError("The source Agent changed. Open the link again.") }
                     coordinator.detachedWindows.request(.fileLink(link, context: preview.context, workspacePane: identity), from: target)

@@ -7,13 +7,13 @@ struct CtrlxCLI: AsyncParsableCommand {
         commandName: "ctrlx",
         abstract: "Control CtrlX from the command line",
         subcommands: [
-            // Sessions
-            ListSessionsCommand.self,
-            NewSessionCommand.self,
-            SelectSessionCommand.self,
-            CurrentSessionCommand.self,
-            CloseSessionCommand.self,
-            SessionStateCommand.self,
+            // Rooms
+            ListRoomsCommand.self,
+            NewRoomCommand.self,
+            SelectRoomCommand.self,
+            CurrentRoomCommand.self,
+            CloseRoomCommand.self,
+            RoomStateCommand.self,
             SetTitleCommand.self,
             SetColorCommand.self,
             SetEmojiCommand.self,
@@ -65,7 +65,7 @@ struct GlobalOptions: ParsableArguments {
 
     @Option(name: .long, help: "Target specific pane") var pane: String?
 
-    @Option(name: .long, help: "Target specific session") var session: String?
+    @Option(name: [.long, .customLong("session")], help: "Target a specific room") var room: String?
 
     @Option(name: .long, help: "Target specific window") var window: String?
 

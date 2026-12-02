@@ -285,11 +285,11 @@ final class FileBrowserState {
 /// been sent to the right side.
 @Observable
 @MainActor
-final class SessionFileTabsState {
+final class RoomFileTabsState {
     /// Device-local keyboard target; never persisted or sent to the Host.
     var isRightPaneFocused = false
 
-    static func migrateSession(_ rename: SessionRenameMapping, in sessions: inout [String: SessionFileTabsState]) {
+    static func migrateSession(_ rename: RoomRenameMapping, in sessions: inout [String: RoomFileTabsState]) {
         guard let tabs = sessions.removeValue(forKey: rename.oldName) else { return }
         tabs.remapWindowIDs(rename.windowIDs)
         sessions[rename.newName] = tabs
@@ -299,7 +299,7 @@ final class SessionFileTabsState {
     /// catalog can arrive first and include the new device, so consulting the
     /// live catalog after the response cannot distinguish a reuse from a new tab.
     static func simulatorIDsBeforeOpening(
-        current: SessionFileTabsState?,
+        current: RoomFileTabsState?,
         hostSimulators: [RemoteSimulatorTab],
         sessionName: String
     ) -> Set<UUID> {
@@ -1282,7 +1282,7 @@ struct FileBrowserView: View {
     @Bindable var state: FileBrowserState
     /// Session-scoped tab strip. Updated here only to refresh deletion flags
     /// for tabs whose file lives under `directoryPath`.
-    @Bindable var sessionTabs: SessionFileTabsState
+    @Bindable var sessionTabs: RoomFileTabsState
     /// Called when the user picks "Open in New Tab" on a file in the context menu.
     let onOpenFileInNewTab: (String) -> Void
 
@@ -1993,7 +1993,7 @@ struct OpenFileTabContentView: View {
     let tab: OpenFileTab
     /// Source of truth for the saved scroll offset so it persists when the
     /// view is destroyed and rebuilt (window/session switches).
-    let sessionTabs: SessionFileTabsState
+    let sessionTabs: RoomFileTabsState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

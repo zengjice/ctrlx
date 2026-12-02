@@ -107,7 +107,7 @@ actor UploadFileReader {
     private func validate(_ info: stat, name: String) throws {
         guard info.st_mode & S_IFMT == S_IFREG,
               info.st_size >= 0, info.st_size <= FileBrowserLimits.maximumUploadBytes,
-              SessionDirectoryName.isValid(name) else {
+              RoomDirectoryName.isValid(name) else {
             throw FileBrowserError.message("Choose a regular file up to 1 GiB, not a folder or symbolic link.")
         }
     }

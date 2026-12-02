@@ -77,7 +77,7 @@ struct AgentForkShortcutTests {
     @Test("The native workbench renders source and Fork side by side at 1:1")
     func nativeSplitGeometry() async throws {
         _ = NSApplication.shared
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.showForkSplit(sourceWindowID: "@1", forkWindowID: "@2")
         var frames: [String: CGRect] = [:]
         let view = SplitDetailContent(sessionTabs: tabs) {
@@ -113,7 +113,7 @@ struct AgentForkShortcutTests {
 
     @Test("Fork displays source left and new tab right at equal width, including a right-side source", arguments: [false, true])
     func split(sourceOnRight: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let browser = UUID()
         tabs.rightSide = [.browser(browser), .window("@3")]
         if sourceOnRight {

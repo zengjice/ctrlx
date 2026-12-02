@@ -66,7 +66,7 @@ actor AgentForkWorktreeManager {
         do {
             _ = try await git(plan.repositoryRoot, ["worktree", "add", "-b", branch, "--", path, plan.head], timeout: 120)
             let target = plan.relativeDirectory.isEmpty ? path : (path as NSString).appendingPathComponent(plan.relativeDirectory)
-            @Dependency(SessionDirectoryClient.self) var directories
+            @Dependency(RoomDirectoryClient.self) var directories
             return try await directories.resolve(target)
         } catch {
             throw AgentForkError("Worktree creation did not finish: \(error.localizedDescription)\nCheck \(path) and branch \(branch) before retrying; any created worktree is kept.")

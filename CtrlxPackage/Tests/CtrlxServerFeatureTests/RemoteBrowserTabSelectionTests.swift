@@ -8,7 +8,7 @@
     struct RemoteBrowserTabSelectionTests {
         @Test("Passive catalog removal preserves unrelated right tabs", arguments: [false, true], [false, true])
         func passiveRemovalUsesLatestPlacement(simulator: Bool, layoutAppliedFirst: Bool) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let ids = ["@1", "@2", "@3", "@4"]
             let browser = page("Host"), other = BrowserTab(url: URL(fileURLWithPath: "/tmp/kept"))
             let device = RemoteSimulatorTab(
@@ -57,7 +57,7 @@
         @Test("Resource fallback follows the latest right membership", arguments: [false, true], [false, true])
         func latestRightMembership(insertsFirst: Bool, layoutAppliedFirst: Bool) throws {
             for removal in ResourceRemoval.allCases {
-                let tabs = SessionFileTabsState()
+                let tabs = RoomFileTabsState()
                 let ids = ["@1", "@2", "@3", "@4"]
                 let resource = page("closing")
                 openResource(removal, id: resource.id, tabs: tabs, browser: resource, windowIDs: ids)
@@ -91,7 +91,7 @@
 
         @Test("Removing a left resource keeps unrelated private tabs on the right", arguments: [false, true], ResourceRemoval.allCases)
         private func leftRemovalKeepsPrivatePlacement(layoutAppliedFirst: Bool, removal: ResourceRemoval) throws {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let ids = ["@1", "@2", "@3", "@4"]
             let resource = page("closing"), other = BrowserTab(url: URL(fileURLWithPath: "/tmp/still-open"))
             openResource(removal, id: resource.id, tabs: tabs, browser: resource, windowIDs: ids)
@@ -124,7 +124,7 @@
             #expect(restored.rightSide.contains(.browser(id: other.id)))
         }
 
-        private func openResource(_ removal: ResourceRemoval, id: UUID, tabs: SessionFileTabsState, browser: RemoteBrowserTab, windowIDs: [String]) {
+        private func openResource(_ removal: ResourceRemoval, id: UUID, tabs: RoomFileTabsState, browser: RemoteBrowserTab, windowIDs: [String]) {
             if removal == .hostBrowser {
                 tabs.syncHostBrowserTabs([browser], sessionWindowIDs: windowIDs)
             } else {
@@ -132,7 +132,7 @@
             }
         }
 
-        private func removeResource(_ removal: ResourceRemoval, id: UUID, tabs: SessionFileTabsState, layout: SharedTerminalLayout, windowIDs: [String]) throws {
+        private func removeResource(_ removal: ResourceRemoval, id: UUID, tabs: RoomFileTabsState, layout: SharedTerminalLayout, windowIDs: [String]) throws {
             func reconcile(_ wasSelectedRight: Bool) {
                 tabs.reconcileRemoteRightPaneSelection(
                     sharedLayout: layout, sessionWindowIDs: windowIDs, visibleWindowIDs: windowIDs,
@@ -148,7 +148,7 @@
                 reconcile(result.wasSelectedRight)
             case .detachedFile:
                 let wasSelectedRight = tabs.selectedRight == .file(id)
-                #expect(tabs.move(.file(id), to: SessionFileTabsState()))
+                #expect(tabs.move(.file(id), to: RoomFileTabsState()))
                 reconcile(wasSelectedRight)
             }
         }
@@ -159,7 +159,7 @@
         )
         func userCloseSurvivesPendingLayout(onRight: Bool, layoutAppliedFirst: Bool) throws {
             for addsTerminal in [false, true] {
-                let tabs = SessionFileTabsState()
+                let tabs = RoomFileTabsState()
                 let browser = page("closing")
                 let ids = ["@1", "@2", "@3"]
                 tabs.syncHostBrowserTabs([browser], sessionWindowIDs: ids)
@@ -208,7 +208,7 @@
 
         @Test("A confirmed user close runs before automatic fallback or collapse", arguments: [false, true], [false, true])
         func userCloseNotifiesBeforeProjection(onRight: Bool, explicitClose: Bool) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let browser = page("closing")
             let ids = ["@1", "@2", "@3"]
             tabs.syncHostBrowserTabs([browser], sessionWindowIDs: ids)
@@ -244,7 +244,7 @@
 
         @Test
         func simulatorDescriptorsKeepLocalSelectionAndAreRemovedWithoutAHostClose() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let page = page("Web")
             tabs.syncHostBrowserTabs([page], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = page.id
@@ -272,7 +272,7 @@
 
         @Test
         func simulatorRemovalRestoresFileSelection() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let file = OpenFileTab(path: "/tmp/test.txt", directoryPath: "/tmp")
             tabs.openFileTabs = [file]
             let simulator = RemoteSimulatorTab(
@@ -288,14 +288,14 @@
 
         @Test
         func simulatorTabMovesWithNativeIdentity() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let simulator = RemoteSimulatorTab(
                 id: UUID(), sessionName: "s", windowID: "@1", sourcePaneID: "%1",
                 title: "iPhone", runtime: "iOS 27", isPrimary: true
             )
             tabs.syncHostSimulatorTabs([simulator], sessionWindowIDs: [])
             tabs.selectedBrowserTabId = simulator.id
-            let destination = SessionFileTabsState()
+            let destination = RoomFileTabsState()
 
             #expect(tabs.move(.browser(simulator.id), to: destination))
             #expect(tabs.remoteSimulatorTabs[simulator.id] == nil)
@@ -317,7 +317,7 @@
 
         @Test
         func closingSelectedRightBrowserSelectsRemainingBrowser() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed"), remaining = page("remaining")
             tabs.syncHostBrowserTabs([closed, remaining], sessionWindowIDs: ["@1"])
             tabs.rightSide = [.browser(closed.id), .browser(remaining.id)]
@@ -332,7 +332,7 @@
 
         @Test(arguments: [false, true])
         func closingSelectedBrowserWithoutTerminalSelectsRemainingLeftTab(useFile: Bool) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed"), remaining = page("remaining")
             let file = OpenFileTab(path: "/tmp/test.txt", directoryPath: "/tmp")
             tabs.openFileTabs = [file]
@@ -351,7 +351,7 @@
 
         @Test
         func closingSelectedLeftBrowserDoesNotSelectRightBrowser() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed"), left = page("left"), right = page("right")
             tabs.syncHostBrowserTabs([closed, left, right], sessionWindowIDs: [])
             tabs.rightSide = [.browser(right.id)]
@@ -366,7 +366,7 @@
 
         @Test
         func closingLastBrowserWithoutTerminalClearsSelection() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             tabs.syncHostBrowserTabs([closed], sessionWindowIDs: [])
             tabs.selectedBrowserTabId = closed.id
@@ -377,7 +377,7 @@
 
         @Test(arguments: ["terminal", "file", "localBrowser"])
         func closingRightBrowserUsesExistingFallbacks(kind: String) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             let local = BrowserTab(url: URL(staticString: "about:blank"))
             let file = OpenFileTab(path: "/tmp/test.txt", directoryPath: "/tmp")
@@ -401,7 +401,7 @@
 
         @Test
         func catalogUpdatesDoNotStealValidLeftOrRightSelection() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let left = page("left"), right = page("right"), closed = page("closed"), added = page("added")
             tabs.syncHostBrowserTabs([left, right, closed], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = left.id
@@ -417,7 +417,7 @@
 
         @Test
         func closingOnlyRightBrowserRemovesSplit() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             tabs.syncHostBrowserTabs([closed], sessionWindowIDs: ["@1"])
             tabs.rightSide = [.browser(closed.id)]
@@ -430,7 +430,7 @@
 
         @Test
         func closingLastLeftBrowserCollapsesAllRightLayout() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed"), right = page("right")
             tabs.syncHostBrowserTabs([closed, right], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = closed.id
@@ -446,7 +446,7 @@
 
         @Test
         func explicitHostBrowserCloseFitsOnCatalogRemovalOnlyOnce() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             tabs.syncHostBrowserTabs([closed], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = closed.id
@@ -463,7 +463,7 @@
 
         @Test
         func passiveHostBrowserRemovalDoesNotFit() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             tabs.syncHostBrowserTabs([closed], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = closed.id
@@ -474,7 +474,7 @@
 
         @Test
         func failedCloseDoesNotGrantFitToALaterCatalogUpdate() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             tabs.syncHostBrowserTabs([closed], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = closed.id
@@ -486,7 +486,7 @@
 
         @Test(arguments: ["terminal", "file", "browser"])
         func delayedCloseDoesNotFitAfterSelectingAnotherTab(kind: String) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed"), other = page("other")
             tabs.syncHostBrowserTabs([closed, other], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = closed.id
@@ -499,7 +499,7 @@
 
         @Test(arguments: ["terminal", "file", "browser", "none"])
         func explicitRightHostBrowserCloseFitsOnlyATerminalFallback(kind: String) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed"), other = page("other")
             let file = OpenFileTab(path: "/tmp/test.txt", directoryPath: "/tmp")
             tabs.openFileTabs = [file]
@@ -528,7 +528,7 @@
 
         @Test
         func explicitLeftCloseFitsRestoredWindowAfterSplitCollapse() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let closed = page("closed")
             tabs.syncHostBrowserTabs([closed], sessionWindowIDs: ["@1"])
             tabs.selectedBrowserTabId = closed.id

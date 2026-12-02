@@ -44,7 +44,7 @@ public enum CloseRemoteWindowIOSScenario {
         // Tap navigation title to open window switcher menu
         TestStep.iosTap(.labelContains("main"))
         TestStep.wait(seconds: 1)
-        TestStep.iosWaitForElementToDisappear(.label("Close Session"), timeout: 3)
+        TestStep.iosWaitForElementToDisappear(.label("Close Room"), timeout: 3)
         TestStep.iosScreenshot(label: "ios-window-menu-two-windows")
         // Tap window 1 ("other") in the menu — label is the window name only
         TestStep.iosTap(.labelContains("other"))
@@ -79,18 +79,18 @@ public enum CloseRemoteWindowIOSScenario {
             timeout: 10
         )
 
-        TestStep.iosTap(.label("Sessions"))
+        TestStep.iosTap(.label("Rooms"))
         TestStep.iosWaitForElement(.labelContains("ios-close"), timeout: 10)
         // Long-press no longer opens session actions or competes with reordering.
         TestStep.iosLongPress(.labelContains("ios-close"), duration: 1)
-        TestStep.iosWaitForElementToDisappear(.label("Rename Session"), timeout: 3)
+        TestStep.iosWaitForElementToDisappear(.label("Rename Room"), timeout: 3)
         TestStep.iosSwipeRight(.labelContains("ios-close"))
         TestStep.wait(seconds: 1)
         TestStep.iosWaitForElement(.identifier("rename-session"), timeout: 5)
         TestStep.iosTap(.identifier("close-session"))
 
         // Confirmation alert should appear with process info
-        TestStep.iosWaitForElement(.labelContains("Close Session"), timeout: 10)
+        TestStep.iosWaitForElement(.labelContains("Close Room"), timeout: 10)
         TestStep.iosWaitForElement(.labelContains("sleep"), timeout: 10)
         TestStep.iosScreenshot(label: "ios-close-session-confirmation")
 
@@ -105,7 +105,7 @@ public enum CloseRemoteWindowIOSScenario {
         TestStep.iosTap(.roleAndLabelContains(role: "Button", label: "Close Anyway"))
 
         // Closing from the list must keep us on the list and remove its row.
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 30)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 30)
         TestStep.iosWaitForElementToDisappear(.labelContains("ios-close"), timeout: 15)
         TestStep.iosScreenshot(label: "ios-session-list-after-close")
 

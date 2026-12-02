@@ -119,7 +119,7 @@ struct MainWindowPaneSelectionTests {
         let pane = PaneState(paneId: "%2", sessionName: "work", windowIndex: 2, tmuxWindowId: "@2")
         store.requestPaneSelection(hostID: "host-a", pane: pane)
         if selectSession {
-            store.userDidSelectSession()
+            store.userDidSelectRoom()
         } else {
             store.userDidSelectTab(hostID: "host-a", session: "work")
         }
@@ -205,8 +205,8 @@ struct MainWindowPaneSelectionTests {
     final class ProbeState {
         let hostID: String?
         let store = WorkbenchTabStore()
-        let tabs = SessionFileTabsState()
-        var session: SidebarSessionSelection? = .local(sessionName: "other")
+        let tabs = RoomFileTabsState()
+        var session: SidebarRoomSelection? = .local(sessionName: "other")
         var layout = SharedTerminalLayout(leftWindowId: "@1", revision: 1)
         var selectedWindowID = "@1"
         var legacyExplorerWindows: Set<String> = []
@@ -221,7 +221,7 @@ struct MainWindowPaneSelectionTests {
             self.hostID = hostID
         }
 
-        var destination: SidebarSessionSelection {
+        var destination: SidebarRoomSelection {
             if let hostID {
                 .remote(hostID: hostID, sessionName: "work")
             } else {

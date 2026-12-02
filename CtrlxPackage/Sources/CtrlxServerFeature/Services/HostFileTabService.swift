@@ -14,7 +14,7 @@ final class HostFileTabService {
     @ObservationIgnored private var routes: [String: [PaneInfo]] = [:]
     @ObservationIgnored private var routeRevision: UInt64 = 0
 
-    func open(session: ResourceSession, directory: String? = nil) throws -> HostFileTab {
+    func open(session: ResourceRoom, directory: String? = nil) throws -> HostFileTab {
         guard tabs.filter({ $0.sessionName == session.name }).count < 30 else {
             throw FileBrowserError.message("Close a Files tab before opening another folder.")
         }
@@ -28,7 +28,7 @@ final class HostFileTabService {
         return tab
     }
 
-    func restoreIndependent(_ saved: [HostFileTab], sessions: [ResourceSession]) {
+    func restoreIndependent(_ saved: [HostFileTab], sessions: [ResourceRoom]) {
         for var tab in saved where !tabs.contains(where: { $0.id == tab.id }) {
             guard
                 let session = sessions.first(where: { $0.id == tab.resourceSessionID }),
@@ -40,7 +40,7 @@ final class HostFileTabService {
         onChange?()
     }
 
-    func updateResourceSessions(_ sessions: [ResourceSession]) {
+    func updateResourceRooms(_ sessions: [ResourceRoom]) {
         let previous = tabs
         for index in tabs.indices {
             if let id = tabs[index].resourceSessionID, let session = sessions.first(where: { $0.id == id }) {
@@ -149,7 +149,7 @@ final class HostFileTabService {
     }
 
     /// Files has no Agent creation API: old pane-linked Files were human tabs.
-    func migrateRestoredHumanTabs(_ saved: [WorkspaceRecoveryFileTab], sessions: [ResourceSession]) {
+    func migrateRestoredHumanTabs(_ saved: [WorkspaceRecoveryFileTab], sessions: [ResourceRoom]) {
         let ids = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0.sessionID) })
         var changed = false
         tabs = tabs.map { tab in

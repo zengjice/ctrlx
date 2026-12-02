@@ -5,9 +5,9 @@
 
     @MainActor
     struct IOSWorkflowsView: View {
-        let openSession: (SessionNavigation) -> Void
+        let openSession: (RoomNavigation) -> Void
         let navigation: AgentWorkflowNavigation
-        @Environment(SessionStore.self) private var sessionStore
+        @Environment(RoomStore.self) private var roomStore
         @Environment(ViewerConnectionManager.self) private var connections
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
         @Environment(IOSSettings.self) private var settings
@@ -32,7 +32,7 @@
         }
 
         private func createAgent(route: String, hostID: UUID) async throws -> AgentWorkflowAgentCreation {
-            try .remote(hostID: hostID, pairID: route, connection: connections.connection(for: route), store: sessionStore)
+            try .remote(hostID: hostID, pairID: route, connection: connections.connection(for: route), store: roomStore)
         }
 
         private func openAgent(host: String, instance: AgentWorkflowInstance) {
@@ -46,7 +46,7 @@
                         let catalog = workspaces.catalogs[host], catalog.scope.hostID == current.hostID,
                         let reference = catalog.reference(paneID: current.paneID),
                         let route = catalog.resolve(reference), route.identity.isSamePane(as: current.workspacePane),
-                        let window = sessionStore.windows(for: host).first(where: { $0.panes.contains(where: { $0.paneId == route.paneID }) }),
+                        let window = roomStore.windows(for: host).first(where: { $0.panes.contains(where: { $0.paneId == route.paneID }) }),
                         let workspace = workspaces.workspace(hostID: host, sessionName: route.sessionName) else {
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }

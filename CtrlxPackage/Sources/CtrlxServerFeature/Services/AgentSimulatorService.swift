@@ -72,7 +72,7 @@
                 if ownerEnded, state.conversation != nil, let owner = state.owner {
                     suspendResource(state, owner: owner)
                 }
-                let idle = state.resourceSession == nil && !state.visible && !state.writing && state.lastActivity.duration(to: .now) > .seconds(600)
+                let idle = state.resourceRoom == nil && !state.visible && !state.writing && state.lastActivity.duration(to: .now) > .seconds(600)
                 if (ownerEnded && state.conversation == nil) || idle {
                     close(state)
                 } else if
@@ -138,7 +138,7 @@
         func updateSimulatorRoutes(_ panes: [PaneInfo]) {
             for state in tabs.values {
                 if
-                    let grant = state.grant, let session = state.resourceSession,
+                    let grant = state.grant, let session = state.resourceRoom,
                     !panes.contains(where: { pane in
                         (state.conversation.map { pane.workspaceIdentity?.paneID == $0.agentID.paneID } ?? (pane.paneId == grant.agent.paneID)) && pane.workspaceIdentity?.sessionID == session.id
                     }) {
@@ -146,10 +146,10 @@
                 }
             }
             routeRevision &+= 1
-            let renames = SessionRenameMapping.detect(from: routePanes, to: panes)
+            let renames = RoomRenameMapping.detect(from: routePanes, to: panes)
             routePanes = panes
             for state in Array(tabs.values) {
-                if state.resourceSession != nil {
+                if state.resourceRoom != nil {
                     attach(state)
                     continue
                 }
@@ -290,7 +290,7 @@
                 return
             }
             if
-                state.owner == nil, state.resourceSession?.id != identity.authorizationSessionID,
+                state.owner == nil, state.resourceRoom?.id != identity.authorizationSessionID,
                 state.conversation == identity || previous == owner {
                 revokeResourceGrant(state)
                 return
@@ -312,7 +312,7 @@
             let verified = await resolveResourceIdentity?(owner)
             try validate(owner)
             guard
-                verified == identity, state.owner != nil || verified?.authorizationSessionID == state.resourceSession?.id,
+                verified == identity, state.owner != nil || verified?.authorizationSessionID == state.resourceRoom?.id,
                 !closing, !state.isClosed, state.conversation == identity,
                 (state.owner ?? state.delegatedOwner) == previous else { return }
             let wasWriter = state.writer == previous && state.remoteControl == nil
@@ -482,7 +482,7 @@
 
         func setResourceGrant(tabID: UUID, sessionID: UUID, agent: ResourceAgent, owner: SimulatorOwner, conversation: AgentResourceIdentity? = nil) async throws {
             guard
-                let state = tabs[tabID], state.resourceSession?.id == sessionID, state.owner == nil,
+                let state = tabs[tabID], state.resourceRoom?.id == sessionID, state.owner == nil,
                 !state.isClosed, state.remoteControl == nil, !state.writing else {
                 throw SimulatorFailure("The human simulator is unavailable, busy, or controlled by a Viewer. Release control before authorizing an Agent")
             }
@@ -510,7 +510,7 @@
         }
 
         func revokeResourceGrant(tabID: UUID, sessionID: UUID) throws {
-            guard let state = tabs[tabID], state.resourceSession?.id == sessionID else { throw SimulatorFailure("Human simulator no longer exists in this session") }
+            guard let state = tabs[tabID], state.resourceRoom?.id == sessionID else { throw SimulatorFailure("Human simulator no longer exists in this room") }
             revokeResourceGrant(state)
         }
 
@@ -559,7 +559,7 @@
                 title: String(state.handle.name.prefix(256)),
                 runtime: state.handle.runtime,
                 isPrimary: state.paneID.map { primaryDevices[$0] == state.id } == true,
-                resourceSessionID: state.resourceSession?.id,
+                resourceSessionID: state.resourceRoom?.id,
                 grant: state.grant
             )
         }
@@ -829,14 +829,14 @@
             }
         }
 
-        func openResourceSimulator(session: ResourceSession, validateSession: @escaping @MainActor () throws -> Void) async throws -> RemoteSimulatorTab {
+        func openResourceSimulator(session: ResourceRoom, validateSession: @escaping @MainActor () throws -> Void) async throws -> RemoteSimulatorTab {
             guard let coordinator, !closing else { throw SimulatorFailure("Simulator host is unavailable") }
             let state = try await createDevice(
                 parameters: ["new": .bool(true)],
                 owner: nil,
                 conversation: nil,
                 sourcePane: nil,
-                resourceSession: session,
+                resourceRoom: session,
                 coordinator: coordinator,
                 resolve: {
                     try validateSession()
@@ -846,16 +846,16 @@
             return remoteDescriptor(state)
         }
 
-        func updateResourceSessions(_ sessions: [ResourceSession]) {
+        func updateResourceRooms(_ sessions: [ResourceRoom]) {
             for state in tabs.values {
-                guard let id = state.resourceSession?.id, let session = sessions.first(where: { $0.id == id }) else { continue }
+                guard let id = state.resourceRoom?.id, let session = sessions.first(where: { $0.id == id }) else { continue }
                 state.source = .session(session)
                 attach(state)
             }
         }
 
-        func closeResourceSession(_ id: UUID, including tabIDs: Set<UUID> = []) async {
-            let states = tabs.values.filter { $0.resourceSession?.id == id || tabIDs.contains($0.id) }
+        func closeResourceRoom(_ id: UUID, including tabIDs: Set<UUID> = []) async {
+            let states = tabs.values.filter { $0.resourceRoom?.id == id || tabIDs.contains($0.id) }
             for state in states {
                 close(state)
             }
@@ -866,7 +866,7 @@
 
         func openPaneSimulator(_ request: OpenPaneSimulator, expectedWorkspacePane: WorkspacePaneIdentity?) async throws -> RemoteSimulatorTab {
             guard let coordinator, !closing, let identity = expectedWorkspacePane else {
-                throw SimulatorFailure("Refresh the session before opening a Host simulator")
+                throw SimulatorFailure("Refresh the room before opening a Host simulator")
             }
             let resolve: @MainActor () async throws -> PaneInfo = {
                 try await self.resolveHumanPane(request, identity: identity)
@@ -967,7 +967,7 @@
             owner: SimulatorOwner?,
             conversation: AgentResourceIdentity?,
             sourcePane: PaneInfo?,
-            resourceSession: ResourceSession? = nil,
+            resourceRoom: ResourceRoom? = nil,
             coordinator: SimulatorCoordinator,
             resolve: @escaping @MainActor () async throws -> PaneInfo?
         ) async throws -> SimulatorTabState {
@@ -1022,8 +1022,8 @@
                 throw SimulatorFailure("The simulator host closed while the device was booting")
             }
             let source: SimulatorTabSource
-            if let resourceSession {
-                source = .session(resourceSession)
+            if let resourceRoom {
+                source = .session(resourceRoom)
             } else if let pane {
                 source = .pane(pane)
             } else {
@@ -2274,7 +2274,7 @@
     final class SimulatorWorkspace {
         let id = UUID()
         weak var window: NSWindow?
-        var selectedLocalSession: () -> String? = { nil }
+        var selectedLocalRoom: () -> String? = { nil }
         var acceptsPane: (PaneInfo) -> Bool = { _ in false }
         var acceptsSession: (String) -> Bool = { _ in false }
         var acceptsTab: ((SimulatorTabState) -> Bool)?
@@ -2285,7 +2285,7 @@
 
         func select(_ state: SimulatorTabState, split: Bool) {
             // Read the current presentation after asynchronous device startup.
-            guard window?.isKeyWindow == true, selectedLocalSession() == state.sessionName else { return }
+            guard window?.isKeyWindow == true, selectedLocalRoom() == state.sessionName else { return }
             onSelect(state, split)
         }
 
@@ -2306,7 +2306,7 @@
 
     enum SimulatorTabSource {
         case pane(PaneInfo)
-        case session(ResourceSession)
+        case session(ResourceRoom)
     }
 
     @MainActor @Observable
@@ -2328,7 +2328,7 @@
             }
         }
 
-        var resourceSession: ResourceSession? {
+        var resourceRoom: ResourceRoom? {
             if case let .session(session) = source {
                 session
             } else {

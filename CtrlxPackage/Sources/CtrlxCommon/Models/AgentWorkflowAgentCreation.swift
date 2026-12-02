@@ -39,12 +39,12 @@ public struct AgentWorkflowAgentCreation {
 
     public let hostID: UUID
     public let sessions: [Session]
-    public let agents: [SessionLaunchAgent]
-    public let directorySource: SessionDirectorySource
+    public let agents: [RoomLaunchAgent]
+    public let directorySource: RoomDirectorySource
     public let launch: @MainActor (Session?, CreateTmuxWindow) async throws -> AgentWorkflowCreatedAgent
 
     public init(
-        hostID: UUID, sessions: [Session], agents: [SessionLaunchAgent], directorySource: SessionDirectorySource,
+        hostID: UUID, sessions: [Session], agents: [RoomLaunchAgent], directorySource: RoomDirectorySource,
         launch: @escaping @MainActor (Session?, CreateTmuxWindow) async throws -> AgentWorkflowCreatedAgent
     ) {
         self.hostID = hostID
@@ -55,7 +55,7 @@ public struct AgentWorkflowAgentCreation {
     }
 
     public static func remote(
-        hostID: UUID, pairID: String, connection: ViewerConnection?, store: SessionStore
+        hostID: UUID, pairID: String, connection: ViewerConnection?, store: RoomStore
     ) throws -> Self {
         guard
             let connection, connection.isHostConnected,

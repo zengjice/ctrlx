@@ -22,7 +22,7 @@ struct WorkflowAttachmentsCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
-        guard options.pane == nil, options.session == nil, options.window == nil else {
+        guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Workflow authority comes from the calling Agent; target overrides are not supported.")
         }
         guard let id = UUID(uuidString: invocation) else {
@@ -87,7 +87,7 @@ struct WorkflowTerminationOptions: ParsableArguments {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
-        guard options.pane == nil, options.session == nil, options.window == nil else {
+        guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Workflow authority comes from the calling Agent; target overrides are not supported.")
         }
         guard let id = UUID(uuidString: invocation) else {
@@ -122,7 +122,7 @@ struct WorkflowCompleteStepCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
-        guard options.pane == nil, options.session == nil, options.window == nil else {
+        guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Workflow authority comes from the calling Agent; target overrides are not supported.")
         }
         guard let id = UUID(uuidString: invocation) else {

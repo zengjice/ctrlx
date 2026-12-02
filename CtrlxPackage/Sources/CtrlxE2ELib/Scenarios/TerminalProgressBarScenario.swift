@@ -7,10 +7,10 @@ import Foundation
 ///    from the tmux pane's pipe-pane FIFO.
 /// 2. `PaneStreamManager.onProgress` forwards it to `MirrorWindowManager.setPaneProgress`,
 ///    which writes it onto `PaneState.progress` (one source of truth).
-/// 3. The host's local sidebar (`SessionSidebarRow`) reads from `paneStates` directly.
+/// 3. The host's local sidebar (`RoomSidebarRow`) reads from `paneStates` directly.
 /// 4. Changed values trigger `pushSessionStateToAll`, which delivers the new
 ///    `PaneState.progress` to every connected viewer over the relay.
-/// 5. The Mac viewer's `RemoteSessionSidebarRow` and the iOS `SessionListView.sessionRow`
+/// 5. The Mac viewer's `RemoteRoomSidebarRow` and the iOS `RoomListView.roomRow`
 ///    both read `pane.progress` from the propagated state and render the same
 ///    `TerminalProgressBar` — host and viewers must agree.
 ///

@@ -10,7 +10,7 @@ public enum NewTerminalScenario {
         FreshPairingScenario.scenario
 
         // 1. Tap the "+" button on the host header
-        TestStep.iosTap(.label("New Session"))
+        TestStep.iosTap(.label("New Room"))
 
         // 2. Wait for the project picker sheet to finish loading (an item
         //    appearing implies the spinner is gone — `waitForElementToDisappear`

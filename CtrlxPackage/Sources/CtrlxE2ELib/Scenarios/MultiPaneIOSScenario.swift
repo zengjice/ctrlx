@@ -96,7 +96,7 @@ public enum MultiPaneIOSScenario {
         // Toolbar Commands menu should contain yolo mode and session info
         TestStep.iosTap(.labelContains("Commands"))
         TestStep.iosWaitForElement(.labelContains("Yolo Mode"), timeout: 5)
-        TestStep.iosWaitForElement(.label("Session Info"), timeout: 5)
+        TestStep.iosWaitForElement(.label("Agent Info"), timeout: 5)
         // Dismiss menu
         TestStep.iosTapCoordinate(x: 200, y: 500)
 

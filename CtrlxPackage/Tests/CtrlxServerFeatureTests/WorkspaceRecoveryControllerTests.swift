@@ -145,7 +145,7 @@ struct WorkspaceRecoveryControllerTests {
         }, present: { snapshot, live in
             let session = try #require(live.sessions.first)
             let request = try #require(WorkspaceRecoveryPresentationMapper.restoredSharedTerminalRequest(
-                from: snapshot.scenes[0].sessions[0], session: session, tabs: SessionFileTabsState(),
+                from: snapshot.scenes[0].sessions[0], session: session, tabs: RoomFileTabsState(),
                 current: nil, previouslyPresented: [], preferredLeft: nil
             ))
             #expect(request.rightWindowIds == ["@1", "@2"])

@@ -8,12 +8,12 @@ public struct WorkbenchMenuActions {
     public var selectTabAtIndex: @MainActor (Int) -> Void
     public var selectPreviousTab: @MainActor () -> Void
     public var selectNextTab: @MainActor () -> Void
-    public var selectPreviousSession: (@MainActor () -> Void)?
-    public var selectNextSession: (@MainActor () -> Void)?
-    public var newLocalSession: (@MainActor () -> Void)?
+    public var selectPreviousRoom: (@MainActor () -> Void)?
+    public var selectNextRoom: (@MainActor () -> Void)?
+    public var newLocalRoom: (@MainActor () -> Void)?
     public var newTerminal: (@MainActor () -> Void)?
     public var fork: (@MainActor () -> Void)?
-    public var switchSession: (@MainActor () -> Void)?
+    public var switchRoom: (@MainActor () -> Void)?
     public var toggleVoiceInput: (@MainActor () -> Void)?
     public var newAgentNote: (@MainActor () -> Void)? = nil
     public var showAgentNotes: (@MainActor () -> Void)? = nil

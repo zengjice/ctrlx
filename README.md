@@ -12,7 +12,7 @@ CtrlX is an AI workbench for working with multiple agents. Describe what you nee
 | --- | --- |
 | **Agent management and orchestration** | **Agent integrations:** Codex, Claude Code, Traex, OpenCode, pi and omp; extensible through plugins. |
 | | **Reliable workflows:** follow the roles, steps and handoff conditions you confirm. |
-| **Across devices** | **Switch devices freely:** pick up the same session on Mac or iPhone while work runs on the Host. |
+| **Across devices** | **Switch devices freely:** pick up the same Room on Mac or iPhone while work runs on the Host. |
 | | **Cross-user agent collaboration (planned):** bring agents from different Macs into one Room. |
 | **Context** | **Context-aware dictation:** use project and terminal context to help correct names, paths and terminology. |
 | | **Quick Fork:** give another agent the discussion so far to handle a separate feature or bug. |
@@ -51,12 +51,12 @@ Work keeps running on your Mac when your iPhone disconnects, with notifications 
 
 ## Product architecture
 
-Agents, **Orbie**, **Workflow** and workbench tools run on your own **Host Mac**. **Viewers** connect through the **Relay**. The diagram includes the product vision: cross-user **Rooms** and the **Android Viewer** are still planned.
+Agents, **Orbie**, **Workflow** and workbench tools run on your own **Host Mac**. **Viewers** connect through the **Relay**. The diagram includes the product vision: cross-user **Room collaboration** and the **Android Viewer** are still planned.
 
 ![CtrlX product vision. Orbie and Workflow run on your Host. Orbie can manage local Workflow runs through verified Host commands. In the Room, the development agent uses Codex and the test agent uses Claude Code. Agents on Lin’s, Mia’s and Sam’s Macs would join through the Relay. Paired iPhones and Macs also connect through the Relay. An Android Viewer is planned.](docs/assets/ctrlx-architecture.svg)
 
 - **Remote control.** Paired iOS and macOS **Viewers** connect to your Host through the **Relay** with end-to-end encryption. An Android Viewer is planned.
-- **Collaboration across Hosts.** Today the agents in a workflow run on the same Host. The planned **Room** would bring together agents working on the same task. Teammates’ agents could join through the Relay and keep running on their own Macs.
+- **Collaboration across Hosts.** Today the agents in a workflow run on the same Host. A **Room** groups your terminals, agents, and resource tabs on one Host. Planned cross-Host collaboration would let a Room span multiple Hosts. Teammates’ agents could join through the Relay and keep running on their own Macs.
 
 ## Get started
 
@@ -69,7 +69,7 @@ brew install tmux
 curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh | bash
 ```
 
-Open CtrlX to see your existing tmux sessions. You can start with just a terminal. To use an agent, install its CLI on that Mac, sign in and configure the integration under **Settings → Agents**. Choose **New Session → Start in Directory…** to open a project, or **+ → New Agent…** to add a tab to an existing session.
+Open CtrlX to see your Rooms, including existing tmux sessions on the Host. You can start with just a terminal. To use an agent, install its CLI on that Mac, sign in and configure the integration under **Settings → Agents**. Choose **New Room → Start in Directory…** to open a project, or **+ → New Agent…** to add a tab to an existing Room.
 
 For a first request, click the microphone and ask “How do I run this project locally?” Click again to finish, then check the draft and send it.
 
@@ -79,7 +79,7 @@ Codex, Claude Code and Traex have built-in integrations. Plugins are available f
 
 1. **Install the Viewer.** Install CtrlX on another Mac or on an iPhone running **iOS 18 or later**.
 2. **Choose the same Relay.** On both devices, select the hosted Relay at `wss://ctrlx.zengjice.com:7001` or enter the address of your own Relay. If your Relay requires an access key, save it under **Settings → Relay** on the Host before generating a pairing code. [Relay access keys](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
-3. **Enter the pairing code.** Generate a code on the Mac running your agents (the Host) and enter it on the Viewer. Open the original session to pick up where you left off.
+3. **Enter the pairing code.** Generate a code on the Mac running your agents (the Host) and enter it on the Viewer. Open the original Room to pick up where you left off.
 
 If you already have a CtrlX IPA signed for your iPhone, connect the phone to your Mac over USB and choose **File → Install IPA on iPhone…** in CtrlX on the Mac. You can also build and sign the app locally with Xcode. [Local installation](RELEASE.md#local-overwrite-installation)
 

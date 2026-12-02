@@ -3,6 +3,31 @@ import Testing
 @testable import CtrlxNetworking
 
 struct WorkspaceIdentityWireTests {
+    @Test
+    func renamedRoomModelsPreservePeerEncoding() throws {
+        let id = UUID()
+        let oldCatalog = Data("""
+        {"sessions":[{"id":"\(id)","name":"work","directory":"/project"}],"files":[],"browsers":[],"simulators":[]}
+        """.utf8)
+        let oldEdit = Data("""
+        {"editSessionTabLayout":{"_0":{"sessionID":"\(id)","edit":{"ungroup":{"_0":{"window":{"_0":"\(id)"}}}}}}}
+        """.utf8)
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        let catalog = try decoder.decode(IndependentResourceCatalog.self, from: oldCatalog)
+        #expect(catalog.rooms == [.init(id: id, name: "work", directory: "/project")])
+        let edit = try decoder.decode(CommandType.self, from: oldEdit)
+        #expect(edit == EditRoomTabLayout(sessionID: id, edit: .ungroup(.window(id))).commandType)
+        let encodedCatalog = try encoder.encode(catalog)
+        let encodedEdit = try encoder.encode(edit)
+        for (original, encoded) in [(oldCatalog, encodedCatalog), (oldEdit, encodedEdit)] {
+            let before = try #require(JSONSerialization.jsonObject(with: original) as? NSDictionary)
+            let after = try #require(JSONSerialization.jsonObject(with: encoded) as? NSDictionary)
+            #expect(after == before)
+        }
+    }
+
     @Test("Pane catalog confirmation is optional and survives pairing forwarding", arguments: [nil, false, true] as [Bool?])
     func paneCatalogCompatibility(confirmed: Bool?) throws {
         let message = SessionStateMessage(pairId: "", paneStates: [:], hasAuthoritativePaneSnapshot: confirmed).withPairId("paired")

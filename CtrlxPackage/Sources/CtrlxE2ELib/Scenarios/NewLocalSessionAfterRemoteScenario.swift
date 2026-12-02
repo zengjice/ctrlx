@@ -3,8 +3,8 @@ import Foundation
 /// E2E scenario: Creating a new local session must select it, even when a
 /// remote session was the last thing the user interacted with.
 ///
-/// Regression test for the bug where `createNewSession` set `selectedWindow`
-/// without clearing `selectedRemoteSession` / `selectedRemoteWindowId`.
+/// Regression test for the bug where `createNewRoom` set `selectedWindow`
+/// without clearing `selectedRemoteRoom` / `selectedRemoteWindowId`.
 /// Two reproductions:
 ///   1. While a remote session is selected, click "+" in the Local section
 ///      and create a new terminal — the new terminal must take selection
@@ -71,7 +71,7 @@ public enum NewLocalSessionAfterRemoteScenario {
         // The new local terminal session must now be selected: the new
         // "terminal" row appears AND the remote terminal's content is no
         // longer rendered in the detail pane (the original bug left the
-        // remote terminal visible because `selectedRemoteSession` was
+        // remote terminal visible because `selectedRemoteRoom` was
         // never cleared, so the detail-pane router kept routing to the
         // remote view).
         TestStep.macWaitForElement(titled: "terminal", timeout: 10, instance: 1)
@@ -85,8 +85,8 @@ public enum NewLocalSessionAfterRemoteScenario {
         // ── Phase 2: remote killed → new local terminal ────────────
         TestStep.log("Phase 2: re-select remote, kill it on the host, then create another local")
 
-        // Re-select the remote so `selectedRemoteSession` is set again
-        // (sessionButton's onSelect for the remote row clears
+        // Re-select the remote so `selectedRemoteRoom` is set again
+        // (roomButton's onSelect for the remote row clears
         // `selectedWindow`). This rebuilds the bug's precondition without
         // having to first close the Phase 1 local session.
         TestStep.macClickButton(titled: "remote-marker", instance: 1)
@@ -97,11 +97,11 @@ public enum NewLocalSessionAfterRemoteScenario {
         )
 
         // Kill the remote session on the host. The viewer's sidebar row
-        // disappears, but the viewer's `selectedRemoteSession` state still
+        // disappears, but the viewer's `selectedRemoteRoom` state still
         // points at the now-dead session — the second repro path described
         // in the bug report. With the remote gone, `selectedRemoteWindow`
         // computes to nil, so the detail-pane router falls through to its
-        // "Loading Session" placeholder (selectedRemoteSession non-nil,
+        // "Loading Session" placeholder (selectedRemoteRoom non-nil,
         // remoteWindow nil, viewer still connected — see MainView's
         // `detailContent` branches).
         TestStep.tmuxCommand(arguments: ["kill-session", "-t", "remote-marker"])
@@ -109,10 +109,10 @@ public enum NewLocalSessionAfterRemoteScenario {
         TestStep.macWaitForElement(titled: "Loading Session", timeout: 10, instance: 1)
         TestStep.macScreenshot(label: "viewer-loading-session-after-remote-kill", instance: 1)
 
-        // Create a new local terminal. With the fix: `selectedRemoteSession`
+        // Create a new local terminal. With the fix: `selectedRemoteRoom`
         // is cleared and the detail-pane router falls into its
         // `selectedWindow` branch, rendering the new local terminal.
-        // With the regression: stale `selectedRemoteSession` keeps the
+        // With the regression: stale `selectedRemoteRoom` keeps the
         // router on the "Loading Session" placeholder forever.
         // Uses CGEvent click at the right edge of the local section
         // header (see Phase 1 comment for why AXPress isn't viable here).

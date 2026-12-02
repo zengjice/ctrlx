@@ -92,7 +92,7 @@
                         ForEach(sections) { section in
                             if section.id == .sessionActions {
                                 Divider()
-                                Text("Session Actions").font(.subheadline.weight(.semibold))
+                                Text("Room Actions").font(.subheadline.weight(.semibold))
                             }
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumButtonWidth), spacing: 8)], spacing: 8) {
                                 ForEach(section.commands) { command in

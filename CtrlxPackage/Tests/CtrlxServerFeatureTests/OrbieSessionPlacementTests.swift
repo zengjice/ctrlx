@@ -731,7 +731,7 @@ struct OrbieSessionPlacementTests {
                 try await withDependencies {
                     $0.continuousClock = ContinuousClock()
                     $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
-                    $0[SessionDirectoryClient.self].resolve = { $0 }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
                 } operation: {
                     let coordinator = makeCoordinator(f, socket: socket)
                     coordinator.tmuxService.zdotDirOverride = f.root.path
@@ -962,12 +962,12 @@ struct OrbieSessionPlacementTests {
     }
 
     @Test(arguments: [false, true], [false, true])
-    func forkLaunchChecksItsSourceAcrossSessionBoundaries(newSession: Bool, replacedSource: Bool) async throws {
+    func forkLaunchChecksItsSourceAcrossSessionBoundaries(newRoom: Bool, replacedSource: Bool) async throws {
         try await withTmux { tmux, _, _ in
             let source = try await tmux.createSession(baseName: "project", width: 120, height: 40)
             let original = try await tmux.captureWorkspacePane(target: source.paneId)
             let destination: (info: PaneInfo, identity: WorkspacePaneIdentity)?
-            if newSession {
+            if newRoom {
                 destination = nil
             } else {
                 let created = try await tmux.createSession(baseName: "Orbie", width: 120, height: 40)

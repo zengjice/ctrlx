@@ -10,14 +10,14 @@ struct MenuCommandsModifier: ViewModifier {
     let onSelectTabAtIndex: @MainActor (Int) -> Void
     let onSelectPreviousTab: @MainActor () -> Void
     let onSelectNextTab: @MainActor () -> Void
-    let onSelectPreviousSession: @MainActor () -> Void
-    let onSelectNextSession: @MainActor () -> Void
-    let onNewLocalSession: @MainActor () -> Void
+    let onSelectPreviousRoom: @MainActor () -> Void
+    let onSelectNextRoom: @MainActor () -> Void
+    let onNewLocalRoom: @MainActor () -> Void
     let onNewTerminal: (@MainActor () -> Void)?
     let onFork: (@MainActor () -> Void)?
-    let onSwitchSession: (@MainActor () -> Void)?
+    let onSwitchRoom: (@MainActor () -> Void)?
     let onToggleVoiceInput: (@MainActor () -> Void)?
-    let allowsSessionNavigation: Bool
+    let allowsRoomNavigation: Bool
     var onNewAgentNote: (@MainActor () -> Void)? = nil
     var onShowAgentNotes: (@MainActor () -> Void)? = nil
 
@@ -30,12 +30,12 @@ struct MenuCommandsModifier: ViewModifier {
                 selectTabAtIndex: onSelectTabAtIndex,
                 selectPreviousTab: onSelectPreviousTab,
                 selectNextTab: onSelectNextTab,
-                selectPreviousSession: allowsSessionNavigation ? onSelectPreviousSession : nil,
-                selectNextSession: allowsSessionNavigation ? onSelectNextSession : nil,
-                newLocalSession: allowsSessionNavigation ? onNewLocalSession : nil,
+                selectPreviousRoom: allowsRoomNavigation ? onSelectPreviousRoom : nil,
+                selectNextRoom: allowsRoomNavigation ? onSelectNextRoom : nil,
+                newLocalRoom: allowsRoomNavigation ? onNewLocalRoom : nil,
                 newTerminal: onNewTerminal,
                 fork: onFork,
-                switchSession: onSwitchSession,
+                switchRoom: onSwitchRoom,
                 toggleVoiceInput: onToggleVoiceInput,
                 newAgentNote: onNewAgentNote,
                 showAgentNotes: onShowAgentNotes
@@ -59,20 +59,20 @@ struct SharedTerminalLayoutSyncModifier<Signal: Equatable>: ViewModifier {
 }
 
 /// One observer orders rename, catalog reconciliation and pruning for every scene.
-struct RemoteSessionStructureModifier: ViewModifier {
-    let structure: RemoteSessionStructure
+struct RemoteRoomStructureModifier: ViewModifier {
+    let structure: RemoteRoomStructure
     var browserCatalogs: [String: [RemoteBrowserTab]] = [:]
     var simulatorCatalogs: [String: [RemoteSimulatorTab]] = [:]
-    var selection: RemoteSessionSelection?
-    let onRename: (String, SessionRenameMapping) -> Void
+    var selection: RemoteRoomSelection?
+    let onRename: (String, RoomRenameMapping) -> Void
     let onSyncBrowserTabs: () -> Void
     let onPrune: () -> Void
 
     private struct Snapshot: Equatable {
-        let structure: RemoteSessionStructure
+        let structure: RemoteRoomStructure
         let browserCatalogs: [String: [RemoteBrowserTab]]
         let simulatorCatalogs: [String: [RemoteSimulatorTab]]
-        let selection: RemoteSessionSelection?
+        let selection: RemoteRoomSelection?
     }
 
     func body(content: Content) -> some View {
@@ -91,16 +91,16 @@ struct RemoteSessionStructureModifier: ViewModifier {
 /// Session changes and Host layouts must settle before consuming a notification
 /// target. Separate observers can otherwise restore the old tab after navigation.
 struct SharedTerminalLayoutObserversModifier: ViewModifier {
-    let session: SidebarSessionSelection?
+    let session: SidebarRoomSelection?
     let layout: SharedTerminalLayout?
     let pendingPaneSelectionID: UUID?
     var isPaneSelectionReady = true
-    let onLayoutChanged: (SidebarSessionSelection?) -> Void
-    let onSelectPane: (SidebarSessionSelection?, UUID) -> Void
+    let onLayoutChanged: (SidebarRoomSelection?) -> Void
+    let onSelectPane: (SidebarRoomSelection?, UUID) -> Void
     let onDisappear: () -> Void
 
     private struct Snapshot: Equatable {
-        let session: SidebarSessionSelection?
+        let session: SidebarRoomSelection?
         let layout: SharedTerminalLayout?
         let pendingPaneSelectionID: UUID?
         let isPaneSelectionReady: Bool
@@ -178,7 +178,7 @@ struct AlertsModifier: ViewModifier {
                 Alert(
                     title: Text(confirmation.title),
                     message: Text(confirmation.message),
-                    primaryButton: .destructive(Text(confirmation.closesLastWindow ? "Close Session" : "Close Anyway")) {
+                    primaryButton: .destructive(Text(confirmation.closesLastWindow ? "Close Room" : "Close Anyway")) {
                         onPerformClose(confirmation.target)
                     },
                     secondaryButton: .cancel()

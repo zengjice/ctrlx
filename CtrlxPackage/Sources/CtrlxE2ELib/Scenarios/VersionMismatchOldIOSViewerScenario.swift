@@ -87,7 +87,7 @@ public enum VersionMismatchOldIOSViewerScenario {
         //     sessions" (only rendered when isHostConnected is true); Mac
         //     Remote Access surfaces "Connected".
         TestStep.iosWaitForElementToDisappear(.identifier("host-version-mismatch-row"), timeout: 20)
-        TestStep.iosWaitForElement(.labelContains("No active sessions"), timeout: 20)
+        TestStep.iosWaitForElement(.labelContains("No active rooms"), timeout: 20)
         TestStep.macWaitForElementToDisappear(titled: "running version 0.1", timeout: 20)
         TestStep.macWaitForElement(titled: "Viewer connected", timeout: 20)
         TestStep.iosScreenshot(label: "ios-after-upgrade")

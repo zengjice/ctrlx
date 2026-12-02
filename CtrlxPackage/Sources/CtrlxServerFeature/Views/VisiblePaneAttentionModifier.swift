@@ -36,7 +36,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
             .onChange(of: target) { markHandledIfActive() }
             .onChange(of: target.state(
                 windowManager: coordinator.windowManager,
-                remoteStore: coordinator.remoteSessionStore
+                remoteStore: coordinator.remoteRoomStore
             )) { markHandledIfActive() }
             .onChange(of: canAcknowledge) { markHandledIfActive() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -50,7 +50,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
                 isVisible: isVisible,
                 isAppActive: NSApp.isActive,
                 windowManager: coordinator.windowManager,
-                remoteStore: coordinator.remoteSessionStore
+                remoteStore: coordinator.remoteRoomStore
             ) else { return }
 
         // The acknowledgement has been accepted. Its synchronization must

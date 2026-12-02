@@ -14,7 +14,7 @@
         var body: some View {
             VStack(spacing: 0) {
                 HStack {
-                    if let sessionID = state.resourceSession?.id, let actions = resourceActions {
+                    if let sessionID = state.resourceRoom?.id, let actions = resourceActions {
                         ResourceAgentMenu(kind: .simulator, tabID: state.id, sessionID: sessionID, grant: state.grant, request: actions.request)
                     }
                     Label(state.handle.name, symbol: .iphone)

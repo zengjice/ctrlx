@@ -25,7 +25,7 @@ public enum MultiPluginPresentationsScenario {
         // 2. Open the project picker — both plugins' projects coexist. Every row
         //    carries its agent's short_name badge (issue #691): the Codex project
         //    a "codex" badge, Claude projects a "claude" badge.
-        TestStep.iosTap(.label("New Session"))
+        TestStep.iosTap(.label("New Room"))
         TestStep.iosWaitForElement(.labelContains("AaaOpenAIApp"), timeout: 15)
         TestStep.iosWaitForElement(.labelContains("AlphaProject"), timeout: 5)
         TestStep.iosWaitForElement(.labelContains("codex"), timeout: 5)

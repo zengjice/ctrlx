@@ -12,7 +12,7 @@ public enum ProjectSearchIOSScenario {
 
         // ── Open project picker sheet ────────────────────────────
         TestStep.log("Opening project picker sheet")
-        TestStep.iosTap(.label("New Session"))
+        TestStep.iosTap(.label("New Room"))
 
         // ── Verify mock projects appear ──────────────────────────
         // Projects are sorted alphabetically when `lastUsed` is nil, so

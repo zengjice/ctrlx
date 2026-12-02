@@ -27,7 +27,7 @@
             try files.createSymbolicLink(at: root.appendingPathComponent("file-link"), withDestinationURL: root.appendingPathComponent("file"))
             try files.createSymbolicLink(at: root.appendingPathComponent("broken-link"), withDestinationURL: root.appendingPathComponent("missing"))
             try files.createSymbolicLink(atPath: root.appendingPathComponent("loop-link").path, withDestinationPath: "loop-link")
-            let resolver = SessionDirectoryResolver()
+            let resolver = RoomDirectoryResolver()
             let result = try await resolver.list(.init(path: root.path + "/"))
             #expect(result.isExactDirectory)
             #expect(result.directory == root.path)
@@ -50,19 +50,19 @@
         @Test("Known directories and mounted-directory entries never require child metadata")
         func entryTypesAvoidMetadata() {
             // Invalid descriptor: any accidental fstatat cannot return a directory.
-            #expect(SessionDirectoryResolver.isDirectoryEntry(type: UInt8(DT_DIR), name: "offline-mount", descriptor: -1))
+            #expect(RoomDirectoryResolver.isDirectoryEntry(type: UInt8(DT_DIR), name: "offline-mount", descriptor: -1))
             for type in [DT_REG, DT_FIFO, DT_SOCK, DT_BLK, DT_CHR] {
-                #expect(!SessionDirectoryResolver.isDirectoryEntry(type: UInt8(type), name: "not-a-directory", descriptor: -1))
+                #expect(!RoomDirectoryResolver.isDirectoryEntry(type: UInt8(type), name: "not-a-directory", descriptor: -1))
             }
-            #expect(!SessionDirectoryResolver.isDirectoryEntry(type: UInt8(DT_UNKNOWN), name: "missing", descriptor: -1))
-            #expect(!SessionDirectoryResolver.isDirectoryEntry(type: UInt8(DT_LNK), name: "missing", descriptor: -1))
+            #expect(!RoomDirectoryResolver.isDirectoryEntry(type: UInt8(DT_UNKNOWN), name: "missing", descriptor: -1))
+            #expect(!RoomDirectoryResolver.isDirectoryEntry(type: UInt8(DT_LNK), name: "missing", descriptor: -1))
         }
 
         @Test("Explicit read-only Home probe", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_VERIFY_HOME_DIRECTORY"] == "1"))
         func liveHomeProbe() async throws {
             let clock = ContinuousClock()
             let start = clock.now
-            let result = try await SessionDirectoryResolver().list(.init(path: "~/"))
+            let result = try await RoomDirectoryResolver().list(.init(path: "~/"))
             let elapsed = start.duration(to: clock.now)
             #expect(result.isExactDirectory)
             #expect(result.directory == FileManager.default.homeDirectoryForCurrentUser.path)
@@ -78,14 +78,14 @@
             try files.createDirectory(at: root.appendingPathComponent("folder"), withIntermediateDirectories: true)
             try Data().write(to: root.appendingPathComponent("file"))
             try files.createSymbolicLink(atPath: root.appendingPathComponent("relative-link").path, withDestinationPath: "folder")
-            let result = try await SessionDirectoryResolver().list(.init(path: root.path))
+            let result = try await RoomDirectoryResolver().list(.init(path: root.path))
             #expect(Set(result.entries.map(\.name)) == ["folder", "relative-link"])
 
             let handle = try #require(opendir(root.path))
             defer { closedir(handle) }
-            #expect(SessionDirectoryResolver.isDirectoryEntry(type: UInt8(DT_UNKNOWN), name: "folder", descriptor: dirfd(handle)))
-            #expect(!SessionDirectoryResolver.isDirectoryEntry(type: UInt8(DT_UNKNOWN), name: "file", descriptor: dirfd(handle)))
-            #expect(SessionDirectoryResolver.isDirectoryEntry(type: UInt8(DT_LNK), name: "relative-link", descriptor: dirfd(handle)))
+            #expect(RoomDirectoryResolver.isDirectoryEntry(type: UInt8(DT_UNKNOWN), name: "folder", descriptor: dirfd(handle)))
+            #expect(!RoomDirectoryResolver.isDirectoryEntry(type: UInt8(DT_UNKNOWN), name: "file", descriptor: dirfd(handle)))
+            #expect(RoomDirectoryResolver.isDirectoryEntry(type: UInt8(DT_LNK), name: "relative-link", descriptor: dirfd(handle)))
         }
 
         @Test("Partial paths complete case-insensitively, while exact paths browse children")
@@ -94,7 +94,7 @@
             let root = try fixture()
             defer { try? files.removeItem(at: root) }
             try files.createDirectory(at: root.appendingPathComponent("Projects/child"), withIntermediateDirectories: true)
-            let resolver = SessionDirectoryResolver()
+            let resolver = RoomDirectoryResolver()
             let partial = try await resolver.list(.init(path: root.path + "/pro"))
             #expect(!partial.isExactDirectory)
             #expect(partial.parentDirectory == root.path)
@@ -113,17 +113,17 @@
             let files = FileManager.default
             let root = try fixture()
             defer { try? files.removeItem(at: root) }
-            for index in 0...SessionDirectoryResolver.maximumResults {
+            for index in 0...RoomDirectoryResolver.maximumResults {
                 try files.createDirectory(at: root.appendingPathComponent("repo-\(index)"), withIntermediateDirectories: true)
             }
-            let resolver = SessionDirectoryResolver()
+            let resolver = RoomDirectoryResolver()
             // Check expansion without enumerating user-owned mounts in Home.
             let home = try await resolver.resolve("~/")
             #expect(home == files.homeDirectoryForCurrentUser.standardizedFileURL.path)
             #expect(try await resolver.list(.init(path: "/")).parentDirectory == nil)
             let limited = try await resolver.list(.init(path: root.path))
             #expect(limited.isTruncated)
-            #expect(limited.entries.count == SessionDirectoryResolver.maximumResults)
+            #expect(limited.entries.count == RoomDirectoryResolver.maximumResults)
             let filtered = try await resolver.list(.init(path: root.path + "/repo-20x"))
             #expect(filtered.entries.isEmpty)
             #expect(!filtered.isTruncated)
@@ -135,9 +135,9 @@
             defer { try? FileManager.default.removeItem(at: root) }
             let file = root.appendingPathComponent("file")
             try Data().write(to: file)
-            let resolver = SessionDirectoryResolver()
+            let resolver = RoomDirectoryResolver()
             for path in ["", "relative", "~other/repo", "/x\ny", "/" + String(repeating: "x", count: 4096), root.path + "/missing/child", root.path + "/missing/", file.path] {
-                await #expect(throws: SessionDirectoryResolver.DirectoryError.self) {
+                await #expect(throws: RoomDirectoryResolver.DirectoryError.self) {
                     try await resolver.list(.init(path: path))
                 }
             }
@@ -157,11 +157,11 @@
                     withIntermediateDirectories: true
                 )
             }
-            let result = try await SessionDirectoryResolver().list(.init(path: parent.path))
+            let result = try await RoomDirectoryResolver().list(.init(path: parent.path))
             #expect(result.isTruncated)
             #expect(!result.entries.isEmpty)
             #expect(result.entries.count < 200)
-            #expect(try JSONEncoder().encode(result.entries).count <= SessionDirectoryResolver.maximumEntryBytes + 2)
+            #expect(try JSONEncoder().encode(result.entries).count <= RoomDirectoryResolver.maximumEntryBytes + 2)
             #expect(try JSONEncoder().encode(result).count * 2 < RelayPayloadLimits.maxWebSocketFrameBytes)
         }
 
@@ -173,32 +173,32 @@
                 try? FileManager.default.removeItem(at: root)
             }
             try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
-            await #expect(throws: SessionDirectoryResolver.DirectoryError.self) {
-                try await SessionDirectoryResolver().list(.init(path: root.path))
+            await #expect(throws: RoomDirectoryResolver.DirectoryError.self) {
+                try await RoomDirectoryResolver().list(.init(path: root.path))
             }
         }
 
         @Test("Read-only command handler preserves correlation and propagates listing errors")
         func handler() async {
-            let spec = ListSessionDirectories(path: "~/Pro")
+            let spec = ListRoomDirectories(path: "~/Pro")
             let command = CommandMessage(paneId: "", command: spec.commandType)
-            let listing = SessionDirectoryListing(directory: "/Host", parentDirectory: "/Host", isExactDirectory: false, entries: [])
+            let listing = RoomDirectoryListing(directory: "/Host", parentDirectory: "/Host", isExactDirectory: false, entries: [])
             await withDependencies {
-                $0[SessionDirectoryClient.self].list = { request in
+                $0[RoomDirectoryClient.self].list = { request in
                     #expect(request == spec)
                     return listing
                 }
             } operation: {
-                let response = await SessionDirectoryResolver.respond(to: command, request: spec)
+                let response = await RoomDirectoryResolver.respond(to: command, request: spec)
                 #expect(response.commandId == command.id)
                 #expect(response.success)
                 #expect(response.directoryListing == listing)
                 #expect(response.paneId == nil)
             }
             await withDependencies {
-                $0[SessionDirectoryClient.self].list = { _ in throw SessionDirectoryResolver.DirectoryError.inaccessible("/Host") }
+                $0[RoomDirectoryClient.self].list = { _ in throw RoomDirectoryResolver.DirectoryError.inaccessible("/Host") }
             } operation: {
-                let response = await SessionDirectoryResolver.respond(to: command, request: spec)
+                let response = await RoomDirectoryResolver.respond(to: command, request: spec)
                 #expect(!response.success)
                 #expect(response.commandId == command.id)
                 #expect(response.error?.contains("not accessible") == true)

@@ -49,7 +49,7 @@
             try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         }
 
-        func install(_ launch: SessionLaunchPreparation.AgentLaunch, pane: String = Self.pane) throws {
+        func install(_ launch: RoomLaunchPreparation.AgentLaunch, pane: String = Self.pane) throws {
             guard let payload = launch.payload else { return }
             try Data(payload.utf8).write(to: values.appendingPathComponent(pane))
         }

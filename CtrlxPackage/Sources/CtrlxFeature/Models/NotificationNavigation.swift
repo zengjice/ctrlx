@@ -20,13 +20,13 @@ enum NotificationNavigation {
         var message: String {
             switch self {
             case .missingIdentity:
-                "The tab location could not be verified. Open it from the Host's session list."
+                "The tab location could not be verified. Open it from the Host's room list."
             case .hostNotConnected:
                 "Could not connect to the Host. Connect to it and try again."
             case .directoryNotReady:
-                "The Host's session list is still syncing. Wait for it to load and try again."
+                "The Host's room list is still syncing. Wait for it to load and try again."
             case .targetUnavailable:
-                "This tab is no longer available on the Host. Choose another tab from its session list."
+                "This tab is no longer available on the Host. Choose another tab from its room list."
             }
         }
     }
@@ -38,7 +38,7 @@ enum NotificationNavigation {
         agentID: AgentID?, hostID: String,
         snapshot: () -> Snapshot,
         requestSnapshot: () async -> Bool
-    ) async throws -> Result<SessionNavigation, Issue> {
+    ) async throws -> Result<RoomNavigation, Issue> {
         try Task.checkCancellation()
         guard let agentID else { return .failure(.missingIdentity) }
         @Dependency(\.continuousClock) var continuousClock
@@ -58,7 +58,7 @@ enum NotificationNavigation {
             }
             let refreshed = snapshot()
             if requested, refreshed.isConnected, let id = refreshed.id, id != previousSnapshotID, let catalog = refreshed.catalog {
-                if let destination = SessionNavigation.notification(agentID: agentID, hostID: hostID, catalog: catalog) {
+                if let destination = RoomNavigation.notification(agentID: agentID, hostID: hostID, catalog: catalog) {
                     return .success(destination)
                 }
                 return .failure(.targetUnavailable)

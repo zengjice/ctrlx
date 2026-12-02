@@ -55,7 +55,7 @@
         var body: some View {
             NavigationStack {
                 VStack(spacing: 12) {
-                    Text("Extensions run on \(client.connectedHostName ?? "the Host Mac") and apply to its CtrlX browser across all sessions.")
+                    Text("Extensions run on \(client.connectedHostName ?? "the Host Mac") and apply to its CtrlX browser across all rooms.")
                         .font(.caption).foregroundStyle(.secondary).padding(.horizontal)
                     if session.controlID == nil {
                         ContentUnavailableView(

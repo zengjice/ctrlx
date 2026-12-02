@@ -41,6 +41,9 @@ argument-aware Agent commands, Agent-side CtrlX plugin update/reinstall UX, and
 file-browser playback cache cleanup. Implemented behavior and deferred acceptance
 are tracked separately; release contents are recorded in [MODIFICATIONS.md](../MODIFICATIONS.md).
 
+The [Room naming migration](room-migration-design.md) covers the product
+terminology and compatibility for existing CtrlX workspaces, data and peers.
+
 The [single-pane terminal-tab proposal](single-pane-terminal-tabs-design.md)
 records the deferred option of one pane per Agent/Terminal tab while retaining
 Mac workbench splits and detached windows. It is not implemented or scheduled;

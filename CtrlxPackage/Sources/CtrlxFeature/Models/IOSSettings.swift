@@ -71,7 +71,7 @@
             case showTerminalKeyboardOnEntry
             case confirmImageUploads
             case agentQuickInputEnabled
-            case newSessionName
+            case newRoomName = "newSessionName"
             case newSessionAutoFit
             case newSessionWidth
             case newSessionHeight
@@ -167,8 +167,8 @@
         public let voiceCorrection = VoiceCorrectionSettings()
 
         /// Base name for new tmux sessions created from iOS
-        public var newSessionName = NewSessionName.defaultValue {
-            didSet { preferences.setString(newSessionName, Keys.newSessionName) }
+        public var newRoomName = NewRoomName.defaultValue {
+            didSet { preferences.setString(newRoomName, Keys.newRoomName) }
         }
 
         /// Fit newly created sessions once after their terminal viewport is measured.
@@ -242,11 +242,11 @@
             self.confirmImageUploads = preferences.optionalBool(Keys.confirmImageUploads) ?? false
             self.agentQuickInputEnabled = preferences.optionalBool(Keys.agentQuickInputEnabled) ?? false
             // New session settings
-            self.newSessionName = NewSessionName.load(from: preferences, forKey: Keys.newSessionName.rawValue)
+            self.newRoomName = NewRoomName.load(from: preferences, forKey: Keys.newRoomName.rawValue)
             self.newSessionWidth = preferences.optionalInt(Keys.newSessionWidth) ?? 120
             self.newSessionHeight = preferences.optionalInt(Keys.newSessionHeight) ?? 40
             let savedAutoFit = preferences.optionalBool(Keys.newSessionAutoFit)
-            self.newSessionAutoFit = NewSessionSizing.automaticFit(
+            self.newSessionAutoFit = NewRoomSizing.automaticFit(
                 savedPreference: savedAutoFit, width: newSessionWidth, height: newSessionHeight
             )
             if savedAutoFit == nil {
@@ -305,7 +305,7 @@
             else {
                 return [:]
             }
-            return decoded.mapValues(RemoteSessionOrder.normalized)
+            return decoded.mapValues(RemoteRoomOrder.normalized)
         }
 
         private func saveRemoteSessionOrder() {
@@ -377,7 +377,7 @@
         }
 
         public func setRemoteSessionOrder(_ sessionNames: [String], for hostId: String) {
-            let normalized = RemoteSessionOrder.normalized(sessionNames)
+            let normalized = RemoteRoomOrder.normalized(sessionNames)
             if normalized.isEmpty {
                 remoteSessionOrderByHost.removeValue(forKey: hostId)
             } else {
@@ -385,10 +385,10 @@
             }
         }
 
-        public func replaceRemoteSessionName(_ oldName: String, with newName: String, for hostId: String) {
+        public func replaceRemoteRoomName(_ oldName: String, with newName: String, for hostId: String) {
             guard let current = remoteSessionOrderByHost[hostId] else { return }
             setRemoteSessionOrder(
-                RemoteSessionOrder.replacing(oldName, with: newName, in: current),
+                RemoteRoomOrder.replacing(oldName, with: newName, in: current),
                 for: hostId
             )
         }

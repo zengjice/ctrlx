@@ -67,10 +67,10 @@ struct RemoteBrowserRenameTests {
 
     @MainActor @Observable
     final class ProbeState {
-        let store = SessionStore()
+        let store = RoomStore()
         let tabs: WorkbenchTabStore
         let workspace: DetachedTerminalWorkspace?
-        let originalTabs: SessionFileTabsState
+        let originalTabs: RoomFileTabsState
         let leftID = UUID()
         let rightID = UUID()
         var sessionName = "old"
@@ -113,14 +113,14 @@ struct RemoteBrowserRenameTests {
             }
         }
 
-        func rename(host: String, mapping: SessionRenameMapping) {
+        func rename(host: String, mapping: RoomRenameMapping) {
             workspace?.renameSession(hostID: host, from: mapping.oldName, to: mapping.newName, windowIDs: mapping.windowIDs)
             tabs.renameSession(hostID: host, from: mapping.oldName, to: mapping.newName, windowIDs: mapping.windowIDs)
             sessionName = mapping.newName
         }
 
         func sync(host: String, session: String) {
-            guard RemoteSessionStructure(panes: store.paneStates).canSyncBrowserCatalog(catalog, hostID: host, sessionName: session) else {
+            guard RemoteRoomStructure(panes: store.paneStates).canSyncBrowserCatalog(catalog, hostID: host, sessionName: session) else {
                 deferredSyncs += 1
                 return
             }
@@ -163,7 +163,7 @@ struct RemoteBrowserRenameTests {
                 }
             }
             .id(session)
-            .modifier(RemoteSessionStructureModifier(
+            .modifier(RemoteRoomStructureModifier(
                 structure: .init(panes: state.store.paneStates),
                 browserCatalogs: ["host": state.catalog],
                 selection: .init(hostId: "host", hostName: "Host", sessionName: session),

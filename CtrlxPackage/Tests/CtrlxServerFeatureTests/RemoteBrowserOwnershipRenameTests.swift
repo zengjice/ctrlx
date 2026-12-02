@@ -11,7 +11,7 @@ struct RemoteBrowserOwnershipRenameTests {
     func movedBrowserKeepsItsOwnerAcrossSceneRenameOrder(sourceFirst: Bool, onRight: Bool) async throws {
         _ = NSApplication.shared
         let manager = DetachedTerminalWindows()
-        let store = SessionStore()
+        let store = RoomStore()
         let sourceTarget = try #require(DetachedTerminalTarget(hostID: "host", windowID: "@0"))
         let destinationTarget = try #require(DetachedTerminalTarget(hostID: "host", windowID: "@1"))
         let source = try #require(manager.detach(
@@ -58,7 +58,7 @@ struct RemoteBrowserOwnershipRenameTests {
         // The other scene's private selection still refers to the old session.
         for index in sourceFirst ? [0, 1] : [1, 0] {
             let state = states[index]
-            state.structure = RemoteSessionStructure(panes: store.paneStates)
+            state.structure = RemoteRoomStructure(panes: store.paneStates)
             state.catalog = [page(id: id, session: "new")]
             try await wait(windows) { state.sessionName == "new" && state.newSessionSyncs > 0 }
             #expect(manager.browserOwner(hostID: "host", session: "new", id: id, windowID: "@0") == destination.id)
@@ -117,29 +117,29 @@ struct RemoteBrowserOwnershipRenameTests {
     @MainActor @Observable
     final class ProbeState {
         let manager: DetachedTerminalWindows
-        let store: SessionStore
+        let store: RoomStore
         let workspace: DetachedTerminalWorkspace
-        var structure: RemoteSessionStructure
+        var structure: RemoteRoomStructure
         var catalog: [RemoteBrowserTab]
         var sessionName = "old"
         @ObservationIgnored var syncs = 0
         @ObservationIgnored var newSessionSyncs = 0
 
-        init(manager: DetachedTerminalWindows, store: SessionStore, workspace: DetachedTerminalWorkspace, catalog: [RemoteBrowserTab]) {
+        init(manager: DetachedTerminalWindows, store: RoomStore, workspace: DetachedTerminalWorkspace, catalog: [RemoteBrowserTab]) {
             self.manager = manager
             self.store = store
             self.workspace = workspace
-            self.structure = RemoteSessionStructure(panes: store.paneStates)
+            self.structure = RemoteRoomStructure(panes: store.paneStates)
             self.catalog = catalog
         }
 
-        func rename(host: String, mapping: SessionRenameMapping) {
+        func rename(host: String, mapping: RoomRenameMapping) {
             manager.renameSession(hostID: host, from: mapping.oldName, to: mapping.newName, windowIDs: mapping.windowIDs)
             sessionName = mapping.newName
         }
 
         func sync() {
-            guard RemoteSessionStructure(panes: store.paneStates).canSyncBrowserCatalog(catalog, hostID: "host", sessionName: sessionName) else { return }
+            guard RemoteRoomStructure(panes: store.paneStates).canSyncBrowserCatalog(catalog, hostID: "host", sessionName: sessionName) else { return }
             let values = catalog.filter {
                 $0.sessionName == sessionName && manager.browserOwner(hostID: "host", session: sessionName, id: $0.id, windowID: $0.windowID) == workspace.id
             }
@@ -156,7 +156,7 @@ struct RemoteBrowserOwnershipRenameTests {
 
         var body: some View {
             Text(state.sessionName)
-                .modifier(RemoteSessionStructureModifier(
+                .modifier(RemoteRoomStructureModifier(
                     structure: state.structure,
                     browserCatalogs: ["host": state.catalog],
                     selection: .init(hostId: "host", hostName: "Host", sessionName: state.sessionName),

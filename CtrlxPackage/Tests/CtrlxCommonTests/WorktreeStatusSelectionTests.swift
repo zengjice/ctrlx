@@ -101,7 +101,7 @@ struct WorktreeStatusSelectionTests {
 
     @Test("Identical paths on different Hosts stay isolated; downgrade and disconnect clear metadata")
     func hostIsolation() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "a", paneStates: [:], worktreeRepositories: [repository]))
         let other = RepositoryWorktreeStatus(id: repository.id, worktrees: [.init(path: "/repo/ux", branch: "ux", pendingCommitCount: 0)])
         store.handleStateUpdate(.init(pairId: "b", paneStates: [:], worktreeRepositories: [other]))
@@ -110,7 +110,7 @@ struct WorktreeStatusSelectionTests {
         store.handleStateUpdate(.init(pairId: "a", paneStates: [:]))
         #expect(store.worktreeRepositoriesByHost["a"] == nil)
         #expect(store.worktreeRepositoriesByHost["b"] == [other])
-        store.clearSessions(for: "b")
+        store.clearRooms(for: "b")
         #expect(store.worktreeRepositoriesByHost.isEmpty)
     }
 }

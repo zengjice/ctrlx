@@ -564,7 +564,7 @@ final public class AppSettings {
         if
             let data = preferences.data(Keys.remoteSessionOrderByHost),
             let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
-            self.remoteSessionOrderByHost = decoded.mapValues(RemoteSessionOrder.normalized)
+            self.remoteSessionOrderByHost = decoded.mapValues(RemoteRoomOrder.normalized)
         }
 
         // Generate device ID if not already set
@@ -597,7 +597,7 @@ final public class AppSettings {
         self.sidebarSortMode = SidebarSortMode(
             rawValue: preferences.string(Keys.sidebarSortMode) ?? ""
         ) ?? .statusPriority
-        self.localSessionOrder = RemoteSessionOrder.normalized(Self.loadCodable(from: preferences, key: .localSessionOrder))
+        self.localSessionOrder = RemoteRoomOrder.normalized(Self.loadCodable(from: preferences, key: .localSessionOrder))
 
         // External Editors
         self.editors = Self.loadCodable(from: preferences, key: Keys.editors)
@@ -966,12 +966,12 @@ final public class AppSettings {
     }
 
     public func setLocalSessionOrder(_ sessionNames: [String]) {
-        let normalized = RemoteSessionOrder.normalized(sessionNames)
+        let normalized = RemoteRoomOrder.normalized(sessionNames)
         guard normalized != localSessionOrder else { return }
         localSessionOrder = normalized
     }
 
-    func reconcileLocalSessionOrder(previousPaneStates: [String: PaneState], panes: [PaneInfo]) {
+    func reconcileLocalRoomOrder(previousPaneStates: [String: PaneState], panes: [PaneInfo]) {
         guard !localSessionOrder.isEmpty else { return }
         let oldPaneIDs = Dictionary(grouping: previousPaneStates.values.filter { !$0.sessionName.isEmpty }, by: \.sessionName)
             .mapValues { Set($0.map(\.paneId)) }
@@ -980,16 +980,16 @@ final public class AppSettings {
         let newPaneIDs = Dictionary(grouping: panes, by: \.sessionName)
             .mapValues { Set($0.map(\.paneId)) }
         var order = localSessionOrder
-        for rename in SessionRenameMapping.detectNames(from: oldPaneIDs, to: newPaneIDs) {
-            order = RemoteSessionOrder.replacing(rename.oldName, with: rename.newName, in: order)
+        for rename in RoomRenameMapping.detectNames(from: oldPaneIDs, to: newPaneIDs) {
+            order = RemoteRoomOrder.replacing(rename.oldName, with: rename.newName, in: order)
         }
-        setLocalSessionOrder(RemoteSessionOrder.applying(order, to: Set(newPaneIDs.keys).union(pendingRecoverySessionNames).sorted(), sessionName: { $0 }))
+        setLocalSessionOrder(RemoteRoomOrder.applying(order, to: Set(newPaneIDs.keys).union(pendingRecoverySessionNames).sorted(), sessionName: { $0 }))
     }
 
     @ObservationIgnored var pendingRecoverySessionNames: Set<String> = []
 
     public func setRemoteSessionOrder(_ sessionNames: [String], for hostId: String) {
-        let normalized = RemoteSessionOrder.normalized(sessionNames)
+        let normalized = RemoteRoomOrder.normalized(sessionNames)
         guard normalized != remoteSessionOrder(for: hostId) else { return }
         if normalized.isEmpty {
             remoteSessionOrderByHost.removeValue(forKey: hostId)
@@ -998,10 +998,10 @@ final public class AppSettings {
         }
     }
 
-    public func replaceRemoteSessionName(_ oldName: String, with newName: String, for hostId: String) {
+    public func replaceRemoteRoomName(_ oldName: String, with newName: String, for hostId: String) {
         guard let current = remoteSessionOrderByHost[hostId] else { return }
         setRemoteSessionOrder(
-            RemoteSessionOrder.replacing(oldName, with: newName, in: current),
+            RemoteRoomOrder.replacing(oldName, with: newName, in: current),
             for: hostId
         )
     }

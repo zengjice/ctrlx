@@ -148,7 +148,7 @@
 
         var body: some View {
             NavigationStack(path: $fixture.path) {
-                Text("Sessions")
+                Text("Rooms")
                     .navigationDestination(for: String.self) { _ in
                         Color.black
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
@@ -165,7 +165,7 @@
                             .safeAreaInset(edge: .bottom, spacing: 0) {
                                 Text("Keyboard row").frame(height: 36)
                             }
-                            .navigationTitle("Session")
+                            .navigationTitle("Room")
                     }
             }
         }

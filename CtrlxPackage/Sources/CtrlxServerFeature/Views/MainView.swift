@@ -46,7 +46,7 @@ public struct MainView: View {
 
     private func terminalSession(_ target: DetachedTerminalTarget) -> String? {
         if let host = target.hostID {
-            return coordinator.remoteSessionStore?.windows(for: host).first { $0.stableId == target.windowID }?.sessionName
+            return coordinator.remoteRoomStore?.windows(for: host).first { $0.stableId == target.windowID }?.sessionName
         }
         return tmuxService.windows.first { $0.stableId == target.windowID }?.sessionName
     }
@@ -74,15 +74,15 @@ public struct MainView: View {
         let tabs = tabStore.tabs(hostID: workspace.hostID, session: session)
         if let host = workspace.hostID {
             selectedWindow = nil
-            selectedRemoteSession = RemoteSessionSelection(
+            selectedRemoteRoom = RemoteRoomSelection(
                 hostId: host,
                 hostName: settings.pairedHosts.first { $0.id == host }?.displayName ?? host,
                 sessionName: session
             )
-            selectedRemoteWindowId = coordinator.remoteSessionStore?.windows(for: host).first { $0.stableId == target?.windowID }?.id
+            selectedRemoteWindowId = coordinator.remoteRoomStore?.windows(for: host).first { $0.stableId == target?.windowID }?.id
         } else {
-            selectedRemoteSession = nil
-            selectedLocalSessionName = session
+            selectedRemoteRoom = nil
+            selectedLocalRoomName = session
             selectedWindow = tmuxService.windows.first { $0.stableId == target?.windowID }
         }
         if tabs.rightSide.contains(workspace.selection) {
@@ -103,11 +103,11 @@ public struct MainView: View {
 
     private func recordWorkspacePresentation() {
         guard coordinator.workspaceRecoveryReady, tabStore.restoredSelection == nil else { return }
-        if let remote = selectedRemoteSession {
-            if coordinator.remoteSessionStore?.hasReceivedState(for: remote.hostId) == true {
+        if let remote = selectedRemoteRoom {
+            if coordinator.remoteRoomStore?.hasReceivedState(for: remote.hostId) == true {
                 tabStore.recoverySelection = .init(hostID: remote.hostId, sessionName: remote.sessionName, windowID: selectedRemoteWindow?.stableId)
             }
-        } else if let name = currentLocalSession()?.sessionName {
+        } else if let name = currentLocalRoom()?.sessionName {
             tabStore.recoverySelection = .init(hostID: nil, sessionName: name, windowID: selectedWindow?.stableId)
         }
         for (name, browser) in fileBrowserStates {
@@ -122,8 +122,8 @@ public struct MainView: View {
         tabStore.pendingPaneSelection = nil
         guard
             coordinator.workspaceRecoveryReady, coordinator.workspaceRecovery?.phase != .restoring,
-            let session = selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName else { return }
-        tabStore.userDidSelectTab(hostID: selectedRemoteSession?.hostId, session: session, onRight: onRight)
+            let session = selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName else { return }
+        tabStore.userDidSelectTab(hostID: selectedRemoteRoom?.hostId, session: session, onRight: onRight)
     }
 
     private func applyRecoveredWorkspacePresentation() {
@@ -132,16 +132,16 @@ public struct MainView: View {
             let selection = tabStore.restoredSelection else { return }
         if let hostID = selection.hostID {
             selectedWindow = nil
-            selectedRemoteSession = .init(hostId: hostID, hostName: settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID, sessionName: selection.sessionName)
-            selectedRemoteWindowId = remoteSessionWindows(hostId: hostID, sessionName: selection.sessionName).first { $0.stableId == selection.windowID }?.id
+            selectedRemoteRoom = .init(hostId: hostID, hostName: settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID, sessionName: selection.sessionName)
+            selectedRemoteWindowId = remoteRoomWindows(hostId: hostID, sessionName: selection.sessionName).first { $0.stableId == selection.windowID }?.id
             tabStore.recoverySelection = selection
             tabStore.restoredSelection = nil
             return
         }
         guard
             tmuxService.sessions.contains(where: { $0.sessionName == selection.sessionName }) else { return }
-        selectedRemoteSession = nil
-        selectedLocalSessionName = selection.sessionName
+        selectedRemoteRoom = nil
+        selectedLocalRoomName = selection.sessionName
         selectedWindow = tmuxService.windows.first { $0.sessionName == selection.sessionName && $0.stableId == selection.windowID }
         for (name, saved) in tabStore.recoveryFileTrees {
             if fileBrowserStates[name] == nil {
@@ -158,14 +158,14 @@ public struct MainView: View {
     }
 
     private func repairWorkspaceSelection() {
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             reconcileRemoteRightPaneSelection(
                 hostId: remote.hostId,
                 sessionName: remote.sessionName,
-                sessionWindows: selectedRemoteSessionWindows
+                sessionWindows: selectedRemoteRoomWindows
             )
             selectedRemoteWindowId = selectedRemoteWindow?.id
-        } else if let session = currentLocalSession() {
+        } else if let session = currentLocalRoom() {
             reconcileRightPaneSelection(sessionName: session.sessionName)
         }
     }
@@ -174,7 +174,7 @@ public struct MainView: View {
         if let hostID {
             reconcileRemoteRightPaneSelection(
                 hostId: hostID, sessionName: sessionName,
-                sessionWindows: remoteSessionWindows(hostId: hostID, sessionName: sessionName),
+                sessionWindows: remoteRoomWindows(hostId: hostID, sessionName: sessionName),
                 userInitiated: true, recordRightSelection: wasSelectedRight
             )
         } else {
@@ -183,10 +183,10 @@ public struct MainView: View {
     }
 
     private func repairLocalLeftSelection(sessionName: String, followsActive: Bool = false) {
-        selectedLocalSessionName = sessionName
+        selectedLocalRoomName = sessionName
         detachedWorkspace?.sessionName = sessionName
         let windows = tmuxService.windows.filter { $0.sessionName == sessionName }
-        let tabs = sessionFileTabsStates[sessionName]
+        let tabs = roomFileTabsStates[sessionName]
         let id = WorkspaceTerminalSelection.leftWindowID(
             current: selectedWindow?.stableId, orderedIDs: windows.map(\.stableId),
             activeID: windows.first(where: \.isWindowActive)?.stableId,
@@ -215,7 +215,7 @@ public struct MainView: View {
                 }
                 tabs.recordTabDrop(drag.tab, at: placement)
                 if let hostID, destination == nil, let id = drag.tab.windowId {
-                    let windows = remoteSessionWindows(hostId: hostID, sessionName: session)
+                    let windows = remoteRoomWindows(hostId: hostID, sessionName: session)
                     tabs.placeRemoteTerminal(id, onRight: right, sessionWindowIDs: windows.map(\.stableId))
                     if !right {
                         selectTerminalWindow(stableId: id)
@@ -254,7 +254,7 @@ public struct MainView: View {
         }
         let ids: [String]
         if let hostID {
-            ids = remoteSessionWindows(hostId: hostID, sessionName: session).map(\.stableId)
+            ids = remoteRoomWindows(hostId: hostID, sessionName: session).map(\.stableId)
         } else {
             ids = tmuxService.windows.filter { $0.sessionName == session }.map(\.stableId)
         }
@@ -291,38 +291,38 @@ public struct MainView: View {
 
     private func sharedTabLayout(
         hostID: String?, session: String, incoming: WorkbenchTabDrag? = nil,
-        localSnapshot: (layouts: [UUID: SessionTabLayout], windows: [LocalTmuxWindow])? = nil
+        localSnapshot: (layouts: [UUID: RoomTabLayout], windows: [LocalTmuxWindow])? = nil
     ) -> SharedWorkbenchTabLayout? {
-        let tabs: SessionFileTabsState?
-        let layouts: [UUID: SessionTabLayout]
+        let tabs: RoomFileTabsState?
+        let layouts: [UUID: RoomTabLayout]
         let windows: [(String, WorkspacePaneIdentity)]
-        let resources: [ResourceSession]
-        let sourcePanes: [SessionTabID: String]
+        let resources: [ResourceRoom]
+        let sourcePanes: [RoomTabID: String]
         let paneOrder: [String]
         if let hostID {
-            guard let store = coordinator.remoteSessionStore, let shared = store.sessionTabLayoutsByHost[hostID] else { return nil }
+            guard let store = coordinator.remoteRoomStore, let shared = store.roomTabLayoutsByHost[hostID] else { return nil }
             layouts = shared
-            resources = store.resourceSessionsByHost[hostID] ?? []
+            resources = store.resourceRoomsByHost[hostID] ?? []
             let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient
             sourcePanes = Dictionary(
-                (client?.fileTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (SessionTabID.file(tab.id), $0) } }
-                    + (client?.browserTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (SessionTabID.browser(tab.id), $0) } }
-                    + (client?.simulatorTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (SessionTabID.browser(tab.id), $0) } },
+                (client?.fileTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (RoomTabID.file(tab.id), $0) } }
+                    + (client?.browserTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } }
+                    + (client?.simulatorTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } },
                 uniquingKeysWith: { first, _ in first }
             )
-            let sessionWindows = remoteSessionWindows(hostId: hostID, sessionName: session)
+            let sessionWindows = remoteRoomWindows(hostId: hostID, sessionName: session)
             paneOrder = sessionWindows.flatMap(\.panes).map(\.paneId)
             windows = sessionWindows.compactMap { window in
                 window.panes.first?.workspaceIdentity.map { (window.stableId, $0) }
             }
-            tabs = remoteSessionTabsStates[remoteTabsKey(hostId: hostID, sessionName: session)]
+            tabs = remoteRoomTabsStates[remoteTabsKey(hostId: hostID, sessionName: session)]
         } else {
             layouts = localSnapshot?.layouts ?? coordinator.sharedSessionTabLayouts
-            resources = coordinator.resourceSessions.sessions
+            resources = coordinator.resourceRooms.sessions
             sourcePanes = Dictionary(
-                coordinator.hostFileTabs.tabs.compactMap { tab in tab.sourcePaneID.map { (SessionTabID.file(tab.id), $0) } }
-                    + coordinator.agentBrowser.sharedBrowserTabs.compactMap { tab in tab.sourcePaneID.map { (SessionTabID.browser(tab.id), $0) } }
-                    + coordinator.agentSimulator.sharedSimulatorTabs.compactMap { tab in tab.sourcePaneID.map { (SessionTabID.browser(tab.id), $0) } },
+                coordinator.hostFileTabs.tabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.file(tab.id), $0) } }
+                    + coordinator.agentBrowser.sharedBrowserTabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } }
+                    + coordinator.agentSimulator.sharedSimulatorTabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } },
                 uniquingKeysWith: { first, _ in first }
             )
             let sessionWindows = localSnapshot?.windows ?? self.windows(forSession: session)
@@ -330,10 +330,10 @@ public struct MainView: View {
             windows = sessionWindows.compactMap { window in
                 window.panes.first?.workspaceIdentity.map { (window.stableId, $0) }
             }
-            tabs = sessionFileTabsStates[session]
+            tabs = roomFileTabsStates[session]
         }
         guard let sessionID = resources.first(where: { $0.name == session })?.id ?? windows.first?.1.sessionID else { return nil }
-        var ids: [TabDragPayload: SessionTabID] = [:]
+        var ids: [TabDragPayload: RoomTabID] = [:]
         for (route, identity) in windows where identity.sessionID == sessionID {
             ids[.window(route)] = .window(identity.windowID)
         }
@@ -350,7 +350,7 @@ public struct MainView: View {
             let localGroups = tabs?.manualTabGroups.filter { affected.contains($0.key) } ?? [:]
             Task {
                 do {
-                    let request = EditSessionTabLayout(sessionID: sessionID, edit: edit, initialOrder: initialOrder, visibleWindows: visibleWindows, initialOrderRevision: initialOrder.map { _ in layouts[sessionID]?.revision ?? 0 })
+                    let request = EditRoomTabLayout(sessionID: sessionID, edit: edit, initialOrder: initialOrder, visibleWindows: visibleWindows, initialOrderRevision: initialOrder.map { _ in layouts[sessionID]?.revision ?? 0 })
                     if let hostID {
                         guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {
                             throw FileBrowserError.message("The Host is disconnected.")
@@ -358,7 +358,7 @@ public struct MainView: View {
                         let response = try await connection.sendCommand(request, paneId: "").get()
                         guard response.success else { throw FileBrowserError.message(response.error ?? "Could not update the tab layout.") }
                     } else {
-                        try await coordinator.editSessionTabLayout(request)
+                        try await coordinator.editRoomTabLayout(request)
                     }
                     for (tab, id) in localGroups where tabs?.manualTabGroups[tab] == id {
                         tabs?.manualTabGroups.removeValue(forKey: tab)
@@ -391,11 +391,11 @@ public struct MainView: View {
 
     /// Selection state: either a local window or a remote session (hostId + sessionName)
     @State private var selectedWindow: LocalTmuxWindow?
-    @State private var selectedLocalSessionName: String?
+    @State private var selectedLocalRoomName: String?
     @State private var terminalQuickActions = TerminalQuickActionRouter()
     @State private var agentBrowserWorkspace = AgentBrowserWorkspace()
     @State private var simulatorWorkspace = SimulatorWorkspace()
-    @State private var selectedRemoteSession: RemoteSessionSelection?
+    @State private var selectedRemoteRoom: RemoteRoomSelection?
     @State private var selectedRemoteWindowId: String?
     @State private var localSessionRenameRequest: String?
     @State private var attachError: String?
@@ -408,11 +408,11 @@ public struct MainView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var projects: [AgentProject] = []
     @State private var isLoadingProjects = false
-    @State private var creatingSelection: NewSessionCreatingState?
+    @State private var creatingSelection: NewRoomCreatingState?
     @State private var isCreatingAgentTab = false
     @State private var isCreatingTerminal = false
     @State private var showingNewTabMenu = false
-    @State private var showingSessionSwitcher = false
+    @State private var showingRoomSwitcher = false
     @State private var pendingAgentFork: AgentForkConfiguration?
     @State private var isQuickForkPending = false
     @State private var pendingTerminalRename: (@MainActor (String) -> Void)?
@@ -421,7 +421,7 @@ public struct MainView: View {
     @State private var pendingTerminalAgent: NewAgentTabConfiguration?
     @State private var pendingTerminalPhotos: TerminalPhotoDestination?
     @State private var terminalPhotosAreSubmitting = false
-    @State private var showingNewLocalSession = false
+    @State private var showingNewLocalRoom = false
     @State private var detailPaneSize: CGSize = .zero
     @State private var automaticTabFit = TerminalTabFit()
     @State private var closeConfirmation: CloseConfirmation?
@@ -432,7 +432,7 @@ public struct MainView: View {
     /// The local session whose info sheet is open, keyed by its agent pane id.
     /// The sheet reads live state from `windowManager.paneStates[id]`, so the
     /// recap / token counts keep updating while it's open.
-    @State private var sessionInfoSheet: SessionInfoSheetTarget?
+    @State private var roomInfoSheet: RoomInfoSheetTarget?
 
     /// Tracks active session pane IDs for detecting section changes
     @State private var trackedActiveSessionPaneIds: Set<String> = []
@@ -457,14 +457,14 @@ public struct MainView: View {
     /// and stale selections are cleared in that path.
     @State private var fileBrowserStates: [String: FileBrowserState] = [:]
     /// Cached open-file-tab strip per session (keyed by `sessionName`).
-    private var sessionFileTabsStates: [String: SessionFileTabsState] {
+    private var roomFileTabsStates: [String: RoomFileTabsState] {
         get { tabStore.local }
         nonmutating set { tabStore.local = newValue }
     }
 
     /// Client-private file/browser tabs per remote session. A typed key keeps
     /// identical session names on different Hosts isolated.
-    private var remoteSessionTabsStates: [RemoteSessionTabsKey: SessionFileTabsState] {
+    private var remoteRoomTabsStates: [RemoteRoomTabsKey: RoomFileTabsState] {
         get { tabStore.remote }
         nonmutating set { tabStore.remote = newValue }
     }
@@ -531,13 +531,13 @@ public struct MainView: View {
     /// the local dictionaries so a remote session name can't collide with a
     /// local one, and so the host-keyed lifecycle (cleared on unpair) stays
     /// independent of the local session-name lifecycle.
-    @State private var seededRemoteSessions: Set<RemoteSessionTabsKey> = []
+    @State private var seededRemoteSessions: Set<RemoteRoomTabsKey> = []
     /// Remote sessions currently awaiting their persisted browser layout. This
     /// prevents the auto-save loop from treating a terminal-only intermediate
     /// state as the completed Viewer workbench.
-    @State private var seedingRemoteSessions: [RemoteSessionTabsKey: UUID] = [:]
-    @State private var lastPersistedRemoteLayouts: [RemoteSessionTabsKey: SavedFolderLayout] = [:]
-    @State private var pendingRemoteLayoutSaves: [RemoteSessionTabsKey: Task<Void, Never>] = [:]
+    @State private var seedingRemoteSessions: [RemoteRoomTabsKey: UUID] = [:]
+    @State private var lastPersistedRemoteLayouts: [RemoteRoomTabsKey: SavedFolderLayout] = [:]
+    @State private var pendingRemoteLayoutSaves: [RemoteRoomTabsKey: Task<Void, Never>] = [:]
 
     @ViewBuilder private var workspaceContent: some View {
         if detachedWorkspace != nil {
@@ -563,7 +563,7 @@ public struct MainView: View {
     }
 
     private var fileLinkWorkspace: some View {
-        let tabs = currentSessionTabs
+        let tabs = currentRoomTabs
         return workspaceContent
             .background(WorkbenchWindowRegistration(
                 workspaceID: detachedWorkspace?.id,
@@ -572,7 +572,7 @@ public struct MainView: View {
                     kind: detachedWorkspace == nil ? .main : .detached,
                     connection: coordinator.connectedViewerManager?.combinedState ?? .disconnected,
                     paired: settings.isPaired,
-                    remote: selectedRemoteSession != nil,
+                    remote: selectedRemoteRoom != nil,
                     split: tabs?.isSplit == true,
                     browserSelected: tabs?.selectedBrowserTabId != nil,
                     fileSelected: tabs?.selectedFileTabId != nil,
@@ -603,7 +603,7 @@ public struct MainView: View {
             .onChange(of: coordinator.detachedWindows.sourcePaneRequest?.id) { consumeSourcePaneRequest() }
             .onChange(of: selectedWindow?.id) { pendingFileLink = nil }
             .onChange(of: selectedRemoteWindowId) { pendingFileLink = nil }
-            .onChange(of: selectedRemoteSession) { pendingFileLink = nil }
+            .onChange(of: selectedRemoteRoom) { pendingFileLink = nil }
             .onDisappear {
                 artifactPreviewWindow?.close()
                 artifactPreviewWindow = nil
@@ -627,7 +627,7 @@ public struct MainView: View {
             detachedWorkspace == nil, appearsActive, creatingSelection == nil,
             let pluginID = coordinator.pendingAgentCLILaunch else { return }
         coordinator.pendingAgentCLILaunch = nil
-        createNewSession(request: .directory(
+        createNewRoom(request: .directory(
             path: FileManager.default.homeDirectoryForCurrentUser.path,
             pluginID: pluginID,
             worktree: nil,
@@ -664,18 +664,18 @@ public struct MainView: View {
             toolbarContent
         }
         .modifier(WorkbenchTabDropNotice(presentationID: $rejectedTabDropID))
-        .sheet(isPresented: $showingSessionSwitcher) {
-            SessionSwitcherView(items: sessionSwitcherItems, current: sidebarSessionSelection.wrappedValue) { selection in
-                guard sessionSwitcherItems.contains(where: { $0.id == selection && $0.isAvailable }) else { return }
-                sidebarSessionSelection.wrappedValue = selection
+        .sheet(isPresented: $showingRoomSwitcher) {
+            RoomSwitcherView(items: roomSwitcherItems, current: sidebarRoomSelection.wrappedValue) { selection in
+                guard roomSwitcherItems.contains(where: { $0.id == selection && $0.isAvailable }) else { return }
+                sidebarRoomSelection.wrappedValue = selection
             }
         }
-        .sheet(isPresented: $showingNewLocalSession) {
+        .sheet(isPresented: $showingNewLocalRoom) {
             VStack(spacing: 0) {
-                localNewSessionPopover
+                localNewRoomPopover
                 HStack {
                     Spacer()
-                    Button("Cancel") { showingNewLocalSession = false }
+                    Button("Cancel") { showingNewLocalRoom = false }
                         .keyboardShortcut(.cancelAction)
                 }
                 .padding()
@@ -747,11 +747,11 @@ public struct MainView: View {
             coordinator.agentBrowser.register(agentBrowserWorkspace)
             coordinator.agentSimulator.register(simulatorWorkspace)
             repairWorkspaceSelection()
-            if let remote = selectedRemoteSession, !hasDetachedTabs(hostID: remote.hostId, session: remote.sessionName) {
+            if let remote = selectedRemoteRoom, !hasDetachedTabs(hostID: remote.hostId, session: remote.sessionName) {
                 seedRemoteLayoutIfNeeded()
             }
             if
-                let remote = selectedRemoteSession,
+                let remote = selectedRemoteRoom,
                 let client = coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.relayClient {
                 syncHostBrowserTabs(hostId: remote.hostId, sessionName: remote.sessionName, client: client)
             }
@@ -765,7 +765,7 @@ public struct MainView: View {
             coordinator.agentBrowser.register(agentBrowserWorkspace)
             coordinator.agentSimulator.register(simulatorWorkspace)
             if
-                let remote = selectedRemoteSession,
+                let remote = selectedRemoteRoom,
                 let client = coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.relayClient {
                 syncHostBrowserTabs(hostId: remote.hostId, sessionName: remote.sessionName, client: client)
             }
@@ -890,7 +890,7 @@ public struct MainView: View {
                 try await addTerminalPhotos(photos, to: destination)
             }
         }
-        .onChange(of: sidebarSessionSelection.wrappedValue) {
+        .onChange(of: sidebarRoomSelection.wrappedValue) {
             pendingTerminalAgent = nil
             if !terminalPhotosAreSubmitting {
                 pendingTerminalPhotos = nil
@@ -905,11 +905,11 @@ public struct MainView: View {
         )) {
             EditorOverrideDialog()
         }
-        // Session info sheet (right-click a local session → "Session Info"),
+        // Session info sheet (right-click a local session → "Agent Info"),
         // the macOS counterpart to the iOS detail popover.
-        .sheet(item: $sessionInfoSheet) { target in
-            LocalSessionInfoSheet(remoteStore: coordinator.remoteSessionStore, hostID: target.hostID, paneId: target.paneID) {
-                sessionInfoSheet = nil
+        .sheet(item: $roomInfoSheet) { target in
+            LocalRoomInfoSheet(remoteStore: coordinator.remoteRoomStore, hostID: target.hostID, paneId: target.paneID) {
+                roomInfoSheet = nil
             }
         }
         .onChange(of: tmuxService.sessions.isEmpty) { _, isEmpty in
@@ -938,7 +938,7 @@ public struct MainView: View {
                 // A session rename keeps the exact pane set but changes every
                 // session/window textual ID. Migrate private view state before the
                 // stale-session cleanup below can interpret the old key as deleted.
-                for rename in SessionRenameMapping.detect(from: oldPanes, to: newPanes) {
+                for rename in RoomRenameMapping.detect(from: oldPanes, to: newPanes) {
                     migrateLocalSessionState(rename)
                 }
 
@@ -947,7 +947,7 @@ public struct MainView: View {
                 // target-keyed UI state before stale-window cleanup can discard it.
                 let reindexedWindowIDs = WindowReindexMapping.detect(from: oldPanes, to: newPanes)
                 if !reindexedWindowIDs.isEmpty {
-                    for tabs in sessionFileTabsStates.values {
+                    for tabs in roomFileTabsStates.values {
                         tabs.remapWindowIDs(reindexedWindowIDs)
                     }
                     fileBrowserActiveWindowIds = Set(fileBrowserActiveWindowIds.map {
@@ -968,7 +968,7 @@ public struct MainView: View {
                 // true and the right pane shows "No Tab Selected" forever even
                 // though there's no real tab on the right anymore.
                 let windowsBySession = Dictionary(grouping: currentWindows, by: \.sessionName)
-                for (sessionName, tabs) in sessionFileTabsStates {
+                for (sessionName, tabs) in roomFileTabsStates {
                     let windows = windowsBySession[sessionName, default: []]
                     projectLocalSharedTerminalVisibility(sessionName: sessionName, tabs: tabs, windows: windows)
                     let liveStableIds = Set(windows.map(\.stableId))
@@ -1011,9 +1011,9 @@ public struct MainView: View {
                 for key in fileBrowserStates.keys where !currentSessionNames.contains(key) {
                     fileBrowserStates.removeValue(forKey: key)
                 }
-                for key in sessionFileTabsStates.keys where !currentSessionNames.contains(key) {
-                    sessionFileTabsStates[key]?.cancelActiveBrowserDownloads()
-                    sessionFileTabsStates.removeValue(forKey: key)
+                for key in roomFileTabsStates.keys where !currentSessionNames.contains(key) {
+                    roomFileTabsStates[key]?.cancelActiveBrowserDownloads()
+                    roomFileTabsStates.removeValue(forKey: key)
                 }
                 // Forget seed/persist bookkeeping for removed sessions so a recycled
                 // session name re-seeds from scratch next time.
@@ -1041,7 +1041,7 @@ public struct MainView: View {
                     markdownOpenSuggestionStore.sessionRemoved(sessionName: sessionName)
                 }
 
-                guard let sessionName = currentLocalSession()?.sessionName ?? selectedWindow?.sessionName else { return }
+                guard let sessionName = currentLocalRoom()?.sessionName ?? selectedWindow?.sessionName else { return }
                 // Metadata refreshes must not overwrite a restored or optimistic
                 // selection with tmux's unchanged active-window value.
                 let previousActive = oldPanes.first { $0.sessionName == sessionName && $0.isWindowActive }?.stableWindowId
@@ -1062,11 +1062,11 @@ public struct MainView: View {
     public var body: some View {
         paneLifecycle
             .environment(\.macKeyboardShortcuts, settings.keyboardShortcuts)
-            .modifier(RemoteSessionStructureModifier(
-                structure: RemoteSessionStructure(panes: coordinator.remoteSessionStore?.paneStates ?? [:], scopes: coordinator.remoteSessionStore?.workspaceCatalogsByHost.mapValues(\.scope) ?? [:]),
+            .modifier(RemoteRoomStructureModifier(
+                structure: RemoteRoomStructure(panes: coordinator.remoteRoomStore?.paneStates ?? [:], scopes: coordinator.remoteRoomStore?.workspaceCatalogsByHost.mapValues(\.scope) ?? [:]),
                 browserCatalogs: remoteBrowserCatalogs,
                 simulatorCatalogs: remoteSimulatorCatalogs,
-                selection: selectedRemoteSession,
+                selection: selectedRemoteRoom,
                 onRename: { hostID, rename in
                     migrateRemoteSessionState(hostId: hostID, from: rename.oldName, to: rename.newName, windowIDs: rename.windowIDs)
                 },
@@ -1075,12 +1075,12 @@ public struct MainView: View {
             ))
             .onChange(of: selectedWindow) { previous, current in
                 if let current {
-                    selectedLocalSessionName = current.sessionName
+                    selectedLocalRoomName = current.sessionName
                 }
                 if
                     let current,
                     !ownsTerminal(hostID: nil, windowID: current.stableId)
-                    || sessionFileTabsStates[current.sessionName]?.rightSide.contains(.window(current.stableId)) == true {
+                    || roomFileTabsStates[current.sessionName]?.rightSide.contains(.window(current.stableId)) == true {
                     repairLocalLeftSelection(sessionName: current.sessionName)
                     return
                 }
@@ -1097,7 +1097,7 @@ public struct MainView: View {
                     handleSelectionChanged()
                 }
             }
-            .onChange(of: selectedRemoteSession) {
+            .onChange(of: selectedRemoteRoom) {
                 showingNewTabMenu = false
                 handleSelectionChanged()
             }
@@ -1105,9 +1105,9 @@ public struct MainView: View {
             .onChange(of: selectedRemoteWindowSelection, initial: true) { previous, current in
                 reconcileRemoteWindowSelection(previous: previous, current: current)
                 if
-                    let remote = selectedRemoteSession,
-                    coordinator.remoteSessionStore?.hasReceivedState(for: remote.hostId) == true {
-                    remoteSessionTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]?
+                    let remote = selectedRemoteRoom,
+                    coordinator.remoteRoomStore?.hasReceivedState(for: remote.hostId) == true {
+                    remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]?
                         .repairLeftContent(hasTerminal: selectedRemoteWindow != nil)
                 }
                 // Retry seeding once the remote session's window (and thus its
@@ -1130,15 +1130,15 @@ public struct MainView: View {
                 // Drop browser-tab state for hosts that are no longer paired so
                 // the live `WKWebView` instances in `browserStates` aren't held
                 // forever. Per-session cleanup for sessions killed on a still-
-                // *connected* host is handled by `pruneStaleRemoteSessionBookkeeping`;
+                // *connected* host is handled by `pruneStaleRemoteRoomBookkeeping`;
                 // this host-level pass covers full unpair.
                 let currentHostIdsSet = Set(currentHostIds)
-                for key in remoteSessionTabsStates.keys where !currentHostIdsSet.contains(key.hostId) {
-                    remoteSessionTabsStates[key]?.cancelActiveBrowserDownloads()
-                    remoteSessionTabsStates.removeValue(forKey: key)
+                for key in remoteRoomTabsStates.keys where !currentHostIdsSet.contains(key.hostId) {
+                    remoteRoomTabsStates[key]?.cancelActiveBrowserDownloads()
+                    remoteRoomTabsStates.removeValue(forKey: key)
                 }
                 // Drop the per-session layout bookkeeping for unpaired hosts in
-                // lockstep with `remoteSessionTabsStates` above, so it doesn't leak.
+                // lockstep with `remoteRoomTabsStates` above, so it doesn't leak.
                 // The on-disk records for those hosts are GC'd by `pruneHosts` on the
                 // next launch (issue #608). The save-chain tasks aren't cancelled —
                 // a final write for a just-unpaired host is allowed to land.
@@ -1162,13 +1162,13 @@ public struct MainView: View {
                 }
             ))
             .modifier(SharedTerminalLayoutObserversModifier(
-                session: sidebarSessionSelection.wrappedValue,
-                layout: selectedRemoteSession == nil ? selectedLocalSharedTerminalLayout : selectedRemoteSharedTerminalLayout,
+                session: sidebarRoomSelection.wrappedValue,
+                layout: selectedRemoteRoom == nil ? selectedLocalSharedTerminalLayout : selectedRemoteSharedTerminalLayout,
                 pendingPaneSelectionID: tabStore.pendingPaneSelection?.id,
                 isPaneSelectionReady: isPaneSelectionReady,
                 onLayoutChanged: { session in
-                    guard session == sidebarSessionSelection.wrappedValue else { return }
-                    if selectedRemoteSession == nil {
+                    guard session == sidebarRoomSelection.wrappedValue else { return }
+                    if selectedRemoteRoom == nil {
                         applySelectedLocalSharedTerminalLayout()
                     } else {
                         applySelectedRemoteSharedTerminalLayout()
@@ -1191,15 +1191,15 @@ public struct MainView: View {
             .onChange(of: terminalQuickActions.active?.id) {
                 guard
                     let endpoint = terminalQuickActions.active, endpoint.isAvailable,
-                    endpoint.hostID == selectedRemoteSession?.hostId else { return }
+                    endpoint.hostID == selectedRemoteRoom?.hostId else { return }
                 let windowID: String?
                 if let hostID = endpoint.hostID {
-                    windowID = coordinator.remoteSessionStore?.paneState(for: endpoint.paneID, hostId: hostID)?.stableWindowId
+                    windowID = coordinator.remoteRoomStore?.paneState(for: endpoint.paneID, hostId: hostID)?.stableWindowId
                 } else {
                     windowID = windowManager.paneStates[endpoint.paneID]?.stableWindowId
                 }
                 if let windowID {
-                    currentSessionTabs?.isRightPaneFocused = currentSessionTabs?.rightSide.contains(.window(windowID)) == true
+                    currentRoomTabs?.isRightPaneFocused = currentRoomTabs?.rightSide.contains(.window(windowID)) == true
                 }
             }
             .modifier(menuCommands)
@@ -1218,17 +1218,17 @@ public struct MainView: View {
             }
     }
 
-    private func openSessionSwitcher() {
-        showingSessionSwitcher = true
+    private func openRoomSwitcher() {
+        showingRoomSwitcher = true
     }
 
-    private var isPresentingSessionPicker: Bool {
-        showingSessionSwitcher || showingNewLocalSession
+    private var isPresentingRoomPicker: Bool {
+        showingRoomSwitcher || showingNewLocalRoom
     }
 
     private var menuCommands: MenuCommandsModifier {
-        let switchSession: (@MainActor () -> Void)? = detachedWorkspace == nil && !isPresentingSessionPicker ? openSessionSwitcher : nil
-        let voice: (@MainActor () -> Void)? = settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingSessionPicker
+        let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !isPresentingRoomPicker ? openRoomSwitcher : nil
+        let voice: (@MainActor () -> Void)? = settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
         let newNote: (@MainActor () -> Void)? = agentNoteTarget == nil ? nil : { @MainActor in showAgentNotes(newNote: true) }
         let showNotes: (@MainActor () -> Void)? = agentNoteTarget == nil ? nil : { @MainActor in showAgentNotes(newNote: false) }
@@ -1239,16 +1239,16 @@ public struct MainView: View {
             onSelectTabAtIndex: { selectTab(at: $0) },
             onSelectPreviousTab: { selectAdjacentTab(direction: -1) },
             onSelectNextTab: { selectAdjacentTab(direction: 1) },
-            onSelectPreviousSession: { selectAdjacentSession(direction: -1) },
-            onSelectNextSession: { selectAdjacentSession(direction: 1) },
-            onNewLocalSession: {
-                showingNewLocalSession = true
+            onSelectPreviousRoom: { selectAdjacentRoom(direction: -1) },
+            onSelectNextRoom: { selectAdjacentRoom(direction: 1) },
+            onNewLocalRoom: {
+                showingNewLocalRoom = true
             },
             onNewTerminal: newTerminalShortcutAction,
             onFork: forkShortcutAction,
-            onSwitchSession: switchSession,
+            onSwitchRoom: switchRoom,
             onToggleVoiceInput: voice,
-            allowsSessionNavigation: detachedWorkspace == nil && !isPresentingSessionPicker,
+            allowsRoomNavigation: detachedWorkspace == nil && !isPresentingRoomPicker,
             onNewAgentNote: newNote,
             onShowAgentNotes: showNotes
         )
@@ -1274,7 +1274,7 @@ public struct MainView: View {
     private var loadingView: some View {
         VStack(spacing: 12) {
             ProgressView()
-            Text("Loading sessions...")
+            Text("Loading rooms...")
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1282,7 +1282,7 @@ public struct MainView: View {
 
     private func errorView(_ message: String) -> some View {
         ContentUnavailableView(
-            "Error Loading Sessions",
+            "Error Loading Rooms",
             symbol: .exclamationmarkTriangle,
             description: message
         )
@@ -1290,15 +1290,15 @@ public struct MainView: View {
 
     private var emptyView: some View {
         ContentUnavailableView(
-            "No Sessions",
+            "No Rooms",
             symbol: .terminal
         )
     }
 
     /// Sidebar-ordered local sessions, via the shared entry point (also used
     /// by the menu bar dropdown so both surfaces cannot drift apart).
-    private var sortedLocalSessions: [LocalTmuxSession] {
-        SessionSortData.sortedLocalSessions(
+    private var sortedLocalRooms: [LocalRoom] {
+        RoomSortData.sortedLocalRooms(
             tmuxService.sessions,
             mode: settings.sidebarSortMode,
             paneStates: windowManager.paneStates,
@@ -1310,11 +1310,11 @@ public struct MainView: View {
     }
 
     private var windowList: some View {
-        let sortedSessions = sortedLocalSessions
+        let sortedSessions = sortedLocalRooms
 
         return ScrollViewReader { proxy in
-            List(selection: sidebarSessionSelection) {
-                localSessionsSection(sessions: sortedSessions)
+            List(selection: sidebarRoomSelection) {
+                localRoomsSection(sessions: sortedSessions)
                 remoteHostSections
             }
             .listStyle(.sidebar)
@@ -1337,23 +1337,23 @@ public struct MainView: View {
         }
     }
 
-    private var sidebarSessionSelection: Binding<SidebarSessionSelection?> {
+    private var sidebarRoomSelection: Binding<SidebarRoomSelection?> {
         Binding {
-            if let remote = selectedRemoteSession {
+            if let remote = selectedRemoteRoom {
                 return .remote(hostID: remote.hostId, sessionName: remote.sessionName)
             }
-            return currentLocalSession().map { .local(sessionName: $0.sessionName) }
+            return currentLocalRoom().map { .local(sessionName: $0.sessionName) }
         } set: { selection in
             // List can echo a programmatically restored selection. Treat only
             // an actual session change as navigation back to tmux's active tab.
-            guard let selection, selection != sidebarSessionSelection.wrappedValue else { return }
+            guard let selection, selection != sidebarRoomSelection.wrappedValue else { return }
             switch selection {
             case let .local(name):
-                guard let session = tmuxService.session(named: name) else { return }
-                selectLocalSession(session)
+                guard let session = tmuxService.room(named: name) else { return }
+                selectLocalRoom(session)
             case let .remote(hostID, name):
                 guard let host = settings.pairedHosts.first(where: { $0.id == hostID }) else { return }
-                selectRemoteSession(.init(hostId: hostID, hostName: host.displayName, sessionName: name))
+                selectRemoteRoom(.init(hostId: hostID, hostName: host.displayName, sessionName: name))
                 selectedRemoteWindowId = nil
                 selectedWindow = nil
                 requestAutomaticTabFit()
@@ -1361,7 +1361,7 @@ public struct MainView: View {
         }
     }
 
-    private func localSessionsSection(sessions: [LocalTmuxSession]) -> some View {
+    private func localRoomsSection(sessions: [LocalRoom]) -> some View {
         Section {
             WorktreeStatusButton(repositories: windowManager.worktreeRepositories)
             // Host's own cross-session usage rollup (issue #598), collapsed to
@@ -1372,28 +1372,28 @@ public struct MainView: View {
                     .accessibilityIdentifier("usage-overview-local")
             }
             if sessions.isEmpty && settings.hasRemoteHosts {
-                Text("No local sessions")
+                Text("No local rooms")
                     .foregroundStyle(.secondary)
                     .font(.caption)
             } else {
-                SessionReorderableRows(
+                RoomReorderableRows(
                     sessions: sessions, sessionName: \.sessionName,
                     selection: { .local(sessionName: $0.sessionName) },
-                    onMove: moveLocalSession, rowBackground: localSessionBackground,
+                    onMove: moveLocalRoom, rowBackground: localSessionBackground,
                     onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) }
                 ) { session in
-                    sessionButton(session: session)
+                    roomButton(session: session)
                 }
             }
         } header: {
             SectionHeader(
                 title: "Local",
                 symbol: .house,
-                newSessionButtonIdentifier: "new-session-local",
-                hasManualSessionOrder: !settings.localSessionOrder.isEmpty,
+                newRoomButtonIdentifier: "new-session-local",
+                hasManualRoomOrder: !settings.localSessionOrder.isEmpty,
                 onRestoreAutomaticOrder: { settings.setLocalSessionOrder([]) }
             ) {
-                localNewSessionPopover
+                localNewRoomPopover
             }
             .contextMenu {
                 Button("Restore Automatic Order") { settings.setLocalSessionOrder([]) }
@@ -1402,13 +1402,13 @@ public struct MainView: View {
         }
     }
 
-    private func moveLocalSession(_ source: String, to target: SessionDropTarget) {
-        settings.setLocalSessionOrder(target.moving(sortedLocalSessions.map(\.sessionName), source: source))
+    private func moveLocalRoom(_ source: String, to target: RoomDropTarget) {
+        settings.setLocalSessionOrder(target.moving(sortedLocalRooms.map(\.sessionName), source: source))
     }
 
-    private func localSessionBackground(_ session: LocalTmuxSession) -> Color? {
+    private func localSessionBackground(_ session: LocalRoom) -> Color? {
         guard
-            settings.highlightSelectedSidebarSession, selectedRemoteSession == nil,
+            settings.highlightSelectedSidebarSession, selectedRemoteRoom == nil,
             let selectedWindow, session.windows.contains(where: { $0.id == selectedWindow.id }) else { return nil }
         return settings.theme.selectedSidebarRowBackgroundColor
     }
@@ -1418,49 +1418,49 @@ public struct MainView: View {
     /// selected window" lookup shared by the navigation title, session
     /// cycling, and ⌘⌥F content search so they all resolve it the same
     /// way.
-    private func currentLocalSession() -> LocalTmuxSession? {
-        guard let name = currentLocalSessionName else { return nil }
-        return tmuxService.session(named: name)
+    private func currentLocalRoom() -> LocalRoom? {
+        guard let name = currentLocalRoomName else { return nil }
+        return tmuxService.room(named: name)
     }
 
-    private var currentLocalSessionName: String? {
-        guard selectedRemoteSession == nil else { return nil }
+    private var currentLocalRoomName: String? {
+        guard selectedRemoteRoom == nil else { return nil }
         let name = detachedWorkspace?.resolvedSession(using: terminalSession)
-            ?? selectedWindow?.sessionName ?? selectedLocalSessionName
+            ?? selectedWindow?.sessionName ?? selectedLocalRoomName
         guard let name, tmuxService.containsSession(named: name) else { return nil }
         return name
     }
 
     /// Primary label for the currently selected session, used as the navigation title.
     /// Returns nil when nothing is selected so the default fallback can be shown.
-    private var selectedSessionTitle: String? {
-        if let remote = selectedRemoteSession {
-            return remoteSessionPrimaryLabel(hostId: remote.hostId, sessionName: remote.sessionName)
+    private var selectedRoomTitle: String? {
+        if let remote = selectedRemoteRoom {
+            return remoteRoomPrimaryLabel(hostId: remote.hostId, sessionName: remote.sessionName)
         }
-        if let session = currentLocalSession() {
-            return localSessionSortData(session).primaryLabel
+        if let session = currentLocalRoom() {
+            return localRoomSortData(session).primaryLabel
         }
         return nil
     }
 
     /// Computes the primary sidebar label for a remote session using the same logic as `RemoteHostSidebarSection.sortedSessions`.
-    private func remoteSessionPrimaryLabel(hostId: String, sessionName: String) -> String? {
-        guard let sessionStore = coordinator.remoteSessionStore else { return nil }
-        guard let session = sessionStore.session(named: sessionName, hostId: hostId) else {
+    private func remoteRoomPrimaryLabel(hostId: String, sessionName: String) -> String? {
+        guard let roomStore = coordinator.remoteRoomStore else { return nil }
+        guard let session = roomStore.room(named: sessionName, hostId: hostId) else {
             return nil
         }
-        return SessionSortData.forRemoteSession(
+        return RoomSortData.forRemoteRoom(
             session,
             sidebarFields: settings.sidebarFields,
             sidebarTerminalFields: settings.sidebarTerminalFields,
-            homeDirectory: sessionStore.homeDirectoryByHost[hostId]
+            homeDirectory: roomStore.homeDirectoryByHost[hostId]
         ).primaryLabel
     }
 
     /// Sort data for a local session, via the shared builder so the sidebar
     /// and the menu bar dropdown order sessions identically.
-    private func localSessionSortData(_ session: LocalTmuxSession) -> SessionSortData {
-        SessionSortData.forLocalSession(
+    private func localRoomSortData(_ session: LocalRoom) -> RoomSortData {
+        RoomSortData.forLocalRoom(
             session,
             paneStates: windowManager.paneStates,
             lastActivity: { windowManager.lastActivity(for: $0) },
@@ -1470,14 +1470,14 @@ public struct MainView: View {
     }
 
     @ViewBuilder private var remoteHostSections: some View {
-        if settings.hasRemoteHosts, let sessionStore = coordinator.remoteSessionStore {
+        if settings.hasRemoteHosts, let roomStore = coordinator.remoteRoomStore {
             ForEach(settings.pairedHosts) { host in
                 RemoteHostSidebarSection(
                     host: host,
                     connection: coordinator.viewerConnectionManager?.connection(for: host.id),
-                    sessionStore: sessionStore,
+                    roomStore: roomStore,
                     creatingSelection: creatingSelection,
-                    selectedRemoteSession: $selectedRemoteSession,
+                    selectedRemoteRoom: $selectedRemoteRoom,
                     isHostDragging: remoteHostDragSourceID == host.id,
                     isHostDropTargeted: remoteHostDropTargetID == host.id,
                     onHeaderFrameChange: { frame in
@@ -1503,7 +1503,7 @@ public struct MainView: View {
                         settings.moveHostPairing(sourceID: host.id, targetID: targetID)
                     },
                     onSelect: { selection in
-                        selectRemoteSession(selection)
+                        selectRemoteRoom(selection)
                         selectedRemoteWindowId = nil
                         selectedWindow = nil
                         requestAutomaticTabFit()
@@ -1511,11 +1511,11 @@ public struct MainView: View {
                     onDetachSession: { name, point in detachSession(hostID: host.id, name: name, position: point) },
                     onCreate: { request in
                         Task {
-                            await createRemoteSession(on: host, request: request)
+                            await createRemoteRoom(on: host, request: request)
                         }
                     },
                     onRename: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, newName in
-                        renameRemoteSession(on: host, from: sessionName, to: newName, inputBinding: inputState?.sessionBinding(name: sessionName) ?? .unavailable)
+                        renameRemoteRoom(on: host, from: sessionName, to: newName, inputBinding: inputState?.sessionBinding(name: sessionName) ?? .unavailable)
                     },
                     onSetDescription: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, description in
                         let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
@@ -1570,7 +1570,7 @@ public struct MainView: View {
                         }
                     },
                     onCloseSession: { sessionName in
-                        requestCloseRemoteSession(sessionName, hostId: host.id)
+                        requestCloseRemoteRoom(sessionName, hostId: host.id)
                     }
                 )
             }
@@ -1586,17 +1586,17 @@ public struct MainView: View {
         )
     }
 
-    private func sessionButton(session: LocalTmuxSession, help: String? = nil) -> some View {
+    private func roomButton(session: LocalRoom, help: String? = nil) -> some View {
         let activeWindow = session.activeWindow
-        let data = SessionSidebarData(session: session, paneStates: windowManager.paneStates, includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        let data = RoomSidebarData(session: session, paneStates: windowManager.paneStates, includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
         return Button {
             if NSApp.currentEvent?.clickCount == 2 {
                 localSessionRenameRequest = session.sessionName
             } else {
-                selectLocalSession(session)
+                selectLocalRoom(session)
             }
         } label: {
-            SessionSidebarRow(data: data).equatable()
+            RoomSidebarRow(data: data).equatable()
         }
         .id(session.sessionName)
         .buttonStyle(.plain)
@@ -1608,9 +1608,9 @@ public struct MainView: View {
             // string `accessibilityValue`. The proxy injects an AX-only child
             // that sits outside that merge so e2e queries (and VoiceOver) can
             // read `Terminal progress` + `60%` regardless of working status.
-            SessionProgressAccessibilityProxy(progress: data.progress)
+            RoomProgressAccessibilityProxy(progress: data.progress)
         }
-        .modifier(SessionWorktreeStatusModifier(
+        .modifier(RoomWorktreeStatusModifier(
             repositories: windowManager.worktreeRepositories,
             paths: Set(session.windows.flatMap(\.panes).compactMap { windowManager.paneStates[$0.paneId]?.gitWorktreePath })
         ))
@@ -1627,7 +1627,7 @@ public struct MainView: View {
                 }
             ),
             onRename: { sessionName, newName in
-                renameLocalSession(from: sessionName, to: newName, expectedWorkspacePane: session.windows.first?.panes.first?.workspaceIdentity)
+                renameLocalRoom(from: sessionName, to: newName, expectedWorkspacePane: session.windows.first?.panes.first?.workspaceIdentity)
             },
             onSetDescription: { sessionName, description in
                 guard let identity = session.windows.first?.panes.first?.workspaceIdentity else {
@@ -1683,7 +1683,7 @@ public struct MainView: View {
                     guard
                         let identity = session.windows.first?.panes.first?.workspaceIdentity,
                         windowManager.setCLISessionState(newState, forSession: session.sessionName, expectedWorkspacePane: identity) else {
-                        attachError = "The session changed. Select the restored session and try again."
+                        attachError = "The room changed. Select the restored room and try again."
                         return
                     }
                     // A pin that lowers the pending count has no notification;
@@ -1717,16 +1717,16 @@ public struct MainView: View {
 
                 if let agentPaneID = data.agentPaneID {
                     Button {
-                        sessionInfoSheet = SessionInfoSheetTarget(paneID: agentPaneID)
+                        roomInfoSheet = RoomInfoSheetTarget(paneID: agentPaneID)
                     } label: {
-                        Label("Session Info", symbol: .infoCircle)
+                        Label("Agent Info", symbol: .infoCircle)
                     }
                 }
 
                 Button(role: .destructive) {
-                    requestCloseSession(session.sessionName)
+                    requestCloseRoom(session.sessionName)
                 } label: {
-                    Label("Close Session", symbol: .rectangleStackBadgeMinus)
+                    Label("Close Room", symbol: .rectangleStackBadgeMinus)
                 }
 
                 Divider()
@@ -1737,14 +1737,14 @@ public struct MainView: View {
     // MARK: - Detail View
 
     /// The currently selected remote window, resolved from session store.
-    /// Excludes any window pinned to the right pane (`SessionFileTabsState.rightSide`)
+    /// Excludes any window pinned to the right pane (`RoomFileTabsState.rightSide`)
     /// from the "follow tmux-active" override — otherwise toggling split on
     /// the active window would leave both panes rendering it.
     private var selectedRemoteWindow: TmuxWindow? {
-        guard let remote = selectedRemoteSession else { return nil }
-        let windows = remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName)
+        guard let remote = selectedRemoteRoom else { return nil }
+        let windows = remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-        let rightWindowIds = remoteSessionTabsStates[key]?.rightSideWindowIds ?? []
+        let rightWindowIds = remoteRoomTabsStates[key]?.rightSideWindowIds ?? []
         let id = WorkspaceTerminalSelection.leftWindowID(
             current: windows.first { $0.id == selectedRemoteWindowId }?.stableId ?? selectedRemoteWindowId,
             orderedIDs: windows.map(\.stableId), activeID: windows.first(where: \.isWindowActive)?.stableId,
@@ -1755,24 +1755,24 @@ public struct MainView: View {
     }
 
     /// All windows in the selected remote session
-    private var selectedRemoteSessionWindows: [TmuxWindow] {
-        guard let remote = selectedRemoteSession else { return [] }
-        return remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName)
+    private var selectedRemoteRoomWindows: [TmuxWindow] {
+        guard let remote = selectedRemoteRoom else { return [] }
+        return remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
     }
 
     private var selectedRemoteWindowSelection: [WorkspaceTerminalSelection.Window] {
-        guard let remote = selectedRemoteSession else { return [] }
-        return selectedRemoteSessionWindows.map { .init($0, hostID: remote.hostId) }
+        guard let remote = selectedRemoteRoom else { return [] }
+        return selectedRemoteRoomWindows.map { .init($0, hostID: remote.hostId) }
     }
 
     private func reconcileRemoteWindowSelection(previous: [WorkspaceTerminalSelection.Window], current: [WorkspaceTerminalSelection.Window]) {
-        guard let remote = selectedRemoteSession else { return }
+        guard let remote = selectedRemoteRoom else { return }
         let old = previous.filter { $0.hostID == remote.hostId && $0.sessionName == remote.sessionName }
         let selected = old.first { $0.id == selectedRemoteWindowId }?.stableId
             ?? current.first { $0.id == selectedRemoteWindowId }?.stableId ?? selectedRemoteWindowId
         let oldActive = old.first(where: \.isWindowActive)?.stableId
         let active = current.first(where: \.isWindowActive)?.stableId
-        let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]
+        let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]
         let id = WorkspaceTerminalSelection.leftWindowID(
             current: selected, orderedIDs: current.map(\.stableId), activeID: active,
             rightSide: tabs?.rightSideWindowIds ?? [],
@@ -1785,12 +1785,12 @@ public struct MainView: View {
 
     @ViewBuilder private var detailContent: some View {
         if
-            let remote = selectedRemoteSession,
+            let remote = selectedRemoteRoom,
             let connection = coordinator.viewerConnectionManager?.connection(for: remote.hostId) {
             let window = selectedRemoteWindow
-            let windows = selectedRemoteSessionWindows.filter { ownsTerminal(hostID: remote.hostId, windowID: $0.stableId) }
+            let windows = selectedRemoteRoomWindows.filter { ownsTerminal(hostID: remote.hostId, windowID: $0.stableId) }
             let tabsKey = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-            let remoteTabs = remoteSessionTabsStates[tabsKey]
+            let remoteTabs = remoteRoomTabsStates[tabsKey]
             let selectedBrowserTab: BrowserTab? = {
                 guard
                     let remoteTabs,
@@ -1801,10 +1801,10 @@ public struct MainView: View {
             VStack(spacing: 0) {
                 RemoteWindowTabBar(
                     windows: windows,
-                    sourcePanes: selectedRemoteSessionWindows.flatMap(\.panes),
+                    sourcePanes: selectedRemoteRoomWindows.flatMap(\.panes),
                     selectedWindow: window,
                     isHostConnected: connection.isHostConnected,
-                    hasCurrentHostState: connection.isHostConnected && coordinator.remoteSessionStore?.hasReceivedState(for: remote.hostId) == true,
+                    hasCurrentHostState: connection.isHostConnected && coordinator.remoteRoomStore?.hasReceivedState(for: remote.hostId) == true,
                     openBrowserTabs: remoteTabs?.openBrowserTabs ?? [],
                     selectedBrowserTabId: remoteTabs?.selectedBrowserTabId,
                     sessionTabs: remoteTabs,
@@ -1812,7 +1812,7 @@ public struct MainView: View {
                         if !ownsTerminal(hostID: remote.hostId, windowID: newWindow.stableId), coordinator.detachedWindows.focus(hostID: remote.hostId, windowID: newWindow.stableId) {
                             return
                         }
-                        let tabs = remoteSessionTabsStates[tabsKey]
+                        let tabs = remoteRoomTabsStates[tabsKey]
                         let payload = TabDragPayload.window(newWindow.stableId)
                         if tabs?.rightSide.contains(payload) == true {
                             // Right-side window: route the click to the
@@ -1896,7 +1896,7 @@ public struct MainView: View {
                         GeometryReader { geometry in
                             WorkbenchTabSwipe(
                                 tabs: remoteTabs,
-                                isEnabled: !isPresentingSessionPicker,
+                                isEnabled: !isPresentingRoomPicker,
                                 excludedRects: exclusions.map { geometry[$0] },
                                 allowsSwipe: { remoteTabs.allowsTabSwipe(onRight: $0) },
                                 onSwipe: selectSwipedTab
@@ -1911,12 +1911,12 @@ public struct MainView: View {
                 }
             }
             .id("\(remote.hostId)-\(remote.sessionName)")
-        } else if let session = currentLocalSession() {
+        } else if let session = currentLocalRoom() {
             let window = selectedWindow
             // Legacy utility-tab flags are presentation-only, never tmux targets.
             let windowID = window?.id ?? ""
             let browserState = fileBrowserStates[session.sessionName]
-            let sessionTabs = sessionFileTabsStates[session.sessionName]
+            let sessionTabs = roomFileTabsStates[session.sessionName]
             let directoryPath = localDirectoryPath(sessionName: session.sessionName, window: window)
             let selectedFileTab: OpenFileTab? = {
                 guard let sessionTabs, let id = sessionTabs.selectedFileTabId else { return nil }
@@ -1933,7 +1933,7 @@ public struct MainView: View {
             VStack(spacing: 0) {
                 if let sessionTabs {
                     WindowTabBar(
-                        session: LocalTmuxSession(sessionName: session.sessionName, windows: session.windows.filter { ownsTerminal(hostID: nil, windowID: $0.stableId) }),
+                        session: LocalRoom(sessionName: session.sessionName, windows: session.windows.filter { ownsTerminal(hostID: nil, windowID: $0.stableId) }),
                         selectedWindow: window,
                         isFileBrowserSelected: isFileBrowserActive && selectedFileTab == nil && selectedBrowserTab == nil,
                         isGitBrowserSelected: isGitActive,
@@ -1947,7 +1947,7 @@ public struct MainView: View {
                             if !ownsTerminal(hostID: nil, windowID: newWindow.stableId), coordinator.detachedWindows.focus(hostID: nil, windowID: newWindow.stableId) {
                                 return
                             }
-                            let tabs = sessionFileTabsStates[session.sessionName]
+                            let tabs = roomFileTabsStates[session.sessionName]
                             let payload = TabDragPayload.window(newWindow.stableId)
                             if tabs?.rightSide.contains(payload) == true {
                                 // Right-side window: route the click to the
@@ -2076,7 +2076,7 @@ public struct MainView: View {
                     isFileBrowserActive: isFileBrowserActive,
                     isGitActive: isGitActive,
                     browserState: browserState,
-                    sessionTabs: sessionFileTabsStates[session.sessionName],
+                    sessionTabs: roomFileTabsStates[session.sessionName],
                     selectedBrowserTab: selectedBrowserTab
                 )
                 .backgroundPreferenceValue(WorkbenchTabSwipeExclusionKey.self) { exclusions in
@@ -2084,7 +2084,7 @@ public struct MainView: View {
                         GeometryReader { geometry in
                             WorkbenchTabSwipe(
                                 tabs: sessionTabs,
-                                isEnabled: !isPresentingSessionPicker,
+                                isEnabled: !isPresentingRoomPicker,
                                 excludedRects: exclusions.map { geometry[$0] },
                                 allowsSwipe: { sessionTabs.allowsTabSwipe(onRight: $0, leftFileBrowserActive: isFileBrowserActive) },
                                 onSwipe: selectSwipedTab
@@ -2098,7 +2098,7 @@ public struct MainView: View {
                     WorkbenchSplitFocus(tabs: sessionTabs) {
                         tabStore.pendingPaneSelection = nil
                         if coordinator.workspaceRecoveryReady, coordinator.workspaceRecovery?.phase != .restoring {
-                            tabStore.userDidSelectSession()
+                            tabStore.userDidSelectRoom()
                         }
                     }
                 }
@@ -2113,13 +2113,13 @@ public struct MainView: View {
                 )
             }
         } else if tmuxService.panes.isEmpty && !settings.hasRemoteHosts {
-            NewSessionContent(
-                title: "New Session",
+            NewRoomContent(
+                title: "New Room",
                 projects: projects,
                 isLoadingProjects: isLoadingProjects,
                 creatingSelection: creatingSelection,
                 onCreate: { request in
-                    createNewSession(request: request)
+                    createNewRoom(request: request)
                 },
                 launchAgents: localLaunchAgents,
                 directorySource: localDirectorySource,
@@ -2148,15 +2148,15 @@ public struct MainView: View {
 
     /// Renders the remote session detail area below the tab bar. When the
     /// session has any tabs flipped to the right pane
-    /// (`SessionFileTabsState.isSplit`), draws a left pane + draggable
+    /// (`RoomFileTabsState.isSplit`), draws a left pane + draggable
     /// divider + right pane laid out side by side. Otherwise renders the
     /// single-pane content unchanged.
     @ViewBuilder
     private func remoteDetailContentArea(
-        remote: RemoteSessionSelection,
+        remote: RemoteRoomSelection,
         connection: ViewerConnection,
         window: TmuxWindow?,
-        sessionTabs: SessionFileTabsState?,
+        sessionTabs: RoomFileTabsState?,
         selectedBrowserTab: BrowserTab?
     ) -> some View {
         if let sessionTabs, sessionTabs.isSplit {
@@ -2190,7 +2190,7 @@ public struct MainView: View {
     }
 
     @ViewBuilder
-    private func remoteFilesContent(_ tab: FileBrowserTab, remote: RemoteSessionSelection, connection: ViewerConnection) -> some View {
+    private func remoteFilesContent(_ tab: FileBrowserTab, remote: RemoteRoomSelection, connection: ViewerConnection) -> some View {
         if
             tabStore.unavailableRemoteFileIDs.contains(tab.id)
             || !coordinator.viewerWorkspaceRecovery.allowsRendering(hostID: remote.hostId, session: remote.sessionName, store: tabStore) {
@@ -2214,18 +2214,18 @@ public struct MainView: View {
     /// `browserLinkBehavior` prompt apply identically to local sessions.
     @ViewBuilder
     private func remoteLeftPaneContent(
-        remote: RemoteSessionSelection,
+        remote: RemoteRoomSelection,
         connection: ViewerConnection,
         window: TmuxWindow?,
         selectedBrowserTab: BrowserTab?
     ) -> some View {
         let tabsKey = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-        if let tabs = remoteSessionTabsStates[tabsKey], let id = tabs.selectedFileTabId, let tab = tabs.directoryTabs[id] {
+        if let tabs = remoteRoomTabsStates[tabsKey], let id = tabs.selectedFileTabId, let tab = tabs.directoryTabs[id] {
             remoteFilesContent(tab, remote: remote, connection: connection)
                 .id(tab.id)
-        } else if let selectedBrowserTab, let tab = remoteSessionTabsStates[tabsKey]?.remoteSimulatorTabs[selectedBrowserTab.id] {
+        } else if let selectedBrowserTab, let tab = remoteRoomTabsStates[tabsKey]?.remoteSimulatorTabs[selectedBrowserTab.id] {
             RemoteSimulatorView(tab: tab, client: connection.relayClient).id("\(tab.id):\(tab.sessionName)")
-        } else if let selectedBrowserTab, let tab = remoteSessionTabsStates[tabsKey]?.remoteBrowserTabs[selectedBrowserTab.id] {
+        } else if let selectedBrowserTab, let tab = remoteRoomTabsStates[tabsKey]?.remoteBrowserTabs[selectedBrowserTab.id] {
             RemoteBrowserView(tab: tab, client: connection.relayClient, onOpenFile: { path in
                 openIndependentResource(.files, hostID: remote.hostId, sessionName: remote.sessionName, location: (path as NSString).deletingLastPathComponent, selectedFile: path)
             }) { opened in
@@ -2233,12 +2233,12 @@ public struct MainView: View {
                 syncHostBrowserTabs(hostId: remote.hostId, sessionName: remote.sessionName, client: connection.relayClient)
                 selectRemoteBrowserTab(opened.id, hostId: remote.hostId, sessionName: remote.sessionName)
             }.id("\(tab.id):\(tab.sessionName)")
-        } else if let selectedBrowserTab, let state = remoteSessionTabsStates[tabsKey]?.agentBrowserStates[selectedBrowserTab.id] {
+        } else if let selectedBrowserTab, let state = remoteRoomTabsStates[tabsKey]?.agentBrowserStates[selectedBrowserTab.id] {
             AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id)
                 .id(selectedBrowserTab.id)
         } else if
             let selectedBrowserTab,
-            let browserTabState = remoteSessionTabsStates[tabsKey]?.browserStates[selectedBrowserTab.id] {
+            let browserTabState = remoteRoomTabsStates[tabsKey]?.browserStates[selectedBrowserTab.id] {
             BrowserTabContentView(
                 state: browserTabState,
                 onTitleChange: { newTitle in
@@ -2304,13 +2304,13 @@ public struct MainView: View {
     /// placeholder.
     @ViewBuilder
     private func remoteRightPaneContent(
-        remote: RemoteSessionSelection,
+        remote: RemoteRoomSelection,
         connection: ViewerConnection,
-        sessionTabs: SessionFileTabsState
+        sessionTabs: RoomFileTabsState
     ) -> some View {
         switch sessionTabs.selectedRight {
         case let .window(id):
-            if let rightWindow = selectedRemoteSessionWindows.first(where: { $0.stableId == id }) {
+            if let rightWindow = selectedRemoteRoomWindows.first(where: { $0.stableId == id }) {
                 RemoteWindowPaneLayoutView(
                     window: rightWindow,
                     connection: connection,
@@ -2412,18 +2412,18 @@ public struct MainView: View {
     // MARK: - Detail Content Area (split-aware)
 
     /// Renders the content area below the tab bar. When the session has any
-    /// tabs sent to the right pane (`SessionFileTabsState.isSplit`), draws a
+    /// tabs sent to the right pane (`RoomFileTabsState.isSplit`), draws a
     /// left pane + draggable divider + right pane laid out side by side.
     /// Otherwise renders the single-pane content unchanged.
     @ViewBuilder
     private func detailContentArea(
         window: LocalTmuxWindow?,
-        session: LocalTmuxSession?,
+        session: LocalRoom?,
         directoryPath: String,
         isFileBrowserActive: Bool,
         isGitActive: Bool,
         browserState: FileBrowserState?,
-        sessionTabs: SessionFileTabsState?,
+        sessionTabs: RoomFileTabsState?,
         selectedBrowserTab: BrowserTab?
     ) -> some View {
         if let sessionTabs, sessionTabs.isSplit, let session {
@@ -2468,12 +2468,12 @@ public struct MainView: View {
     @ViewBuilder
     private func leftPaneContent(
         window: LocalTmuxWindow?,
-        session: LocalTmuxSession?,
+        session: LocalRoom?,
         directoryPath: String,
         isFileBrowserActive: Bool,
         isGitActive: Bool,
         browserState: FileBrowserState?,
-        sessionTabs: SessionFileTabsState?,
+        sessionTabs: RoomFileTabsState?,
         selectedBrowserTab: BrowserTab?
     ) -> some View {
         if let id = sessionTabs?.selectedFileTabId, let tab = sessionTabs?.directoryTabs[id] {
@@ -2493,7 +2493,7 @@ public struct MainView: View {
         } else if
             let selectedBrowserTab,
             let session,
-            let browserTabState = sessionFileTabsStates[session.sessionName]?.browserStates[selectedBrowserTab.id] {
+            let browserTabState = roomFileTabsStates[session.sessionName]?.browserStates[selectedBrowserTab.id] {
             BrowserTabContentView(
                 state: browserTabState,
                 onTitleChange: { newTitle in
@@ -2680,7 +2680,7 @@ public struct MainView: View {
     private func localDirectoryPath(sessionName: String, window: LocalTmuxWindow?, onRight: Bool = false) -> String {
         WorkbenchDirectoryContext.resolve(
             terminalPath: window?.activePane?.currentPath,
-            tabs: sessionFileTabsStates[sessionName],
+            tabs: roomFileTabsStates[sessionName],
             retainedGitPath: gitWorkbenchStores[sessionName]?.path,
             homeDirectory: NSHomeDirectory(),
             onRight: onRight
@@ -2712,7 +2712,7 @@ public struct MainView: View {
         sessionName: String,
         directoryPath: String,
         browserState: FileBrowserState?,
-        sessionTabs: SessionFileTabsState
+        sessionTabs: RoomFileTabsState
     ) -> some View {
         switch sessionTabs.selectedRight {
         case let .window(id):
@@ -2726,7 +2726,7 @@ public struct MainView: View {
                         handleTerminalURLClick(
                             url,
                             directoryPath: directoryPath,
-                            session: tmuxService.session(named: sessionName),
+                            session: tmuxService.room(named: sessionName),
                             window: window,
                             paneID: paneID,
                             behaviorOverride: behavior
@@ -2834,7 +2834,7 @@ public struct MainView: View {
     // MARK: - Toolbar
 
     private var workspaceTitle: String {
-        let title = selectedSessionTitle ?? "CtrlX"
+        let title = selectedRoomTitle ?? "CtrlX"
         return detachedWorkspace == nil ? title : "\(title) — Workspace"
     }
 
@@ -2867,10 +2867,10 @@ public struct MainView: View {
                 .accessibilityIdentifier("dashboard-open")
             }
             ToolbarItem(id: "ctrlx.toolbar.session-switcher", placement: .navigation) {
-                Button { showingSessionSwitcher = true } label: {
-                    Label("Switch Session", symbol: .magnifyingglass)
+                Button { showingRoomSwitcher = true } label: {
+                    Label("Switch Room", symbol: .magnifyingglass)
                 }
-                .help(settings.keyboardShortcuts.help("Switch Session", for: .switchSession))
+                .help(settings.keyboardShortcuts.help("Switch Room", for: .switchRoom))
                 .accessibilityIdentifier("session-switcher-button")
             }
         }
@@ -2894,14 +2894,14 @@ public struct MainView: View {
     }
 
     @ViewBuilder private var workbenchTabToolbar: some View {
-        if let sessionName = selectedRemoteSession?.sessionName ?? currentLocalSessionName {
+        if let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
             activeWorkflowControl
             makeTabToolbar(sessionName: sessionName)
         }
     }
 
     @ViewBuilder private var activeWorkflowControl: some View {
-        let hostID = selectedRemoteSession?.hostId
+        let hostID = selectedRemoteRoom?.hostId
         let target = terminalSplitTarget
         if let target, let pane = terminalMenuPane(hostID: hostID, paneID: target.paneID), pane.agentSession != nil, let identity = pane.workspaceIdentity {
             let endpoint: AgentWorkflowEndpoint? = hostID == nil ? coordinator.localWorkflowEndpoint() : hostID.flatMap { id in
@@ -2918,11 +2918,11 @@ public struct MainView: View {
     }
 
     private func makeTabToolbar(sessionName: String) -> WorkbenchTabToolbar {
-        let hostID = selectedRemoteSession?.hostId
-        let tabs = currentSessionTabs
+        let hostID = selectedRemoteRoom?.hostId
+        let tabs = currentRoomTabs
         let target = terminalSplitTarget
         let panes: [PaneState] = target.map { target in
-            hostID.map { coordinator.remoteSessionStore?.windows(for: $0).flatMap(\.panes) ?? [] }
+            hostID.map { coordinator.remoteRoomStore?.windows(for: $0).flatMap(\.panes) ?? [] }
                 .map { $0.filter { target.matchesWindow(pane: $0) } }
                 ?? windowManager.paneStates.values.filter { target.matchesWindow(pane: $0) }
         } ?? []
@@ -2978,7 +2978,7 @@ public struct MainView: View {
                 sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: target?.paneID),
                 unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) },
                 sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes),
-                allowsOtherDirectory: hostID.map { coordinator.remoteSessionStore?.hostsSupportingAgentForkDirectory.contains($0) == true } ?? true
+                allowsOtherDirectory: hostID.map { coordinator.remoteRoomStore?.hostsSupportingAgentForkDirectory.contains($0) == true } ?? true
             ) { destination in
                 pendingAgentFork = agentForkConfiguration(panes: panes, hostID: hostID, destination: destination, focusedPaneID: target?.paneID)
             },
@@ -2987,7 +2987,7 @@ public struct MainView: View {
             sourceIsAgent: source?.agentSession != nil, revealSource: reveal,
             select: { payload in
                 tabs?.isRightPaneFocused = tabs?.rightSide.contains(payload) == true
-                if let remote = selectedRemoteSession {
+                if let remote = selectedRemoteRoom {
                     selectRemoteTab(payload, remote: remote)
                 } else {
                     switch payload {
@@ -3136,7 +3136,7 @@ public struct MainView: View {
         automaticTabFit.cancel()
         attachError = nil
 
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             let requests = visibleRemoteResizeRequests(remote: remote)
             Task {
                 await performResize(requests)
@@ -3161,9 +3161,9 @@ public struct MainView: View {
     }
 
     private func requestAutomaticTabFit(windowID: String? = nil) {
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             automaticTabFit.request(.init(hostID: remote.hostId, sessionName: remote.sessionName, windowID: windowID))
-        } else if let session = currentLocalSession() {
+        } else if let session = currentLocalRoom() {
             automaticTabFit.request(.init(hostID: nil, sessionName: session.sessionName, windowID: windowID))
         }
     }
@@ -3176,7 +3176,7 @@ public struct MainView: View {
             let windowID = focusedTerminalWindowID else { return }
         let target = TerminalTabFit.Target(
             hostID: hostID,
-            sessionName: selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName ?? "",
+            sessionName: selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName ?? "",
             windowID: windowID
         )
         let input = terminalFitInput(for: target)
@@ -3190,12 +3190,12 @@ public struct MainView: View {
     private var focusedTerminalWindowID: String? {
         guard
             let focused = terminalQuickActions.active, focused.isAvailable,
-            focused.hostID == selectedRemoteSession?.hostId else { return nil }
-        if selectedRemoteSession != nil {
-            return selectedRemoteSessionWindows.first { $0.panes.contains { $0.paneId == focused.paneID } }?.stableId
+            focused.hostID == selectedRemoteRoom?.hostId else { return nil }
+        if selectedRemoteRoom != nil {
+            return selectedRemoteRoomWindows.first { $0.panes.contains { $0.paneId == focused.paneID } }?.stableId
         }
         return tmuxService.windows.first {
-            $0.sessionName == currentLocalSession()?.sessionName && $0.panes.contains { $0.paneId == focused.paneID }
+            $0.sessionName == currentLocalRoom()?.sessionName && $0.panes.contains { $0.paneId == focused.paneID }
         }?.stableId
     }
 
@@ -3214,24 +3214,24 @@ public struct MainView: View {
     }
 
     private func terminalFitInput(for pending: TerminalTabFit.Target) -> AutomaticTabFitInput {
-        let hostID = selectedRemoteSession?.hostId
-        let sessionName = selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName ?? ""
-        let tabs: SessionFileTabsState?
+        let hostID = selectedRemoteRoom?.hostId
+        let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName ?? ""
+        let tabs: RoomFileTabsState?
         let windowID: String?
         let isAvailable: Bool
         let isSeeded: Bool
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-            tabs = remoteSessionTabsStates[key]
+            tabs = remoteRoomTabsStates[key]
             windowID = selectedRemoteWindow?.stableId
             let client = coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.relayClient
             isAvailable = client?.isHostConnected == true && client?.hostSupportsTerminalFit == true
             isSeeded = detachedWorkspace != nil || seededRemoteSessions.contains(key)
                 || tabStore.restoredRemoteSessions.contains(key)
         } else {
-            tabs = sessionFileTabsStates[sessionName]
+            tabs = roomFileTabsStates[sessionName]
             windowID = selectedWindow?.stableId
-            isAvailable = currentLocalSession() != nil
+            isAvailable = currentLocalRoom() != nil
             isSeeded = detachedWorkspace != nil || seededFolders[sessionName] != nil
                 || tabStore.restoredLocalSessions.contains(sessionName)
         }
@@ -3294,7 +3294,7 @@ public struct MainView: View {
     }
 
     private func visibleLocalResizeRequests() -> [TerminalFitRequest] {
-        guard let session = currentLocalSession() else { return [] }
+        guard let session = currentLocalRoom() else { return [] }
         var visibleWindows = selectedWindow.map { [$0] } ?? []
         if
             let rightWindow = rightPaneTerminalWindow(),
@@ -3302,7 +3302,7 @@ public struct MainView: View {
             visibleWindows.append(rightWindow)
         }
 
-        let tabs = sessionFileTabsStates[session.sessionName]
+        let tabs = roomFileTabsStates[session.sessionName]
         return visibleWindows.filter { ownsTerminal(hostID: nil, windowID: $0.stableId) }.map { window in
             resizeRequest(
                 hostID: nil, sessionName: session.sessionName,
@@ -3313,17 +3313,17 @@ public struct MainView: View {
     }
 
     private func visibleRemoteResizeRequests(
-        remote: RemoteSessionSelection
+        remote: RemoteRoomSelection
     ) -> [TerminalFitRequest] {
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-        let tabs = remoteSessionTabsStates[key]
+        let tabs = remoteRoomTabsStates[key]
         var visibleWindows = selectedRemoteWindow.map { [$0] } ?? []
         if
             let tabs,
             tabs.isSplit,
             case let .window(rightWindowId) = tabs.selectedRight,
             rightWindowId != selectedRemoteWindow?.stableId,
-            let rightWindow = selectedRemoteSessionWindows.first(where: {
+            let rightWindow = selectedRemoteRoomWindows.first(where: {
                 $0.stableId == rightWindowId
             }) {
             visibleWindows.append(rightWindow)
@@ -3415,8 +3415,8 @@ public struct MainView: View {
     /// (file explorer, file tab, browser tab), or when the layout is not split.
     private func rightPaneTerminalWindow() -> LocalTmuxWindow? {
         guard
-            let sessionName = currentLocalSession()?.sessionName,
-            let tabs = sessionFileTabsStates[sessionName],
+            let sessionName = currentLocalRoom()?.sessionName,
+            let tabs = roomFileTabsStates[sessionName],
             tabs.isSplit,
             case let .window(rightWindowId) = tabs.selectedRight
         else {
@@ -3429,11 +3429,11 @@ public struct MainView: View {
 
     private func remoteRightPaneTerminalWindow() -> TmuxWindow? {
         guard
-            let remote = selectedRemoteSession,
-            let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)],
+            let remote = selectedRemoteRoom,
+            let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)],
             case let .window(id) = tabs.selectedRight,
             tabs.rightSide.contains(.window(id)) else { return nil }
-        return selectedRemoteSessionWindows.first {
+        return selectedRemoteRoomWindows.first {
             $0.stableId == id && ownsTerminal(hostID: remote.hostId, windowID: id)
         }
     }
@@ -3461,15 +3461,15 @@ public struct MainView: View {
             let sessionName = selected.sessionName
             scrollToWindowId = sessionName
         } else if
-            selectedWindow == nil, selectedRemoteSession == nil, newSessionPaneIds.count == 1,
+            selectedWindow == nil, selectedRemoteRoom == nil, newSessionPaneIds.count == 1,
             let newPaneId = newSessionPaneIds.first,
             let containingWindow = tmuxService.windows.first(where: { $0.panes.contains { $0.paneId == newPaneId } }),
-            let session = tmuxService.session(named: containingWindow.sessionName) {
+            let session = tmuxService.room(named: containingWindow.sessionName) {
             // Nothing selected and a single new session appeared - auto-select its
             // tmux-active window, mirroring the sidebar-click behavior. Selecting the
             // window that merely *contains* the agent pane would show the wrong window
             // whenever tmux's active window differs from the agent's window (issue #653).
-            let rightSideIds = sessionFileTabsStates[session.sessionName]?.rightSideWindowIds ?? []
+            let rightSideIds = roomFileTabsStates[session.sessionName]?.rightSideWindowIds ?? []
             if let pick = session.leftPaneWindow(excludingRightSide: rightSideIds) {
                 selectedWindow = pick
                 scrollToWindowId = pick.sessionName
@@ -3498,14 +3498,14 @@ public struct MainView: View {
         case let .local(paneId):
             guard
                 let pane = windowManager.paneStates[paneId],
-                let session = tmuxService.session(named: pane.sessionName) else { return }
-            if selectedRemoteSession != nil || currentLocalSession()?.sessionName != pane.sessionName {
-                selectLocalSession(session)
+                let session = tmuxService.room(named: pane.sessionName) else { return }
+            if selectedRemoteRoom != nil || currentLocalRoom()?.sessionName != pane.sessionName {
+                selectLocalRoom(session)
             }
             tabStore.requestPaneSelection(hostID: nil, pane: pane)
         case let .remote(hostId, hostName, paneId):
-            guard let pane = coordinator.remoteSessionStore?.paneState(for: paneId, hostId: hostId) else { return }
-            selectRemoteSession(.init(hostId: hostId, hostName: hostName, sessionName: pane.sessionName))
+            guard let pane = coordinator.remoteRoomStore?.paneState(for: paneId, hostId: hostId) else { return }
+            selectRemoteRoom(.init(hostId: hostId, hostName: hostName, sessionName: pane.sessionName))
             selectedWindow = nil
             tabStore.requestPaneSelection(hostID: hostId, pane: pane)
         }
@@ -3513,18 +3513,18 @@ public struct MainView: View {
 
     private var isPaneSelectionReady: Bool {
         guard isLayoutStoreReady, coordinator.workspaceRecoveryReady else { return false }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             return seedingRemoteSessions[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)] == nil
         }
-        guard let sessionName = currentLocalSessionName, !seedingSessions.contains(sessionName) else { return false }
+        guard let sessionName = currentLocalRoomName, !seedingSessions.contains(sessionName) else { return false }
         return seededFolders[sessionName] != nil || tabStore.restoredLocalSessions.contains(sessionName)
             || resolveFolder(forSession: sessionName) == nil
     }
 
-    private func applyPendingPaneSelection(in session: SidebarSessionSelection?, requestID: UUID) {
+    private func applyPendingPaneSelection(in session: SidebarRoomSelection?, requestID: UUID) {
         guard
             detachedWorkspace == nil, isPaneSelectionReady,
-            session == sidebarSessionSelection.wrappedValue,
+            session == sidebarRoomSelection.wrappedValue,
             tabStore.pendingPaneSelection?.id == requestID,
             let request = tabStore.takePaneSelection(in: session) else { return }
         showSourcePane(request.pane, hostID: request.hostID)
@@ -3536,7 +3536,7 @@ public struct MainView: View {
         await tmuxService.refreshPanes()
     }
 
-    private func renameLocalSession(from sessionName: String, to newName: String, expectedWorkspacePane: WorkspacePaneIdentity?) {
+    private func renameLocalRoom(from sessionName: String, to newName: String, expectedWorkspacePane: WorkspacePaneIdentity?) {
         guard let expectedWorkspacePane else {
             attachError = "The terminal is still being discovered. Try again in a moment."
             return
@@ -3547,7 +3547,7 @@ public struct MainView: View {
                 try await tmuxService.renameSession(from: sessionName, to: newName, expectedWorkspacePane: expectedWorkspacePane)
                 let newPanes = await tmuxService.refreshPanes()
                 windowManager.updatePaneStates(from: newPanes)
-                for rename in SessionRenameMapping.detect(from: oldPanes, to: newPanes) {
+                for rename in RoomRenameMapping.detect(from: oldPanes, to: newPanes) {
                     migrateLocalSessionState(rename)
                 }
                 await coordinator.paneStreamManager.updateMonitoring(panes: newPanes)
@@ -3562,13 +3562,13 @@ public struct MainView: View {
     /// window ID as a key. This is idempotent because the old keys disappear on
     /// the first pass; both the explicit rename action and pane-snapshot change
     /// detection may call it during the same render cycle.
-    private func migrateLocalSessionState(_ rename: SessionRenameMapping) {
+    private func migrateLocalSessionState(_ rename: RoomRenameMapping) {
         let oldName = rename.oldName
         let newName = rename.newName
 
         coordinator.detachedWindows.renameSession(hostID: nil, from: oldName, to: newName, windowIDs: rename.windowIDs)
-        if selectedLocalSessionName == oldName {
-            selectedLocalSessionName = newName
+        if selectedLocalRoomName == oldName {
+            selectedLocalRoomName = newName
         }
 
         coordinator.agentBrowser.renameManualTabs(
@@ -3633,9 +3633,9 @@ public struct MainView: View {
         }
     }
 
-    private func requestCloseSession(_ sessionName: String) {
-        if let session = coordinator.resourceSessions.sessions.first(where: { $0.name == sessionName }) {
-            closeConfirmation = .init(target: .resourceSession(session, hostID: nil), runningProcesses: [])
+    private func requestCloseRoom(_ sessionName: String) {
+        if let session = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName }) {
+            closeConfirmation = .init(target: .resourceRoom(session, hostID: nil), runningProcesses: [])
             return
         }
         guard let identity = tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity else {
@@ -3680,21 +3680,21 @@ public struct MainView: View {
         }
     }
 
-    private var sessionSwitcherItems: [SessionSwitcherItem] {
-        orderedSidebarSessions().map { entry in
+    private var roomSwitcherItems: [RoomSwitcherItem] {
+        orderedSidebarRooms().map { entry in
             switch entry {
             case let .local(session):
-                SessionSwitcherItem(
+                RoomSwitcherItem(
                     id: .local(sessionName: session.sessionName),
                     name: session.sessionName,
-                    title: localSessionSortData(session).primaryLabel,
+                    title: localRoomSortData(session).primaryLabel,
                     host: "This Mac"
                 )
             case let .remote(hostID, hostName, session):
-                SessionSwitcherItem(
+                RoomSwitcherItem(
                     id: .remote(hostID: hostID, sessionName: session.sessionName),
                     name: session.sessionName,
-                    title: remoteSessionPrimaryLabel(hostId: hostID, sessionName: session.sessionName) ?? session.sessionName,
+                    title: remoteRoomPrimaryLabel(hostId: hostID, sessionName: session.sessionName) ?? session.sessionName,
                     host: hostName,
                     isAvailable: coordinator.viewerConnectionManager?.connection(for: hostID)?.isHostConnected == true
                 )
@@ -3702,34 +3702,34 @@ public struct MainView: View {
         }
     }
 
-    private var currentSessionTabs: SessionFileTabsState? {
-        if let remote = selectedRemoteSession {
-            return remoteSessionTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]
+    private var currentRoomTabs: RoomFileTabsState? {
+        if let remote = selectedRemoteRoom {
+            return remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]
         }
-        return currentLocalSessionName.flatMap { sessionFileTabsStates[$0] }
+        return currentLocalRoomName.flatMap { roomFileTabsStates[$0] }
     }
 
     private var targetsRightPane: Bool {
-        currentSessionTabs?.isSplit == true && currentSessionTabs?.isRightPaneFocused == true
+        currentRoomTabs?.isSplit == true && currentRoomTabs?.isRightPaneFocused == true
     }
 
     private var menuTerminalWindowID: String? {
         if targetsRightPane {
-            return currentSessionTabs?.selectedRight?.windowId
+            return currentRoomTabs?.selectedRight?.windowId
         }
-        return selectedRemoteSession == nil ? selectedWindow?.stableId : selectedRemoteWindow?.stableId
+        return selectedRemoteRoom == nil ? selectedWindow?.stableId : selectedRemoteWindow?.stableId
     }
 
     private var terminalSplitTarget: TerminalContentMenuTarget? {
-        guard !isPresentingSessionPicker, let windowID = menuTerminalWindowID else { return nil }
+        guard !isPresentingRoomPicker, let windowID = menuTerminalWindowID else { return nil }
         if !targetsRightPane {
             guard
-                currentSessionTabs?.selectedFileTabId == nil, currentSessionTabs?.selectedBrowserTabId == nil,
-                selectedRemoteSession != nil || (currentSessionTabs?.isGitSelected != true && !showsLocalFileTree(for: selectedWindow)) else { return nil }
+                currentRoomTabs?.selectedFileTabId == nil, currentRoomTabs?.selectedBrowserTabId == nil,
+                selectedRemoteRoom != nil || (currentRoomTabs?.isGitSelected != true && !showsLocalFileTree(for: selectedWindow)) else { return nil }
         }
-        let hostID = selectedRemoteSession?.hostId
-        let sessionName = selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName ?? ""
-        let panes = hostID.map { coordinator.remoteSessionStore?.windows(for: $0).flatMap(\.panes) ?? [] }
+        let hostID = selectedRemoteRoom?.hostId
+        let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName ?? ""
+        let panes = hostID.map { coordinator.remoteRoomStore?.windows(for: $0).flatMap(\.panes) ?? [] }
             ?? Array(windowManager.paneStates.values)
         return TerminalContentMenuTarget.focused(
             hostID: hostID, sessionName: sessionName, windowID: windowID,
@@ -3743,8 +3743,8 @@ public struct MainView: View {
         let pane: PaneState?
         let title: String
         if let hostID = target.hostID {
-            pane = coordinator.remoteSessionStore?.paneState(for: target.paneID, hostId: hostID)
-            title = coordinator.remoteSessionStore?.windows(for: hostID).first { $0.stableId == target.windowID }?.windowName ?? target.sessionName
+            pane = coordinator.remoteRoomStore?.paneState(for: target.paneID, hostId: hostID)
+            title = coordinator.remoteRoomStore?.windows(for: hostID).first { $0.stableId == target.windowID }?.windowName ?? target.sessionName
         } else {
             pane = windowManager.paneStates[target.paneID]
             title = tmuxService.windows.first { $0.stableId == target.windowID }?.windowName ?? target.sessionName
@@ -3776,7 +3776,7 @@ public struct MainView: View {
         guard canCreateTerminal, let target = terminalSplitTarget else { return }
         let binding = terminalMenuBinding(for: target)
         guard terminalMenuTargetIsCurrent(target, binding: binding) else { return }
-        let selection = sidebarSessionSelection.wrappedValue
+        let selection = sidebarRoomSelection.wrappedValue
         isCreatingTerminal = true
         Task {
             defer { isCreatingTerminal = false }
@@ -3808,7 +3808,7 @@ public struct MainView: View {
                     windowManager.updatePaneStates(from: tmuxService.panes)
                 }
                 guard
-                    sidebarSessionSelection.wrappedValue == selection,
+                    sidebarRoomSelection.wrappedValue == selection,
                     let current = terminalSplitTarget, current.hostID == target.hostID,
                     current.windowID == target.windowID,
                     current.workspacePane?.isSameWindow(as: target.workspacePane) == true else { return }
@@ -3838,22 +3838,22 @@ public struct MainView: View {
     }
 
     private var forkShortcutTarget: AgentForkShortcut.Target? {
-        guard !isPresentingSessionPicker, pendingAgentFork == nil, !isCreatingAgentTab, !isQuickForkPending, let id = menuTerminalWindowID else { return nil }
+        guard !isPresentingRoomPicker, pendingAgentFork == nil, !isCreatingAgentTab, !isQuickForkPending, let id = menuTerminalWindowID else { return nil }
         if !targetsRightPane {
             guard
-                currentSessionTabs?.selectedFileTabId == nil, currentSessionTabs?.selectedBrowserTabId == nil,
-                selectedRemoteSession != nil || (currentSessionTabs?.isGitSelected != true && !showsLocalFileTree(for: selectedWindow))
+                currentRoomTabs?.selectedFileTabId == nil, currentRoomTabs?.selectedBrowserTabId == nil,
+                selectedRemoteRoom != nil || (currentRoomTabs?.isGitSelected != true && !showsLocalFileTree(for: selectedWindow))
             else { return nil }
         }
-        let hostID = selectedRemoteSession?.hostId
+        let hostID = selectedRemoteRoom?.hostId
         let panes: [PaneState]
         if let hostID {
             guard
                 agentForkUnavailableReason(hostID: hostID) == nil,
                 coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsAgentForkInheritance == true else { return nil }
-            panes = selectedRemoteSessionWindows.first { $0.stableId == id }?.panes ?? []
+            panes = selectedRemoteRoomWindows.first { $0.stableId == id }?.panes ?? []
         } else {
-            panes = currentLocalSession()?.windows.first { $0.stableId == id }?.panes
+            panes = currentLocalRoom()?.windows.first { $0.stableId == id }?.panes
                 .compactMap { windowManager.paneStates[$0.paneId] } ?? []
         }
         let focused = terminalQuickActions.active.flatMap { $0.hostID == hostID && $0.isAvailable ? $0.paneID : nil }
@@ -3867,38 +3867,38 @@ public struct MainView: View {
 
     private func focusRightTerminal(_ id: String) {
         let paneID: String?
-        if selectedRemoteSession != nil {
-            paneID = selectedRemoteSessionWindows.first { $0.stableId == id }?.activePane?.paneId
+        if selectedRemoteRoom != nil {
+            paneID = selectedRemoteRoomWindows.first { $0.stableId == id }?.activePane?.paneId
         } else {
-            paneID = currentLocalSession()?.windows.first { $0.stableId == id }?.activePane?.paneId
+            paneID = currentLocalRoom()?.windows.first { $0.stableId == id }?.activePane?.paneId
         }
         if let paneID {
-            terminalQuickActions.requestFocus(hostID: selectedRemoteSession?.hostId, paneID: paneID)
+            terminalQuickActions.requestFocus(hostID: selectedRemoteRoom?.hostId, paneID: paneID)
         }
         requestAutomaticTabFit(windowID: id)
     }
 
     private var rightTabEntries: [TabDragPayload] {
-        guard let tabs = currentSessionTabs else { return [] }
-        guard let session = selectedRemoteSession?.sessionName ?? currentLocalSessionName else { return [] }
-        let ids = selectedRemoteSession == nil
-            ? currentLocalSession()?.windows.map(\.stableId) ?? [] : selectedRemoteSessionWindows.map(\.stableId)
+        guard let tabs = currentRoomTabs else { return [] }
+        guard let session = selectedRemoteRoom?.sessionName ?? currentLocalRoomName else { return [] }
+        let ids = selectedRemoteRoom == nil
+            ? currentLocalRoom()?.windows.map(\.stableId) ?? [] : selectedRemoteRoomWindows.map(\.stableId)
         let order = TabDragPayload.reconciledOrder(
-            windowIds: ids.filter { ownsTerminal(hostID: selectedRemoteSession?.hostId, windowID: $0) },
+            windowIds: ids.filter { ownsTerminal(hostID: selectedRemoteRoom?.hostId, windowID: $0) },
             fileTabIds: tabs.openFileTabs.map(\.id), browserTabIds: tabs.openBrowserTabs.map(\.id),
-            storedOrder: tabs.tabOrder, includeFileExplorer: false, includeGit: selectedRemoteSession == nil
+            storedOrder: tabs.tabOrder, includeFileExplorer: false, includeGit: selectedRemoteRoom == nil
         )
-        return tabNavigationOrder(order, tabs: tabs, session: session, hostID: selectedRemoteSession?.hostId, rightSide: true)
+        return tabNavigationOrder(order, tabs: tabs, session: session, hostID: selectedRemoteRoom?.hostId, rightSide: true)
     }
 
-    private func tabNavigationOrder(_ order: [TabDragPayload], tabs: SessionFileTabsState?, session: String, hostID: String?, rightSide: Bool = false) -> [TabDragPayload] {
+    private func tabNavigationOrder(_ order: [TabDragPayload], tabs: RoomFileTabsState?, session: String, hostID: String?, rightSide: Bool = false) -> [TabDragPayload] {
         guard let tabs else { return order }
         let displayed = tabs.presentedTabOrder(order, panes: navigationSourcePanes, layout: sharedTabLayout(hostID: hostID, session: session)?.snapshot)
         return tabs.tabStripEntries(displayed.filter { tabs.rightSide.contains($0) == rightSide }).flatMap(\.tabs)
     }
 
     private func selectAdjacentRightTab(direction: Int) {
-        guard let tabs = currentSessionTabs else { return }
+        guard let tabs = currentRoomTabs else { return }
         let entries = rightTabEntries
         guard
             let selected = tabs.selectedRight,
@@ -3908,24 +3908,24 @@ public struct MainView: View {
 
     private var navigationSourcePanes: [PaneState] {
         let panes: [PaneState]
-        if selectedRemoteSession != nil {
-            panes = selectedRemoteSessionWindows.flatMap(\.panes)
+        if selectedRemoteRoom != nil {
+            panes = selectedRemoteRoomWindows.flatMap(\.panes)
         } else {
-            guard let session = currentLocalSession() else { return [] }
+            guard let session = currentLocalRoom() else { return [] }
             panes = tmuxService.windows.filter { $0.sessionName == session.sessionName }
                 .flatMap(\.panes).compactMap { windowManager.paneStates[$0.paneId] }
         }
-        let windows = PaneLinkedTabs.ordered(panes.map(\.stableWindowId), stored: currentSessionTabs?.tabOrder.compactMap(\.windowId) ?? [])
+        let windows = PaneLinkedTabs.ordered(panes.map(\.stableWindowId), stored: currentRoomTabs?.tabOrder.compactMap(\.windowId) ?? [])
         return windows.flatMap { id in panes.filter { $0.stableWindowId == id } }
     }
 
     private func adjacentTab(to current: TabDragPayload, in order: [TabDragPayload], direction: Int) -> TabDragPayload? {
-        let entries = currentSessionTabs?.tabStripEntries(order) ?? order.map(SessionTabEntry<TabDragPayload>.tab)
-        switch SessionTabEntry.navigationDestination(from: current, in: entries, direction: direction) {
+        let entries = currentRoomTabs?.tabStripEntries(order) ?? order.map(RoomTabEntry<TabDragPayload>.tab)
+        switch RoomTabEntry.navigationDestination(from: current, in: entries, direction: direction) {
         case let .tab(tab): return tab
         case let .sourcePane(id):
             guard let pane = navigationSourcePanes.first(where: { $0.paneId == id }) else { return nil }
-            showSourcePane(pane, hostID: selectedRemoteSession?.hostId)
+            showSourcePane(pane, hostID: selectedRemoteRoom?.hostId)
             return nil
         case nil: return nil
         }
@@ -3959,7 +3959,7 @@ public struct MainView: View {
     }
 
     private func showSourcePane(_ pane: PaneState, hostID: String?) {
-        let live = hostID.flatMap { coordinator.remoteSessionStore?.paneState(for: pane.paneId, hostId: $0) }
+        let live = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: pane.paneId, hostId: $0) }
             ?? (hostID == nil ? windowManager.paneStates[pane.paneId] : nil)
         guard
             let live, live.sessionName == pane.sessionName, live.stableWindowId == pane.stableWindowId,
@@ -3970,15 +3970,15 @@ public struct MainView: View {
             return
         }
         if let hostID {
-            if selectedRemoteSession?.hostId != hostID || selectedRemoteSession?.sessionName != pane.sessionName {
-                selectRemoteSession(.init(hostId: hostID, hostName: settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID, sessionName: pane.sessionName))
+            if selectedRemoteRoom?.hostId != hostID || selectedRemoteRoom?.sessionName != pane.sessionName {
+                selectRemoteRoom(.init(hostId: hostID, hostName: settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID, sessionName: pane.sessionName))
             }
-        } else if selectedRemoteSession != nil || currentLocalSession()?.sessionName != pane.sessionName {
-            guard let session = tmuxService.session(named: pane.sessionName) else { return }
-            selectLocalSession(session)
+        } else if selectedRemoteRoom != nil || currentLocalRoom()?.sessionName != pane.sessionName {
+            guard let session = tmuxService.room(named: pane.sessionName) else { return }
+            selectLocalRoom(session)
         }
-        let onRight = currentSessionTabs?.rightSide.contains(.window(pane.stableWindowId)) == true
-        currentSessionTabs?.isRightPaneFocused = onRight
+        let onRight = currentRoomTabs?.rightSide.contains(.window(pane.stableWindowId)) == true
+        currentRoomTabs?.isRightPaneFocused = onRight
         if onRight {
             selectRightTab(.window(pane.stableWindowId))
         } else {
@@ -3998,18 +3998,18 @@ public struct MainView: View {
     }
 
     private func selectRightTab(_ entry: TabDragPayload) {
-        if case let .window(id) = entry, let sessionName = currentLocalSessionName, let tabs = currentSessionTabs {
+        if case let .window(id) = entry, let sessionName = currentLocalRoomName, let tabs = currentRoomTabs {
             selectLocalRightTerminal(id, sessionName: sessionName, tabs: tabs)
-        } else if case let .file(id) = entry, let sessionName = currentLocalSessionName {
+        } else if case let .file(id) = entry, let sessionName = currentLocalRoomName {
             selectFileTab(id, sessionName: sessionName, windowId: selectedWindow?.id)
-        } else if case let .browser(id) = entry, let sessionName = currentLocalSessionName {
+        } else if case let .browser(id) = entry, let sessionName = currentLocalRoomName {
             selectBrowserTab(id, sessionName: sessionName, windowId: selectedWindow?.id)
         } else {
             recordUserTabSelection(onRight: true)
             if let id = entry.windowId {
-                currentSessionTabs?.selectRemoteRightTerminal(id)
+                currentRoomTabs?.selectRemoteRightTerminal(id)
             } else {
-                currentSessionTabs?.selectedRight = entry
+                currentRoomTabs?.selectedRight = entry
             }
         }
         if case let .window(id) = entry {
@@ -4018,11 +4018,11 @@ public struct MainView: View {
     }
 
     private func closeRightTab() {
-        guard let selected = currentSessionTabs?.selectedRight else { return }
-        if let remote = selectedRemoteSession {
+        guard let selected = currentRoomTabs?.selectedRight else { return }
+        if let remote = selectedRemoteRoom {
             switch selected {
             case let .window(id):
-                if let window = selectedRemoteSessionWindows.first(where: { $0.stableId == id }) {
+                if let window = selectedRemoteRoomWindows.first(where: { $0.stableId == id }) {
                     requestCloseRemoteWindow(window, hostId: remote.hostId)
                 }
             case let .file(id): closeRemoteFileTab(id, hostID: remote.hostId, sessionName: remote.sessionName)
@@ -4030,7 +4030,7 @@ public struct MainView: View {
             case .fileExplorer,
                  .git: break
             }
-        } else if let session = currentLocalSession() {
+        } else if let session = currentLocalRoom() {
             switch selected {
             case let .window(id):
                 if let window = session.windows.first(where: { $0.stableId == id }) {
@@ -4046,15 +4046,15 @@ public struct MainView: View {
 
     private var canCreateTerminal: Bool {
         guard !isCreatingTerminal else { return false }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             return coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.isHostConnected == true
         }
-        return currentLocalSession() != nil
+        return currentLocalRoom() != nil
     }
 
     private func terminalMenuPane(hostID: String?, paneID: String) -> PaneState? {
         if let hostID {
-            return coordinator.remoteSessionStore?.paneState(for: paneID, hostId: hostID)
+            return coordinator.remoteRoomStore?.paneState(for: paneID, hostId: hostID)
         }
         return windowManager.paneStates[paneID]
     }
@@ -4069,8 +4069,8 @@ public struct MainView: View {
     }
 
     private func terminalMenuWindowMatches(_ target: TerminalContentMenuTarget) -> Bool {
-        target.hostID == selectedRemoteSession?.hostId
-            && target.sessionName == (selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName)
+        target.hostID == selectedRemoteRoom?.hostId
+            && target.sessionName == (selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName)
             && ownsTerminal(hostID: target.hostID, windowID: target.windowID)
     }
 
@@ -4203,7 +4203,7 @@ public struct MainView: View {
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
         let client = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient }
-        let store = coordinator.remoteSessionStore
+        let store = coordinator.remoteRoomStore
         let hasCurrentHostState = hostID.map { store?.hasReceivedState(for: $0) == true } ?? true
         let unavailableReason = available ? nil : "This terminal changed or is not ready."
         let restartReason = hostID.flatMap { agentRestartUnavailableReason(hostID: $0) } ?? unavailableReason
@@ -4260,7 +4260,7 @@ public struct MainView: View {
         let items: [ContextMenuItem] = [
             .destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
                 performInWindow {
-                    if let hostID, let window = remoteSessionWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                    if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
                         requestCloseRemoteWindow(window, hostId: hostID)
                     } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
                         requestCloseWindow(window)
@@ -4324,8 +4324,8 @@ public struct MainView: View {
                     }
                 }
             })
-            sessionItems.append(.button(title: "Session Info", symbol: .infoCircle, isEnabled: available) {
-                performOnAgent(pane) { sessionInfoSheet = SessionInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
+            sessionItems.append(.button(title: "Agent Info", symbol: .infoCircle, isEnabled: available) {
+                performOnAgent(pane) { roomInfoSheet = RoomInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
             })
         }
         return hooks + restart.contextMenuItems + logout.contextMenuItems + workflow + sessionItems + [.divider] + items
@@ -4384,7 +4384,7 @@ public struct MainView: View {
         let binding = terminalMenuBinding(for: target)
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
-        let windowPanes = hostID.map { coordinator.remoteSessionStore?.windows(for: $0).flatMap(\.panes) ?? [] }
+        let windowPanes = hostID.map { coordinator.remoteRoomStore?.windows(for: $0).flatMap(\.panes) ?? [] }
             ?? Array(windowManager.paneStates.values)
         let panes = windowPanes.filter { $0.sessionName == target.sessionName && $0.stableWindowId == target.windowID }
             .sorted { $0.paneIndex < $1.paneIndex }
@@ -4415,19 +4415,19 @@ public struct MainView: View {
     }
 
     private func createTerminalTab(source: TerminalContentMenuTarget? = nil) {
-        guard canCreateTerminal, let selection = sidebarSessionSelection.wrappedValue else { return }
+        guard canCreateTerminal, let selection = sidebarRoomSelection.wrappedValue else { return }
         recordUserTabSelection()
-        let hostID = selectedRemoteSession?.hostId
-        let sessionName = selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName ?? ""
+        let hostID = selectedRemoteRoom?.hostId
+        let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName ?? ""
         let onRight = targetsRightPane
-        let tabs = currentSessionTabs
+        let tabs = currentRoomTabs
         let sourceID = source?.windowID ?? menuTerminalWindowID
         let focused = terminalQuickActions.active
         let sourcePane = focused.flatMap { endpoint -> PaneState? in
             guard endpoint.isAvailable, endpoint.hostID == hostID else { return nil }
             let pane: PaneState?
             if let hostID {
-                pane = coordinator.remoteSessionStore?.paneState(for: endpoint.paneID, hostId: hostID)
+                pane = coordinator.remoteRoomStore?.paneState(for: endpoint.paneID, hostId: hostID)
             } else {
                 pane = windowManager.paneStates[endpoint.paneID]
             }
@@ -4436,10 +4436,10 @@ public struct MainView: View {
         let inheritedDirectory = tabs?.selectedDirectoryPath(onRight: onRight) ?? sourcePane?.currentPath ?? (hostID == nil
             ? localDirectoryPath(
                 sessionName: sessionName,
-                window: currentLocalSession()?.windows.first { $0.stableId == sourceID },
+                window: currentLocalRoom()?.windows.first { $0.stableId == sourceID },
                 onRight: onRight
             )
-            : selectedRemoteSessionWindows.first { $0.stableId == sourceID }?.activePane?.currentPath)
+            : selectedRemoteRoomWindows.first { $0.stableId == sourceID }?.activePane?.currentPath)
         let directory = source.map { $0.directory } ?? inheritedDirectory
         let localIdentity = source?.workspacePane ?? tmuxService.panes.first { $0.sessionName == sessionName }?.workspaceIdentity
         let remoteBinding = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) } ?? .unavailable
@@ -4449,15 +4449,15 @@ public struct MainView: View {
             do {
                 let newWindowID: String
                 if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
-                    let response = try await client.sendCommand(CreateTmuxWindow(sessionName: sessionName, workingDirectory: directory, resourceSessionID: client.resourceSessions.first { $0.name == sessionName }?.id), paneId: "", inputBinding: remoteBinding).get()
+                    let response = try await client.sendCommand(CreateTmuxWindow(sessionName: sessionName, workingDirectory: directory, resourceSessionID: client.resourceRooms.first { $0.name == sessionName }?.id), paneId: "", inputBinding: remoteBinding).get()
                     guard let paneID = response.paneId else { throw ViewerRelayClientError.commandFailed("The Host did not return the new terminal.") }
                     await client.requestSessionState()
                     var found: String?
                     for _ in 0..<20 {
-                        if client.resourceSessions.first(where: { $0.name == sessionName }) == nil {
+                        if client.resourceRooms.first(where: { $0.name == sessionName }) == nil {
                             _ = try remoteBinding.expectedPane(current: client.workspaceInputState.sessionBinding(name: sessionName))
                         }
-                        found = coordinator.remoteSessionStore?.windows(for: hostID).first { $0.panes.contains { $0.paneId == paneID } }?.stableId
+                        found = coordinator.remoteRoomStore?.windows(for: hostID).first { $0.panes.contains { $0.paneId == paneID } }?.stableId
                         if found != nil {
                             break
                         }
@@ -4466,8 +4466,8 @@ public struct MainView: View {
                     guard let found else { throw ViewerRelayClientError.commandFailed("Terminal created but not visible yet. Select it from the tab bar.") }
                     newWindowID = found
                 } else if hostID == nil {
-                    let resourceID = coordinator.resourceSessions.sessions.first { $0.name == sessionName }?.id
-                    guard localIdentity != nil || resourceID != nil else { throw ViewerRelayClientError.commandFailed("Session identity is not available yet. Try again after discovery.") }
+                    let resourceID = coordinator.resourceRooms.sessions.first { $0.name == sessionName }?.id
+                    guard localIdentity != nil || resourceID != nil else { throw ViewerRelayClientError.commandFailed("Room identity is not available yet. Try again after discovery.") }
                     let paneID = try await tmuxService.newWindow(sessionName: sessionName, workingDirectory: directory, expectedWorkspacePane: localIdentity, resourceSessionID: resourceID)
                     guard let window = await PaneSurfaceRetry.localWindow(containing: paneID, windows: { tmuxService.windows }, refresh: { _ = await tmuxService.refreshPanes() }) else {
                         throw ViewerRelayClientError.commandFailed("Terminal created but not visible yet. Select it from the tab bar.")
@@ -4479,23 +4479,23 @@ public struct MainView: View {
                             }
                             return pane.workspaceIdentity?.sessionID == resourceID
                         }) else {
-                        throw ViewerRelayClientError.commandFailed("The session changed while creating the terminal. Select the restored session.")
+                        throw ViewerRelayClientError.commandFailed("The room changed while creating the terminal. Select the restored room.")
                     }
                     newWindowID = window.stableId
                 } else {
                     return
                 }
                 adoptCreatedWindow(hostID: hostID, windowID: newWindowID)
-                guard sidebarSessionSelection.wrappedValue == selection, targetsRightPane == onRight else { return }
+                guard sidebarRoomSelection.wrappedValue == selection, targetsRightPane == onRight else { return }
                 if onRight {
-                    if hostID == nil, detachedWorkspace == nil, let tabs, let sessionName = currentLocalSessionName {
+                    if hostID == nil, detachedWorkspace == nil, let tabs, let sessionName = currentLocalRoomName {
                         tabStore.userDidSelectTab(hostID: nil, session: sessionName)
                         placeLocalTerminal(newWindowID, onRight: true, sessionName: sessionName, tabs: tabs)
                     } else {
                         if let hostID, detachedWorkspace == nil {
                             tabs?.placeRemoteTerminal(
                                 newWindowID, onRight: true,
-                                sessionWindowIDs: remoteSessionWindows(hostId: hostID, sessionName: sessionName).map(\.stableId)
+                                sessionWindowIDs: remoteRoomWindows(hostId: hostID, sessionName: sessionName).map(\.stableId)
                             )
                         } else {
                             tabs?.rightSide.insert(.window(newWindowID))
@@ -4517,18 +4517,18 @@ public struct MainView: View {
     // MARK: - Menu Commands
 
     private var canSelectAdjacentTab: Bool {
-        guard !isPresentingSessionPicker, let tabs = currentSessionTabs else { return false }
+        guard !isPresentingRoomPicker, let tabs = currentRoomTabs else { return false }
         let order: [TabDragPayload]
         let selected: TabDragPayload?
         if targetsRightPane {
             order = rightTabEntries
             selected = tabs.selectedRight
-        } else if let remote = selectedRemoteSession {
+        } else if let remote = selectedRemoteRoom {
             order = remoteTabEntries(remote: remote)
             selected = tabs.selectedBrowserTabId.map(TabDragPayload.browser)
                 ?? tabs.selectedFileTabId.map(TabDragPayload.file)
                 ?? selectedRemoteWindow.map { .window($0.stableId) }
-        } else if let session = currentLocalSession() {
+        } else if let session = currentLocalRoom() {
             let entries = tabStripEntries(session: session, sessionTabs: tabs)
             order = entries.map(\.payload)
             selected = currentTabIndex(entries: entries, window: selectedWindow, sessionTabs: tabs).map { order[$0] }
@@ -4538,7 +4538,7 @@ public struct MainView: View {
         guard let selected else { return false }
         let entries = tabs.tabStripEntries(order)
         return [-1, 1].contains { direction in
-            switch SessionTabEntry.navigationDestination(from: selected, in: entries, direction: direction) {
+            switch RoomTabEntry.navigationDestination(from: selected, in: entries, direction: direction) {
             case .tab: true
             case let .sourcePane(id): navigationSourcePanes.contains { $0.paneId == id }
             case nil: false
@@ -4547,29 +4547,29 @@ public struct MainView: View {
     }
 
     private var navigableTabCount: Int {
-        guard !isPresentingSessionPicker else { return 0 }
+        guard !isPresentingRoomPicker else { return 0 }
         if targetsRightPane {
             return rightTabEntries.count
         }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             return remoteTabEntries(remote: remote).count
         }
-        guard let session = currentLocalSession() else { return 0 }
-        return tabStripEntries(session: session, sessionTabs: currentSessionTabs).count
+        guard let session = currentLocalRoom() else { return 0 }
+        return tabStripEntries(session: session, sessionTabs: currentRoomTabs).count
     }
 
     private func selectTab(at index: Int) {
-        guard !isPresentingSessionPicker else { return }
+        guard !isPresentingRoomPicker else { return }
         if targetsRightPane {
             let entries = rightTabEntries
             guard entries.indices.contains(index) else { return }
             selectRightTab(entries[index])
-        } else if let remote = selectedRemoteSession {
+        } else if let remote = selectedRemoteRoom {
             let entries = remoteTabEntries(remote: remote)
             guard entries.indices.contains(index) else { return }
             selectRemoteTab(entries[index], remote: remote)
-        } else if let session = currentLocalSession() {
-            let tabs = currentSessionTabs
+        } else if let session = currentLocalRoom() {
+            let tabs = currentRoomTabs
             let entries = tabStripEntries(session: session, sessionTabs: tabs)
             guard entries.indices.contains(index) else { return }
             applyTabSelection(entry: entries[index], session: session, sessionTabs: tabs, currentWindow: selectedWindow)
@@ -4577,7 +4577,7 @@ public struct MainView: View {
     }
 
     private var resourceTabActions: ResourceTabActions? {
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             guard
                 let client = coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.relayClient,
                 client.hostSupportsIndependentResources else { return nil }
@@ -4587,15 +4587,15 @@ public struct MainView: View {
     }
 
     private var browserAnnotationContext: BrowserAnnotationContext? {
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             guard let client = coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.relayClient else { return nil }
-            let targets = remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName)
+            let targets = remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
                 .flatMap(\.panes).compactMap(AgentImageTarget.init(pane:))
             return .remote(targets: targets, client: client) { target in
                 revealAnnotationTarget(target, hostID: remote.hostId)
             }
         }
-        guard let sessionName = currentLocalSession()?.sessionName else { return nil }
+        guard let sessionName = currentLocalRoom()?.sessionName else { return nil }
         let targets = windowManager.paneStates.values.filter { $0.sessionName == sessionName }
             .sorted { $0.target < $1.target }.compactMap(AgentImageTarget.init(pane:))
         return BrowserAnnotationContext(targets: targets) { image, target in
@@ -4606,11 +4606,11 @@ public struct MainView: View {
     private func revealAnnotationTarget(_ target: AgentImageTarget, hostID: String?) {
         // An image handoff can finish after the user has left its session.
         guard
-            selectedRemoteSession?.hostId == hostID,
-            (selectedRemoteSession?.sessionName ?? currentLocalSession()?.sessionName) == target.sessionName else { return }
+            selectedRemoteRoom?.hostId == hostID,
+            (selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName) == target.sessionName else { return }
         terminalQuickActions.requestFocus(hostID: hostID, paneID: target.paneID)
-        let tabs = hostID.map { remoteSessionTabsStates[remoteTabsKey(hostId: $0, sessionName: target.sessionName)] }
-            ?? sessionFileTabsStates[target.sessionName]
+        let tabs = hostID.map { remoteRoomTabsStates[remoteTabsKey(hostId: $0, sessionName: target.sessionName)] }
+            ?? roomFileTabsStates[target.sessionName]
         if let tabs, tabs.rightSide.contains(.window(target.windowID)) {
             if hostID == nil {
                 selectLocalRightTerminal(target.windowID, sessionName: target.sessionName, tabs: tabs)
@@ -4637,7 +4637,7 @@ public struct MainView: View {
 
     private func browserSourcePane(sessionName: String, hostID: String?, windowID: String?) -> String? {
         let panes: [PaneState] = if let hostID {
-            remoteSessionWindows(hostId: hostID, sessionName: sessionName).flatMap(\.panes)
+            remoteRoomWindows(hostId: hostID, sessionName: sessionName).flatMap(\.panes)
         } else {
             windowManager.paneStates.values.filter { $0.sessionName == sessionName }
         }
@@ -4653,7 +4653,7 @@ public struct MainView: View {
     private func browserSourceAgent(sessionName: String, hostID: String?, windowID: String?) -> AgentImageTarget? {
         guard let paneID = browserSourcePane(sessionName: sessionName, hostID: hostID, windowID: windowID) else { return nil }
         if let hostID {
-            return remoteSessionWindows(hostId: hostID, sessionName: sessionName).flatMap(\.panes)
+            return remoteRoomWindows(hostId: hostID, sessionName: sessionName).flatMap(\.panes)
                 .first { $0.paneId == paneID }.flatMap(AgentImageTarget.init(pane:))
         }
         return windowManager.paneStates[paneID].flatMap(AgentImageTarget.init(pane:))
@@ -4676,14 +4676,14 @@ public struct MainView: View {
         let selectedID: String?
         if let hostID {
             guard coordinator.viewerConnectionManager?.connection(for: hostID)?.isHostConnected == true else { return }
-            let windows = remoteSessionWindows(hostId: hostID, sessionName: name)
+            let windows = remoteRoomWindows(hostId: hostID, sessionName: name)
             ids = windows.map(\.stableId)
-            selectedID = selectedRemoteSession?.hostId == hostID && selectedRemoteSession?.sessionName == name
+            selectedID = selectedRemoteRoom?.hostId == hostID && selectedRemoteRoom?.sessionName == name
                 ? selectedRemoteWindow?.stableId : windows.first(where: \.isWindowActive)?.stableId
         } else {
             let windows = tmuxService.windows.filter { $0.sessionName == name }
             ids = windows.map(\.stableId)
-            selectedID = selectedRemoteSession == nil && selectedWindow?.sessionName == name
+            selectedID = selectedRemoteRoom == nil && selectedWindow?.sessionName == name
                 ? selectedWindow?.stableId : windows.first(where: \.isWindowActive)?.stableId
         }
         guard
@@ -4712,7 +4712,7 @@ public struct MainView: View {
         let activePaneID: String?
         if let host = target.hostID {
             guard
-                let window = coordinator.remoteSessionStore?.windows(for: host).first(where: { $0.stableId == target.windowID }),
+                let window = coordinator.remoteRoomStore?.windows(for: host).first(where: { $0.stableId == target.windowID }),
                 let connection = coordinator.viewerConnectionManager?.connection(for: host) else {
                 attachError = "The source Host or Window is no longer available."
                 return
@@ -4722,10 +4722,10 @@ public struct MainView: View {
             panes = window.panes
             activePaneID = window.activePane?.paneId
             selectedWindow = nil
-            selectRemoteSession(.init(hostId: host, hostName: connection.hostName, sessionName: sessionName))
-            let windows = remoteSessionWindows(hostId: host, sessionName: sessionName)
+            selectRemoteRoom(.init(hostId: host, hostName: connection.hostName, sessionName: sessionName))
+            let windows = remoteRoomWindows(hostId: host, sessionName: sessionName)
             reconcileRemoteRightPaneSelection(hostId: host, sessionName: sessionName, sessionWindows: windows)
-            let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: host, sessionName: sessionName)]
+            let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: host, sessionName: sessionName)]
             selectedRemoteWindowId = DetachedTerminalWindows.mainSelection(
                 target: window.stableId, current: windows.first { $0.id == selectedRemoteWindowId }?.stableId,
                 windows: windows.map { ($0.stableId, $0.id) },
@@ -4741,14 +4741,14 @@ public struct MainView: View {
             windowID = window.id
             panes = window.panes.compactMap { windowManager.paneStates[$0.paneId] }
             activePaneID = window.activePane?.paneId
-            selectedRemoteSession = nil
+            selectedRemoteRoom = nil
             selectedRemoteWindowId = nil
-            selectedLocalSessionName = sessionName
+            selectedLocalRoomName = sessionName
             detachedWorkspace?.sessionName = sessionName
             let selection = DetachedTerminalWindows.mainSelection(
                 target: window.stableId, current: selectedWindow?.stableId,
                 windows: tmuxService.windows.filter { $0.sessionName == sessionName }.map { ($0.stableId, $0.id) },
-                rightSide: sessionFileTabsStates[sessionName]?.rightSideWindowIds ?? [],
+                rightSide: roomFileTabsStates[sessionName]?.rightSideWindowIds ?? [],
                 owns: { ownsTerminal(hostID: nil, windowID: $0) }
             )
             selectedWindow = tmuxService.windows.first { $0.id == selection }
@@ -4787,14 +4787,14 @@ public struct MainView: View {
         case .show:
             tabStore.userDidSelectTab(hostID: target.hostID, session: sessionName)
             if let host = target.hostID {
-                let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: host, sessionName: sessionName)]
+                let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: host, sessionName: sessionName)]
                 if tabs?.rightSide.contains(.window(target.windowID)) == true {
                     tabs?.selectRemoteRightTerminal(target.windowID)
                 } else if tabs?.selectLeftTerminalWindow(target.windowID) == true {
                     tabs?.recordRemoteLeftTerminalSelection(target.windowID)
                 }
             } else {
-                let tabs = sessionFileTabsStates[sessionName]
+                let tabs = roomFileTabsStates[sessionName]
                 if tabs?.rightSide.contains(.window(target.windowID)) == true {
                     tabs?.selectedRight = .window(target.windowID)
                 } else {
@@ -4832,7 +4832,7 @@ public struct MainView: View {
                 _ = handleTerminalURLClick(
                     url,
                     directoryPath: pane.currentPath ?? NSHomeDirectory(),
-                    session: tmuxService.session(named: sessionName),
+                    session: tmuxService.room(named: sessionName),
                     window: window,
                     paneID: paneID,
                     behaviorOverride: nil
@@ -4842,17 +4842,17 @@ public struct MainView: View {
     }
 
     private func selectTerminalWindow(stableId: String, synchronizeLayout: Bool = true) {
-        guard ownsTerminal(hostID: selectedRemoteSession?.hostId, windowID: stableId) else {
-            coordinator.detachedWindows.focus(hostID: selectedRemoteSession?.hostId, windowID: stableId)
+        guard ownsTerminal(hostID: selectedRemoteRoom?.hostId, windowID: stableId) else {
+            coordinator.detachedWindows.focus(hostID: selectedRemoteRoom?.hostId, windowID: stableId)
             return
         }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             guard
-                let target = selectedRemoteSessionWindows.first(where: { $0.stableId == stableId }),
+                let target = selectedRemoteRoomWindows.first(where: { $0.stableId == stableId }),
                 let connection = coordinator.viewerConnectionManager?.connection(for: remote.hostId)
             else { return }
             let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-            let tabs = remoteSessionTabsStates[key]
+            let tabs = remoteRoomTabsStates[key]
             guard tabs?.selectLeftTerminalWindow(target.stableId) != false else { return }
 
             recordUserTabSelection()
@@ -4870,7 +4870,7 @@ public struct MainView: View {
         }
 
         guard
-            let session = currentLocalSession(),
+            let session = currentLocalRoom(),
             let target = session.windows.first(where: { $0.stableId == stableId })
         else { return }
         let tabs = tabStore.tabs(hostID: nil, session: session.sessionName)
@@ -4903,24 +4903,24 @@ public struct MainView: View {
             agentNotesPanel.dismiss()
             return
         }
-        if isPresentingSessionPicker {
-            showingSessionSwitcher = false
-            showingNewLocalSession = false
+        if isPresentingRoomPicker {
+            showingRoomSwitcher = false
+            showingNewLocalRoom = false
             return
         }
         if targetsRightPane {
             closeRightTab()
             return
         }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             // If a remote browser tab is selected, Cmd-W closes that tab
             // first — mirrors the local "tab over window" precedence.
             let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-            if let id = remoteSessionTabsStates[key]?.selectedFileTabId {
+            if let id = remoteRoomTabsStates[key]?.selectedFileTabId {
                 closeRemoteFileTab(id, hostID: remote.hostId, sessionName: remote.sessionName)
                 return
             }
-            if let selectedBrowserId = remoteSessionTabsStates[key]?.selectedBrowserTabId {
+            if let selectedBrowserId = remoteRoomTabsStates[key]?.selectedBrowserTabId {
                 closeRemoteBrowserTab(
                     selectedBrowserId,
                     hostId: remote.hostId,
@@ -4933,22 +4933,22 @@ public struct MainView: View {
             }
             return
         }
-        let sessionName = currentLocalSession()?.sessionName
+        let sessionName = currentLocalRoom()?.sessionName
         // If a browser tab is selected, Cmd-W closes that tab first.
         if
             let sessionName,
-            let selectedBrowserId = sessionFileTabsStates[sessionName]?.selectedBrowserTabId {
+            let selectedBrowserId = roomFileTabsStates[sessionName]?.selectedBrowserTabId {
             closeBrowserTab(selectedBrowserId, sessionName: sessionName)
             return
         }
         // If a file tab is selected, Cmd-W closes that tab first.
         if
             let sessionName,
-            let selectedTabId = sessionFileTabsStates[sessionName]?.selectedFileTabId {
+            let selectedTabId = roomFileTabsStates[sessionName]?.selectedFileTabId {
             closeOpenFileTab(selectedTabId, sessionName: sessionName)
             return
         }
-        if let sessionName, sessionFileTabsStates[sessionName]?.isGitSelected == true {
+        if let sessionName, roomFileTabsStates[sessionName]?.isGitSelected == true {
             closeGitTab(sessionName: sessionName)
             return
         }
@@ -4959,19 +4959,19 @@ public struct MainView: View {
     }
 
     private func closeGitTab(sessionName: String) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         let wasSelectedRight = tabs.selectedRight == .git
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: tabs.rightSide.contains(.git))
         tabs.closeGit()
         tabs.tabFolders.removeValue(forKey: .git)
         reconcileRightPaneSelection(sessionName: sessionName, syncCollapse: true, recordRightSelection: wasSelectedRight)
-        if currentLocalSession()?.sessionName == sessionName {
+        if currentLocalRoom()?.sessionName == sessionName {
             requestAutomaticTabFit()
         }
     }
 
     private func selectSwipedTab(direction: Int, onRight: Bool) {
-        guard !isPresentingSessionPicker, let tabs = currentSessionTabs else { return }
+        guard !isPresentingRoomPicker, let tabs = currentRoomTabs else { return }
         guard !onRight || tabs.isSplit else { return }
         tabs.isRightPaneFocused = onRight
         selectAdjacentTab(direction: direction)
@@ -4981,18 +4981,18 @@ public struct MainView: View {
     /// strip in visual order, even when only Files / Browser tabs remain.
     /// Wraps at both ends within the focused split.
     private func selectAdjacentTab(direction: Int) {
-        guard !isPresentingSessionPicker else { return }
+        guard !isPresentingRoomPicker else { return }
         if targetsRightPane {
             selectAdjacentRightTab(direction: direction)
             return
         }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             cycleRemoteWindowTab(remote: remote, direction: direction)
             return
         }
-        guard let session = currentLocalSession() else { return }
+        guard let session = currentLocalRoom() else { return }
         let window = selectedWindow
-        let sessionTabs = sessionFileTabsStates[session.sessionName]
+        let sessionTabs = roomFileTabsStates[session.sessionName]
         let entries = tabStripEntries(
             session: session,
             sessionTabs: sessionTabs
@@ -5036,8 +5036,8 @@ public struct MainView: View {
     }
 
     private func tabStripEntries(
-        session: LocalTmuxSession,
-        sessionTabs: SessionFileTabsState?
+        session: LocalRoom,
+        sessionTabs: RoomFileTabsState?
     ) -> [TabStripEntry] {
         // Walk the same reconciled, drag-reordered order the visible
         // `WindowTabBar` renders — sharing `reconciledOrder` keeps keyboard
@@ -5073,7 +5073,7 @@ public struct MainView: View {
     private func currentTabIndex(
         entries: [TabStripEntry],
         window: LocalTmuxWindow?,
-        sessionTabs: SessionFileTabsState?
+        sessionTabs: RoomFileTabsState?
     ) -> Int? {
         // Browser tab > file tab > git > file browser > selected window. The
         // first match wins so the user's actual visible tab is the cycling
@@ -5103,8 +5103,8 @@ public struct MainView: View {
 
     private func applyTabSelection(
         entry: TabStripEntry,
-        session: LocalTmuxSession,
-        sessionTabs: SessionFileTabsState?,
+        session: LocalRoom,
+        sessionTabs: RoomFileTabsState?,
         currentWindow: LocalTmuxWindow?
     ) {
         let windowID = currentWindow?.id ?? ""
@@ -5117,12 +5117,12 @@ public struct MainView: View {
             if fileBrowserStates[session.sessionName] == nil {
                 fileBrowserStates[session.sessionName] = FileBrowserState()
             }
-            if sessionFileTabsStates[session.sessionName] == nil {
-                sessionFileTabsStates[session.sessionName] = SessionFileTabsState()
+            if roomFileTabsStates[session.sessionName] == nil {
+                roomFileTabsStates[session.sessionName] = RoomFileTabsState()
             }
             tabStore.userDidSelectTab(hostID: nil, session: session.sessionName, onRight: false)
-            sessionFileTabsStates[session.sessionName]?.selectedFileTabId = nil
-            sessionFileTabsStates[session.sessionName]?.selectedBrowserTabId = nil
+            roomFileTabsStates[session.sessionName]?.selectedFileTabId = nil
+            roomFileTabsStates[session.sessionName]?.selectedBrowserTabId = nil
         case .gitBrowser:
             openGitTab(
                 sessionName: session.sessionName,
@@ -5136,10 +5136,10 @@ public struct MainView: View {
         }
     }
 
-    private func remoteTabEntries(remote: RemoteSessionSelection) -> [TabDragPayload] {
-        let windows = selectedRemoteSessionWindows.filter { ownsTerminal(hostID: remote.hostId, windowID: $0.stableId) }
+    private func remoteTabEntries(remote: RemoteRoomSelection) -> [TabDragPayload] {
+        let windows = selectedRemoteRoomWindows.filter { ownsTerminal(hostID: remote.hostId, windowID: $0.stableId) }
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-        let tabs = remoteSessionTabsStates[key]
+        let tabs = remoteRoomTabsStates[key]
         let order = TabDragPayload.reconciledOrder(
             windowIds: windows.map(\.stableId),
             fileTabIds: tabs?.openFileTabs.map(\.id) ?? [],
@@ -5151,8 +5151,8 @@ public struct MainView: View {
         return tabNavigationOrder(order, tabs: tabs, session: remote.sessionName, hostID: remote.hostId)
     }
 
-    private func cycleRemoteWindowTab(remote: RemoteSessionSelection, direction: Int) {
-        let tabs = currentSessionTabs
+    private func cycleRemoteWindowTab(remote: RemoteRoomSelection, direction: Int) {
+        let tabs = currentRoomTabs
         let entries = remoteTabEntries(remote: remote)
 
         // File tab > browser tab > selected window. The first match wins so the user's
@@ -5172,7 +5172,7 @@ public struct MainView: View {
         selectRemoteTab(next, remote: remote)
     }
 
-    private func selectRemoteTab(_ entry: TabDragPayload, remote: RemoteSessionSelection) {
+    private func selectRemoteTab(_ entry: TabDragPayload, remote: RemoteRoomSelection) {
         switch entry {
         case let .window(id):
             selectTerminalWindow(stableId: id)
@@ -5192,9 +5192,9 @@ public struct MainView: View {
     /// has parked on the right side so the two panes don't end up showing the
     /// same terminal after a session round-trip. Shared by the sidebar row
     /// button and session navigation.
-    private func selectLocalSession(_ session: LocalTmuxSession) {
-        tabStore.userDidSelectSession()
-        selectedRemoteSession = nil
+    private func selectLocalRoom(_ session: LocalRoom) {
+        tabStore.userDidSelectRoom()
+        selectedRemoteRoom = nil
         selectedRemoteWindowId = nil
         repairLocalLeftSelection(sessionName: session.sessionName, followsActive: true)
         if selectedWindow?.sessionName == session.sessionName {
@@ -5204,9 +5204,9 @@ public struct MainView: View {
 
     /// One entry in the sidebar's combined, ordered session list — a local
     /// session or a remote host's session — used by session navigation and search.
-    private enum SidebarSessionEntry {
-        case local(LocalTmuxSession)
-        case remote(hostId: String, hostName: String, session: TmuxSession)
+    private enum SidebarRoomEntry {
+        case local(LocalRoom)
+        case remote(hostId: String, hostName: String, session: RemoteRoom)
     }
 
     /// Rebuilds the sidebar's visible session order: local sessions first (in
@@ -5215,11 +5215,11 @@ public struct MainView: View {
     /// `RemoteHostSidebarSection` sorts them. Kept in lockstep with `windowList`
     /// and `RemoteHostSidebarSection` so keyboard cycling matches what's on
     /// screen.
-    private func orderedSidebarSessions() -> [SidebarSessionEntry] {
-        let localSorted = sortedLocalSessions
-        var entries: [SidebarSessionEntry] = localSorted.map { SidebarSessionEntry.local($0) }
+    private func orderedSidebarRooms() -> [SidebarRoomEntry] {
+        let localSorted = sortedLocalRooms
+        var entries: [SidebarRoomEntry] = localSorted.map { SidebarRoomEntry.local($0) }
 
-        if settings.hasRemoteHosts, let sessionStore = coordinator.remoteSessionStore {
+        if settings.hasRemoteHosts, let roomStore = coordinator.remoteRoomStore {
             for host in settings.pairedHosts {
                 // Mirror RemoteHostSidebarSection: a version-mismatched host
                 // renders a placeholder row instead of its session buttons, yet
@@ -5230,16 +5230,16 @@ public struct MainView: View {
                 if connection?.versionMismatch != nil {
                     continue
                 }
-                let sorted = SessionSortData.sortedRemoteSessions(
-                    sessionStore.sessions(for: host.id),
+                let sorted = RoomSortData.sortedRemoteRooms(
+                    roomStore.rooms(for: host.id),
                     mode: settings.sidebarSortMode,
                     sidebarFields: settings.sidebarFields,
                     sidebarTerminalFields: settings.sidebarTerminalFields,
-                    homeDirectory: sessionStore.homeDirectoryByHost[host.id],
+                    homeDirectory: roomStore.homeDirectoryByHost[host.id],
                     preferredSessionNames: settings.remoteSessionOrder(for: host.id)
                 )
                 entries.append(contentsOf: sorted.map { session in
-                    SidebarSessionEntry.remote(hostId: host.id, hostName: host.displayName, session: session)
+                    SidebarRoomEntry.remote(hostId: host.id, hostName: host.displayName, session: session)
                 })
             }
         }
@@ -5248,8 +5248,8 @@ public struct MainView: View {
 
     /// Index of the currently-selected session within `entries`, or nil when
     /// nothing is selected (or the selection isn't present in the list).
-    private func currentSidebarSessionIndex(in entries: [SidebarSessionEntry]) -> Int? {
-        if let remote = selectedRemoteSession {
+    private func currentSidebarRoomIndex(in entries: [SidebarRoomEntry]) -> Int? {
+        if let remote = selectedRemoteRoom {
             return entries.firstIndex { entry in
                 if case let .remote(hostId, _, session) = entry {
                     return hostId == remote.hostId && session.sessionName == remote.sessionName
@@ -5257,7 +5257,7 @@ public struct MainView: View {
                 return false
             }
         }
-        if let session = currentLocalSession() {
+        if let session = currentLocalRoom() {
             return entries.firstIndex { entry in
                 if case let .local(localSession) = entry {
                     return localSession.sessionName == session.sessionName
@@ -5273,25 +5273,25 @@ public struct MainView: View {
     /// wrapping around the ends. When nothing is selected yet it steps in from
     /// the leading edge (forward) or trailing edge (backward). No-op when there
     /// are no sessions.
-    private func selectAdjacentSession(direction: Int) {
+    private func selectAdjacentRoom(direction: Int) {
         guard detachedWorkspace == nil else { return }
-        let entries = orderedSidebarSessions()
+        let entries = orderedSidebarRooms()
         guard !entries.isEmpty else { return }
         let nextIndex: Int
-        if let currentIndex = currentSidebarSessionIndex(in: entries) {
+        if let currentIndex = currentSidebarRoomIndex(in: entries) {
             nextIndex = (currentIndex + direction + entries.count) % entries.count
         } else {
             nextIndex = direction >= 0 ? 0 : entries.count - 1
         }
         switch entries[nextIndex] {
         case let .local(session):
-            selectLocalSession(session)
+            selectLocalRoom(session)
             // Keep the newly-selected row visible: with many sessions the
             // pick can land outside the sidebar's scroll region. Both local
             // and remote rows are keyed by `sessionName` in the ScrollViewReader.
             scrollToWindowId = session.sessionName
         case let .remote(hostId, hostName, session):
-            selectRemoteSession(.init(
+            selectRemoteRoom(.init(
                 hostId: hostId,
                 hostName: hostName,
                 sessionName: session.sessionName
@@ -5305,7 +5305,7 @@ public struct MainView: View {
 
     /// Cmd-Option-F opens content search in a Host-backed directory tab.
     private func handleOpenContentSearch() {
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             let tabs = tabStore.tabs(hostID: remote.hostId, session: remote.sessionName)
             if tabs.selectedFileTabId.flatMap({ tabs.directoryTabs[$0] }) != nil {
                 tabs.focusContentSearch { nil }
@@ -5318,7 +5318,7 @@ public struct MainView: View {
                     fallbackPaneID: window.activePane?.paneId, focusSearch: true
                 )
             }
-        } else if let session = currentLocalSession() {
+        } else if let session = currentLocalRoom() {
             let tabs = tabStore.tabs(hostID: nil, session: session.sessionName)
             if tabs.selectedFileTabId.flatMap({ tabs.directoryTabs[$0] }) != nil {
                 tabs.focusContentSearch { nil }
@@ -5352,12 +5352,12 @@ public struct MainView: View {
     private func openSuggestionOrigin(for windowId: String, sessionName: String) -> FileTabOrigin? {
         // Git and file-browser modes are mutually exclusive, and selecting any
         // file/browser tab clears git mode, so an active Git tab is unambiguous.
-        if sessionFileTabsStates[sessionName]?.isGitSelected == true {
+        if roomFileTabsStates[sessionName]?.isGitSelected == true {
             return .gitTab(windowId: windowId)
         }
         // The tree is showing only in file-browser mode with nothing selected on
         // the left; a nil origin preserves the existing "return to tree" flow.
-        let tabs = sessionFileTabsStates[sessionName]
+        let tabs = roomFileTabsStates[sessionName]
         let showingTree = fileBrowserActiveWindowIds.contains(windowId)
             && tabs?.selectedFileTabId == nil
             && tabs?.selectedBrowserTabId == nil
@@ -5440,8 +5440,8 @@ public struct MainView: View {
         let expectedWorkspacePane: WorkspacePaneIdentity?
         if let hostID = request.hostID {
             guard
-                let remote = selectedRemoteSession, remote.hostId == hostID,
-                let window = selectedRemoteSessionWindows.first(where: { $0.panes.contains { $0.paneId == request.paneID } }),
+                let remote = selectedRemoteRoom, remote.hostId == hostID,
+                let window = selectedRemoteRoomWindows.first(where: { $0.panes.contains { $0.paneId == request.paneID } }),
                 ownsTerminal(hostID: hostID, windowID: window.stableId),
                 let pane = window.panes.first(where: { $0.paneId == request.paneID }) else { return }
             sessionName = remote.sessionName
@@ -5457,9 +5457,9 @@ public struct MainView: View {
             )
         } else {
             guard
-                selectedRemoteSession == nil,
+                selectedRemoteRoom == nil,
                 let window = tmuxService.windows.first(where: { $0.panes.contains { $0.paneId == request.paneID } }),
-                window.sessionName == currentLocalSession()?.sessionName,
+                window.sessionName == currentLocalRoom()?.sessionName,
                 ownsTerminal(hostID: nil, windowID: window.stableId),
                 let pane = windowManager.paneStates[request.paneID] else { return }
             sessionName = window.sessionName
@@ -5486,12 +5486,12 @@ public struct MainView: View {
             guard fileLinkIsCurrent(request, detachedRequestID: detachedRequestID) else { return }
             if let hostID = request.hostID {
                 guard
-                    selectedRemoteSession?.hostId == hostID, selectedRemoteSession?.sessionName == sessionName,
+                    selectedRemoteRoom?.hostId == hostID, selectedRemoteRoom?.sessionName == sessionName,
                     ownsTerminal(hostID: hostID, windowID: stableWindowID),
-                    selectedRemoteSessionWindows.contains(where: { $0.id == windowID && $0.panes.contains { $0.paneId == request.paneID && RepositoryFileContext(pane: $0) == fileContext } }) else { return }
+                    selectedRemoteRoomWindows.contains(where: { $0.id == windowID && $0.panes.contains { $0.paneId == request.paneID && RepositoryFileContext(pane: $0) == fileContext } }) else { return }
             } else {
                 guard
-                    selectedRemoteSession == nil, currentLocalSession()?.sessionName == sessionName,
+                    selectedRemoteRoom == nil, currentLocalRoom()?.sessionName == sessionName,
                     ownsTerminal(hostID: nil, windowID: stableWindowID),
                     tmuxService.windows.contains(where: { $0.id == windowID && $0.panes.contains { $0.paneId == request.paneID } }),
                     let pane = windowManager.paneStates[request.paneID], RepositoryFileContext(pane: pane) == fileContext else { return }
@@ -5550,7 +5550,7 @@ public struct MainView: View {
         }
         tabStore.userDidSelectTab(hostID: hostID, session: sessionName)
         let localWindows = tmuxService.windows.filter { $0.sessionName == sessionName }
-        let remoteWindows = hostID.map { remoteSessionWindows(hostId: $0, sessionName: sessionName) } ?? []
+        let remoteWindows = hostID.map { remoteRoomWindows(hostId: $0, sessionName: sessionName) } ?? []
         let focused = terminalQuickActions.active.flatMap { $0.hostID == hostID ? $0.paneID : nil }
         let candidates = paneIDs.isEmpty
             ? (hostID == nil ? localWindows.first { $0.id == windowID }?.panes.map(\.paneId) : remoteWindows.first { $0.id == windowID }?.panes.map(\.paneId)) ?? []
@@ -5612,7 +5612,7 @@ public struct MainView: View {
         let tab = try claimHostFileTab(descriptor, hostID: hostID)
         let tabs = tabStore.tabs(hostID: hostID, session: descriptor.sessionName)
         if placeAtFront, descriptor.sourcePaneID == nil {
-            let windows = hostID.map { remoteSessionWindows(hostId: $0, sessionName: descriptor.sessionName).map(\.stableId) }
+            let windows = hostID.map { remoteRoomWindows(hostId: $0, sessionName: descriptor.sessionName).map(\.stableId) }
                 ?? self.windows(forSession: descriptor.sessionName).map(\.stableId)
             tabs.placeNewHumanFilesTab(
                 tab.id, windows: windows.filter { ownsTerminal(hostID: hostID, windowID: $0) }, panes: navigationSourcePanes,
@@ -5657,7 +5657,7 @@ public struct MainView: View {
     }
 
     private func selectRemoteFileTab(_ id: UUID, hostID: String, sessionName: String) {
-        guard let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
+        guard let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
         tabStore.userDidSelectTab(hostID: hostID, session: sessionName)
         if tabs.rightSide.contains(.file(id)) {
             tabs.selectedRight = .file(id)
@@ -5678,18 +5678,18 @@ public struct MainView: View {
     private func syncHostFiles(hostID: String?, descriptors: [HostFileTab]) {
         let windows: [String: [String]]
         if let hostID {
-            windows = Dictionary(grouping: coordinator.remoteSessionStore?.windows(for: hostID) ?? [], by: \.sessionName)
+            windows = Dictionary(grouping: coordinator.remoteRoomStore?.windows(for: hostID) ?? [], by: \.sessionName)
                 .mapValues { $0.map(\.stableId) }
         } else {
             windows = Dictionary(grouping: tmuxService.windows, by: \.sessionName).mapValues { $0.map(\.stableId) }
         }
         coordinator.detachedWindows.syncFileTabs(hostID: hostID, descriptors: descriptors, sessionWindows: windows) { session in
-            hostID.flatMap { coordinator.remoteSessionStore?.sharedTerminalLayout(for: $0, sessionName: session) }
+            hostID.flatMap { coordinator.remoteRoomStore?.sharedTerminalLayout(for: $0, sessionName: session) }
         }
     }
 
     private func closeRemoteFileTab(_ id: UUID, hostID: String, sessionName: String) {
-        guard let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
+        guard let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
         if tabs.directoryTabs[id]?.hostTab != nil {
             guard
                 tabs.beginClosingHostFileTab(id, onClose: { result in
@@ -5711,20 +5711,20 @@ public struct MainView: View {
         }
     }
 
-    private func finishRemoteFileTabClose(_ result: SessionFileTabsState.FileTabCloseResult, hostID: String, sessionName: String) {
+    private func finishRemoteFileTabClose(_ result: RoomFileTabsState.FileTabCloseResult, hostID: String, sessionName: String) {
         reconcileRemoteRightPaneSelection(
             hostId: hostID,
             sessionName: sessionName,
-            sessionWindows: remoteSessionWindows(hostId: hostID, sessionName: sessionName),
+            sessionWindows: remoteRoomWindows(hostId: hostID, sessionName: sessionName),
             userInitiated: true, recordRightSelection: result.wasSelectedRight
         )
         guard
-            result.wasSelectedLeft, selectedRemoteSession?.hostId == hostID,
-            selectedRemoteSession?.sessionName == sessionName,
-            let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
+            result.wasSelectedLeft, selectedRemoteRoom?.hostId == hostID,
+            selectedRemoteRoom?.sessionName == sessionName,
+            let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
         if
             case let .terminalWindow(windowID) = result.origin,
-            let window = remoteSessionWindows(hostId: hostID, sessionName: sessionName).first(where: { $0.id == windowID }),
+            let window = remoteRoomWindows(hostId: hostID, sessionName: sessionName).first(where: { $0.id == windowID }),
             ownsTerminal(hostID: hostID, windowID: window.stableId),
             !tabs.rightSide.contains(.window(window.stableId)) {
             selectedRemoteWindowId = windowID
@@ -5735,10 +5735,10 @@ public struct MainView: View {
     }
 
     private func selectFileTab(_ tabId: UUID, sessionName: String, windowId: String?) {
-        if sessionFileTabsStates[sessionName] == nil {
-            sessionFileTabsStates[sessionName] = SessionFileTabsState()
+        if roomFileTabsStates[sessionName] == nil {
+            roomFileTabsStates[sessionName] = RoomFileTabsState()
         }
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         let payload = TabDragPayload.file(tabId)
         let onRight = tabs.rightSide.contains(payload)
         let selectionChanged = onRight ? tabs.selectedRight != payload : tabs.selectedFileTabId != tabId
@@ -5768,13 +5768,13 @@ public struct MainView: View {
     /// `windowId` is the *current left-pane window* — used to flip
     /// `fileBrowserActiveWindowIds` and `selectedWindow` for moves that land
     /// content back on the left. Terminal-only sessions don't materialise a
-    /// `SessionFileTabsState` until the first tab opens, so the state is
+    /// `RoomFileTabsState` until the first tab opens, so the state is
     /// created on demand for the very first split-toggle click.
     private func toggleSplit(_ payload: TabDragPayload, sessionName: String, windowId: String?) {
-        if sessionFileTabsStates[sessionName] == nil {
-            sessionFileTabsStates[sessionName] = SessionFileTabsState()
+        if roomFileTabsStates[sessionName] == nil {
+            roomFileTabsStates[sessionName] = RoomFileTabsState()
         }
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         // Reject payloads whose underlying data has gone away between the
         // last reconcile and the click (extremely rare; we'd otherwise
         // insert a dangling id into `rightSide`).
@@ -5867,11 +5867,11 @@ public struct MainView: View {
     /// Selected" placeholder whenever real right-side content exists.
     private func reconcileRightPaneSelection(sessionName: String, syncCollapse: Bool = false, recordRightSelection: Bool = false) {
         defer {
-            if currentLocalSession()?.sessionName == sessionName {
+            if currentLocalRoom()?.sessionName == sessionName {
                 repairLocalLeftSelection(sessionName: sessionName)
             }
         }
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         let allWindows = windows(forSession: sessionName)
         let sessionWindows = allWindows.filter { ownsTerminal(hostID: nil, windowID: $0.stableId) }
         let ownedIDs = Set(sessionWindows.map(\.stableId))
@@ -5927,7 +5927,7 @@ public struct MainView: View {
     private func handleTerminalURLClick(
         _ url: URL,
         directoryPath: String,
-        session: LocalTmuxSession?,
+        session: LocalRoom?,
         window: LocalTmuxWindow,
         paneID: String,
         behaviorOverride: BrowserLinkBehavior?
@@ -6077,7 +6077,7 @@ public struct MainView: View {
     /// Selects an existing browser tab and ensures the file tree/file tab views
     /// don't render alongside it.
     private func selectBrowserTab(_ tabId: UUID, sessionName: String, windowId: String?) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         let payload = TabDragPayload.browser(tabId)
         let onRight = tabs.rightSide.contains(payload)
         let changed = onRight ? tabs.selectedRight != payload : tabs.selectedBrowserTabId != tabId
@@ -6100,11 +6100,11 @@ public struct MainView: View {
         to newOrder: [String],
         rollbackOrder: [TabDragPayload]
     ) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         guard let identity = tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity else {
             tabs.tabOrder = rollbackOrder
             tabs.isWindowReorderPending = false
-            attachError = "The session is still being discovered. Try reordering again."
+            attachError = "The room is still being discovered. Try reordering again."
             return
         }
         let fullOrder = tmuxService.windows.filter { $0.sessionName == sessionName }.map(\.stableId)
@@ -6158,7 +6158,7 @@ public struct MainView: View {
 
     /// Reorders the open file tabs in `sessionName` to match `newOrder`.
     private func reorderFileTabs(in sessionName: String, to newOrder: [UUID]) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         let indexed = Dictionary(uniqueKeysWithValues: tabs.openFileTabs.map { ($0.id, $0) })
         let reordered: [OpenFileTab] = newOrder.compactMap { indexed[$0] }
         guard reordered.count == tabs.openFileTabs.count else { return }
@@ -6167,7 +6167,7 @@ public struct MainView: View {
 
     /// Reorders the open browser tabs in `sessionName` to match `newOrder`.
     private func reorderBrowserTabs(in sessionName: String, to newOrder: [UUID]) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         let indexed = Dictionary(uniqueKeysWithValues: tabs.openBrowserTabs.map { ($0.id, $0) })
         let reordered: [BrowserTab] = newOrder.compactMap { indexed[$0] }
         guard reordered.count == tabs.openBrowserTabs.count else { return }
@@ -6178,7 +6178,7 @@ public struct MainView: View {
     /// re-renders with the new label.
     private func updateBrowserTabTitle(tabId: UUID, sessionName: String, title: String?) {
         guard
-            let tabs = sessionFileTabsStates[sessionName],
+            let tabs = roomFileTabsStates[sessionName],
             let index = tabs.openBrowserTabs.firstIndex(where: { $0.id == tabId })
         else { return }
         if tabs.openBrowserTabs[index].displayTitle != title {
@@ -6190,7 +6190,7 @@ public struct MainView: View {
     /// re-opening the same URL later picks the existing tab.
     private func updateBrowserTabURL(tabId: UUID, sessionName: String, url: URL) {
         guard
-            let tabs = sessionFileTabsStates[sessionName],
+            let tabs = roomFileTabsStates[sessionName],
             let index = tabs.openBrowserTabs.firstIndex(where: { $0.id == tabId }),
             tabs.openBrowserTabs[index].url != url
         else { return }
@@ -6206,7 +6206,7 @@ public struct MainView: View {
     /// closed tab was spawned from another browser tab (`target="_blank"` /
     /// `window.open()`), the parent tab is selected first instead.
     private func closeBrowserTab(_ tabId: UUID, sessionName: String) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         guard let closedIndex = tabs.openBrowserTabs.firstIndex(where: { $0.id == tabId }) else { return }
         let closedTab = tabs.openBrowserTabs[closedIndex]
         let payload = TabDragPayload.browser(tabId)
@@ -6222,7 +6222,7 @@ public struct MainView: View {
         tabs.tabFolders.removeValue(forKey: payload)
         let wasSelectedLeft = tabs.selectedBrowserTabId == tabId
         defer {
-            if wasSelectedLeft, selectedRemoteSession == nil, selectedWindow?.sessionName == sessionName {
+            if wasSelectedLeft, selectedRemoteRoom == nil, selectedWindow?.sessionName == sessionName {
                 requestAutomaticTabFit()
             }
         }
@@ -6271,7 +6271,7 @@ public struct MainView: View {
             !tabs.rightSide.contains(.window(originWindow.stableId))
         else { return }
         if selectedWindow?.id != originWindow.id {
-            selectedRemoteSession = nil
+            selectedRemoteRoom = nil
             selectedRemoteWindowId = nil
             selectedWindow = originWindow
             Task {
@@ -6309,7 +6309,7 @@ public struct MainView: View {
     private func revealLinkedSource(paneID: String, hostID: String?, sessionName: String) {
         let pane: PaneState?
         if let hostID {
-            pane = remoteSessionWindows(hostId: hostID, sessionName: sessionName)
+            pane = remoteRoomWindows(hostId: hostID, sessionName: sessionName)
                 .lazy
                 .flatMap(\.panes)
                 .first { $0.paneId == paneID && $0.sessionName == sessionName }
@@ -6347,16 +6347,16 @@ public struct MainView: View {
         if let hostID {
             guard
                 let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient,
-                let session = client.resourceSessions.first(where: { $0.name == sessionName }) else {
-                throw FileBrowserError.message("Refresh the Host session list before opening a tab.")
+                let session = client.resourceRooms.first(where: { $0.name == sessionName }) else {
+                throw FileBrowserError.message("Refresh the Host room list before opening a tab.")
             }
-            guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The session changed. Reopen its terminal menu.") }
+            guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The room changed. Reopen its terminal menu.") }
             return try await ResourceTabClient.request(.init(sessionID: session.id, operation: .open(kind: kind, location: location)), client: client)
         }
-        guard let session = coordinator.resourceSessions.sessions.first(where: { $0.name == sessionName }) else {
-            throw FileBrowserError.message("The session is still being discovered. Try again shortly.")
+        guard let session = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName }) else {
+            throw FileBrowserError.message("The room is still being discovered. Try again shortly.")
         }
-        guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The session changed. Reopen its terminal menu.") }
+        guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The room changed. Reopen its terminal menu.") }
         return try await coordinator.handleResourceTab(.init(sessionID: session.id, operation: .open(kind: kind, location: location)))
     }
 
@@ -6410,7 +6410,7 @@ public struct MainView: View {
     private func openLinkedFiles(paneID: String, hostID: String?, sessionName: String) {
         let windowID: String?
         if let hostID {
-            windowID = remoteSessionWindows(hostId: hostID, sessionName: sessionName)
+            windowID = remoteRoomWindows(hostId: hostID, sessionName: sessionName)
                 .first { window in
                     window.panes.contains { $0.paneId == paneID && $0.sessionName == sessionName }
                 }?.id
@@ -6452,7 +6452,7 @@ public struct MainView: View {
 
     private func openLocalLinkedSimulator(paneID: String, sessionName: String) {
         guard
-            selectedRemoteSession == nil,
+            selectedRemoteRoom == nil,
             let pane = windowManager.paneStates[paneID],
             pane.sessionName == sessionName,
             tmuxService.windows.contains(where: {
@@ -6473,14 +6473,14 @@ public struct MainView: View {
                     expectedWorkspacePane: identity
                 )
                 guard
-                    selectedRemoteSession == nil,
-                    currentLocalSession()?.sessionName == sessionName,
-                    sessionFileTabsStates[sessionName]?.simulatorStates[tab.id] != nil else { return }
+                    selectedRemoteRoom == nil,
+                    currentLocalRoom()?.sessionName == sessionName,
+                    roomFileTabsStates[sessionName]?.simulatorStates[tab.id] != nil else { return }
                 selectBrowserTab(tab.id, sessionName: sessionName, windowId: pane.windowId)
             } catch is CancellationError {
                 return
             } catch {
-                guard selectedRemoteSession == nil, currentLocalSession()?.sessionName == sessionName else { return }
+                guard selectedRemoteRoom == nil, currentLocalRoom()?.sessionName == sessionName else { return }
                 attachError = "Cannot open iOS Simulator: \(error.localizedDescription)"
             }
         }
@@ -6495,15 +6495,15 @@ public struct MainView: View {
             return
         }
         guard
-            let sourceWindow = remoteSessionWindows(hostId: hostID, sessionName: sessionName)
+            let sourceWindow = remoteRoomWindows(hostId: hostID, sessionName: sessionName)
                 .first(where: { $0.panes.contains { $0.paneId == paneID } }) else {
             attachError = "This tab's source terminal is no longer available."
             return
         }
         let inputBinding = client.workspaceInputState.binding(paneID: paneID)
         let key = remoteTabsKey(hostId: hostID, sessionName: sessionName)
-        let knownSimulatorIDs = SessionFileTabsState.simulatorIDsBeforeOpening(
-            current: remoteSessionTabsStates[key],
+        let knownSimulatorIDs = RoomFileTabsState.simulatorIDsBeforeOpening(
+            current: remoteRoomTabsStates[key],
             hostSimulators: client.simulatorTabs,
             sessionName: sessionName
         )
@@ -6517,9 +6517,9 @@ public struct MainView: View {
                     inputBinding: inputBinding
                 )
                 guard
-                    selectedRemoteSession?.hostId == hostID,
-                    selectedRemoteSession?.sessionName == sessionName else { return }
-                let tabs = remoteSessionTabsStates[key]
+                    selectedRemoteRoom?.hostId == hostID,
+                    selectedRemoteRoom?.sessionName == sessionName else { return }
+                let tabs = remoteRoomTabsStates[key]
                 let isNewTab = !knownSimulatorIDs.contains(tab.id)
                 syncHostBrowserTabs(hostId: hostID, sessionName: sessionName, client: client)
                 tabs?.placeNewLinkedBrowserTab(tab.id, sourceWindowID: sourceWindow.stableId, isNew: isNewTab)
@@ -6528,8 +6528,8 @@ public struct MainView: View {
                 return
             } catch {
                 guard
-                    selectedRemoteSession?.hostId == hostID,
-                    selectedRemoteSession?.sessionName == sessionName else { return }
+                    selectedRemoteRoom?.hostId == hostID,
+                    selectedRemoteRoom?.sessionName == sessionName else { return }
                 attachError = "Cannot open iOS Simulator: \(error.localizedDescription)"
             }
         }
@@ -6568,7 +6568,7 @@ public struct MainView: View {
                     guard isCurrent() else { return }
                     claimBrowser(tab.id, hostID: hostID, session: sessionName, windowID: tab.windowID)
                     syncHostBrowserTabs(hostId: hostID, sessionName: sessionName, client: client)
-                    let sourceWindow = remoteSessionWindows(hostId: hostID, sessionName: sessionName)
+                    let sourceWindow = remoteRoomWindows(hostId: hostID, sessionName: sessionName)
                         .first { $0.panes.contains { $0.paneId == paneID } }
                     let sourceOnRight = sourceWindow.map {
                         manualBrowserTabs(for: target)?.rightSide.contains(.window($0.stableId)) == true
@@ -6604,18 +6604,18 @@ public struct MainView: View {
     private func browserOpenSelection(for target: ManualBrowserTarget) -> BrowserOpenSelection {
         BrowserOpenSelection(
             localWindowID: selectedWindow?.id,
-            remoteSession: selectedRemoteSession,
+            remoteSession: selectedRemoteRoom,
             remoteWindowID: selectedRemoteWindowId,
             tabs: manualBrowserTabs(for: target),
             fileBrowserActiveWindowIDs: fileBrowserActiveWindowIds
         )
     }
 
-    private func manualBrowserTabs(for target: ManualBrowserTarget) -> SessionFileTabsState? {
+    private func manualBrowserTabs(for target: ManualBrowserTarget) -> RoomFileTabsState? {
         if let hostID = target.hostID {
-            return remoteSessionTabsStates[remoteTabsKey(hostId: hostID, sessionName: target.sessionName)]
+            return remoteRoomTabsStates[remoteTabsKey(hostId: hostID, sessionName: target.sessionName)]
         }
-        return sessionFileTabsStates[target.sessionName]
+        return roomFileTabsStates[target.sessionName]
     }
 
     private func selectManualBrowserTab(_ state: AgentBrowserTabState, target: ManualBrowserTarget) {
@@ -6623,18 +6623,18 @@ public struct MainView: View {
         if let hostID = target.hostID {
             tabStore.userDidSelectTab(hostID: hostID, session: target.sessionName)
             guard let host = settings.pairedHosts.first(where: { $0.id == hostID }) else { return }
-            if selectedRemoteSession?.hostId != hostID || selectedRemoteSession?.sessionName != target.sessionName {
+            if selectedRemoteRoom?.hostId != hostID || selectedRemoteRoom?.sessionName != target.sessionName {
                 selectedRemoteWindowId = nil
             }
             selectedWindow = nil
-            selectRemoteSession(.init(
+            selectRemoteRoom(.init(
                 hostId: hostID, hostName: host.displayName, sessionName: target.sessionName
             ))
             selectRemoteBrowserTab(state.id, hostId: hostID, sessionName: target.sessionName)
         } else {
             let window = tmuxService.windows.first(where: { $0.sessionName == target.sessionName })
-            selectedLocalSessionName = target.sessionName
-            selectedRemoteSession = nil
+            selectedLocalRoomName = target.sessionName
+            selectedRemoteRoom = nil
             selectedRemoteWindowId = nil
             if selectedWindow?.sessionName != target.sessionName {
                 selectedWindow = window
@@ -6661,8 +6661,8 @@ public struct MainView: View {
         }
         agentBrowserWorkspace.onCreate = { state, parent in
             if let target = state.manualTarget {
-                if target.hostID == nil, sessionFileTabsStates[target.sessionName] == nil {
-                    sessionFileTabsStates[target.sessionName] = SessionFileTabsState()
+                if target.hostID == nil, roomFileTabsStates[target.sessionName] == nil {
+                    roomFileTabsStates[target.sessionName] = RoomFileTabsState()
                 }
                 guard let tabs = manualBrowserTabs(for: target) else { return }
                 tabs.agentBrowserStates[state.id] = state
@@ -6690,8 +6690,8 @@ public struct MainView: View {
                 state.service.close(state)
                 return
             }
-            let tabs = sessionFileTabsStates[window.sessionName] ?? SessionFileTabsState()
-            sessionFileTabsStates[window.sessionName] = tabs
+            let tabs = roomFileTabsStates[window.sessionName] ?? RoomFileTabsState()
+            roomFileTabsStates[window.sessionName] = tabs
             guard !tabs.openBrowserTabs.contains(where: { $0.id == state.id }) else { return }
             var tab = BrowserTab(
                 id: state.id,
@@ -6723,7 +6723,7 @@ public struct MainView: View {
                 }
                 return
             }
-            guard let (session, _) = sessionFileTabsStates.first(where: { $0.value.agentBrowserStates[state.id] != nil }) else { return }
+            guard let (session, _) = roomFileTabsStates.first(where: { $0.value.agentBrowserStates[state.id] != nil }) else { return }
             updateBrowserTabTitle(tabId: state.id, sessionName: session, title: state.title)
             if let url = URL(string: state.url) {
                 updateBrowserTabURL(tabId: state.id, sessionName: session, url: url)
@@ -6735,10 +6735,10 @@ public struct MainView: View {
                 return
             }
             guard
-                let (session, tabs) = sessionFileTabsStates.first(where: { $0.value.agentBrowserStates[state.id] != nil }),
+                let (session, tabs) = roomFileTabsStates.first(where: { $0.value.agentBrowserStates[state.id] != nil }),
                 let window = tmuxService.windows.first(where: { $0.sessionName == session && $0.panes.contains { $0.paneId == state.paneID } })
                 ?? tmuxService.windows.first(where: { $0.sessionName == session }) else { return }
-            selectedRemoteSession = nil
+            selectedRemoteRoom = nil
             selectedRemoteWindowId = nil
             // A browser selection does not move terminal windows between sides.
             // When coming from another session, select a LEFT-side terminal as
@@ -6760,7 +6760,7 @@ public struct MainView: View {
                 }
                 return
             }
-            guard let (session, _) = sessionFileTabsStates.first(where: { $0.value.agentBrowserStates[state.id] != nil }) else { return }
+            guard let (session, _) = roomFileTabsStates.first(where: { $0.value.agentBrowserStates[state.id] != nil }) else { return }
             closeBrowserTab(state.id, sessionName: session)
         }
         agentBrowserWorkspace.onDetach = agentBrowserWorkspace.onClose
@@ -6768,7 +6768,7 @@ public struct MainView: View {
     }
 
     private func registerSimulatorWorkspace() {
-        simulatorWorkspace.selectedLocalSession = { currentLocalSessionName }
+        simulatorWorkspace.selectedLocalRoom = { currentLocalRoomName }
         simulatorWorkspace.acceptsSession = { session in detachedWorkspace == nil && tmuxService.sessions.contains { $0.sessionName == session } }
         simulatorWorkspace.acceptsPane = { pane in
             tmuxService.windows.contains { $0.stableId == pane.stableWindowId && ownsTerminal(hostID: nil, windowID: $0.stableId) }
@@ -6779,23 +6779,23 @@ public struct MainView: View {
             ) == detachedWorkspace?.id
         }
         simulatorWorkspace.onCreate = { state in
-            let tabs = sessionFileTabsStates[state.sessionName] ?? SessionFileTabsState()
-            sessionFileTabsStates[state.sessionName] = tabs
+            let tabs = roomFileTabsStates[state.sessionName] ?? RoomFileTabsState()
+            roomFileTabsStates[state.sessionName] = tabs
             tabs.attachSimulator(state)
         }
         simulatorWorkspace.onSelect = { state, split in
-            guard let (session, tabs) = sessionFileTabsStates.first(where: { $0.value.simulatorStates[state.id] != nil }) else { return }
+            guard let (session, tabs) = roomFileTabsStates.first(where: { $0.value.simulatorStates[state.id] != nil }) else { return }
             if split, !tabs.rightSide.contains(.browser(state.id)) {
                 toggleSplit(.browser(state.id), sessionName: session, windowId: state.sourcePane?.windowId)
             }
             selectBrowserTab(state.id, sessionName: session, windowId: state.sourcePane?.windowId)
         }
         simulatorWorkspace.onClose = { state in
-            guard let (session, _) = sessionFileTabsStates.first(where: { $0.value.simulatorStates[state.id] != nil }) else { return }
+            guard let (session, _) = roomFileTabsStates.first(where: { $0.value.simulatorStates[state.id] != nil }) else { return }
             closeBrowserTab(state.id, sessionName: session)
         }
         simulatorWorkspace.onDetach = { state in
-            guard let (session, tabs) = sessionFileTabsStates.first(where: { $0.value.simulatorStates[state.id] != nil }) else { return }
+            guard let (session, tabs) = roomFileTabsStates.first(where: { $0.value.simulatorStates[state.id] != nil }) else { return }
             tabs.simulatorStates.removeValue(forKey: state.id)
             closeBrowserTab(state.id, sessionName: session)
         }
@@ -6808,34 +6808,34 @@ public struct MainView: View {
     /// session store, sorted by `windowIndex`. Used as a window-list parameter
     /// for the right-pane reconciler so background sessions get reconciled
     /// against their own window list instead of the currently-selected one.
-    private func remoteSessionWindows(hostId: String, sessionName: String) -> [TmuxWindow] {
+    private func remoteRoomWindows(hostId: String, sessionName: String) -> [TmuxWindow] {
         guard
-            let sessionStore = coordinator.remoteSessionStore,
+            let roomStore = coordinator.remoteRoomStore,
             coordinator.viewerWorkspaceRecovery.allowsRendering(hostID: hostId, session: sessionName, store: tabStore) else { return [] }
-        return sessionStore.windows(for: hostId)
+        return roomStore.windows(for: hostId)
             .filter { $0.sessionName == sessionName }
             .sorted { $0.windowIndex < $1.windowIndex }
     }
 
-    private func selectRemoteSession(_ selection: RemoteSessionSelection) {
+    private func selectRemoteRoom(_ selection: RemoteRoomSelection) {
         coordinator.viewerWorkspaceRecovery.selectSession(hostID: selection.hostId, session: selection.sessionName, store: tabStore)
-        selectedRemoteSession = selection
+        selectedRemoteRoom = selection
     }
 
-    /// Composite key into `remoteSessionTabsStates` for `(hostId, sessionName)`.
+    /// Composite key into `remoteRoomTabsStates` for `(hostId, sessionName)`.
     /// Two paired hosts can have a session with the same name, so the hostId
     /// has to participate in the key — keying on `sessionName` alone would
     /// collide their tab strips. A typed struct (rather than a `String` like
     /// `"\(hostId):\(sessionName)"`) keeps the two components separate so a
     /// session name that happens to contain `:` can't collide with another
     /// host/session pair.
-    private func remoteTabsKey(hostId: String, sessionName: String) -> RemoteSessionTabsKey {
-        RemoteSessionTabsKey(hostId: hostId, sessionName: sessionName)
+    private func remoteTabsKey(hostId: String, sessionName: String) -> RemoteRoomTabsKey {
+        RemoteRoomTabsKey(hostId: hostId, sessionName: sessionName)
     }
 
     /// Opens (or re-selects) a browser tab inside a remote session's tab
     /// strip. Mirrors `openBrowserTab` for local sessions but reads/writes
-    /// `remoteSessionTabsStates`.
+    /// `remoteRoomTabsStates`.
     private func openRemoteBrowserTab(
         url: URL,
         hostId: String,
@@ -6845,12 +6845,12 @@ public struct MainView: View {
     ) {
         tabStore.userDidSelectTab(hostID: hostId, session: sessionName)
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        let tabs: SessionFileTabsState
-        if let existing = remoteSessionTabsStates[key] {
+        let tabs: RoomFileTabsState
+        if let existing = remoteRoomTabsStates[key] {
             tabs = existing
         } else {
-            tabs = SessionFileTabsState()
-            remoteSessionTabsStates[key] = tabs
+            tabs = RoomFileTabsState()
+            remoteRoomTabsStates[key] = tabs
         }
         // De-dup on the live `currentURL` from the WKWebView, not the value
         // stored on `BrowserTab`. After the user navigates the tab away from
@@ -6887,7 +6887,7 @@ public struct MainView: View {
         sessionName: String
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        guard let tabs = remoteSessionTabsStates[key] else { return }
+        guard let tabs = remoteRoomTabsStates[key] else { return }
         tabStore.userDidSelectTab(hostID: hostId, session: sessionName)
         _ = tabs.selectLinkedBrowserTab(tabId)
     }
@@ -6902,7 +6902,7 @@ public struct MainView: View {
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
         guard
-            let tabs = remoteSessionTabsStates[key],
+            let tabs = remoteRoomTabsStates[key],
             let index = tabs.openBrowserTabs.firstIndex(where: { $0.id == tabId })
         else { return }
         if tabs.openBrowserTabs[index].displayTitle != title {
@@ -6920,7 +6920,7 @@ public struct MainView: View {
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
         guard
-            let tabs = remoteSessionTabsStates[key],
+            let tabs = remoteRoomTabsStates[key],
             let index = tabs.openBrowserTabs.firstIndex(where: { $0.id == tabId })
         else { return }
         if tabs.openBrowserTabs[index].url != url {
@@ -6940,12 +6940,12 @@ public struct MainView: View {
         sessionName: String
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        guard let tabs = remoteSessionTabsStates[key] else { return }
+        guard let tabs = remoteRoomTabsStates[key] else { return }
         guard tabs.remoteSimulatorTabs[tabId] == nil else { return }
         if
             let tab = tabs.remoteBrowserTabs[tabId],
             let client = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient {
-            if selectedRemoteSession?.hostId == hostId, selectedRemoteSession?.sessionName == sessionName {
+            if selectedRemoteRoom?.hostId == hostId, selectedRemoteRoom?.sessionName == sessionName {
                 tabs.beginClosingHostBrowserTab(tabId)
             }
             Task {
@@ -6963,7 +6963,7 @@ public struct MainView: View {
             reconcileRemoteRightPaneSelection(
                 hostId: hostId,
                 sessionName: sessionName,
-                sessionWindows: remoteSessionWindows(hostId: hostId, sessionName: sessionName),
+                sessionWindows: remoteRoomWindows(hostId: hostId, sessionName: sessionName),
                 userInitiated: true, recordRightSelection: wasSelectedRight
             )
         }
@@ -6973,8 +6973,8 @@ public struct MainView: View {
         let wasSelectedLeft = tabs.selectedBrowserTabId == tabId
         defer {
             if
-                wasSelectedLeft, selectedRemoteSession?.hostId == hostId,
-                selectedRemoteSession?.sessionName == sessionName {
+                wasSelectedLeft, selectedRemoteRoom?.hostId == hostId,
+                selectedRemoteRoom?.sessionName == sessionName {
                 requestAutomaticTabFit()
             }
         }
@@ -7012,9 +7012,9 @@ public struct MainView: View {
         guard !wasOnRight else { return }
         guard
             let originWindowId = closedTab.originWindowId,
-            let sessionStore = coordinator.remoteSessionStore
+            let roomStore = coordinator.remoteRoomStore
         else { return }
-        let remoteWindows = sessionStore.windows(for: hostId)
+        let remoteWindows = roomStore.windows(for: hostId)
             .filter { $0.sessionName == sessionName }
         if remoteWindows.contains(where: { $0.id == originWindowId }) {
             selectedRemoteWindowId = originWindowId
@@ -7034,8 +7034,8 @@ public struct MainView: View {
     }
 
     private func syncRemoteBrowserCatalogs() {
-        var keys = Set(remoteSessionTabsStates.keys)
-        if let remote = selectedRemoteSession {
+        var keys = Set(remoteRoomTabsStates.keys)
+        if let remote = selectedRemoteRoom {
             keys.insert(remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName))
         }
         for key in keys {
@@ -7053,15 +7053,15 @@ public struct MainView: View {
 
     private func syncHostBrowserTabs(hostId: String, sessionName: String, client: ViewerRelayClient) {
         guard
-            let store = coordinator.remoteSessionStore,
-            RemoteSessionStructure(panes: store.paneStates).canSyncBrowserCatalog(client.browserTabs, simulators: client.simulatorTabs, hostID: hostId, sessionName: sessionName) else { return }
+            let store = coordinator.remoteRoomStore,
+            RemoteRoomStructure(panes: store.paneStates).canSyncBrowserCatalog(client.browserTabs, simulators: client.simulatorTabs, hostID: hostId, sessionName: sessionName) else { return }
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        let tabs = remoteSessionTabsStates[key] ?? SessionFileTabsState()
-        remoteSessionTabsStates[key] = tabs
+        let tabs = remoteRoomTabsStates[key] ?? RoomFileTabsState()
+        remoteRoomTabsStates[key] = tabs
         let values = client.browserTabs.filter {
             $0.sessionName == sessionName && coordinator.detachedWindows.browserOwner(hostID: hostId, session: sessionName, id: $0.id, windowID: $0.windowID) == detachedWorkspace?.id
         }
-        let sessionWindows = remoteSessionWindows(hostId: hostId, sessionName: sessionName)
+        let sessionWindows = remoteRoomWindows(hostId: hostId, sessionName: sessionName)
         let windows = sessionWindows.filter { ownsTerminal(hostID: hostId, windowID: $0.stableId) }
         if detachedWorkspace == nil, let layout = store.sharedTerminalLayout(for: hostId, sessionName: sessionName), tabs.appliedSharedTerminalLayout != layout {
             tabs.projectRemoteTerminalLayout(layout, liveWindowIDs: Set(windows.map(\.stableId)), sessionWindowIDs: Set(sessionWindows.map(\.stableId)))
@@ -7069,7 +7069,7 @@ public struct MainView: View {
         let update = tabs.syncHostBrowserTabs(values, sessionWindowIDs: windows.map(\.stableId)) { wasSelectedRight in
             reconcileRemoteRightPaneSelection(
                 hostId: hostId, sessionName: sessionName,
-                sessionWindows: remoteSessionWindows(hostId: hostId, sessionName: sessionName),
+                sessionWindows: remoteRoomWindows(hostId: hostId, sessionName: sessionName),
                 userInitiated: true, recordRightSelection: wasSelectedRight
             )
         }
@@ -7081,8 +7081,8 @@ public struct MainView: View {
             restoreRemoteLeftWindowSelection(hostId: hostId, sessionName: sessionName, sessionWindows: windows)
         }
         guard
-            selectedRemoteSession?.hostId == hostId,
-            selectedRemoteSession?.sessionName == sessionName, client.isHostConnected else { return }
+            selectedRemoteRoom?.hostId == hostId,
+            selectedRemoteRoom?.sessionName == sessionName, client.isHostConnected else { return }
         switch update.automaticFit {
         case .left:
             requestAutomaticTabFit()
@@ -7098,12 +7098,12 @@ public struct MainView: View {
     /// Supports terminal, browser and Files tabs owned by this workbench.
     private func toggleRemoteSplit(_ payload: TabDragPayload, hostId: String, sessionName: String) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        let tabs: SessionFileTabsState
-        if let existing = remoteSessionTabsStates[key] {
+        let tabs: RoomFileTabsState
+        if let existing = remoteRoomTabsStates[key] {
             tabs = existing
         } else {
-            tabs = SessionFileTabsState()
-            remoteSessionTabsStates[key] = tabs
+            tabs = RoomFileTabsState()
+            remoteRoomTabsStates[key] = tabs
         }
         // Reject payloads whose underlying data has gone away between the
         // last reconcile and the click — otherwise a stale `.window` would
@@ -7112,7 +7112,7 @@ public struct MainView: View {
         switch payload {
         case let .browser(id) where !tabs.openBrowserTabs.contains(where: { $0.id == id }): return
         case let .window(id) where !ownsTerminal(hostID: hostId, windowID: id): return
-        case let .window(id) where !selectedRemoteSessionWindows.contains(where: { $0.stableId == id }): return
+        case let .window(id) where !selectedRemoteRoomWindows.contains(where: { $0.stableId == id }): return
         case let .file(id) where !tabs.openFileTabs.contains(where: { $0.id == id }): return
         case .fileExplorer,
              .git: return
@@ -7129,7 +7129,7 @@ public struct MainView: View {
             }
             switch payload {
             case let .window(id):
-                if let window = selectedRemoteSessionWindows.first(where: { $0.stableId == id }) {
+                if let window = selectedRemoteRoomWindows.first(where: { $0.stableId == id }) {
                     selectedRemoteWindowId = window.id
                 }
                 tabs.selectedFileTabId = nil
@@ -7154,7 +7154,7 @@ public struct MainView: View {
                 // different left-side window so both panes show distinct
                 // content.
                 if selectedRemoteWindow?.stableId == id {
-                    let leftSessionWindows = selectedRemoteSessionWindows
+                    let leftSessionWindows = selectedRemoteRoomWindows
                         .filter { ownsTerminal(hostID: hostId, windowID: $0.stableId) && !tabs.rightSide.contains(.window($0.stableId)) }
                     selectedRemoteWindowId = (leftSessionWindows.first(where: \.isWindowActive) ?? leftSessionWindows.first)?.id
                 }
@@ -7172,12 +7172,12 @@ public struct MainView: View {
             }
         }
         if let id = payload.windowId {
-            tabs.placeRemoteTerminal(id, onRight: movesRight, sessionWindowIDs: selectedRemoteSessionWindows.map(\.stableId))
+            tabs.placeRemoteTerminal(id, onRight: movesRight, sessionWindowIDs: selectedRemoteRoomWindows.map(\.stableId))
         }
         reconcileRemoteRightPaneSelection(
             hostId: hostId,
             sessionName: sessionName,
-            sessionWindows: remoteSessionWindows(hostId: hostId, sessionName: sessionName),
+            sessionWindows: remoteRoomWindows(hostId: hostId, sessionName: sessionName),
             userInitiated: true, recordRightSelection: !movesRight && wasSelectedRight
         )
     }
@@ -7191,32 +7191,32 @@ public struct MainView: View {
     /// persisted folder layout, and the dead session's `BrowserTabState`
     /// (`WKWebView`s) leaks (issue #608).
     ///
-    /// Gated on `hasSessions(for:)`: a host clears its pane state on *disconnect*
-    /// too (`AppCoordinator.onHostDisconnected` → `clearSessions`), which is
+    /// Gated on `hasRooms(for:)`: a host clears its pane state on *disconnect*
+    /// too (`AppCoordinator.onHostDisconnected` → `clearRooms`), which is
     /// indistinguishable here from a kill — so a host that currently reports
     /// nothing is treated as disconnected and its bookkeeping is retained for
-    /// reconnect, matching `remoteSessionTabsStates` (only fully cleared on
+    /// reconnect, matching `remoteRoomTabsStates` (only fully cleared on
     /// unpair). Residual gap: a host whose *only* session is recycled under the
     /// same name on a *different* folder won't re-seed until reconnect;
     /// same-folder recycles are unaffected (the retained state already equals
     /// that folder's record).
-    private func pruneStaleRemoteSessionBookkeeping() {
-        guard let sessionStore = coordinator.remoteSessionStore else { return }
+    private func pruneStaleRemoteRoomBookkeeping() {
+        guard let roomStore = coordinator.remoteRoomStore else { return }
 
         // Live keys for hosts that currently report sessions. Hosts reporting
         // nothing (disconnected, or briefly between a kill and a recreate) are
         // absent, so none of their keys are treated as stale below.
-        var liveKeys: Set<RemoteSessionTabsKey> = []
+        var liveKeys: Set<RemoteRoomTabsKey> = []
         var reportingHosts: Set<String> = []
-        for host in settings.pairedHosts where sessionStore.hasSessions(for: host.id) {
+        for host in settings.pairedHosts where roomStore.hasRooms(for: host.id) {
             reportingHosts.insert(host.id)
-            for session in sessionStore.sessions(for: host.id) {
-                liveKeys.insert(RemoteSessionTabsKey(hostId: host.id, sessionName: session.sessionName))
+            for session in roomStore.rooms(for: host.id) {
+                liveKeys.insert(RemoteRoomTabsKey(hostId: host.id, sessionName: session.sessionName))
             }
         }
         guard !reportingHosts.isEmpty else { return }
 
-        func isStale(_ key: RemoteSessionTabsKey) -> Bool {
+        func isStale(_ key: RemoteRoomTabsKey) -> Bool {
             reportingHosts.contains(key.hostId) && !liveKeys.contains(key)
         }
 
@@ -7236,10 +7236,10 @@ public struct MainView: View {
         }
         // Release the dead session's live tab state (browser `WKWebView`s) so a
         // recreate starts clean — the analogue of the local
-        // `sessionFileTabsStates` removal.
-        for key in remoteSessionTabsStates.keys where isStale(key) {
-            remoteSessionTabsStates[key]?.cancelActiveBrowserDownloads()
-            remoteSessionTabsStates.removeValue(forKey: key)
+        // `roomFileTabsStates` removal.
+        for key in remoteRoomTabsStates.keys where isStale(key) {
+            remoteRoomTabsStates[key]?.cancelActiveBrowserDownloads()
+            remoteRoomTabsStates.removeValue(forKey: key)
         }
     }
 
@@ -7248,12 +7248,12 @@ public struct MainView: View {
     /// this, `isSplit` stays true and the right pane shows "No Tab Selected"
     /// forever even though the referenced window is gone.
     private func pruneStaleRemoteRightSideEntries() {
-        guard coordinator.remoteSessionStore != nil else { return }
+        guard coordinator.remoteRoomStore != nil else { return }
         // GC bookkeeping + tab state for sessions killed on a still-connected
         // host before reconciling the survivors' right-side entries (issue #608).
-        pruneStaleRemoteSessionBookkeeping()
-        for (key, tabs) in remoteSessionTabsStates {
-            let liveWindows = remoteSessionWindows(hostId: key.hostId, sessionName: key.sessionName)
+        pruneStaleRemoteRoomBookkeeping()
+        for (key, tabs) in remoteRoomTabsStates {
+            let liveWindows = remoteRoomWindows(hostId: key.hostId, sessionName: key.sessionName)
             let liveIds = Set(liveWindows.map(\.stableId))
             let stale = tabs.rightSide.filter {
                 if case let .window(id) = $0 {
@@ -7281,7 +7281,7 @@ public struct MainView: View {
     /// section is effectively empty.
     ///
     /// `sessionWindows` is taken as a parameter (rather than read from the
-    /// `selectedRemoteSessionWindows` computed property) because the prune
+    /// `selectedRemoteRoomWindows` computed property) because the prune
     /// path calls this for every cached session — including background ones —
     /// and the computed property always returns the currently-selected
     /// session's windows.
@@ -7293,12 +7293,12 @@ public struct MainView: View {
         userInitiated: Bool = false,
         recordRightSelection: Bool = false
     ) {
-        guard coordinator.remoteSessionStore?.hasReceivedState(for: hostId) == true else { return }
+        guard coordinator.remoteRoomStore?.hasReceivedState(for: hostId) == true else { return }
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        guard let tabs = remoteSessionTabsStates[key] else { return }
+        guard let tabs = remoteRoomTabsStates[key] else { return }
         let owned = sessionWindows.filter { ownsTerminal(hostID: hostId, windowID: $0.stableId) }
         let ownedIDs = Set(owned.map(\.stableId))
-        let shared = coordinator.remoteSessionStore?.sharedTerminalLayout(for: hostId, sessionName: sessionName)
+        let shared = coordinator.remoteRoomStore?.sharedTerminalLayout(for: hostId, sessionName: sessionName)
         var restoredLeftWindowID: String?
         if detachedWorkspace == nil, let shared {
             restoredLeftWindowID = tabs.reconcileRemoteRightPaneSelection(
@@ -7316,10 +7316,10 @@ public struct MainView: View {
             userInitiated, detachedWorkspace == nil,
             let binding = coordinator.viewerConnectionManager?.connection(for: hostId)?
                 .relayClient.workspaceInputState.sessionBinding(name: sessionName) {
-            let remote = selectedRemoteSession.flatMap {
+            let remote = selectedRemoteRoom.flatMap {
                 $0.hostId == hostId && $0.sessionName == sessionName ? $0 : nil
             }
-                ?? RemoteSessionSelection(hostId: hostId, hostName: hostId, sessionName: sessionName)
+                ?? RemoteRoomSelection(hostId: hostId, hostName: hostId, sessionName: sessionName)
             syncRemoteTerminalLayout(remote: remote, inputBinding: binding)
         }
     }
@@ -7329,9 +7329,9 @@ public struct MainView: View {
     ) {
         // A background session's auto-collapse must not change the visible session's focus.
         if
-            let remote = selectedRemoteSession,
+            let remote = selectedRemoteRoom,
             remote.hostId == hostId, remote.sessionName == sessionName {
-            let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: hostId, sessionName: sessionName)]
+            let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: hostId, sessionName: sessionName)]
             let preferred = sessionWindows.first { $0.stableId == preferredWindowID && tabs?.rightSideWindowIds.contains($0.stableId) != true }
             selectedRemoteWindowId = preferred?.id ?? selectedRemoteWindow?.id
             tabs?.repairLeftContent(hasTerminal: selectedRemoteWindow != nil)
@@ -7349,8 +7349,8 @@ public struct MainView: View {
         connection: ViewerConnection
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        guard let tabs = remoteSessionTabsStates[key] else { return }
-        let currentWindows = remoteSessionWindows(hostId: hostId, sessionName: sessionName)
+        guard let tabs = remoteRoomTabsStates[key] else { return }
+        let currentWindows = remoteRoomWindows(hostId: hostId, sessionName: sessionName)
         guard let newOrder = TabDragPayload.mergingWindowOrder(newOrder, into: currentWindows.map(\.stableId)) else {
             tabs.tabOrder = rollbackOrder
             tabs.isWindowReorderPending = false
@@ -7393,15 +7393,15 @@ public struct MainView: View {
                 tabs.remapWindowIDs(targetMapping)
                 guard let selectedStableId else { return }
                 // The refreshed session state arrives asynchronously via the
-                // WebSocket push, so `selectedRemoteSessionWindows` may still
+                // WebSocket push, so `selectedRemoteRoomWindows` may still
                 // be the pre-move list right after `sendCommand` returns.
                 for _ in 0..<20 {
-                    guard selectedRemoteSession?.hostId == hostId, selectedRemoteSession?.sessionName == sessionName else { return }
+                    guard selectedRemoteRoom?.hostId == hostId, selectedRemoteRoom?.sessionName == sessionName else { return }
                     do {
                         _ = try binding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: sessionName))
                     } catch { return }
                     if
-                        let refreshed = selectedRemoteSessionWindows.first(where: {
+                        let refreshed = selectedRemoteRoomWindows.first(where: {
                             $0.sessionName == sessionName && $0.stableId == selectedStableId
                         }) {
                         selectedRemoteWindowId = refreshed.id
@@ -7434,7 +7434,7 @@ public struct MainView: View {
         to newOrder: [UUID]
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
-        guard let tabs = remoteSessionTabsStates[key] else { return }
+        guard let tabs = remoteRoomTabsStates[key] else { return }
         let indexed = Dictionary(uniqueKeysWithValues: tabs.openBrowserTabs.map { ($0.id, $0) })
         let reordered: [BrowserTab] = newOrder.compactMap { indexed[$0] }
         guard reordered.count == tabs.openBrowserTabs.count else { return }
@@ -7489,7 +7489,7 @@ public struct MainView: View {
     /// Host catalog removal and private closes share `removeFileTab`; only an
     /// explicit close runs the origin/Fit completion in the requesting scene.
     private func closeOpenFileTab(_ tabId: UUID, sessionName: String) {
-        guard let tabs = sessionFileTabsStates[sessionName] else { return }
+        guard let tabs = roomFileTabsStates[sessionName] else { return }
         if tabs.directoryTabs[tabId]?.hostTab != nil {
             guard
                 tabs.beginClosingHostFileTab(tabId, onClose: { result in
@@ -7519,11 +7519,11 @@ public struct MainView: View {
         }
     }
 
-    private func finishLocalFileTabClose(_ result: SessionFileTabsState.FileTabCloseResult, sessionName: String) {
+    private func finishLocalFileTabClose(_ result: RoomFileTabsState.FileTabCloseResult, sessionName: String) {
         defer { reconcileRightPaneSelection(sessionName: sessionName, syncCollapse: true, recordRightSelection: result.wasSelectedRight) }
         guard
-            result.wasSelectedLeft, selectedRemoteSession == nil, currentLocalSession()?.sessionName == sessionName,
-            let tabs = sessionFileTabsStates[sessionName] else { return }
+            result.wasSelectedLeft, selectedRemoteRoom == nil, currentLocalRoom()?.sessionName == sessionName,
+            let tabs = roomFileTabsStates[sessionName] else { return }
         switch result.origin {
         case nil: break
         case let .terminalWindow(windowId):
@@ -7551,16 +7551,16 @@ public struct MainView: View {
         guard
             let originWindow = tmuxService.windows.first(where: { $0.id == windowId }),
             ownsTerminal(hostID: nil, windowID: originWindow.stableId),
-            sessionFileTabsStates[originWindow.sessionName]?.rightSide.contains(.window(originWindow.stableId)) != true else {
+            roomFileTabsStates[originWindow.sessionName]?.rightSide.contains(.window(originWindow.stableId)) != true else {
             return
         }
         // Only restore the Git tab for a live window; a gone window falls back
         // to the terminal/default like the terminal-origin case.
-        if showGit, sessionFileTabsStates[originWindow.sessionName]?.isGitOpen == true {
-            sessionFileTabsStates[originWindow.sessionName]?.selectLeftGit()
+        if showGit, roomFileTabsStates[originWindow.sessionName]?.isGitOpen == true {
+            roomFileTabsStates[originWindow.sessionName]?.selectLeftGit()
         }
         if selectedWindow?.id != originWindow.id {
-            selectedRemoteSession = nil
+            selectedRemoteRoom = nil
             selectedRemoteWindowId = nil
             selectedWindow = originWindow
             Task {
@@ -7584,7 +7584,7 @@ public struct MainView: View {
             switch result {
             case let .success(response):
                 let processes = response.runningProcesses ?? []
-                let windows = remoteSessionWindows(hostId: hostId, sessionName: window.sessionName)
+                let windows = remoteRoomWindows(hostId: hostId, sessionName: window.sessionName)
                 let closesSession = windows.count == 1 && windows.first?.stableId == window.stableId && !hasIndependentResources(hostID: hostId, sessionName: window.sessionName)
                 if processes.isEmpty, !closesSession {
                     performClose(target)
@@ -7601,9 +7601,9 @@ public struct MainView: View {
         }
     }
 
-    private func requestCloseRemoteSession(_ sessionName: String, hostId: String) {
-        if let session = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.resourceSessions.first(where: { $0.name == sessionName }) {
-            closeConfirmation = .init(target: .resourceSession(session, hostID: hostId), runningProcesses: [])
+    private func requestCloseRemoteRoom(_ sessionName: String, hostId: String) {
+        if let session = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.resourceRooms.first(where: { $0.name == sessionName }) {
+            closeConfirmation = .init(target: .resourceRoom(session, hostID: hostId), runningProcesses: [])
             return
         }
         guard let manager = coordinator.viewerConnectionManager else { return }
@@ -7633,18 +7633,18 @@ public struct MainView: View {
         Task {
             do {
                 switch target {
-                case let .resourceSession(session, hostID):
+                case let .resourceRoom(session, hostID):
                     if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
                         _ = try await ResourceTabClient.request(.init(sessionID: session.id, operation: .closeSession), client: client)
                         await client.requestSessionState()
                     } else if hostID == nil {
-                        try await coordinator.closeResourceSession(session)
+                        try await coordinator.closeResourceRoom(session)
                     }
                 case let .session(sessionName, identity):
                     try await tmuxService.killSession(sessionName, expectedWorkspacePane: identity)
-                    if selectedRemoteSession == nil, selectedLocalSessionName == sessionName {
+                    if selectedRemoteRoom == nil, selectedLocalRoomName == sessionName {
                         selectedWindow = nil
-                        selectedLocalSessionName = nil
+                        selectedLocalRoomName = nil
                     }
                 case let .window(window, identity):
                     guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
@@ -7664,9 +7664,9 @@ public struct MainView: View {
                     )
                     if case .success = result {
                         // Select another window if the closed one was selected
-                        if selectedRemoteSession?.hostId == hostId, selectedRemoteWindow?.stableId == window.stableId {
-                            let rightIDs = remoteSessionTabsStates[remoteTabsKey(hostId: hostId, sessionName: window.sessionName)]?.rightSideWindowIds ?? []
-                            let remaining = selectedRemoteSessionWindows.filter {
+                        if selectedRemoteRoom?.hostId == hostId, selectedRemoteWindow?.stableId == window.stableId {
+                            let rightIDs = remoteRoomTabsStates[remoteTabsKey(hostId: hostId, sessionName: window.sessionName)]?.rightSideWindowIds ?? []
+                            let remaining = selectedRemoteRoomWindows.filter {
                                 $0.stableId != window.stableId && ownsTerminal(hostID: hostId, windowID: $0.stableId) && !rightIDs.contains($0.stableId)
                             }
                             selectedRemoteWindowId = remaining.first?.id
@@ -7684,9 +7684,9 @@ public struct MainView: View {
                     )
                     if case let .failure(error) = result {
                         attachError = error.localizedDescription
-                    } else if selectedRemoteSession?.hostId == hostId, selectedRemoteSession?.sessionName == sessionName {
+                    } else if selectedRemoteRoom?.hostId == hostId, selectedRemoteRoom?.sessionName == sessionName {
                         selectedRemoteWindowId = nil
-                        selectedRemoteSession = nil
+                        selectedRemoteRoom = nil
                     }
                 }
             } catch {
@@ -7705,14 +7705,14 @@ public struct MainView: View {
 
     // MARK: - New Session
 
-    private var localNewSessionPopover: some View {
-        NewSessionContent(
-            title: "New Session",
+    private var localNewRoomPopover: some View {
+        NewRoomContent(
+            title: "New Room",
             projects: projects,
             isLoadingProjects: isLoadingProjects,
             creatingSelection: creatingSelection,
             onCreate: { request in
-                createNewSession(request: request)
+                createNewRoom(request: request)
             },
             launchAgents: localLaunchAgents,
             directorySource: localDirectorySource,
@@ -7722,29 +7722,29 @@ public struct MainView: View {
 
     // MARK: - New Session Actions
 
-    private var localDirectorySource: SessionDirectorySource {
-        SessionDirectorySource(id: "local", create: { request in
-            @Dependency(SessionDirectoryClient.self) var client
+    private var localDirectorySource: RoomDirectorySource {
+        RoomDirectorySource(id: "local", create: { request in
+            @Dependency(RoomDirectoryClient.self) var client
             return try await client.create(request)
         }, prepareWorktree: { path in
-            try await SessionLaunchPreparation.inspectWorktree(path: path)
+            try await RoomLaunchPreparation.inspectWorktree(path: path)
         }) { request in
-            @Dependency(SessionDirectoryClient.self) var client
+            @Dependency(RoomDirectoryClient.self) var client
             return try await client.list(request)
         }
     }
 
-    private var localLaunchAgents: [SessionLaunchAgent] {
+    private var localLaunchAgents: [RoomLaunchAgent] {
         coordinator.localAgentLaunchAgents()
     }
 
     private func agentTabConfiguration(
         sessionName: String, hostID: String?, fallbackDirectory: String?, sourcePaneID: String? = nil
     ) -> NewAgentTabConfiguration {
-        let store = coordinator.remoteSessionStore
+        let store = coordinator.remoteRoomStore
         let connection = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0) }
-        let source: SessionDirectorySource
-        let agents: [SessionLaunchAgent]
+        let source: RoomDirectorySource
+        let agents: [RoomLaunchAgent]
         let reason: String?
         if let hostID {
             agents = store?.launchAgents(for: hostID) ?? []
@@ -7776,7 +7776,7 @@ public struct MainView: View {
                 directory = pane.currentPath
             }
         }
-        let initialDirectory = directory.flatMap { SessionDirectoryPath.isValid($0) ? $0 : nil } ?? "~/"
+        let initialDirectory = directory.flatMap { RoomDirectoryPath.isValid($0) ? $0 : nil } ?? "~/"
         let localIdentity = tmuxService.panes.first { $0.sessionName == sessionName && (sourcePaneID == nil || $0.paneId == sourcePaneID) }?.workspaceIdentity
         let remoteBinding = connection?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
         return NewAgentTabConfiguration(
@@ -7790,7 +7790,7 @@ public struct MainView: View {
     }
 
     private func agentTabUnavailableReason(hostID: String) -> String? {
-        guard let store = coordinator.remoteSessionStore else {
+        guard let store = coordinator.remoteRoomStore else {
             return "Host is offline. Reconnect before starting an agent."
         }
         return store.agentWindowLaunchUnavailableReason(
@@ -7832,7 +7832,7 @@ public struct MainView: View {
 
     private func agentRestartUnavailableReason(hostID: String, logoutBeforeResume: Bool = false) -> String? {
         let connected = coordinator.viewerConnectionManager?.connection(for: hostID)?.isHostConnected == true
-        guard let store = coordinator.remoteSessionStore else {
+        guard let store = coordinator.remoteRoomStore else {
             return connected ? "Update this Host to exit and resume Agent conversations." : "Host is offline."
         }
         return store.agentRestartUnavailableReason(hostID: hostID, isConnected: connected, logoutBeforeResume: logoutBeforeResume)
@@ -7876,7 +7876,7 @@ public struct MainView: View {
         guard isConnected else {
             return "Host is offline. Reconnect before forking an Agent."
         }
-        guard let store = coordinator.remoteSessionStore else {
+        guard let store = coordinator.remoteRoomStore else {
             return "Update this Host to fork Agent conversations."
         }
         return store.agentForkUnavailableReason(hostID: hostID, isConnected: isConnected, requiresDirectory: requiresDirectory)
@@ -7886,8 +7886,8 @@ public struct MainView: View {
         let focused = focusedPaneID ?? terminalQuickActions.active.flatMap { $0.hostID == hostID ? $0.paneID : nil }
         let sources = AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: focused)
         let inputState = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.workspaceInputState }
-        let store = coordinator.remoteSessionStore
-        let directorySource: SessionDirectorySource? = if let hostID {
+        let store = coordinator.remoteRoomStore
+        let directorySource: RoomDirectorySource? = if let hostID {
             store?.hostsSupportingAgentForkDirectory.contains(hostID) == true ? .remote(
                 hostID: hostID,
                 connection: coordinator.viewerConnectionManager?.connection(for: hostID),
@@ -7938,7 +7938,7 @@ public struct MainView: View {
             for _ in 0..<PaneSurfaceRetry.attempts {
                 _ = try sessionBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.source.sessionName))
                 if
-                    let window = coordinator.remoteSessionStore?.windows(for: hostID).first(where: {
+                    let window = coordinator.remoteRoomStore?.windows(for: hostID).first(where: {
                         $0.sessionName == request.source.sessionName && $0.panes.contains(where: { $0.paneId == paneID })
                     }) {
                     presentAgentFork(windowID: window.stableId, source: request.source, hostID: hostID, besideSource: besideSource)
@@ -7952,7 +7952,7 @@ public struct MainView: View {
                 guard
                     let identity = request.source.workspaceIdentity,
                     window.panes.contains(where: { $0.workspaceIdentity?.isSameSession(as: identity) == true }) else {
-                    throw AgentForkError("The session changed while creating the Fork. Select the restored session.")
+                    throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
                 }
                 presentAgentFork(windowID: window.stableId, source: request.source, hostID: nil, besideSource: besideSource)
                 return
@@ -7965,8 +7965,8 @@ public struct MainView: View {
         // A whole-window selection callback would replace the split's left source.
         adoptCreatedWindow(hostID: hostID, windowID: windowID, select: !besideSource)
         guard
-            selectedRemoteSession?.hostId == hostID,
-            (selectedRemoteSession?.sessionName ?? currentLocalSessionName) == source.sessionName else { return }
+            selectedRemoteRoom?.hostId == hostID,
+            (selectedRemoteRoom?.sessionName ?? currentLocalRoomName) == source.sessionName else { return }
         guard besideSource else {
             selectTerminalWindow(stableId: windowID)
             return
@@ -7975,7 +7975,7 @@ public struct MainView: View {
         let tabs = tabStore.tabs(hostID: hostID, session: source.sessionName)
         if detachedWorkspace == nil {
             if let hostID {
-                let members = remoteSessionWindows(hostId: hostID, sessionName: source.sessionName).map(\.stableId)
+                let members = remoteRoomWindows(hostId: hostID, sessionName: source.sessionName).map(\.stableId)
                 tabs.placeRemoteTerminal(source.windowID, onRight: false, sessionWindowIDs: members)
                 tabs.placeRemoteTerminal(windowID, onRight: true, sessionWindowIDs: members)
             } else {
@@ -7995,8 +7995,8 @@ public struct MainView: View {
     }
 
     private func createAgentTab(_ request: CreateTmuxWindow, hostID: String?, localIdentity: WorkspacePaneIdentity?, remoteBinding: ViewerWorkspaceInputBinding) async throws {
-        let resourceID = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.resourceSessions.first { $0.name == request.sessionName }?.id }
-            ?? (hostID == nil ? coordinator.resourceSessions.sessions.first { $0.name == request.sessionName }?.id : nil)
+        let resourceID = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.resourceRooms.first { $0.name == request.sessionName }?.id }
+            ?? (hostID == nil ? coordinator.resourceRooms.sessions.first { $0.name == request.sessionName }?.id : nil)
         let request = request.inResourceSession(resourceID)
         guard !isCreatingAgentTab else {
             throw NewAgentTabConfiguration.LaunchError("An Agent tab is already being created. Please wait.")
@@ -8029,10 +8029,10 @@ public struct MainView: View {
                 if resourceID == nil {
                     _ = try remoteBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.sessionName))
                 }
-                let windows = coordinator.remoteSessionStore?.windows(for: hostID) ?? []
+                let windows = coordinator.remoteRoomStore?.windows(for: hostID) ?? []
                 if let window = windows.first(where: { $0.sessionName == request.sessionName && $0.panes.contains(where: { $0.paneId == paneID }) }) {
                     adoptCreatedWindow(hostID: hostID, windowID: window.stableId)
-                    if selectedRemoteSession?.hostId == hostID && selectedRemoteSession?.sessionName == request.sessionName {
+                    if selectedRemoteRoom?.hostId == hostID && selectedRemoteRoom?.sessionName == request.sessionName {
                         selectTerminalWindow(stableId: window.stableId)
                     }
                     return
@@ -8040,7 +8040,7 @@ public struct MainView: View {
                 try await Task.sleep(for: PaneSurfaceRetry.delay)
             }
         } else {
-            guard localIdentity != nil || resourceID != nil else { throw NewAgentTabConfiguration.LaunchError("Session identity is not available yet. Reopen this dialog after discovery.") }
+            guard localIdentity != nil || resourceID != nil else { throw NewAgentTabConfiguration.LaunchError("Room identity is not available yet. Reopen this dialog after discovery.") }
             let shortcutDefaults = coordinator.newAgentModelShortcuts(pluginID: pluginID, providerID: request.providerID)
             let paneID = try await TmuxWindowCreation.create(
                 request, core: coordinator.pluginRegistry?.core(pluginID), tmux: tmuxService, expectedWorkspacePane: localIdentity
@@ -8062,10 +8062,10 @@ public struct MainView: View {
                         }
                         return pane.workspaceIdentity?.sessionID == resourceID
                     }) else {
-                    throw NewAgentTabConfiguration.LaunchError("The session changed while creating the Agent. Select the restored session.")
+                    throw NewAgentTabConfiguration.LaunchError("The room changed while creating the Agent. Select the restored room.")
                 }
                 adoptCreatedWindow(hostID: nil, windowID: window.stableId)
-                if currentLocalSession()?.sessionName == request.sessionName {
+                if currentLocalRoom()?.sessionName == request.sessionName {
                     selectTerminalWindow(stableId: window.stableId)
                 }
                 return
@@ -8134,7 +8134,7 @@ public struct MainView: View {
     /// Returns the rendered width for a visible terminal in the current CtrlX
     /// layout. `nil` means the terminal owns the full detail width.
     private func effectiveTerminalWidth(
-        tabs: SessionFileTabsState?,
+        tabs: RoomFileTabsState?,
         windowId: String
     ) -> CGFloat? {
         guard let tabs, tabs.isSplit else { return nil }
@@ -8150,19 +8150,19 @@ public struct MainView: View {
     /// the first non-nil transition.
     private var currentSessionSplitSignal: SplitSignal? {
         if
-            let sessionName = currentLocalSessionName,
-            let tabs = sessionFileTabsStates[sessionName] {
+            let sessionName = currentLocalRoomName,
+            let tabs = roomFileTabsStates[sessionName] {
             return splitSignal(from: tabs)
         }
-        if let remote = selectedRemoteSession {
+        if let remote = selectedRemoteRoom {
             let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-            guard let tabs = remoteSessionTabsStates[key] else { return nil }
+            guard let tabs = remoteRoomTabsStates[key] else { return nil }
             return splitSignal(from: tabs)
         }
         return nil
     }
 
-    private func splitSignal(from tabs: SessionFileTabsState) -> SplitSignal {
+    private func splitSignal(from tabs: RoomFileTabsState) -> SplitSignal {
         let rightWindowId: String? = {
             if case let .window(id) = tabs.selectedRight {
                 return id
@@ -8199,14 +8199,14 @@ public struct MainView: View {
 
     private var selectedLocalSharedTerminalLayout: SharedTerminalLayout? {
         guard
-            let sessionName = currentLocalSessionName,
+            let sessionName = currentLocalRoomName,
             !windowManager.sharedLayoutsAwaitingFolder.contains(sessionName) else { return nil }
         return windowManager.sharedTerminalLayouts[sessionName]
     }
 
     private var selectedRemoteSharedTerminalLayout: SharedTerminalLayout? {
-        guard let remote = selectedRemoteSession else { return nil }
-        return coordinator.remoteSessionStore?.sharedTerminalLayout(
+        guard let remote = selectedRemoteRoom else { return nil }
+        return coordinator.remoteRoomStore?.sharedTerminalLayout(
             for: remote.hostId,
             sessionName: remote.sessionName
         )
@@ -8218,7 +8218,7 @@ public struct MainView: View {
     }
 
     private var currentLocalLayoutIdentity: WorkspacePaneIdentity? {
-        currentLocalSession()?.windows.lazy.compactMap { $0.panes.first?.workspaceIdentity }.first
+        currentLocalRoom()?.windows.lazy.compactMap { $0.panes.first?.workspaceIdentity }.first
     }
 
     /// Coalesces divider drag updates into one logical layout publication.
@@ -8227,7 +8227,7 @@ public struct MainView: View {
     private func scheduleSharedTerminalLayoutSync() {
         guard detachedWorkspace == nil else { return }
         sharedLayoutSyncTask?.cancel()
-        let originalRemote = selectedRemoteSession
+        let originalRemote = selectedRemoteRoom
         let originalLocalIdentity = currentLocalLayoutIdentity
         let originalRemoteBinding = originalRemote.flatMap { remote in
             coordinator.viewerConnectionManager?.connection(for: remote.hostId)?
@@ -8247,11 +8247,11 @@ public struct MainView: View {
             // one SwiftUI update; capturing either value before that update
             // settles can echo a stale layout back over the canonical one.
             let target: SharedLayoutSyncTarget?
-            if selectedRemoteSession == nil, let request = currentLocalTerminalLayoutRequest() {
+            if selectedRemoteRoom == nil, let request = currentLocalTerminalLayoutRequest() {
                 target = .local(request)
             } else if
-                let remote = selectedRemoteSession,
-                coordinator.remoteSessionStore?.hasAuthoritativeSharedTerminalLayout(
+                let remote = selectedRemoteRoom,
+                coordinator.remoteRoomStore?.hasAuthoritativeSharedTerminalLayout(
                     for: remote.hostId,
                     sessionName: remote.sessionName
                 ) == true,
@@ -8285,15 +8285,15 @@ public struct MainView: View {
         }
     }
 
-    private func syncRemoteTerminalLayout(remote: RemoteSessionSelection, inputBinding: ViewerWorkspaceInputBinding) {
+    private func syncRemoteTerminalLayout(remote: RemoteRoomSelection, inputBinding: ViewerWorkspaceInputBinding) {
         guard
             detachedWorkspace == nil,
-            coordinator.remoteSessionStore?.hasAuthoritativeSharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName) == true,
-            let tabs = remoteSessionTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)],
+            coordinator.remoteRoomStore?.hasAuthoritativeSharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName) == true,
+            let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)],
             tabs.remoteTerminalLayoutInFlight == nil,
             let request = currentRemoteTerminalLayoutRequest(remote: remote) else { return }
         if
-            let current = coordinator.remoteSessionStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName),
+            let current = coordinator.remoteRoomStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName),
             terminalLayout(current, matches: request) {
             tabs.clearMatchingRemoteTerminalEdits(current)
             return
@@ -8305,39 +8305,39 @@ public struct MainView: View {
     }
 
     private func sendRemoteTerminalLayout(
-        _ initial: SetSharedTerminalLayout, remote: RemoteSessionSelection,
-        tabs: SessionFileTabsState, inputBinding: ViewerWorkspaceInputBinding
+        _ initial: SetSharedTerminalLayout, remote: RemoteRoomSelection,
+        tabs: RoomFileTabsState, inputBinding: ViewerWorkspaceInputBinding
     ) async {
         guard let manager = coordinator.viewerConnectionManager else { return }
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
         var request = initial
         while
-            remoteSessionTabsStates[key] === tabs, tabs.remoteTerminalLayoutInFlight == nil,
-            let baseline = coordinator.remoteSessionStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName) {
+            remoteRoomTabsStates[key] === tabs, tabs.remoteTerminalLayoutInFlight == nil,
+            let baseline = coordinator.remoteRoomStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName) {
             tabs.remoteTerminalLayoutInFlight = .init(baseline: baseline, request: request)
             let result = await manager.sendCommand(request, paneId: "", hostId: remote.hostId, inputBinding: inputBinding)
-            guard remoteSessionTabsStates[key] === tabs else {
+            guard remoteRoomTabsStates[key] === tabs else {
                 tabs.remoteTerminalLayoutInFlight = nil
                 return
             }
-            let current = coordinator.remoteSessionStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName)
+            let current = coordinator.remoteRoomStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName)
             if let current, current != tabs.appliedSharedTerminalLayout {
-                if selectedRemoteSession == remote {
+                if selectedRemoteRoom == remote {
                     applySelectedRemoteSharedTerminalLayout()
                 } else {
-                    let members = Set(remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName).map(\.stableId))
+                    let members = Set(remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName).map(\.stableId))
                     let visible = members.filter { ownsTerminal(hostID: remote.hostId, windowID: $0) }
                     tabs.applySharedTerminalLayout(current, liveWindowIds: visible, sessionWindowIds: members)
                     reconcileRemoteRightPaneSelection(
                         hostId: remote.hostId, sessionName: remote.sessionName,
-                        sessionWindows: remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName)
+                        sessionWindows: remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
                     )
                 }
             }
             tabs.remoteTerminalLayoutInFlight = nil
             let latest = currentRemoteTerminalLayoutRequest(remote: remote)
             if case .failure = result, latest == nil || latest == request {
-                if selectedRemoteSession == remote, let message = Self.sharedTerminalLayoutSyncError(result) {
+                if selectedRemoteRoom == remote, let message = Self.sharedTerminalLayoutSyncError(result) {
                     attachError = message
                 }
                 return
@@ -8385,10 +8385,10 @@ public struct MainView: View {
 
     private func currentLocalTerminalLayoutRequest() -> SetSharedTerminalLayout? {
         guard
-            let sessionName = currentLocalSessionName,
+            let sessionName = currentLocalRoomName,
             let layout = windowManager.sharedTerminalLayouts[sessionName],
             isLocalSplitLayoutReady(sessionName),
-            let tabs = sessionFileTabsStates[sessionName], !hasPendingLocalTerminalEdits(tabs),
+            let tabs = roomFileTabsStates[sessionName], !hasPendingLocalTerminalEdits(tabs),
             tabs.appliedSharedTerminalLayout == layout else { return nil }
         let windows = windows(forSession: sessionName)
         projectLocalSharedTerminalVisibility(sessionName: sessionName, tabs: tabs, windows: windows)
@@ -8415,35 +8415,35 @@ public struct MainView: View {
     }
 
     private func currentRemoteTerminalLayoutRequest(
-        remote: RemoteSessionSelection
+        remote: RemoteRoomSelection
     ) -> SetSharedTerminalLayout? {
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
         guard
-            let tabs = remoteSessionTabsStates[key],
-            let shared = coordinator.remoteSessionStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName)
+            let tabs = remoteRoomTabsStates[key],
+            let shared = coordinator.remoteRoomStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName)
         else { return nil }
-        let sessionWindowIDs = remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName).map(\.stableId)
+        let sessionWindowIDs = remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName).map(\.stableId)
         let visible = sessionWindowIDs.filter { ownsTerminal(hostID: remote.hostId, windowID: $0) }
         return tabs.remoteTerminalLayoutRequest(
             sessionName: remote.sessionName, sessionWindowIDs: sessionWindowIDs, visibleWindowIDs: visible,
-            selectedLeftWindowID: selectedRemoteSession == remote ? selectedRemoteWindow?.stableId : nil, shared: shared
+            selectedLeftWindowID: selectedRemoteRoom == remote ? selectedRemoteWindow?.stableId : nil, shared: shared
         )
     }
 
     private func applySelectedLocalSharedTerminalLayout() {
         guard detachedWorkspace == nil else { return }
         guard
-            selectedRemoteSession == nil,
-            let sessionName = currentLocalSessionName,
+            selectedRemoteRoom == nil,
+            let sessionName = currentLocalRoomName,
             let layout = windowManager.sharedTerminalLayouts[sessionName],
             !windowManager.sharedLayoutsAwaitingFolder.contains(sessionName)
         else { return }
 
         let windows = windows(forSession: sessionName).filter { ownsTerminal(hostID: nil, windowID: $0.stableId) }
         let liveIds = Set(windows.map(\.stableId))
-        let tabs = sessionFileTabsStates[sessionName] ?? {
-            let tabs = SessionFileTabsState()
-            sessionFileTabsStates[sessionName] = tabs
+        let tabs = roomFileTabsStates[sessionName] ?? {
+            let tabs = RoomFileTabsState()
+            roomFileTabsStates[sessionName] = tabs
             return tabs
         }()
         let hadLayout = tabs.appliedSharedTerminalLayout
@@ -8464,7 +8464,7 @@ public struct MainView: View {
         }
     }
 
-    private func projectLocalSharedTerminalVisibility(sessionName: String, tabs: SessionFileTabsState, windows: [LocalTmuxWindow]) {
+    private func projectLocalSharedTerminalVisibility(sessionName: String, tabs: RoomFileTabsState, windows: [LocalTmuxWindow]) {
         guard
             detachedWorkspace == nil, !hasPendingLocalTerminalEdits(tabs),
             let layout = windowManager.sharedTerminalLayouts[sessionName] else { return }
@@ -8475,7 +8475,7 @@ public struct MainView: View {
         guard tabs.needsSharedTerminalVisibilityProjection(layout, liveWindowIDs: visible, sessionWindowIDs: members) else { return }
         let left = tabs.projectSharedTerminalVisibility(layout, liveWindowIDs: visible, sessionWindowIDs: members)
         tabs.reconcileRightPaneSelection(sessionWindowIDs: ownedIDs, includeLocalTabs: true)
-        if selectedRemoteSession == nil, currentLocalSessionName == sessionName {
+        if selectedRemoteRoom == nil, currentLocalRoomName == sessionName {
             if let left, !tabs.rightSideWindowIds.contains(left) {
                 selectedWindow = owned.first { $0.stableId == left }
             }
@@ -8492,7 +8492,7 @@ public struct MainView: View {
             && (seededFolders[sessionName] != nil || tabStore.restoredLocalSessions.contains(sessionName))
     }
 
-    private func commitLocalTerminalSelection(_ id: String, onRight: Bool, sessionName: String, tabs: SessionFileTabsState) {
+    private func commitLocalTerminalSelection(_ id: String, onRight: Bool, sessionName: String, tabs: RoomFileTabsState) {
         guard detachedWorkspace == nil else { return }
         let deferred = !isLocalSplitLayoutReady(sessionName)
         tabs.pendingTerminalSelections[id] = .init(
@@ -8502,13 +8502,13 @@ public struct MainView: View {
         applyPendingLocalSplits(sessionName: sessionName)
     }
 
-    private func selectLocalRightTerminal(_ id: String, sessionName: String, tabs: SessionFileTabsState) {
+    private func selectLocalRightTerminal(_ id: String, sessionName: String, tabs: RoomFileTabsState) {
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: true)
         tabs.selectedRight = .window(id)
         commitLocalTerminalSelection(id, onRight: true, sessionName: sessionName, tabs: tabs)
     }
 
-    private func placeLocalTerminal(_ id: String, onRight: Bool, activate: Bool = false, sessionName: String, tabs: SessionFileTabsState) {
+    private func placeLocalTerminal(_ id: String, onRight: Bool, activate: Bool = false, sessionName: String, tabs: RoomFileTabsState) {
         let deferred = !isLocalSplitLayoutReady(sessionName)
         let folder = deferred ? resolveFolder(forSession: sessionName) : nil
         tabs.pendingTerminalSplits.append(.init(
@@ -8522,7 +8522,7 @@ public struct MainView: View {
                 id, onRight: onRight, currentLeftWindowID: selectedWindow?.stableId,
                 sessionWindowIDs: windows.map(\.stableId), activeWindowID: windows.first(where: \.isWindowActive)?.stableId
             )
-            if currentLocalSessionName == sessionName {
+            if currentLocalRoomName == sessionName {
                 selectedWindow = windows.first { $0.stableId == left }
                 tabs.repairLeftContent(hasTerminal: selectedWindow != nil)
             }
@@ -8532,25 +8532,25 @@ public struct MainView: View {
     }
 
     private var readyPendingLocalSplitSessions: Set<String> {
-        Set(sessionFileTabsStates.compactMap { sessionName, tabs in
+        Set(roomFileTabsStates.compactMap { sessionName, tabs in
             hasPendingLocalTerminalEdits(tabs) && isLocalSplitLayoutReady(sessionName)
                 ? sessionName : nil
         })
     }
 
-    private func hasPendingLocalTerminalEdits(_ tabs: SessionFileTabsState) -> Bool {
+    private func hasPendingLocalTerminalEdits(_ tabs: RoomFileTabsState) -> Bool {
         !tabs.pendingTerminalSplits.isEmpty || !tabs.pendingTerminalSelections.isEmpty
     }
 
     private func applyPendingLocalSplits(sessionName: String) {
         guard
-            let tabs = sessionFileTabsStates[sessionName], hasPendingLocalTerminalEdits(tabs),
+            let tabs = roomFileTabsStates[sessionName], hasPendingLocalTerminalEdits(tabs),
             isLocalSplitLayoutReady(sessionName) else { return }
         let allWindows = windows(forSession: sessionName)
         let owned = allWindows.filter { ownsTerminal(hostID: nil, windowID: $0.stableId) }
         let ownedIDs = owned.map(\.stableId)
         let folder = resolveFolder(forSession: sessionName)
-        func matchesFolder(_ edit: SessionFileTabsState.TerminalPlacement) -> Bool {
+        func matchesFolder(_ edit: RoomFileTabsState.TerminalPlacement) -> Bool {
             detachedWorkspace != nil || edit.folderAtEdit == nil || edit.folderAtEdit == folder
         }
         let placements = tabs.pendingTerminalSplits.filter { ownedIDs.contains($0.windowID) && matchesFolder($0) }
@@ -8560,11 +8560,11 @@ public struct MainView: View {
         tabs.pendingTerminalSelections.removeAll()
         guard !placements.isEmpty || !queuedSelections.isEmpty else { return }
 
-        let isSelected = currentLocalSessionName == sessionName
+        let isSelected = currentLocalRoomName == sessionName
         let previousRightWindows = tabs.rightSideWindowIds
         let previousRightSelection = tabs.selectedRight
         var leftID = isSelected ? selectedWindow?.stableId ?? detachedWorkspace?.selection.windowId : nil
-        var selections: [Bool: SessionFileTabsState.TerminalPlacement] = [:]
+        var selections: [Bool: RoomFileTabsState.TerminalPlacement] = [:]
         if detachedWorkspace != nil {
             for placement in placements {
                 leftID = tabs.placeTerminal(
@@ -8676,36 +8676,36 @@ public struct MainView: View {
     private func applySelectedRemoteSharedTerminalLayout() {
         guard detachedWorkspace == nil else { return }
         guard
-            let remote = selectedRemoteSession,
-            let layout = coordinator.remoteSessionStore?.sharedTerminalLayout(
+            let remote = selectedRemoteRoom,
+            let layout = coordinator.remoteRoomStore?.sharedTerminalLayout(
                 for: remote.hostId,
                 sessionName: remote.sessionName
             )
         else { return }
 
-        let windows = selectedRemoteSessionWindows.filter { ownsTerminal(hostID: remote.hostId, windowID: $0.stableId) }
+        let windows = selectedRemoteRoomWindows.filter { ownsTerminal(hostID: remote.hostId, windowID: $0.stableId) }
         let liveIds = Set(windows.map(\.stableId))
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
-        let tabs = remoteSessionTabsStates[key] ?? {
-            let tabs = SessionFileTabsState()
-            remoteSessionTabsStates[key] = tabs
+        let tabs = remoteRoomTabsStates[key] ?? {
+            let tabs = RoomFileTabsState()
+            remoteRoomTabsStates[key] = tabs
             return tabs
         }()
         tabs.applySharedTerminalLayout(
-            layout, liveWindowIds: liveIds, sessionWindowIds: Set(selectedRemoteSessionWindows.map(\.stableId))
+            layout, liveWindowIds: liveIds, sessionWindowIds: Set(selectedRemoteRoomWindows.map(\.stableId))
         )
         reconcileRemoteRightPaneSelection(
             hostId: remote.hostId,
             sessionName: remote.sessionName,
-            sessionWindows: selectedRemoteSessionWindows,
+            sessionWindows: selectedRemoteRoomWindows,
             preferredLeftWindowID: tabs.explicitRemoteLeftTerminalID ?? layout.leftWindowId
         )
     }
 
-    private func createNewSession(request: SessionLaunchRequest) {
+    private func createNewRoom(request: RoomLaunchRequest) {
         let project = request.project
         guard creatingSelection == nil else { return }
-        tabStore.userDidSelectSession()
+        tabStore.userDidSelectRoom()
         creatingSelection = project.map { .project($0.id) } ?? .newTerminal
 
         Task {
@@ -8713,7 +8713,7 @@ public struct MainView: View {
             // return when the task is cancelled mid-retry), so a later create
             // isn't blocked by `guard creatingSelection == nil`.
             defer { creatingSelection = nil }
-            var preparation: SessionLaunchPreparation?
+            var preparation: RoomLaunchPreparation?
             do {
                 // Determine session name and working directory
                 let sessionName = project?.name ?? "terminal"
@@ -8731,7 +8731,7 @@ public struct MainView: View {
                         providerID: request.providerID
                     )
                 } else {
-                    SessionLaunchPreparation(workingDirectory: nil, launch: nil)
+                    RoomLaunchPreparation(workingDirectory: nil, launch: nil)
                 }
                 preparation = launch
                 let agentLaunch = try tmuxService.agentLaunch(launch)
@@ -8781,10 +8781,10 @@ public struct MainView: View {
                 // hold its id — so retry the refresh until its window shows up.
                 // Mirrors the same retry in AppCoordinator's split-window path.
                 //
-                // Clearing the remote selection mirrors createRemoteSession's
+                // Clearing the remote selection mirrors createRemoteRoom's
                 // own "clear the other side" step — without it, the sidebar's
                 // local-row highlight stays suppressed (see the listRowBackground
-                // check in sessionButton) whenever a remote session was the
+                // check in roomButton) whenever a remote session was the
                 // last thing the user interacted with, even after that remote
                 // session was closed.
                 let newWindow = await PaneSurfaceRetry.localWindow(
@@ -8795,23 +8795,23 @@ public struct MainView: View {
                 )
                 guard !Task.isCancelled else { return }
                 if let newWindow {
-                    selectedRemoteSession = nil
+                    selectedRemoteRoom = nil
                     selectedRemoteWindowId = nil
                     selectedWindow = newWindow
                 } else {
                     // The pane never surfaced within the retry budget — surface it
                     // rather than leaving the user on a silent "Select a Window".
-                    attachError = "Session created but its window didn't appear in time. Try selecting it from the sidebar."
+                    attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
                 }
             } catch {
-                attachError = "Failed to create session: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
+                attachError = "Failed to create room: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
             }
         }
     }
 
     // MARK: - Remote Session Rename / Creation
 
-    private func renameRemoteSession(on host: PairedHost, from sessionName: String, to newName: String, inputBinding: ViewerWorkspaceInputBinding) {
+    private func renameRemoteRoom(on host: PairedHost, from sessionName: String, to newName: String, inputBinding: ViewerWorkspaceInputBinding) {
         Task {
             guard let manager = coordinator.viewerConnectionManager else {
                 attachError = "Viewer connection not available"
@@ -8826,12 +8826,12 @@ public struct MainView: View {
             )
             switch result {
             case .success:
-                settings.replaceRemoteSessionName(sessionName, with: newName, for: host.id)
+                settings.replaceRemoteRoomName(sessionName, with: newName, for: host.id)
                 // Every scene migrates from the authoritative snapshot, including
                 // renames initiated on another Viewer or directly on the Host.
                 await manager.requestSessionState(for: host.id)
             case let .failure(error):
-                attachError = "Failed to rename session on \(host.displayName): \(error.localizedDescription)"
+                attachError = "Failed to rename room on \(host.displayName): \(error.localizedDescription)"
             }
         }
     }
@@ -8865,12 +8865,12 @@ public struct MainView: View {
         }
 
         guard
-            let selected = selectedRemoteSession,
+            let selected = selectedRemoteRoom,
             selected.hostId == hostId,
             selected.sessionName == oldName
         else { return }
 
-        selectedRemoteSession = RemoteSessionSelection(
+        selectedRemoteRoom = RemoteRoomSelection(
             hostId: hostId,
             hostName: selected.hostName,
             sessionName: newName
@@ -8880,9 +8880,9 @@ public struct MainView: View {
         }
     }
 
-    private func createRemoteSession(on host: PairedHost, request: SessionLaunchRequest) async {
+    private func createRemoteRoom(on host: PairedHost, request: RoomLaunchRequest) async {
         guard creatingSelection == nil else { return }
-        tabStore.userDidSelectSession()
+        tabStore.userDidSelectRoom()
 
         let project = request.project
 
@@ -8923,11 +8923,11 @@ public struct MainView: View {
             for attempt in 0..<PaneSurfaceRetry.attempts {
                 guard !Task.isCancelled, manager.connection(for: host.id)?.isHostConnected == true else { return }
                 if
-                    let paneState = coordinator.remoteSessionStore?.paneState(for: paneId, hostId: host.id),
+                    let paneState = coordinator.remoteRoomStore?.paneState(for: paneId, hostId: host.id),
                     manager.connection(for: host.id)?.relayClient.workspaceInputState.createdSessionBinding(
                         pane: paneState, scope: response.createdPaneScope
                     ) != nil {
-                    selectRemoteSession(.init(
+                    selectRemoteRoom(.init(
                         hostId: host.id,
                         hostName: host.displayName,
                         sessionName: paneState.sessionName
@@ -8939,7 +8939,7 @@ public struct MainView: View {
                 guard attempt + 1 < PaneSurfaceRetry.attempts else { break }
                 try? await Task.sleep(for: PaneSurfaceRetry.delay)
             }
-            attachError = "Session created but its current window is unavailable. Select it from the sidebar after reconnecting."
+            attachError = "Room created but its current window is unavailable. Select it from the sidebar after reconnecting."
         case let .failure(error):
             let projectContext = project?.name ?? "terminal"
             attachError = "Failed to create \(projectContext) on \(host.displayName): \(error.localizedDescription)"
@@ -8947,11 +8947,11 @@ public struct MainView: View {
     }
 }
 
-/// Typed dictionary key for `remoteSessionTabsStates`. Stores the host id and
+/// Typed dictionary key for `remoteRoomTabsStates`. Stores the host id and
 /// session name as separate fields so a session name that contains a colon
 /// can't collide with another `(hostId, sessionName)` pair (tmux allows
 /// colons in session names).
-struct RemoteSessionTabsKey: Hashable {
+struct RemoteRoomTabsKey: Hashable {
     let hostId: String
     let sessionName: String
 }
@@ -8992,15 +8992,15 @@ private extension MainView {
     func seedLayoutIfNeeded() {
         guard detachedWorkspace == nil else { return }
         guard isLayoutStoreReady, coordinator.workspaceRecoveryReady else { return }
-        if let sessionName = currentLocalSessionName {
+        if let sessionName = currentLocalRoomName {
             seedLocalLayoutIfNeeded(sessionName: sessionName)
         }
-        for (sessionName, tabs) in sessionFileTabsStates where hasPendingLocalTerminalEdits(tabs) {
+        for (sessionName, tabs) in roomFileTabsStates where hasPendingLocalTerminalEdits(tabs) {
             seedLocalLayoutIfNeeded(sessionName: sessionName)
         }
     }
 
-    func rememberStartupFolder(for tab: TabDragPayload, sessionName: String, tabs: SessionFileTabsState) {
+    func rememberStartupFolder(for tab: TabDragPayload, sessionName: String, tabs: RoomFileTabsState) {
         guard
             seededFolders[sessionName] == nil, !tabStore.restoredLocalSessions.contains(sessionName),
             let folder = resolveFolder(forSession: sessionName) else { return }
@@ -9008,14 +9008,14 @@ private extension MainView {
         markFolderLayoutPending(sessionName: sessionName, folder: folder, tabs: tabs)
     }
 
-    private func rememberFolderForOpenFile(_ tab: TabDragPayload, sessionName: String, tabs: SessionFileTabsState, layoutChanged: Bool = false) {
+    private func rememberFolderForOpenFile(_ tab: TabDragPayload, sessionName: String, tabs: RoomFileTabsState, layoutChanged: Bool = false) {
         guard let folder = resolveFolder(forSession: sessionName), layoutChanged || tabs.tabFolders[tab] != nil else { return }
         let addedFolder = tabs.tabFolders[tab, default: []].insert(folder).inserted
         guard addedFolder || layoutChanged else { return }
         markFolderLayoutPending(sessionName: sessionName, folder: folder, tabs: tabs)
     }
 
-    private func rememberLocalSplitRatio(sessionName: String, tabs: SessionFileTabsState) {
+    private func rememberLocalSplitRatio(sessionName: String, tabs: RoomFileTabsState) {
         guard let folder = resolveFolder(forSession: sessionName) else { return }
         markFolderLayoutPending(sessionName: sessionName, folder: folder, tabs: tabs)
         if detachedWorkspace == nil {
@@ -9023,7 +9023,7 @@ private extension MainView {
         }
     }
 
-    private func rememberBrowserPlacement(_ id: UUID, sessionName: String, tabs: SessionFileTabsState, updatesTabOrder: Bool = false) {
+    private func rememberBrowserPlacement(_ id: UUID, sessionName: String, tabs: RoomFileTabsState, updatesTabOrder: Bool = false) {
         guard
             detachedWorkspace == nil, tabs.openBrowserTabs.contains(where: { $0.id == id && !$0.isTransient }),
             let folder = resolveFolder(forSession: sessionName) else { return }
@@ -9049,7 +9049,7 @@ private extension MainView {
     }
 
     private func markBrowserTabPending(
-        _ id: UUID, sessionName: String, folder: String, tabs: SessionFileTabsState, includeSelection: Bool = false
+        _ id: UUID, sessionName: String, folder: String, tabs: RoomFileTabsState, includeSelection: Bool = false
     ) {
         let addition = LayoutSnapshotMapper.privateTabAdditions([.browser(id)], from: tabs, includeSelection: includeSelection)
         var pending = pendingFolderLayouts[sessionName]?[folder] ?? .init(snapshot: .init(), needsSavedLayout: true)
@@ -9058,7 +9058,7 @@ private extension MainView {
     }
 
     private func rememberBrowserEdit(
-        _ edit: LayoutSnapshotMapper.BrowserEdit, id: UUID, sessionName: String, tabs: SessionFileTabsState, owners: Set<String>?
+        _ edit: LayoutSnapshotMapper.BrowserEdit, id: UUID, sessionName: String, tabs: RoomFileTabsState, owners: Set<String>?
     ) {
         let currentFolder = resolveFolder(forSession: sessionName)
         for folder in owners ?? Set([currentFolder].compactMap { $0 }) {
@@ -9071,7 +9071,7 @@ private extension MainView {
         }
     }
 
-    private func markFolderLayoutPending(sessionName: String, folder: String, tabs: SessionFileTabsState) {
+    private func markFolderLayoutPending(sessionName: String, folder: String, tabs: RoomFileTabsState) {
         guard detachedWorkspace == nil else { return }
         let sessionWindows = windows(forSession: sessionName)
         let snapshot = localFolderSnapshot(
@@ -9097,7 +9097,7 @@ private extension MainView {
         pendingFolderLayouts[sessionName]?[folder] = nil
         let closedEditorPaths = mainTabStore.closedEditorPaths[sessionName]?.removeValue(forKey: folder) ?? []
         var layout = pending.snapshot
-        if pending.waitsForDetachedTabs, let tabs = sessionFileTabsStates[sessionName] {
+        if pending.waitsForDetachedTabs, let tabs = roomFileTabsStates[sessionName] {
             // Use the returned tabs' ownership without taking the active folder's split or selection.
             let captured = Set(layout.fileTabs.map { TabDragPayload.file($0.id) } + layout.browserTabs.map { .browser($0.id) })
             let live = Set(tabs.openFileTabs.map { TabDragPayload.file($0.id) } + tabs.openBrowserTabs.map { .browser($0.id) })
@@ -9149,9 +9149,9 @@ private extension MainView {
         }
     }
 
-    func finishSeedingLocalLayout(sessionName: String, folder: String, tabs: SessionFileTabsState) {
+    func finishSeedingLocalLayout(sessionName: String, folder: String, tabs: RoomFileTabsState) {
         seededFolders[sessionName] = folder
-        if currentLocalSessionName == sessionName, tabs.appliedSharedTerminalLayout != windowManager.sharedTerminalLayouts[sessionName] {
+        if currentLocalRoomName == sessionName, tabs.appliedSharedTerminalLayout != windowManager.sharedTerminalLayouts[sessionName] {
             applySelectedLocalSharedTerminalLayout()
         }
         if lastObservedLayouts[sessionName] == nil {
@@ -9159,7 +9159,7 @@ private extension MainView {
             persistChangedLayout(sessionName: sessionName, tabs: tabs, sessionWindows: windows(forSession: sessionName), folder: folder)
         }
         applyPendingLocalSplits(sessionName: sessionName)
-        if currentLocalSessionName == sessionName {
+        if currentLocalRoomName == sessionName {
             scheduleSharedTerminalLayoutSync()
         }
     }
@@ -9171,12 +9171,12 @@ private extension MainView {
         // contains terminals. Window drag/reorder mutates this model; treating
         // it as optional made a pure-terminal drop look successful while the
         // tmux reorder callback silently returned.
-        let tabs: SessionFileTabsState
-        if let existing = sessionFileTabsStates[sessionName] {
+        let tabs: RoomFileTabsState
+        if let existing = roomFileTabsStates[sessionName] {
             tabs = existing
         } else {
-            tabs = SessionFileTabsState()
-            sessionFileTabsStates[sessionName] = tabs
+            tabs = RoomFileTabsState()
+            roomFileTabsStates[sessionName] = tabs
         }
 
         guard
@@ -9210,7 +9210,7 @@ private extension MainView {
             // this session down. Don't resurrect a dead session's tabs state.
             guard
                 tmuxService.sessions.contains(where: { $0.sessionName == sessionName }),
-                sessionFileTabsStates[sessionName] === tabs,
+                roomFileTabsStates[sessionName] === tabs,
                 windowManager.sharedTerminalLayouts[sessionName] != nil,
                 !windowManager.sharedLayoutsAwaitingFolder.contains(sessionName) else {
                 seedingSessions.remove(sessionName)
@@ -9302,8 +9302,8 @@ private extension MainView {
         guard detachedWorkspace == nil, isLayoutStoreReady else { return }
         // Group the window list once instead of filtering per session below.
         let windowsBySession = Dictionary(grouping: tmuxService.windows, by: \.sessionName)
-        var sharedLayouts: [UUID: SessionTabLayout]?
-        for (sessionName, tabs) in sessionFileTabsStates {
+        var sharedLayouts: [UUID: RoomTabLayout]?
+        for (sessionName, tabs) in roomFileTabsStates {
             // Seeding owns the first store access. Persisting shared terminal
             // placement before it completes can destroy a saved private layout.
             guard
@@ -9332,7 +9332,7 @@ private extension MainView {
     }
 
     private func localLayoutTabOrder(
-        _ tabs: SessionFileTabsState, sessionName: String, windows: [LocalTmuxWindow], sharedLayouts: [UUID: SessionTabLayout]? = nil
+        _ tabs: RoomFileTabsState, sessionName: String, windows: [LocalTmuxWindow], sharedLayouts: [UUID: RoomTabLayout]? = nil
     ) -> [TabDragPayload] {
         let panes = tabs.localTabPanes(sessionName: sessionName, windows: windows, paneStates: windowManager.paneStates)
         let localSnapshot = (layouts: sharedLayouts ?? coordinator.sharedSessionTabLayouts, windows: windows)
@@ -9343,8 +9343,8 @@ private extension MainView {
     }
 
     private func localFolderSnapshot(
-        _ tabs: SessionFileTabsState, sessionName: String, windows: [LocalTmuxWindow],
-        excluding excludedTabs: Set<TabDragPayload> = [], sharedLayouts: [UUID: SessionTabLayout]? = nil
+        _ tabs: RoomFileTabsState, sessionName: String, windows: [LocalTmuxWindow],
+        excluding excludedTabs: Set<TabDragPayload> = [], sharedLayouts: [UUID: RoomTabLayout]? = nil
     ) -> SavedFolderLayout {
         let routes = windowManager.layoutWindows(forSession: sessionName)
         // Native-window visibility may temporarily collapse the UI without changing session placement.
@@ -9358,8 +9358,8 @@ private extension MainView {
     }
 
     func persistChangedLayout(
-        sessionName: String, tabs: SessionFileTabsState, sessionWindows: [LocalTmuxWindow], folder: String, replayingEdit: Bool = false,
-        sharedLayouts: [UUID: SessionTabLayout]? = nil
+        sessionName: String, tabs: RoomFileTabsState, sessionWindows: [LocalTmuxWindow], folder: String, replayingEdit: Bool = false,
+        sharedLayouts: [UUID: RoomTabLayout]? = nil
     ) {
         let canSave = !hasDetachedTabs(hostID: nil, session: sessionName)
         let previous = lastObservedLayouts[sessionName]
@@ -9424,13 +9424,13 @@ private extension MainView {
     // MARK: - Remote (viewer) sessions — issue #608
 
     /// Canonical project folder for a remote session, read from the viewer's
-    /// synced `SessionStore`. Mirrors `resolveFolder(forSession:)` but uses
+    /// synced `RoomStore`. Mirrors `resolveFolder(forSession:)` but uses
     /// **string-only** normalization: a remote path lives on the host's disk, so
     /// it must never be expanded/symlink-resolved against the viewer's. `nil`
     /// until a pane (and thus a path) for the session has synced.
     func resolveRemoteFolder(hostId: String, sessionName: String) -> String? {
-        guard let sessionStore = coordinator.remoteSessionStore else { return nil }
-        let sessionWindows = sessionStore.windows(for: hostId)
+        guard let roomStore = coordinator.remoteRoomStore else { return nil }
+        let sessionWindows = roomStore.windows(for: hostId)
             .filter { $0.sessionName == sessionName }
         return resolveRemoteFolder(in: sessionWindows)
     }
@@ -9456,13 +9456,13 @@ private extension MainView {
     /// the Host's shared layout; remote Files never use the local legacy tree.
     func seedRemoteLayoutIfNeeded() {
         guard detachedWorkspace == nil else { return }
-        guard isLayoutStoreReady, let remote = selectedRemoteSession else { return }
+        guard isLayoutStoreReady, let remote = selectedRemoteRoom else { return }
         let key = remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)
         guard !tabStore.restoredRemoteSessions.contains(key) else { return }
 
-        let tabs = remoteSessionTabsStates[key] ?? {
-            let new = SessionFileTabsState()
-            remoteSessionTabsStates[key] = new
+        let tabs = remoteRoomTabsStates[key] ?? {
+            let new = RoomFileTabsState()
+            remoteRoomTabsStates[key] = new
             return new
         }()
         guard
@@ -9494,9 +9494,9 @@ private extension MainView {
             // The store await may have suspended across a disconnect/unpair that
             // cleared this host's sessions. Don't resurrect a gone session.
             guard
-                seedingRemoteSessions[key] == attempt, remoteSessionTabsStates[key] === tabs,
-                let sessionStore = coordinator.remoteSessionStore,
-                sessionStore.sessions(for: remote.hostId).contains(where: { $0.sessionName == remote.sessionName })
+                seedingRemoteSessions[key] == attempt, remoteRoomTabsStates[key] === tabs,
+                let roomStore = coordinator.remoteRoomStore,
+                roomStore.rooms(for: remote.hostId).contains(where: { $0.sessionName == remote.sessionName })
             else { return }
 
             guard resolveRemoteFolder(hostId: remote.hostId, sessionName: remote.sessionName) == folder else {
@@ -9505,7 +9505,7 @@ private extension MainView {
                 return
             }
 
-            let sessionWindows = remoteSessionWindows(hostId: remote.hostId, sessionName: remote.sessionName)
+            let sessionWindows = remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
             let chosen = stored.map(LayoutSnapshotMapper.viewerPrivateLayout(from:))
             if let chosen, !chosen.isEmpty, tabs.isPrivateWorkbenchEmpty {
                 LayoutSnapshotMapper.apply(
@@ -9517,7 +9517,7 @@ private extension MainView {
                 )
             }
             if
-                let shared = coordinator.remoteSessionStore?.sharedTerminalLayout(
+                let shared = coordinator.remoteRoomStore?.sharedTerminalLayout(
                     for: remote.hostId,
                     sessionName: remote.sessionName
                 ) {
@@ -9550,7 +9550,7 @@ private extension MainView {
                     ))
                 }
             }
-            if seedingRemoteSessions[key] == attempt, remoteSessionTabsStates[key] === tabs {
+            if seedingRemoteSessions[key] == attempt, remoteRoomTabsStates[key] === tabs {
                 seededRemoteSessions.insert(key)
             }
         }
@@ -9564,14 +9564,14 @@ private extension MainView {
     /// writes a stale record.
     func persistChangedRemoteLayouts() {
         guard detachedWorkspace == nil else { return }
-        guard let sessionStore = coordinator.remoteSessionStore else { return }
+        guard let roomStore = coordinator.remoteRoomStore else { return }
         // Fetch each host's windows once (groups all panes) instead of
         // re-deriving them per session below.
-        let hostIds = Set(remoteSessionTabsStates.keys.map(\.hostId))
+        let hostIds = Set(remoteRoomTabsStates.keys.map(\.hostId))
         let windowsByHost = Dictionary(
-            uniqueKeysWithValues: hostIds.map { ($0, sessionStore.windows(for: $0)) }
+            uniqueKeysWithValues: hostIds.map { ($0, roomStore.windows(for: $0)) }
         )
-        for (key, tabs) in remoteSessionTabsStates {
+        for (key, tabs) in remoteRoomTabsStates {
             // The restore read owns the first store access. Never persist the
             // terminal-only state that exists while that read is in flight.
             guard seededRemoteSessions.contains(key) else { continue }

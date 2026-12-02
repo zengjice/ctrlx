@@ -114,7 +114,7 @@
         ])
         func independentHomepage(location: String?) async throws {
             let (service, runtime) = fixture()
-            let session = ResourceSession(id: UUID(), name: "work", directory: "/tmp")
+            let session = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
             let url = location.flatMap { URL(string: $0) }
             let page = try await service.openResourceBrowser(session: session, url: url)
             let expected = location ?? BrowserWebURL.homepage.absoluteString
@@ -136,9 +136,9 @@
             } operation: {
                 let (service, runtime) = fixture()
                 let coordinator = AppCoordinator(agentBrowser: service)
-                let session = ResourceSession(id: UUID(), name: "work", directory: "/tmp")
-                coordinator.resourceSessions.restore([session])
-                coordinator.resourceSessions.retainResources(in: [session.id])
+                let session = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
+                coordinator.resourceRooms.restore([session])
+                coordinator.resourceRooms.retainResources(in: [session.id])
                 let locations: [String?] = [nil, "https://example.com/source-link", nil]
                 var ids: [UUID] = []
                 for location in locations {
@@ -341,7 +341,7 @@
         @Test(arguments: ["terminal", "git", "files"])
         func delayedOpenRespectsContentSelection(_ content: String) async throws {
             let (service, runtime) = fixture()
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             var fileWindows: Set<String> = []
             let selection = {
                 BrowserOpenSelection(
@@ -380,10 +380,10 @@
 
         @Test
         func selectionSnapshotTracksTabsAndHostIdentityButNotMetadata() {
-            let tabs = SessionFileTabsState()
-            let host = RemoteSessionSelection(hostId: "host-a", hostName: "Mac", sessionName: "work")
-            let otherHost = RemoteSessionSelection(hostId: "host-b", hostName: "Mac", sessionName: "work")
-            func selection(_ remote: RemoteSessionSelection? = nil) -> BrowserOpenSelection {
+            let tabs = RoomFileTabsState()
+            let host = RemoteRoomSelection(hostId: "host-a", hostName: "Mac", sessionName: "work")
+            let otherHost = RemoteRoomSelection(hostId: "host-b", hostName: "Mac", sessionName: "work")
+            func selection(_ remote: RemoteRoomSelection? = nil) -> BrowserOpenSelection {
                 BrowserOpenSelection(
                     localWindowID: nil,
                     remoteSession: remote ?? host,

@@ -55,7 +55,7 @@ struct BrowserKeyboardUITests {
 
     @Test("Changing the focused split updates the mounted shortcut scope without remounting pages")
     func splitScope() async throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.rightSide = [.browser(UUID())]
         var left = 0, right = 0
         let view = SplitDetailContent(sessionTabs: tabs, left: {

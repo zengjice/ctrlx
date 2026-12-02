@@ -188,7 +188,7 @@ extension AgentWorkflowStore {
             case let .begin(_, name, mediaType, size):
                 guard
                     pendingAttachments[id] == nil, pendingAttachments.count < 4,
-                    SessionDirectoryName.isValid(name), name.utf8.count <= 256,
+                    RoomDirectoryName.isValid(name), name.utf8.count <= 256,
                     !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
                     let ext = Self.fileExtension(for: mediaType),
                     size > 0, size <= FileBrowserLimits.maximumUploadBytes else {

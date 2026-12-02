@@ -23,7 +23,7 @@ struct WorkbenchTabHover: Equatable {
     let tab: TabDragPayload
     let placement: WorkbenchTabDropPlacement
     let sourcePaneID: String?
-    var sharedTabID: SessionTabID? = nil
+    var sharedTabID: RoomTabID? = nil
     var group: [TabDragPayload]? = nil
 }
 
@@ -80,7 +80,7 @@ enum WorkbenchTabDropPlacement: Equatable, Sendable {
         }
     }
 
-    func groupTarget(in entries: [SessionTabEntry<TabDragPayload>]) -> TabDragPayload? {
+    func groupTarget(in entries: [RoomTabEntry<TabDragPayload>]) -> TabDragPayload? {
         switch self {
         case let .before(target, _): return entries.first { $0.tabs.contains(target) }?.tabs.first
         case let .after(target, _):
@@ -91,7 +91,7 @@ enum WorkbenchTabDropPlacement: Equatable, Sendable {
         }
     }
 
-    func movingGroup(_ members: [TabDragPayload], in entries: [SessionTabEntry<TabDragPayload>]) -> [SessionTabEntry<TabDragPayload>]? {
+    func movingGroup(_ members: [TabDragPayload], in entries: [RoomTabEntry<TabDragPayload>]) -> [RoomTabEntry<TabDragPayload>]? {
         switch self {
         case let .before(target, _),
              let .after(target, _):
@@ -100,7 +100,7 @@ enum WorkbenchTabDropPlacement: Equatable, Sendable {
         case .group: return nil
         }
         guard
-            let reordered = SessionTabEntry.movingGroup(members, before: groupTarget(in: entries), in: entries),
+            let reordered = RoomTabEntry.movingGroup(members, before: groupTarget(in: entries), in: entries),
             reordered.map(\.id) != entries.map(\.id) else { return nil }
         return reordered
     }
@@ -117,7 +117,7 @@ struct WorkbenchTabContext {
     var sharedTabLayout: SharedWorkbenchTabLayout? = nil
     var sourcePaneGroup: (WorkbenchTabDrag) -> String? = { _ in nil }
     var sourcePaneID: (WorkbenchTabDrag) -> String? = { _ in nil }
-    var incomingSharedTabID: (WorkbenchTabDrag) -> SessionTabID? = { _ in nil }
+    var incomingSharedTabID: (WorkbenchTabDrag) -> RoomTabID? = { _ in nil }
     var canTransfer: (WorkbenchTabDrag) -> Bool = { _ in true }
     let receive: (WorkbenchTabDrag, WorkbenchTabDropPlacement, Bool) -> Bool
 
@@ -300,7 +300,7 @@ struct WorkbenchTabDropNotice: ViewModifier {
         content
             .overlay(alignment: .top) {
                 if presentationID != nil {
-                    Text("Only tabs from the same host and session can be combined.")
+                    Text("Only tabs from the same host and room can be combined.")
                         .font(.callout)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
@@ -343,9 +343,9 @@ extension View {
 @MainActor
 struct SharedWorkbenchTabLayout {
     struct Snapshot: Equatable {
-        let ids: [TabDragPayload: SessionTabID]
-        let layout: SessionTabLayout
-        var sourcePanes: [SessionTabID: String] = [:]
+        let ids: [TabDragPayload: RoomTabID]
+        let layout: RoomTabLayout
+        var sourcePanes: [RoomTabID: String] = [:]
         var paneOrder: [String] = []
 
         var groups: [TabDragPayload: UUID] {
@@ -357,8 +357,8 @@ struct SharedWorkbenchTabLayout {
             let catalog = fallback.compactMap { ids[$0] }
             let byID = Dictionary(fallback.compactMap { tab in ids[tab].map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })
             if layout.ordersGroups == true || !localGroups.isEmpty {
-                let entries = SessionTabEntry.grouped(fallback, preserveGroupPositions: true) { tab in
-                    (localGroups[tab] ?? groups[tab]).map(SessionTabGroup.manual) ?? sourcePane(tab).map(SessionTabGroup.pane)
+                let entries = RoomTabEntry.grouped(fallback, preserveGroupPositions: true) { tab in
+                    (localGroups[tab] ?? groups[tab]).map(RoomTabGroup.manual) ?? sourcePane(tab).map(RoomTabGroup.pane)
                 }
                 let localRows = Set(entries.filter { entry in
                     entry.tabs.contains { localGroups[$0] != nil } && entry.tabs.contains { ids[$0] == nil }
@@ -366,7 +366,7 @@ struct SharedWorkbenchTabLayout {
                 let owners = Dictionary(uniqueKeysWithValues: entries.flatMap { entry in entry.tabs.map { ($0, entry.id) } })
                 let rows = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
                 let sharedOrder = layout.ordered(catalog).compactMap { byID[$0] }
-                var seen: Set<SessionTabEntry<TabDragPayload>.ID> = []
+                var seen: Set<RoomTabEntry<TabDragPayload>.ID> = []
                 var orderedRows = sharedOrder.compactMap { owners[$0] }.filter { !localRows.contains($0) && seen.insert($0).inserted }.compactMap { rows[$0] }
                 if layout.ordersGroups != true {
                     orderedRows = orderedRows.filter { $0.sourcePaneID == nil }
@@ -391,7 +391,7 @@ struct SharedWorkbenchTabLayout {
     }
 
     let snapshot: Snapshot
-    let send: (SessionTabLayout.Edit, [SessionTabID]?, [SessionTabID]?, [TabDragPayload], @escaping @MainActor () -> Void) -> Void
+    let send: (RoomTabLayout.Edit, [RoomTabID]?, [RoomTabID]?, [TabDragPayload], @escaping @MainActor () -> Void) -> Void
 
     func moveGroup(
         _ members: [TabDragPayload], order: [TabDragPayload], initialOrder: [TabDragPayload],
@@ -421,8 +421,8 @@ struct SharedWorkbenchTabLayout {
                 false
             }
         }, moving: ids, sourcePanes: snapshot.sourcePanes, paneOrder: snapshot.paneOrder)
-        let entries = SessionTabEntry.grouped(complete.order, preserveGroupPositions: true) { tab in
-            complete.groups[tab].map(SessionTabGroup.manual) ?? snapshot.sourcePanes[tab].map(SessionTabGroup.pane)
+        let entries = RoomTabEntry.grouped(complete.order, preserveGroupPositions: true) { tab in
+            complete.groups[tab].map(RoomTabGroup.manual) ?? snapshot.sourcePanes[tab].map(RoomTabGroup.pane)
         }
         let owners = Dictionary(uniqueKeysWithValues: entries.flatMap { row in row.tabs.map { ($0, row.id) } })
         let visible = Set(initial)
@@ -462,7 +462,7 @@ struct SharedWorkbenchTabLayout {
     ) -> Bool {
         guard let sourceID = snapshot.ids[source] else { return false }
         let sharedOrder = order.compactMap { snapshot.ids[$0] }
-        let edit: SessionTabLayout.Edit
+        let edit: RoomTabLayout.Edit
         var affected = [source]
         var proposed = placement.placing(source, in: order).compactMap { snapshot.ids[$0] }
         switch placement {
@@ -501,7 +501,7 @@ struct SharedWorkbenchTabLayout {
                 edit = relative
             }
         }
-        let windows: [SessionTabID]? = if case .window = sourceID {
+        let windows: [RoomTabID]? = if case .window = sourceID {
             proposed.filter {
                 if case .window = $0 {
                     true
@@ -517,7 +517,7 @@ struct SharedWorkbenchTabLayout {
     }
 
     func leavesGroupOnDrop(
-        _ source: TabDragPayload, at placement: WorkbenchTabDropPlacement, order: [TabDragPayload], incomingID: SessionTabID? = nil
+        _ source: TabDragPayload, at placement: WorkbenchTabDropPlacement, order: [TabDragPayload], incomingID: RoomTabID? = nil
     ) -> Bool {
         guard let sourceID = incomingID ?? snapshot.ids[source] else { return false }
         switch placement {
@@ -536,12 +536,12 @@ struct SharedWorkbenchTabLayout {
     }
 
     private func edgeMove(
-        _ source: SessionTabID, at placement: WorkbenchTabDropPlacement, from previous: [SessionTabID], to next: [SessionTabID]
-    ) -> SessionTabLayout.Edit? {
+        _ source: RoomTabID, at placement: WorkbenchTabDropPlacement, from previous: [RoomTabID], to next: [RoomTabID]
+    ) -> RoomTabLayout.Edit? {
         switch placement {
         case let .before(target, members),
              let .after(target, members):
-            let membership: SessionTabLayout.GroupMembership = members == nil ? .leave : .keep
+            let membership: RoomTabLayout.GroupMembership = members == nil ? .leave : .keep
             if let targetID = snapshot.ids[target] {
                 if case .after = placement {
                     return .moveToEnd(source, after: targetID, groupMembership: membership)
@@ -555,9 +555,9 @@ struct SharedWorkbenchTabLayout {
     }
 
     private func relativeMove(
-        _ source: SessionTabID, from previous: [SessionTabID], to next: [SessionTabID],
-        groupMembership: SessionTabLayout.GroupMembership
-    ) -> SessionTabLayout.Edit? {
+        _ source: RoomTabID, from previous: [RoomTabID], to next: [RoomTabID],
+        groupMembership: RoomTabLayout.GroupMembership
+    ) -> RoomTabLayout.Edit? {
         guard next != previous || (groupMembership == .leave && snapshot.layout.groups[source] != nil) else { return nil }
         if let index = next.firstIndex(of: source), index > 0 {
             return .moveToEnd(source, after: next[index - 1], groupMembership: groupMembership)

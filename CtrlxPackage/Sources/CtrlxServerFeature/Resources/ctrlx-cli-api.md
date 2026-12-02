@@ -20,11 +20,11 @@ automatic installation, without uninstalling first.
 ctrlx ping
 
 # List all tmux sessions
-ctrlx list-sessions
+ctrlx list-rooms
 
 # Create a new session and switch to it
-ctrlx new-session --name work
-ctrlx select-session work
+ctrlx new-room --name work
+ctrlx select-room work
 
 # Send text to the active pane
 ctrlx send "echo hello\n"
@@ -58,7 +58,7 @@ Inside CtrlX-managed tmux sessions, `$CTRLX_SOCKET` is set automatically. Script
 By default, commands print human-readable output. Pass `--json` to receive raw JSON-RPC response objects, which is useful for scripting and piping into `jq`.
 
 ```bash
-ctrlx list-sessions --json | jq '.result.sessions[].name'
+ctrlx list-rooms --json | jq '.result.sessions[].name'
 ```
 
 ---
@@ -130,18 +130,24 @@ retains the request and final answer without advancing; an operator must continu
 it before completion is settled. The command never resumes a paused workflow.
 Repeating the same active invocation does not replace its accepted reason.
 Expired, ended, superseded or unauthorized invocations return
-`workflow_denied`. `--pane`, `--session` and `--window` overrides are rejected.
+`workflow_denied`. `--pane`, `--room` (or `--session`) and `--window` overrides are rejected.
 The CLI allows 30 seconds for the response and at most 64 KiB of response data;
 transport failure is reported without automatically repeating the command.
 
-### Sessions
+### Rooms
 
-#### `list-sessions`
+A Room is the CtrlX workspace that holds terminal, Agent, and resource tabs.
+These CLI commands use the existing tmux-backed room target. Scripts may
+continue to use `list-sessions`, `new-session`, `select-session`,
+`current-session`, `close-session`, `session-state`, and `--session`.
+The JSON-RPC methods and response fields keep their original names.
 
-List all tmux sessions managed by CtrlX.
+#### `list-rooms`
+
+List all tmux-backed rooms managed by CtrlX.
 
 ```bash
-ctrlx list-sessions
+ctrlx list-rooms
 ```
 
 **JSON-RPC**
@@ -154,8 +160,8 @@ ctrlx list-sessions
   "ok": true,
   "result": {
     "sessions": [
-      { "id": "main", "name": "main", "windowCount": 3, "isAttached": true },
-      { "id": "work", "name": "work", "windowCount": 1, "isAttached": false }
+      { "id": "main", "name": "main", "window_count": 3, "is_attached": true },
+      { "id": "work", "name": "work", "window_count": 1, "is_attached": false }
     ]
   }
 }
@@ -163,15 +169,15 @@ ctrlx list-sessions
 
 ---
 
-#### `new-session`
+#### `new-room`
 
-Create a new tmux session. Use `--path` to set the starting directory for the first pane; if omitted, the session opens in the user's home directory. Use `--title` to set the sidebar description and `--color` to set the sidebar dot at creation time so a single command lands the session fully labelled.
+Create a new tmux-backed room. Use `--path` to set the starting directory for the first pane; if omitted, the room opens in the user's home directory. Use `--title` to set the sidebar description and `--color` to set the sidebar dot at creation time so a single command lands the room fully labelled.
 
 ```bash
-ctrlx new-session
-ctrlx new-session --name myproject
-ctrlx new-session --name myproject --path /Users/me/code/myproject
-ctrlx new-session --name myproject --title "My project" --color blue
+ctrlx new-room
+ctrlx new-room --name myproject
+ctrlx new-room --name myproject --path /Users/me/code/myproject
+ctrlx new-room --name myproject --title "My project" --color blue
 ```
 
 Valid colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `gray`. Aliases `violet` (→ purple), `magenta` (→ pink), and `grey` (→ gray) are accepted; case is ignored.
@@ -184,18 +190,18 @@ Valid colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `gra
 {
   "id": "2",
   "ok": true,
-  "result": { "id": "myproject", "name": "myproject", "windowCount": 1, "isAttached": false }
+  "result": { "id": "myproject", "name": "myproject", "window_count": 1, "is_attached": false }
 }
 ```
 
 ---
 
-#### `select-session <id>`
+#### `select-room <id>`
 
-Switch the app to a session by ID.
+Switch the app to a room by ID.
 
 ```bash
-ctrlx select-session work
+ctrlx select-room work
 ```
 
 **JSON-RPC**
@@ -205,12 +211,12 @@ ctrlx select-session work
 
 ---
 
-#### `current-session`
+#### `current-room`
 
-Show the currently active session.
+Show the first attached tmux-backed room.
 
 ```bash
-ctrlx current-session
+ctrlx current-room
 ```
 
 **JSON-RPC**
@@ -221,18 +227,18 @@ ctrlx current-session
 {
   "id": "3",
   "ok": true,
-  "result": { "id": "main", "name": "main", "windowCount": 2, "isAttached": true }
+  "result": { "id": "main", "name": "main", "window_count": 2, "is_attached": true }
 }
 ```
 
 ---
 
-#### `close-session <id>`
+#### `close-room <id>`
 
-Close a session and all its windows.
+Close a room and all its windows.
 
 ```bash
-ctrlx close-session work
+ctrlx close-room work
 ```
 
 **JSON-RPC**
@@ -244,36 +250,36 @@ ctrlx close-session work
 
 #### `set-title <text>`
 
-Set or clear the sidebar title for a session. The title is persisted as the `@ctrlx-description` tmux user option so it survives an app restart. Pass an empty string to clear.
+Set or clear the sidebar title for a room. The title is persisted as the `@ctrlx-description` tmux user option so it survives an app restart. Pass an empty string to clear.
 
-Titles always apply at session scope — every window in the session shows the same title. To rename the tab label of a single window, use [`rename-window`](#rename-window-id-name) instead.
+Titles always apply at room scope — every window in the room shows the same title. To rename the tab label of a single window, use [`rename-window`](#rename-window-id-name) instead.
 
 ```bash
-ctrlx set-title "Workers" --session work    # explicit session
-ctrlx set-title "Builds"                    # current pane's session via $TMUX_PANE
+ctrlx set-title "Workers" --room work    # explicit room
+ctrlx set-title "Builds"                    # current pane's room via $TMUX_PANE
 ctrlx set-title ""                          # clear
 ```
 
 **JSON-RPC**
 - Method: `session.set_title`
-- Params: `{ "title"?: string, "session_id"?: string, "pane_id"?: string }` _(omit or pass empty `title` to clear; `pane_id` is used to look up the calling pane's session and is sent automatically from `$TMUX_PANE` when no flag is given)_
+- Params: `{ "title"?: string, "session_id"?: string, "pane_id"?: string }` _(omit or pass empty `title` to clear; `pane_id` is used to look up the calling pane's room and is sent automatically from `$TMUX_PANE` when no flag is given)_
 - Response: `{ "ok": true }`
 
 ---
 
 #### `set-color <color>`
 
-Set or clear the sidebar dot for a session. The choice is persisted as the `@ctrlx-color` tmux user option so it survives an app restart. Pass `none` (or an empty string) to clear.
+Set or clear the sidebar dot for a room. The choice is persisted as the `@ctrlx-color` tmux user option so it survives an app restart. Pass `none` (or an empty string) to clear.
 
-Like `set-title`, colors always apply at session scope.
+Like `set-title`, colors always apply at room scope.
 
 ```bash
-ctrlx set-color blue --session work          # explicit session
-ctrlx set-color purple                       # current pane's session via $TMUX_PANE
+ctrlx set-color blue --room work          # explicit room
+ctrlx set-color purple                       # current pane's room via $TMUX_PANE
 ctrlx set-color none                         # clear
 ```
 
-Valid colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `gray` (plus the `violet`/`magenta`/`grey` aliases accepted by `new-session --color`).
+Valid colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `gray` (plus the `violet`/`magenta`/`grey` aliases accepted by `new-room --color`).
 
 **JSON-RPC**
 - Method: `session.set_color`
@@ -284,15 +290,15 @@ Valid colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `gra
 
 #### `set-emoji <emoji-or-name>`
 
-Set or clear the sidebar emoji icon for a session. The choice is persisted as the `@ctrlx-emoji` tmux user option so it survives an app restart. Pass `none` (or an empty string) to clear.
+Set or clear the sidebar emoji icon for a room. The choice is persisted as the `@ctrlx-emoji` tmux user option so it survives an app restart. Pass `none` (or an empty string) to clear.
 
-Like `set-title` and `set-color`, emoji icons always apply at session scope. The argument accepts either an emoji character directly (`"🚀"`, `"🐛"`) or a Unicode name / description (`rocket`, `bug`, `"smiling face heart"`). Name lookup uses `Unicode.Scalar.Properties.name` locally — an exact match short-circuits to a single result, ambiguous queries print the candidate glyphs with their names and exit non-zero so you can rerun with a more specific phrase. Use `find-emoji` to browse matches without committing. Input that's neither an emoji nor a recognised Unicode name is rejected with a validation error so arbitrary text doesn't get persisted.
+Like `set-title` and `set-color`, emoji icons always apply at room scope. The argument accepts either an emoji character directly (`"🚀"`, `"🐛"`) or a Unicode name / description (`rocket`, `bug`, `"smiling face heart"`). Name lookup uses `Unicode.Scalar.Properties.name` locally — an exact match short-circuits to a single result, ambiguous queries print the candidate glyphs with their names and exit non-zero so you can rerun with a more specific phrase. Use `find-emoji` to browse matches without committing. Input that's neither an emoji nor a recognised Unicode name is rejected with a validation error so arbitrary text doesn't get persisted.
 
 ```bash
-ctrlx set-emoji "🚀" --session work          # literal emoji character
-ctrlx set-emoji rocket --session work        # same — looked up by Unicode name
+ctrlx set-emoji "🚀" --room work          # literal emoji character
+ctrlx set-emoji rocket --room work        # same — looked up by Unicode name
 ctrlx set-emoji "smiling face heart"         # any word-set substring of a Unicode name works
-ctrlx set-emoji "🐛"                         # current pane's session via $TMUX_PANE
+ctrlx set-emoji "🐛"                         # current pane's room via $TMUX_PANE
 ctrlx set-emoji none                         # clear
 ```
 
@@ -319,16 +325,16 @@ With `--json` the output is a JSON array of `{ "emoji", "name" }` entries. An em
 
 ---
 
-#### `session-state <state>`
+#### `room-state <state>`
 
-Override the state indicator the sidebar shows for a session (working spinner, idle moon, or the orange "needs attention" bell), independent of what the coding agent reports. Unlike `set-color`/`set-emoji` this is a **transient** override — it is *not* persisted to tmux and stays in place only until it's cleared (`clear`) or an agent plugin reports a fresh state for the same pane, at which point the plugin wins. Target with `--session` to apply it to every pane in that session, or `--pane` for a single pane; with neither flag it marks just the calling pane (via `$TMUX_PANE`). The sidebar aggregates the override across a session's panes either way, so a single-pane mark still flips the session's row.
+Override the state indicator the sidebar shows for a room (working spinner, idle moon, or the orange "needs attention" bell), independent of what the coding agent reports. Unlike `set-color`/`set-emoji` this is a **transient** override — it is *not* persisted to tmux and stays in place only until it's cleared (`clear`) or an agent plugin reports a fresh state for the same pane, at which point the plugin wins. Target with `--room` to apply it to every pane in that room, or `--pane` for a single pane; with neither flag it marks just the calling pane (via `$TMUX_PANE`). The sidebar aggregates the override across a room's panes either way, so a single-pane mark still flips the room's row.
 
 The sidebar's right-click (macOS) / long-press (iOS) **"Set State"** context menu is the GUI equivalent — it drives the same override (issue #695), with the current state checked and an "Automatic" entry to clear it.
 
 ```bash
-ctrlx session-state working --session work    # explicit session
-ctrlx session-state waiting                    # current pane's session via $TMUX_PANE
-ctrlx session-state clear                       # revert to the agent-driven state
+ctrlx room-state working --room work    # explicit room
+ctrlx room-state waiting                    # current pane's room via $TMUX_PANE
+ctrlx room-state clear                       # revert to the agent-driven state
 ```
 
 Valid states: `working`, `idle`, `waiting`, `clear`. Aliases: `waiting-for-input`/`attention` (→ waiting), `none` (→ clear).
@@ -344,11 +350,11 @@ Valid states: `working`, `idle`, `waiting`, `clear`. Aliases: `waiting-for-input
 
 #### `list-windows`
 
-List windows in the current session, or a specific session with `--session`.
+List windows in the current room, or a specific room with `--room`.
 
 ```bash
 ctrlx list-windows
-ctrlx list-windows --session work
+ctrlx list-windows --room work
 ```
 
 **JSON-RPC**
@@ -372,12 +378,12 @@ ctrlx list-windows --session work
 
 #### `new-window`
 
-Create a new window in the current session, or a specific session with `--session`. Use `--path` to set the starting directory for the new window; if omitted, it opens in the user's home directory. Use `--name` to set the tmux window name (tab label) — without it, the daemon auto-generates `terminal N`. To change the tab label later, use [`rename-window`](#rename-window-id-name).
+Create a new window in the current room, or a specific room with `--room`. Use `--path` to set the starting directory for the new window; if omitted, it opens in the user's home directory. Use `--name` to set the tmux window name (tab label) — without it, the daemon auto-generates `terminal N`. To change the tab label later, use [`rename-window`](#rename-window-id-name).
 
 ```bash
 ctrlx new-window
-ctrlx new-window --session work
-ctrlx new-window --session work --path /Users/me/code/work
+ctrlx new-window --room work
+ctrlx new-window --room work --path /Users/me/code/work
 ctrlx new-window --name editor
 ```
 
@@ -412,7 +418,7 @@ ctrlx select-window main:1
 
 #### `rename-window <id> <name>`
 
-Set a window's tmux name (the tab label). The only window-scoped CLI mutation — for the session-wide sidebar title, use [`set-title`](#set-title-text). Empty names are rejected.
+Set a window's tmux name (the tab label). The only window-scoped CLI mutation — for the room-wide sidebar title, use [`set-title`](#set-title-text). Empty names are rejected.
 
 Under the hood this calls `tmux rename-window`, which also disables tmux's automatic-rename for that window so the tab stops tracking the running command.
 
@@ -919,9 +925,9 @@ ctrlx identify
 | `--socket <path>` | Override the socket path (takes priority over `$CTRLX_SOCKET` and the default fallback) |
 | `--json` | Print the raw JSON-RPC response instead of formatted output |
 | `--pane <id>` | Target a specific pane by tmux pane ID (e.g. `%3`). Overrides the active pane for input commands |
-| `--session <id>` | Target a specific session. Used by `list-windows`, `new-window`, `set-title`, `set-color`, `set-emoji` |
+| `--room <id>` | Target a specific room. Used by `list-windows`, `new-window`, `set-title`, `set-color`, `set-emoji` |
 | `--window <id>` | Target a specific window. Used by `list-panes` |
-| `--path <dir>` | Starting directory for `new-session`, `new-window`, and `split-pane`. Defaults to `$HOME` when omitted. |
+| `--path <dir>` | Starting directory for `new-room`, `new-window`, and `split-pane`. Defaults to `$HOME` when omitted. |
 | `--name <name>` | tmux window name (tab label) for `new-window`. Without it, the daemon auto-generates `terminal N`. |
 | `--shell <cmd>` | Run this command/shell as the new pane's process for `split-pane`. |
 

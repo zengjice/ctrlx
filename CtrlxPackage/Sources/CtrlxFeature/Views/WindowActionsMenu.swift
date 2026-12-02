@@ -67,7 +67,7 @@
                                 Label(state.isYoloModeEnabled ? "Disable Yolo Mode" : "Enable Yolo Mode", symbol: .bolt)
                             }
                             Button { choose(showSessionInfo) } label: {
-                                Label("Session Info", symbol: .infoCircle)
+                                Label("Agent Info", symbol: .infoCircle)
                             }
                         }
                     }

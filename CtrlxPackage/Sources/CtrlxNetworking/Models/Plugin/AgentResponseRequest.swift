@@ -34,7 +34,7 @@ public enum AgentResponseRequest: Codable, Sendable, Equatable {
     ///
     /// Permission / question / plan-approval forms block — the agent is stalled
     /// waiting on the answer — so merely *viewing* the session must not clear its
-    /// attention (`markSessionHandled` is a no-op while one is open). Prompt and
+    /// attention (`markRoomHandled` is a no-op while one is open). Prompt and
     /// reply-after-stop are optional input affordances: viewing clears them.
     public var isBlocking: Bool {
         switch self {

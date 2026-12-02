@@ -33,7 +33,7 @@ struct DirectorySessionCommandTests {
             requireAgentLaunch: true,
             worktree: worktree,
         )
-        let inspect = PrepareSessionWorktree(path: "~/repo")
+        let inspect = PrepareRoomWorktree(path: "~/repo")
         for command in [spec.commandType, inspect.commandType] {
             #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command)) == command)
         }

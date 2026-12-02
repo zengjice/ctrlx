@@ -45,7 +45,7 @@ public enum VersionMismatchOldMacHostIOSViewerScenario {
         TestStep.iosType(text: "${pairingCode}")
         // iOS transitions from PairingView to MainView once pairing completes,
         // regardless of the version mismatch that fires during peerHello.
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 15)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 15)
 
         // 7. Server accepted the pair record (versions are enforced in peerHello, not pairing)
         TestStep.verifyServerHasPairings(count: 1)
@@ -86,7 +86,7 @@ public enum VersionMismatchOldMacHostIOSViewerScenario {
         //     callout disappears and the host section collapses to "No active
         //     sessions"; Mac Remote Access shows "Connected".
         TestStep.iosWaitForElementToDisappear(.identifier("host-version-mismatch-row"), timeout: 20)
-        TestStep.iosWaitForElement(.labelContains("No active sessions"), timeout: 20)
+        TestStep.iosWaitForElement(.labelContains("No active rooms"), timeout: 20)
         TestStep.macWaitForElementToDisappear(titled: "out of date", timeout: 20)
         TestStep.macWaitForElement(titled: "Viewer connected", timeout: 20)
         TestStep.iosScreenshot(label: "ios-after-host-upgrade")

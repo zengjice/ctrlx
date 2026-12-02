@@ -254,7 +254,7 @@ final class DetachedTerminalWindows {
         sharedLayout: (String) -> SharedTerminalLayout? = { _ in nil }
     ) {
         let stores = [mainTabs] + workspaces.values.map(\.tabs)
-        func sessions(_ store: WorkbenchTabStore) -> [String: SessionFileTabsState] {
+        func sessions(_ store: WorkbenchTabStore) -> [String: RoomFileTabsState] {
             if let hostID {
                 return Dictionary(uniqueKeysWithValues: store.remote.filter { $0.key.hostId == hostID }.map { ($0.key.sessionName, $0.value) })
             }
@@ -370,7 +370,7 @@ final class DetachedTerminalWindows {
         }
     }
 
-    func sharedResourceTabID(for drag: WorkbenchTabDrag) -> SessionTabID? {
+    func sharedResourceTabID(for drag: WorkbenchTabDrag) -> RoomTabID? {
         guard let tabs = store(for: drag.workspaceID)?.existing(hostID: drag.hostID, session: drag.sessionName) else { return nil }
         return switch drag.tab {
         case let .file(id) where tabs.directoryTabs[id]?.hostTab != nil: .file(id)
@@ -429,7 +429,7 @@ final class DetachedTerminalWindows {
         return true
     }
 
-    private func repairTransferredResource(source: SessionFileTabsState, store: WorkbenchTabStore, hostID: String?, session: String, wasSelectedRight: Bool) {
+    private func repairTransferredResource(source: RoomFileTabsState, store: WorkbenchTabStore, hostID: String?, session: String, wasSelectedRight: Bool) {
         if wasSelectedRight, store.onResourceTransferred != nil {
             // The source scene chooses a fallback using its current terminal layout.
             source.selectedRight = nil
@@ -519,7 +519,7 @@ final class DetachedTerminalWindows {
         presentationRevision += 1
     }
 
-    private func returnTabs(_ source: SessionFileTabsState, to destination: SessionFileTabsState) {
+    private func returnTabs(_ source: RoomFileTabsState, to destination: RoomFileTabsState) {
         for tab in source.openFileTabs {
             source.move(.file(tab.id), to: destination)
         }
@@ -541,7 +541,7 @@ final class DetachedTerminalWindows {
     /// Resolve ownership when the notification is opened, not when it was delivered.
     func reveal(
         _ selection: PendingMenuBarSelection,
-        localPanes: [PaneInfo], remoteSessions: SessionStore?,
+        localPanes: [PaneInfo], remoteSessions: RoomStore?,
         openMain: () -> Void
     ) -> UUID? {
         let hostID: String?

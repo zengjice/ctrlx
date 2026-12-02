@@ -48,7 +48,7 @@ final class AgentRestartService {
         guard request.matches(proof.source, runtimeID: proof.runtimeID) else { throw AgentRestartError("The Agent process changed before restart.") }
         guard let agent = core(proof.source.pluginID) else { throw AgentRestartError("This Agent does not support Resume.") }
         @Dependency(WorkspaceAgentProcessClient.self) var processes
-        @Dependency(SessionDirectoryClient.self) var directories
+        @Dependency(RoomDirectoryClient.self) var directories
         _ = try await directories.resolve(proof.source.workingDirectory)
         let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
         let descriptor = try await agent.recoveryDescriptor(sessionID: proof.source.sessionID, projectPath: proof.source.workingDirectory, invocation: invocation)

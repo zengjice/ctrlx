@@ -348,7 +348,7 @@
                             }
                         }
                         if context.targets.isEmpty {
-                            Text("No recognized Codex or Claude Code in this session")
+                            Text("No recognized Codex or Claude Code in this room")
                         }
                     } label: { Text(target?.label ?? "Choose Agent").lineLimit(1).frame(maxWidth: 210) }
                         .disabled(delivery.deliveredTarget != nil)

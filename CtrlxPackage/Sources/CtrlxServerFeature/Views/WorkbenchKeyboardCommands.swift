@@ -12,9 +12,9 @@ public struct WorkbenchKeyboardCommands: Commands {
 
     public var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("New Session") { actions?.newLocalSession?() }
-                .macKeyboardShortcut(.newSession, settings: settings.keyboardShortcuts)
-                .disabled(actions?.newLocalSession == nil)
+            Button("New Room") { actions?.newLocalRoom?() }
+                .macKeyboardShortcut(.newRoom, settings: settings.keyboardShortcuts)
+                .disabled(actions?.newLocalRoom == nil)
             Button("New Terminal") { actions?.newTerminal?() }
                 .macKeyboardShortcut(.newTerminal, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newTerminal == nil)
@@ -32,15 +32,15 @@ public struct WorkbenchKeyboardCommands: Commands {
                 .disabled(actions?.showAgentNotes == nil)
         }
         CommandGroup(before: .windowList) {
-            Button("Switch Session…") { actions?.switchSession?() }
-                .macKeyboardShortcut(.switchSession, settings: settings.keyboardShortcuts)
-                .disabled(actions?.switchSession == nil)
-            Button("Previous Session") { actions?.selectPreviousSession?() }
-                .macKeyboardShortcut(.previousSession, settings: settings.keyboardShortcuts)
-                .disabled(actions?.selectPreviousSession == nil)
-            Button("Next Session") { actions?.selectNextSession?() }
-                .macKeyboardShortcut(.nextSession, settings: settings.keyboardShortcuts)
-                .disabled(actions?.selectNextSession == nil)
+            Button("Switch Room…") { actions?.switchRoom?() }
+                .macKeyboardShortcut(.switchRoom, settings: settings.keyboardShortcuts)
+                .disabled(actions?.switchRoom == nil)
+            Button("Previous Room") { actions?.selectPreviousRoom?() }
+                .macKeyboardShortcut(.previousRoom, settings: settings.keyboardShortcuts)
+                .disabled(actions?.selectPreviousRoom == nil)
+            Button("Next Room") { actions?.selectNextRoom?() }
+                .macKeyboardShortcut(.nextRoom, settings: settings.keyboardShortcuts)
+                .disabled(actions?.selectNextRoom == nil)
             Divider()
             Button("Previous Tab") { actions?.selectPreviousTab() }
                 .macKeyboardShortcut(.previousTab, settings: settings.keyboardShortcuts)
@@ -74,7 +74,7 @@ public struct WorkbenchKeyboardCommands: Commands {
             Button("Reset Font Size") { settings.resetFontSize() }
                 .macKeyboardShortcut(.resetFont, settings: settings.keyboardShortcuts)
             Divider()
-            Button("Refresh Sessions") {
+            Button("Refresh Rooms") {
                 NotificationCenter.default.post(name: .refreshPaneList, object: nil)
             }
             .macKeyboardShortcut(.refresh, settings: settings.keyboardShortcuts)

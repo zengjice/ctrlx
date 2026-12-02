@@ -20,7 +20,7 @@ struct AgentActivityTests {
         apply(.working, to: "%1", at: 200, using: manager)
         #expect(manager.lastActivity(for: "%1") == Date(timeIntervalSince1970: 200))
         apply(.doneWorking(summary: nil), to: "%1", at: 300.9, using: manager)
-        manager.markSessionHandled(paneId: "%1")
+        manager.markRoomHandled(paneId: "%1")
         #expect(manager.lastActivity(for: "%1") == Date(timeIntervalSince1970: 300))
         #expect(!manager.updatePaneStates(from: [pane]))
 
@@ -86,8 +86,8 @@ struct AgentActivityTests {
         for pane in panes {
             apply(.idle, to: pane.paneId, at: 1_000, using: relaunched)
         }
-        let local = SessionSortData.sortedLocalSessions(
-            LocalTmuxSession.groupWindows(LocalTmuxWindow.groupPanes(panes)),
+        let local = RoomSortData.sortedLocalRooms(
+            LocalRoom.groupWindows(LocalTmuxWindow.groupPanes(panes)),
             mode: .statusPriority, paneStates: relaunched.paneStates,
             lastActivity: { relaunched.lastActivity(for: $0) },
             sidebarFields: SidebarField.defaultFields, sidebarTerminalFields: SidebarField.defaultTerminalFields
@@ -97,10 +97,10 @@ struct AgentActivityTests {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let snapshot = SessionStateMessage(pairId: "host", paneStates: relaunched.paneStates)
-        let remoteStore = SessionStore()
+        let remoteStore = RoomStore()
         try remoteStore.handleStateUpdate(decoder.decode(SessionStateMessage.self, from: encoder.encode(snapshot)))
-        let remote = SessionSortData.sortedRemoteSessions(
-            remoteStore.sessions(for: "host"), sidebarFields: SidebarField.defaultFields,
+        let remote = RoomSortData.sortedRemoteRooms(
+            remoteStore.rooms(for: "host"), sidebarFields: SidebarField.defaultFields,
             sidebarTerminalFields: SidebarField.defaultTerminalFields, homeDirectory: nil
         )
         #expect(local.map(\.sessionName) == ["cm", "credit-hl", "reel"])

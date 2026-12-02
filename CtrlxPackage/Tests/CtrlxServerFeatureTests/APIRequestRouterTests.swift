@@ -76,7 +76,7 @@ func sessionCreatePassesIfMissingFlagToCallback() async {
     let router = LiveAPIRequestRouter(
         onSessionCreate: { _, _, _, _, ifMissing in
             await receivedIfMissing.set(ifMissing)
-            return LiveAPIRequestRouter.SessionCreateResult(
+            return LiveAPIRequestRouter.RoomCreateResult(
                 info: ["id": .string("foo"), "name": .string("foo")],
                 created: false
             )
@@ -96,7 +96,7 @@ func sessionCreatePassesIfMissingFlagToCallback() async {
 func sessionCreateMergesCreatedFlagIntoResponse() async {
     let router = LiveAPIRequestRouter(
         onSessionCreate: { _, _, _, _, _ in
-            LiveAPIRequestRouter.SessionCreateResult(
+            LiveAPIRequestRouter.RoomCreateResult(
                 info: ["id": .string("bar"), "name": .string("bar")],
                 created: true
             )
@@ -117,7 +117,7 @@ func sessionCreatePassesTitleToCallback() async {
     let router = LiveAPIRequestRouter(
         onSessionCreate: { _, _, title, _, _ in
             await receivedTitle.set(title)
-            return LiveAPIRequestRouter.SessionCreateResult(
+            return LiveAPIRequestRouter.RoomCreateResult(
                 info: ["id": .string("baz")],
                 created: true
             )
@@ -231,7 +231,7 @@ func sessionSetColorRejectsWhenCallbackMissing() async {
 
 @Test
 func sessionSetColorParsesAndForwards() async {
-    let received = LockedValue<(SessionColor?, String?, String?)>((nil, nil, nil))
+    let received = LockedValue<(RoomColor?, String?, String?)>((nil, nil, nil))
     let router = LiveAPIRequestRouter(
         onSessionSetColor: { color, sessionId, paneId in
             await received.set((color, sessionId, paneId))
@@ -250,7 +250,7 @@ func sessionSetColorParsesAndForwards() async {
 
 @Test
 func sessionSetColorAllowsOmittingColorToClear() async {
-    let received = LockedValue<SessionColor?>(.red)
+    let received = LockedValue<RoomColor?>(.red)
     let router = LiveAPIRequestRouter(
         onSessionSetColor: { color, _, _ in
             await received.set(color)
@@ -418,11 +418,11 @@ func windowSetNameForwardsParams() async {
 
 @Test
 func sessionCreatePassesColorToCallback() async {
-    let receivedColor = LockedValue<SessionColor?>(nil)
+    let receivedColor = LockedValue<RoomColor?>(nil)
     let router = LiveAPIRequestRouter(
         onSessionCreate: { _, _, _, color, _ in
             await receivedColor.set(color)
-            return LiveAPIRequestRouter.SessionCreateResult(
+            return LiveAPIRequestRouter.RoomCreateResult(
                 info: ["id": .string("bar")],
                 created: true
             )
@@ -440,7 +440,7 @@ func sessionCreatePassesColorToCallback() async {
 func sessionCreateRejectsUnknownColor() async {
     let router = LiveAPIRequestRouter(
         onSessionCreate: { _, _, _, _, _ in
-            LiveAPIRequestRouter.SessionCreateResult(
+            LiveAPIRequestRouter.RoomCreateResult(
                 info: ["id": .string("bar")],
                 created: true
             )

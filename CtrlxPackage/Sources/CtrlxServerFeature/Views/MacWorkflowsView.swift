@@ -35,7 +35,7 @@
             if route == "local" {
                 return try await coordinator.workflowAgentCreation(hostID: hostID)
             }
-            guard let store = coordinator.remoteSessionStore else { throw AgentWorkflowError("The Host is unavailable.") }
+            guard let store = coordinator.remoteRoomStore else { throw AgentWorkflowError("The Host is unavailable.") }
             return try .remote(
                 hostID: hostID, pairID: route,
                 connection: coordinator.viewerConnectionManager?.connection(for: route), store: store
@@ -53,11 +53,11 @@
                     if host == "local" {
                         pane = coordinator.windowManager.paneStates[current.paneID]
                     } else {
-                        pane = coordinator.remoteSessionStore?.paneState(for: current.paneID, hostId: host)
+                        pane = coordinator.remoteRoomStore?.paneState(for: current.paneID, hostId: host)
                     }
                     guard
                         let pane, current.workspacePane.isSamePane(as: pane.workspaceIdentity),
-                        host == "local" || coordinator.remoteSessionStore?.workspaceCatalogsByHost[host]?.scope.hostID == current.hostID else {
+                        host == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[host]?.scope.hostID == current.hostID else {
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }
                     coordinator.detachedWindows.sourcePaneRequest = .init(hostID: host == "local" ? nil : host, pane: pane)

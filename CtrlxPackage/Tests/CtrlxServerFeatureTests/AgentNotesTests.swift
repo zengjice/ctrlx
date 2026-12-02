@@ -98,20 +98,20 @@ struct AgentNotesTests {
             let changes = LockIsolated(0)
             service.setPanesChangedHandler { changes.withValue { $0 += 1 } }
             #expect(!service.hasAuthoritativePaneSnapshot)
-            #expect(!HostSessionStateSnapshot.isAuthoritative([:], tmux: service))
+            #expect(!HostRoomStateSnapshot.isAuthoritative([:], tmux: service))
             await service.refreshPanes()
             #expect(service.hasAuthoritativePaneSnapshot)
-            #expect(HostSessionStateSnapshot.isAuthoritative([:], tmux: service))
+            #expect(HostRoomStateSnapshot.isAuthoritative([:], tmux: service))
             await Task.megaYield()
             #expect(changes.value == 1)
             await service.refreshPanes()
             await Task.megaYield()
             #expect(changes.value == 1)
-            #expect(!HostSessionStateSnapshot.isAuthoritative(["%1": .init(paneId: "%1")], tmux: service))
+            #expect(!HostRoomStateSnapshot.isAuthoritative(["%1": .init(paneId: "%1")], tmux: service))
             service.configure(tmuxPath: "/nonexistent/ctrlx-tmux", socketPath: nil)
             await service.refreshPanes()
             #expect(!service.hasAuthoritativePaneSnapshot)
-            #expect(!HostSessionStateSnapshot.isAuthoritative([:], tmux: service))
+            #expect(!HostRoomStateSnapshot.isAuthoritative([:], tmux: service))
         }
     }
 
@@ -132,7 +132,7 @@ struct AgentNotesTests {
             }
             let original = preferences.data(AgentNotesStore.storageKey)
             let manager = try await ViewerConnectionManager()
-            let sessions = SessionStore()
+            let sessions = RoomStore()
             manager.onSessionState = { sessions.handleStateUpdate($0) }
             AppCoordinator.wireAgentNotes(on: manager, into: notes)
             let receive = try #require(manager.onSessionState)
@@ -169,9 +169,9 @@ struct AgentNotesTests {
             let tmux = TmuxService(tmuxPath: "/usr/bin/true")
             await tmux.refreshPanes()
             let pane = PaneState(paneId: "%5", workspaceIdentity: identity)
-            #expect(HostSessionStateSnapshot.isAuthoritative(["%5": pane], tmux: tmux))
-            #expect(!HostSessionStateSnapshot.isAuthoritative([:], tmux: tmux))
-            #expect(!HostSessionStateSnapshot.isAuthoritative(["%5": .init(paneId: "%5")], tmux: tmux))
+            #expect(HostRoomStateSnapshot.isAuthoritative(["%5": pane], tmux: tmux))
+            #expect(!HostRoomStateSnapshot.isAuthoritative([:], tmux: tmux))
+            #expect(!HostRoomStateSnapshot.isAuthoritative(["%5": .init(paneId: "%5")], tmux: tmux))
         }
     }
 
@@ -225,10 +225,10 @@ struct AgentNotesTests {
                 let store = AgentNotesStore()
                 let scope = AgentNoteScope(hostID: "remote", paneID: UUID())
                 let manager = try await ViewerConnectionManager()
-                let sessions = SessionStore()
+                let sessions = RoomStore()
                 manager.onSessionState = { sessions.handleStateUpdate($0) }
-                manager.onHostDisconnected = { sessions.clearSessions(for: $0) }
-                manager.onTransportInterrupted = { sessions.clearSessions(for: $0) }
+                manager.onHostDisconnected = { sessions.clearRooms(for: $0) }
+                manager.onTransportInterrupted = { sessions.clearRooms(for: $0) }
                 AppCoordinator.wireAgentNotes(on: manager, into: store)
                 let receive = try #require(manager.onSessionState)
                 let identity = WorkspacePaneIdentity(serverID: "100:1", sessionID: UUID(), windowID: UUID(), paneID: scope.paneID)

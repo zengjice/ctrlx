@@ -201,7 +201,7 @@ final public class MirrorWindowManager {
     /// are still observable via the warnings below and the producer-side logs.
     @discardableResult
     public func updatePaneStates(from panes: [PaneInfo]) -> Bool {
-        settings.reconcileLocalSessionOrder(previousPaneStates: paneStates, panes: panes)
+        settings.reconcileLocalRoomOrder(previousPaneStates: paneStates, panes: panes)
         if panes.isEmpty && !paneStates.isEmpty {
             logger.warning("updatePaneStates clearing non-empty state from empty panes", metadata: [
                 "existingPaneCount": "\(paneStates.count)",
@@ -1412,7 +1412,7 @@ final public class MirrorWindowManager {
     /// so it survives viewing — the guard now lives inside `AgentSession.markHandled`.
     /// - Parameter paneId: The pane ID whose session should be marked handled
     @discardableResult
-    public func markSessionHandled(paneId: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Bool {
+    public func markRoomHandled(paneId: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Bool {
         if let expectedWorkspacePane, paneStates[paneId]?.workspaceIdentity?.isSamePane(as: expectedWorkspacePane) != true {
             return false
         }
@@ -1433,7 +1433,7 @@ final public class MirrorWindowManager {
     ///   - paneId: The pane to apply the override to.
     /// - Returns: `true` when an existing pane was updated.
     @discardableResult
-    public func setCLISessionState(_ state: CLISessionState?, for paneId: String) -> Bool {
+    public func setCLISessionState(_ state: CLIRoomState?, for paneId: String) -> Bool {
         guard paneStates[paneId] != nil else { return false }
         paneStates[paneId]?.cliSessionState = state
         return true
@@ -1451,7 +1451,7 @@ final public class MirrorWindowManager {
     ///   - state: The override to apply, or `nil` to clear.
     ///   - sessionName: The tmux session name.
     @discardableResult
-    public func setCLISessionState(_ state: CLISessionState?, forSession sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Bool {
+    public func setCLISessionState(_ state: CLIRoomState?, forSession sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Bool {
         let paneIDs = sessionPaneIDs(named: sessionName, matching: expectedWorkspacePane)
         guard !paneIDs.isEmpty else { return false }
         for paneID in paneIDs {
@@ -1543,7 +1543,7 @@ final public class MirrorWindowManager {
     /// - Parameters:
     ///   - color: The color, or nil to clear
     ///   - sessionName: The tmux session name
-    public func setSessionColor(_ color: SessionColor?, for sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+    public func setSessionColor(_ color: RoomColor?, for sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         let identity = expectedWorkspacePane ?? paneStates.values.first(where: { $0.sessionName == sessionName })?.workspaceIdentity
         let value = color
         try await tmuxService.setSessionColor(value, for: sessionName, expectedWorkspacePane: identity)

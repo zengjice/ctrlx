@@ -1,20 +1,30 @@
 import CtrlxNetworking
+import Foundation
 import Testing
 @testable import CtrlxFeature
 
 @Suite("Terminal close confirmation")
 struct TerminalCloseConfirmationTests {
-    @Test("The final tab always explains session closure, including an idle shell", arguments: [false, true])
+    @Test("The final tab always explains room closure, including an idle shell", arguments: [false, true])
     func lastWindow(hasProcesses: Bool) {
         let confirmation = TerminalCloseConfirmation(
             target: "last", runningProcesses: hasProcesses ? [process(paneIndex: 0, name: "codex")] : [],
             inputBinding: .legacy(pairID: "office"), closesSession: true
         )
-        #expect(confirmation.title == "Close Session?")
-        #expect(confirmation.actionTitle == "Close Session")
-        #expect(confirmation.message.contains("close the entire session"))
+        #expect(confirmation.title == "Close Room?")
+        #expect(confirmation.actionTitle == "Close Room")
+        #expect(confirmation.message.contains("close the entire room"))
         #expect(confirmation.message.contains("codex") == hasProcesses)
         #expect(confirmation.message.contains("still running") == hasProcesses)
+    }
+
+    @Test("Closing a resource room explains which tabs will close")
+    func resourceRoom() {
+        let confirmation = TerminalCloseConfirmation(
+            target: "files", runningProcesses: [], inputBinding: .legacy(pairID: "office"),
+            closesSession: true, resourceSessionID: UUID()
+        )
+        #expect(confirmation.message == "Close this room and all of its terminal, Files, Browser and iOS Simulator tabs?")
     }
 
     @Test("Confirmation preserves the selected host and session")

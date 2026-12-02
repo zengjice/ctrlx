@@ -60,7 +60,7 @@ import Foundation
 /// `browserLinkBehavior` — not the host's — so the viewer's setting (which
 /// starts at `.ask` because each instance gets isolated in-memory preferences
 /// under `--e2e-test`) is what drives the prompt and the in-app/system-browser
-/// dispatch. In-app tabs land in the viewer's `remoteSessionTabsStates` tab
+/// dispatch. In-app tabs land in the viewer's `remoteRoomTabsStates` tab
 /// strip keyed by `"\(hostId):\(sessionName)"`.
 ///
 /// 15. Pair a Mac viewer; open its Panes window at the same size as the host
@@ -71,7 +71,7 @@ import Foundation
 /// 17. Pick "In App" → an in-app browser tab opens in the viewer's remote tab
 ///     strip; switch to the `other` session on the viewer and back → the
 ///     remote browser tab survives the session switch (the
-///     `remoteSessionTabsStates` cache holds the live `WKWebView`).
+///     `remoteRoomTabsStates` cache holds the live `WKWebView`).
 /// 18. Click link 2 → toggle "Don't ask again." + "In App" → the viewer's
 ///     global flips to `.alwaysInApp` independently of the host's.
 /// 19. Click link 3 → opens directly (no sheet) on the viewer.
@@ -540,7 +540,7 @@ public enum BrowserTabFromTerminalLinkScenario {
 
         // ── Phase 17: Switch sessions on viewer + back → tab survives ─
         // The remote browser tab is parked on a `(hostId, sessionName)` entry
-        // in `remoteSessionTabsStates`. Switching to a different remote
+        // in `remoteRoomTabsStates`. Switching to a different remote
         // session (`other`) must hide it; coming back to `weblinks` must
         // re-expose the same live `WKWebView` instance.
         TestStep.log("Phase 17: Switch to `other` session and back; the remote browser tab survives")

@@ -1,7 +1,7 @@
 import CtrlxNetworking
 import SwiftUI
 
-public struct SessionWorktreeStatusModifier: ViewModifier {
+public struct RoomWorktreeStatusModifier: ViewModifier {
     let repositories: [RepositoryWorktreeStatus]
     let paths: Set<String>
 

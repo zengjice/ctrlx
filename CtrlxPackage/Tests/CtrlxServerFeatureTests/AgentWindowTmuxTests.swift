@@ -15,7 +15,7 @@ struct AgentWindowTmuxTests {
             $0[ProcessRunner.self].run = { _, arguments, _, _ in
                 calls.withValue { $0.append(arguments) }
                 if arguments.contains("new-session") {
-                    await MainActor.run { service.value?.resourceSessions = [] }
+                    await MainActor.run { service.value?.resourceRooms = [] }
                 }
                 return ProcessResult(exitCode: 0, stdout: Data((arguments.contains("new-session") ? "123:456\u{1f}%42\n" : "").utf8), stderr: Data())
             }
@@ -23,7 +23,7 @@ struct AgentWindowTmuxTests {
             let tmux = TmuxService(tmuxPath: "/test/tmux")
             service.setValue(tmux)
             let id = UUID()
-            tmux.resourceSessions = [.init(id: id, name: "resources", directory: "/tmp")]
+            tmux.resourceRooms = [.init(id: id, name: "resources", directory: "/tmp")]
             await #expect(throws: TmuxError.self) {
                 try await tmux.newWindow(sessionName: "resources", runCommand: "codex", resourceSessionID: id)
             }
@@ -48,7 +48,7 @@ struct AgentWindowTmuxTests {
                 let tmux = TmuxService(tmuxPath: binary, socketPath: socket)
                 tmux.zdotDirOverride = root.path
                 let id = UUID()
-                tmux.resourceSessions = [.init(id: id, name: "resources", directory: root.path)]
+                tmux.resourceRooms = [.init(id: id, name: "resources", directory: root.path)]
                 for _ in 0..<2 {
                     _ = try await tmux.newWindow(sessionName: "resources", resourceSessionID: id)
                     let identity = try await runner.run(binary, ["-S", socket, "show-option", "-v", "-t", "=resources:", WorkspaceTmuxRecovery.sessionKey], nil, nil)

@@ -16,7 +16,7 @@ class DashboardNotificationNavigationTests(unittest.TestCase):
         source = (ROOT / "CtrlxPackage/Sources/CtrlxFeature/ContentView.swift").read_text()
         # Execute production callbacks, rather than a second implementation of routing.
         dismiss_marker = ".sheet(isPresented: $showingDashboard, onDismiss: {"
-        observer_marker = ".onChange(of: sessionsNavigationPath.count) { _, count in"
+        observer_marker = ".onChange(of: roomsNavigationPath.count) { _, count in"
         link_marker = "private func handleDeepLink("
         for marker in (dismiss_marker, observer_marker, link_marker):
             self.assertEqual(source.count(marker), 1)

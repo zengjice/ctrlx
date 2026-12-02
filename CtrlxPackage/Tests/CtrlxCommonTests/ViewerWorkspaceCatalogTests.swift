@@ -32,7 +32,7 @@ struct ViewerWorkspaceCatalogTests {
     @MainActor
     @Test("Identical and unusable snapshots still signal freshness; disconnect invalidates it")
     func snapshotFreshness() throws {
-        let store = SessionStore()
+        let store = RoomStore()
         let state = message()
         store.handleStateUpdate(state)
         let first = try #require(store.sessionSnapshotIDsByHost["pair"])
@@ -44,7 +44,7 @@ struct ViewerWorkspaceCatalogTests {
         store.handleStateUpdate(.init(pairId: "pair", paneStates: [:]))
         #expect(store.workspaceCatalogsByHost["pair"] == nil)
         #expect(store.sessionSnapshotIDsByHost["pair"] != second)
-        store.clearSessions(for: "pair")
+        store.clearRooms(for: "pair")
         #expect(store.sessionSnapshotIDsByHost["pair"] == nil)
     }
 
@@ -133,7 +133,7 @@ struct ViewerWorkspaceCatalogTests {
     @MainActor
     @Test("A restarted Host can publish lower layout revisions; same-incarnation rollback remains rejected")
     func layoutGeneration() {
-        let store = SessionStore()
+        let store = RoomStore()
         func state(_ server: String, _ revision: UInt64) -> SessionStateMessage {
             let base = message(server: server)
             return .init(
@@ -151,7 +151,7 @@ struct ViewerWorkspaceCatalogTests {
         store.handleStateUpdate(.init(pairId: "pair", paneStates: [:], sharedTerminalLayouts: ["project": .init(leftWindowId: "@1", revision: 11)]))
         store.handleStateUpdate(state("new", 1))
         #expect(store.sharedTerminalLayout(for: "pair", sessionName: "project")?.revision == 1)
-        store.clearSessions(for: "pair")
+        store.clearRooms(for: "pair")
         #expect(store.workspaceCatalogsByHost["pair"] == nil)
         store.handleStateUpdate(state("again", 1))
         #expect(store.workspaceCatalogsByHost["pair"]?.scope.serverID == "again")

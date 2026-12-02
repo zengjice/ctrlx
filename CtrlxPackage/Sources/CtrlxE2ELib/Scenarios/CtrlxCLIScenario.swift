@@ -341,7 +341,7 @@ public enum CtrlxCLIScenario {
         )
 
         // 16. set-color — assigns a color to a session, persisted as the
-        // tmux `@ctrlx-color` user option and rendered as a SessionColorBar
+        // tmux `@ctrlx-color` user option and rendered as a RoomColorBar
         // running along the leading edge of the sidebar row. Each platform
         // exposes the bar with `accessibilityLabel("<Name> color")`, so the
         // e2e test can find it by title.
@@ -352,7 +352,7 @@ public enum CtrlxCLIScenario {
         TestStep.wait(seconds: 2)
         TestStep.readFile(path: "/tmp/e2e-cli-color-blue.txt", storeAs: "colorBlueResult")
         // The CLI canonicalises the color name to its capitalised displayName
-        // (so "RED" still prints as "Red"), matching `SessionColor.displayName`.
+        // (so "RED" still prints as "Red"), matching `RoomColor.displayName`.
         TestStep.assertStoredContains(key: "colorBlueResult", substring: "Set session color to Blue.")
         TestStep.macWaitForElement(titled: "Blue color", timeout: 10)
         TestStep.macScreenshot(label: "mac-color-blue")

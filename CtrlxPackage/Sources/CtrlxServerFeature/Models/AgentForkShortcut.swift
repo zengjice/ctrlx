@@ -33,7 +33,7 @@ enum AgentForkShortcut {
     }
 }
 
-extension SessionFileTabsState {
+extension RoomFileTabsState {
     func showForkSplit(sourceWindowID: String, forkWindowID: String) {
         rightSide.remove(.window(sourceWindowID))
         rightSide.insert(.window(forkWindowID))

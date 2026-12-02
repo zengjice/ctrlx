@@ -79,7 +79,7 @@ public enum MarkHandledScenario {
         TestStep.wait(seconds: 3)
 
         // Go back to session list to see the indicator
-        TestStep.iosTap(.label("Sessions"))
+        TestStep.iosTap(.label("Rooms"))
 
         // All platforms still show "Idle"
         TestStep.iosWaitForElement(.valueContains("Idle"), timeout: 10)
@@ -197,7 +197,7 @@ public enum MarkHandledScenario {
         TestStep.wait(seconds: 3)
 
         // Go back to session list
-        TestStep.iosTap(.label("Sessions"))
+        TestStep.iosTap(.label("Rooms"))
 
         // "Permission" should STILL be shown — the awaiting form was not cleared
         TestStep.iosWaitForElement(.valueContains("Permission"), timeout: 10)

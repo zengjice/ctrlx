@@ -1,7 +1,7 @@
 import CtrlxNetworking
 import SwiftUI
 
-public struct DashboardSessionLink: Identifiable {
+public struct DashboardRoomLink: Identifiable {
     public var id: String
     public var title: String
     public init(id: String, title: String) {
@@ -14,7 +14,7 @@ public struct DashboardSessionLink: Identifiable {
 @MainActor
 public struct DashboardView: View {
     private let endpoints: @MainActor () -> [DashboardEndpoint]
-    private let sessions: @MainActor (String) -> [DashboardSessionLink]
+    private let sessions: @MainActor (String) -> [DashboardRoomLink]
     private let openSession: @MainActor (String, String) -> Void
     private let close: (@MainActor () -> Void)?
     private let store: DashboardStore
@@ -24,7 +24,7 @@ public struct DashboardView: View {
     public init(
         store: DashboardStore,
         endpoints: @escaping @MainActor () -> [DashboardEndpoint],
-        sessions: @escaping @MainActor (String) -> [DashboardSessionLink] = { _ in [] },
+        sessions: @escaping @MainActor (String) -> [DashboardRoomLink] = { _ in [] },
         openSession: @escaping @MainActor (String, String) -> Void = { _, _ in },
         close: (@MainActor () -> Void)? = nil
     ) {
@@ -76,7 +76,7 @@ public struct DashboardView: View {
                     let usage = DashboardOverview.usage(in: hosts, at: Date())
                     if hosts.contains(where: { $0.currentUsage(at: Date()) != nil }) {
                         LabeledContent("Tokens", value: usage.tokens.formatted(.number.notation(.compactName)))
-                        LabeledContent("Sessions", value: usage.sessions.formatted())
+                        LabeledContent("Rooms", value: usage.sessions.formatted())
                     } else {
                         Text("Waiting for usage data").foregroundStyle(.secondary)
                     }
@@ -168,13 +168,13 @@ public struct DashboardView: View {
                 }
             }
             Section("Observed usage") { DashboardUsageDetail(host: host) }
-            Section("Sessions") {
+            Section("Rooms") {
                 let links = sessions(host.id)
                 ForEach(links) { session in
                     Button(session.title) { openSession(host.id, session.id) }.disabled(!host.isConnected)
                 }
                 if links.isEmpty {
-                    Text("No sessions available").foregroundStyle(.secondary)
+                    Text("No rooms available").foregroundStyle(.secondary)
                 }
             }
         }
@@ -340,7 +340,7 @@ private struct DashboardUsageDetail: View {
             Text("\(usage.generatedDay) · \(host.snapshot?.timeZoneIdentifier ?? "")")
                 .font(.caption).foregroundStyle(.secondary)
             LabeledContent("Observed tokens", value: usage.todayTokens.formatted())
-            LabeledContent("Sessions", value: usage.todaySessionCount.formatted())
+            LabeledContent("Rooms", value: usage.todaySessionCount.formatted())
             if host.snapshot == nil {
                 Text("Host time zone and sample time unavailable; excluded from today’s total.").font(.caption).foregroundStyle(.secondary)
             } else if host.currentUsage(at: Date()) == nil {

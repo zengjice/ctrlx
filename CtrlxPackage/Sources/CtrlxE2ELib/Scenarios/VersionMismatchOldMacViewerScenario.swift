@@ -98,7 +98,7 @@ public enum VersionMismatchOldMacViewerScenario {
 
         // 10. The sidebar mismatch row disappears on the viewer once the new
         //     peerHello validates. With no tmux sessions running, the reachable
-        //     host collapses to the "No active sessions" caption. The host
+        //     host collapses to the "No active rooms" caption. The host
         //     proves recovery via its Remote Access "1 viewer connected"
         //     subtitle, which only appears once the relay has actually
         //     re-registered the viewer's session — waiting on the bare
@@ -106,7 +106,7 @@ public enum VersionMismatchOldMacViewerScenario {
         TestStep.macWaitForElementQueryToDisappear(
             .identifier("host-version-mismatch-row"), timeout: 20, instance: 1
         )
-        TestStep.macWaitForElement(titled: "No active sessions", timeout: 20, instance: 1)
+        TestStep.macWaitForElement(titled: "No active rooms", timeout: 20, instance: 1)
         TestStep.macWaitForElementToDisappear(titled: "running version 0.1", timeout: 20)
         TestStep.macWaitForElement(titled: "1 viewer connected", timeout: 20)
         TestStep.macScreenshot(label: "host-after-viewer-upgrade", tolerance: 5)

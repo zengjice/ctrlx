@@ -103,7 +103,7 @@ public enum BadgeAggregationScenario {
 
         // ── Phase 7: Mac0 clears its session → silent push, aggregated = 2 ─
         //
-        // The real broadcast (selecting the session row → `markSessionHandled`
+        // The real broadcast (selecting the session row → `markRoomHandled`
         // → `broadcastBadgeUpdate`) is gated on `NSApp.isActive`, which the
         // orchestrator cannot reliably set under accessibility-driven E2E.
         // MarkHandledScenario sidesteps this by routing every clear through a

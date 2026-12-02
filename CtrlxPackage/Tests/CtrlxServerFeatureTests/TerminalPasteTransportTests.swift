@@ -165,7 +165,7 @@ struct TerminalPasteTransportTests {
                     workingDirectory: "/Host",
                     worktree: .init(name: "new", expectedHead: "abc")
                 )
-                for command in [BrowseFiles(.info(path: "/Host")).commandType, PrepareSessionWorktree(path: "/Host").commandType, worktreeSession.commandType] {
+                for command in [BrowseFiles(.info(path: "/Host")).commandType, PrepareRoomWorktree(path: "/Host").commandType, worktreeSession.commandType] {
                     events.removeAll()
                     let fileTask = Task { await viewer.send(command, paneId: "%7") }
                     try await waitUntil { events.contains("file-start") }
@@ -472,7 +472,7 @@ struct TerminalPasteTransportTests {
                 if case .success = paste {
                     Issue.record("Old Host accepted paste")
                 }
-                let create = await viewer.sendCommand(CreateSessionDirectory(parentDirectory: "/Host", name: "child"), paneId: "")
+                let create = await viewer.sendCommand(CreateRoomDirectory(parentDirectory: "/Host", name: "child"), paneId: "")
                 if case .success = create {
                     Issue.record("Old Host accepted directory creation")
                 }
@@ -483,7 +483,7 @@ struct TerminalPasteTransportTests {
                     workingDirectory: "/Host",
                     worktree: .init(name: "new", expectedHead: "abc")
                 )
-                #expect(await !(viewer.send(PrepareSessionWorktree(path: "/Host").commandType, paneId: "")))
+                #expect(await !(viewer.send(PrepareRoomWorktree(path: "/Host").commandType, paneId: "")))
                 #expect(await !(viewer.send(worktreeSession.commandType, paneId: "")))
                 let browse = await viewer.sendCommand(BrowseFiles(.list(path: nil, offset: 0, includeHidden: false)), paneId: "%7")
                 if case .success = browse {
@@ -515,19 +515,19 @@ struct TerminalPasteTransportTests {
                     Issue.record("Inherited Fork rejected after capability offer: \(error)")
                 }
                 #expect(commands.last == inheritedFork.commandType)
-                #expect(await viewer.send(PrepareSessionWorktree(path: "/Host").commandType, paneId: ""))
-                #expect(commands.last == PrepareSessionWorktree(path: "/Host").commandType)
+                #expect(await viewer.send(PrepareRoomWorktree(path: "/Host").commandType, paneId: ""))
+                #expect(commands.last == PrepareRoomWorktree(path: "/Host").commandType)
                 #expect(await viewer.send(worktreeSession.commandType, paneId: ""))
                 #expect(commands.last == worktreeSession.commandType)
                 let modernBrowse = await viewer.sendCommand(BrowseFiles(.info(path: "/Host/file")), paneId: "%7")
                 if case let .failure(error) = modernBrowse {
                     Issue.record("Modern file browsing rejected: \(error)")
                 }
-                let modernCreate = await viewer.sendCommand(CreateSessionDirectory(parentDirectory: "/Host", name: "child"), paneId: "")
+                let modernCreate = await viewer.sendCommand(CreateRoomDirectory(parentDirectory: "/Host", name: "child"), paneId: "")
                 if case let .failure(error) = modernCreate {
                     Issue.record("Modern directory creation rejected: \(error)")
                 }
-                #expect(commands.last == CreateSessionDirectory(parentDirectory: "/Host", name: "child").commandType)
+                #expect(commands.last == CreateRoomDirectory(parentDirectory: "/Host", name: "child").commandType)
                 let modern = await viewer.sendCommand(PasteTerminalText(text: "one\ntwo"), paneId: "%7")
                 if case let .failure(error) = modern {
                     Issue.record("Modern paste rejected: \(error)")

@@ -38,7 +38,7 @@ struct WorkspaceRecoveryCloseRequest: Sendable {
     }
 
     static let rejection = "ctrlx-workspace-close-target-changed"
-    static let scopeChanged = WorkspaceRecoveryError("The session changed while waiting to close. Review its tabs and confirm again.")
+    static let scopeChanged = WorkspaceRecoveryError("The room changed while waiting to close. Review its tabs and confirm again.")
     static let terminalTabContextFormat = "\u{1f}#{session_id}\u{1f}#{window_id}\u{1f}#{\(WorkspaceTmuxRecovery.sessionKey)}"
     let kind: Kind
     let serverID: String
@@ -88,7 +88,7 @@ struct WorkspaceRecoveryCloseRequest: Sendable {
         }
     }
 
-    func arguments(keepingResourceSession: Bool = false) -> [String] {
+    func arguments(keepingResourceRoom: Bool = false) -> [String] {
         var target = runtimeID
         var condition = "#{==:#{pid}:#{start_time},\(serverID)}"
         if let identity {
@@ -106,7 +106,7 @@ struct WorkspaceRecoveryCloseRequest: Sendable {
                 scope = onlyTargetWindow
             } else {
                 // kill-window removes every link to the target, even in other sessions.
-                let endsSession = keepingResourceSession ? "#{&&:\(onlyTargetWindow),#{!=:#{session_id},\(terminalTab.sessionRuntimeID)}}" : onlyTargetWindow
+                let endsSession = keepingResourceRoom ? "#{&&:\(onlyTargetWindow),#{!=:#{session_id},\(terminalTab.sessionRuntimeID)}}" : onlyTargetWindow
                 scope = "#{==:#{S:#{?\(endsSession),1,}},}"
             }
             condition = "#{&&:\(condition),#{&&:\(sameTab),\(scope)}}"

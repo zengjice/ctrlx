@@ -61,15 +61,15 @@ appropriate. Check `system.capabilities` on the installed host for availability.
 | `system.ping` / `ping` | `{}` | `{pong: true}` |
 | `system.capabilities` / `capabilities` | `{}` | `{methods: [string]}` |
 | `system.identify` / `identify` | `{pane_id?: string}` | `{session, window, pane}` as above |
-| `session.list` / `list-sessions` | `{}` | `{sessions: [session]}` |
-| `session.current` / `current-session` | `{}` | First attached session; not necessarily the caller's or the UI selection |
+| `session.list` / `list-rooms` | `{}` | `{sessions: [session]}` |
+| `session.current` / `current-room` | `{}` | First attached session; not necessarily the caller's or the UI selection |
 | `window.list` / `list-windows` | `{session_id?: string, pane_id?: string}` | `{windows: [window]}` |
 | `pane.list` / `list-panes` | `{window_id?: string, pane_id?: string}` | `{panes: [pane]}` |
 | `pane.capture` / `capture-pane` | `{pane_id?: string, scrollback?: bool}` | `{content: string}` |
 
 For `window.list`/`window.create`, `session_id` wins over `pane_id`; for
 `pane.list`, `window_id` wins over `pane_id`. The CLI falls back to the caller's
-pane for these commands. `identify` sends `$TMUX_PANE`; `current-session` sends
+pane for these commands. `identify` sends `$TMUX_PANE`; `current-room` sends
 no context. `capture-pane` is plain text by default, an envelope with `--json`.
 `wait-ready` polls `system.ping` (default timeout 30s, interval 0.2s); it exits
 nonzero on timeout rather than sleeping indefinitely.
@@ -78,9 +78,9 @@ nonzero on timeout rather than sleeping indefinitely.
 
 | Method / CLI | Params | Result |
 |---|---|---|
-| `session.create` / `new-session` | `{name?: string, path?: string, title?: string, color?: string, if_missing?: bool}` | Session object plus `created: bool` |
-| `session.select` / `select-session` | `{session_id: string}` | Ack |
-| `session.close` / `close-session` | `{session_id: string}` | Ack |
+| `session.create` / `new-room` | `{name?: string, path?: string, title?: string, color?: string, if_missing?: bool}` | Session object plus `created: bool` |
+| `session.select` / `select-room` | `{session_id: string}` | Ack |
+| `session.close` / `close-room` | `{session_id: string}` | Ack |
 | `window.create` / `new-window` | `{session_id?: string, pane_id?: string, path?: string, name?: string}` | Window object |
 | `window.select` / `select-window` | `{window_id: string}` | Ack |
 | `window.set_name` / `rename-window` | `{window_id: string, name: string}` | Ack |
@@ -101,12 +101,12 @@ right); `shell` starts that process instead of the default shell.
 | `session.set_title` / `set-title` | `{title?: string, session_id?: string, pane_id?: string}` | Ack |
 | `session.set_color` / `set-color` | `{color?: string, session_id?: string, pane_id?: string}` | Ack |
 | `session.set_emoji` / `set-emoji` | `{emoji?: string, session_id?: string, pane_id?: string}` | Ack |
-| `session.set_state` / `session-state` | `{state: string, session_id?: string, pane_id?: string}` | `{applied_to: int}` |
+| `session.set_state` / `room-state` | `{state: string, session_id?: string, pane_id?: string}` | `{applied_to: int}` |
 | `pane.set_progress` / `set-progress` | `{value: string, pane_id?: string}` | Ack |
 | `notification.create` / `notify` | `{title: string, body: string, pane_id?: string, push?: bool}` | Ack |
 
 Title/color/emoji always affect a whole session. The API can resolve `pane_id`
-to its session, but the label CLI verbs accept only `--session` as an explicit
+to its session, but the label CLI verbs accept only `--room` as an explicit
 target, otherwise using `$TMUX_PANE`. Emoji names/keywords are resolved in the
 CLI; the socket receives the glyph. See [workflows](workflows.md) for accepted
 values, clearing labels, progress overrides and local versus iOS notifications.
