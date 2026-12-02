@@ -23,6 +23,7 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
     /// Available before recovery UUIDs have been assigned to the pane.
     public let tmuxServerID: String?
     let tmuxSessionID: String?
+    public let orbieHostID: UUID?
     /// The pane index within the window
     public let paneIndex: Int
     /// The command currently running in the pane
@@ -87,7 +88,8 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         customEmoji: String? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
         tmuxServerID: String? = nil,
-        tmuxSessionID: String? = nil
+        tmuxSessionID: String? = nil,
+        orbieHostID: UUID? = nil
     ) {
         self.paneId = paneId
         self.target = target
@@ -97,6 +99,7 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         self.workspaceIdentity = workspaceIdentity
         self.tmuxServerID = tmuxServerID ?? workspaceIdentity?.serverID
         self.tmuxSessionID = tmuxSessionID
+        self.orbieHostID = orbieHostID
         self.paneIndex = paneIndex
         self.command = command
         self.currentPath = currentPath
@@ -134,7 +137,7 @@ public extension PaneInfo {
     /// id, session, window, pane, command, path, width, height, active,
     /// title, layout, windowName, windowActive, customColor, customEmoji,
     /// customDescription, tmuxWindowId, tmuxServerID, persistent session/window/pane UUIDs,
-    /// tmuxSessionID. Trailing fields are optional for legacy records.
+    /// tmuxSessionID, Orbie Host UUID. Trailing fields are optional for legacy records.
     init?(fromTmuxOutput line: String) {
         let components = line.split(separator: Self.fieldSeparator, omittingEmptySubsequences: false).map(String.init)
         guard components.count >= 9 else { return nil }
@@ -191,6 +194,7 @@ public extension PaneInfo {
         self.target = "\(sessionName):\(windowIndex).\(paneIndex)"
         self.tmuxServerID = components.count > 17 && !components[17].isEmpty ? components[17] : nil
         self.tmuxSessionID = components.count > 21 && !components[21].isEmpty ? components[21] : nil
+        self.orbieHostID = components.count > 22 ? UUID(uuidString: components[22]) : nil
         if
             components.count >= 21, !components[17].isEmpty,
             let session = UUID(uuidString: components[18]),
@@ -223,7 +227,8 @@ public extension PaneInfo {
             customDescription: customDescription,
             customColor: customColor,
             customEmoji: customEmoji,
-            workspaceIdentity: workspaceIdentity
+            workspaceIdentity: workspaceIdentity,
+            orbieHostID: orbieHostID
         )
     }
 
@@ -254,6 +259,7 @@ public extension PaneInfo {
             || state.customColor != customColor
             || state.customEmoji != customEmoji
             || state.workspaceIdentity != workspaceIdentity
+            || state.orbieHostID != orbieHostID
         else { return false }
 
         state.target = target
@@ -273,6 +279,7 @@ public extension PaneInfo {
         state.customColor = customColor
         state.customEmoji = customEmoji
         state.workspaceIdentity = workspaceIdentity
+        state.orbieHostID = orbieHostID
         return true
     }
 }

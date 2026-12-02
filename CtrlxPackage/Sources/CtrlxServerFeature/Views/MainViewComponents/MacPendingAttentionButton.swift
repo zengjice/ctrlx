@@ -1,0 +1,93 @@
+import CtrlxCommon
+import CtrlxNetworking
+import SwiftUI
+
+@MainActor
+struct MacPendingAttentionButton: View {
+    @Environment(AppSettings.self) private var settings
+    @Environment(AppCoordinator.self) private var coordinator
+    @Environment(MirrorWindowManager.self) private var windowManager
+    @Environment(\.openWindow) private var openWindow
+    @State private var showingList = false
+
+    private var items: [PendingAttentionItem] {
+        let local = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: Array(windowManager.presentedPaneStates.values)) {
+            coordinator.agentID(forPane: $0.paneId)
+        }
+        let remote = coordinator.remoteRoomStore.map {
+            PendingAttentionItem.items(hosts: settings.pairedHosts, paneStates: $0.paneStates, catalogs: $0.workspaceCatalogsByHost)
+        } ?? []
+        return local + remote
+    }
+
+    private var connectedHosts: Set<String> {
+        Set(["local"] + (coordinator.viewerConnectionManager?.activeConnections.filter(\.isHostConnected).map(\.id) ?? []))
+    }
+
+    var body: some View {
+        let items = items
+        PendingAttentionButton(count: items.count, hasQuestions: items.contains { $0.status == .reply }) {
+            if let item = PendingAttentionItem.directTarget(in: items, connectedHostIDs: connectedHosts) {
+                open(item)
+            } else {
+                showingList = true
+            }
+        }
+        .help("Needs Attention")
+        .popover(isPresented: $showingList) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Needs Attention").font(.headline).padding()
+                Divider()
+                if items.isEmpty {
+                    ContentUnavailableView { Label("Nothing needs attention", symbol: .bellFill) }
+                } else {
+                    List {
+                        section("Waiting for You", items: items.filter { $0.status != .completed })
+                        section("Completed", items: items.filter { $0.status == .completed })
+                    }
+                    .listStyle(.inset)
+                }
+            }
+            .frame(width: 380, height: 400)
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ title: String, items: [PendingAttentionItem]) -> some View {
+        if !items.isEmpty {
+            Section(title) {
+                ForEach(items) { item in
+                    Button { open(item) } label: {
+                        HStack {
+                            if item.status == .reply {
+                                Symbols.questionmarkCircle.image.foregroundStyle(.orange)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.tabName).font(.headline).lineLimit(2)
+                                Text("\(item.hostName) · \(item.sessionName)")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                                Text(item.agentID == nil && item.workflow == nil ? "Tab location unavailable" : item.status.rawValue)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Symbols.chevronRight.image.foregroundStyle(.tertiary)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled((item.agentID == nil && item.workflow == nil) || !connectedHosts.contains(item.id.pairId))
+                }
+            }
+        }
+    }
+
+    private func open(_ item: PendingAttentionItem) {
+        showingList = false
+        if let workflow = item.workflow {
+            coordinator.workflowNavigation.open(workflow, route: item.id.pairId)
+            openWindow(id: "workflows")
+        } else {
+            coordinator.openAgentNotification(item.agentID, pairID: item.id.pairId == "local" ? nil : item.id.pairId)
+        }
+    }
+}

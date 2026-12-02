@@ -440,7 +440,7 @@ extension EnvSerializedSuites {
             let release = AsyncStream<Void>.makeStream()
             defer { release.continuation.finish() }
             let sends = TextCollector()
-            let queue = APNsSendQueue { payload, _ in
+            let queue = APNsSendQueue { payload, _, _ in
                 sends.append("start:\(payload.badge ?? -1)")
                 if payload.badge == 1 {
                     for await _ in release.stream {

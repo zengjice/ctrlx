@@ -1976,7 +1976,8 @@
                 state: state,
                 tmuxPane: tmuxPane,
                 projectPath: projectPath,
-                permissionMode: permissionMode
+                permissionMode: permissionMode,
+                completionTurn: AgentEventContext.current?.completionTurn
             )
             if let paneID = tmuxPane, let names = pluginRegistry?.processNamesByPlugin {
                 // Identity persistence must not hold up live status or notification delivery.
@@ -2007,7 +2008,8 @@
                 await connectedViewerManager?.sendAgentSessionStatusToAll(
                     sessionId: paneId,
                     pluginId: pluginID,
-                    state: state
+                    state: state,
+                    completionTurn: windowManager.paneStates[paneId]?.agentSession?.completionTurn
                 )
             }
             await windowManager.reconcileResolvedQuestions(forPane: tmuxPane)
@@ -3969,9 +3971,9 @@
                 }
 
                 // Handle mark session as handled
-                if case .markHandled = command.command {
+                if case let .markHandled(completion) = command.command {
                     let wasNeeding = winManager.paneStates[command.paneId]?.agentSession?.needsAttention == true
-                    guard winManager.markRoomHandled(paneId: command.paneId, expectedWorkspacePane: command.expectedWorkspacePane) else {
+                    guard winManager.markRoomHandled(paneId: command.paneId, expectedWorkspacePane: command.expectedWorkspacePane, completion: completion) else {
                         return .failure(for: command.id, error: "The terminal changed. Select the restored terminal and try again.")
                     }
                     if wasNeeding {
@@ -4316,6 +4318,7 @@
                     supportsWorkspaceInputIdentity: recoveryHostID != nil,
                     supportsTerminalStreamIdentity: true,
                     supportsGuardedTerminalTabClose: true,
+                    supportsConditionalMarkHandled: true,
                     supportsCtrlXAppUpdate: await self?.ctrlXAppUpdateService.isConfigured == true,
                     supportsCtrlXAppUpdateCheck: await self?.ctrlXAppUpdateService.isConfigured == true,
                     ctrlXAppUpdate: await self?.ctrlXAppUpdateService.state,

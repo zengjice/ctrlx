@@ -176,6 +176,7 @@ extension RoomSortData {
                 sidebarTerminalFields: sidebarTerminalFields
             )
         }
-        return RemoteRoomOrder.applying(preferredSessionNames, to: automaticOrder, sessionName: \.sessionName)
+        let ordered = RemoteRoomOrder.applying(preferredSessionNames, to: automaticOrder, sessionName: \.sessionName)
+        return ordered.filter { !$0.isOrbie } + ordered.filter(\.isOrbie)
     }
 }

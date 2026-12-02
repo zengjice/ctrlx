@@ -565,11 +565,19 @@ final public class ViewerRelayClient {
         inputBinding: ViewerWorkspaceInputBinding? = nil,
         expectedHostConnectionEpoch: UUID? = nil
     ) async -> Result<C.Response, Error> {
-        guard state.isConnected, matchesHostConnection(expectedHostConnectionEpoch) else {
+        let expectedEpoch: UUID?
+        if case let .markHandled(spec) = command.commandType, spec.isConditional {
+            expectedEpoch = expectedHostConnectionEpoch ?? hostConnectionEpoch
+        } else {
+            expectedEpoch = expectedHostConnectionEpoch
+        }
+        guard state.isConnected, matchesHostConnection(expectedEpoch) else {
             return .failure(ViewerRelayClientError.notConnected)
         }
 
         switch command.commandType {
+        case let .markHandled(spec) where spec.isConditional && !workspaceInputState.supportsConditionalMarkHandled:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
         case .resourceTab where !hostSupportsIndependentResources:
@@ -741,7 +749,7 @@ final public class ViewerRelayClient {
         // Fire-and-forget: just write to the WebSocket and return a synthetic success.
         // The command type declares it doesn't need a response, so no handler or timeout.
         guard command.commandType.requiresResponse else {
-            guard await sendEncrypted(.command(commandMessage), expectedHostConnectionEpoch: expectedHostConnectionEpoch) else {
+            guard await sendEncrypted(.command(commandMessage), expectedHostConnectionEpoch: expectedEpoch) else {
                 return .failure(
                     ViewerRelayClientError.commandFailed("Unable to send relay message")
                 )
@@ -790,7 +798,7 @@ final public class ViewerRelayClient {
                             .command(commandMessage),
                             using: task,
                             generation: generation,
-                            expectedHostConnectionEpoch: expectedHostConnectionEpoch,
+                            expectedHostConnectionEpoch: expectedEpoch,
                             legacyRenameBinding: legacyRenameBinding
                         ) else {
                         self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
@@ -1690,6 +1698,11 @@ final public class ViewerRelayClient {
             guard
                 connectionGeneration.isCurrent(generation), webSocketTask === task,
                 matchesHostConnection(expectedHostConnectionEpoch) else {
+                return false
+            }
+            if
+                case let .command(command) = message, case let .markHandled(spec) = command.command,
+                spec.isConditional, !workspaceInputState.supportsConditionalMarkHandled {
                 return false
             }
             if

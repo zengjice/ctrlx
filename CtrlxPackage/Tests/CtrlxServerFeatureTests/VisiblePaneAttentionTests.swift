@@ -38,6 +38,28 @@
             )
         }
 
+        @Test("A delayed chat read cannot consume a second completion in the same second", arguments: [nil, "Finished"] as [String?])
+        func sameSecondChatReads(summary: String?) {
+            let manager = makeWindowManager()
+            let identity = WorkspacePaneIdentity(serverID: "10:100", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 101, processRuntimeID: "runtime", workspacePane: identity, paneID: "%7", conversationID: "conversation", displayName: "Orbie", workingDirectory: "/tmp", capabilities: nil, readiness: .ready)
+            manager.setPaneStatesForPreview([PaneState(paneId: "%7", agentSession: .init(paneId: "%7", pluginID: "codex", processRuntimeID: "runtime"), workspaceIdentity: identity)])
+            let first = PluginWorkflowTurn(nativeTurnID: "first", transcriptPath: "/tmp/conversation.jsonl")
+            let second = PluginWorkflowTurn(nativeTurnID: "second", transcriptPath: first.transcriptPath)
+            manager.applyState(pluginID: "codex", sessionID: instance.conversationID, state: .doneWorking(summary: summary), tmuxPane: "%7", projectPath: nil, receivedAt: Date(timeIntervalSince1970: 100.1), completionTurn: first)
+            let firstActivity = manager.lastActivity(for: "%7")
+            let staleRead = MarkHandled(expectedInstance: instance, expectedCompletion: first)
+            manager.applyState(pluginID: "codex", sessionID: instance.conversationID, state: .working, tmuxPane: "%7", projectPath: nil, receivedAt: Date(timeIntervalSince1970: 100.5))
+            #expect(manager.paneStates["%7"]?.agentSession?.completionTurn == nil)
+            manager.applyState(pluginID: "codex", sessionID: instance.conversationID, state: .doneWorking(summary: summary), tmuxPane: "%7", projectPath: nil, receivedAt: Date(timeIntervalSince1970: 100.9), completionTurn: second)
+            #expect(manager.lastActivity(for: "%7") == firstActivity)
+            #expect(!manager.markRoomHandled(paneId: "%7", completion: staleRead))
+            #expect(manager.paneStates["%7"]?.agentSession?.state == .doneWorking(summary: summary))
+            #expect(manager.markRoomHandled(paneId: "%7", completion: .init(expectedInstance: instance, expectedCompletion: second)))
+            #expect(manager.paneStates["%7"]?.agentSession?.state == .idle)
+            #expect(!manager.markRoomHandled(paneId: "%7", completion: staleRead))
+        }
+
         @Test("Delayed attention and Yolo actions cannot mutate a replacement pane", arguments: [false, true])
         func replacementPaneActions(restarted: Bool) {
             let manager = makeWindowManager()

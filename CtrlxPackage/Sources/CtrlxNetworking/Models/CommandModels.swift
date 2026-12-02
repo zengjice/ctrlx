@@ -884,7 +884,30 @@ public struct SetYoloMode: CommandSpec, Equatable {
 public struct MarkHandled: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
 
-    public init() { }
+    public let expectedInstance: AgentWorkflowInstance?
+    public let expectedCompletion: PluginWorkflowTurn?
+
+    public init(expectedInstance: AgentWorkflowInstance? = nil, expectedCompletion: PluginWorkflowTurn? = nil) {
+        self.expectedInstance = expectedInstance
+        self.expectedCompletion = expectedCompletion
+    }
+
+    public var isConditional: Bool {
+        expectedInstance != nil || expectedCompletion != nil
+    }
+
+    public func matches(_ pane: PaneState) -> Bool {
+        guard isConditional else { return true }
+        guard
+            let expectedInstance, let expectedCompletion,
+            !expectedCompletion.nativeTurnID.isEmpty, !expectedCompletion.transcriptPath.isEmpty,
+            case .doneWorking = pane.agentSession?.state else { return false }
+        return pane.workspaceIdentity?.isSamePane(as: expectedInstance.workspacePane) == true
+            && pane.agentSession?.pluginID == expectedInstance.pluginID
+            && !expectedInstance.conversationID.isEmpty && pane.claudeSessionID == expectedInstance.conversationID
+            && (pane.agentSession?.processRuntimeID == nil || pane.agentSession?.processRuntimeID == expectedInstance.processRuntimeID)
+            && pane.agentSession?.completionTurn == expectedCompletion
+    }
 
     public var commandType: CommandType {
         .markHandled(self)

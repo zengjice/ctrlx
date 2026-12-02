@@ -38,6 +38,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsWorkspaceInputIdentity: Bool?
     public let supportsTerminalStreamIdentity: Bool?
     public let supportsGuardedTerminalTabClose: Bool?
+    public let supportsConditionalMarkHandled: Bool?
     /// Unified per-pane state keyed by pane ID
     public let paneStates: [String: PaneState]
     /// Discovered agent projects on the host (each tagged by `pluginID`).
@@ -149,6 +150,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsWorkspaceInputIdentity
         case supportsTerminalStreamIdentity
         case supportsGuardedTerminalTabClose
+        case supportsConditionalMarkHandled
         case paneStates
         case agentProjects
         case homeDirectory
@@ -259,6 +261,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsWorkspaceInputIdentity: Bool? = nil,
         supportsTerminalStreamIdentity: Bool? = nil,
         supportsGuardedTerminalTabClose: Bool? = nil,
+        supportsConditionalMarkHandled: Bool? = nil,
         supportsCtrlXAppUpdate: Bool? = nil,
         supportsCtrlXAppUpdateCheck: Bool? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
@@ -274,6 +277,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsWorkspaceInputIdentity = supportsWorkspaceInputIdentity
         self.supportsTerminalStreamIdentity = supportsTerminalStreamIdentity
         self.supportsGuardedTerminalTabClose = supportsGuardedTerminalTabClose
+        self.supportsConditionalMarkHandled = supportsConditionalMarkHandled
         self.paneStates = paneStates
         self.agentProjects = agentProjects
         self.homeDirectory = homeDirectory
@@ -389,6 +393,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsWorkspaceInputIdentity: supportsWorkspaceInputIdentity,
             supportsTerminalStreamIdentity: supportsTerminalStreamIdentity,
             supportsGuardedTerminalTabClose: supportsGuardedTerminalTabClose,
+            supportsConditionalMarkHandled: supportsConditionalMarkHandled,
             supportsCtrlXAppUpdate: supportsCtrlXAppUpdate,
             supportsCtrlXAppUpdateCheck: supportsCtrlXAppUpdateCheck,
             ctrlXAppUpdate: ctrlXAppUpdate,
@@ -454,6 +459,8 @@ public struct PaneState: Codable, Sendable, Identifiable {
     public var tmuxWindowId: String?
     public var workspaceIdentity: WorkspacePaneIdentity?
     public var workspaceRecovery: WorkspacePaneRecovery?
+    /// Session-scoped Orbie ownership, independent of its display name.
+    public var orbieHostID: UUID?
 
     /// The pane index within the window
     public var paneIndex: Int
@@ -654,7 +661,8 @@ public struct PaneState: Codable, Sendable, Identifiable {
         telemetry: SessionTelemetry? = nil,
         recap: SessionRecap? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
-        workspaceRecovery: WorkspacePaneRecovery? = nil
+        workspaceRecovery: WorkspacePaneRecovery? = nil,
+        orbieHostID: UUID? = nil
     ) {
         self.paneId = paneId
         self.target = target
@@ -663,6 +671,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.tmuxWindowId = tmuxWindowId
         self.workspaceIdentity = workspaceIdentity
         self.workspaceRecovery = workspaceRecovery
+        self.orbieHostID = orbieHostID
         self.paneIndex = paneIndex
         self.command = command
         self.currentPath = currentPath

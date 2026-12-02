@@ -43,7 +43,17 @@ extension AppCoordinator {
         case let .open(kind, location):
             switch kind {
             case .files:
-                return try .init(file: hostFileTabs.open(session: session, directory: location))
+                let file = try hostFileTabs.open(session: session, directory: location)
+                do {
+                    try sessionTabLayouts.placeNewHumanFile(
+                        file.id, sessionID: session.id, catalog: roomTabCatalogs[session.id] ?? [],
+                        humanFiles: Set(hostFileTabs.tabs.filter { $0.resourceSessionID == session.id && $0.group == .human && $0.sourcePaneID == nil }.map { .file($0.id) })
+                    )
+                } catch {
+                    hostFileTabs.close(file.id)
+                    throw error
+                }
+                return .init(file: file)
             case .browser:
                 let url: URL?
                 if let location {

@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxNetworking
 import Dependencies
 import DependenciesTestSupport
@@ -31,6 +32,73 @@ import Vapor
 )
 @MainActor
 struct ViewerRelayClientLivenessTests {
+    @Test("Conditional chat reads never downgrade to legacy acknowledgements")
+    func conditionalReadsRequireHostCapability() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let hostKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(pairedDevice: .init(id: "read-pair", hostName: "Host", username: "test", partnerPublicKey: hostKey.base64EncodedString(), partnerPublicKeyId: "host-key"), e2eeService: e2ee)
+        let client = connection.relayClient
+        try await connection.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), deviceId: "viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId)
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        let instance = AgentReplyReadTests.instance()
+        var pane = AgentReplyReadTests.pane(instance)
+        pane.tmuxWindowId = "@1"
+        let store = RoomStore()
+        let command = MarkHandled(expectedInstance: instance, expectedCompletion: pane.agentSession?.completionTurn)
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
+        try await upgrades.send(hello)
+        for support in [nil, false, true, nil] as [Bool?] {
+            let state = SessionStateMessage(pairId: connection.id, paneStates: [pane.paneId: pane], workspaceIdentity: .init(hostID: instance.hostID, serverID: instance.workspacePane.serverID), supportsWorkspaceInputIdentity: true, supportsConditionalMarkHandled: support)
+            store.handleStateUpdate(state)
+            try await upgrades.send(.sessionState(state))
+            try #require(await waitUntil {
+                client.isHostConnected && client.workspaceInputState.supportsConditionalMarkHandled == (support == true)
+                    && client.workspaceInputState.binding(paneID: pane.paneId) != .unavailable
+            })
+            #expect((store.chatReplyReadBinding(instance: instance, connection: connection) != nil) == (support == true))
+            store.acknowledgeChatReply(command, connection: connection)
+            #expect(store.session(for: pane.paneId, hostId: connection.id)?.state == (support == true ? .idle : pane.agentSession?.state))
+            let framesBeforeRead = upgrades.inboundFrames
+            let result = await client.sendCommand(command, paneId: pane.paneId, timeout: 0.2)
+            if support == true {
+                if case .failure(ViewerRelayClientError.timeout) = result { } else {
+                    Issue.record("A capable Host should receive the conditional read")
+                }
+                #expect(await waitUntil { upgrades.inboundFrames > framesBeforeRead })
+            } else if
+                case let .failure(error as ViewerRelayClientError) = result,
+                case let .commandFailed(message) = error {
+                #expect(message.contains("Update the Host Mac"))
+            } else {
+                Issue.record("A conditional read reached a Host without capability support")
+            }
+        }
+        let beforeLegacyRead = upgrades.inboundFrames
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(MarkHandled(), paneId: pane.paneId, timeout: 0.2) { } else {
+            Issue.record("The Agent terminal legacy read should still reach an older Host")
+        }
+        #expect(await waitUntil { upgrades.inboundFrames > beforeLegacyRead })
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsConditionalMarkHandled: true)))
+        try #require(await waitUntil { client.workspaceInputState.supportsConditionalMarkHandled })
+        let epoch = client.hostConnectionEpoch
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.workspaceInputState.supportsConditionalMarkHandled)
+        try await upgrades.send(hello)
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [pane.paneId: pane])))
+        try #require(await waitUntil { client.isHostConnected })
+        #expect(client.hostConnectionEpoch != epoch)
+        #expect(store.chatReplyReadBinding(instance: instance, connection: connection) == nil)
+        #expect(!client.workspaceInputState.supportsConditionalMarkHandled)
+        if case .failure = await client.sendCommand(command, paneId: pane.paneId, expectedHostConnectionEpoch: epoch) { } else {
+            Issue.record("A pre-reconnect read must not reach the replacement Host")
+        }
+    }
+
     @Test("A half-open (mute) socket is detected and the client reconnects")
     func muteSocketTriggersReconnect() async throws {
         let upgrades = UpgradeCounter()

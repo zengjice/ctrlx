@@ -134,8 +134,8 @@ public func configure(_ app: Application, env: [String: String]? = nil) async th
     let relayService = RelayService(
         pairingService: pairingService,
         connectionHub: connectionHub,
-        pushQueue: APNsSendQueue { payload, pairId in
-            await apnsService.sendEncryptedNotification(payload: payload, pairId: pairId)
+        pushQueue: APNsSendQueue { payload, pairId, deviceToken in
+            await apnsService.sendEncryptedNotification(payload: payload, pairId: pairId, deviceToken: deviceToken)
         },
         metricsService: metricsService
     )

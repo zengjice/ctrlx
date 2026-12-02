@@ -13,6 +13,10 @@ public struct RemoteRoom: Identifiable, Sendable {
     public let windows: [TmuxWindow]
     public var resourceRoom: ResourceRoom? = nil
 
+    public var isOrbie: Bool {
+        resourceRoom?.orbieHostID != nil || windows.contains { $0.panes.contains { $0.orbieHostID != nil } }
+    }
+
     public var id: String {
         sessionName
     }

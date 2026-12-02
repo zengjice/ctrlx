@@ -7,6 +7,32 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.11 — Global attention and Agent read synchronization
+
+- Add a shared Needs Attention model and a unified Mac status button for local
+  and remote Agent and Workflow attention. Show the Host, session and tab
+  involved, open a single target directly and fall back to a grouped list.
+- Keep Host-owned Orbie and Orbiter sessions below normal sessions across Mac
+  and iOS, including renamed sessions and sessions retaining only resource tabs.
+  Mark the latest verified reply as read when its foreground chat is viewed,
+  while preserving pending approvals and questions, history and background
+  reads, and compatibility with older Hosts.
+- Fix Workflow editor participant controls so adding or rebinding an existing
+  Agent stays scoped to the selected step. Improve tab selection, progress and
+  close alignment, and expose ungrouping as a direct tab-group action.
+- Add persistent per-account Relay bandwidth limits, defaulting new and existing
+  accounts to a shared 2.5 Mbps without changing credentials, pairing or usage.
+  Decouple cancellable bandwidth admission from APNs network timeouts while
+  retaining bounded ordered delivery per device.
+- Validation: 45 focused tests across 8 suites passed serially, covering Orbie
+  placement and ordering, verified reply acknowledgements, attention and tab
+  controls, Workflow editor behavior, Relay bandwidth migration and limiting,
+  APNs queues and Viewer reconnect routing. CtrlX brand and technical boundary
+  checks, SwiftFormat lint for all 75 changed Swift files, and Git diff checks
+  passed.
+- This release builds and publishes macOS only. No local Mac installation,
+  iPhone installation or Relay deployment is included.
+
 ## 3.1.10 — Native Agent integrations and unified Orbie
 
 - Add native pi, OpenCode and Google Antigravity support for Workflows, tracked

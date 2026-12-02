@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import CtrlxCommon
     import SwiftUI
     import Testing
     @testable import CtrlxFeature
@@ -7,7 +8,7 @@
     @MainActor
     @Suite(.serialized)
     struct IOSTabGroupHeaderTests {
-        @Test("The entire group row toggles expansion, with a separate actions menu", arguments: [false, true])
+        @Test("The entire group row toggles expansion, with a separate Ungroup button", arguments: [false, true])
         func wholeRowToggles(manual: Bool) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
@@ -50,8 +51,8 @@
                 let hit = try #require(hosting.accessibilityHitTest(point) as? NSObject)
                 #expect(isToggle(hit), "Expected the group toggle at \(point)")
             }
-            #expect((element("tab-group-actions", in: hosting) != nil) == manual)
-            if let menu = element("tab-group-actions", in: hosting) {
+            #expect((element("tab-group-ungroup", in: hosting) != nil) == manual)
+            if let menu = element("tab-group-ungroup", in: hosting) {
                 let menuFrame = try frame(menu)
                 #expect(menuFrame.minX >= toggleFrame.maxX - 1)
             }
@@ -64,6 +65,66 @@
             #expect(press(toggle, selector))
             #expect(!expanded)
             #expect(!ungrouped)
+            if let ungroup = element("tab-group-ungroup", in: hosting) {
+                let implementation = try #require(ungroup.method(for: selector))
+                let press = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)
+                #expect(press(ungroup, selector))
+                #expect(ungrouped)
+                #expect(!expanded)
+            }
+        }
+
+        @Test("Selection and group count align before separate 44-point close controls", arguments: [false, true])
+        func alignedSelectionAndClose(canClose: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var selected = false, closed = false, ungrouped = false
+            let view = VStack(spacing: 0) {
+                IOSTabGroupHeader(isExpanded: .constant(true), onUngroup: { ungrouped = true }) {
+                    HStack {
+                        Text("Group")
+                        Spacer()
+                        Text("3").frame(width: IOSTabRowMetrics.indicatorWidth)
+                    }
+                }
+                IOSTabSelectionRow(
+                    id: "tab-select",
+                    isSelected: true,
+                    canClose: canClose,
+                    select: { selected = true },
+                    close: { closed = true }
+                ) {
+                    Text("Agent")
+                }
+            }
+            let hosting = NSHostingView(rootView: view)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 400, height: 88), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            for _ in 0..<100 {
+                if element("tab-select-close", in: hosting) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            hosting.layoutSubtreeIfNeeded()
+            let group = try #require(element("tab-group-toggle", in: hosting))
+            let tab = try #require(element("tab-select", in: hosting))
+            let ungroup = try #require(element("tab-group-ungroup", in: hosting))
+            let close = try #require(element("tab-select-close", in: hosting))
+            let groupFrame = try frame(group), tabFrame = try frame(tab)
+            let ungroupFrame = try frame(ungroup), closeFrame = try frame(close)
+            #expect(abs(groupFrame.maxX - tabFrame.maxX) < 1)
+            #expect(abs(ungroupFrame.midX - closeFrame.midX) < 1)
+            #expect(closeFrame.width >= 44 && closeFrame.height >= 44)
+            let selector = NSSelectorFromString("accessibilityPerformPress")
+            let implementation = try #require(close.method(for: selector))
+            let press = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)
+            _ = press(close, selector)
+            #expect(closed == canClose)
+            #expect(!selected && !ungrouped)
         }
 
         private func attribute(_ name: String, from object: NSObject) -> Any? {

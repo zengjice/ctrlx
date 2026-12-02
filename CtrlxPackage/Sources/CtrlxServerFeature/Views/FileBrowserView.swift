@@ -407,7 +407,11 @@ final class RoomFileTabsState {
         tabOrder.contains(.git)
     }
 
-    func selectLeftGit() {
+    func selectLeftGit(placeAtFront: Bool = false) {
+        if placeAtFront {
+            tabOrder.removeAll { $0 == .git }
+            tabOrder.insert(.git, at: 0)
+        }
         guard !rightSide.contains(.git) else { return }
         if !isGitOpen {
             tabOrder.insert(.git, at: 0)
@@ -420,13 +424,13 @@ final class RoomFileTabsState {
     /// Apply the default position once on creation; later drag order is retained.
     func placeNewHumanFilesTab(_ id: UUID) {
         let payload = TabDragPayload.file(id)
-        tabOrder.removeAll { $0 == payload }
-        var index = tabOrder.first == .git ? 1 : 0
-        while index < tabOrder.count {
-            guard case let .file(id) = tabOrder[index], let file = directoryTabs[id], file.sourcePaneID == nil else { break }
-            index += 1
-        }
-        tabOrder.insert(payload, at: index)
+        let files = tabOrder.filter { tab in
+            guard case let .file(fileID) = tab, fileID != id, let file = directoryTabs[fileID] else { return false }
+            return file.sourcePaneID == nil && manualTabGroups[tab] == nil && sharedManualTabGroups[tab] == nil
+        } + [payload]
+        let members = Set(files)
+        tabOrder.removeAll { members.contains($0) }
+        tabOrder.insert(contentsOf: files, at: tabOrder.first == .git ? 1 : 0)
     }
 
     func closeGit() {

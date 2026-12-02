@@ -12,11 +12,12 @@ struct IOSTabGroupHeader<Content: View>: View {
         HStack(spacing: 0) {
             Button { isExpanded.toggle() } label: {
                 HStack {
-                    content()
                     (isExpanded ? Symbols.chevronDown : .chevronRight).image
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
+                    content()
                 }
+                .padding(.trailing, onUngroup == nil ? IOSTabRowMetrics.actionWidth : 0)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(.rect)
             }
@@ -25,16 +26,16 @@ struct IOSTabGroupHeader<Content: View>: View {
             .accessibilityIdentifier("tab-group-toggle")
 
             if let onUngroup {
-                Menu {
-                    Button("Ungroup Tabs", action: onUngroup)
-                        .disabled(!canUngroup)
-                } label: {
-                    Label("Tab Group Actions", symbol: .ellipsisCircle)
+                Button(action: onUngroup) {
+                    Label("Ungroup Tabs", symbol: .xmark)
                         .labelStyle(.iconOnly)
-                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(width: IOSTabRowMetrics.actionWidth, height: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityIdentifier("tab-group-actions")
+                .foregroundStyle(.secondary)
+                .disabled(!canUngroup)
+                .accessibilityIdentifier("tab-group-ungroup")
             }
         }
         .frame(minHeight: 44)

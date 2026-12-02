@@ -5,11 +5,13 @@ public struct ResourceRoom: Codable, Sendable, Hashable, Identifiable {
     public let id: UUID
     public var name: String
     public var directory: String
+    public var orbieHostID: UUID?
 
-    public init(id: UUID, name: String, directory: String) {
+    public init(id: UUID, name: String, directory: String, orbieHostID: UUID? = nil) {
         self.id = id
         self.name = name
         self.directory = directory
+        self.orbieHostID = orbieHostID
     }
 }
 

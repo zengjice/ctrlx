@@ -4,6 +4,20 @@ import Testing
 @testable import CtrlxCommon
 
 struct ViewerWorkspaceInputTests {
+    @Test("Conditional reads require explicit support and lose it on downgrade or disconnect", arguments: [nil, false, true] as [Bool?])
+    func conditionalReadCapability(support: Bool?) throws {
+        var input = ViewerWorkspaceInputState()
+        #expect(!input.supportsConditionalMarkHandled)
+        let state = SessionStateMessage(pairId: "", paneStates: [:], supportsConditionalMarkHandled: support).withPairId("pair")
+        try input.update(JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)))
+        #expect(input.supportsConditionalMarkHandled == (support == true))
+        input.invalidate()
+        #expect(!input.supportsConditionalMarkHandled)
+        input.update(.init(pairId: "pair", paneStates: [:], supportsConditionalMarkHandled: true))
+        input.update(.init(pairId: "pair", paneStates: [:]))
+        #expect(!input.supportsConditionalMarkHandled)
+    }
+
     @Test("Guarded terminal tab closure requires the connected Host to advertise support")
     func guardedTerminalTabCloseCapability() throws {
         var input = ViewerWorkspaceInputState()

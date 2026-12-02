@@ -45,9 +45,28 @@ Terminal content right-click exposes Agent actions, workflow, copying terminal
 text and tab actions, following the iOS More menu. Creation choices live in the
 toolbar and tab strip's **+** picker. Individual tab titles have no context menu;
 double-click rename, split buttons and dragging into another window remain.
-Newly opened Git starts at position 0. Human Files tabs follow Git, in opening
-order; opening one does not change the placement of Agent-owned Files groups.
+Opening Git from **+** places it at position 0, including an already open Git
+tab. Selecting its existing tab title preserves a later user drag. New human
+Files tabs form a block after Git, with a newly opened tab after the existing
+ones. This also repairs old layouts with human Files scattered after terminals,
+while preserving the Files' relative order and explicit groups. Their shared
+order is saved on the Host before the open response, so a shared layout cannot
+move them back to the end.
+Opening one does not change the placement of Agent-owned Files groups.
 Subsequent user dragging and saved ordering remain available.
+
+The main Mac toolbar's **Needs Attention** button sits after account quotas and
+combines this Mac with paired Hosts. It shares iOS's pending-item filtering:
+questions use a question mark, other attention uses a bell, and the badge counts
+pending entries. One connected, resolvable item opens directly; otherwise a list
+separates **Waiting for You** from unread **Completed** items. Workflow issues
+open their run; Agent entries use the existing identity-checked navigation.
+
+In the iOS swipe-up Tabs list, selected checkmarks align with group counts. A
+manual group's trailing **×** ungroups it, while a tab's **×** closes that tab
+through the existing close/confirmation flow. Automatic Agent resource groups
+retain their source ownership and have no Ungroup action. Selection/expansion
+and the trailing action have separate touch targets of at least 44 points.
 
 ## iOS terminal More menu
 

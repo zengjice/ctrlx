@@ -6,7 +6,7 @@ public enum RelayAdmin {
         guard
             let directory = environment["DATA_DIRECTORY"], !directory.isEmpty,
             arguments.count >= 2 else {
-            throw AdminError("DATA_DIRECTORY and a command are required. Commands: account create|set|enable|disable, usage show, quota add, key rotate, pair revoke")
+            throw AdminError("DATA_DIRECTORY and a command are required. Commands: account create|show|set|enable|disable, usage show, quota add, key rotate, pair revoke")
         }
         var options: [String: String] = [:]
         var remaining = ArraySlice(arguments.dropFirst(2))
@@ -22,9 +22,10 @@ public enum RelayAdmin {
         let command = arguments.prefix(2).joined(separator: " ")
         let allowed: Set<String>
         switch command {
-        case "account create": allowed = ["--name", "--monthly-quota"]
-        case "account set": allowed = ["--account", "--monthly-quota"]
-        case "account enable",
+        case "account create": allowed = ["--name", "--monthly-quota", "--rate-limit-mbps"]
+        case "account set": allowed = ["--account", "--monthly-quota", "--rate-limit-mbps"]
+        case "account show",
+             "account enable",
              "account disable",
              "usage show": allowed = ["--account"]
         case "quota add": allowed = ["--account", "--month", "--amount", "--request-id", "--reason"]
@@ -48,11 +49,28 @@ public enum RelayAdmin {
             let result: String
             switch command {
             case "account create":
-                result = try await json(store.createAccount(name: required("--name"), monthlyBytes: parseBytes(required("--monthly-quota"))))
+                result = try await json(store.createAccount(
+                    name: required("--name"),
+                    monthlyBytes: parseBytes(required("--monthly-quota")),
+                    rateLimitBitsPerSecond: options["--rate-limit-mbps"].map(parseMbps) ?? RelayAccessService.defaultRateLimitBitsPerSecond
+                ))
+            case "account show": result = try await json(store.accountConfiguration(account: required("--account")))
             case "account set":
                 let account = try required("--account")
-                try await store.setAccount(account: account, monthlyBytes: parseBytes(required("--monthly-quota")))
-                result = try await json(store.accountStatus(account: account))
+                guard options["--monthly-quota"] != nil || options["--rate-limit-mbps"] != nil else {
+                    throw AdminError("Provide --monthly-quota or --rate-limit-mbps")
+                }
+                try await store.setAccount(
+                    account: account,
+                    monthlyBytes: options["--monthly-quota"].map(parseBytes),
+                    rateLimitBitsPerSecond: options["--rate-limit-mbps"].map(parseMbps)
+                )
+                // Preserve the existing quota-only command's response shape.
+                if options["--rate-limit-mbps"] != nil {
+                    result = try await json(store.accountConfiguration(account: account))
+                } else {
+                    result = try await json(store.accountStatus(account: account))
+                }
             case "account enable",
                  "account disable":
                 let account = try required("--account")
@@ -95,6 +113,22 @@ public enum RelayAdmin {
         let (bytes, overflow) = integer.multipliedReportingOverflow(by: multiplier)
         guard !overflow else { throw AdminError("Quota exceeds integer limit") }
         return bytes
+    }
+
+    static func parseMbps(_ input: String) throws -> Int64 {
+        let parts = input.split(separator: ".", omittingEmptySubsequences: false)
+        guard
+            (1...2).contains(parts.count),
+            parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }),
+            let whole = Int64(parts[0]), parts.count == 1 || parts[1].count <= 6 else {
+            throw AdminError("Rate must be positive decimal Mbps with at most 6 decimal places")
+        }
+        let fraction = parts.count == 2 ? String(parts[1]) : ""
+        let fractionalBits = Int64(fraction + String(repeating: "0", count: 6 - fraction.count)) ?? 0
+        let (base, multipliedOverflow) = whole.multipliedReportingOverflow(by: 1_000_000)
+        let (bits, addedOverflow) = base.addingReportingOverflow(fractionalBits)
+        guard !multipliedOverflow, !addedOverflow, bits > 0 else { throw AdminError("Rate must be positive and fit integer bits per second") }
+        return bits
     }
 
     struct AdminError: Error, CustomStringConvertible {

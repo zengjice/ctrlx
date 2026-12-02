@@ -80,7 +80,7 @@ extension AppCoordinator {
         await connectedViewerManager?.pushSessionStateToAll()
     }
 
-    private var roomTabCatalogs: [UUID: [RoomTabID]] {
+    var roomTabCatalogs: [UUID: [RoomTabID]] {
         let sessions = resourceRooms.sessions
         let sessionIDs = Dictionary(sessions.map { ($0.name, $0.id) }, uniquingKeysWith: { first, _ in first })
         var catalogs = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, [RoomTabID]()) })

@@ -14,6 +14,7 @@ struct OrbieConversationView: View {
     var onSelectOrbiter: ((String) -> Void)?
     var originalRequestID: UUID?
     var latestRequestID: UUID?
+    var isLatestPage = true
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
     @State private var issue: String?
@@ -33,13 +34,16 @@ struct OrbieConversationView: View {
         .init(messages: messages, agentTitles: Dictionary(uniqueKeysWithValues: (coordinator.orbiters?.agents ?? []).map { ($0.id, $0.title) }), offersGiveToOrbie: onGiveToOrbie != nil)
     }
 
-    private var pendingStatus: RichChatPendingStatus {
+    private var conversationInstance: AgentWorkflowInstance? {
         if let orbiterID {
             let service = coordinator.orbiters
-            let instance = service?.record(forChatID: orbiterID).flatMap { service?.currentInstance($0) }
-            return .init(instance: instance)
+            return service?.record(forChatID: orbiterID).flatMap { service?.currentInstance($0) }
         }
-        return .init(instance: coordinator.orbie?.instance)
+        return coordinator.orbie?.instance
+    }
+
+    private var pendingStatus: RichChatPendingStatus {
+        .init(instance: conversationInstance)
     }
 
     private struct FileRequest: Equatable {
@@ -55,6 +59,19 @@ struct OrbieConversationView: View {
             RichChatConversation(messages: presentedMessages, title: title, onAction: action, onReference: { id, path in
                 request = FileRequest(messageID: id, path: path)
             }, imageLoader: loadImage, htmlLoader: loadHTML, onHeight: onHeight, originalRequestID: originalRequestID, latestRequestID: latestRequestID, pendingStatus: pendingStatus)
+                .onAgentReplyRead(
+                    instance: conversationInstance,
+                    pane: conversationInstance.flatMap { coordinator.windowManager.paneStates[$0.paneID] },
+                    message: presentedMessages.last, isLatestPage: isLatestPage
+                ) { completion in
+                    guard
+                        let instance = completion.expectedInstance,
+                        coordinator.windowManager.markRoomHandled(paneId: instance.paneID, completion: completion) else { return }
+                    Task {
+                        await coordinator.connectedViewerManager?.pushSessionStateToAll()
+                        await coordinator.broadcastBadgeDecreaseIfNeeded()
+                    }
+                }
             if let issue {
                 Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
             }

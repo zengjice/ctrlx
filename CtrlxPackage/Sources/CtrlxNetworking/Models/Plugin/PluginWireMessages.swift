@@ -11,19 +11,22 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
     public let pluginId: String
     public let state: AgentState
     public let timestamp: Date
+    public let completionTurn: PluginWorkflowTurn?
 
     public init(
         pairId: String,
         sessionId: String,
         pluginId: String,
         state: AgentState,
-        timestamp: Date
+        timestamp: Date,
+        completionTurn: PluginWorkflowTurn? = nil
     ) {
         self.pairId = pairId
         self.sessionId = sessionId
         self.pluginId = pluginId
         self.state = state
         self.timestamp = timestamp
+        self.completionTurn = completionTurn
     }
 
     /// Returns a copy with `pairId` replaced (filled per-connection on send).
@@ -33,7 +36,8 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
             sessionId: sessionId,
             pluginId: pluginId,
             state: state,
-            timestamp: timestamp
+            timestamp: timestamp,
+            completionTurn: completionTurn
         )
     }
 }

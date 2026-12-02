@@ -331,6 +331,18 @@ struct TabStripOrderTests {
         tabs.tabOrder = [.file(first), .window("@1"), .git, .file(second), .file(agentFile), .browser(browser)]
         tabs.selectLeftGit()
         #expect(tabs.tabOrder.first == .file(first))
+        tabs.selectLeftGit(placeAtFront: true)
+        #expect(tabs.tabOrder.first == .git)
+        #expect(tabs.tabOrder.filter { $0 == .git }.count == 1)
+        tabs.tabOrder = [.window("@1"), .file(first), .git]
+        tabs.rightSide = [.git]
+        tabs.isGitSelected = false
+        tabs.selectLeftGit(placeAtFront: true)
+        #expect(tabs.tabOrder.first == .git)
+        #expect(tabs.rightSide == [.git] && !tabs.isGitSelected)
+        tabs.tabOrder = [.git, .window("@1"), .file(first), .browser(browser), .file(agentFile)]
+        tabs.placeNewHumanFilesTab(second)
+        #expect(tabs.tabOrder == [.git, .file(first), .file(second), .window("@1"), .browser(browser), .file(agentFile)])
     }
 
     @Test("New human Files publish their initial position before the first terminal", arguments: [UInt64(0), UInt64(5)])

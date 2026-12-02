@@ -298,6 +298,7 @@ final public class RoomStore {
         var session = paneStates[key]?.agentSession ?? AgentSession(paneId: paneId, pluginID: status.pluginId)
         session.pluginID = status.pluginId
         session.state = status.state
+        session.completionTurn = status.completionTurn
 
         if paneStates[key] != nil {
             paneStates[key]?.agentSession = session
@@ -556,9 +557,36 @@ final public class RoomStore {
     /// session (`doneWorking`) goes idle; an `awaiting*` form is owed an explicit
     /// response so it survives viewing — the guard now lives inside
     /// `AgentSession.markHandled`.
-    public func markRoomHandled(paneId: String, hostId: String) {
+    @discardableResult
+    public func markRoomHandled(paneId: String, hostId: String, completion: MarkHandled? = nil) -> Bool {
         let key = PaneKey(pairId: hostId, paneId: paneId)
+        guard let pane = paneStates[key], completion?.matches(pane) != false else { return false }
         paneStates[key]?.agentSession?.markHandled()
+        return true
+    }
+
+    /// A chat read is committed locally before synchronization, like terminal reads.
+    public func acknowledgeChatReply(_ completion: MarkHandled, connection: ViewerConnection) {
+        guard
+            let instance = completion.expectedInstance,
+            let binding = chatReplyReadBinding(instance: instance, connection: connection) else { return }
+        guard markRoomHandled(paneId: instance.paneID, hostId: connection.id, completion: completion) else { return }
+        Task {
+            if case let .failure(error) = await connection.sendCommand(completion, paneId: instance.paneID, inputBinding: binding) {
+                logger.warning("Could not synchronize the viewed Agent reply: \(error)")
+            }
+        }
+    }
+
+    func chatReplyReadBinding(instance: AgentWorkflowInstance?, connection: ViewerConnection?) -> ViewerWorkspaceInputBinding? {
+        guard
+            let instance, let connection, connection.isHostConnected, connection.isRelayConnected,
+            connection.relayClient.workspaceInputState.supportsConditionalMarkHandled else { return nil }
+        let binding = connection.relayClient.workspaceInputState.binding(paneID: instance.paneID)
+        do {
+            _ = try binding.expectedPane(current: .pane(pairID: connection.id, hostID: instance.hostID, identity: instance.workspacePane))
+        } catch { return nil }
+        return binding
     }
 
     // MARK: - Plugin Presentations

@@ -5,6 +5,23 @@ import Testing
 
 @Suite("PaneInfo parsing")
 struct PaneInfoTests {
+    @Test("Session ownership reaches pane snapshots and clears when the pane moves")
+    func orbieOwnership() throws {
+        let owner = UUID()
+        let fields = ["100:1", UUID().uuidString, UUID().uuidString, UUID().uuidString, "$7", owner.uuidString]
+        let line = Self.currentLine + Self.sep + fields.joined(separator: Self.sep)
+        let pane = try #require(PaneInfo(fromTmuxOutput: line))
+        #expect(pane.orbieHostID == owner)
+        var state = pane.makePaneState()
+        #expect(state.orbieHostID == owner)
+        let ordinary = try #require(PaneInfo(fromTmuxOutput: line.replacingOccurrences(of: owner.uuidString, with: "")))
+        #expect(ordinary.updateMetadata(of: &state))
+        #expect(state.orbieHostID == nil)
+        #expect(PaneInfo(fromTmuxOutput: Self.currentLine)?.orbieHostID == nil)
+        let decoded = try JSONDecoder().decode(PaneState.self, from: JSONEncoder().encode(pane.makePaneState()))
+        #expect(decoded.orbieHostID == owner)
+    }
+
     @Test("Persistent identities are parsed atomically with metadata and clear reused runtime state")
     func workspaceIdentity() throws {
         let identity = WorkspacePaneIdentity(serverID: "100:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())

@@ -1653,7 +1653,7 @@ last-known layout. See `docs/folder-layout-persistence-plan.md`.
 - `MainView` drives it: `seedLayoutIfNeeded()` restores once-while-empty on
   session selection/launch; a 2s `.task` auto-saves changed layouts via
   `persistChangedLayouts()`. `LayoutSnapshotMapper` translates the live
-  `SessionFileTabsState` ⇄ the `SavedFolderLayout` snapshot.
+  `RoomFileTabsState` ⇄ the `SavedFolderLayout` snapshot.
 
 ### Worktree merge status
 
@@ -1738,6 +1738,12 @@ shared by Mac Viewer and iOS, not an iOS-only `RelayClient`.
 - Applies session snapshots and agent-state updates; disconnect handling clears
   Host-specific live state/capabilities.
 - Keeps last-turn summaries through the handled-state transition.
+- Foreground Orbie/Orbiter chat readers acknowledge the current conversation's
+  latest verified reply through the same `MarkHandled` path as Agent tabs.
+  Session rows, attention lists and badge counts read that shared state. Chat
+  reads carry the expected native conversation, pane/process identity and task
+  activity time; a changed target is not acknowledged. History pages, offline
+  snapshots and background readers do not consume the latest completion.
 - Caches grouped windows/sessions per Host until pane or resource data is assigned.
   Cached getters retain observation; targeted session lookups never cross Host IDs.
 
@@ -1939,6 +1945,22 @@ Changing the native conversation clears its old questions; viewing a pane or a
 working update does not dismiss unanswered asynchronous questions.
 Neither question marks nor Agent bells claim that a Workflow has completed.
 
+Viewing a finished Orbie/Orbiter reply in chat clears its Agent completion as
+viewing the Agent terminal does. Chat reads match the verified reply and current
+Agent state by native turn ID and transcript path, in addition to Host/pane,
+process and native conversation identity. Activity timestamps remain sorting
+metadata; consecutive completions within one second cannot acknowledge each
+other. High-frequency status pushes and full snapshots carry the same completion
+identity. Missing completion evidence leaves the reply unread.
+
+Remote chat reads require the Host to advertise `supportsConditionalMarkHandled`.
+Missing/false capability prevents both optimistic local clearing and command
+transmission; disconnects and older Host snapshots reset the capability. Queued
+conditional commands retain the Host connection epoch and recheck support before
+transmission. Ordinary Agent-terminal `MarkHandled()` remains available to older
+Hosts. The Host broadcasts the updated state and badge decrease to paired
+Viewers. Open approvals and unanswered questions remain pending.
+
 Workflow questions carry the workflow and step names and open the asking Agent.
 Permission/plan approvals atomically pause the run and save one actionable
 workflow alert instead of sending a second Agent alert. Workflow-owned failures
@@ -2004,12 +2026,15 @@ Permission and plan approvals still pause the workflow.
 
 iOS system alerts use APNs exclusively, independent of Viewer WebSocket presence.
 The Relay queues encrypted alert and badge pushes separately from WebSocket
-forwarding, with one ordered sender so slow APNs responses cannot block terminal
-traffic or reorder badge updates. Pending pushes are bounded to 256 entries and
-1 MiB; overflow rejects the new push with an error log. Each send has a 15-second
-total timeout. On timeout, the active request is cancelled and joined before the
-next push starts; the failure is logged without retrying. Shutdown cancels the
-sender and discards pending pushes. Delivery requires a registered token.
+forwarding, with one ordered sender per APNs device token so slow delivery or
+account bandwidth admission cannot block other devices or reorder a device's
+badge updates across paired Hosts. The global bounds of 256 entries and 1 MiB
+include active sends and bandwidth waiters; overflow rejects the new push with
+an error log. Bandwidth waiting is cancellable and outside the 15-second APNs
+network timeout. On network timeout, the active request is cancelled and joined
+before the next push for that device starts; the failure is logged without
+retrying. Shutdown cancels and joins all senders and discards pending pushes.
+Delivery requires the queued destination token to remain registered to the pair.
 Badge-only updates use the APNs `alert` push type with only `aps.badge`: no
 banner, sound, `content-available` or Notification Service Extension. iOS applies
 the badge without waking the app. Foreground iOS reconciles the app icon using

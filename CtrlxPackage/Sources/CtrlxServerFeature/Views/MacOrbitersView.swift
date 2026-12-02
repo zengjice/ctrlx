@@ -309,7 +309,7 @@ struct MacOrbitersView: View {
                     try await orbie.stageReport("Summarize this Orbiter reply and identify unverified claims.\nOrbiter: \(record.title)\n\n" + OrbieAgentCatalog.bounded(answer, bytes: 6_000))
                     notice = "Reply added to Orbie’s draft. Review it before sending."
                 }
-            }, originalRequestID: originalRequestID)
+            }, originalRequestID: originalRequestID, isLatestPage: historyPage.newerPageEndID == nil)
                 .id(record.id)
                 .frame(minHeight: 240, maxHeight: .infinity)
             TextEditor(text: Binding(get: { service.drafts[record.id] ?? record.draft }, set: { service.drafts[record.id] = $0 })).frame(height: 100).border(.quaternary)

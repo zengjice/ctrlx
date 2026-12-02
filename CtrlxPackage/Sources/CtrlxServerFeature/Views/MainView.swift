@@ -1380,7 +1380,8 @@ public struct MainView: View {
                     sessions: sessions, sessionName: \.sessionName,
                     selection: { .local(sessionName: $0.sessionName) },
                     onMove: moveLocalRoom, rowBackground: localSessionBackground,
-                    onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) }
+                    onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
+                    canReorder: { !$0.isOrbie }
                 ) { session in
                     roomButton(session: session)
                 }
@@ -2877,6 +2878,11 @@ public struct MainView: View {
         ToolbarItem(id: "ctrlx.toolbar.quotas", placement: .automatic) {
             DashboardQuotaToolbar(store: coordinator.dashboardStore) {
                 openWindow(id: "dashboard")
+            }
+        }
+        if detachedWorkspace == nil {
+            ToolbarItem(id: "ctrlx.toolbar.attention", placement: .automatic) {
+                MacPendingAttentionButton()
             }
         }
         WorkbenchWindowTitle(title: workspaceTitle)
@@ -4406,11 +4412,11 @@ public struct MainView: View {
         }
         let onRight = tabs.rightSide.contains(.git)
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: onRight)
+        tabs.selectLeftGit(placeAtFront: selectingDirectory)
         if onRight {
             tabs.selectedRight = .git
         } else {
             fileBrowserActiveWindowIds.remove(windowID)
-            tabs.selectLeftGit()
         }
     }
 

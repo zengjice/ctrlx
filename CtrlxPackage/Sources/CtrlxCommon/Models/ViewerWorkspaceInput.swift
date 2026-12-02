@@ -45,6 +45,7 @@ public struct ViewerWorkspaceInputState: Equatable, Sendable {
     public private(set) var supportsIdentity = false
     public private(set) var supportsStreamIdentity = false
     public private(set) var supportsGuardedTerminalTabClose = false
+    public private(set) var supportsConditionalMarkHandled = false
 
     public init() { }
 
@@ -54,6 +55,7 @@ public struct ViewerWorkspaceInputState: Equatable, Sendable {
         supportsIdentity = state.supportsWorkspaceInputIdentity == true
         supportsStreamIdentity = state.supportsTerminalStreamIdentity == true
         supportsGuardedTerminalTabClose = state.supportsGuardedTerminalTabClose == true
+        supportsConditionalMarkHandled = state.supportsConditionalMarkHandled == true
         catalog = ViewerWorkspaceCatalog(state: state)
         windowPaneIDs.removeAll()
         for pane in state.paneStates.values.sorted(by: { $0.paneId < $1.paneId }) {
