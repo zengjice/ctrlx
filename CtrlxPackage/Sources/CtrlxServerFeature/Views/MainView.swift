@@ -2879,6 +2879,11 @@ public struct MainView: View {
                 openWindow(id: "dashboard")
             }
         }
+        if detachedWorkspace == nil {
+            ToolbarItem(id: "ctrlx.toolbar.attention", placement: .automatic) {
+                MacPendingAttentionButton()
+            }
+        }
         WorkbenchWindowTitle(title: workspaceTitle)
         ToolbarItem(id: "ctrlx.toolbar.trial", placement: .automatic) {
             TrialStatusToolbarItem()
@@ -4406,11 +4411,11 @@ public struct MainView: View {
         }
         let onRight = tabs.rightSide.contains(.git)
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: onRight)
+        tabs.selectLeftGit(placeAtFront: selectingDirectory)
         if onRight {
             tabs.selectedRight = .git
         } else {
             fileBrowserActiveWindowIds.remove(windowID)
-            tabs.selectLeftGit()
         }
     }
 

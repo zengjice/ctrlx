@@ -44,6 +44,20 @@ struct IOSDashboardStatusTests {
         #expect([a].pendingAttentionPanes.count == 1 && !a.showsWorkflowAttention)
     }
 
+    @Test("Mac local and remote attention share filtering without colliding pane routes")
+    func macAttentionUsesSameRules() {
+        let host = pairedHost("office"), agentID = AgentID(hostID: UUID(), paneID: UUID())
+        let localPane = PaneState(paneId: "%1", sessionName: "local", agentSession: .init(paneId: "%1", state: .awaitingReplies(.init(questions: []), requestID: "question")))
+        let local = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: [localPane]) { _ in agentID }
+        let remotePane = PaneState(paneId: "%1", sessionName: "remote", agentSession: .init(paneId: "%1", state: .doneWorking(summary: "Done")))
+        let remote = IOSPendingAttention.items(hosts: [host], paneStates: [.init(pairId: host.id, paneId: "%1"): remotePane], catalogs: [:])
+        #expect(local.first?.status == .reply && remote.first?.status == .completed)
+        #expect(Set((local + remote).map(\.id)).count == 2)
+        #expect(PendingAttentionItem.directTarget(in: local, connectedHostIDs: ["local"])?.agentID == agentID)
+        #expect(PendingAttentionItem.directTarget(in: local + remote, connectedHostIDs: ["local", host.id]) == nil)
+        #expect(PendingAttentionItem.directTarget(in: remote, connectedHostIDs: [host.id]) == nil)
+    }
+
     private func status(
         paired: Set<String> = ["office", "home"], connected: Set<String> = ["office", "home"],
         connecting: Bool = false, panes: [PaneKey: PaneState] = [:], hosts: [DashboardHost] = [], elapsed: Double = 0

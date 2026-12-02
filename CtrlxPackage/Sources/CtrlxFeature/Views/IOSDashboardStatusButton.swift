@@ -58,24 +58,7 @@
         let openAttention: () -> Void
 
         var body: some View {
-            Button(action: openAttention) {
-                HStack(alignment: .top, spacing: 2) {
-                    status.attentionSymbol.image
-                        .foregroundStyle(status.pendingCount > 0 ? Color.accentColor : .primary)
-                    if let count = status.pendingText {
-                        Text(count)
-                            .font(.caption2.weight(.semibold))
-                            .monospacedDigit()
-                            .padding(.horizontal, 3)
-                            .foregroundStyle(.white)
-                            .background(Color.accentColor, in: .capsule)
-                            .fixedSize()
-                    }
-                }
-            }
-            .accessibilityLabel("Needs Attention")
-            .accessibilityValue(status.attentionAccessibilityValue)
-            .accessibilityIdentifier("attention-open")
+            PendingAttentionButton(count: status.pendingCount, hasQuestions: status.attentionSymbol == .questionmarkCircle, action: openAttention)
         }
     }
 #endif

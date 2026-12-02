@@ -23,6 +23,26 @@ final class HostSessionTabLayouts {
         return Self.withLiveWindows(layout, catalog: catalog)
     }
 
+    /// Establish a human Files tab's position before publishing its open response.
+    func placeNewHumanFile(_ id: UUID, sessionID: UUID, catalog: [SessionTabID], humanFiles: Set<SessionTabID>) throws {
+        guard !editsInFlight.contains(sessionID) else {
+            throw FileBrowserError.message("The session's tab layout is already being updated. Try again shortly.")
+        }
+        let tab = SessionTabID.file(id)
+        var layout = snapshot(sessionID: sessionID, catalog: catalog)
+        let files = layout.order.filter { $0 != tab && humanFiles.contains($0) && layout.groups[$0] == nil } + [tab]
+        let members = Set(files)
+        let next = layout.order.first { !members.contains($0) }
+        for file in files {
+            guard layout.apply(.move(file, before: next, groupMembership: .leave), catalog: catalog) else {
+                throw FileBrowserError.message("The Files tab is no longer part of the session.")
+            }
+        }
+        var updated = layouts
+        updated[sessionID] = layout
+        try save(updated)
+    }
+
     func apply(
         _ request: EditSessionTabLayout, catalog: [SessionTabID], sourcePanes: [SessionTabID: String] = [:], paneOrder: [String] = [],
         confirm: (SessionTabLayout) async throws -> [SessionTabID]?

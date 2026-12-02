@@ -155,13 +155,16 @@
             ForEach(linkedTabs.groups.filter { $0.id != nil }) { group in
                 if let pane = group.id {
                     let id = SessionTabGroup.pane(pane)
-                    DisclosureGroup(isExpanded: expansion(id)) {
-                        ForEach(group.items, id: \.self) { linkedRow($0) }
-                            .onMove { source, destination in
-                                onReorderLinkedTabs(linkedTabs.moving(source, to: destination, in: group))
-                            }
-                    } label: {
-                        groupLabel(linkedTabs.title(for: pane), count: group.items.count, colorKey: linkedTabs.colorKey(for: pane))
+                    Section {
+                        IOSTabGroupHeader(isExpanded: expansion(id)) {
+                            groupLabel(linkedTabs.title(for: pane), count: group.items.count, colorKey: linkedTabs.colorKey(for: pane))
+                        }
+                        if expandedGroup == id {
+                            ForEach(group.items, id: \.self) { linkedRow($0) }
+                                .onMove { source, destination in
+                                    onReorderLinkedTabs(linkedTabs.moving(source, to: destination, in: group))
+                                }
+                        }
                     }
                 }
             }
@@ -243,7 +246,7 @@
         private func editTarget<Content: View>(
             _ tab: SessionTabID, layout: SessionTabLayout, members: [SessionTabID]? = nil, @ViewBuilder content: () -> Content
         ) -> some View {
-            let row = content().frame(minHeight: 44).padding(.horizontal, 14).contentShape(.rect)
+            let row = content().frame(minHeight: 44).padding(.leading, 14).padding(.trailing, members == nil ? 14 : 0).contentShape(.rect)
                 .tabSeparator()
                 .tabInsertionLine(dropInsertion?.line, at: .tab(tab))
             Group {
@@ -286,7 +289,7 @@
                         .foregroundStyle(.orange)
                         .accessibilityLabel(attention.accessibilityLabel)
                 }
-                Text(count.formatted()).monospacedDigit()
+                Text(count.formatted()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7).frame(width: IOSTabRowMetrics.indicatorWidth)
             }
             .foregroundStyle(PaneTabGroupStyle.color(for: colorKey))
             .accessibilityElement(children: .combine)
@@ -388,43 +391,26 @@
                 }
             case let .simulator(id):
                 if let tab = simulators.first(where: { $0.id == id }) {
-                    HStack {
-                        Button { choose(.selectSimulator(id)) } label: {
-                            HStack {
-                                Label(tab.title, symbol: .iphone).lineLimit(1)
-                                Spacer()
-                                if selectedSimulatorID == id {
-                                    Symbols.checkmark.image
-                                }
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        Menu {
-                            Button("Close Tab", role: .destructive) { choose(.closeSimulator(id)) }
-                                .disabled(!isConnected || !canCloseSimulator)
-                        } label: {
-                            Label("Simulator Actions", symbol: .ellipsisCircle).labelStyle(.iconOnly)
-                                .frame(minWidth: 44, minHeight: 44)
-                        }.buttonStyle(.borderless)
+                    IOSTabSelectionRow(
+                        id: "select-simulator-\(id)",
+                        isSelected: selectedSimulatorID == id,
+                        canClose: isConnected && canCloseSimulator,
+                        select: { choose(.selectSimulator(id)) },
+                        close: { choose(.closeSimulator(id)) }
+                    ) {
+                        Label(tab.title, symbol: .iphone).lineLimit(1)
                     }
                 }
             case let .browser(id):
                 if let tab = browsers.first(where: { $0.id == id }) {
-                    HStack {
-                        Button { choose(.selectBrowser(id)) } label: {
-                            HStack {
-                                Label(tab.title.isEmpty ? "Browser" : tab.title, symbol: .globe).lineLimit(1)
-                                Spacer()
-                                if selectedBrowserID == id {
-                                    Symbols.checkmark.image
-                                }
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        Menu {
-                            Button("Close Tab", role: .destructive) { choose(.closeBrowser(id)) }.disabled(!isConnected)
-                        } label: {
-                            Label("Browser Actions", symbol: .ellipsisCircle).labelStyle(.iconOnly)
-                                .frame(minWidth: 44, minHeight: 44)
-                        }.buttonStyle(.borderless)
+                    IOSTabSelectionRow(
+                        id: "select-browser-\(id)",
+                        isSelected: selectedBrowserID == id,
+                        canClose: isConnected,
+                        select: { choose(.selectBrowser(id)) },
+                        close: { choose(.closeBrowser(id)) }
+                    ) {
+                        Label(tab.title.isEmpty ? "Browser" : tab.title, symbol: .globe).lineLimit(1)
                     }
                 }
             }
@@ -437,60 +423,29 @@
 
         private func windowSelection(_ window: TmuxWindow, name: String) -> some View {
             let progress = window.panes.effectiveProgress
-            return Button { choose(.window(stableID: window.stableId, operation: .select)) } label: {
-                HStack {
-                    Label(name, symbol: window.hasClaude ? .sparkles : .terminal)
-                        .labelStyle(.titleAndIcon)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    if let attention = window.attention {
-                        attention.symbol.image
-                            .foregroundStyle(.orange)
-                            .accessibilityLabel(attention.accessibilityLabel)
-                            .padding(.leading, 6)
-                    }
-                    if selectedWindowID == window.stableId, selectedFileID == nil, selectedBrowserID == nil, selectedSimulatorID == nil {
-                        Symbols.checkmark.image
-                            .padding(.leading, 6)
-                    }
+            return IOSTabSelectionRow(
+                id: "select-window-\(window.stableId)",
+                isSelected: selectedWindowID == window.stableId && selectedFileID == nil && selectedBrowserID == nil && selectedSimulatorID == nil,
+                canClose: isConnected, progress: progress,
+                select: { choose(.window(stableID: window.stableId, operation: .select)) },
+                close: { choose(.window(stableID: window.stableId, operation: .close)) }
+            ) {
+                Label(name, symbol: window.hasClaude ? .sparkles : .terminal).lineLimit(1)
+                if let attention = window.attention {
+                    attention.symbol.image.foregroundStyle(.orange).accessibilityLabel(attention.accessibilityLabel)
                 }
-                .frame(minHeight: 44)
-                .overlay(alignment: .bottom) {
-                    if let progress {
-                        TerminalProgressBar(state: progress)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(progress.map { "Terminal progress \($0.accessibilityValueString)" } ?? "")
-            .accessibilityIdentifier("select-window-\(window.stableId)")
         }
 
         private func fileRow(_ tab: FileBrowserTab) -> some View {
-            HStack {
-                Button { choose(.selectFiles(tab.id)) } label: {
-                    HStack {
-                        Label(tab.title, symbol: .folder).lineLimit(1)
-                        Spacer()
-                        if selectedFileID == tab.id {
-                            Symbols.checkmark.image
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Menu {
-                    Button("Close Tab", role: .destructive) { choose(.closeFiles(tab.id)) }
-                        .disabled(tab.hostTab != nil && !isConnected)
-                } label: {
-                    Label("Actions for \(tab.title)", symbol: .ellipsisCircle)
-                        .labelStyle(.iconOnly)
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .buttonStyle(.borderless)
+            IOSTabSelectionRow(
+                id: "select-files-\(tab.id)",
+                isSelected: selectedFileID == tab.id,
+                canClose: tab.hostTab == nil || isConnected,
+                select: { choose(.selectFiles(tab.id)) },
+                close: { choose(.closeFiles(tab.id)) }
+            ) {
+                Label(tab.title, symbol: .folder).lineLimit(1)
             }
         }
 
