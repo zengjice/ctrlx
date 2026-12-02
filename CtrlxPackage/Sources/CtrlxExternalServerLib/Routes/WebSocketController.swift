@@ -18,6 +18,10 @@ struct WebSocketController: RouteCollection {
     @Sendable
     func handleWebSocketUpgrade(req: Request, ws: WebSocket) {
         let inbound = RelayInboundQueue()
+        // Heartbeats must not wait behind rate-shaped bulk transfers. This lane
+        // is bounded and uses the same authentication/validation barrier.
+        let heartbeats = RelayInboundQueue(maximumPendingFrames: 32, maximumPendingBytes: 32 * 4_096, maximumUnvalidatedBytes: 4_096)
+        let metered = req.application.relayAccess != nil
         // Retain services for cleanup, which may finish after Application storage
         // has been cleared during server shutdown.
         let connectionHub = req.application.connectionHub
@@ -27,7 +31,14 @@ struct WebSocketController: RouteCollection {
         // overload starts an independent Task per frame and can reorder traffic.
         // Install both before the upgrade callback returns, including validation.
         let receive: @Sendable (WebSocket, RelayInboundFrame) -> Void = { socket, frame in
-            if inbound.enqueue(frame) == .overflow {
+            let isHeartbeat = metered && frame.data.count <= 4_096 &&
+                (try? JSONDecoder().decode(WebSocketMessage.self, from: frame.data)).map {
+                    if case .ping = $0 {
+                        return true
+                    }
+                    return false
+                } == true
+            if (isHeartbeat ? heartbeats : inbound).enqueue(frame) == .overflow {
                 req.logger.warning("Closing WebSocket: inbound relay queue exceeded its limit")
                 // Never continue a terminal stream with missing bytes.
                 socket.close(code: .policyViolation, promise: nil)
@@ -39,11 +50,13 @@ struct WebSocketController: RouteCollection {
         // One worker owns validation, ordered forwarding, and final cleanup for
         // this socket. There are no per-frame Tasks or parallel replay paths.
         let worker = Task {
-            await handleConnection(req: req, ws: ws, inbound: inbound)
+            await handleConnection(req: req, ws: ws, inbound: inbound, heartbeats: heartbeats)
             inbound.finish()
-            if let pairId = req.query[String.self, at: "pairId"],
-               let type = req.query[String.self, at: "deviceType"],
-               let deviceType = DeviceType(rawValue: type) {
+            heartbeats.finish()
+            if
+                let pairId = req.query[String.self, at: "pairId"],
+                let type = req.query[String.self, at: "deviceType"],
+                let deviceType = DeviceType(rawValue: type) {
                 let removed = await connectionHub.unregisterIfCurrent(
                     pairId: pairId, deviceType: deviceType, webSocket: ws
                 )
@@ -57,11 +70,12 @@ struct WebSocketController: RouteCollection {
         }
         ws.onClose.whenComplete { _ in
             inbound.finish()
+            heartbeats.finish()
             worker.cancel()
         }
     }
 
-    private func handleConnection(req: Request, ws: WebSocket, inbound: RelayInboundQueue) async {
+    private func handleConnection(req: Request, ws: WebSocket, inbound: RelayInboundQueue, heartbeats: RelayInboundQueue) async {
         guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
         // Extract query parameters
         guard
@@ -179,7 +193,10 @@ struct WebSocketController: RouteCollection {
             deviceId: deviceId,
             webSocket: ws,
             principal: principal,
-            stopReceiving: { inbound.finish() }
+            stopReceiving: {
+                inbound.finish()
+                heartbeats.finish()
+            }
         )
         await connectionHub.register(connection)
         req.logger.info("WebSocket connected: \(deviceType) for pair \(pairId)")
@@ -218,12 +235,23 @@ struct WebSocketController: RouteCollection {
                 // Gate is left closed: any frames buffered during the check are dropped.
                 return
             }
-
         }
 
         // Validation passed. Early and live traffic now have the SAME consumer.
         // The connection notification is a barrier behind the early frames.
         inbound.activate()
+        heartbeats.activate()
+        async let heartbeatWorker: Void = heartbeats.consume { event in
+            guard
+                !Task.isCancelled, !ws.isClosed, !heartbeats.isFinished,
+                case let .frame(frame) = event else { return }
+            await handleIncomingMessage(
+                frame: frame, ws: ws, pairId: pairId, deviceType: deviceType,
+                connectionHub: connectionHub, relayService: relayService,
+                access: access, principal: principal, pairingService: pairingService,
+                limits: req.application.relayAccessLimits, logger: req.logger
+            )
+        }
         await inbound.consume { event in
             guard !Task.isCancelled, !ws.isClosed, !inbound.isFinished else { return }
             switch event {
@@ -246,6 +274,8 @@ struct WebSocketController: RouteCollection {
                 await relayService.notifyConnection(pairId: pairId, deviceType: deviceType, connected: true)
             }
         }
+        heartbeats.finish()
+        await heartbeatWorker
     }
 }
 
@@ -275,14 +305,21 @@ private func handleIncomingMessage(
         let data = frame.data
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let rawEncryptedFrame = try RelayMessageEnvelope.rawEncryptedFrame(
-            in: data,
-            using: decoder
-        ) {
+        if
+            let rawEncryptedFrame = try RelayMessageEnvelope.rawEncryptedFrame(
+                in: data,
+                using: decoder
+            ) {
             var chargedQuota: RelayQuotaStatus?
             if let access, let principal {
                 let target: DeviceType = deviceType == .host ? .viewer : .host
                 guard await connectionHub.getConnection(pairId: pairId, deviceType: target) != nil else { return }
+                try await access.pace(principal, bytes: data.count)
+                try Task.checkCancellation()
+                guard
+                    !ws.isClosed,
+                    await connectionHub.isCurrent(pairId: pairId, deviceType: deviceType, webSocket: ws),
+                    await connectionHub.getConnection(pairId: pairId, deviceType: target) != nil else { return }
                 chargedQuota = try await access.admit(principal, bytes: data.count)
             }
             await relayService.handleEncryptedFrame(
@@ -369,7 +406,7 @@ struct RelayMessageEnvelope: Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = try container.decode(String.self, forKey: .type)
         guard type == "encrypted" else {
-            isValidatedEncrypted = false
+            self.isValidatedEncrypted = false
             return
         }
 
@@ -386,7 +423,7 @@ struct RelayMessageEnvelope: Decodable {
                 debugDescription: "Invalid encrypted relay wrapper"
             )
         }
-        isValidatedEncrypted = true
+        self.isValidatedEncrypted = true
     }
 
     private static func isValidBase64(_ value: String) -> Bool {
@@ -409,7 +446,11 @@ struct RelayMessageEnvelope: Decodable {
 
     private static func isBase64Byte(_ byte: UInt8) -> Bool {
         switch byte {
-        case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x2B, 0x2F:
+        case 0x41...0x5A,
+             0x61...0x7A,
+             0x30...0x39,
+             0x2B,
+             0x2F:
             true
         default:
             false

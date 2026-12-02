@@ -123,6 +123,18 @@ APNs delivery counts the encoded notification body. Controlled pairing, status
 and heartbeat traffic is free and rate-limited. These bytes exclude TCP/TLS
 overhead and do not equal the cloud provider's network bill.
 
+Each account also has a shared bandwidth limit, default **2.5 Mbps** (decimal
+2,500,000 bits/s, or 312,500 bytes/s). All pairings, both forwarding directions
+and APNs bodies share it; opening more connections does not multiply the limit.
+Traffic waits asynchronously before forwarding, without accumulating an idle
+burst. Messages retain their per-connection order. This shapes application
+payloads, not TCP/TLS overhead or a strict instantaneous network-interface rate:
+WebSocket messages remain whole, up to the existing 1 MiB frame limit.
+Heartbeats use a separate bounded lane so a bulk transfer cannot block liveness.
+The existing bounded inbound queues still disconnect an overflowing producer
+instead of dropping terminal bytes or growing memory without limit. Open mode
+has no account bandwidth shaping.
+
 ```bash
 docker exec <relay-container> ./CtrlxExternalServer relay-admin usage show --account alice
 docker exec <relay-container> ./CtrlxExternalServer relay-admin quota add \
@@ -130,6 +142,9 @@ docker exec <relay-container> ./CtrlxExternalServer relay-admin quota add \
   --request-id support-20261101-001 --reason 'Temporary allowance'
 docker exec <relay-container> ./CtrlxExternalServer relay-admin account set \
   --account alice --monthly-quota 60GiB
+docker exec <relay-container> ./CtrlxExternalServer relay-admin account show --account alice
+docker exec <relay-container> ./CtrlxExternalServer relay-admin account set \
+  --account alice --rate-limit-mbps 5
 docker exec <relay-container> ./CtrlxExternalServer relay-admin account disable --account alice
 docker exec <relay-container> ./CtrlxExternalServer relay-admin account enable --account alice
 docker exec <relay-container> ./CtrlxExternalServer relay-admin key rotate --account alice
@@ -142,6 +157,16 @@ retain the original month. Top-ups expire at month end. Base
 allowance changes apply next month. Key rotation normally preserves pair
 credentials; `key rotate --revoke-pairs` also revokes them. Administration is
 local-only; no public management API is exposed.
+
+`account create` also accepts `--rate-limit-mbps`; omitting it uses 2.5 Mbps.
+`account set` accepts a monthly quota, a rate, or both. Rates are positive decimal
+Mbps with up to six decimal places; `account show` reports the configured integer
+`rateLimitBitsPerSecond`. Updates are persistent and apply to connected clients
+without restarting the Relay (an ongoing shaped message refreshes within one
+second). Bandwidth settings do not change monthly usage or allowances.
+On upgrade, existing accounts receive the 2.5 Mbps default without changing
+credentials, pairing or usage. The database migrates to schema 2; rolling back
+to a schema-1 Relay requires restoring its pre-upgrade database backup.
 
 The Relay commits each debit before forwarding. A disconnect afterward may
 leave admitted bytes charged without delivery. An insufficient allowance

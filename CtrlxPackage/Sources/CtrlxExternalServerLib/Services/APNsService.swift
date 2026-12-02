@@ -121,9 +121,9 @@ actor APNsService {
     /// - Parameters:
     ///   - payload: The encrypted push payload from Mac
     ///   - pairId: The pair ID for token lookup
-    func sendEncryptedNotification(payload: EncryptedPushPayload, pairId: String) async {
-        guard let deviceToken = await pairingService.getPushToken(for: pairId) else {
-            logger.debug("No push token for pair", metadata: ["pairId": "\(pairId)"])
+    func sendEncryptedNotification(payload: EncryptedPushPayload, pairId: String, deviceToken: String) async {
+        guard await pairingService.getPushToken(for: pairId) == deviceToken else {
+            logger.debug("Push token missing or changed for queued notification", metadata: ["pairId": "\(pairId)"])
             return
         }
 
@@ -174,7 +174,7 @@ actor APNsService {
         if isE2EMode {
             do {
                 if payload.silent {
-                    try await authorizePush(EncryptedBadgeNotification(badge: aggregatedBadge, payload: encryptedPayload), pairID: pairId)
+                    try await authorizePush(EncryptedBadgeNotification(badge: aggregatedBadge, payload: encryptedPayload), pairID: pairId, deviceToken: deviceToken)
                 } else {
                     let notification = APNSAlertNotification(
                         alert: APNSAlertNotificationContent(title: .raw("CtrlX"), body: .raw("New activity")),
@@ -186,7 +186,7 @@ actor APNsService {
                         sound: nil,
                         mutableContent: 1
                     )
-                    try await authorizePush(notification, pairID: pairId)
+                    try await authorizePush(notification, pairID: pairId, deviceToken: deviceToken)
                 }
             } catch { return }
             recordE2EPush(
@@ -205,8 +205,12 @@ actor APNsService {
 
         do {
             if let badgeRequest {
-                try await authorizePush(badgeRequest.message, pairID: pairId)
-                _ = try await client.send(badgeRequest)
+                try await authorizePush(badgeRequest.message, pairID: pairId, deviceToken: deviceToken)
+                let message = badgeRequest.message
+                let topic = bundleId
+                try await Self.sendWithTimeout {
+                    _ = try await client.send(message.request(deviceToken: deviceToken, topic: topic))
+                }
             } else {
                 let alert = APNSAlertNotificationContent(
                     // Agent-neutral placeholder; the iOS Notification Service
@@ -224,11 +228,10 @@ actor APNsService {
                     sound: nil,
                     mutableContent: 1 // Triggers Notification Service Extension
                 )
-                try await authorizePush(notification, pairID: pairId)
-                _ = try await client.sendAlertNotification(
-                    notification,
-                    deviceToken: deviceToken
-                )
+                try await authorizePush(notification, pairID: pairId, deviceToken: deviceToken)
+                try await Self.sendWithTimeout {
+                    _ = try await client.sendAlertNotification(notification, deviceToken: deviceToken)
+                }
             }
             await metricsService.incrementPushNotifications()
             logger.info("Encrypted push notification sent", metadata: [
@@ -244,7 +247,9 @@ actor APNsService {
         }
     }
 
-    private func authorizePush(_ notification: some Encodable, pairID: String) async throws {
+    private func authorizePush(_ notification: some Encodable, pairID: String, deviceToken: String) async throws {
+        try Task.checkCancellation()
+        guard await pairingService.getPushToken(for: pairID) == deviceToken else { throw CancellationError() }
         guard let access else { return }
         guard
             let connection = await connectionHub.getConnection(pairId: pairID, deviceType: .host),
@@ -253,6 +258,13 @@ actor APNsService {
         }
         do {
             let data = try JSONEncoder().encode(notification)
+            try await access.pace(principal, bytes: data.count)
+            try Task.checkCancellation()
+            guard
+                await connectionHub.isCurrent(pairId: pairID, deviceType: .host, webSocket: connection.webSocket),
+                await pairingService.getPushToken(for: pairID) == deviceToken else {
+                throw CancellationError()
+            }
             _ = try await access.admit(principal, bytes: data.count)
         } catch is CancellationError {
             throw CancellationError()
@@ -261,6 +273,31 @@ actor APNsService {
             throw error
         }
         try Task.checkCancellation()
+    }
+
+    /// Rate admission is outside this timeout. Join a canceled HTTP operation
+    /// before allowing the next badge update for the same device to start.
+    static func sendWithTimeout(
+        timeout: Duration = .seconds(15),
+        operation: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        let deadline = ContinuousClock.now + timeout
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                throw SendTimedOut()
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+    }
+
+    private struct SendTimedOut: Error, CustomStringConvertible {
+        var description: String {
+            "APNs network send timed out; continuing without retry"
+        }
     }
 
     /// Append a JSON-line record of an outgoing push to the E2E log file.
@@ -383,7 +420,7 @@ public struct APNsPushLogEntry: Codable, Sendable, Equatable {
 /// The `encrypted` field contains a Base64-encoded JSON representation of
 /// `EncryptedPayload` from CtrlxEncryption. The iOS Notification Service
 /// Extension decodes and decrypts this to get the actual notification content.
-struct EncryptedCtrlxPayload: Codable {
+struct EncryptedCtrlxPayload: Codable, Sendable {
     /// Base64-encoded JSON of EncryptedPayload
     let encrypted: String
 
@@ -393,7 +430,7 @@ struct EncryptedCtrlxPayload: Codable {
 
 /// A badge is a user-visible update, so APNs requires the alert push type.
 /// Omitting alert, sound and content-available lets iOS apply it without a wake.
-struct EncryptedBadgeNotification: APNSMessage {
+struct EncryptedBadgeNotification: APNSMessage, Sendable {
     struct APS: Encodable {
         let badge: Int?
     }

@@ -134,7 +134,8 @@ actor RelayService {
         case let .encryptedPush(payload):
             // iOS alerts use APNs even while the Viewer socket is connected.
             logger.info("Received encrypted push payload")
-            await pushQueue?.enqueue(payload: payload, pairId: pairId)
+            let destination = await pairingService.getPushToken(for: pairId) ?? ""
+            await pushQueue?.enqueue(payload: payload, pairId: pairId, destination: destination)
 
         case .ping:
             await connectionHub.send(.pong, to: pairId, deviceType: .host)

@@ -2004,12 +2004,15 @@ Permission and plan approvals still pause the workflow.
 
 iOS system alerts use APNs exclusively, independent of Viewer WebSocket presence.
 The Relay queues encrypted alert and badge pushes separately from WebSocket
-forwarding, with one ordered sender so slow APNs responses cannot block terminal
-traffic or reorder badge updates. Pending pushes are bounded to 256 entries and
-1 MiB; overflow rejects the new push with an error log. Each send has a 15-second
-total timeout. On timeout, the active request is cancelled and joined before the
-next push starts; the failure is logged without retrying. Shutdown cancels the
-sender and discards pending pushes. Delivery requires a registered token.
+forwarding, with one ordered sender per APNs device token so slow delivery or
+account bandwidth admission cannot block other devices or reorder a device's
+badge updates across paired Hosts. The global bounds of 256 entries and 1 MiB
+include active sends and bandwidth waiters; overflow rejects the new push with
+an error log. Bandwidth waiting is cancellable and outside the 15-second APNs
+network timeout. On network timeout, the active request is cancelled and joined
+before the next push for that device starts; the failure is logged without
+retrying. Shutdown cancels and joins all senders and discards pending pushes.
+Delivery requires the queued destination token to remain registered to the pair.
 Badge-only updates use the APNs `alert` push type with only `aps.badge`: no
 banner, sound, `content-available` or Notification Service Extension. iOS applies
 the badge without waking the app. Foreground iOS reconciles the app icon using
