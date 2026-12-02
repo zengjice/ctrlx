@@ -3471,6 +3471,7 @@
                         await self?.connectToNewlyPairedViewer(viewer)
                     }
                 }
+                manager.resumeReviewInvitation()
             }
         }
 
@@ -3497,6 +3498,7 @@
                     await self?.connectToNewlyPairedViewer(viewer)
                 }
             }
+            manager.resumeReviewInvitation()
 
             return manager
         }

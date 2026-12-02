@@ -10,6 +10,8 @@
         @Environment(\.e2eeService) private var e2eeService
 
         @State private var pairingCode = ""
+        @State private var useReviewInvitation = false
+        @State private var reviewInvitation = ""
         @State private var isLoading = false
         @State private var errorMessage: String?
         @FocusState private var isInputFocused: Bool
@@ -27,6 +29,10 @@
                     compactHeaderSection
 
                     serverURLSection
+                        .disabled(isLoading)
+
+                    Toggle("Use Review Invitation", isOn: $useReviewInvitation)
+                        .disabled(isLoading)
 
                     codeInputSection
 
@@ -52,7 +58,7 @@
         }
 
         private var compactHeaderSection: some View {
-            Text("Enter the 6-character pairing code shown in the CtrlX host app")
+            Text("Enter the 6-character pairing code shown on your Host, or paste a review invitation.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -98,49 +104,72 @@
 
         private var codeInputSection: some View {
             VStack(spacing: 16) {
-                // The digit cells + hidden text field share a tap target so
-                // tapping anywhere on the row focuses the field. The
-                // PasteButton sits outside this group so its taps aren't
-                // swallowed by the focus gesture.
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        ForEach(0..<codeLength, id: \.self) { index in
-                            codeDigitView(at: index)
-                        }
-                    }
-
-                    // Hidden text field for input
-                    TextField("", text: $pairingCode)
+                if useReviewInvitation {
+                    TextField("Review invitation", text: $reviewInvitation, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.body.monospaced())
                         .keyboardType(.asciiCapable)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
-                        .focused($isInputFocused)
-                        .frame(width: 1, height: 1)
-                        .opacity(0.01)
-                        .onChange(of: pairingCode) { _, newValue in
-                            // Filter to letters only and limit length
-                            let filtered = newValue
-                                .uppercased()
-                                .filter { $0.isLetter }
-                                .prefix(codeLength)
-                            pairingCode = String(filtered)
-
-                            // Clear error when typing
-                            if errorMessage != nil {
-                                errorMessage = nil
-                            }
-
-                            // Auto-pair when code is complete
-                            if pairingCode.count == codeLength, !isLoading {
-                                Task {
-                                    await performPairing()
-                                }
+                        .disabled(isLoading)
+                        .accessibilityLabel("Review invitation token")
+                    Button("Pair with Host") {
+                        Task { await performPairing() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(ReviewInvitation.token(from: reviewInvitation) == nil || isLoading)
+                } else {
+                    // The digit cells + hidden text field share a tap target so
+                    // tapping anywhere on the row focuses the field. The
+                    // PasteButton sits outside this group so its taps aren't
+                    // swallowed by the focus gesture.
+                    VStack(spacing: 0) {
+                        HStack(spacing: 8) {
+                            ForEach(0..<codeLength, id: \.self) { index in
+                                codeDigitView(at: index)
                             }
                         }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    isInputFocused = true
+
+                        // Hidden text field for input
+                        TextField("", text: $pairingCode)
+                            .keyboardType(.asciiCapable)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .focused($isInputFocused)
+                            .frame(width: 1, height: 1)
+                            .opacity(0.01)
+                            .onChange(of: pairingCode) { _, newValue in
+                                if let token = ReviewInvitation.token(from: newValue) {
+                                    reviewInvitation = token
+                                    useReviewInvitation = true
+                                    pairingCode = ""
+                                    isInputFocused = false
+                                    return
+                                }
+                                // Filter to letters only and limit length
+                                let filtered = newValue
+                                    .uppercased()
+                                    .filter { $0.isLetter }
+                                    .prefix(codeLength)
+                                pairingCode = String(filtered)
+
+                                // Clear error when typing
+                                if errorMessage != nil {
+                                    errorMessage = nil
+                                }
+
+                                // Auto-pair when code is complete
+                                if pairingCode.count == codeLength, !isLoading {
+                                    Task {
+                                        await performPairing()
+                                    }
+                                }
+                            }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isInputFocused = true
+                    }
                 }
 
                 PasteButton(payloadType: String.self) { strings in
@@ -150,12 +179,12 @@
                 }
                 .buttonBorderShape(.capsule)
                 .labelStyle(.titleAndIcon)
+                .disabled(isLoading)
             }
-            .onAppear {
-                // Auto-focus on appear
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    isInputFocused = true
-                }
+            .task {
+                do { try await Task.sleep(for: .milliseconds(500)) }
+                catch { return }
+                isInputFocused = !useReviewInvitation
             }
         }
 
@@ -255,6 +284,13 @@
         /// looks like a pairing code, drops it into the input — the existing
         /// `onChange` handler filters and auto-submits.
         private func applyPastedString(_ raw: String?) {
+            if !isLoading, let token = ReviewInvitation.token(from: raw) {
+                reviewInvitation = token
+                useReviewInvitation = true
+                isInputFocused = false
+                errorMessage = nil
+                return
+            }
             guard
                 !isLoading,
                 let normalized = PairingCodeValidator.pairingCode(from: raw)
@@ -263,6 +299,7 @@
             // Drop focus so the keyboard doesn't pop up over the in-flight
             // pairing progress.
             isInputFocused = false
+            useReviewInvitation = false
             pairingCode = normalized
         }
 
@@ -274,7 +311,11 @@
         }
 
         private func performPairing() async {
-            guard pairingCode.count == codeLength else { return }
+            guard
+                !isLoading, let code = useReviewInvitation
+                ? ReviewInvitation.token(from: reviewInvitation)
+                : PairingCodeValidator.pairingCode(from: pairingCode)
+            else { return }
 
             guard let serverURL = RelayServerURL.normalized(settings.externalServerURL) else {
                 errorMessage = "Enter a valid ws:// or wss:// relay server address"
@@ -287,7 +328,7 @@
             settings.externalServerURL = serverURL
 
             do {
-                let response = try await completePairing(code: pairingCode, serverURL: serverURL)
+                let response = try await completePairing(code: code, serverURL: serverURL)
 
                 switch response {
                 case let .paired(info):

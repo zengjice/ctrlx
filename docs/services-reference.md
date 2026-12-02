@@ -789,6 +789,16 @@ conditions, merge rules, and current acceptance evidence.
 - `onDevicePaired` callback triggers connection to newly paired device
 - Partner public keys received via WebSocket after pairing
 
+Review invitations use a separate authenticated Relay endpoint and a 256-bit
+random, single-use token with a 30-day redemption deadline. The normal five-minute
+code flow stays independent. `PairingManager` persists only pending metadata and
+resumes status checks after restart, checking the Relay credential scope, Host
+device ID and key ID again before adding a Viewer. Revocation cancels in-flight
+checks; a late status cannot recreate the removed pairing. The invitation token
+is shown only at creation. Both Viewer pairing pages accept a pasted token.
+The Relay's account ledger serializes redemption and keeps only a token hash.
+Completed pairings retain the normal explicit-unpair lifecycle.
+
 ### TerminalStreamService (`CtrlxServerFeature/Services/TerminalStreamService.swift`)
 
 `@Observable @MainActor` streaming terminal data to subscribed Viewer devices.

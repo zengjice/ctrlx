@@ -6,6 +6,7 @@
     /// CtrlX build, source, upstream, and license information.
     public struct AboutView: View {
         @Environment(AppCoordinator.self) private var coordinator
+        @State private var showingPrivacyPolicy = false
 
         public init() { }
 
@@ -57,6 +58,10 @@
                     .font(.body)
                 }
 
+                Section("Privacy") {
+                    Button("Privacy Policy") { showingPrivacyPolicy = true }
+                }
+
                 Section("Links") {
                     Link(destination: AppBuildInfo.current.correspondingSourceURL) {
                         HStack {
@@ -102,6 +107,7 @@
                     }
                 }
             }
+            .sheet(isPresented: $showingPrivacyPolicy) { PrivacyPolicyView() }
             .formStyle(.grouped)
             .frame(minWidth: 400, minHeight: 300)
             .navigationTitle("About")

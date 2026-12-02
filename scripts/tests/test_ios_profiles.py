@@ -106,6 +106,42 @@ class IOSProfilesTests(unittest.TestCase):
         profiles, _ = self.select(older + self.profiles)
         self.assertEqual(profiles['app'][2]['ExpirationDate'], datetime.datetime(2027, 11, 3))
 
+    def store_profiles(self):
+        self.add_share_profile()
+        profiles = copy.deepcopy(self.profiles)
+        for _, profile in profiles:
+            del profile['ProvisionedDevices']
+            profile['Entitlements']['beta-reports-active'] = True
+        return profiles
+
+    def test_store_requires_all_three_profiles_and_retains_explicit_beta_entitlement(self):
+        profiles, identity = self.select(self.store_profiles(), mode='app-store-connect')
+        self.assertEqual(set(profiles), {'app', 'extension', 'share'})
+        self.assertEqual(identity, self.digest)
+        self.assertEqual(profiles['app'][3]['aps-environment'], 'production')
+        self.assertTrue(all(p[3]['beta-reports-active'] for p in profiles.values()))
+        self.assertTrue(all(p[3]['get-task-allow'] is False for p in profiles.values()))
+
+    def test_store_rejects_device_profiles_and_local_modes_reject_store(self):
+        store = self.store_profiles()
+        with self.assertRaises(ValueError):
+            self.select(mode='app-store-connect')
+        with self.assertRaises(ValueError):
+            self.select(store)
+        with self.assertRaises(ValueError):
+            self.select(store[:2], mode='app-store-connect')
+
+    def test_store_rejects_missing_beta_reports_or_enterprise(self):
+        store = self.store_profiles()
+        for change in ('missing-beta', 'enterprise'):
+            profiles = copy.deepcopy(store)
+            if change == 'missing-beta':
+                del profiles[0][1]['Entitlements']['beta-reports-active']
+            else:
+                profiles[0][1]['ProvisionsAllDevices'] = True
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.select(profiles, mode='app-store-connect')
+
     def add_share_profile(self):
         self.bundles['share'] = 'com.example.ctrlx.share'
         self.requested['share'] = copy.deepcopy(self.requested['extension'])

@@ -37,10 +37,21 @@ public struct RemoteAccessSettingsView: View {
             }
 
             .settingsAnchor(.pairing)
+
+            Section {
+                reviewInvitationContent
+            } header: {
+                Text("Review Invitation")
+            } footer: {
+                Text("Requires an updated Relay with access-key authentication. Anyone holding the invitation can pair with and control this Host. Use a Host prepared for review.")
+            }
         }
         .formStyle(.grouped)
         .frame(minWidth: 400, minHeight: 300)
         .navigationTitle("Remote Access")
+        .task(id: settings.externalServerURL) {
+            pairingManager.resumeReviewInvitation()
+        }
         .onReceive(
             NotificationCenter.default.publisher(
                 for: .init("com.jicezeng.ctrlx.e2e.unpairViewer")
@@ -55,6 +66,43 @@ public struct RemoteAccessSettingsView: View {
     }
 
     // MARK: - Connection Status Row
+
+    @ViewBuilder
+    private var reviewInvitationContent: some View {
+        if let pending = pairingManager.pendingReviewInvitation {
+            LabeledContent("Relay", value: pending.serverURL)
+            LabeledContent("Redeem before") {
+                Text(pending.expiresAt, format: .dateTime.year().month().day().hour().minute())
+            }
+            if let token = pairingManager.reviewInvitationToken {
+                Text(token)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Button("Copy Invitation") { copyToClipboard(token) }
+            } else {
+                Text("For security, the token is only shown when created. Use your saved copy, or revoke this invitation and create another.")
+                    .foregroundStyle(.secondary)
+            }
+            Button("Revoke Invitation", role: .destructive) {
+                Task { await pairingManager.revokeReviewInvitation() }
+            }
+            .disabled(pairingManager.isRevokingReviewInvitation)
+        } else {
+            Button("Create 30-Day Review Invitation") {
+                Task { await pairingManager.createReviewInvitation() }
+            }
+            .disabled(pairingManager.isCreatingReviewInvitation)
+            if pairingManager.isCreatingReviewInvitation {
+                ProgressView()
+            }
+        }
+        Text("One use. After pairing, access continues until you remove the Viewer in Paired Viewers.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        if let error = pairingManager.reviewInvitationError {
+            Text(error).foregroundStyle(.red)
+        }
+    }
 
     @ViewBuilder
     private var connectionStatusRow: some View {

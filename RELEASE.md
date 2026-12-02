@@ -668,3 +668,47 @@ TestFlight/App Store upload is intentionally blocked by `scripts/testflight.sh`
 until an AGPL/Apple terms review or copyright-holder exception is documented.
 Local signed-device builds remain available through
 `scripts/package-local-ios.sh`.
+
+Mac App Store distribution has been cancelled. macOS continues through the
+existing independent Host/Viewer distribution and Developer ID release process.
+
+For local iOS Store preparation, run `bash scripts/prepare-app-store-ios.sh`.
+It creates a new unsigned Release device archive, verifies the App and both
+extensions' privacy manifests and bundled policy, and records the source revision
+and uncommitted state. This archive cannot be installed or submitted as-is.
+It does not export, upload, install, or relax the license gate. Store signing,
+production APNs, metadata, review environment and device acceptance remain separate
+release requirements; see [the implementation record](docs/app-store-implementation-plan.md).
+
+For a local Store export of that archive, install matching App Store Connect
+profiles for the App and both extensions, with a shared Apple Distribution
+identity and the required App Group, Keychain and push capabilities. Then run:
+
+```bash
+python3 scripts/ios_store.py export --archive <worktree-local.xcarchive> --preflight-only
+python3 scripts/ios_store.py export --archive <worktree-local.xcarchive> \
+  --output .build-local/DerivedData/iOS-AppStore/Exports/<new-directory>
+```
+
+This uses the ignored `Config/Local.xcconfig` team and entitlement settings. It
+checks the archive's source fingerprint and App hash, signs a copy, and exports
+with manual profiles and `destination=export`. It verifies the exported bundles,
+profiles, production APNs and privacy resources. It never installs a Store IPA,
+changes developer-account settings, uploads or submits. Local export is available
+while license review is pending; `scripts/testflight.sh` remains blocked. The
+Store result stays separate from Development / Ad Hoc device packages.
+
+Store copy and review preparation live in `docs/app-store/metadata/` and
+`docs/app-store/REVIEW_NOTES.md`. They are drafts until applied to the actual
+App Store Connect record and checked against the final build. The license
+review packet is `docs/app-store/LICENSE_REVIEW.md`.
+
+`scripts/package-local-ios.sh` also verifies those privacy resources before
+signing Development or Ad Hoc packages. Both preparation paths remove only the
+reviewed swift-crypto 4.5.1 resource's empty required-reason API key, as required
+by Apple TN3181; they reject changed SDK declarations rather than rewriting
+dependency sources. The shared policy is at
+`CtrlxPackage/Sources/CtrlxCommon/Resources/PrivacyPolicy.json`; rebuild both
+clients and the standalone website page when changing it. The public policy URL
+is `https://ctrlx.zengjice.com:7001/docs/privacy`. Policy-only publication is a
+separate maintainer operation and does not authorize a Relay or Mac release.

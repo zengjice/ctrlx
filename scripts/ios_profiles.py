@@ -1,4 +1,4 @@
-"""Prepare matching iOS development or Ad Hoc signing inputs before compilation."""
+"""Prepare matching iOS signing inputs without changing developer account settings."""
 import argparse
 import datetime
 import hashlib
@@ -14,6 +14,8 @@ from ios_signing import signing_entitlements
 
 
 def select_profiles(profiles, identities, team, bundles, requested, mode, now=None):
+    if mode not in ('development', 'ad-hoc', 'app-store-connect'):
+        raise ValueError('Unsupported iOS signing mode: ' + mode)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     certificate_names = ('Apple Development:', 'iPhone Developer:') if mode == 'development' else (
         'Apple Distribution:', 'iPhone Distribution:')
@@ -26,8 +28,13 @@ def select_profiles(profiles, identities, team, bundles, requested, mode, now=No
     candidates = {role: [] for role in bundles}
     for path, profile in profiles:
         expiry = profile['ExpirationDate'].replace(tzinfo=datetime.timezone.utc)
-        if (expiry <= now or not profile.get('ProvisionedDevices') or profile.get('ProvisionsAllDevices')
+        store = mode == 'app-store-connect'
+        if (expiry <= now or profile.get('ProvisionsAllDevices')
                 or profile['Entitlements'].get('get-task-allow') is not (mode == 'development')):
+            continue
+        if store and (profile.get('ProvisionedDevices') or profile['Entitlements'].get('beta-reports-active') is not True):
+            continue
+        if not store and not profile.get('ProvisionedDevices'):
             continue
         certificates = {hashlib.sha1(value).hexdigest().upper() for value in profile['DeveloperCertificates']}
         certificates &= available
@@ -45,14 +52,14 @@ def select_profiles(profiles, identities, team, bundles, requested, mode, now=No
         selected = dict(zip(roles, selection))
         app = selected['app']
         common = set.intersection(*(item[4] for item in selection))
-        devices = set.intersection(*(set(item[2]['ProvisionedDevices']) for item in selection))
+        devices = mode == 'app-store-connect' or set.intersection(*(set(item[2]['ProvisionedDevices']) for item in selection))
         if (common and devices and all(
                 app[3]['keychain-access-groups'] == item[3]['keychain-access-groups']
                 and app[3]['com.apple.security.application-groups'] == item[3]['com.apple.security.application-groups']
                 for item in selection)):
             return selected, sorted(common)[0]
     raise ValueError('No matching ' + mode + ' profiles for ' + ', '.join(roles)
-                     + ' with a shared installed signing identity, valid expiry, registered devices '
+                     + ' with a shared installed signing identity, valid expiry, matching distribution type '
                      + 'and required sharing/push capabilities for team ' + team + '.')
 
 
@@ -85,7 +92,7 @@ def prepare(args):
         (args.output_directory / (role + '-entitlements.plist')).write_bytes(plistlib.dumps(claims))
         metadata['profiles'][role] = {'name': profile['Name'], 'uuid': profile['UUID'],
                                       'expires': profile['ExpirationDate'].isoformat(),
-                                      'devices': profile['ProvisionedDevices']}
+                                      'devices': profile.get('ProvisionedDevices', [])}
     (args.output_directory / 'signing.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print('Signing: ' + args.signing_mode + ' · team ' + args.team)
     for role, profile in metadata['profiles'].items():
@@ -110,7 +117,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     command = commands.add_parser('prepare')
     command.add_argument('--team', required=True)
-    command.add_argument('--signing-mode', choices=('development', 'ad-hoc'), required=True)
+    command.add_argument('--signing-mode', choices=('development', 'ad-hoc', 'app-store-connect'), required=True)
     command.add_argument('--app-bundle-id', required=True)
     command.add_argument('--extension-bundle-id', required=True)
     command.add_argument('--app-entitlements', type=Path, required=True)

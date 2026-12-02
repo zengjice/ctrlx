@@ -9,6 +9,89 @@
     @Suite("Voice correction credential settings")
     @MainActor
     struct VoiceCorrectionSettingsTests {
+        @Test("Stored keys and models do not imply permission to send transcripts")
+        func providerConsentIsExplicitAndPersistent() async throws {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                settings.modelID = "fixture-model"
+                #expect(!settings.allowsProviderCorrection && settings.selection == nil)
+                settings.allowsProviderCorrection = true
+                #expect(settings.selection != nil)
+                let restored = VoiceCorrectionSettings()
+                #expect(restored.allowsProviderCorrection && restored.selection != nil)
+                restored.allowsProviderCorrection = false
+                #expect(VoiceCorrectionSettings().selection == nil)
+            }
+        }
+
+        @Test("Revoking sharing during a Keychain lookup preserves local text without a provider request")
+        func revocationDuringKeychainLookup() async throws {
+            let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+            let requests = LockIsolated(0)
+            let client = fixtureClient(requests)
+            defer { entered.continuation.finish()
+                release.continuation.finish()
+            }
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                var secrets = SecretsService.inMemory()
+                secrets.loadSecret = { _ in
+                    entered.continuation.yield(())
+                    for await _ in release.stream {
+                        break
+                    }
+                    return "fixture-key"
+                }
+                $0[SecretsService.self] = secrets
+                $0[VoiceCorrectionAvailabilityClient.self] = .init(onDevice: { _ in .unavailable("Fixture") })
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                settings.modelID = "fixture-model"
+                settings.allowsProviderCorrection = true
+                let selection = try #require(settings.selection)
+                let pending = Task { await VoiceTranscriptCorrector.correct("local transcript", contextualTerms: [], providerSelection: selection, providerClient: client) }
+                for await _ in entered.stream {
+                    break
+                }
+                settings.allowsProviderCorrection = false
+                release.continuation.yield(())
+                let result = await pending.value
+                #expect(result.text == "local transcript")
+                #expect(result.outcome == .unavailable && result.modelID == nil)
+                #expect(requests.value == 0)
+            }
+        }
+
+        @Test("Explicit consent still permits a normal provider correction")
+        func consentAllowsCorrection() async throws {
+            let requests = LockIsolated(0), client = fixtureClient(requests)
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                settings.modelID = "fixture-model"
+                settings.allowsProviderCorrection = true
+                @Dependency(SecretsService.self) var secrets
+                try await secrets.storeSecret("fixture-key", VoiceCorrectionCredentials.apiKeyAccount(for: settings.provider))
+                let result = await VoiceTranscriptCorrector.correct("local transcript", contextualTerms: [], providerSelection: settings.selection, providerClient: client)
+                #expect(result.outcome == .accepted && result.text == "local transcript")
+                #expect(requests.value == 1)
+            }
+        }
+
+        private func fixtureClient(_ requests: LockIsolated<Int>) -> VoiceCorrectionProviderClient {
+            VoiceCorrectionProviderClient(transport: { request in
+                requests.withValue { $0 += 1 }
+                let url = try #require(request.url)
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (Data(#"{"output_text":"local transcript","status":"completed"}"#.utf8), response)
+            })
+        }
+
         @Test("Load the saved key without overwriting a draft on subsequent preparation")
         func savedKeyAndDraft() async throws {
             try await withDependencies {
@@ -107,6 +190,7 @@
                 let settings = VoiceCorrectionSettings()
                 let model = VoiceCorrectionSettingsModel()
                 await model.prepare(settings: settings)
+                settings.allowsProviderCorrection = true
                 let selection = try #require(settings.selection)
                 #expect(model.credentialStatus == .missing)
                 #expect(model.onDeviceAvailability?.isAvailable == false)

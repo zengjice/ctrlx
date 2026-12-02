@@ -2,7 +2,9 @@ import CtrlxNetworking
 import Foundation
 
 extension RelayAccessService {
-    func register(_ registration: PairingRegistration, token: String?) async throws -> RegistrationInfo {
+    func register(
+        _ registration: PairingRegistration, token: String?, isReviewInvitation: Bool = false
+    ) async throws -> RegistrationInfo {
         let principal = try await authenticate(token, role: "account")
         try Self.validateStrings([
             registration.deviceId,
@@ -11,18 +13,28 @@ extension RelayAccessService {
             registration.publicKeyId,
             registration.username,
         ])
-        guard
-            registration.pairingCode.count == 6,
-            registration.pairingCode.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }) else {
+        let validCode = isReviewInvitation
+            ? ReviewInvitation.token(from: registration.pairingCode) == registration.pairingCode
+            : registration.pairingCode.count == 6 && registration.pairingCode.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0)
+            }
+        guard validCode else {
             throw RelaySQLite.Failure(description: "Invalid pairing code")
         }
         let pairID = UUID().uuidString
         let credential = Self.newKey()
-        let registrationJSON = try String(decoding: JSONEncoder().encode(registration), as: UTF8.self)
+        // Redemption only needs Host metadata; never persist the invitation bearer token.
+        let metadata = PairingRegistration(
+            deviceId: registration.deviceId, deviceName: registration.deviceName,
+            pairingCode: "", publicKey: registration.publicKey,
+            publicKeyId: registration.publicKeyId, username: registration.username
+        )
+        let registrationJSON = try String(decoding: JSONEncoder().encode(metadata), as: UTF8.self)
         return try await perform { db in
             _ = try db.principal(hash: principal.credentialHash)
             try db.requireEnabled(principal.accountID)
             let now = Int64(Date().timeIntervalSince1970)
+            let expiresAt = now + Int64(isReviewInvitation ? ReviewInvitation.lifetime : 300)
             // Expired codes can be reused, but their credentials must first lose authority.
             try db.query("DELETE FROM credentials WHERE pair_id IN (SELECT id FROM access_pairs WHERE pair_json IS NULL AND expires_at<=?)", [.integer(now)])
             try db.query("DELETE FROM access_pairs WHERE pair_json IS NULL AND expires_at<=?", [.integer(now)])
@@ -36,7 +48,7 @@ extension RelayAccessService {
                     .text(pairID),
                     .text(principal.accountID),
                     .text(Self.digest(registration.pairingCode)),
-                    .integer(now + 300),
+                    .integer(expiresAt),
                     .text(registrationJSON),
                 ]
             )
@@ -44,13 +56,19 @@ extension RelayAccessService {
                 "INSERT INTO credentials(hash,account_id,pair_id,role,device_id) VALUES(?,?,?,'host',?)",
                 [.text(Self.digest(credential)), .text(principal.accountID), .text(pairID), .text(registration.deviceId)]
             )
-            return RegistrationInfo(pairId: pairID, relayCredential: credential)
+            return RegistrationInfo(
+                pairId: pairID, relayCredential: credential,
+                expiresAt: isReviewInvitation ? Date(timeIntervalSince1970: TimeInterval(expiresAt)) : nil
+            )
         }
     }
 
     func complete(_ completion: PairingCompletion) async throws -> (Pair, PairedViewerInfo) {
         try Self.validateStrings([completion.deviceId, completion.deviceName, completion.publicKey, completion.publicKeyId])
-        guard completion.pairingCode.utf8.count == 6 else { throw RelaySQLite.Failure(description: "Invalid pairing code") }
+        guard
+            completion.pairingCode.utf8.count == 6 ||
+            ReviewInvitation.token(from: completion.pairingCode) == completion.pairingCode
+        else { throw RelaySQLite.Failure(description: "Invalid pairing code") }
         let credential = Self.newKey()
         return try await perform { db in
             guard
@@ -103,6 +121,20 @@ extension RelayAccessService {
 
     func removePair(_ pairID: String) async throws {
         try await perform { db in
+            try db.query("DELETE FROM credentials WHERE pair_id=?", [.text(pairID)])
+            try db.query("DELETE FROM access_pairs WHERE id=?", [.text(pairID)])
+        }
+    }
+
+    /// Account credentials can revoke their own invitations even after redemption expires.
+    func removeOwnedPair(_ pairID: String, principal: RelayPrincipal) async throws {
+        try await perform { db in
+            let current = try db.principal(hash: principal.credentialHash)
+            try db.requireEnabled(current.accountID)
+            guard let row = try db.query("SELECT account_id FROM access_pairs WHERE id=?", [.text(pairID)]).first else { return }
+            guard current.role == "account", row["account_id"] == current.accountID else {
+                throw RelayAccessFailure(code: .accessDenied, message: "This pairing belongs to another Relay account.")
+            }
             try db.query("DELETE FROM credentials WHERE pair_id=?", [.text(pairID)])
             try db.query("DELETE FROM access_pairs WHERE id=?", [.text(pairID)])
         }

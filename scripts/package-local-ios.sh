@@ -149,6 +149,7 @@ log_info "Building CtrlX $VERSION ($CONFIGURATION) from $PROJECT_ROOT"
 [ -d "$APP_PATH" ] || log_error "Build did not produce $APP_PATH"
 [ -d "$EXTENSION_PATH" ] || log_error "Build did not produce $EXTENSION_PATH"
 [ -d "$SHARE_EXTENSION_PATH" ] || log_error "Build did not produce $SHARE_EXTENSION_PATH"
+python3 "$SCRIPT_DIR/check-app-privacy.py" --prepare --app "$APP_PATH"
 
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")" = "$APP_BUNDLE_ID" ] \
     || log_error 'Built App bundle ID differs from prepared signing inputs.'

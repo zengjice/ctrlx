@@ -24,6 +24,9 @@ struct VoiceInputSharedTests {
             settings.language = .simplifiedChinese
             #expect(VoiceCorrectionSettings().language == .simplifiedChinese)
             #expect(settings.provider == .volcengineArk)
+            #expect(settings.modelID == "saved-model")
+            #expect(settings.selection == nil)
+            settings.allowsProviderCorrection = true
             #expect(settings.selection?.modelID == "saved-model")
             #expect(settings.modelIDs(for: .volcengineArk) == ["saved-model"])
             settings.modelID = "new-model"

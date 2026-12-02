@@ -8,6 +8,7 @@ import Foundation
 public enum ProductIdentity {
     public static let name = "CtrlX"
     public static let sourceURL = URL(string: "https://github.com/jicezeng/CtrlX")!
+    public static let privacyPolicyURL = URL(string: "https://ctrlx.zengjice.com:7001/docs/privacy")!
     public static let upstreamURL = URL(string: "https://github.com/gpambrozio/Gallager")!
     public static let licenseURL = sourceURL.appending(path: "blob/main/LICENSE")
     public static let forkCommit = "919c7772928531d4d0bb266bdf275691d361901e"

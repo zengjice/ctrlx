@@ -34,9 +34,13 @@ def signing_entitlements(profile, requested, bundle_id, team, signing_mode=None)
 
     result = {key: resolve(value) for key, value in requested.items()}
     if signing_mode is not None:
-        environment = {'development': 'development', 'ad-hoc': 'production'}[signing_mode]
+        environment = {'development': 'development', 'ad-hoc': 'production', 'app-store-connect': 'production'}[signing_mode]
         if 'aps-environment' in result:
             result['aps-environment'] = environment
+        if signing_mode == 'app-store-connect':
+            if granted.get('beta-reports-active') is not True or granted.get('get-task-allow') is not False:
+                raise ValueError('An App Store profile with beta reports and no debugging is required.')
+            result['beta-reports-active'] = True
     for key, value in result.items():
         if key not in granted or not authorized(value, granted[key]):
             raise ValueError('Provisioning profile does not authorize entitlement: ' + key)

@@ -1,0 +1,26 @@
+Connect your iPhone or iPad to your Mac development workspace with CtrlX.
+
+TERMINALS AND AGENTS
+Open your Mac terminal sessions, send input, and follow the coding agents you run on your Host. Keep multiple sessions and tabs organized while your Mac continues the work.
+
+FILES AND BROWSER
+Browse files on your Host, preview documents and images, transfer selected attachments, and view Host browser pages from your device.
+
+WORKFLOWS
+Configure and follow multi-step agent workflows. See the initial task, progress, results, questions and completion status in one place.
+
+ORBIE
+Use the Orbie conversation interface to work with agents on your selected Mac Host. AI services use the provider configured on that Host.
+
+YOUR WORKSPACE, YOUR DEVICES
+Paired workspace content is end-to-end encrypted between your devices. The Relay routes encrypted content and processes connection, pairing, push and traffic metadata. You can use a self-hosted Relay.
+
+REQUIREMENTS
+A Mac running the separately distributed CtrlX Host must remain awake, online and available. This iOS app is a Viewer for that Host. Agent execution takes place on the Mac. Agent/model services require your own configuration and may require a provider account.
+
+CtrlX is free to download. It has no in-app account registration or purchases. A Relay operator may require an access key. Optional provider text correction is off until you enable it; when enabled, transcript candidates and recent terminal context are sent to the selected provider. On-device voice input depends on device and system support.
+
+CtrlX is an independent open-source distribution based on Gallager.
+
+Privacy: https://ctrlx.zengjice.com:7001/docs/privacy
+Support: https://github.com/zengjice/ctrlx/issues
