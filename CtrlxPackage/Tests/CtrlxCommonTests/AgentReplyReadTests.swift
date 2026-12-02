@@ -51,18 +51,18 @@ struct AgentReplyReadTests {
         case "question": pane.agentSession?.recordQuestion("question")
         default: break
         }
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "office", paneStates: [instance.paneID: pane]))
         store.handleStateUpdate(.init(pairId: "home", paneStates: [instance.paneID: Self.pane(instance)]))
         let succeeds = scenario == "current" || scenario == "question"
-        #expect(store.markSessionHandled(paneId: instance.paneID, hostId: "office", completion: command) == succeeds)
+        #expect(store.markRoomHandled(paneId: instance.paneID, hostId: "office", completion: command) == succeeds)
         #expect(store.session(for: instance.paneID, hostId: "office")?.state == (succeeds ? .idle : pane.agentSession?.state))
         #expect(store.session(for: instance.paneID, hostId: "home")?.state == .doneWorking(summary: "Finished"))
         #expect(store.session(for: instance.paneID, hostId: "office")?.hasPendingQuestions == (scenario == "question"))
         if scenario == "current" {
-            #expect(store.sessions(for: "office").first?.displayedState == .idle)
+            #expect(store.rooms(for: "office").first?.displayedState == .idle)
             #expect(Array(store.paneStates.values).pendingSessionCount == 1)
-            #expect(!store.markSessionHandled(paneId: instance.paneID, hostId: "office", completion: command))
+            #expect(!store.markRoomHandled(paneId: instance.paneID, hostId: "office", completion: command))
         }
     }
 
@@ -82,14 +82,14 @@ struct AgentReplyReadTests {
     @Test("Status updates replace the completion identity even when timestamps and summaries match", arguments: [false, true])
     func consecutiveCompletionStatus(missingTurn: Bool) {
         let instance = Self.instance(), pane = Self.pane(instance)
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "office", paneStates: [instance.paneID: pane]))
         let oldRead = MarkHandled(expectedInstance: instance, expectedCompletion: Self.completion())
         let newTurn = missingTurn ? nil : Self.completion("turn-b")
         store.handleAgentStatus(.init(pairId: "office", sessionId: instance.paneID, pluginId: instance.pluginID, state: .doneWorking(summary: "Finished"), timestamp: Date(timeIntervalSince1970: 100.75), completionTurn: newTurn))
-        #expect(!store.markSessionHandled(paneId: instance.paneID, hostId: "office", completion: oldRead))
+        #expect(!store.markRoomHandled(paneId: instance.paneID, hostId: "office", completion: oldRead))
         let latestRead = MarkHandled(expectedInstance: instance, expectedCompletion: newTurn)
-        #expect(store.markSessionHandled(paneId: instance.paneID, hostId: "office", completion: latestRead) == !missingTurn)
+        #expect(store.markRoomHandled(paneId: instance.paneID, hostId: "office", completion: latestRead) == !missingTurn)
     }
 }
 

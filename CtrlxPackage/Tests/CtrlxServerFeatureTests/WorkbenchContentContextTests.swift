@@ -33,7 +33,7 @@ struct WorkbenchContentContextTests {
 
     @Test(arguments: [false, true])
     func refreshPreservesGitWithoutLeftTerminal(split: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/project", directoryPath: "/project", isDirectory: true)
         tabs.openFileTabs = [file]
         tabs.selectedFileTabId = file.id
@@ -70,7 +70,7 @@ struct WorkbenchContentContextTests {
 
     @Test
     func explicitSelectionLeavesGitButRightTerminalDoesNot() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.selectLeftGit()
         tabs.selectedFileTabId = UUID()
         #expect(!tabs.isGitSelected)
@@ -99,7 +99,7 @@ struct WorkbenchContentContextTests {
 
     @Test
     func browserOpeningSnapshotTracksGitWithoutTerminal() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         func snapshot() -> BrowserOpenSelection {
             .init(localWindowID: nil, remoteSession: nil, remoteWindowID: nil, tabs: tabs, fileBrowserActiveWindowIDs: [])
         }
@@ -113,7 +113,7 @@ struct WorkbenchContentContextTests {
 
     @Test
     func gitKeepsDirectoryAfterClearingFileSelection() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let directory = FileBrowserTab(path: "/project/current")
         tabs.directoryTabs[directory.id] = directory
         tabs.openFileTabs = [.init(id: directory.id, path: "Files", directoryPath: "", isDirectory: true)]
@@ -137,7 +137,7 @@ struct WorkbenchContentContextTests {
 
     @Test
     func filePreviewUsesItsDirectoryAndColdWorkspaceUsesHome() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/project/readme.md", directoryPath: "/project")
         tabs.openFileTabs = [file]
         tabs.selectedFileTabId = file.id
@@ -151,7 +151,7 @@ struct WorkbenchContentContextTests {
 
     @Test(arguments: [false, true])
     func selectedFilesDirectoryFollowsSplitSide(isDirectory: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let leftDirectory = FileBrowserTab(path: "/left/current")
         let rightDirectory = FileBrowserTab(path: "/right/current")
         let left = OpenFileTab(id: leftDirectory.id, path: "/left/readme.md", directoryPath: "/left", isDirectory: isDirectory)
@@ -209,7 +209,7 @@ struct WorkbenchContentContextTests {
 
     @Test
     func searchCreatesOnlyWhenNoDirectoryTabIsSelected() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let directory = FileBrowserTab(path: "/project")
         var creationRequests = 0
         tabs.focusContentSearch {

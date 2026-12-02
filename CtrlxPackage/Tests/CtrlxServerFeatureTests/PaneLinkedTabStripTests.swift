@@ -8,18 +8,18 @@ import Testing
 struct PaneLinkedTabStripTests {
     @Test("Dissolving two members does not confuse equal retained slots with an unchanged source group")
     func dissolvedGroupsWithEqualIndex() {
-        let tabs = SessionFileTabsState(), b = TabDragPayload.window("@1"), group = UUID()
+        let tabs = RoomFileTabsState(), b = TabDragPayload.window("@1"), group = UUID()
         func file(_ path: String, pane: String) -> FileBrowserTab {
             FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: pane, initialDirectory: path))
         }
         let x = file("/x", pane: "%1"), y = file("/y", pane: "%2"), s = file("/s", pane: "%1"), t = file("/t", pane: "%2")
         let xp = TabDragPayload.file(x.id), yp = TabDragPayload.file(y.id), sp = TabDragPayload.file(s.id), tp = TabDragPayload.file(t.id)
-        let ids: [TabDragPayload: SessionTabID] = [b: .window(UUID()), xp: .file(x.id), yp: .file(y.id), sp: .file(s.id), tp: .file(t.id)]
+        let ids: [TabDragPayload: RoomTabID] = [b: .window(UUID()), xp: .file(x.id), yp: .file(y.id), sp: .file(s.id), tp: .file(t.id)]
         tabs.tabOrder = [xp, yp, b, sp, tp]
         tabs.directoryTabs = [x.id: x, y.id: y, s.id: s, t.id: t]
         tabs.sharedOrdersTabGroups = true
         tabs.sharedManualTabGroups = [xp: group, yp: group]
-        var layout = SessionTabLayout(order: tabs.tabOrder.compactMap { ids[$0] }, groups: [.file(x.id): group, .file(y.id): group], revision: 3, ordersGroups: true)
+        var layout = RoomTabLayout(order: tabs.tabOrder.compactMap { ids[$0] }, groups: [.file(x.id): group, .file(y.id): group], revision: 3, ordersGroups: true)
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, done in
             let applied = layout.apply(edit, catalog: layout.order)
             #expect(applied)
@@ -39,13 +39,13 @@ struct PaneLinkedTabStripTests {
 
     @Test("A returning member marks the new position of an existing source group")
     func returningMemberMovesExistingSourceGroup() throws {
-        let tabs = SessionFileTabsState(), a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2"), c = TabDragPayload.window("@3")
+        let tabs = RoomFileTabsState(), a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2"), c = TabDragPayload.window("@3")
         let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/s")), x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x"))
         let sp = TabDragPayload.file(s.id), xp = TabDragPayload.file(x.id), y = TabDragPayload.file(UUID()), z = TabDragPayload.file(UUID()), group = UUID()
-        let ids: [TabDragPayload: SessionTabID] = [a: .window(UUID()), b: .window(UUID()), c: .window(UUID()), sp: .file(s.id), xp: .file(x.id), y: .file(UUID()), z: .file(UUID())]
+        let ids: [TabDragPayload: RoomTabID] = [a: .window(UUID()), b: .window(UUID()), c: .window(UUID()), sp: .file(s.id), xp: .file(x.id), y: .file(UUID()), z: .file(UUID())]
         tabs.tabOrder = [a, b, c, sp, xp, y, z]
         tabs.directoryTabs = [s.id: s, x.id: x]
-        var layout = try SessionTabLayout(order: tabs.tabOrder.compactMap { ids[$0] }, groups: [#require(ids[xp]): group, #require(ids[y]): group, #require(ids[z]): group], revision: 2, ordersGroups: true)
+        var layout = try RoomTabLayout(order: tabs.tabOrder.compactMap { ids[$0] }, groups: [#require(ids[xp]): group, #require(ids[y]): group, #require(ids[z]): group], revision: 2, ordersGroups: true)
         tabs.sharedManualTabGroups = [xp: group, y: group, z: group]
         tabs.sharedOrdersTabGroups = true
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, done in
@@ -67,13 +67,13 @@ struct PaneLinkedTabStripTests {
 
     @Test("A restored source group uses the complete interleaved strip for its insertion line")
     func restoredSourceGroupBetweenTerminals() throws {
-        let tabs = SessionFileTabsState(), a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2"), c = TabDragPayload.window("@3")
+        let tabs = RoomFileTabsState(), a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2"), c = TabDragPayload.window("@3")
         let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/s")), x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%2", initialDirectory: "/x"))
         let sp = TabDragPayload.file(s.id), xp = TabDragPayload.file(x.id), y = TabDragPayload.file(UUID()), z = TabDragPayload.file(UUID()), group = UUID()
-        let ids: [TabDragPayload: SessionTabID] = [a: .window(UUID()), b: .window(UUID()), c: .window(UUID()), sp: .file(s.id), xp: .file(x.id), y: .file(UUID()), z: .file(UUID())]
+        let ids: [TabDragPayload: RoomTabID] = [a: .window(UUID()), b: .window(UUID()), c: .window(UUID()), sp: .file(s.id), xp: .file(x.id), y: .file(UUID()), z: .file(UUID())]
         tabs.tabOrder = [a, sp, b, c, xp, y, z]
         tabs.directoryTabs = [s.id: s, x.id: x]
-        var layout = try SessionTabLayout(order: tabs.tabOrder.compactMap { ids[$0] }, groups: [#require(ids[xp]): group, #require(ids[y]): group, #require(ids[z]): group], revision: 2, ordersGroups: true)
+        var layout = try RoomTabLayout(order: tabs.tabOrder.compactMap { ids[$0] }, groups: [#require(ids[xp]): group, #require(ids[y]): group, #require(ids[z]): group], revision: 2, ordersGroups: true)
         tabs.sharedManualTabGroups = [xp: group, y: group, z: group]
         tabs.sharedOrdersTabGroups = true
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, done in
@@ -95,7 +95,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("Group ordering moves automatic groups before standalone tabs and previews the same slot")
     func movesAutomaticGroup() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2")
         let file = FileBrowserTab(path: "/file", sourcePaneID: "%1")
         let x = TabDragPayload.file(file.id)
@@ -103,7 +103,7 @@ struct PaneLinkedTabStripTests {
         let order = [a, b, x]
         let hover = WorkbenchTabHover(tab: x, placement: .before(a), sourcePaneID: "%1", group: [x])
         #expect(TabStripInsertion.resolve(hover, order: order, tabs: tabs, paneOrder: ["%1"]) == .init(row: .tab(a), side: .before))
-        let entries = try #require(SessionTabEntry.movingGroup([x], before: a, in: tabs.tabStripEntries(order)))
+        let entries = try #require(RoomTabEntry.movingGroup([x], before: a, in: tabs.tabStripEntries(order)))
         tabs.ordersTabGroups = true
         #expect(tabs.tabStripEntries(entries.flatMap(\.tabs)).map(\.id) == [.group(.pane("%1")), .tab(a), .tab(b)])
         let saved = LayoutSnapshotMapper.snapshot(from: tabs, fileBrowser: nil, tabOrder: entries.flatMap(\.tabs)) { id in id == "@1" ? 1 : 2 }
@@ -125,28 +125,28 @@ struct PaneLinkedTabStripTests {
 
     @Test("Ungrouping or adding a terminal keeps automatic groups behind numbered terminal slots")
     func sharedOrderKeepsAutomaticGroupsBehindTerminals() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let panes = (1...3).map { index in
             PaneState(paneId: "%\(index)", sessionName: "work", windowIndex: index, tmuxWindowId: "@\(index)", paneIndex: 0)
         }
         let a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2"), c = TabDragPayload.window("@3")
-        let aID = SessionTabID.window(UUID()), bID = SessionTabID.window(UUID()), cID = SessionTabID.window(UUID())
+        let aID = RoomTabID.window(UUID()), bID = RoomTabID.window(UUID()), cID = RoomTabID.window(UUID())
         let left = FileBrowserTab(path: "/left", sourcePaneID: "%1")
         let right = FileBrowserTab(path: "/right", sourcePaneID: "%2")
         tabs.directoryTabs[left.id] = left
         tabs.directoryTabs[right.id] = right
         let x = TabDragPayload.file(left.id), y = TabDragPayload.file(right.id)
-        let xID = SessionTabID.file(left.id), yID = SessionTabID.file(right.id)
+        let xID = RoomTabID.file(left.id), yID = RoomTabID.file(right.id)
         let ids = [a: aID, b: bID, c: cID, x: xID, y: yID]
         let catalog = [aID, bID, xID, yID]
-        func displayed(_ layout: SessionTabLayout, _ order: [TabDragPayload]) -> [TabDragPayload] {
+        func displayed(_ layout: RoomTabLayout, _ order: [TabDragPayload]) -> [TabDragPayload] {
             let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout)
             let displayedOrder = tabs.presentedTabOrder(order, panes: panes, layout: snapshot)
             tabs.sharedManualTabGroups = snapshot.groups
             return tabs.tabStripEntries(displayedOrder).flatMap(\.tabs)
         }
 
-        var layout = SessionTabLayout(order: catalog)
+        var layout = RoomTabLayout(order: catalog)
         let grouped = layout.apply(.group(xID, with: [aID]), catalog: catalog)
         #expect(grouped && displayed(layout, [a, b, x, y]) == [a, x, b, y])
         let ungrouped = layout.apply(.ungroup(aID), catalog: catalog)
@@ -161,7 +161,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("Leaving a manual group previews the file's restored automatic position")
     func restoredPaneDropPreview() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2"), c = TabDragPayload.window("@3")
         let file = FileBrowserTab(path: "/project", sourcePaneID: "%1")
         let source = TabDragPayload.file(file.id)
@@ -180,7 +180,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("A cross-split drop next to a group member previews the group's new position")
     func retainedManualGroupDropPreview() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = FileBrowserTab(path: "/project", sourcePaneID: "%1")
         let source = TabDragPayload.file(file.id), terminal = TabDragPayload.window("@2")
         let right: [TabDragPayload] = [.git, terminal]
@@ -200,15 +200,15 @@ struct PaneLinkedTabStripTests {
 
     @Test("A trailing drop skips the last group member when it returns to its source pane", arguments: [false, true], [false, true])
     func trailingDropPreviewsDissolvingGroup(isShared: Bool, hasLeadingTab: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2")
         let file = FileBrowserTab(path: "/project", sourcePaneID: "%1")
         let x = TabDragPayload.file(file.id)
         let group = UUID()
-        let aID = SessionTabID.window(UUID()), xID = SessionTabID.file(file.id)
+        let aID = RoomTabID.window(UUID()), xID = RoomTabID.file(file.id)
         let ids = [a: aID, x: xID]
         let catalog = [xID, aID]
-        var layout = SessionTabLayout(order: catalog, groups: [xID: group, aID: group], revision: 1)
+        var layout = RoomTabLayout(order: catalog, groups: [xID: group, aID: group], revision: 1)
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, confirm in
             let applied = layout.apply(edit, catalog: catalog)
             #expect(applied)
@@ -240,7 +240,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("Restored pane groups preview their position after the surviving top-level tabs", arguments: [false, true], [false, true])
     func restoredPaneInsertionStaysAfterTerminals(isShared: Bool, groupBeforeTerminal: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let first = FileBrowserTab(path: "/first", sourcePaneID: "%1")
         let second = FileBrowserTab(path: "/second", sourcePaneID: "%2")
         let x = TabDragPayload.file(first.id), y = TabDragPayload.file(second.id), b = TabDragPayload.window("@2")
@@ -248,10 +248,10 @@ struct PaneLinkedTabStripTests {
         tabs.tabOrder = groupBeforeTerminal ? [x, y, b] : [b, x, y]
 
         let group = UUID()
-        let xID = SessionTabID.file(first.id), yID = SessionTabID.file(second.id), bID = SessionTabID.window(UUID())
+        let xID = RoomTabID.file(first.id), yID = RoomTabID.file(second.id), bID = RoomTabID.window(UUID())
         let ids = [x: xID, y: yID, b: bID]
         let catalog = tabs.tabOrder.compactMap { ids[$0] }
-        var layout = SessionTabLayout(order: catalog, groups: [xID: group, yID: group], revision: 1)
+        var layout = RoomTabLayout(order: catalog, groups: [xID: group, yID: group], revision: 1)
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, confirm in
             let applied = layout.apply(edit, catalog: catalog)
             #expect(applied)
@@ -284,7 +284,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("A dissolving manual group uses a surviving pane group as its preview anchor", arguments: [false, true], [false, true])
     func paneInsertionPrefersSurvivingGroup(isShared: Bool, anchorPrecedesSource: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let anchorPane = anchorPrecedesSource ? "%1" : "%3"
         let sourcePane = anchorPrecedesSource ? "%3" : "%1"
         let anchor = FileBrowserTab(path: "/anchor", sourcePaneID: anchorPane)
@@ -295,10 +295,10 @@ struct PaneLinkedTabStripTests {
         tabs.tabOrder = [b, c, a]
 
         let group = UUID()
-        let aID = SessionTabID.file(anchor.id), bID = SessionTabID.file(peer.id), cID = SessionTabID.file(source.id)
+        let aID = RoomTabID.file(anchor.id), bID = RoomTabID.file(peer.id), cID = RoomTabID.file(source.id)
         let ids = [a: aID, b: bID, c: cID]
         let catalog = [bID, cID, aID]
-        var layout = SessionTabLayout(order: catalog, groups: [bID: group, cID: group], revision: 1)
+        var layout = RoomTabLayout(order: catalog, groups: [bID: group, cID: group], revision: 1)
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, confirm in
             let applied = layout.apply(edit, catalog: catalog)
             #expect(applied)
@@ -331,7 +331,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("Transient tab order restores without recreating content, including delayed catalogs")
     func restoredOrder() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = FileBrowserTab(path: "/project", sourcePaneID: "%1")
         var web = BrowserTab(url: URL(fileURLWithPath: "/unused"), sourcePaneID: "%1")
         web.isAgentBrowser = true
@@ -345,7 +345,7 @@ struct PaneLinkedTabStripTests {
         #expect(decoded.linkedTabOrder == [.browser(web.id), .file(file.id)])
         #expect(!SavedFolderLayout(linkedTabOrder: [.browser(web.id)]).isEmpty)
         #expect(SavedFolderLayout().isEmpty)
-        let restored = SessionFileTabsState()
+        let restored = RoomFileTabsState()
         LayoutSnapshotMapper.apply(decoded, to: restored, fileBrowser: nil, windowIdForIndex: { _ in nil }, makeBrowserState: { BrowserTabState(initialURL: $0.url) })
         #expect(restored.openBrowserTabs.isEmpty)
         restored.recordVisibleTabOrder([.file(file.id)])
@@ -358,7 +358,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("Mac grouping uses actual pane metadata, including mixed Host browser/simulator tabs")
     func groupingAndDrop() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = FileBrowserTab(path: "/project", sourcePaneID: "%1")
         let web = UUID(), sim = UUID(), other = UUID()
         tabs.directoryTabs[file.id] = file
@@ -376,7 +376,7 @@ struct PaneLinkedTabStripTests {
 
     @Test("Keyboard navigation uses displayed groups for local and shared manual grouping", arguments: [false, true])
     func navigationUsesDisplayedGroups(shared: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let first = FileBrowserTab(path: "/first", sourcePaneID: "%1")
         let second = FileBrowserTab(path: "/second", sourcePaneID: "%2")
         let automatic = FileBrowserTab(path: "/automatic", sourcePaneID: "%1")
@@ -394,11 +394,11 @@ struct PaneLinkedTabStripTests {
             tabs.manualTabGroups = [x: group, y: group]
         }
         let entries = tabs.tabStripEntries([terminal, x, sourceChild, y])
-        #expect(SessionTabEntry.navigationDestination(from: x, in: entries, direction: 1) == .tab(y))
-        #expect(SessionTabEntry.navigationDestination(from: y, in: entries, direction: -1) == .tab(x))
-        #expect(SessionTabEntry.navigationDestination(from: y, in: entries, direction: 1) == .tab(terminal))
-        #expect(SessionTabEntry.navigationDestination(from: terminal, in: entries, direction: -1) == .tab(y))
-        #expect(SessionTabEntry.navigationDestination(from: sourceChild, in: entries, direction: 1) == .sourcePane("%1"))
-        #expect(SessionTabEntry.navigationDestination(from: sourceChild, in: entries, direction: -1) == .sourcePane("%1"))
+        #expect(RoomTabEntry.navigationDestination(from: x, in: entries, direction: 1) == .tab(y))
+        #expect(RoomTabEntry.navigationDestination(from: y, in: entries, direction: -1) == .tab(x))
+        #expect(RoomTabEntry.navigationDestination(from: y, in: entries, direction: 1) == .tab(terminal))
+        #expect(RoomTabEntry.navigationDestination(from: terminal, in: entries, direction: -1) == .tab(y))
+        #expect(RoomTabEntry.navigationDestination(from: sourceChild, in: entries, direction: 1) == .sourcePane("%1"))
+        #expect(RoomTabEntry.navigationDestination(from: sourceChild, in: entries, direction: -1) == .sourcePane("%1"))
     }
 }

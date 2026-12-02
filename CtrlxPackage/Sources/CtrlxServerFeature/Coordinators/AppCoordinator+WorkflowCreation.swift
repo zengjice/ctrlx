@@ -9,16 +9,16 @@ extension AppCoordinator {
         workflowAgentLaunchOptions().map(\.id)
     }
 
-    func workflowAgentLaunchOptions() -> [SessionLaunchAgent] {
+    func workflowAgentLaunchOptions() -> [RoomLaunchAgent] {
         localAgentLaunchAgents().filter { pluginRegistry?.core($0.id) is any AgentWorkflowProviding }
     }
 
-    var workflowAgentDirectorySource: SessionDirectorySource {
+    var workflowAgentDirectorySource: RoomDirectorySource {
         .init(id: "local", create: { request in
-            @Dependency(SessionDirectoryClient.self) var client
+            @Dependency(RoomDirectoryClient.self) var client
             return try await client.create(request)
         }) { request in
-            @Dependency(SessionDirectoryClient.self) var client
+            @Dependency(RoomDirectoryClient.self) var client
             return try await client.list(request)
         }
     }
@@ -55,7 +55,7 @@ extension AppCoordinator {
                 )
                 serverID = session.identity.serverID
             } else {
-                let prepared = try await SessionLaunchPreparation.prepare(
+                let prepared = try await RoomLaunchPreparation.prepare(
                     path: request.workingDirectory, pluginID: pluginID, requireAgentLaunch: true,
                     core: core, providerID: request.providerID
                 )

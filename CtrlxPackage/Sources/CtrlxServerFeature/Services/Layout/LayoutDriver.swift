@@ -70,7 +70,7 @@
         /// Applies a session-scoped color (or clears it when nil) through the
         /// same MirrorWindowManager path the CLI's `set-color` uses.
         public typealias ColorApplier = @Sendable (
-            _ color: SessionColor?,
+            _ color: RoomColor?,
             _ sessionName: String,
             _ identity: WorkspacePaneIdentity
         ) async throws -> Void
@@ -424,7 +424,7 @@
                     )
                     let captured = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: bootstrap.identity.serverID)
                     guard captured.identity.sessionID == bootstrap.identity.sessionID else {
-                        throw TmuxError.commandFailed(message: "The layout session changed. Apply the layout again.")
+                        throw TmuxError.commandFailed(message: "The room for this layout changed. Apply the layout again.")
                     }
                     windowPane = captured
                     firstPaneId = captured.info.paneId

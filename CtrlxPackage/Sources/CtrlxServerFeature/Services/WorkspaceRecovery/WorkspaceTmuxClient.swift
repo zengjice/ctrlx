@@ -206,8 +206,8 @@ actor WorkspaceTmuxRecovery {
     private static func state(from rows: [Row]) throws -> WorkspaceTmuxState {
         var result = WorkspaceTmuxState(serverID: rows.first?.fields[0], sessions: [])
         guard rows.allSatisfy({ $0.fields[0] == result.serverID }) else { throw WorkspaceRecoveryError("Tmux changed during capture.") }
-        for (sessionRuntime, sessionRows) in Dictionary(grouping: rows, by: \.sessionID).sorted(by: { $0.key < $1.key }) {
-            guard let first = sessionRows.first, let sessionID = UUID(uuidString: first.fields[3]) else {
+        for (sessionRuntime, roomRows) in Dictionary(grouping: rows, by: \.sessionID).sorted(by: { $0.key < $1.key }) {
+            guard let first = roomRows.first, let sessionID = UUID(uuidString: first.fields[3]) else {
                 throw WorkspaceRecoveryError("Missing persistent session identity.")
             }
             func optional(_ field: Int) -> String? {
@@ -224,7 +224,7 @@ actor WorkspaceTmuxRecovery {
             if first.fields[17] == "1" {
                 result.incompleteSessionIDs.insert(sessionID)
             }
-            for (runtime, windowRows) in Dictionary(grouping: sessionRows, by: \.windowID) {
+            for (runtime, windowRows) in Dictionary(grouping: roomRows, by: \.windowID) {
                 guard
                     let row = windowRows.first, let id = UUID(uuidString: row.fields[12]),
                     let index = Int(row.fields[8]), let parsed = TmuxLayoutParser.parse(row.fields[11]) else {

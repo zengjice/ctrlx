@@ -6,14 +6,14 @@ mutations: run only the operation the user requested.
 ## Session labels versus window names
 
 ```bash
-ctrlx set-title 'Build service' --session work
-ctrlx set-color blue --session work
-ctrlx set-emoji rocket --session work
+ctrlx set-title 'Build service' --room work
+ctrlx set-color blue --room work
+ctrlx set-emoji rocket --room work
 ctrlx rename-window work:1 logs
 ```
 
 Title/color/emoji apply to the whole session; they do not rename its tmux name
-or individual tabs. They accept `--session`, otherwise use the calling pane's
+or individual tabs. They accept `--room`, otherwise use the calling pane's
 session. Passing `--pane` or `--window` does not retarget these label commands.
 `rename-window` takes two positional arguments; it also disables tmux's automatic
 rename for that window. An empty window name is invalid.
@@ -29,14 +29,14 @@ rename for that window. An empty window name is invalid.
 ## Activity and progress
 
 ```bash
-ctrlx session-state working --pane %3
+ctrlx room-state working --pane %3
 ctrlx set-progress 50 --pane %3
 ctrlx set-progress clear --pane %3
-ctrlx session-state clear --pane %3
+ctrlx room-state clear --pane %3
 ```
 
-`session-state` accepts working/idle/waiting/clear. `--pane` affects one pane;
-`--session` affects that session's panes. This is a display override, not a change
+`room-state` accepts working/idle/waiting/clear. `--pane` affects one pane;
+`--room` affects that session's panes. This is a display override, not a change
 to the running agent; subsequent activity events may clear it.
 
 Progress accepts 0–100, indeterminate, warning, error, clear/none/empty. CLI and
@@ -70,7 +70,7 @@ ctrlx start-project /path/to/project --agent claude-code -- --resume
 `plugin_id`. The CLI's `start-project` defaults to **Codex**; use `--agent <plugin-id>`
 to choose another agent. Nonempty arguments after `--` replace the plugin's default
 launch arguments. The [socket API](api-reference.md) accepts the same choice through
-`project.start`'s `plugin_id`. `new-session --path` follows the app's auto-run
+`project.start`'s `plugin_id`. `new-room --path` follows the app's auto-run
 setting instead.
 
 ## Agent collaboration

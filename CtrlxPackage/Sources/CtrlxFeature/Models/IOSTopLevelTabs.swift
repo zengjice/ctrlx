@@ -17,10 +17,10 @@ enum IOSTopLevelTabID: Codable, Hashable, Sendable {
         }
     }
 
-    var sessionTabID: SessionTabID? {
+    var roomTabID: RoomTabID? {
         switch self {
         case let .window(id): .window(id)
-        case let .resource(tab): tab.sessionTabID
+        case let .resource(tab): tab.roomTabID
         case .legacyWindow: nil
         }
     }
@@ -32,15 +32,15 @@ extension IOSPaneLinkedTabs {
         PaneLinkedTabs.ordered(windows.map(IOSTopLevelTabID.init(window:)) + items.filter { sourcePaneID($0) == nil }.map(IOSTopLevelTabID.resource), stored: stored)
     }
 
-    func initialSharedOrder(topLevelOrder: [IOSTopLevelTabID]) -> [SessionTabID] {
-        let order = topLevel(stored: topLevelOrder).compactMap(\.sessionTabID)
-            + groups.filter { $0.id != nil }.flatMap(\.items).map(\.sessionTabID)
+    func initialSharedOrder(topLevelOrder: [IOSTopLevelTabID]) -> [RoomTabID] {
+        let order = topLevel(stored: topLevelOrder).compactMap(\.roomTabID)
+            + groups.filter { $0.id != nil }.flatMap(\.items).map(\.roomTabID)
         return order.filter { !isPrivateFile($0) }
     }
 
     func movingPrivateTab(
-        _ source: SessionTabID, before targets: [SessionTabID], side: InsertionSide = .before,
-        layout: SessionTabLayout, stored: [IOSTopLevelTabID]
+        _ source: RoomTabID, before targets: [RoomTabID], side: InsertionSide = .before,
+        layout: RoomTabLayout, stored: [IOSTopLevelTabID]
     ) -> [IOSTopLevelTabID]? {
         guard isPrivateFile(source) || (targets.count == 1 && targets.contains(where: isPrivateFile)) else { return nil }
         let entries = sharedEntries(layout, topLevelOrder: stored)
@@ -53,7 +53,7 @@ extension IOSPaneLinkedTabs {
             moved.append(entry)
         }
         // A local move can only change the positions of private rows.
-        let privateRows = Set(entries.compactMap { entry -> SessionTabEntry<SessionTabID>.ID? in
+        let privateRows = Set(entries.compactMap { entry -> RoomTabEntry<RoomTabID>.ID? in
             guard case let .tab(tab) = entry, isPrivateFile(tab) else { return nil }
             return entry.id
         })
@@ -61,7 +61,7 @@ extension IOSPaneLinkedTabs {
 
         // Save visible group members as anchors using the existing tab IDs.
         let current = windows.map(IOSTopLevelTabID.init(window:)) + items.map(IOSTopLevelTabID.resource)
-        let byID = Dictionary(current.compactMap { tab in tab.sessionTabID.map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(current.compactMap { tab in tab.roomTabID.map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })
         let order = moved.flatMap(\.tabs).compactMap { byID[$0] }
         return mergingTopLevelOrder(order, into: current, stored: stored)
     }
@@ -73,9 +73,9 @@ extension IOSPaneLinkedTabs {
         return mergingTopLevelOrder(reordered, into: current, stored: stored)
     }
 
-    func topLevelOrder(for order: [SessionTabID], stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {
+    func topLevelOrder(for order: [RoomTabID], stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {
         let current = windows.map(IOSTopLevelTabID.init(window:)) + items.map(IOSTopLevelTabID.resource)
-        let byID = Dictionary(current.compactMap { tab in tab.sessionTabID.map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(current.compactMap { tab in tab.roomTabID.map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })
         return mergingTopLevelOrder(order.compactMap { byID[$0] }, into: current, stored: stored)
     }
 

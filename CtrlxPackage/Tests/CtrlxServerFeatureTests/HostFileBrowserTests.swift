@@ -510,7 +510,7 @@ struct HostFileBrowserTests {
 struct FileBrowserLayoutTests {
     @Test("Host IDs, not directory or window, identify Files presentation")
     func terminalFilesUseHostIDs() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let descriptor = HostFileTab(sessionName: "work", windowID: "@1", sourcePaneID: "%1", initialDirectory: "/host")
         let model = FileBrowserTab(hostTab: descriptor)
         tabs.directoryTabs[model.id] = model
@@ -526,14 +526,14 @@ struct FileBrowserLayoutTests {
         #expect(model.selectedFile == "/host/other/report.md")
         #expect(tabs.selectedRight == .file(model.id))
         let saved = LayoutSnapshotMapper.snapshot(from: tabs, fileBrowser: nil, windowIndexForId: { _ in 0 })
-        let restored = SessionFileTabsState()
+        let restored = RoomFileTabsState()
         LayoutSnapshotMapper.apply(saved, to: restored, fileBrowser: nil, windowIdForIndex: { _ in nil }, makeBrowserState: { BrowserTabState(initialURL: $0.url) })
         #expect(restored.openFileTabs.isEmpty)
     }
 
     @Test("Selecting a new terminal replaces Files/browser content without closing tabs or disturbing the right pane", arguments: [true, false])
     func newTerminalClearsAuxiliarySelection(fromFiles: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let directory = FileBrowserTab(path: "/host/project")
         let browser = try BrowserTab(url: #require(URL(string: "https://example.com")))
         tabs.directoryTabs[directory.id] = directory
@@ -556,7 +556,7 @@ struct FileBrowserLayoutTests {
 
     @Test
     func rightSideTerminalDoesNotReplaceLeftFiles() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let fileID = UUID()
         tabs.selectedFileTabId = fileID
         tabs.rightSide = [.window("@right")]
@@ -568,7 +568,7 @@ struct FileBrowserLayoutTests {
 
     @Test
     func directorySelectionNeverLeavesALegacyExplorerBehind() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let directory = FileBrowserTab(path: "/host/project")
         tabs.directoryTabs[directory.id] = directory
         tabs.openFileTabs = [.init(id: directory.id, path: "Files", directoryPath: "", isDirectory: true)]
@@ -595,7 +595,7 @@ struct FileBrowserLayoutTests {
 
     @Test
     func editorSelectionStillKeepsItsLegacyTree() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let editor = OpenFileTab(path: "/host/file.swift", directoryPath: "/host")
         tabs.openFileTabs = [editor]
         tabs.selectedBrowserTabId = UUID()
@@ -616,7 +616,7 @@ struct FileBrowserLayoutTests {
                 calls.withValue { $0.append(arguments) }
                 return .init(exitCode: 0, stdout: Data("/host/fresh-cwd\n".utf8), stderr: Data())
             })
-            $0[SessionDirectoryClient.self].resolve = { path in
+            $0[RoomDirectoryClient.self].resolve = { path in
                 if path == "/deleted" {
                     throw FileBrowserError.message("Deleted directory")
                 }
@@ -654,7 +654,7 @@ struct FileBrowserLayoutTests {
 
     @Test
     func directoryTabsSurvivePrivateViewerLayoutRoundTrip() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let first = FileBrowserTab(path: "/host/project1", sourcePaneID: "%42")
         first.expanded = ["/host/project1/src"]
         first.selectedFile = "/host/project1/README.md"
@@ -668,7 +668,7 @@ struct FileBrowserLayoutTests {
         tabs.selectedRight = .file(second.id)
         tabs.selectedFileTabId = first.id
         let saved = LayoutSnapshotMapper.viewerPrivateLayout(from: LayoutSnapshotMapper.snapshot(from: tabs, fileBrowser: nil, windowIndexForId: { _ in 0 }))
-        let restored = SessionFileTabsState()
+        let restored = RoomFileTabsState()
         let decoded = try JSONDecoder().decode(SavedFolderLayout.self, from: JSONEncoder().encode(saved))
         LayoutSnapshotMapper.apply(decoded, to: restored, fileBrowser: nil, windowIdForIndex: { _ in nil }, makeBrowserState: { BrowserTabState(initialURL: $0.url) })
         #expect(restored.openFileTabs.count == 2)
@@ -684,7 +684,7 @@ struct FileBrowserLayoutTests {
 
     @Test
     func legacyExplorerBecomesAnOrdinaryClosableTab() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.tabOrder = [.window("@1"), .fileExplorer]
         tabs.rightSide = [.fileExplorer]
         tabs.selectedRight = .fileExplorer

@@ -78,7 +78,7 @@ public enum TabReorderScenario {
 
         // ── Phase 1: Pure-terminal drag persists to tmux ──────────
         // This must run before opening a Browser/File tab: those features
-        // materialise SessionFileTabsState and previously masked the bug.
+        // materialise RoomFileTabsState and previously masked the bug.
         TestStep.log("Phase 1: Drag winC to the leading edge of winA")
         TestStep.macDragElement(
             from: .labelContains("tabreorder:2 winC"),

@@ -12,7 +12,7 @@ CtrlX 是一款面向多 Agent 协作的 AI 工作台。用带上下文的语音
 | --- | --- |
 | **多 Agent 管理与调度** | **多种 Agent**：Codex、Claude Code、Traex、OpenCode、pi、omp，可通过插件扩展。 |
 | | **可靠的 Workflow**：按你确认的分工、步骤和交接条件执行。 |
-| **跨端能力** | **自由切换设备**：Mac、iPhone 接续同一会话，任务留在 Host 上运行。 |
+| **跨端能力** | **自由切换设备**：Mac、iPhone 接续同一个 Room，任务留在 Host 上运行。 |
 | | **跨用户 Agent 协作（规划中）**：不同 Mac 上的 Agent 加入同一 Room。 |
 | **上下文增强** | **上下文语音输入**：结合项目和终端内容，辅助纠正名称、路径和术语。 |
 | | **快速 Fork**：带着已有讨论，分出 Agent 处理另一项需求或 bug。 |
@@ -51,12 +51,12 @@ iPhone 断开后，任务继续在 Mac 上运行；需要答复时会通知你�
 
 ## 产品架构
 
-Agent、**Orbie**、**Workflow** 和工作台工具都运行在你自己的 **Host Mac** 上；**Viewer** 通过 **Relay** 接入。下图包含目标形态：跨用户 **Room** 和 **Android Viewer** 仍在规划中。
+Agent、**Orbie**、**Workflow** 和工作台工具都运行在你自己的 **Host Mac** 上；**Viewer** 通过 **Relay** 接入。下图包含目标形态：跨用户 **Room 协作**和 **Android Viewer** 仍在规划中。
 
 ![CtrlX 目标架构。Orbie 和 Workflow 位于你的 Host 上，Orbie 可通过经过核验的 Host 命令管理本机 Workflow。Room 内的开发 Agent 使用 Codex，测试 Agent 使用 Claude Code。Lin、Mia 和 Sam 的 Agent 将经 Relay 从各自的 Host 加入。已配对的 iPhone 和 Mac 也通过 Relay 接入，Android Viewer 在规划中。](docs/assets/ctrlx-architecture.svg)
 
 - **远程控制。** iOS 和 macOS **Viewer** 已支持通过 **Relay** 端到端加密接入你的 Host。Android Viewer 在规划中。
-- **跨 Host 协作。** 目前，同一工作流的 Agent 在同一台 Host 上执行任务。规划中的 **Room** 把做同一件事的 Agent 聚在一起，同事的 Agent 可以经 Relay 加入，仍在各自的 Mac 上工作。
+- **跨 Host 协作。** 目前，同一工作流的 Agent 在同一台 Host 上执行任务。现有 **Room** 在同一台 Host 上组织终端、Agent 和资源标签。跨 Host 协作仍在规划中，届时同事的 Agent 可以经 Relay 加入 Room，仍在各自的 Mac 上工作。
 
 ## 开始使用
 
@@ -69,7 +69,7 @@ brew install tmux
 curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh | bash
 ```
 
-打开 CtrlX 就能看到已有的 tmux 会话，只用普通终端也可以。要使用 Agent，先在这台 Mac 上安装并登录它的 CLI，在 **Settings → Agents** 配置集成，然后选 **New Session → Start in Directory…** 打开项目。已有会话里用 **+ → New Agent…** 添加标签。
+打开 CtrlX 就能看到 Room 列表，其中包括已有的 tmux 会话，只用普通终端也可以。要使用 Agent，先在这台 Mac 上安装并登录它的 CLI，在 **Settings → Agents** 配置集成，然后选 **New Room → Start in Directory…** 打开项目。已有 Room 里用 **+ → New Agent…** 添加标签。
 
 第一次可以点麦克风问「这个项目怎么在本地跑起来？」再点一下结束录音，核对草稿后发送。
 
@@ -79,7 +79,7 @@ CtrlX 内置 Codex、Claude Code 和 Traex 集成，另有 OpenCode、pi 和 omp
 
 1. **安装 Viewer。** 在另一台 Mac 或 iPhone（**iOS 18 或更新版本**）上安装 CtrlX。
 2. **选择同一 Relay。** 两端都使用托管中继 `wss://ctrlx.zengjice.com:7001`，或都填入你的自建中继地址。如果 Relay 要求访问密钥，请先在 Host 的 **Settings → Relay** 保存密钥，再生成配对码。[Relay 访问密钥](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
-3. **输入配对码。** 在运行 Agent 的 Mac（Host）上生成配对码，在 Viewer 输入，打开原来的会话即可继续工作。
+3. **输入配对码。** 在运行 Agent 的 Mac（Host）上生成配对码，在 Viewer 输入，打开原来的 Room 即可继续工作。
 
 如果已有适用于这台 iPhone 的 CtrlX 签名 IPA，用 USB 把 iPhone 连到 Mac，在 Mac 版 CtrlX 中选择 **File → Install IPA on iPhone…** 即可安装。也可以用 Xcode 本地构建并签名。[本地签名安装](RELEASE.md#local-overwrite-installation)
 

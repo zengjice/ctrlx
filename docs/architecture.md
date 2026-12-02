@@ -46,7 +46,7 @@ Important owners:
 - `MirrorWindowManager`: local pane/session state and attention.
 - `TerminalStreamService`: per-Viewer terminal subscriptions and batching.
 - `ConnectedViewerManager` / `ConnectedViewer`: Host-side paired connections.
-- `ViewerConnectionManager` / `ViewerConnection` and `SessionStore` in
+- `ViewerConnectionManager` / `ViewerConnection` and `RoomStore` in
   `CtrlxCommon`: Viewer-side connection/state reused by Mac and iOS.
 - `PluginRegistry`, `IngressSocketServer`, `PluginEventDispatcher`:
   agent integration, owned and wired by the coordinator.
@@ -142,7 +142,12 @@ Details: [services](services-reference.md) and
 
 A Viewer can connect to multiple Hosts. Connection ownership uses `pairId`;
 pane state uses `PaneKey(pairId, paneId)`, since tmux IDs collide across Hosts.
-A Mac's local pane state and its remote `SessionStore` are distinct.
+A Room is the workbench container for terminal, Agent, and resource tabs on a
+single Host. Local and remote Rooms use the same user-facing terminology. tmux
+sessions provide terminal execution, and native Agent sessions carry conversation
+identity. Mixed-version peers keep using the existing session wire fields.
+
+A Mac's local pane state and its remote `RoomStore` are distinct.
 
 Peers negotiate version compatibility; optional capabilities in session state
 gate newer commands before transmission. An old Host accepting the handshake

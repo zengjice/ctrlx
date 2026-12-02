@@ -14,7 +14,7 @@ struct MacPendingAttentionButton: View {
         let local = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: Array(windowManager.presentedPaneStates.values)) {
             coordinator.agentID(forPane: $0.paneId)
         }
-        let remote = coordinator.remoteSessionStore.map {
+        let remote = coordinator.remoteRoomStore.map {
             PendingAttentionItem.items(hosts: settings.pairedHosts, paneStates: $0.paneStates, catalogs: $0.workspaceCatalogsByHost)
         } ?? []
         return local + remote

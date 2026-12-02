@@ -141,7 +141,7 @@
         func agentPanelInitialLayout(hasAdditionalAgent: Bool) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
-            let agents: [SessionLaunchAgent] = [
+            let agents: [RoomLaunchAgent] = [
                 .init(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI (official login)")]),
                 .init(id: "claude-code", name: "Claude Code", providers: [.init(id: "anthropic", name: "Anthropic (official login)")]),
             ]

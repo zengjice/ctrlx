@@ -56,8 +56,8 @@
                     }
                     .accessibilityIdentifier("quick-phrase-sync-settings-link")
 
-                    NavigationLink("New Session Defaults") {
-                        NewSessionSettingsView()
+                    NavigationLink("New Room Defaults") {
+                        NewRoomSettingsView()
                             .toolbar { doneButton }
                     }
                     .accessibilityIdentifier("new-session-settings-link")

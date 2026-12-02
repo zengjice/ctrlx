@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// pops up a menu for Agent cards or a terminal window. Browsers belong to panes.
 struct WindowTabBar: View {
     @Environment(\.workbenchTabContext) private var workbenchContext
-    let session: LocalTmuxSession
+    let session: LocalRoom
     let selectedWindow: LocalTmuxWindow?
     /// True only when the Files (tree) tab is the active view — i.e. the file browser
     /// is open and no file tab is currently selected.
@@ -26,7 +26,7 @@ struct WindowTabBar: View {
     /// Per-session tab state (terminal order, file/browser tabs, split layout,
     /// selections). `MainView` creates it as soon as the session is selected,
     /// before the bar can accept a drag.
-    let sessionTabs: SessionFileTabsState
+    let sessionTabs: RoomFileTabsState
     let onSelectWindow: (LocalTmuxWindow) -> Void
     let onCloseWindow: (LocalTmuxWindow) -> Void
     let onNewWindow: () -> Void
@@ -55,7 +55,7 @@ struct WindowTabBar: View {
     /// caller persists the new order via `tmux move-window`.
     let onReorderWindows: (_ stableWindowIds: [String], _ rollbackOrder: [TabDragPayload]) -> Void
     /// Reorders the open file tabs. The caller mutates the `openFileTabs`
-    /// array on `SessionFileTabsState` so the new layout survives session
+    /// array on `RoomFileTabsState` so the new layout survives session
     /// switches like every other tab-list mutation.
     let onReorderFileTabs: ([UUID]) -> Void
     /// Reorders the open browser tabs.
@@ -77,7 +77,7 @@ struct WindowTabBar: View {
     @State private var hoveredFileTabId: UUID?
     @State private var isGitHovered = false
 
-    /// Read-only accessors that mirror `SessionFileTabsState`. Defined as
+    /// Read-only accessors that mirror `RoomFileTabsState`. Defined as
     /// computed properties (not stored) so observation tracking happens on
     /// every `body` evaluation.
     private var openFileTabs: [OpenFileTab] {
@@ -241,7 +241,7 @@ struct WindowTabBar: View {
             ?? selectedBrowserTabId.map(TabDragPayload.browser) ?? (isGitBrowserSelected ? .git : nil) ?? (!isAnyFileViewActive ? selectedWindow.map { .window($0.stableId) } : nil)
         return PaneLinkedTabStrip(
             order: order, sessionOrder: effectiveTabOrder, tabs: sessionTabs, panes: groupPanes,
-            paneOrder: SessionFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
+            paneOrder: RoomFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
             rightSide: rightSide, title: tabTitle, onDrop: handleDrop,
             onEndDrop: { handleEndDrop(payloads: $0, section: section, placement: $1) },
             onUngroup: ungroup, onGroupMoved: { $0.forEach(onMoveTab) }, trailingDropID: "tab-trailing-drop-\(section.rawValue)"
@@ -719,7 +719,7 @@ struct WindowTabBar: View {
 
 /// Transferable identifier for every entry in the unified tab strip — tmux
 /// windows, the file-explorer button, open file tabs, and open browser tabs.
-/// Doubles as the storage element for `SessionFileTabsState.tabOrder`, so the
+/// Doubles as the storage element for `RoomFileTabsState.tabOrder`, so the
 /// session can persist a free-form ordering where the four kinds intermix in
 /// any sequence the user has dragged them into.
 enum TabDragPayload: Codable, Hashable, Transferable {

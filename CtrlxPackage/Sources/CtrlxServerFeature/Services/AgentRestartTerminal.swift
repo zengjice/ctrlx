@@ -62,7 +62,7 @@ enum AgentRestartTerminal {
         }
         var commands: [[String]] = []
         if let payload {
-            commands.append(["set-option", "-p", "-t", paneID, SessionLaunchPreparation.launchPayloadOption, payload])
+            commands.append(["set-option", "-p", "-t", paneID, RoomLaunchPreparation.launchPayloadOption, payload])
         }
         commands.append(["respawn-pane", "-k", "-t", paneID, "-c", directory] + environment.flatMap { ["-e", $0] } + process)
         if let roleResumeID {

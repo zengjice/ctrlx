@@ -21,7 +21,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Returning a detached terminal to the same shared side only selects it", arguments: [false, true])
     func sameSideReturnDoesNotCreatePlacementEdit(pendingMove: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@3", "@2", "@4"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: pendingMove ? ["@2", "@3"] : ["@2", "@3", "@4"],
@@ -44,7 +44,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An order edit must not replay a cancelled placement over a later Host move")
     func pendingOrderPreservesLaterHostPlacement() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@3", "@2", "@4"]
         let original = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3", "@4"], selectedRightWindowId: "@4", revision: 1, sessionWindowIds: ids
@@ -67,7 +67,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Closing an unselected left file preserves a hidden terminal's shared selection")
     func unselectedFileClosePreservesHiddenSelection() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@3", revision: 1, sessionWindowIds: ["@1", "@2", "@3"]
         )
@@ -88,7 +88,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A cancelled membership move still submits its order and survives a width reply", arguments: [false, true], [false, true])
     func cancelledMovePreservesOrderIntent(legacy: Bool, receivesWidthReply: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@3", "@2", "@4"]
         let original = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3", "@4"], selectedRightWindowId: "@4", revision: 1,
@@ -130,7 +130,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A changed tmux index order alone must not reorder the shared right pane")
     func passiveViewerPreservesHostRightOrder() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@3", "@2", "@4"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3", "@4"], selectedRightWindowId: "@4", revision: 1, sessionWindowIds: ids
@@ -151,7 +151,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Promoting a local-only terminal updates its shared selection", arguments: [false, true])
     func promotedLocalTerminalSupersedesPendingSelection(confirmed: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
@@ -184,7 +184,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A user resource edit replaces an older pending terminal selection", arguments: [false, true], [false, true])
     func resourceEditRecordsFallbackSelection(confirmed: Bool, closesPage: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
@@ -223,7 +223,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Host membership takes priority over a deduplicated Viewer window catalog")
     func advertisedMembersPreservePrivatePosition() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
@@ -241,7 +241,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Batched and separately confirmed right moves have the same fallback order", arguments: [false, true])
     func rightMoveOrderDoesNotDependOnBatching(confirmed: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3", "@4"]
         var shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@4"], selectedRightWindowId: "@4", revision: 1, sessionWindowIds: ids
@@ -269,7 +269,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Moving the selected terminal left replaces an older pending right selection", arguments: [false, true])
     func moveLeftUpdatesRightSelection(confirmed: Bool) throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
@@ -301,7 +301,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Replacing an invisible left terminal prefers the explicit replacement")
     func replacementLeftSelectionSurvivesDetachment() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
@@ -320,7 +320,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Queued width and selection survive detaching every terminal")
     func queuedEditsWithoutVisibleTerminals() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", splitRatio: 0.58, revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(ids))
@@ -337,7 +337,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Old Hosts use the known session catalog to retain invisible moves")
     func pendingMoveWithLegacyHostMembers() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(ids))
@@ -352,7 +352,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A private terminal position survives temporary invisibility and clears after removal")
     func privateTerminalPositionFollowsSessionMembership() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
         tabs.selectedBrowserTabId = browser.id
@@ -373,7 +373,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A pending right move stays in the shared request after the window becomes invisible")
     func pendingRightMoveUsesAdvertisedMembers() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", revision: 1, sessionWindowIds: ids
@@ -390,7 +390,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A moved left terminal becoming invisible cannot occupy both sides of a shared request")
     func movedLeftTerminalUsesCompleteMembers() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", revision: 1, sessionWindowIds: ids
@@ -408,7 +408,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An explicit left selection remains shared when its terminal is detached")
     func explicitLeftSelectionUsesCompleteMembers() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@3",
             revision: 1, sessionWindowIds: ["@1", "@2", "@3"]
@@ -424,7 +424,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A queued divider edit survives hiding the last visible right terminal")
     func pendingWidthSurvivesHiddenRightPane() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2"], selectedRightWindowId: "@2", revision: 1, sessionWindowIds: ["@1", "@2"])
         tabs.applySharedTerminalLayout(shared, liveWindowIds: ["@1", "@2"])
         tabs.splitRatio = 0.58
@@ -450,7 +450,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Placing and clicking a local-only terminal preserves the last shared selection", arguments: [false, true])
     func localSplitPreservesSharedSelection(confirmed: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
         tabs.openBrowserTabs = [browser]
@@ -478,7 +478,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Auto-collapsing the Viewer preserves a detached left terminal's shared split")
     func remoteMoveRightSurvivesLocalCollapse() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@2", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(visible))
@@ -495,7 +495,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A detached terminal can anchor the shared left pane")
     func detachedTerminalCanBecomeSharedLeft() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(visible))
@@ -513,7 +513,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A linked terminal absent from the Viewer can become the shared left anchor")
     func linkedTerminalCanBecomeSharedLeft() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@3"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3",
@@ -531,7 +531,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Terminals already on the right cannot replace the last left terminal")
     func remoteSplitAlternativeExcludesRightTerminals() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2",
             revision: 1, sessionWindowIds: ["@1", "@2", "@3"]
@@ -549,7 +549,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Collapsing includes a terminal moved right before the previous reply", arguments: [false, true])
     func remoteCollapseIncludesPendingMove(firstMoveConfirmed: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let original = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3",
@@ -583,7 +583,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Returning a terminal beside a private page uses local placement until another terminal moves left")
     func returnedTerminalPromotesLocalSplitAfterLeftMove() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2",
@@ -617,7 +617,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An explicit collapse removes a detached right terminal")
     func collapseIncludesHiddenTerminal() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@2"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2",
@@ -635,7 +635,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Quickly moving back to an all-right private workspace retains a shared anchor")
     func privateSplitRapidSideChangesRetainAnchor() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2",
@@ -662,7 +662,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A delayed left-move reply preserves the newer private split and selection")
     func privateSplitRebasesOnDelayedLeftMove() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2",
@@ -696,7 +696,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A width-only request does not retain a cancelled terminal selection")
     func remoteWidthSubmissionOnlyProtectsWidth() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = Set(["@1", "@2", "@3"])
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: ids)
@@ -715,7 +715,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A local resource on the left keeps the shared anchor for right-side selection")
     func workspaceWithNoVisibleLeftTerminalCanSelectRight() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@2", "@3"]
         let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/page"))
         tabs.openBrowserTabs = [browser]
@@ -735,7 +735,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An equal layout consumes a cancelled edit only after any older request finishes", arguments: [false, true])
     func matchingLayoutDiscardsCancelledEdit(hasOlderRequest: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = Set(["@1", "@2", "@3"])
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: ids)
@@ -760,7 +760,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An incoming layout also discards an unsent cancellation during debounce")
     func hostSelectionArrivesBeforeCancelledRequestDebounces() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = Set(["@1", "@2", "@3"])
         tabs.applySharedTerminalLayout(.init(
             leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", revision: 1
@@ -777,7 +777,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An older selection reply preserves width until the Host confirms it")
     func remoteSelectionReplyPreservesLaterWidth() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = Set(["@1", "@2", "@3"])
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: ids)
@@ -804,7 +804,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A width reply preserves a later terminal move and selection until confirmed")
     func remoteResizeReplyPreservesLaterMove() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = Set(["@1", "@2", "@3"])
         tabs.applySharedTerminalLayout(
             .init(leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", splitRatio: 0.70, revision: 1), liveWindowIds: ids
@@ -827,7 +827,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An older move reply cannot clear a subsequent reversal")
     func remoteMoveReplyPreservesReversal() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let ids = Set(["@1", "@2", "@3"])
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: ids)
@@ -846,7 +846,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("The shared left tab returns unless the Viewer explicitly picked a different terminal", arguments: [false, true])
     func returningRemoteLeftRespectsExplicitSelection(selectsFallback: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@3", rightWindowIds: ["@2"], selectedRightWindowId: "@2", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(visible))
@@ -865,7 +865,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Returning remote windows reapply shared placement and preserve explicit moves", arguments: [false, true])
     func remoteVisibilityReprojectsSharedSplit(movesLeft: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@2", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@3", splitRatio: 0.70, revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(visible))
@@ -888,7 +888,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A Viewer can move a terminal left even if the shared left terminal is detached")
     func remoteExplicitLeftMoveSurvivesProjection() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@2", "@3"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: visible, selectedRightWindowId: "@2", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(visible))
@@ -909,7 +909,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("An explicit Viewer selection overrides the detached shared right selection")
     func remoteExplicitSelectionOverridesDetachedTerminal() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let visible = ["@1", "@2"]
         let shared = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@3", revision: 1)
         tabs.applySharedTerminalLayout(shared, liveWindowIds: Set(visible))
@@ -925,7 +925,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("The sole terminal can remain on the right of a private file through shared refreshes")
     func keepsLocalOnlySplit() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = UUID()
         tabs.openFileTabs = [.init(id: file, path: "/tmp/file.md", directoryPath: "/tmp")]
         tabs.selectedFileTabId = file
@@ -945,7 +945,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("The first shared layout supplies the placeholder for an all-right restored split", arguments: ["@1", "@2"])
     func restoresAllTerminalsOnRight(placeholder: String) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/tmp/file.md", directoryPath: "/tmp")
         tabs.openFileTabs = [file]
         tabs.selectedFileTabId = file.id
@@ -994,7 +994,7 @@ struct WorkspaceTerminalSelectionTests {
         let store = WorkbenchTabStore()
         let tabs = store.tabs(hostID: nil, session: "work")
         store.userDidSelectTab(hostID: nil, session: "work", onRight: true)
-        let right = SessionFileTabsState.TerminalPlacement(
+        let right = RoomFileTabsState.TerminalPlacement(
             windowID: "@4", onRight: true, selectionRevision: tabs.tabSelectionRevision(onRight: true)
         )
         store.userDidSelectTab(hostID: nil, session: "work", onRight: false)
@@ -1006,9 +1006,9 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A terminal selected before restoration follows its restored side unless that side has a newer selection", arguments: [false, true])
     func deferredSelectionFollowsRestoredSide(selectRightLater: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.recordTabSelection(onRight: false)
-        let earlySelection = SessionFileTabsState.TerminalPlacement(
+        let earlySelection = RoomFileTabsState.TerminalPlacement(
             windowID: "@4", onRight: false, selectionRevision: tabs.tabSelectionRevision(onRight: false), deferred: true
         )
         tabs.recordTabSelection(onRight: selectRightLater)
@@ -1020,13 +1020,13 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("When queued selections land in the same pane, the newer click wins")
     func newestSelectionWinsAfterRestoredPlacement() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.recordTabSelection(onRight: true)
-        let first = SessionFileTabsState.TerminalPlacement(
+        let first = RoomFileTabsState.TerminalPlacement(
             windowID: "@3", onRight: true, selectionRevision: tabs.tabSelectionRevision(onRight: true), deferred: true
         )
         tabs.recordTabSelection(onRight: false)
-        let second = SessionFileTabsState.TerminalPlacement(
+        let second = RoomFileTabsState.TerminalPlacement(
             windowID: "@4", onRight: false, selectionRevision: tabs.tabSelectionRevision(onRight: false), deferred: true
         )
 
@@ -1051,7 +1051,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A Viewer layout update keeps the local-only right terminal and applies the new divider ratio")
     func updatesSharedLayoutWhenLeftShowsOnlyFiles() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/tmp/file.md", directoryPath: "/tmp")
         tabs.openFileTabs = [file]
         tabs.selectedFileTabId = file.id
@@ -1085,7 +1085,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("A terminal move keeps a local divider edit when the Host layout has not changed")
     func keepsLocalDividerEdit() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let windowIDs = ["@1", "@2", "@3"]
         let layout = SharedTerminalLayout(
             leftWindowId: "@1", rightWindowIds: ["@3"], selectedRightWindowId: "@3", splitRatio: 0.5, revision: 1
@@ -1117,7 +1117,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Right-pane close follows visible tab order and preserves background selections")
     func rightCloseOrder() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.rightSide = [.window("@3"), .window("@2")]
         tabs.tabOrder = [.window("@1"), .window("@3"), .window("@2")]
         tabs.selectedRight = .window("@closed")
@@ -1130,7 +1130,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test("Mixed right tabs prefer the first remaining terminal on Host and Viewer", arguments: [false, true])
     func mixedRightCloseOrder(local: Bool) {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/tmp", directoryPath: "/tmp", isDirectory: true)
         tabs.openFileTabs = [file]
         let files: TabDragPayload = local ? .fileExplorer : .file(file.id)
@@ -1228,7 +1228,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test
     func privateFallbackUsesLeftTabOrderAndPreservesValidSelection() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/tmp", directoryPath: "/tmp", isDirectory: true)
         let browser = try BrowserTab(url: #require(URL(string: "about:blank")))
         tabs.openFileTabs = [file]
@@ -1248,7 +1248,7 @@ struct WorkspaceTerminalSelectionTests {
 
     @Test
     func remainingPrivateRightTabCollapsesWithoutAnyTerminal() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/tmp", directoryPath: "/tmp", isDirectory: true)
         tabs.openFileTabs = [file]
         tabs.rightSide = [.file(file.id)]

@@ -66,7 +66,7 @@ public enum WorkspaceDashboardScenario {
         TestStep.iosWaitForElement(.labelContains("Memory"), timeout: 20)
         TestStep.iosScreenshot(label: "dashboard-ios", compare: false)
         TestStep.iosTap(.label("Done"))
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 10)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 10)
         TestStep.iosWaitForElement(.labelContains("overview-session"), timeout: 10)
         TestStep.macCloseWindow(titled: "Dashboard")
         TestStep.macCloseWindow(titled: "Dashboard", instance: 1)

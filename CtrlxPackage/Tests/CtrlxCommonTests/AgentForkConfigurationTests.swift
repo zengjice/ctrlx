@@ -45,7 +45,7 @@ struct AgentForkConfigurationTests {
     }
 
     private func configuration(
-        sources: [AgentForkSource], destination: AgentForkDestination, directorySource: SessionDirectorySource? = nil
+        sources: [AgentForkSource], destination: AgentForkDestination, directorySource: RoomDirectorySource? = nil
     ) -> AgentForkConfiguration {
         AgentForkConfiguration(sources: sources, destination: destination, directorySource: directorySource, prepare: { _ in
             Issue.record("Validating a draft must not send a preparation request")
@@ -141,7 +141,7 @@ struct AgentForkConfigurationTests {
     @Test("Other-directory Fork requires an explicit Host directory and the Host capability")
     func arbitraryDirectory() throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
-        let directorySource = SessionDirectorySource(id: "host", list: { _ in throw CancellationError() })
+        let directorySource = RoomDirectorySource(id: "host", list: { _ in throw CancellationError() })
         let config = configuration(sources: [source], destination: .otherDirectory, directorySource: directorySource)
         let request = try config.forkRequest(
             source: source, preparation: nil, name: "elsewhere", allowUncommittedChanges: false,
@@ -238,7 +238,7 @@ struct AgentForkConfigurationTests {
 
     @Test("Fork capability is per Host and rechecked for offline, legacy and downgraded peers")
     func hostAvailability() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(SessionStateMessage(pairId: "office", paneStates: [:], supportsAgentFork: true))
         #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true) == nil)
         #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true, requiresDirectory: true)?.contains("directory") == true)
@@ -247,7 +247,7 @@ struct AgentForkConfigurationTests {
         store.handleStateUpdate(SessionStateMessage(pairId: "office", paneStates: [:]))
         #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true) != nil)
         store.handleStateUpdate(SessionStateMessage(pairId: "office", paneStates: [:], supportsAgentFork: true))
-        store.clearSessions(for: "office")
+        store.clearRooms(for: "office")
         #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true) != nil)
         store.handleStateUpdate(SessionStateMessage(
             pairId: "office", paneStates: [:], supportsAgentFork: true, supportsAgentForkDirectory: true

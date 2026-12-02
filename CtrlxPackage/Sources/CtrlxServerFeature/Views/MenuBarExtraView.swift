@@ -14,14 +14,14 @@ public struct MenuBarExtraView: View {
 
     /// Local tmux sessions in the exact order the sidebar shows them: the
     /// same inputs (`tmuxService.sessions` + tracked pane states) through the
-    /// shared `SessionSortData.sortedLocalSessions` entry point.
+    /// shared `RoomSortData.sortedLocalRooms` entry point.
     ///
     /// Accepted transient: an agent whose hook beat the first tmux scan of
     /// its pane (empty `sessionName`) counts toward the badge but has no row
     /// here until the next scan (≤5s) — see `pendingSessionCount`'s doc for
     /// why excluding it from the count would be worse.
-    private var localTmuxSessions: [LocalTmuxSession] {
-        SessionSortData.sortedLocalSessions(
+    private var localRooms: [LocalRoom] {
+        RoomSortData.sortedLocalRooms(
             coordinator.tmuxService.sessions,
             mode: settings.sidebarSortMode,
             paneStates: windowManager.paneStates,
@@ -33,18 +33,18 @@ public struct MenuBarExtraView: View {
     }
 
     /// Remote sessions per host, through the shared
-    /// `SessionSortData.sortedRemoteSessions` entry point
+    /// `RoomSortData.sortedRemoteRooms` entry point
     /// (`RemoteHostSidebarSection` uses the same one). A host section appears
     /// when the host has ANY sessions, agent-owning or terminal-only.
-    private var remoteSessionsByHost: [(host: PairedHost, sessions: [TmuxSession])] {
-        guard let sessionStore = coordinator.remoteSessionStore else { return [] }
+    private var remoteRoomsByHost: [(host: PairedHost, sessions: [RemoteRoom])] {
+        guard let roomStore = coordinator.remoteRoomStore else { return [] }
         return settings.pairedHosts.compactMap { host in
-            let sessions = SessionSortData.sortedRemoteSessions(
-                sessionStore.sessions(for: host.id),
+            let sessions = RoomSortData.sortedRemoteRooms(
+                roomStore.rooms(for: host.id),
                 mode: settings.sidebarSortMode,
                 sidebarFields: settings.sidebarFields,
                 sidebarTerminalFields: settings.sidebarTerminalFields,
-                homeDirectory: sessionStore.homeDirectoryByHost[host.id],
+                homeDirectory: roomStore.homeDirectoryByHost[host.id],
                 preferredSessionNames: settings.remoteSessionOrder(for: host.id)
             )
             guard !sessions.isEmpty else { return nil }
@@ -53,8 +53,8 @@ public struct MenuBarExtraView: View {
     }
 
     public var body: some View {
-        let local = localTmuxSessions
-        let remote = remoteSessionsByHost
+        let local = localRooms
+        let remote = remoteRoomsByHost
         let hasAny = !local.isEmpty || !remote.isEmpty
 
         Text("Needs attention")
@@ -63,11 +63,11 @@ public struct MenuBarExtraView: View {
             workflowAttentionRows(panes: entry.sessions.flatMap { $0.windows.flatMap(\.panes) }, route: entry.host.id)
         }
         ForEach(local) { session in
-            localSessionRows(for: session, waitingOnly: true)
+            localRoomRows(for: session, waitingOnly: true)
         }
         ForEach(remote, id: \.host.id) { entry in
             ForEach(entry.sessions) { session in
-                remoteSessionRows(for: session, host: entry.host, waitingOnly: true)
+                remoteRoomRows(for: session, host: entry.host, waitingOnly: true)
             }
         }
 
@@ -101,18 +101,18 @@ public struct MenuBarExtraView: View {
         .accessibilityIdentifier("menubar-workflows")
 
         Divider()
-        Menu("All Sessions") {
+        Menu("All Rooms") {
             if !hasAny {
-                Text("No active sessions")
+                Text("No active rooms")
             }
             ForEach(local) { session in
-                localSessionRows(for: session)
+                localRoomRows(for: session)
             }
             ForEach(remote, id: \.host.id) { entry in
                 Divider()
                 Text(entry.host.displayName(showUsername: settings.hasDuplicateHostName(for: entry.host)))
                 ForEach(entry.sessions) { session in
-                    remoteSessionRows(for: session, host: entry.host)
+                    remoteRoomRows(for: session, host: entry.host)
                 }
             }
         }
@@ -128,9 +128,9 @@ public struct MenuBarExtraView: View {
             openWindow(id: "panes")
             Self.bringAppToFront()
         } label: {
-            Label("Show Sessions", symbol: .terminal)
+            Label("Show Rooms", symbol: .terminal)
         }
-        .macKeyboardShortcut(.showSessions, settings: settings.keyboardShortcuts)
+        .macKeyboardShortcut(.showRooms, settings: settings.keyboardShortcuts)
 
         Button {
             NSApp.setActivationPolicy(.regular)
@@ -207,45 +207,45 @@ public struct MenuBarExtraView: View {
 
     /// One row per Agent, or one terminal-only row for the session.
     @ViewBuilder
-    private func localSessionRows(for session: LocalTmuxSession, waitingOnly: Bool = false) -> some View {
+    private func localRoomRows(for session: LocalRoom, waitingOnly: Bool = false) -> some View {
         let states = windowManager.presentedPaneStates
         let panes = session.windows.flatMap(\.panes).compactMap { states[$0.paneId] }
         let agents = panes.compactMap(\.agentSession)
         let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
         let visible = eligible.compactMap(\.agentSession).filter { !waitingOnly || localDisplayedState(for: $0) == .waiting }
         if agents.isEmpty {
-            if let terminal = eligible.terminalOnlySessions().first, !waitingOnly || terminal.displayedState == .waiting {
-                localTerminalSessionButton(for: terminal)
+            if let terminal = eligible.terminalOnlyRooms().first, !waitingOnly || terminal.displayedState == .waiting {
+                localTerminalRoomButton(for: terminal)
             }
         } else {
             ForEach(visible, id: \.paneId) { agent in
-                localSessionButton(for: agent)
+                localRoomButton(for: agent)
             }
         }
     }
 
-    /// Rows for one remote tmux session — same shape as `localSessionRows`,
+    /// Rows for one remote tmux session — same shape as `localRoomRows`,
     /// built from the pane states the host pushed.
     @ViewBuilder
-    private func remoteSessionRows(for session: TmuxSession, host: PairedHost, waitingOnly: Bool = false) -> some View {
+    private func remoteRoomRows(for session: RemoteRoom, host: PairedHost, waitingOnly: Bool = false) -> some View {
         let panes = session.windows.flatMap(\.panes)
         let agents = panes.compactMap(\.agentSession)
         let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
         let visible = eligible.compactMap(\.agentSession).filter { !waitingOnly || remoteDisplayedState(for: $0, host: host) == .waiting }
         if agents.isEmpty {
-            if let terminal = eligible.terminalOnlySessions().first, !waitingOnly || terminal.displayedState == .waiting {
-                remoteTerminalSessionButton(for: terminal, host: host)
+            if let terminal = eligible.terminalOnlyRooms().first, !waitingOnly || terminal.displayedState == .waiting {
+                remoteTerminalRoomButton(for: terminal, host: host)
             }
         } else {
             ForEach(visible, id: \.paneId) { agent in
-                remoteSessionButton(for: agent, host: host)
+                remoteRoomButton(for: agent, host: host)
             }
         }
     }
 
     // MARK: - Session Buttons
 
-    private func localSessionButton(for session: AgentSession) -> some View {
+    private func localRoomButton(for session: AgentSession) -> some View {
         Button {
             coordinator.pendingMenuBarSelection = .local(paneId: session.paneId)
             NSApp.setActivationPolicy(.regular)
@@ -263,7 +263,7 @@ public struct MenuBarExtraView: View {
         }
     }
 
-    private func remoteSessionButton(for session: AgentSession, host: PairedHost) -> some View {
+    private func remoteRoomButton(for session: AgentSession, host: PairedHost) -> some View {
         Button {
             coordinator.pendingMenuBarSelection = .remote(
                 hostId: host.id,
@@ -282,7 +282,7 @@ public struct MenuBarExtraView: View {
         }
     }
 
-    private func localTerminalSessionButton(for session: TerminalOnlySession) -> some View {
+    private func localTerminalRoomButton(for session: TerminalOnlyRoom) -> some View {
         Button {
             coordinator.pendingMenuBarSelection = .local(paneId: session.representativePaneId)
             NSApp.setActivationPolicy(.regular)
@@ -296,7 +296,7 @@ public struct MenuBarExtraView: View {
         }
     }
 
-    private func remoteTerminalSessionButton(for session: TerminalOnlySession, host: PairedHost) -> some View {
+    private func remoteTerminalRoomButton(for session: TerminalOnlyRoom, host: PairedHost) -> some View {
         Button {
             coordinator.pendingMenuBarSelection = .remote(
                 hostId: host.id,
@@ -311,7 +311,7 @@ public struct MenuBarExtraView: View {
             // against the home directory the host pushed with its snapshot.
             rowLabel(
                 title: session.displayTitle(
-                    homeDirectory: coordinator.remoteSessionStore?.homeDirectoryByHost[host.id]
+                    homeDirectory: coordinator.remoteRoomStore?.homeDirectoryByHost[host.id]
                 ) + " · " + host.displayName(showUsername: settings.hasDuplicateHostName(for: host)),
                 displayedState: session.displayedState
             )
@@ -327,23 +327,23 @@ public struct MenuBarExtraView: View {
     /// Row title for a remote agent session, using the same identity-first
     /// formatter against the pane state pushed by the host.
     private func remoteTitle(for session: AgentSession, host: PairedHost) -> String {
-        coordinator.remoteSessionStore?.paneState(for: session.paneId, hostId: host.id)?.agentRowTitle
+        coordinator.remoteRoomStore?.paneState(for: session.paneId, hostId: host.id)?.agentRowTitle
             ?? session.displayName
     }
 
     /// Displayed state for a local session, honoring any manual "Set State"
     /// override on its pane (issue #702) so the menu row matches the sidebar's
     /// indicator. Falls back to the agent's own state if the pane isn't tracked.
-    private func localDisplayedState(for session: AgentSession) -> CLISessionState? {
+    private func localDisplayedState(for session: AgentSession) -> CLIRoomState? {
         windowManager.paneStates[session.paneId]?.displayedState
-            ?? CLISessionState.displayed(override: nil, agentState: session.state)
+            ?? CLIRoomState.displayed(override: nil, agentState: session.state)
     }
 
     /// Displayed state for a remote session, honoring the override the host
     /// pushed into the pane state (issue #702).
-    private func remoteDisplayedState(for session: AgentSession, host: PairedHost) -> CLISessionState? {
-        coordinator.remoteSessionStore?.paneState(for: session.paneId, hostId: host.id)?.displayedState
-            ?? CLISessionState.displayed(override: nil, agentState: session.state)
+    private func remoteDisplayedState(for session: AgentSession, host: PairedHost) -> CLIRoomState? {
+        coordinator.remoteRoomStore?.paneState(for: session.paneId, hostId: host.id)?.displayedState
+            ?? CLIRoomState.displayed(override: nil, agentState: session.state)
     }
 
     /// Shared menu-row label. Menu items can't render ProgressView, so every
@@ -351,7 +351,7 @@ public struct MenuBarExtraView: View {
     /// override (issue #702) so rows match the sidebar's indicator; `nil` is
     /// the plain terminal glyph for an unpinned terminal-only session.
     @ViewBuilder
-    private func rowLabel(title: String, displayedState: CLISessionState?, isQuestion: Bool = false) -> some View {
+    private func rowLabel(title: String, displayedState: CLIRoomState?, isQuestion: Bool = false) -> some View {
         switch displayedState {
         case .waiting:
             Label {

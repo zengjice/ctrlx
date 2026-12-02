@@ -26,17 +26,17 @@ final class WorkbenchTabStore {
         var windowID: String?
     }
 
-    var local: [String: SessionFileTabsState] = [:]
-    var remote: [RemoteSessionTabsKey: SessionFileTabsState] = [:]
-    var remoteRecoveryReferences: [RemoteSessionTabsKey: ViewerWorkspaceReference] = [:]
-    var restoredRemoteSessions: Set<RemoteSessionTabsKey> = []
+    var local: [String: RoomFileTabsState] = [:]
+    var remote: [RemoteRoomTabsKey: RoomFileTabsState] = [:]
+    var remoteRecoveryReferences: [RemoteRoomTabsKey: ViewerWorkspaceReference] = [:]
+    var restoredRemoteSessions: Set<RemoteRoomTabsKey> = []
     var unavailableRemoteFileIDs: Set<UUID> = []
     var recoverySelection: Selection?
     var restoredSelection: Selection?
     var pendingPaneSelection: DetachedTerminalWindows.SourcePaneRequest?
     var restorationRevision = 0
     @ObservationIgnored private(set) var userSelectionRevision = 0
-    @ObservationIgnored private var remoteTabSelectionRevisions: [RemoteSessionTabsKey: Int] = [:]
+    @ObservationIgnored private var remoteTabSelectionRevisions: [RemoteRoomTabsKey: Int] = [:]
     var restoredLocalSessions: Set<String> = []
     var seededFolders: [String: String] = [:]
     @ObservationIgnored var pendingFolderLayouts: [String: [String: PendingFolderLayout]] = [:]
@@ -51,7 +51,7 @@ final class WorkbenchTabStore {
     @ObservationIgnored var onResourceTransferred: ((String?, String, Bool) -> Void)?
 
     /// Automatic fallbacks and Host snapshots must not cancel a pending restore.
-    func userDidSelectSession() {
+    func userDidSelectRoom() {
         userSelectionRevision += 1
         restoredSelection = nil
         pendingPaneSelection = nil
@@ -62,9 +62,9 @@ final class WorkbenchTabStore {
         pendingPaneSelection = .init(hostID: hostID, pane: pane)
     }
 
-    func takePaneSelection(in session: SidebarSessionSelection?) -> DetachedTerminalWindows.SourcePaneRequest? {
+    func takePaneSelection(in session: SidebarRoomSelection?) -> DetachedTerminalWindows.SourcePaneRequest? {
         guard let request = pendingPaneSelection else { return nil }
-        let target: SidebarSessionSelection = if let hostID = request.hostID {
+        let target: SidebarRoomSelection = if let hostID = request.hostID {
             .remote(hostID: hostID, sessionName: request.pane.sessionName)
         } else {
             .local(sessionName: request.pane.sessionName)
@@ -75,7 +75,7 @@ final class WorkbenchTabStore {
     }
 
     func userDidSelectTab(hostID: String?, session: String, onRight: Bool? = nil) {
-        userDidSelectSession()
+        userDidSelectRoom()
         if let hostID {
             remoteTabSelectionRevisions[.init(hostId: hostID, sessionName: session), default: 0] += 1
         } else if let tabs = local[session] {
@@ -99,35 +99,35 @@ final class WorkbenchTabStore {
         recoveryGitStates[session] = state
     }
 
-    func existing(hostID: String?, session: String) -> SessionFileTabsState? {
+    func existing(hostID: String?, session: String) -> RoomFileTabsState? {
         if let hostID {
-            return remote[RemoteSessionTabsKey(hostId: hostID, sessionName: session)]
+            return remote[RemoteRoomTabsKey(hostId: hostID, sessionName: session)]
         }
         return local[session]
     }
 
-    func tabs(hostID: String?, session: String) -> SessionFileTabsState {
+    func tabs(hostID: String?, session: String) -> RoomFileTabsState {
         if let hostID {
-            let key = RemoteSessionTabsKey(hostId: hostID, sessionName: session)
+            let key = RemoteRoomTabsKey(hostId: hostID, sessionName: session)
             if let tabs = remote[key] {
                 return tabs
             }
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             remote[key] = tabs
             return tabs
         }
         if let tabs = local[session] {
             return tabs
         }
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         local[session] = tabs
         return tabs
     }
 
     func renameSession(hostID: String?, from oldName: String, to newName: String, windowIDs: [String: String]) {
         if let hostID {
-            let oldKey = RemoteSessionTabsKey(hostId: hostID, sessionName: oldName)
-            let newKey = RemoteSessionTabsKey(hostId: hostID, sessionName: newName)
+            let oldKey = RemoteRoomTabsKey(hostId: hostID, sessionName: oldName)
+            let newKey = RemoteRoomTabsKey(hostId: hostID, sessionName: newName)
             if let revision = remoteTabSelectionRevisions.removeValue(forKey: oldKey) {
                 remoteTabSelectionRevisions[newKey] = revision
             }
@@ -187,7 +187,7 @@ final class WorkbenchTabStore {
             }
         }
         if let hostID {
-            let key = RemoteSessionTabsKey(hostId: hostID, sessionName: session)
+            let key = RemoteRoomTabsKey(hostId: hostID, sessionName: session)
             remote.removeValue(forKey: key)
             destination.remote[key] = source
             if let reference = remoteRecoveryReferences.removeValue(forKey: key) {
@@ -338,7 +338,7 @@ enum WorkspaceTerminalSelection {
     }
 }
 
-extension SessionFileTabsState {
+extension RoomFileTabsState {
     func remoteRightWindowIDs(in layout: SharedTerminalLayout, sessionWindowIDs: [String]) -> [String] {
         let members = layout.sessionWindowIds ?? sessionWindowIDs
         var right = layout.rightWindowIds.filter { remoteTerminalPlacements[$0] != false }
@@ -456,7 +456,7 @@ extension SessionFileTabsState {
 
     /// Move live state, not a snapshot: directory selection, WebKit history and CEF identity survive.
     @discardableResult
-    func move(_ tab: TabDragPayload, to destination: SessionFileTabsState) -> Bool {
+    func move(_ tab: TabDragPayload, to destination: RoomFileTabsState) -> Bool {
         guard self !== destination else { return true }
         switch tab {
         case .window: break
@@ -502,7 +502,7 @@ extension SessionFileTabsState {
 enum WorkbenchDirectoryContext {
     @MainActor
     static func resolve(
-        terminalPath: String?, tabs: SessionFileTabsState?, retainedGitPath: String?, homeDirectory: String,
+        terminalPath: String?, tabs: RoomFileTabsState?, retainedGitPath: String?, homeDirectory: String,
         onRight: Bool = false
     ) -> String {
         terminalPath ?? tabs?.selectedDirectoryPath(onRight: onRight) ?? retainedGitPath ?? homeDirectory

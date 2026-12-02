@@ -25,7 +25,7 @@ public struct ActiveWindowMetadata: Equatable, Sendable {
     }
 }
 
-public extension TmuxSession {
+public extension RemoteRoom {
     /// Metadata for the active pane in the active window. Never borrows values
     /// from an inactive sibling merely because that sibling has a non-empty title.
     var activeWindowMetadata: ActiveWindowMetadata {

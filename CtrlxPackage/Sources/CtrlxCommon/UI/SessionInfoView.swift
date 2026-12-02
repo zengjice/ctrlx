@@ -8,7 +8,7 @@ import SwiftUI
 ///
 /// Pure presentation — the host supplies the already-resolved values, so the
 /// same `List` renders inside the iOS detail popover and the macOS sidebar's
-/// "Session Info" sheet. Platform chrome (navigation title, Done button, sheet
+/// "Agent Info" sheet. Platform chrome (navigation title, Done button, sheet
 /// sizing) lives in each caller's wrapper, not here.
 public struct SessionInfoView: View {
     let session: AgentSession?
@@ -51,8 +51,8 @@ public struct SessionInfoView: View {
                     }
                 }
 
-                Section("Session Info") {
-                    LabeledContent("Session ID", value: paneId)
+                Section("Agent Info") {
+                    LabeledContent("Pane ID", value: paneId)
 
                     if let projectPath = session.detectedProjectPath, !projectPath.isEmpty {
                         LabeledContent("Project") {
@@ -78,9 +78,9 @@ public struct SessionInfoView: View {
             }
         } else {
             ContentUnavailableView(
-                "Session Not Found",
+                "Agent Session Not Found",
                 symbol: .exclamationmarkTriangle,
-                description: "This session may have ended."
+                description: "This Agent session may have ended."
             )
         }
     }
@@ -156,7 +156,7 @@ public struct SessionInfoView: View {
 }
 
 #if DEBUG
-    #Preview("Session Info") {
+    #Preview("Agent Info") {
         SessionInfoView(
             session: AgentSession(
                 paneId: "%1",

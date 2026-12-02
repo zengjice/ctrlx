@@ -9,44 +9,44 @@ import SwiftUI
 struct RemoteHostSidebarSection: View {
     let host: PairedHost
     let connection: ViewerConnection?
-    let sessionStore: SessionStore
-    let creatingSelection: NewSessionCreatingState?
-    @Binding var selectedRemoteSession: RemoteSessionSelection?
+    let roomStore: RoomStore
+    let creatingSelection: NewRoomCreatingState?
+    @Binding var selectedRemoteRoom: RemoteRoomSelection?
     let isHostDragging: Bool
     let isHostDropTargeted: Bool
     let onHeaderFrameChange: (CGRect?) -> Void
     let onHostDragChanged: (CGPoint) -> Void
     let onHostDragEnded: (CGPoint) -> Void
-    let onSelect: (RemoteSessionSelection) -> Void
+    let onSelect: (RemoteRoomSelection) -> Void
     let onDetachSession: (String, CGPoint?) -> Void
-    let onCreate: (SessionLaunchRequest) -> Void
+    let onCreate: (RoomLaunchRequest) -> Void
     let onRename: (String, String) -> Void
     let onSetDescription: (String, String?) -> Void
-    let onSetColor: (String, SessionColor?) -> Void
+    let onSetColor: (String, RoomColor?) -> Void
     let onSetEmoji: (String, String?) -> Void
-    let onSetState: (String, CLISessionState?) -> Void
+    let onSetState: (String, CLIRoomState?) -> Void
     let onToggleYolo: (String, Bool) -> Void
     let onCloseSession: (String) -> Void
 
     @Environment(AppSettings.self) private var settings
-    @State private var sessionRenameRequest: String?
+    @State private var roomRenameRequest: String?
 
     /// Remote sessions grouped by tmux session (mirrors local session grouping)
-    private var tmuxSessions: [TmuxSession] {
-        sessionStore.sessions(for: host.id)
+    private var tmuxSessions: [RemoteRoom] {
+        roomStore.rooms(for: host.id)
     }
 
     private var hasContent: Bool {
         !tmuxSessions.isEmpty
     }
 
-    private var sortedSessions: [TmuxSession] {
-        SessionSortData.sortedRemoteSessions(
+    private var sortedSessions: [RemoteRoom] {
+        RoomSortData.sortedRemoteRooms(
             tmuxSessions,
             mode: settings.sidebarSortMode,
             sidebarFields: settings.sidebarFields,
             sidebarTerminalFields: settings.sidebarTerminalFields,
-            homeDirectory: sessionStore.homeDirectoryByHost[host.id],
+            homeDirectory: roomStore.homeDirectoryByHost[host.id],
             preferredSessionNames: settings.remoteSessionOrder(for: host.id)
         )
     }
@@ -80,26 +80,26 @@ struct RemoteHostSidebarSection: View {
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("relay-access-restriction")
             } else if hasContent {
-                WorktreeStatusButton(repositories: sessionStore.worktreeRepositoriesByHost[host.id] ?? [])
+                WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
                 // The remote host's cross-session usage rollup (issue #598),
                 // from its SessionStateMessage — same collapsible cell the
                 // local section and the iOS list show.
-                if let overview = sessionStore.usageOverview(for: host.id), !overview.isEmpty {
+                if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
                     UsageOverviewView(overview: overview)
                         .padding(.vertical, 2)
                         .accessibilityIdentifier("usage-overview-remote-\(host.id)")
                 }
-                SessionReorderableRows(
+                RoomReorderableRows(
                     sessions: sortedSessions, sessionName: \.sessionName,
                     selection: { .remote(hostID: host.id, sessionName: $0.sessionName) },
                     onMove: moveSession, rowBackground: sessionBackground,
                     onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil,
                     canReorder: { !$0.isOrbie }
                 ) { session in
-                    remoteSessionButton(session)
+                    remoteRoomButton(session)
                 }
             } else if connection?.isHostConnected == true {
-                Text("No active sessions")
+                Text("No active rooms")
                     .foregroundStyle(.secondary)
                     .font(.caption)
             } else {
@@ -114,9 +114,9 @@ struct RemoteHostSidebarSection: View {
         SectionHeader(
             title: host.displayName(showUsername: settings.hasDuplicateHostName(for: host)),
             symbol: .laptopcomputer,
-            isNewSessionDisabled: connection?.isHostConnected != true,
-            newSessionButtonIdentifier: "new-session-remote-\(host.id)",
-            hasManualSessionOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
+            isNewRoomDisabled: connection?.isHostConnected != true,
+            newRoomButtonIdentifier: "new-session-remote-\(host.id)",
+            hasManualRoomOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
             onRestoreAutomaticOrder: { settings.setRemoteSessionOrder([], for: host.id) },
             trailing: {
                 HStack(spacing: 6) {
@@ -154,21 +154,21 @@ struct RemoteHostSidebarSection: View {
                 }
             },
             popover: {
-                NewSessionContent(
-                    title: "New Session on \(host.displayName)",
-                    projects: sessionStore.projects(for: host.id),
-                    isLoadingProjects: !sessionStore.hasReceivedState(for: host.id),
+                NewRoomContent(
+                    title: "New Room on \(host.displayName)",
+                    projects: roomStore.projects(for: host.id),
+                    isLoadingProjects: !roomStore.hasReceivedState(for: host.id),
                     creatingSelection: creatingSelection,
                     onCreate: onCreate,
-                    launchAgents: sessionStore.launchAgents(for: host.id),
+                    launchAgents: roomStore.launchAgents(for: host.id),
                     directorySource: .remote(
                         hostID: host.id,
                         connection: connection,
-                        supportsBrowsing: sessionStore.hostsSupportingDirectoryBrowsing.contains(host.id),
-                        supportsCreation: sessionStore.hostsSupportingDirectoryCreation.contains(host.id),
-                        supportsWorktrees: sessionStore.hostsSupportingSessionWorktrees.contains(host.id)
+                        supportsBrowsing: roomStore.hostsSupportingDirectoryBrowsing.contains(host.id),
+                        supportsCreation: roomStore.hostsSupportingDirectoryCreation.contains(host.id),
+                        supportsWorktrees: roomStore.hostsSupportingSessionWorktrees.contains(host.id)
                     ),
-                    pluginShortName: { sessionStore.presentation(forPluginID: $0)?.shortName ?? $0 }
+                    pluginShortName: { roomStore.presentation(forPluginID: $0)?.shortName ?? $0 }
                 )
             }
         )
@@ -193,31 +193,31 @@ struct RemoteHostSidebarSection: View {
     }
 
     @ViewBuilder
-    private func remoteSessionButton(_ session: TmuxSession) -> some View {
-        let data = SessionSidebarData(session: session)
+    private func remoteRoomButton(_ session: RemoteRoom) -> some View {
+        let data = RoomSidebarData(session: session)
 
         Button {
             #if os(macOS)
                 if NSApp.currentEvent?.clickCount == 2 {
-                    sessionRenameRequest = session.sessionName
+                    roomRenameRequest = session.sessionName
                 } else {
-                    selectRemoteSession(session)
+                    selectRemoteRoom(session)
                 }
             #else
-                selectRemoteSession(session)
+                selectRemoteRoom(session)
             #endif
         } label: {
-            RemoteSessionSidebarRow(
+            RemoteRoomSidebarRow(
                 data: data,
-                homeDirectory: sessionStore.homeDirectoryByHost[host.id]
+                homeDirectory: roomStore.homeDirectoryByHost[host.id]
             ).equatable()
         }
         .buttonStyle(.plain)
         .accessibilityChildren {
-            SessionProgressAccessibilityProxy(progress: data.progress)
+            RoomProgressAccessibilityProxy(progress: data.progress)
         }
-        .modifier(SessionWorktreeStatusModifier(
-            repositories: sessionStore.worktreeRepositoriesByHost[host.id] ?? [],
+        .modifier(RoomWorktreeStatusModifier(
+            repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
             paths: Set(session.windows.flatMap(\.panes).compactMap(\.gitWorktreePath))
         ))
         .modifier(DescriptionEditingModifier(
@@ -226,10 +226,10 @@ struct RemoteHostSidebarSection: View {
             currentEmoji: data.customEmoji,
             isDisabled: connection?.isHostConnected != true,
             renameRequest: Binding(
-                get: { sessionRenameRequest == session.sessionName },
+                get: { roomRenameRequest == session.sessionName },
                 set: { requested in
-                    if !requested, sessionRenameRequest == session.sessionName {
-                        sessionRenameRequest = nil
+                    if !requested, roomRenameRequest == session.sessionName {
+                        roomRenameRequest = nil
                     }
                 }
             ),
@@ -263,7 +263,7 @@ struct RemoteHostSidebarSection: View {
 
                 if let agentPaneID = data.agentPaneID {
                     Toggle(isOn: Binding(
-                        get: { sessionStore.isYoloModeEnabled(paneId: agentPaneID, hostId: host.id) },
+                        get: { roomStore.isYoloModeEnabled(paneId: agentPaneID, hostId: host.id) },
                         set: { onToggleYolo(agentPaneID, $0) }
                     )) {
                         Label("Yolo Mode", symbol: .bolt)
@@ -276,7 +276,7 @@ struct RemoteHostSidebarSection: View {
                 Button(role: .destructive) {
                     onCloseSession(session.sessionName)
                 } label: {
-                    Label("Close Session", symbol: .rectangleStackBadgeMinus)
+                    Label("Close Room", symbol: .rectangleStackBadgeMinus)
                 }
                 .disabled(connection?.isHostConnected != true)
 
@@ -285,26 +285,26 @@ struct RemoteHostSidebarSection: View {
         ))
     }
 
-    private func selectRemoteSession(_ session: TmuxSession) {
-        onSelect(RemoteSessionSelection(
+    private func selectRemoteRoom(_ session: RemoteRoom) {
+        onSelect(RemoteRoomSelection(
             hostId: host.id,
             hostName: host.displayName,
             sessionName: session.sessionName
         ))
     }
 
-    private func moveSession(_ source: String, to target: SessionDropTarget) {
+    private func moveSession(_ source: String, to target: RoomDropTarget) {
         settings.setRemoteSessionOrder(
             target.moving(sortedSessions.map(\.sessionName), source: source),
             for: host.id
         )
     }
 
-    private func sessionBackground(_ session: TmuxSession) -> Color? {
+    private func sessionBackground(_ session: RemoteRoom) -> Color? {
         guard
             settings.highlightSelectedSidebarSession,
-            selectedRemoteSession?.sessionName == session.sessionName,
-            selectedRemoteSession?.hostId == host.id else { return nil }
+            selectedRemoteRoom?.sessionName == session.sessionName,
+            selectedRemoteRoom?.hostId == host.id else { return nil }
         return settings.theme.selectedSidebarRowBackgroundColor
     }
 

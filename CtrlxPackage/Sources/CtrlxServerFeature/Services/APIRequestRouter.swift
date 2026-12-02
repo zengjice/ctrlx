@@ -86,7 +86,7 @@
         /// Result of `onSessionCreate`. `created` is `false` when `ifMissing` was
         /// set and the session already existed; in that case `info` describes the
         /// existing session and no new session was created.
-        public struct SessionCreateResult: Sendable {
+        public struct RoomCreateResult: Sendable {
             public let info: [String: JSONValue]
             public let created: Bool
 
@@ -118,7 +118,7 @@
         let onSessionList: (@Sendable () async -> [[String: JSONValue]])?
         /// Parameters: (name, path, title, color, ifMissing).
         let onSessionCreate: (
-            @Sendable (String?, String?, String?, SessionColor?, Bool) async throws -> SessionCreateResult
+            @Sendable (String?, String?, String?, RoomColor?, Bool) async throws -> RoomCreateResult
         )?
         let onSessionSelect: (@Sendable (String) async throws -> Void)?
         let onSessionCurrent: (@Sendable () async -> [String: JSONValue]?)?
@@ -130,7 +130,7 @@
         let onSessionSetTitle: (@Sendable (String?, String?, String?) async throws -> Void)?
         /// Parameters: (color, sessionId, paneId). `color` is `nil` to clear.
         /// Always applies at session scope.
-        let onSessionSetColor: (@Sendable (SessionColor?, String?, String?) async throws -> Void)?
+        let onSessionSetColor: (@Sendable (RoomColor?, String?, String?) async throws -> Void)?
         /// Parameters: (emoji, sessionId, paneId). `emoji` is `nil` to clear.
         /// Always applies at session scope.
         let onSessionSetEmoji: (@Sendable (String?, String?, String?) async throws -> Void)?
@@ -250,14 +250,14 @@
         public init(
             onSessionList: (@Sendable () async -> [[String: JSONValue]])? = nil,
             onSessionCreate: (
-                @Sendable (String?, String?, String?, SessionColor?, Bool) async throws -> SessionCreateResult
+                @Sendable (String?, String?, String?, RoomColor?, Bool) async throws -> RoomCreateResult
             )? = nil,
             onSessionSelect: (@Sendable (String) async throws -> Void)? = nil,
             onSessionCurrent: (@Sendable () async -> [String: JSONValue]?)? = nil,
             onSessionClose: (@Sendable (String) async throws -> Void)? = nil,
             onSessionSetState: (@Sendable (String, String?, String?) async throws -> Int)? = nil,
             onSessionSetTitle: (@Sendable (String?, String?, String?) async throws -> Void)? = nil,
-            onSessionSetColor: (@Sendable (SessionColor?, String?, String?) async throws -> Void)? = nil,
+            onSessionSetColor: (@Sendable (RoomColor?, String?, String?) async throws -> Void)? = nil,
             onSessionSetEmoji: (@Sendable (String?, String?, String?) async throws -> Void)? = nil,
             onWindowList: (@Sendable (String?, String?) async -> [[String: JSONValue]])? = nil,
             onWindowCreate: (
@@ -416,10 +416,10 @@
                     let title = params["title"]?.stringValue
                     let ifMissing = params["if_missing"]?.boolValue == true
                     let rawColor = params["color"]?.stringValue
-                    let color: SessionColor?
+                    let color: RoomColor?
                     if let rawColor, !rawColor.isEmpty {
-                        guard let parsed = SessionColor.parse(rawColor) else {
-                            let valid = SessionColor.allCases.map(\.rawValue).joined(separator: ", ")
+                        guard let parsed = RoomColor.parse(rawColor) else {
+                            let valid = RoomColor.allCases.map(\.rawValue).joined(separator: ", ")
                             return .invalidParams(
                                 id: id,
                                 "Unknown color '\(rawColor)'. Valid colors: \(valid)"
@@ -489,10 +489,10 @@
                     // they typed something the app can't render. Always
                     // applies at session scope.
                     let rawColor = params["color"]?.stringValue
-                    let color: SessionColor?
+                    let color: RoomColor?
                     if let rawColor, !rawColor.isEmpty {
-                        guard let parsed = SessionColor.parse(rawColor) else {
-                            let valid = SessionColor.allCases.map(\.rawValue).joined(separator: ", ")
+                        guard let parsed = RoomColor.parse(rawColor) else {
+                            let valid = RoomColor.allCases.map(\.rawValue).joined(separator: ", ")
                             return .invalidParams(
                                 id: id,
                                 "Unknown color '\(rawColor)'. Valid colors: \(valid)"

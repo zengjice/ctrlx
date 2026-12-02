@@ -9,7 +9,7 @@ struct IOSDashboardStatusTests {
     @Test("Viewing a chat reply removes its session and global attention entries together")
     @MainActor
     func viewedChatClearsAllAttentionSurfaces() {
-        let store = SessionStore()
+        let store = RoomStore()
         let completion = PluginWorkflowTurn(nativeTurnID: "turn", transcriptPath: "/tmp/conversation.jsonl")
         let instance = AgentWorkflowInstance(
             hostID: UUID(),
@@ -35,7 +35,7 @@ struct IOSDashboardStatusTests {
         store.handleStateUpdate(.init(pairId: "office", paneStates: ["%1": read, "%2": other]))
         let hosts = [pairedHost("office")]
         #expect(IOSPendingAttention.items(hosts: hosts, paneStates: store.paneStates, catalogs: [:]).count == 2)
-        #expect(store.markSessionHandled(paneId: "%1", hostId: "office", completion: .init(expectedInstance: instance, expectedCompletion: completion)))
+        #expect(store.markRoomHandled(paneId: "%1", hostId: "office", completion: .init(expectedInstance: instance, expectedCompletion: completion)))
         let status = IOSDashboardStatus(
             pairedHostIDs: ["office"],
             connectedHostIDs: ["office"],
@@ -46,8 +46,8 @@ struct IOSDashboardStatusTests {
         )
         #expect(status.pendingCount == 1 && status.pendingText == "1")
         #expect(IOSPendingAttention.items(hosts: hosts, paneStates: store.paneStates, catalogs: [:]).map(\.id.paneId) == ["%2"])
-        store.markSessionHandled(paneId: "%2", hostId: "office")
-        #expect(store.sessions(for: "office").first?.displayedState == .idle)
+        store.markRoomHandled(paneId: "%2", hostId: "office")
+        #expect(store.rooms(for: "office").first?.displayedState == .idle)
         #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: ["office"], refreshedHostIDs: ["office"], store: store) == 0)
     }
 
@@ -264,7 +264,7 @@ struct IOSDashboardStatusTests {
         let item = try #require(IOSPendingAttention.directTarget(in: items, connectedHostIDs: ["office"]))
         #expect(item.agentID == AgentID(hostID: hostID, paneID: paneID))
         #expect(item.tabName == "review")
-        #expect(SessionNavigation.notification(agentID: item.agentID, hostID: item.id.pairId, catalog: catalog)?.paneSelection?.paneID == "%7")
+        #expect(RoomNavigation.notification(agentID: item.agentID, hostID: item.id.pairId, catalog: catalog)?.paneSelection?.paneID == "%7")
         #expect(IOSPendingAttention.directTarget(in: [], connectedHostIDs: ["office"]) == nil)
         #expect(IOSPendingAttention.directTarget(in: items, connectedHostIDs: []) == nil)
 
@@ -297,7 +297,7 @@ struct IOSDashboardStatusTests {
     @Test("App badge waits for complete Host snapshots and follows the toolbar count")
     @MainActor
     func badgeWaitsForSnapshots() {
-        let store = SessionStore()
+        let store = RoomStore()
         let paired: Set = ["office", "home"]
         #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: paired, refreshedHostIDs: paired, store: store) == nil)
         let done = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .doneWorking(summary: nil)))
@@ -316,7 +316,7 @@ struct IOSDashboardStatusTests {
         #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: paired, refreshedHostIDs: paired, store: store) == 0)
         #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: paired, refreshedHostIDs: paired, store: store) == status(panes: store.paneStates).pendingCount)
 
-        store.clearSessions(for: "office")
+        store.clearRooms(for: "office")
         #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: paired, refreshedHostIDs: paired, store: store) == nil)
         store.handleStateUpdate(.init(pairId: "office", paneStates: [:]))
         #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: paired, refreshedHostIDs: paired, store: store) == 0)
@@ -325,7 +325,7 @@ struct IOSDashboardStatusTests {
     @Test("Unpairing excludes the removed Host's attention from the app badge")
     @MainActor
     func badgeFollowsPairing() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "removed", paneStates: [
             "%1": .init(paneId: "%1", sessionName: "shell", cliSessionState: .waiting),
         ]))

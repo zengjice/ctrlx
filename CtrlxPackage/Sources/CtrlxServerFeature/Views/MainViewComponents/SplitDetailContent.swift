@@ -15,7 +15,7 @@ enum SplitLayout {
 /// driven by `sessionTabs.splitRatio`. The divider clamps the ratio to
 /// [0.15, 0.85] so neither pane can be made unusably small.
 struct SplitDetailContent<Left: View, Right: View>: View {
-    @Bindable var sessionTabs: SessionFileTabsState
+    @Bindable var sessionTabs: RoomFileTabsState
     var onSplitRatioEdited: (CGFloat) -> Void = { _ in }
     var onSplitRatioChanged: () -> Void = { }
     @ViewBuilder var left: () -> Left

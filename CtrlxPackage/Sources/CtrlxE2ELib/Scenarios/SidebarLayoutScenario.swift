@@ -170,7 +170,7 @@ public enum SidebarLayoutScenario {
         TestStep.wait(seconds: 0.5)
 
         // Add Tmux Session Name and Command
-        TestStep.macClickButton(titled: "Add Tmux Session Name")
+        TestStep.macClickButton(titled: "Add Room Name")
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Add Current Command")
         TestStep.wait(seconds: 0.5)
@@ -188,12 +188,12 @@ public enum SidebarLayoutScenario {
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Remove Current Command")
         TestStep.wait(seconds: 0.5)
-        TestStep.macClickButton(titled: "Add Tmux Session Name")
+        TestStep.macClickButton(titled: "Add Room Name")
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Add Current Command")
         TestStep.wait(seconds: 0.5)
         // Switch back to Agent Sessions tab
-        TestStep.macClickButton(titled: "Agent Sessions")
+        TestStep.macClickButton(titled: "Agent Rooms")
         TestStep.wait(seconds: 0.5)
 
         TestStep.macCloseWindow(titled: "Sidebar")
@@ -218,7 +218,7 @@ public enum SidebarLayoutScenario {
         TestStep.macWaitForWindow(titled: "Sidebar", timeout: 5)
 
         // Remove current fields
-        TestStep.macClickButton(titled: "Remove Tmux Session Name")
+        TestStep.macClickButton(titled: "Remove Room Name")
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Remove Current Command")
         TestStep.wait(seconds: 0.5)
@@ -226,7 +226,7 @@ public enum SidebarLayoutScenario {
         // Add Project Name + Session Name
         TestStep.macClickButton(titled: "Add Project Name")
         TestStep.wait(seconds: 0.5)
-        TestStep.macClickButton(titled: "Add Tmux Session Name")
+        TestStep.macClickButton(titled: "Add Room Name")
         TestStep.wait(seconds: 0.5)
 
         TestStep.macScreenshot(label: "sidebar-settings-project-session")
@@ -234,7 +234,7 @@ public enum SidebarLayoutScenario {
         // Restore terminal fields to defaults
         TestStep.macClickButton(titled: "Terminals")
         TestStep.wait(seconds: 0.5)
-        TestStep.macClickButton(titled: "Remove Tmux Session Name")
+        TestStep.macClickButton(titled: "Remove Room Name")
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Remove Current Command")
         TestStep.wait(seconds: 0.5)
@@ -246,7 +246,7 @@ public enum SidebarLayoutScenario {
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Add Current Command")
         TestStep.wait(seconds: 0.5)
-        TestStep.macClickButton(titled: "Agent Sessions")
+        TestStep.macClickButton(titled: "Agent Rooms")
         TestStep.wait(seconds: 0.5)
 
         TestStep.macCloseWindow(titled: "Sidebar")
@@ -283,7 +283,7 @@ public enum SidebarLayoutScenario {
         TestStep.wait(seconds: 0.5)
 
         // Add Session Name only
-        TestStep.macClickButton(titled: "Add Tmux Session Name")
+        TestStep.macClickButton(titled: "Add Room Name")
         TestStep.wait(seconds: 0.5)
 
         TestStep.macScreenshot(label: "sidebar-settings-terminal-session-only")
@@ -299,7 +299,7 @@ public enum SidebarLayoutScenario {
         TestStep.macWaitForWindow(titled: "Sidebar", timeout: 5)
         TestStep.macClickButton(titled: "Terminals")
         TestStep.wait(seconds: 0.5)
-        TestStep.macClickButton(titled: "Remove Tmux Session Name")
+        TestStep.macClickButton(titled: "Remove Room Name")
         TestStep.wait(seconds: 0.5)
         TestStep.macClickButton(titled: "Add Custom Description")
         TestStep.wait(seconds: 0.5)
@@ -350,7 +350,7 @@ public enum SidebarLayoutScenario {
         TestStep.log("Phase 5d: Sort Agents First")
         TestStep.macOpenSettings()
         TestStep.macWaitForWindow(titled: "Sidebar", timeout: 5)
-        TestStep.macClickButton(titled: "Agent sessions first")
+        TestStep.macClickButton(titled: "Agent rooms first")
         TestStep.wait(seconds: 0.5)
         TestStep.macCloseWindow(titled: "Sidebar")
         TestStep.wait(seconds: 1)
@@ -372,7 +372,7 @@ public enum SidebarLayoutScenario {
         TestStep.log("Phase 5f: Sort by Session Name")
         TestStep.macOpenSettings()
         TestStep.macWaitForWindow(titled: "Sidebar", timeout: 5)
-        TestStep.macClickButton(titled: "Session name")
+        TestStep.macClickButton(titled: "Room name")
         TestStep.wait(seconds: 0.5)
         TestStep.macCloseWindow(titled: "Sidebar")
         TestStep.wait(seconds: 1)

@@ -909,7 +909,7 @@
             // A moved pane also changes its textual target. Only rekey the
             // session-wide control client when the old session disappeared and
             // its complete pane-ID set reappeared under one new name.
-            let renamedSessions = SessionRenameMapping.detectNames(
+            let renamedSessions = RoomRenameMapping.detectNames(
                 from: previousSessionPaneIds,
                 to: currentSessionPaneIds
             )

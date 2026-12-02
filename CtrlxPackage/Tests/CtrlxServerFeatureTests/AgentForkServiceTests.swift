@@ -47,7 +47,7 @@ private actor ForkTestCore: AgentProviderForking {
 final private class ForkFixture {
     let original: AgentForkSource
     var current: AgentForkSource?
-    var launches: [(session: String, name: String, preparation: SessionLaunchPreparation)] = []
+    var launches: [(session: String, name: String, preparation: RoomLaunchPreparation)] = []
     var refreshes = 0
     var launchSources: [AgentForkSource] = []
     var launchProviders: [String?] = []
@@ -123,7 +123,7 @@ struct AgentForkServiceTests {
                 #expect(id == source.sessionID && directory == history)
                 return .init(id: id, path: history + "/source.jsonl", cwd: "/source", startupArguments: [])
             }
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[AgentForkWorktreeClient.self].inspect = { _ in .init(repositoryRoot: "/source", primaryRoot: "/source", head: "abc", relativeDirectory: "", hasUncommittedChanges: false) }
             $0[AgentForkWorktreeClient.self].create = { _, _ in "/worktree" }
         } operation: {
@@ -155,7 +155,7 @@ struct AgentForkServiceTests {
         let fixture = try ForkFixture()
         fixture.changesDuringInheritance = sourceChanges
         let service = fixture.service()
-        try await withDependencies { $0[SessionDirectoryClient.self].resolve = { $0 } } operation: {
+        try await withDependencies { $0[RoomDirectoryClient.self].resolve = { $0 } } operation: {
             let request = ForkAgentSession(source: fixture.original, windowName: "source-date", inheritsSourceConfiguration: true)
             if sourceChanges {
                 await #expect(throws: AgentForkError.self) { try await service.fork(request) }
@@ -176,7 +176,7 @@ struct AgentForkServiceTests {
         let fixture = try ForkFixture()
         let service = fixture.service()
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
         } operation: {
             let request = ForkAgentSession(source: fixture.original, targetProviderID: providerID)
             _ = try await service.fork(request)
@@ -214,7 +214,7 @@ struct AgentForkServiceTests {
         let service = fixture.service()
         let worktreePath = "/repo/.worktrees/new/src"
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { path in
+            $0[RoomDirectoryClient.self].resolve = { path in
                 if phase == "directory" {
                     await MainActor.run { fixture.current = replacement }
                 }
@@ -266,7 +266,7 @@ struct AgentForkServiceTests {
         )))
         let service = fixture.service()
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
         } operation: {
             var stale = identity
             stale.serverID = "3:4"
@@ -285,7 +285,7 @@ struct AgentForkServiceTests {
         let fixture = try ForkFixture()
         let service = fixture.service()
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[AgentForkWorktreeClient.self].inspect = { path in
                 .init(repositoryRoot: path, primaryRoot: path, head: "abc", relativeDirectory: "", hasUncommittedChanges: false)
             }
@@ -304,7 +304,7 @@ struct AgentForkServiceTests {
         let service = fixture.service()
         let request = ForkAgentSession(source: fixture.original, windowName: "我的 Fork")
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
         } operation: {
             async let first = service.fork(request)
             async let second = service.fork(request)
@@ -346,7 +346,7 @@ struct AgentForkServiceTests {
         let service = fixture.service()
         try await withDependencies {
             $0[AgentForkWorktreeClient.self].inspect = { _ in throw AgentForkError("Not a Git repository") }
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
         } operation: {
             let prepared = try await service.prepare(fixture.original)
             #expect(prepared.worktree == nil)
@@ -362,7 +362,7 @@ struct AgentForkServiceTests {
             let service = fixture.service()
             let path = "/repo/.worktrees/new/src"
             try await withDependencies {
-                $0[SessionDirectoryClient.self].resolve = { $0 }
+                $0[RoomDirectoryClient.self].resolve = { $0 }
                 $0[AgentForkWorktreeClient.self].create = { _, _ in
                     if switchSource {
                         await MainActor.run { fixture.current = nil }
@@ -423,7 +423,7 @@ struct AgentForkServiceTests {
         let requested = "~/Other Project"
         let resolved = "/Users/example/Other Project"
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { path in
+            $0[RoomDirectoryClient.self].resolve = { path in
                 guard path == requested else { throw AgentForkError("Unexpected directory lookup: \(path)") }
                 return resolved
             }
@@ -446,7 +446,7 @@ struct AgentForkServiceTests {
         let fixture = try ForkFixture()
         let service = fixture.service()
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[AgentForkWorktreeClient.self].create = { _, request in
                 if request.name == "existing" {
                     throw AgentForkError("Branch already exists: existing. Choose a different name.")
@@ -474,7 +474,7 @@ struct AgentForkServiceTests {
         let service = fixture.service(failsLaunch: true)
         let request = ForkAgentSession(source: fixture.original)
         await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
         } operation: {
             for _ in 0..<2 {
                 await #expect(throws: AgentForkError.self) { try await service.fork(request) }

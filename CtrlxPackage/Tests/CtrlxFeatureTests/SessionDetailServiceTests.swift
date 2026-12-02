@@ -12,7 +12,7 @@ struct SessionDetailServiceTests {
     /// Push a session state (the plugin-path replacement for hook events) so a
     /// pane registers an `AgentSession` in the store.
     private func pushState(
-        _ store: SessionStore,
+        _ store: RoomStore,
         pairId: String,
         sessionId: String,
         state: AgentState
@@ -42,7 +42,7 @@ struct SessionDetailServiceTests {
 
     /// The open form retained for a pane in the store, if any.
     private func openForm(
-        _ store: SessionStore,
+        _ store: RoomStore,
         sessionId: String,
         hostId: String
     ) -> (request: AgentResponseRequest, requestID: String)? {
@@ -79,12 +79,12 @@ struct SessionDetailServiceTests {
 
     @Test("Service initializes with correct pane ID")
     func serviceInitializesWithPaneId() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -96,15 +96,15 @@ struct SessionDetailServiceTests {
 
     @Test("Service finds existing session in store")
     func serviceFindsExistingSession() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .working)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .working)
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -168,13 +168,13 @@ struct SessionDetailServiceTests {
 
     @Test("Response state is nil when no response form is open")
     func responseStateNilWhenNoOpenRequest() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -183,11 +183,11 @@ struct SessionDetailServiceTests {
 
     @Test("Response state is created for an awaiting (blocking) state")
     func responseStateCreatedForOpenRequest() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         pushState(
-            sessionStore,
+            roomStore,
             pairId: "test-pair",
             sessionId: "%1",
             state: .awaitingPermission(
@@ -199,7 +199,7 @@ struct SessionDetailServiceTests {
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -210,15 +210,15 @@ struct SessionDetailServiceTests {
 
     @Test("A stopped (doneWorking) session offers a reply box carrying the summary")
     func responseStateOffersReplyBoxWhenDone() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "All done."))
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "All done."))
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -231,15 +231,15 @@ struct SessionDetailServiceTests {
 
     @Test("An idle session offers an empty reply box")
     func responseStateOffersReplyBoxWhenIdle() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .idle)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .idle)
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -252,15 +252,15 @@ struct SessionDetailServiceTests {
 
     @Test("A working session shows no reply box")
     func responseStateNilWhenWorking() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .working)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .working)
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -269,15 +269,15 @@ struct SessionDetailServiceTests {
 
     @Test("A real working transition clears the prior reply draft")
     func workingTransitionClearsReplyDraft() async {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
         var persistedDrafts: [String] = []
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: nil))
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: nil))
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient,
             onDraftChange: { _, text in persistedDrafts.append(text) }
         )
@@ -287,13 +287,13 @@ struct SessionDetailServiceTests {
         // Let the service's observation task register before mutating the store.
         await Task.yield()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .working)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .working)
         #expect(await waitUntil { service.responseState == nil })
         #expect(priorState?.replyDraft == "")
         #expect(persistedDrafts == ["continue"])
         await Task.yield()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .idle)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .idle)
         #expect(await waitUntil { service.responseState != nil })
         #expect(service.responseState !== priorState)
         #expect(service.responseState?.viewIdentity != priorViewIdentity)
@@ -304,22 +304,22 @@ struct SessionDetailServiceTests {
 
     @Test("The last-turn summary survives the handled-flip and a re-entry")
     func summarySurvivesReentryAfterHandled() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         // A turn finishes with a message.
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "All done."))
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "All done."))
 
         // Viewing the session marks it handled: doneWorking → idle, which drops
         // the summary from the live state.
-        sessionStore.markSessionHandled(paneId: "%1", hostId: "test-pair")
-        #expect(sessionStore.session(for: "%1", hostId: "test-pair")?.state == .idle)
+        roomStore.markRoomHandled(paneId: "%1", hostId: "test-pair")
+        #expect(roomStore.session(for: "%1", hostId: "test-pair")?.state == .idle)
 
         // Navigating away and back builds a fresh service against the idle state.
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -333,22 +333,22 @@ struct SessionDetailServiceTests {
 
     @Test("A new turn (working) clears the cached summary so no stale text resurfaces")
     func newTurnClearsCachedSummary() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "Old."))
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Old.")
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "Old."))
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Old.")
 
         // The user sends a new prompt → working → the cache is cleared.
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .working)
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .working)
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
 
         // A subsequent stop with no message must not resurface the old summary.
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .idle)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .idle)
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
         guard case let .replyAfterStop(reply)? = service.responseState?.request else {
@@ -360,21 +360,21 @@ struct SessionDetailServiceTests {
 
     @Test("A message-less stop clears the cached summary from the prior turn")
     func messagelessStopClearsCachedSummary() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "Old."))
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Old.")
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "Old."))
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Old.")
 
         // A second stop lands with no message and no intervening `.working`
         // (the translators can emit a nil summary). The prior turn's summary
         // must not be misattributed to this stop.
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: nil))
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: nil))
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
     }
 
     @Test("A fresh reconnect falls back to the recap summary when the cache is empty")
     func reconnectFallsBackToRecapSummary() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         // A reconnect snapshot: the session is already idle (handled before this
@@ -385,15 +385,15 @@ struct SessionDetailServiceTests {
             agentSession: AgentSession(paneId: "%1", pluginID: "claude-code", state: .idle),
             recap: SessionRecap(tokensUsed: 1_000, summary: "Recovered summary.")
         )
-        sessionStore.handleStateUpdate(
+        roomStore.handleStateUpdate(
             SessionStateMessage(pairId: "test-pair", paneStates: ["%1": pane])
         )
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -406,47 +406,47 @@ struct SessionDetailServiceTests {
 
     @Test("A doneWorking snapshot populates the cache so re-entry keeps the summary")
     func snapshotPopulatesSummaryCache() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
 
-        sessionStore.handleStateUpdate(snapshot(
+        roomStore.handleStateUpdate(snapshot(
             pairId: "test-pair",
             panes: ["%1": .doneWorking(summary: "Snapshot summary.")]
         ))
 
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Snapshot summary.")
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Snapshot summary.")
 
         // The next snapshot shows the session already handled (idle) — the cache
         // keeps the summary rather than dropping it on the flip.
-        sessionStore.handleStateUpdate(snapshot(pairId: "test-pair", panes: ["%1": .idle]))
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Snapshot summary.")
+        roomStore.handleStateUpdate(snapshot(pairId: "test-pair", panes: ["%1": .idle]))
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Snapshot summary.")
     }
 
     @Test("Ending the session drops the cached summary")
     func sessionEndClearsCachedSummary() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
 
-        pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "Done."))
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Done.")
+        pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .doneWorking(summary: "Done."))
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == "Done.")
 
         // The session ends: the pane survives but carries no agent session.
         let endedPane = PaneState(paneId: "%1", agentSession: nil)
-        sessionStore.handleStateUpdate(
+        roomStore.handleStateUpdate(
             SessionStateMessage(pairId: "test-pair", paneStates: ["%1": endedPane])
         )
-        #expect(sessionStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
+        #expect(roomStore.lastTurnSummary(for: "%1", hostId: "test-pair") == nil)
     }
 
     // MARK: - Snapshot Catch-Up Tests (offline-then-connect)
 
     @Test("A form that opened while offline renders from the connect snapshot")
     func snapshotSeedsOpenFormOnConnect() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         // The app was NOT running when the question arrived. Its only knowledge
         // is the snapshot fetched on connect — and the form rides the pane's
         // AgentSession.state, so the snapshot carries it.
-        sessionStore.handleStateUpdate(snapshot(
+        roomStore.handleStateUpdate(snapshot(
             pairId: "test-pair",
             panes: ["%1": .awaitingReplies(askUserQuestion(), requestID: "%1:AskUserQuestion")]
         ))
@@ -454,7 +454,7 @@ struct SessionDetailServiceTests {
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -464,11 +464,11 @@ struct SessionDetailServiceTests {
 
     @Test("A snapshot whose pane has advanced clears a stale form")
     func snapshotClearsStaleFormWhenStateAdvances() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
 
         // A form is open locally (seen live before a brief disconnect)...
         pushState(
-            sessionStore,
+            roomStore,
             pairId: "test-pair",
             sessionId: "%1",
             state: .awaitingPermission(
@@ -476,21 +476,21 @@ struct SessionDetailServiceTests {
                 requestID: "%1:PermissionRequest"
             )
         )
-        #expect(openForm(sessionStore, sessionId: "%1", hostId: "test-pair") != nil)
+        #expect(openForm(roomStore, sessionId: "%1", hostId: "test-pair") != nil)
 
         // ...but the reconnect snapshot shows the agent has moved on → no form.
-        sessionStore.handleStateUpdate(snapshot(pairId: "test-pair", panes: ["%1": .working]))
+        roomStore.handleStateUpdate(snapshot(pairId: "test-pair", panes: ["%1": .working]))
 
-        #expect(openForm(sessionStore, sessionId: "%1", hostId: "test-pair") == nil)
+        #expect(openForm(roomStore, sessionId: "%1", hostId: "test-pair") == nil)
     }
 
     @Test("Snapshot reconcile is scoped to the snapshot's host")
     func snapshotReconcileIsHostScoped() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
 
         // host-b has a live form open.
         pushState(
-            sessionStore,
+            roomStore,
             pairId: "host-b",
             sessionId: "%1",
             state: .awaitingPermission(
@@ -500,36 +500,36 @@ struct SessionDetailServiceTests {
         )
 
         // host-a sends a snapshot — it must not touch host-b's form.
-        sessionStore.handleStateUpdate(snapshot(pairId: "host-a", panes: [:]))
+        roomStore.handleStateUpdate(snapshot(pairId: "host-a", panes: [:]))
 
-        #expect(openForm(sessionStore, sessionId: "%1", hostId: "host-b") != nil)
+        #expect(openForm(roomStore, sessionId: "%1", hostId: "host-b") != nil)
     }
 
     // MARK: - Cross-Host Pane Isolation Tests
 
     @Test("Same paneId from two hosts produces two distinct sessions")
     func samePaneIdAcrossHostsDoesNotCollide() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         // Two hosts emit state for the same tmux pane id (`%0`).
-        pushState(sessionStore, pairId: "host-a", sessionId: "%0", state: .working)
-        pushState(sessionStore, pairId: "host-b", sessionId: "%0", state: .doneWorking(summary: nil))
+        pushState(roomStore, pairId: "host-a", sessionId: "%0", state: .working)
+        pushState(roomStore, pairId: "host-b", sessionId: "%0", state: .doneWorking(summary: nil))
 
         // Store keeps both panes separately rather than collapsing them.
-        #expect(sessionStore.paneStates.count == 2)
+        #expect(roomStore.paneStates.count == 2)
 
         // A SessionDetailService scoped to host-a does not pick up host-b's session.
         let serviceA = SessionDetailService(
             paneId: "%0",
             hostId: "host-a",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
         let serviceB = SessionDetailService(
             paneId: "%0",
             hostId: "host-b",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -543,13 +543,13 @@ struct SessionDetailServiceTests {
 
     @Test("Mac connection status reflects relay client state")
     func macConnectionStatusReflectsViewerRelayClient() {
-        let sessionStore = SessionStore()
+        let roomStore = RoomStore()
         let relayClient = ViewerRelayClient()
 
         let service = SessionDetailService(
             paneId: "%1",
             hostId: "test-pair",
-            sessionStore: sessionStore,
+            roomStore: roomStore,
             relayClient: relayClient
         )
 
@@ -557,11 +557,11 @@ struct SessionDetailServiceTests {
     }
 
     // MARK: - Response Persistence Tests (Issue #31)
-    // These tests use SessionStore.response(forRequestID:) / setResponse(_:forRequestID:)
+    // These tests use RoomStore.response(forRequestID:) / setResponse(_:forRequestID:)
     // which are only available on iOS.
 
     #if os(iOS)
-        private func openPermission(_ store: SessionStore, requestId: String) {
+        private func openPermission(_ store: RoomStore, requestId: String) {
             pushState(
                 store,
                 pairId: "test-pair",
@@ -573,18 +573,18 @@ struct SessionDetailServiceTests {
             )
         }
 
-        @Test("Response is persisted to SessionStore when set")
+        @Test("Response is persisted to RoomStore when set")
         func responsePersistsToStore() {
-            let sessionStore = SessionStore()
+            let roomStore = RoomStore()
             let relayClient = ViewerRelayClient()
 
             let requestId = "%1:PermissionRequest"
-            openPermission(sessionStore, requestId: requestId)
+            openPermission(roomStore, requestId: requestId)
 
             let service = SessionDetailService(
                 paneId: "%1",
                 hostId: "test-pair",
-                sessionStore: sessionStore,
+                roomStore: roomStore,
                 relayClient: relayClient
             )
 
@@ -592,22 +592,22 @@ struct SessionDetailServiceTests {
             service.responseState?.response = .accepted
 
             // Verify response is persisted in the store (keyed by request id).
-            #expect(sessionStore.response(forRequestID: requestId) == .accepted)
+            #expect(roomStore.response(forRequestID: requestId) == .accepted)
         }
 
         @Test("Response is restored when service is recreated")
         func responseRestoredOnServiceRecreation() {
-            let sessionStore = SessionStore()
+            let roomStore = RoomStore()
             let relayClient = ViewerRelayClient()
 
             let requestId = "%1:PermissionRequest"
-            openPermission(sessionStore, requestId: requestId)
+            openPermission(roomStore, requestId: requestId)
 
             // First service - set a response
             let service1 = SessionDetailService(
                 paneId: "%1",
                 hostId: "test-pair",
-                sessionStore: sessionStore,
+                roomStore: roomStore,
                 relayClient: relayClient
             )
             service1.responseState?.response = .accepted
@@ -616,7 +616,7 @@ struct SessionDetailServiceTests {
             let service2 = SessionDetailService(
                 paneId: "%1",
                 hostId: "test-pair",
-                sessionStore: sessionStore,
+                roomStore: roomStore,
                 relayClient: relayClient
             )
 
@@ -626,49 +626,49 @@ struct SessionDetailServiceTests {
 
         @Test("Reply composer discards legacy optimistic feedback")
         func replyComposerDiscardsLegacyFeedback() {
-            let sessionStore = SessionStore()
+            let roomStore = RoomStore()
             let relayClient = ViewerRelayClient()
             let requestId = "test-pair:%1:reply-after-stop"
 
-            sessionStore.setResponse(.promptSubmitted, forRequestID: requestId)
-            pushState(sessionStore, pairId: "test-pair", sessionId: "%1", state: .idle)
+            roomStore.setResponse(.promptSubmitted, forRequestID: requestId)
+            pushState(roomStore, pairId: "test-pair", sessionId: "%1", state: .idle)
 
             let service = SessionDetailService(
                 paneId: "%1",
                 hostId: "test-pair",
-                sessionStore: sessionStore,
+                roomStore: roomStore,
                 relayClient: relayClient
             )
 
             #expect(service.responseState?.requestID == requestId)
             #expect(service.responseState?.response == nil)
-            #expect(sessionStore.response(forRequestID: requestId) == nil)
+            #expect(roomStore.response(forRequestID: requestId) == nil)
         }
 
         @Test("Different response types are persisted correctly")
         func differentResponseTypesPersist() {
-            let sessionStore = SessionStore()
+            let roomStore = RoomStore()
             let relayClient = ViewerRelayClient()
 
             let requestId = "%1:PermissionRequest"
-            openPermission(sessionStore, requestId: requestId)
+            openPermission(roomStore, requestId: requestId)
 
             let service = SessionDetailService(
                 paneId: "%1",
                 hostId: "test-pair",
-                sessionStore: sessionStore,
+                roomStore: roomStore,
                 relayClient: relayClient
             )
 
             // Test different response types
             service.responseState?.response = .rejected
-            #expect(sessionStore.response(forRequestID: requestId) == .rejected)
+            #expect(roomStore.response(forRequestID: requestId) == .rejected)
 
             service.responseState?.response = .allQuestionsAnswered
-            #expect(sessionStore.response(forRequestID: requestId) == .allQuestionsAnswered)
+            #expect(roomStore.response(forRequestID: requestId) == .allQuestionsAnswered)
 
             service.responseState?.response = .customInstructions("test input")
-            if case let .customInstructions(text) = sessionStore.response(forRequestID: requestId) {
+            if case let .customInstructions(text) = roomStore.response(forRequestID: requestId) {
                 #expect(text == "test input")
             } else {
                 Issue.record("Expected customInstructions response")

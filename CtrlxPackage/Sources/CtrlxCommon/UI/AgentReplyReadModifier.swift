@@ -3,7 +3,7 @@ import SwiftUI
 
 public extension View {
     @MainActor
-    func onRemoteAgentReplyRead(snapshot: OrbieChatSnapshot?, store: SessionStore?, connection: ViewerConnection?) -> some View {
+    func onRemoteAgentReplyRead(snapshot: OrbieChatSnapshot?, store: RoomStore?, connection: ViewerConnection?) -> some View {
         onAgentReplyRead(
             instance: snapshot?.instance,
             pane: snapshot?.instance.flatMap { store?.paneState(for: $0.paneID, hostId: connection?.id ?? "") },

@@ -14,7 +14,7 @@ struct IOSPaneLinkedTabsTests {
         }
         let x = file("/x", pane: "%1"), y = file("/y", pane: "%2"), s = file("/s", pane: "%1"), t = file("/t", pane: "%2")
         let model = IOSPaneLinkedTabs(files: [x, y, s, t], browsers: [], simulators: [], windows: windows([b]), storedOrder: [])
-        let layout = SessionTabLayout(order: [.file(x.id), .file(y.id), .window(b), .file(s.id), .file(t.id)], groups: [.file(x.id): group, .file(y.id): group], revision: 3, ordersGroups: true)
+        let layout = RoomTabLayout(order: [.file(x.id), .file(y.id), .window(b), .file(s.id), .file(t.id)], groups: [.file(x.id): group, .file(y.id): group], revision: 3, ordersGroups: true)
         let edit = try #require(model.sharedMove(.file(x.id), before: .window(b), layout: layout))
         let projected = try #require(model.projecting(edit, in: layout, topLevelOrder: []))
         let before = model.sharedEntries(layout), after = model.sharedEntries(projected)
@@ -28,7 +28,7 @@ struct IOSPaneLinkedTabsTests {
         let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/s")), x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x"))
         let y = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/y")), z = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/z"))
         let model = IOSPaneLinkedTabs(files: [s, x, y, z], browsers: [], simulators: [], windows: windows([a, b, c]), storedOrder: [])
-        let layout = SessionTabLayout(order: [.window(a), .window(b), .window(c), .file(s.id), .file(x.id), .file(y.id), .file(z.id)], groups: [.file(x.id): group, .file(y.id): group, .file(z.id): group], revision: 2, ordersGroups: true)
+        let layout = RoomTabLayout(order: [.window(a), .window(b), .window(c), .file(s.id), .file(x.id), .file(y.id), .file(z.id)], groups: [.file(x.id): group, .file(y.id): group, .file(z.id): group], revision: 2, ordersGroups: true)
         let edit = try #require(model.sharedMove(.file(x.id), before: .window(b), layout: layout))
         let projected = try #require(model.projecting(edit, in: layout, topLevelOrder: []))
         let before = model.sharedEntries(layout), after = model.sharedEntries(projected)
@@ -41,7 +41,7 @@ struct IOSPaneLinkedTabsTests {
         let a = UUID(), b = UUID(), group = UUID()
         let x = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/x")), y = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/y"))
         let model = IOSPaneLinkedTabs(files: [x, y], browsers: [], simulators: [], windows: windows([a, b]), storedOrder: [])
-        let layout = SessionTabLayout(order: [.file(x.id), .file(y.id), .window(a), .window(b)], groups: [.file(x.id): group, .file(y.id): group], revision: 2)
+        let layout = RoomTabLayout(order: [.file(x.id), .file(y.id), .window(a), .window(b)], groups: [.file(x.id): group, .file(y.id): group], revision: 2)
         let saved: [IOSTopLevelTabID] = [.window(b), .window(a)]
         let before = model.sharedEntries(layout, topLevelOrder: saved)
         #expect(before.map(\.tabs) == [[.file(x.id), .file(y.id)], [.window(a)], [.window(b)]])
@@ -56,7 +56,7 @@ struct IOSPaneLinkedTabsTests {
         let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/s")), x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%2", initialDirectory: "/x"))
         let y = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/y")), z = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/z"))
         let model = IOSPaneLinkedTabs(files: [s, x, y, z], browsers: [], simulators: [], windows: windows([a, b, c]), storedOrder: [])
-        let layout = SessionTabLayout(order: [.window(a), .file(s.id), .window(b), .window(c), .file(x.id), .file(y.id), .file(z.id)], groups: [.file(x.id): group, .file(y.id): group, .file(z.id): group], revision: 2, ordersGroups: true)
+        let layout = RoomTabLayout(order: [.window(a), .file(s.id), .window(b), .window(c), .file(x.id), .file(y.id), .file(z.id)], groups: [.file(x.id): group, .file(y.id): group, .file(z.id): group], revision: 2, ordersGroups: true)
         let edit = try #require(model.sharedMove(.file(x.id), before: .window(c), layout: layout))
         let projected = try #require(model.projecting(edit, in: layout, topLevelOrder: []))
         let before = model.sharedEntries(layout), after = model.sharedEntries(projected)
@@ -69,11 +69,11 @@ struct IOSPaneLinkedTabsTests {
         let a = UUID(), b = UUID(), c = UUID(), group = UUID(), session = UUID()
         let file = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/file"))
         var model = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: windows([a, b, c]), storedOrder: [])
-        let layout = SessionTabLayout(order: [.window(a), .file(file.id), .window(b), .window(c)], groups: [.window(a): group, .window(c): group], revision: 2)
+        let layout = RoomTabLayout(order: [.window(a), .file(file.id), .window(b), .window(c)], groups: [.window(a): group, .window(c): group], revision: 2)
         #expect(model.sharedEntries(layout).map(\.tabs) == [[.window(a), .window(c)], [.file(file.id)], [.window(b)]])
-        let drop = IOSSessionTabDrop(hostID: "host", sessionID: session, tabs: model, layout: layout, topLevelOrder: [], isConnected: true, destination: .end)
-        let drag = IOSSessionTabDrag.begin(hostID: "host", sessionID: session, tab: .window(a), group: [.window(a), .window(c)])
-        defer { IOSSessionTabDrag.active = nil }
+        let drop = IOSRoomTabDrop(hostID: "host", sessionID: session, tabs: model, layout: layout, topLevelOrder: [], isConnected: true, destination: .end)
+        let drag = IOSRoomTabDrag.begin(hostID: "host", sessionID: session, tab: .window(a), group: [.window(a), .window(c)])
+        defer { IOSRoomTabDrag.active = nil }
         guard case let .success(.moveGroup(change?, local)) = drop.plan(drag, position: 4, height: 44) else { Issue.record("Expected a terminal group move")
             return
         }
@@ -84,10 +84,10 @@ struct IOSPaneLinkedTabsTests {
 
     @Test("Leaving an expanded manual group uses automatic rows when locating the insertion line", arguments: [false, true])
     func leavingGroupIncludesAutomaticRows(expandedAutomatic: Bool) {
-        let a = SessionTabID.window(UUID()), b = SessionTabID.file(UUID()), x = SessionTabID.file(UUID()), y = SessionTabID.file(UUID()), z = SessionTabID.file(UUID())
-        let group = UUID(), auto = SessionTabID.file(UUID())
-        let current: [SessionTabEntry<SessionTabID>] = [.tab(a), .group(.pane("%1"), [auto]), .tab(b), .group(.manual(group), [x, y, z])]
-        let after: [SessionTabEntry<SessionTabID>] = [.tab(a), .group(.pane("%1"), [auto]), .tab(x), .tab(b), .group(.manual(group), [y, z])]
+        let a = RoomTabID.window(UUID()), b = RoomTabID.file(UUID()), x = RoomTabID.file(UUID()), y = RoomTabID.file(UUID()), z = RoomTabID.file(UUID())
+        let group = UUID(), auto = RoomTabID.file(UUID())
+        let current: [RoomTabEntry<RoomTabID>] = [.tab(a), .group(.pane("%1"), [auto]), .tab(b), .group(.manual(group), [x, y, z])]
+        let after: [RoomTabEntry<RoomTabID>] = [.tab(a), .group(.pane("%1"), [auto]), .tab(x), .tab(b), .group(.manual(group), [y, z])]
         let line = IOSPaneLinkedTabs.insertionLine(for: x, from: current, to: after, expandedGroup: expandedAutomatic ? .pane("%1") : .manual(group))
         #expect(line == .after(expandedAutomatic ? .tab(auto) : .group(.pane("%1"))))
     }
@@ -99,9 +99,9 @@ struct IOSPaneLinkedTabsTests {
         let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/s"))
         let x = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/x")), y = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/y"))
         var tabs = IOSPaneLinkedTabs(files: [b, s, x, y], browsers: [], simulators: [], windows: windows([a]), storedOrder: [])
-        let ids: [SessionTabID] = [.window(a), .file(s.id), .file(b.id), .file(x.id), .file(y.id)]
-        let layout = SessionTabLayout(order: ids, groups: [.file(x.id): group, .file(y.id): group], revision: 3)
-        let edit = SessionTabLayout.Edit.moveGroup([.file(x.id), .file(y.id)], before: nil, groupID: group)
+        let ids: [RoomTabID] = [.window(a), .file(s.id), .file(b.id), .file(x.id), .file(y.id)]
+        let layout = RoomTabLayout(order: ids, groups: [.file(x.id): group, .file(y.id): group], revision: 3)
+        let edit = RoomTabLayout.Edit.moveGroup([.file(x.id), .file(y.id)], before: nil, groupID: group)
         let projected = try #require(tabs.projecting(edit, in: layout, topLevelOrder: []))
         tabs.ordersGroups = true
         #expect(tabs.sharedEntries(projected).map(\.id).suffix(2) == [.group(.pane("%1")), .group(.manual(group))])
@@ -112,10 +112,10 @@ struct IOSPaneLinkedTabsTests {
     func insertionIncludesInterleavedAutomaticGroup(automaticPresent: Bool, expanded: Bool) throws {
         let a = UUID(), b = UUID(), c = UUID()
         let file = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/auto"))
-        let source = SessionTabID.window(c), target = SessionTabID.window(b)
+        let source = RoomTabID.window(c), target = RoomTabID.window(b)
         let model = IOSPaneLinkedTabs(files: automaticPresent ? [file] : [], browsers: [], simulators: [], windows: windows([a, b, c]), storedOrder: [])
-        let catalog: [SessionTabID] = [.window(a)] + (automaticPresent ? [.file(file.id)] : []) + [target, source]
-        var layout = SessionTabLayout(order: catalog, revision: 2, ordersGroups: true)
+        let catalog: [RoomTabID] = [.window(a)] + (automaticPresent ? [.file(file.id)] : []) + [target, source]
+        var layout = RoomTabLayout(order: catalog, revision: 2, ordersGroups: true)
         let before = model.sharedEntries(layout)
         let edit = try #require(model.sharedMove(source, before: target, layout: layout))
         let moved = layout.apply(edit, catalog: catalog)
@@ -152,17 +152,17 @@ struct IOSPaneLinkedTabsTests {
     @Test("Ungrouping or adding a terminal keeps automatic groups after iOS top-level rows")
     func sharedOrderKeepsAutomaticGroupsBehindTopLevelRows() {
         let aID = UUID(), bID = UUID(), cID = UUID()
-        let a = SessionTabID.window(aID), b = SessionTabID.window(bID), c = SessionTabID.window(cID)
+        let a = RoomTabID.window(aID), b = RoomTabID.window(bID), c = RoomTabID.window(cID)
         let left = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%0", initialDirectory: "/Left"))
         let right = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/Right"))
         let local = FileBrowserTab(path: "/Private")
-        let x = SessionTabID.file(left.id), y = SessionTabID.file(right.id)
-        let privateTab = SessionTabID.file(local.id)
+        let x = RoomTabID.file(left.id), y = RoomTabID.file(right.id)
+        let privateTab = RoomTabID.file(local.id)
         let catalog = [a, b, x, y]
         let files = [left, right, local]
         let model = IOSPaneLinkedTabs(files: files, browsers: [], simulators: [], windows: windows([aID, bID]), storedOrder: [])
         let saved: [IOSTopLevelTabID] = [.window(aID), .window(bID), .resource(.file(local.id))]
-        var layout = SessionTabLayout(order: catalog)
+        var layout = RoomTabLayout(order: catalog)
         let grouped = layout.apply(.group(x, with: [a]), catalog: catalog)
         #expect(grouped && model.sharedEntries(layout, topLevelOrder: saved).flatMap(\.tabs) == [a, x, b, privateTab, y])
         let ungrouped = layout.apply(.ungroup(a), catalog: catalog)
@@ -177,14 +177,14 @@ struct IOSPaneLinkedTabsTests {
     @Test("Shared row and bottom drops only reorder tabs at the same level")
     func sharedMovesKeepAutomaticSourceGroupsTogether() throws {
         let aID = UUID(), bID = UUID()
-        let a = SessionTabID.window(aID), b = SessionTabID.window(bID)
+        let a = RoomTabID.window(aID), b = RoomTabID.window(bID)
         let first = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/First"))
         let second = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/Second"))
         let other = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%2", initialDirectory: "/Other"))
-        let x = SessionTabID.file(first.id), y = SessionTabID.file(second.id), z = SessionTabID.file(other.id)
+        let x = RoomTabID.file(first.id), y = RoomTabID.file(second.id), z = RoomTabID.file(other.id)
         let model = IOSPaneLinkedTabs(files: [first, second, other], browsers: [], simulators: [], windows: windows([aID, bID]), storedOrder: [])
         let catalog = [a, b, x, y, z]
-        var layout = SessionTabLayout(order: catalog)
+        var layout = RoomTabLayout(order: catalog)
         #expect(model.sharedMove(x, before: b, layout: layout) == nil)
         #expect(model.sharedMove(b, before: x, layout: layout) == nil)
         #expect(model.sharedMove(x, before: z, layout: layout) == nil)
@@ -201,7 +201,7 @@ struct IOSPaneLinkedTabsTests {
         #expect(after.flatMap(\.tabs) == [b, a, x, y, z])
         #expect(IOSPaneLinkedTabs.insertionLine(for: a, from: before, to: after, expandedGroup: nil) == .after(.tab(b)))
 
-        let pane = SessionTabGroup.pane("%1")
+        let pane = RoomTabGroup.pane("%1")
         let moveWithinPane = try #require(model.sharedMove(x, before: nil, layout: layout))
         let movedWithinPane = layout.apply(moveWithinPane, catalog: catalog)
         #expect(movedWithinPane)
@@ -210,7 +210,7 @@ struct IOSPaneLinkedTabsTests {
         #expect(IOSPaneLinkedTabs.insertionLine(for: x, from: after, to: afterPaneMove, expandedGroup: nil) == .after(.group(pane)))
 
         let group = UUID()
-        var manual = SessionTabLayout(order: [a, b, z, y, x], groups: [x: group, z: group], revision: 1)
+        var manual = RoomTabLayout(order: [a, b, z, y, x], groups: [x: group, z: group], revision: 1)
         #expect(model.sharedMove(x, before: b, layout: manual) == .move(x, before: b))
         let beforeLeavingGroup = model.sharedEntries(manual)
         let leaveGroup = try #require(model.sharedMove(x, before: nil, layout: manual))
@@ -219,7 +219,7 @@ struct IOSPaneLinkedTabsTests {
         let afterLeavingGroup = model.sharedEntries(manual)
         #expect(IOSPaneLinkedTabs.insertionLine(for: x, from: beforeLeavingGroup, to: afterLeavingGroup, expandedGroup: pane) == .after(.group(pane)))
 
-        var collapsed = SessionTabLayout(order: catalog, groups: [a: group, b: group], revision: 1)
+        var collapsed = RoomTabLayout(order: catalog, groups: [a: group, b: group], revision: 1)
         let beforeCollapsedMove = model.sharedEntries(collapsed)
         let leaveCollapsed = try #require(model.sharedMove(a, before: nil, layout: collapsed))
         let leftCollapsed = collapsed.apply(leaveCollapsed, catalog: catalog)
@@ -239,10 +239,10 @@ struct IOSPaneLinkedTabsTests {
         let localOrder: [IOSTopLevelTabID] = [.resource(.file(b.id)), .resource(.file(a.id))]
         let order = model.initialSharedOrder(topLevelOrder: localOrder)
         #expect(order == [.file(left.id), .file(right.id), .file(other.id)])
-        let seed = SessionTabLayout(order: order)
+        let seed = RoomTabLayout(order: order)
         #expect(Array(model.sharedEntries(seed, topLevelOrder: localOrder).flatMap(\.tabs).prefix(2)) == [.file(b.id), .file(a.id)])
 
-        let shared = SessionTabLayout(order: [.file(right.id), .file(other.id), .file(left.id)], revision: 1)
+        let shared = RoomTabLayout(order: [.file(right.id), .file(other.id), .file(left.id)], revision: 1)
         #expect(model.adjacentLinkedTab(.file(right.id), direction: 1, layout: shared) == .tab(.file(left.id)))
         #expect(model.adjacentLinkedTab(.file(left.id), direction: 1, layout: shared) == .sourcePane("%1"))
         #expect(model.adjacentLinkedTab(.file(right.id), direction: -1, layout: shared) == .sourcePane("%1"))
@@ -252,11 +252,11 @@ struct IOSPaneLinkedTabsTests {
     func privateFileKeepsItsSlot() throws {
         let a = UUID(), b = UUID()
         let file = FileBrowserTab(path: "/Private")
-        let privateTab = SessionTabID.file(file.id)
+        let privateTab = RoomTabID.file(file.id)
         let privateSlot = IOSTopLevelTabID.resource(.file(file.id))
         let model = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: windows([a, b]), storedOrder: [])
         let saved: [IOSTopLevelTabID] = [.window(a), privateSlot, .window(b)]
-        let host = SessionTabLayout(order: [.window(b), .window(a)], revision: 1)
+        let host = RoomTabLayout(order: [.window(b), .window(a)], revision: 1)
 
         let current = model.sharedEntries(host, topLevelOrder: saved)
         #expect(current.flatMap(\.tabs) == [.window(b), privateTab, .window(a)])
@@ -278,7 +278,7 @@ struct IOSPaneLinkedTabsTests {
         #expect(model.sharedEntries(host, topLevelOrder: beforeA).flatMap(\.tabs) == [.window(b), privateTab, .window(a)])
 
         let group = UUID()
-        let grouped = SessionTabLayout(order: host.order, groups: [.window(a): group, .window(b): group], revision: 2)
+        let grouped = RoomTabLayout(order: host.order, groups: [.window(a): group, .window(b): group], revision: 2)
         let beforeGroup = try #require(model.movingPrivateTab(privateTab, before: host.order, layout: grouped, stored: atEnd))
         #expect(model.sharedEntries(grouped, topLevelOrder: beforeGroup).map(\.id) == [.tab(privateTab), .group(.manual(group))])
     }
@@ -292,19 +292,19 @@ struct IOSPaneLinkedTabsTests {
         let p = PaneLinkedTabID.file(privateFile.id)
         let first = PaneLinkedTabID.file(a.id), second = PaneLinkedTabID.file(b.id)
         let model = IOSPaneLinkedTabs(files: files, browsers: [], simulators: [], windows: [], storedOrder: [p, first, second])
-        let host = SessionTabLayout(order: [first.sessionTabID, second.sessionTabID], revision: 1)
+        let host = RoomTabLayout(order: [first.roomTabID, second.roomTabID], revision: 1)
 
-        #expect(model.sharedEntries(host).flatMap(\.tabs) == [p, first, second].map(\.sessionTabID))
+        #expect(model.sharedEntries(host).flatMap(\.tabs) == [p, first, second].map(\.roomTabID))
         #expect(model.adjacentLinkedTab(p, direction: 1, layout: host) == .tab(first))
-        let moved = try #require(model.movingPrivateMember(p.sessionTabID, before: second.sessionTabID, layout: host))
+        let moved = try #require(model.movingPrivateMember(p.roomTabID, before: second.roomTabID, layout: host))
         #expect(moved == [first, p, second])
         let restored = IOSPaneLinkedTabs(files: files, browsers: [], simulators: [], windows: [], storedOrder: moved)
         let movedEntries = restored.sharedEntries(host)
-        #expect(IOSPaneLinkedTabs.insertionLine(for: p.sessionTabID, from: model.sharedEntries(host), to: movedEntries, expandedGroup: .pane("%1")) == .after(.tab(first.sessionTabID)))
-        let swapped = SessionTabLayout(order: [second.sessionTabID, first.sessionTabID], revision: 2)
+        #expect(IOSPaneLinkedTabs.insertionLine(for: p.roomTabID, from: model.sharedEntries(host), to: movedEntries, expandedGroup: .pane("%1")) == .after(.tab(first.roomTabID)))
+        let swapped = RoomTabLayout(order: [second.roomTabID, first.roomTabID], revision: 2)
         let swappedEntries = restored.sharedEntries(swapped)
-        #expect(swappedEntries.flatMap(\.tabs) == [second, p, first].map(\.sessionTabID))
-        #expect(IOSPaneLinkedTabs.insertionLine(for: first.sessionTabID, from: movedEntries, to: swappedEntries, expandedGroup: .pane("%1")) == .after(.tab(second.sessionTabID)))
+        #expect(swappedEntries.flatMap(\.tabs) == [second, p, first].map(\.roomTabID))
+        #expect(IOSPaneLinkedTabs.insertionLine(for: first.roomTabID, from: movedEntries, to: swappedEntries, expandedGroup: .pane("%1")) == .after(.tab(second.roomTabID)))
         #expect(restored.adjacentLinkedTab(p, direction: 1, layout: swapped) == .tab(first))
     }
 
@@ -312,22 +312,22 @@ struct IOSPaneLinkedTabsTests {
     func rowDropLineFollowsPrivateFileSlots(privateFileBeforeB: Bool) throws {
         let a = UUID(), b = UUID(), c = UUID()
         let file = FileBrowserTab(path: "/Private")
-        let privateTab = SessionTabID.file(file.id)
+        let privateTab = RoomTabID.file(file.id)
         let privateSlot = IOSTopLevelTabID.resource(.file(file.id))
         let middle: [IOSTopLevelTabID] = privateFileBeforeB ? [privateSlot, .window(b)] : [.window(b), privateSlot]
         let saved = [.window(a)] + middle + [.window(c)]
         let model = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: windows([a, b, c]), storedOrder: [])
         let catalog = model.initialSharedOrder(topLevelOrder: saved)
-        var layout = SessionTabLayout(order: catalog, revision: 1)
+        var layout = RoomTabLayout(order: catalog, revision: 1)
         let before = model.sharedEntries(layout, topLevelOrder: saved)
-        let original: [SessionTabID] = privateFileBeforeB ? [.window(a), privateTab, .window(b), .window(c)] : [.window(a), .window(b), privateTab, .window(c)]
+        let original: [RoomTabID] = privateFileBeforeB ? [.window(a), privateTab, .window(b), .window(c)] : [.window(a), .window(b), privateTab, .window(c)]
         #expect(before.flatMap(\.tabs) == original)
 
         let move = try #require(model.sharedMove(.window(a), before: .window(c), layout: layout, topLevelOrder: saved))
         let applied = layout.apply(move, catalog: catalog)
         #expect(applied)
         let after = model.sharedEntries(layout, topLevelOrder: saved)
-        let expected: [SessionTabID] = privateFileBeforeB ? [.window(b), privateTab, .window(a), .window(c)] : [.window(b), .window(a), privateTab, .window(c)]
+        let expected: [RoomTabID] = privateFileBeforeB ? [.window(b), privateTab, .window(a), .window(c)] : [.window(b), .window(a), privateTab, .window(c)]
         #expect(after.flatMap(\.tabs) == expected)
         #expect(IOSPaneLinkedTabs.insertionLine(for: .window(a), from: before, to: after, expandedGroup: nil) == .after(.tab(.window(b))))
     }
@@ -335,11 +335,11 @@ struct IOSPaneLinkedTabsTests {
     @Test("The bottom edge moves a shared tab after its target without leaving a manual group")
     func bottomEdgeKeepsManualGroup() throws {
         let windowIDs = (0..<3).map { _ in UUID() }
-        let tabs = windowIDs.map(SessionTabID.window)
+        let tabs = windowIDs.map(RoomTabID.window)
         let group = UUID()
         let groups = [tabs[0]: group, tabs[1]: group]
         let model = IOSPaneLinkedTabs(files: [], browsers: [], simulators: [], windows: windows(windowIDs), storedOrder: [])
-        var layout = SessionTabLayout(order: tabs, groups: groups, revision: 1)
+        var layout = RoomTabLayout(order: tabs, groups: groups, revision: 1)
         let before = model.sharedEntries(layout)
         let move = try #require(model.sharedMove(tabs[0], before: tabs[1], side: .after, layout: layout))
         #expect(move == .moveToEnd(tabs[0], after: tabs[1], groupMembership: .keep))
@@ -355,15 +355,15 @@ struct IOSPaneLinkedTabsTests {
     func dropLineWhenLeavingManualGroup(memberCount: Int) throws {
         let group = UUID(), trailing = UUID()
         let groupedWindows = (0..<memberCount).map { _ in UUID() }
-        let members = groupedWindows.map(SessionTabID.window)
+        let members = groupedWindows.map(RoomTabID.window)
         let source = try #require(members.first)
         let local = FileBrowserTab(path: "/Private")
-        let privateTab = SessionTabID.file(local.id)
+        let privateTab = RoomTabID.file(local.id)
         let saved = groupedWindows.map(IOSTopLevelTabID.window) + [.resource(.file(local.id)), .window(trailing)]
         let model = IOSPaneLinkedTabs(files: [local], browsers: [], simulators: [], windows: windows(groupedWindows + [trailing]), storedOrder: [])
         let catalog = model.initialSharedOrder(topLevelOrder: saved)
         let groups = Dictionary(uniqueKeysWithValues: members.map { ($0, group) })
-        var layout = SessionTabLayout(order: catalog, groups: groups, revision: 1)
+        var layout = RoomTabLayout(order: catalog, groups: groups, revision: 1)
         let before = model.sharedEntries(layout, topLevelOrder: saved)
         #expect(before.map(\.id) == [.group(.manual(group)), .tab(privateTab), .tab(.window(trailing))])
 
@@ -380,13 +380,13 @@ struct IOSPaneLinkedTabsTests {
         let window = UUID(), group = UUID()
         let file = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%0", initialDirectory: "/Project"))
         let otherWindows = (0..<otherWindowCount).map { _ in UUID() }
-        let otherTabs = otherWindows.map(SessionTabID.window)
+        let otherTabs = otherWindows.map(RoomTabID.window)
         let model = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: windows([window] + otherWindows), storedOrder: [])
-        let source = SessionTabID.window(window)
-        let fileTab = SessionTabID.file(file.id)
-        let manual = SessionTabGroup.manual(group)
+        let source = RoomTabID.window(window)
+        let fileTab = RoomTabID.file(file.id)
+        let manual = RoomTabGroup.manual(group)
         let catalog = model.initialSharedOrder(topLevelOrder: [])
-        var layout = SessionTabLayout(order: [source, fileTab] + otherTabs, groups: [source: group, fileTab: group], revision: 1)
+        var layout = RoomTabLayout(order: [source, fileTab] + otherTabs, groups: [source: group, fileTab: group], revision: 1)
         let before = model.sharedEntries(layout)
         let otherRows = otherTabs.map(IOSPaneLinkedTabs.RowID.tab)
         #expect(before.map(\.id) == [.group(manual)] + otherRows)
@@ -405,12 +405,12 @@ struct IOSPaneLinkedTabsTests {
     func dropLineWhenRestoringTwoLinkedMembers(originalMemberFirst: Bool) throws {
         let window = UUID(), group = UUID()
         let files = ["X", "Y", "R"].map { FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%0", initialDirectory: "/\($0)")) }
-        let x = SessionTabID.file(files[0].id), y = SessionTabID.file(files[1].id), r = SessionTabID.file(files[2].id)
+        let x = RoomTabID.file(files[0].id), y = RoomTabID.file(files[1].id), r = RoomTabID.file(files[2].id)
         let model = IOSPaneLinkedTabs(files: files, browsers: [], simulators: [], windows: windows([window]), storedOrder: [])
-        let pane = SessionTabGroup.pane("%0")
+        let pane = RoomTabGroup.pane("%0")
         let fileOrder = originalMemberFirst ? [r, x, y] : [x, y, r]
         let catalog = model.initialSharedOrder(topLevelOrder: [])
-        var layout = SessionTabLayout(order: [.window(window)] + fileOrder, groups: [x: group, y: group], revision: 1)
+        var layout = RoomTabLayout(order: [.window(window)] + fileOrder, groups: [x: group, y: group], revision: 1)
         let before = model.sharedEntries(layout)
         #expect(before.map(\.id) == [.tab(.window(window)), .group(.manual(group)), .group(pane)])
         #expect(before.last?.tabs == [r])
@@ -428,16 +428,16 @@ struct IOSPaneLinkedTabsTests {
     @Test("A restored automatic group uses surviving rows to mark its pane order", arguments: [["R", "X", "Y"], ["X", "Y", "R"], ["Y", "X"]])
     func dropLineWhenRestoringSeparatePaneGroups(panes: [String]) throws {
         let windowIDs = panes.map { _ in UUID() }
-        let terminals = windowIDs.map(SessionTabID.window)
+        let terminals = windowIDs.map(RoomTabID.window)
         let paneIDs = panes.indices.map { "%\($0)" }
         let files = paneIDs.map { FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: $0, initialDirectory: "/Project")) }
-        let tabs = files.map { SessionTabID.file($0.id) }
+        let tabs = files.map { RoomTabID.file($0.id) }
         let xIndex = try #require(panes.firstIndex(of: "X"))
         let yIndex = try #require(panes.firstIndex(of: "Y"))
         let source = tabs[xIndex], group = UUID()
         let model = IOSPaneLinkedTabs(files: files, browsers: [], simulators: [], windows: windows(windowIDs), storedOrder: [])
         let catalog = model.initialSharedOrder(topLevelOrder: [])
-        var layout = SessionTabLayout(order: terminals + tabs, groups: [source: group, tabs[yIndex]: group], revision: 1)
+        var layout = RoomTabLayout(order: terminals + tabs, groups: [source: group, tabs[yIndex]: group], revision: 1)
         let before = model.sharedEntries(layout)
         #expect(before.compactMap(\.sourcePaneID) == paneIDs.enumerated().filter { $0.offset != xIndex && $0.offset != yIndex }.map(\.element))
 
@@ -448,7 +448,7 @@ struct IOSPaneLinkedTabsTests {
         #expect(after.compactMap(\.sourcePaneID) == paneIDs)
 
         if let rIndex = panes.firstIndex(of: "R") {
-            let retained = SessionTabGroup.pane(paneIDs[rIndex])
+            let retained = RoomTabGroup.pane(paneIDs[rIndex])
             let expected: IOSPaneLinkedTabs.InsertionLine = xIndex < rIndex ? .before(.group(retained)) : .after(.group(retained))
             let expanded: IOSPaneLinkedTabs.InsertionLine = xIndex < rIndex ? expected : .after(.tab(tabs[rIndex]))
             #expect(IOSPaneLinkedTabs.insertionLine(for: source, from: before, to: after, expandedGroup: nil) == expected)
@@ -466,9 +466,9 @@ struct IOSPaneLinkedTabsTests {
         let b = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%2", initialDirectory: "/B"))
         let window = UUID(), group = UUID()
         let model = IOSPaneLinkedTabs(files: [local, a, b], browsers: [], simulators: [], windows: windows([window]), storedOrder: [])
-        let privateTab = SessionTabID.file(local.id)
-        let members: [SessionTabID] = [.file(a.id), .file(b.id)]
-        let layout = SessionTabLayout(order: [.window(window)] + members, groups: [members[0]: group, members[1]: group], revision: 1)
+        let privateTab = RoomTabID.file(local.id)
+        let members: [RoomTabID] = [.file(a.id), .file(b.id)]
+        let layout = RoomTabLayout(order: [.window(window)] + members, groups: [members[0]: group, members[1]: group], revision: 1)
         let saved: [IOSTopLevelTabID] = [.window(window), .resource(.file(local.id))]
         #expect(model.sharedEntries(layout, topLevelOrder: saved).map(\.id) == [.tab(.window(window)), .group(.manual(group)), .tab(privateTab)])
 
@@ -480,10 +480,10 @@ struct IOSPaneLinkedTabsTests {
     func sharedTabCanPassAPrivateRowLocally() throws {
         let a = UUID(), b = UUID()
         let file = FileBrowserTab(path: "/Private")
-        let privateTab = SessionTabID.file(file.id)
+        let privateTab = RoomTabID.file(file.id)
         let privateSlot = IOSTopLevelTabID.resource(.file(file.id))
         let model = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: windows([a, b]), storedOrder: [])
-        let host = SessionTabLayout(order: [.window(a), .window(b)], revision: 1)
+        let host = RoomTabLayout(order: [.window(a), .window(b)], revision: 1)
         let saved: [IOSTopLevelTabID] = [.window(a), privateSlot, .window(b)]
 
         let moved = try #require(model.movingPrivateTab(.window(b), before: [privateTab], layout: host, stored: saved))
@@ -499,7 +499,7 @@ struct IOSPaneLinkedTabsTests {
         let other = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/Other"))
         let model = IOSPaneLinkedTabs(files: [a, b, c, other], browsers: [], simulators: [], windows: [], storedOrder: [])
         let group = UUID()
-        let shared = SessionTabLayout(
+        let shared = RoomTabLayout(
             order: [.file(a.id), .file(b.id), .file(c.id), .file(other.id)],
             groups: [.file(b.id): group, .file(other.id): group],
             revision: 1

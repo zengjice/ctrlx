@@ -80,9 +80,9 @@ actor HostFileUploads {
 
     private func begin(id: UUID, directory: String, name: String, size: Int) throws {
         guard uploads[id] == nil, uploads.count < 4,
-              SessionDirectoryName.isValid(name), size >= 0, size <= FileBrowserLimits.maximumUploadBytes,
+              RoomDirectoryName.isValid(name), size >= 0, size <= FileBrowserLimits.maximumUploadBytes,
               directory.utf8.count <= 4096,
-              let path = SessionDirectoryPath.expanded(directory, hostHome: FileManager.default.homeDirectoryForCurrentUser.path) else {
+              let path = RoomDirectoryPath.expanded(directory, hostHome: FileManager.default.homeDirectoryForCurrentUser.path) else {
             throw FileBrowserError.message("Invalid upload destination, size (maximum 1 GiB), or too many uploads.")
         }
         let directoryFD = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)

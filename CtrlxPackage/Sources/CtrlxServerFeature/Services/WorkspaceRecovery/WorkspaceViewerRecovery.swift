@@ -54,8 +54,8 @@ final class WorkspaceViewerRecovery {
     }
 
     func selectSession(hostID: String, session: String, store: WorkbenchTabStore) {
-        store.userDidSelectSession()
-        let key = RemoteSessionTabsKey(hostId: hostID, sessionName: session)
+        store.userDidSelectRoom()
+        let key = RemoteRoomTabsKey(hostId: hostID, sessionName: session)
         guard states[hostID] != nil else { return }
         let current = catalogs[hostID]?.reference(sessionName: session)
         if let previous = store.remoteRecoveryReferences[key], previous != current {
@@ -387,7 +387,7 @@ final class WorkspaceViewerRecovery {
                     }
                     store = workspace.tabs
                 }
-                let key = RemoteSessionTabsKey(hostId: hostID, sessionName: sessionName)
+                let key = RemoteRoomTabsKey(hostId: hostID, sessionName: sessionName)
                 rememberSelectionRevisions(scene, store: store)
                 let restoreTabSelection = canRestoreTabSelection(reference, session: sessionName, sceneID: scene.id, store: store)
                 let firstApplication = !(applied[scene.id] ?? []).contains(reference)

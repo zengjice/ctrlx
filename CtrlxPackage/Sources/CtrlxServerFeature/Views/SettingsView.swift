@@ -166,7 +166,7 @@ struct GeneralSettingsView: View {
                         .tag(app)
                     }
                 }
-                .help("Terminal application to use when attaching to sessions")
+                .help("Terminal application to use when attaching to rooms")
 
                 if settings.terminalApp == .custom {
                     HStack {
@@ -204,8 +204,8 @@ struct GeneralSettingsView: View {
                         }
                     }
 
-                Toggle("Open sessions window on launch", isOn: $settings.openPanesWindowOnLaunch)
-                    .help("Automatically open the sessions window when the app starts")
+                Toggle("Open rooms window on launch", isOn: $settings.openPanesWindowOnLaunch)
+                    .help("Automatically open the rooms window when the app starts")
 
                 Toggle("Show status bar", isOn: $settings.showStatusBar)
 

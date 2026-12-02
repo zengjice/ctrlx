@@ -188,7 +188,7 @@
                 }
             } operation: {
                 let service = TmuxService(tmuxPath: "/fixture/tmux")
-                let preparation = SessionLaunchPreparation(workingDirectory: "/repo", launch: LaunchCommand(
+                let preparation = RoomLaunchPreparation(workingDirectory: "/repo", launch: LaunchCommand(
                     command: "codex", args: ["resume", "session"], env: ["CODEX_API_KEY": secret]
                 ))
                 let launch = try #require(try service.agentLaunch(preparation))
@@ -265,7 +265,7 @@
                 $0.continuousClock = ContinuousClock()
             } operation: {
                 let service = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
-                let preparation = SessionLaunchPreparation(workingDirectory: fixture.root.path, launch: LaunchCommand(
+                let preparation = RoomLaunchPreparation(workingDirectory: fixture.root.path, launch: LaunchCommand(
                     command: fixture.executable.path, env: ["CTRLX_PROVIDER_SECRET": secret]
                 ))
                 let launch = try #require(try service.agentLaunch(preparation))
@@ -348,7 +348,7 @@
             } operation: {
                 let service = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
                 service.zdotDirOverride = dotfiles.path
-                let preparation = SessionLaunchPreparation(workingDirectory: root.path, launch: LaunchCommand(
+                let preparation = RoomLaunchPreparation(workingDirectory: root.path, launch: LaunchCommand(
                     command: executable.path,
                     env: ["CTRLX_PROVIDER_SECRET": secret, "CTRLX_PROVIDER_BASE": base]
                 ))
@@ -400,11 +400,11 @@
                 service.zdotDirOverride = dotfiles.path
                 let created = try await service.createSession(baseName: sessionName, width: 120, height: 30)
 
-                let launchA = try #require(try service.agentLaunch(SessionLaunchPreparation(
+                let launchA = try #require(try service.agentLaunch(RoomLaunchPreparation(
                     workingDirectory: root.path,
                     launch: LaunchCommand(command: executable.path, env: ["CTRLX_PROVIDER_SECRET": "provider-a"])
                 )))
-                let launchB = try #require(try service.agentLaunch(SessionLaunchPreparation(
+                let launchB = try #require(try service.agentLaunch(RoomLaunchPreparation(
                     workingDirectory: root.path,
                     launch: LaunchCommand(command: executable.path, env: ["CTRLX_PROVIDER_SECRET": "provider-b"])
                 )))

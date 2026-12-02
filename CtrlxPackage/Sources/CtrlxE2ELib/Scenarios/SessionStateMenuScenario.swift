@@ -21,7 +21,7 @@ import Foundation
 /// *Working* state: that row renders a `ProgressView`, which SwiftUI merges
 /// into an `AXBusyIndicator` that swallows the row's accessibility children,
 /// so a context menu can't be opened on it (the same merge the sidebar works
-/// around elsewhere with `SessionProgressAccessibilityProxy`).
+/// around elsewhere with `RoomProgressAccessibilityProxy`).
 ///
 /// On iOS the row's visible status text stays on the agent's own state, so the
 /// override is observed via the row's accessibility *value* ("Waiting for
@@ -38,7 +38,7 @@ import Foundation
 ///
 /// The Mac-viewer flavor of the menu isn't driven here: its
 /// `SetSessionState` command rides exactly the relay plumbing that the iOS
-/// phases below and `SessionColorSyncScenario`'s Mac-viewer phase already
+/// phases below and `RoomColorSyncScenario`'s Mac-viewer phase already
 /// exercise end-to-end.
 public enum SessionStateMenuScenario {
     public static let scenario = CtrlxE2ELib.scenario(

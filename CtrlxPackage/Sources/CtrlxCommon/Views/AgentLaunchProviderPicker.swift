@@ -2,10 +2,10 @@ import SwiftUI
 
 @MainActor
 public struct AgentLaunchProviderPicker: View {
-    let agent: SessionLaunchAgent
+    let agent: RoomLaunchAgent
     @Binding var selection: String?
 
-    public init(agent: SessionLaunchAgent, selection: Binding<String?>) {
+    public init(agent: RoomLaunchAgent, selection: Binding<String?>) {
         self.agent = agent
         self._selection = selection
     }

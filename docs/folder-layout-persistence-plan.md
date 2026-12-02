@@ -339,7 +339,7 @@ local and remote records — distinguished by the `host` field:
   is UUID-shaped, so it never collides with `"local"`.
 - **Remote folder identity.** The remote session's folder comes from the synced
   pane state (`agentSession.detectedProjectPath ?? currentPath` in
-  `SessionStore`). It is normalized **string-only**
+  `RoomStore`). It is normalized **string-only**
   (`LayoutFolderKey.canonicalizeRemote`: strip a trailing slash, *no* `~` /
   symlink resolution) — a remote path lives on the host's disk, so resolving it
   against the *viewer's* filesystem would be wrong.

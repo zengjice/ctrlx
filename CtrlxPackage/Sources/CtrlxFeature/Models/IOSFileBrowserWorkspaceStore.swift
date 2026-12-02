@@ -81,7 +81,7 @@ final class IOSFileBrowserWorkspaceStore {
             let sessionName = reference.flatMap { catalog?.sessionName(for: $0) }
             let keepsSession = reference == catalog?.reference(sessionName: key.sessionName) || sessionName != nil
             let retainedResource = reference.map { ref in
-                catalog?.scope.hostID == ref.hostID && catalog?.resourceSessions.contains(where: { $0.id == ref.sessionID }) == true
+                catalog?.scope.hostID == ref.hostID && catalog?.resourceRooms.contains(where: { $0.id == ref.sessionID }) == true
             } ?? false
             // Retain before removing a source session whose last window moved away.
             if workspace.recoveryScope == catalog?.scope || retainedResource {
@@ -105,7 +105,7 @@ final class IOSFileBrowserWorkspaceStore {
         catalogs[state.pairId] = catalog
         clients[state.pairId] = client
         var sessions = Dictionary(grouping: TmuxWindow.groupPanes(Array(state.paneStates.values)), by: \.sessionName)
-        for session in state.independentResources?.sessions ?? [] where sessions[session.name] == nil {
+        for session in state.independentResources?.rooms ?? [] where sessions[session.name] == nil {
             sessions[session.name] = []
         }
         for (sessionName, windows) in sessions where !sessionName.isEmpty {
@@ -127,7 +127,7 @@ final class IOSFileBrowserWorkspaceStore {
                 }
             }
             // Use the full Host snapshot, not a transiently empty view candidate list.
-            workspace.isResourceOnlySession = windows.isEmpty
+            workspace.isResourceOnlyRoom = windows.isEmpty
             workspace.syncHostTabs((state.fileTabs ?? []).filter { $0.sessionName == sessionName }, retained: retained)
             workspace.restoredFileIDs.formIntersection(Set(workspace.tabs.map(\.id)))
             if let reference, let catalog {
@@ -156,7 +156,7 @@ final class IOSFileBrowserWorkspaceStore {
     func suspendHost(_ hostID: String) {
         captureHost(hostID)
         for (key, workspace) in workspaces where key.hostID == hostID {
-            workspace.isResourceOnlySession = false
+            workspace.isResourceOnlyRoom = false
             for tab in workspace.tabs {
                 tab.releaseResources()
             }
@@ -286,7 +286,7 @@ final class IOSFileBrowserWorkspaceStore {
                 workspace.unavailableFileSources.remove(file.snapshot.id)
             }
         }
-        workspace.tabs = RemoteSessionOrder.applying(saved.files.map { $0.snapshot.id.uuidString }, to: workspace.tabs, sessionName: { $0.id.uuidString })
+        workspace.tabs = RemoteRoomOrder.applying(saved.files.map { $0.snapshot.id.uuidString }, to: workspace.tabs, sessionName: { $0.id.uuidString })
         if let id = saved.selectedWindowID {
             let window = ViewerWorkspaceReference(pairID: reference.pairID, hostID: reference.hostID, sessionID: reference.sessionID, windowID: id)
             let runtimeID = catalog.resolve(window)?.windowID

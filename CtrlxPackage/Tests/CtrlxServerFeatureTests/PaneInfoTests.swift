@@ -42,7 +42,7 @@ struct PaneInfoTests {
         #expect(next.updateMetadata(of: &state))
         #expect(state.agentSession == nil && state.codexQuestionID == nil)
         #expect(state.workspaceIdentity?.serverID == "200:2")
-        #expect(HostSessionStateSnapshot.workspaceIdentity(hostID: UUID(), panes: [state.paneId: state])?.serverID == "200:2")
+        #expect(HostRoomStateSnapshot.workspaceIdentity(hostID: UUID(), panes: [state.paneId: state])?.serverID == "200:2")
         #expect(PaneInfo(fromTmuxOutput: Self.currentLine)?.workspaceIdentity == nil)
     }
 

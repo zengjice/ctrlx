@@ -6,7 +6,7 @@ import Testing
 struct AgentWindowCapabilityTests {
     @Test("Mac and iOS share a per-Host gate; offline and old Hosts cannot launch agents")
     func launchAvailability() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "office", paneStates: [:], supportsAgentWindowLaunch: true))
         #expect(store.agentWindowLaunchUnavailableReason(hostID: "office", isConnected: true) == nil)
         #expect(store.agentWindowLaunchUnavailableReason(hostID: "office", isConnected: false)?.contains("offline") == true)
@@ -18,7 +18,7 @@ struct AgentWindowCapabilityTests {
 
     @Test("Support belongs to one Host and clears on downgrade or disconnect")
     func capabilities() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(.init(pairId: "office", paneStates: [:], supportsAgentWindowLaunch: true))
         store.handleStateUpdate(.init(pairId: "home", paneStates: [:]))
         #expect(store.hostsSupportingAgentWindowLaunch == ["office"])
@@ -28,7 +28,7 @@ struct AgentWindowCapabilityTests {
         store.handleStateUpdate(.init(pairId: "home", paneStates: [:], supportsAgentWindowLaunch: false))
         #expect(store.hostsSupportingAgentWindowLaunch.isEmpty)
         store.handleStateUpdate(.init(pairId: "office", paneStates: [:], supportsAgentWindowLaunch: true))
-        store.clearSessions(for: "office")
+        store.clearRooms(for: "office")
         #expect(store.hostsSupportingAgentWindowLaunch.isEmpty)
     }
 }

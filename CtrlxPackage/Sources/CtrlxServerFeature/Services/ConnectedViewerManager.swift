@@ -365,7 +365,7 @@ final public class ConnectedViewerManager {
     }
 
     /// Send a silent badge-update push to all connected viewers. Used after
-    /// `markSessionHandled` to bring the iOS badge in line with the host's new
+    /// `markRoomHandled` to bring the iOS badge in line with the host's new
     /// (lower) pending-attention session count.
     public func broadcastBadgeUpdate(badge: Int) async {
         await withTaskGroup(of: Void.self) { group in

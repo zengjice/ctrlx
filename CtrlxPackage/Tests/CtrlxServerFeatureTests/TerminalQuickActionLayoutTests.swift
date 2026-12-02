@@ -70,7 +70,7 @@ struct TerminalQuickActionLayoutTests {
             let coordinator = AppCoordinator()
             let router = TerminalQuickActionRouter()
             let hostID = remote ? "office" : nil
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.splitRatio = ratio
             let measurements = Measurements()
             let telemetry = SessionTelemetry(tokensUsed: 33_700, lastTurnLatencyMs: 4_800, model: "gpt-6-astra")

@@ -38,6 +38,17 @@
             #expect(!reset.isCustomized(.fork))
         }
 
+        @Test
+        func roomShortcutsReadLegacyOverrides() throws {
+            let preferences = PreferencesService.inMemory()
+            try preferences.setData(JSONSerialization.data(withJSONObject: [
+                "newSession": ["binding": ["key": "j", "modifiers": NSEvent.ModifierFlags.command.rawValue]],
+            ]), "macKeyboardShortcuts.v1")
+            let settings = MacKeyboardShortcuts(preferences: preferences)
+            #expect(settings.binding(for: .newRoom) == MacKeyBinding("j"))
+            #expect(settings.isCustomized(.newRoom))
+        }
+
         @Test("Conflicts and standard editing shortcuts are rejected without replacing the old value")
         func conflicts() throws {
             let settings = MacKeyboardShortcuts(preferences: .inMemory())

@@ -57,7 +57,7 @@
 
     public enum MacShortcutGroup: String, CaseIterable, Identifiable {
         case workbench = "Workbench"
-        case navigation = "Sessions & Tabs"
+        case navigation = "Rooms & Tabs"
         case browser = "Browser"
         case appearance = "Appearance"
         case orbiePanel = "Orbie Panel"
@@ -67,14 +67,14 @@
     }
 
     public enum MacShortcutAction: String, CaseIterable, Identifiable, Sendable {
-        case newSession
+        case newRoom = "newSession"
         case newTerminal
         case fork
         case newAgentNote
         case showAgentNotes
-        case switchSession
-        case previousSession
-        case nextSession
+        case switchRoom = "switchSession"
+        case previousRoom = "previousSession"
+        case nextRoom = "nextSession"
         case previousTab
         case nextTab
         case tab1
@@ -94,7 +94,7 @@
         case resetFont
         case refresh
         case showStatusBar
-        case showSessions
+        case showRooms = "showSessions"
         case browserAddress
         case browserBack
         case browserForward
@@ -108,14 +108,14 @@
 
         public var title: String {
             switch self {
-            case .newSession: "New Session"
+            case .newRoom: "New Room"
             case .newTerminal: "New Terminal"
             case .fork: "Fork in Place"
             case .newAgentNote: "New Agent Note"
             case .showAgentNotes: "Show Agent Notes"
-            case .switchSession: "Switch Session"
-            case .previousSession: "Previous Session"
-            case .nextSession: "Next Session"
+            case .switchRoom: "Switch Room"
+            case .previousRoom: "Previous Room"
+            case .nextRoom: "Next Room"
             case .previousTab: "Previous Tab"
             case .nextTab: "Next Tab"
             case .tab1,
@@ -133,9 +133,9 @@
             case .increaseFont: "Increase Font Size"
             case .decreaseFont: "Decrease Font Size"
             case .resetFont: "Reset Font Size"
-            case .refresh: "Refresh Sessions / Reload Browser"
+            case .refresh: "Refresh Rooms / Reload Browser"
             case .showStatusBar: "Show Status Bar"
-            case .showSessions: "Show Sessions Window"
+            case .showRooms: "Show Rooms Window"
             case .browserAddress: "Focus Browser Address"
             case .browserBack: "Browser Back"
             case .browserForward: "Browser Forward"
@@ -145,9 +145,9 @@
 
         public var group: MacShortcutGroup {
             switch self {
-            case .switchSession,
-                 .previousSession,
-                 .nextSession,
+            case .switchRoom,
+                 .previousRoom,
+                 .nextRoom,
                  .previousTab,
                  .nextTab,
                  .tab1,
@@ -173,14 +173,14 @@
 
         public var defaultBinding: MacKeyBinding {
             switch self {
-            case .newSession: .init("n")
+            case .newRoom: .init("n")
             case .newTerminal: .init("t")
             case .fork: .init("f")
             case .newAgentNote: .init("n", modifiers: [.command, .shift])
             case .showAgentNotes: .init("n", modifiers: [.command, .option])
-            case .switchSession: .init("p")
-            case .previousSession: .init("\u{f700}", modifiers: [.command, .option])
-            case .nextSession: .init("\u{f701}", modifiers: [.command, .option])
+            case .switchRoom: .init("p")
+            case .previousRoom: .init("\u{f700}", modifiers: [.command, .option])
+            case .nextRoom: .init("\u{f701}", modifiers: [.command, .option])
             case .previousTab: .init("\u{f702}", modifiers: [.command, .option])
             case .nextTab: .init("\u{f703}", modifiers: [.command, .option])
             case .tab1,
@@ -200,7 +200,7 @@
             case .resetFont: .init("0")
             case .refresh: .init("r")
             case .showStatusBar: .init("s", modifiers: [.command, .option])
-            case .showSessions: .init("p", modifiers: [.command, .option])
+            case .showRooms: .init("p", modifiers: [.command, .option])
             case .browserAddress: .init("l")
             case .browserBack: .init("[")
             case .browserForward: .init("]")

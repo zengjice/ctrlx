@@ -48,7 +48,7 @@ struct AgentForkWorktreeTests {
     private func live<T>(_ operation: () async throws -> T) async throws -> T {
         try await withDependencies {
             $0[ProcessRunner.self] = .liveValue
-            $0[SessionDirectoryClient.self] = .liveValue
+            $0[RoomDirectoryClient.self] = .liveValue
             $0.continuousClock = ContinuousClock()
         } operation: { try await operation() }
     }
@@ -89,9 +89,9 @@ struct AgentForkWorktreeTests {
                     create: { try await manager.create($0, request: $1) }
                 )
             } operation: {
-                let plan = try await SessionLaunchPreparation.inspectWorktree(path: fixture.source)
+                let plan = try await RoomLaunchPreparation.inspectWorktree(path: fixture.source)
                 let request = try plan.request(name: "fresh-session", allowUncommittedChanges: false)
-                let prepared = try await SessionLaunchPreparation.prepare(path: fixture.source, pluginID: "custom-agent", requireAgentLaunch: true, core: core, worktree: request)
+                let prepared = try await RoomLaunchPreparation.prepare(path: fixture.source, pluginID: "custom-agent", requireAgentLaunch: true, core: core, worktree: request)
                 let destination = plan.directory(name: "fresh-session") + "/src folder"
                 #expect(prepared.workingDirectory == destination)
                 #expect(try prepared.agentLaunch(shell: "/bin/zsh", tmuxExecutable: "/fixture/tmux")?.command == "custom-agent '--start'")
@@ -101,7 +101,7 @@ struct AgentForkWorktreeTests {
                 #expect(try await fixture.git(["branch", "--show-current"]) == "main")
                 #expect(try await fixture.git(["status", "--porcelain"]).isEmpty)
                 await #expect(throws: AgentForkError.self) {
-                    try await SessionLaunchPreparation.prepare(path: fixture.source, pluginID: "custom-agent", requireAgentLaunch: true, core: core, worktree: request)
+                    try await RoomLaunchPreparation.prepare(path: fixture.source, pluginID: "custom-agent", requireAgentLaunch: true, core: core, worktree: request)
                 }
                 #expect(FileManager.default.fileExists(atPath: destination))
             }

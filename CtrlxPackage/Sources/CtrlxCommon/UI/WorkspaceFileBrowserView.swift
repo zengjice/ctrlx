@@ -154,7 +154,7 @@
                         if let destination {
                             folderRequest = .init(destination: destination, name: folderName)
                         }
-                    }.disabled(!SessionDirectoryName.isValid(folderName))
+                    }.disabled(!RoomDirectoryName.isValid(folderName))
                 } message: {
                     Text("Create in \(destination?.path ?? ""). Enter one folder name, without /.")
                 }

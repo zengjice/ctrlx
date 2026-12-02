@@ -8,9 +8,9 @@
     struct IOSOrbieChatView: View {
         let host: PairedHost
         let expectedHostID: UUID?
-        let openSession: (SessionNavigation) -> Void
+        let openSession: (RoomNavigation) -> Void
         let openWorkflows: () -> Void
-        @Environment(SessionStore.self) private var sessions
+        @Environment(RoomStore.self) private var sessions
         @Environment(ViewerConnectionManager.self) private var connections
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
         @Environment(\.agentWorkflowNavigation) private var workflowNavigation
@@ -48,7 +48,7 @@
             host: PairedHost,
             initialConversation: String = OrbieChatWire.mainConversation,
             expectedHostID: UUID? = nil,
-            openSession: @escaping (SessionNavigation) -> Void,
+            openSession: @escaping (RoomNavigation) -> Void,
             openWorkflows: @escaping () -> Void
         ) {
             self.host = host
@@ -604,8 +604,8 @@
                 let binding = connection.relayClient.workspaceInputState.binding(paneID: preview.link.paneID)
                 let descriptor: HostFileTab
                 if connection.relayClient.hostSupportsIndependentResources {
-                    guard let session = connection.relayClient.resourceSessions.first(where: { $0.name == route.sessionName }) else {
-                        throw AgentWorkflowError("Refresh the source session before opening Files.")
+                    guard let session = connection.relayClient.resourceRooms.first(where: { $0.name == route.sessionName }) else {
+                        throw AgentWorkflowError("Refresh the source room before opening Files.")
                     }
                     if !request.opensNewTab, let reusable = workspace.tabs.filter({ $0.hostTab?.resourceSessionID != nil }).max(by: { $0.lastSelectedAt < $1.lastSelectedAt })?.hostTab {
                         descriptor = reusable

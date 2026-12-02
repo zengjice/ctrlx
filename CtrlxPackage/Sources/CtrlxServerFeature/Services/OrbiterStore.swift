@@ -18,7 +18,7 @@ struct OrbiterDraft: Codable, Equatable, Sendable {
             (goal + source + materials).utf8.count <= 32_000 else {
             throw AgentWorkflowError("Enter a short Orbiter name and an initial message. Selected text must fit within 32 KB.")
         }
-        guard SessionDirectoryPath.isValid(directory) else { throw AgentWorkflowError("Choose an absolute project directory or ~/… on this Mac.") }
+        guard RoomDirectoryPath.isValid(directory) else { throw AgentWorkflowError("Choose an absolute project directory or ~/… on this Mac.") }
     }
 }
 

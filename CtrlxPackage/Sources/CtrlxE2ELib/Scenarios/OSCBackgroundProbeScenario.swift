@@ -24,7 +24,7 @@ import Foundation
 ///
 /// 1. Start from the empty state (no pre-existing tmux session).
 /// 2. Click **New Terminal** in the empty-state panel — this routes through
-///    `MainView.createNewSession`, which calls `TmuxService.createSession`,
+///    `MainView.createNewRoom`, which calls `TmuxService.createSession`,
 ///    which installs `defaultCommandWrapper` as the server's
 ///    `default-command`. The first shell spawned in the new pane runs the
 ///    OSC 10/11 setter printf before the shell takes over.
@@ -64,13 +64,13 @@ public enum OSCBackgroundProbeScenario {
 
         // ── Create the session via the UI ─────────────────────────────
 
-        TestStep.macWaitForElement(titled: "No Sessions", timeout: 10)
+        TestStep.macWaitForElement(titled: "No Rooms", timeout: 10)
         TestStep.log("Clicking New Terminal to create a session through TmuxService")
         TestStep.macClickButton(titled: "New Terminal")
 
         // Wait for the empty state to clear — confirms the session was
         // created and the mirror is attached.
-        TestStep.macWaitForElementToDisappear(titled: "No Sessions", timeout: 15)
+        TestStep.macWaitForElementToDisappear(titled: "No Rooms", timeout: 15)
         TestStep.macWaitForElement(titled: "terminal", timeout: 10)
 
         // Capture the spawned pane's ID rather than guessing a

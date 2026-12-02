@@ -15,9 +15,9 @@ struct NewWindowCreationTests {
         let identity = WorkspacePaneIdentity(serverID: "10:100", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let pane = PaneState(paneId: "%2", sessionName: "new", tmuxWindowId: "@2", workspaceIdentity: identity)
         let state = SessionStateMessage(pairId: "office", paneStates: ["%2": pane], workspaceIdentity: scope, supportsWorkspaceInputIdentity: true)
-        let store = SessionStore()
+        let store = RoomStore()
         var input = ViewerWorkspaceInputState()
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         if snapshotFirst {
             store.handleStateUpdate(state)
@@ -50,9 +50,9 @@ struct NewWindowCreationTests {
         let state = SessionStateMessage(pairId: "office", paneStates: ["%2": pane], workspaceIdentity: currentScope, supportsWorkspaceInputIdentity: true)
         var input = ViewerWorkspaceInputState()
         input.update(state)
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(state)
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         creation.receivePaneID("%2", revision: revision, createdPaneScope: scope)
         let resolved = creation.takeDestination(paneStates: store.paneStates, isConnected: true, inputState: input)
@@ -66,10 +66,10 @@ struct NewWindowCreationTests {
         [nil, "codex", "claude-code"] as [String?]
     )
     func arrivalOrder(snapshotFirst: Bool, agent: String?) throws {
-        let store = SessionStore()
+        let store = RoomStore()
         pushSnapshot(to: store, includeNewWindow: false, agent: agent)
         let source = try #require(store.windows(for: "office").first)
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         if snapshotFirst {
             pushSnapshot(to: store, agent: agent)
@@ -111,9 +111,9 @@ struct NewWindowCreationTests {
 
     @Test("A cached new pane cannot grant a fit while the source window is displayed")
     func waitsForSelection() {
-        let store = SessionStore()
+        let store = RoomStore()
         pushSnapshot(to: store)
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         creation.receivePaneID("%2", revision: revision)
         for selectedPaneID in [nil, "%1", "%missing"] {
@@ -130,8 +130,8 @@ struct NewWindowCreationTests {
 
     @Test("Automatic sizing disabled still selects the new window without changing its Host dimensions")
     func manualSizing() throws {
-        let store = SessionStore()
-        var creation = NewSessionCreation()
+        let store = RoomStore()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: false)
         creation.receivePaneID("%2", revision: revision)
         pushSnapshot(to: store)
@@ -146,9 +146,9 @@ struct NewWindowCreationTests {
 
     @Test("A measured new window waits through sheet dismissal without consuming fit")
     func waitsForSheetDismissal() throws {
-        let store = SessionStore()
+        let store = RoomStore()
         pushSnapshot(to: store)
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         creation.receivePaneID("%2", revision: revision)
         let destination = creation.takeWindowDestination(
@@ -169,8 +169,8 @@ struct NewWindowCreationTests {
 
     @Test("Manual actions, leaving or disconnecting cancel follow-up before or after the reply", arguments: [true, false])
     func cancellation(replyFirst: Bool) {
-        let store = SessionStore()
-        var creation = NewSessionCreation()
+        let store = RoomStore()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         if replyFirst {
             creation.receivePaneID("%2", revision: revision)
@@ -186,8 +186,8 @@ struct NewWindowCreationTests {
 
     @Test("Another Host's identical pane ID cannot resolve a window fit")
     func exactHost() {
-        let store = SessionStore()
-        var creation = NewSessionCreation()
+        let store = RoomStore()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true)
         creation.receivePaneID("%2", revision: revision)
         pushSnapshot(to: store, hostID: "home")
@@ -202,7 +202,7 @@ struct NewWindowCreationTests {
         let hostID = UUID()
         let original = WorkspacePaneIdentity(serverID: "1:2", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let binding = ViewerWorkspaceInputBinding.session(pairID: "office", hostID: hostID, identity: original)
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true, sessionBinding: binding)
         if replyFirst {
             creation.receivePaneID("%2", revision: revision)
@@ -227,9 +227,9 @@ struct NewWindowCreationTests {
         let hostID = UUID()
         let original = WorkspacePaneIdentity(serverID: "1:2", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let binding = ViewerWorkspaceInputBinding.session(pairID: "office", hostID: hostID, identity: original)
-        let store = SessionStore()
+        let store = RoomStore()
         pushSnapshot(to: store)
-        var creation = NewSessionCreation()
+        var creation = NewRoomCreation()
         let revision = creation.begin(hostID: "office", automaticFit: true, sessionBinding: binding)
         creation.receivePaneID("%2", revision: revision)
         let destination = creation.takeWindowDestination(selectedPaneID: "%2", paneStates: store.paneStates, isConnected: true)
@@ -256,7 +256,7 @@ struct NewWindowCreationTests {
         #expect(fit.paneID == nil)
     }
 
-    private func selection(_ creation: NewSessionCreation, store: SessionStore, selectedWindowID: String) -> WindowSelectionReconciliation {
+    private func selection(_ creation: NewRoomCreation, store: RoomStore, selectedWindowID: String) -> WindowSelectionReconciliation {
         WindowSelectionReconciliation.resolve(
             selectedWindowId: selectedWindowID,
             candidates: store.windows(for: "office").map {
@@ -266,7 +266,7 @@ struct NewWindowCreationTests {
         )
     }
 
-    private func pushSnapshot(to store: SessionStore, includeNewWindow: Bool = true, hostID: String = "office", agent: String? = nil) {
+    private func pushSnapshot(to store: RoomStore, includeNewWindow: Bool = true, hostID: String = "office", agent: String? = nil) {
         let source = PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", width: 200, height: 60, isWindowActive: true)
         let created = PaneState(
             paneId: "%2", sessionName: "work", windowIndex: 1, tmuxWindowId: "@2", width: 200, height: 60,

@@ -25,7 +25,7 @@ struct MenuBarStatusLabelTests {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let fixture = Fixture()
-            let remote = hasRemoteStore ? SessionStore() : nil
+            let remote = hasRemoteStore ? RoomStore() : nil
             let renders = LockIsolated(0)
             let host = NSHostingView(rootView: ParentProbe(fixture: fixture, remote: remote, renders: renders))
             let window = makeWindow(host)
@@ -159,7 +159,7 @@ private struct Fixture {
 
 private struct ParentProbe: View {
     let fixture: Fixture
-    let remote: SessionStore?
+    let remote: RoomStore?
     let renders: LockIsolated<Int>
 
     var body: some View {

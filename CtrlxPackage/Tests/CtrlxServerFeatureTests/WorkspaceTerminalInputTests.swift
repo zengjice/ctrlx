@@ -302,7 +302,7 @@ struct WorkspaceTerminalInputTests {
             _ = await tmux.refreshPanes()
             let core = SessionLaunchTestCore(launch: .init(command: "must-not-launch"))
             try await withDependencies {
-                $0[SessionDirectoryClient.self].resolve = { path in
+                $0[RoomDirectoryClient.self].resolve = { path in
                     _ = try await run(["set-option", "-t", "input", WorkspaceTmuxRecovery.sessionKey, UUID().uuidString])
                     return path
                 }
@@ -349,13 +349,13 @@ struct WorkspaceTerminalInputTests {
     }
 
     @Test("Post-creation naming and startup cannot target a pane number reused by a new server", arguments: [false, true], [false, true])
-    func creationFollowUpIdentity(newSession: Bool, agent: Bool) async throws {
+    func creationFollowUpIdentity(newRoom: Bool, agent: Bool) async throws {
         try await withTmux { tmux, _, run in
             _ = try await setup(run, paneID: UUID())
             let interrupted = LockIsolated(false)
             let replacement = LockIsolated("")
             let format = "#{pane_id}:#{pane_pid}:#{window_name}"
-            let creationCommand = newSession ? "new-session" : "new-window"
+            let creationCommand = newRoom ? "new-session" : "new-window"
             try await withDependencies {
                 $0[ProcessRunner.self].run = { executable, arguments, environment, timeout in
                     let result = try await ProcessRunner.liveValue.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
@@ -366,9 +366,9 @@ struct WorkspaceTerminalInputTests {
                             return previous
                         }) {
                         _ = try await run(["kill-server"])
-                        _ = try await run(["new-session", "-d", "-s", newSession ? "created" : "input", "-n", "replacement", "/bin/cat"])
+                        _ = try await run(["new-session", "-d", "-s", newRoom ? "created" : "input", "-n", "replacement", "/bin/cat"])
                         // Reuse exactly the pane number returned by creation.
-                        _ = try await run(["new-window", "-t", newSession ? "created:" : "input:", "-n", "replacement-two", "/bin/cat"])
+                        _ = try await run(["new-window", "-t", newRoom ? "created:" : "input:", "-n", "replacement-two", "/bin/cat"])
                         let snapshot = try await run(["list-panes", "-a", "-F", format]).stdoutString
                         replacement.setValue(snapshot)
                     }
@@ -376,7 +376,7 @@ struct WorkspaceTerminalInputTests {
                 }
             } operation: {
                 await #expect(throws: TmuxError.self) {
-                    if newSession {
+                    if newRoom {
                         _ = try await tmux.createSession(baseName: "created", width: 100, height: 30, runCommand: agent ? "must-not-launch" : nil)
                     } else {
                         _ = try await tmux.newWindow(sessionName: "input", windowName: agent ? "agent" : nil, runCommand: agent ? "must-not-launch" : nil)
@@ -918,7 +918,7 @@ struct WorkspaceTerminalInputTests {
             try await withDependencies {
                 $0[PreferencesService.self] = .inMemory()
                 $0[LoginItemService.self] = .previewValue
-                $0[SessionDirectoryClient.self].resolve = { $0 }
+                $0[RoomDirectoryClient.self].resolve = { $0 }
                 $0[FileBrowserClient.self].request = { operation in
                     signalStarted.yield()
                     for await _ in resume {

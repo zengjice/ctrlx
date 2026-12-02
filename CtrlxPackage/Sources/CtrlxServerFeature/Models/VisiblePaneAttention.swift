@@ -8,7 +8,7 @@ enum VisiblePaneAttention: Equatable, Sendable {
     case remote(hostId: String, paneId: String)
 
     @MainActor
-    func state(windowManager: MirrorWindowManager, remoteStore: SessionStore?) -> AgentState? {
+    func state(windowManager: MirrorWindowManager, remoteStore: RoomStore?) -> AgentState? {
         switch self {
         case let .local(paneId):
             windowManager.paneStates[paneId]?.agentSession?.state
@@ -26,7 +26,7 @@ enum VisiblePaneAttention: Equatable, Sendable {
         isVisible: Bool,
         isAppActive: Bool,
         windowManager: MirrorWindowManager,
-        remoteStore: SessionStore?
+        remoteStore: RoomStore?
     ) -> Bool {
         guard isVisible, isAppActive,
               case .doneWorking = state(windowManager: windowManager, remoteStore: remoteStore)
@@ -34,9 +34,9 @@ enum VisiblePaneAttention: Equatable, Sendable {
 
         switch self {
         case let .local(paneId):
-            windowManager.markSessionHandled(paneId: paneId)
+            windowManager.markRoomHandled(paneId: paneId)
         case let .remote(hostId, paneId):
-            remoteStore?.markSessionHandled(paneId: paneId, hostId: hostId)
+            remoteStore?.markRoomHandled(paneId: paneId, hostId: hostId)
         }
         return true
     }

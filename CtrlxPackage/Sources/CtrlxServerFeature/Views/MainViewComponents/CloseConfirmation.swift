@@ -5,7 +5,7 @@ import Foundation
 struct CloseConfirmation: Identifiable {
     let id = UUID()
     enum Target {
-        case resourceSession(ResourceSession, hostID: String?)
+        case resourceRoom(ResourceRoom, hostID: String?)
         case session(String, identity: WorkspacePaneIdentity)
         case window(LocalTmuxWindow, identity: WorkspacePaneIdentity)
         case remoteWindow(TmuxWindow, hostId: String, binding: ViewerWorkspaceInputBinding)
@@ -34,9 +34,9 @@ struct CloseConfirmation: Identifiable {
 
     var title: String {
         switch target {
-        case .resourceSession,
+        case .resourceRoom,
              .session,
-             .remoteSession: "Close Session?"
+             .remoteSession: "Close Room?"
         case .window,
              .remoteWindow: "Close Tab?"
         }
@@ -44,7 +44,7 @@ struct CloseConfirmation: Identifiable {
 
     var targetName: String {
         switch target {
-        case let .resourceSession(session, _): session.name
+        case let .resourceRoom(session, _): session.name
         case let .session(name, _): name
         case let .window(window, _): windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
         case let .remoteWindow(window, _, _): windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
@@ -53,8 +53,8 @@ struct CloseConfirmation: Identifiable {
     }
 
     var message: String {
-        if case .resourceSession = target {
-            return "Close this session and all of its terminal, Files, Browser and iOS Simulator tabs?"
+        if case .resourceRoom = target {
+            return "Close this room and all of its terminal, Files, Browser and iOS Simulator tabs?"
         }
         let grouped = Dictionary(grouping: runningProcesses) { $0.paneIndex }
         let descriptions = grouped.sorted(by: { $0.key < $1.key }).map { paneIndex, processes in
@@ -63,7 +63,7 @@ struct CloseConfirmation: Identifiable {
         }
         let processes = "The following processes are still running:\n\(descriptions.joined(separator: "\n"))"
         guard closesLastWindow else { return processes }
-        let warning = "This is the last terminal tab. Closing it will close the entire session."
+        let warning = "This is the last terminal tab. Closing it will close the entire room."
         return runningProcesses.isEmpty ? warning : "\(warning)\n\n\(processes)"
     }
 }

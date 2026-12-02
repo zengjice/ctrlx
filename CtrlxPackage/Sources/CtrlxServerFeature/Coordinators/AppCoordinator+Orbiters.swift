@@ -11,7 +11,7 @@ extension AppCoordinator {
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await readyOrbieForkSource()
         }, placeAssociated: { [weak self] current in
-            guard let self, let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie session is unavailable.") }
+            guard let self, let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie room is unavailable.") }
             _ = try await placement.associate(current.workspacePane, anchor: orbieSessionAnchor) {
                 _ = try await interaction.inspectBinding(current)
             }
@@ -39,7 +39,7 @@ extension AppCoordinator {
                 ), expectedWorkspacePane: current.workspacePane, creationID: task.id)
                 created = .init(paneID: paneID, scope: .init(hostID: hostID, serverID: current.workspacePane.serverID), pluginID: task.pluginID)
             } else {
-                guard let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie session is unavailable.") }
+                guard let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie room is unavailable.") }
                 let pane = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
                     let creation = try await workflowAgentCreation(hostID: hostID, creationID: task.id, firstWindowName: task.title, sessionOptions: placement.sessionOptions)
                     return try await creation.launch(session, .init(sessionName: session?.name ?? "Orbie", workingDirectory: task.directory, pluginID: task.pluginID, providerID: task.providerID))

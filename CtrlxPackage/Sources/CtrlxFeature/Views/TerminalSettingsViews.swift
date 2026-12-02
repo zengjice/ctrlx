@@ -84,7 +84,7 @@
         }
     }
 
-    struct NewSessionSettingsView: View {
+    struct NewRoomSettingsView: View {
         @Environment(IOSSettings.self) private var settings
 
         var body: some View {
@@ -92,7 +92,7 @@
 
             Form {
                 Section {
-                    TextField("Session Name", text: $settings.newSessionName)
+                    TextField("Room Name", text: $settings.newRoomName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
@@ -111,10 +111,10 @@
                 } header: {
                     Text("Initial Size")
                 } footer: {
-                    Text("Fit new sessions once using this device's viewport and font. Hosts without Fit support use 120 × 40. The size applies to the Host and all Viewers; existing sessions are unchanged.")
+                    Text("Fit new rooms once using this device's viewport and font. Hosts without Fit support use 120 × 40. The size applies to the Host and all Viewers; existing rooms are unchanged.")
                 }
             }
-            .navigationTitle("New Session Defaults")
+            .navigationTitle("New Room Defaults")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

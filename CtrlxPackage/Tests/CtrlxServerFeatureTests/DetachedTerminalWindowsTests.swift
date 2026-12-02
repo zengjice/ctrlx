@@ -164,7 +164,7 @@ struct DetachedTerminalWindowsTests {
         let tabs = store.tabs(hostID: host, session: "work")
         tabs.openFileTabs[0].origin = .terminalWindow("work:2")
         tabs.selectedFileTabId = file.id
-        var completions: [SessionFileTabsState.FileTabCloseResult] = []
+        var completions: [RoomFileTabsState.FileTabCloseResult] = []
         #expect(tabs.beginClosingHostFileTab(file.id) { completions.append($0) })
         #expect(!tabs.beginClosingHostFileTab(file.id) { _ in Issue.record("Duplicate close replaced its completion") })
 
@@ -188,7 +188,7 @@ struct DetachedTerminalWindowsTests {
         let tabs = manager.mainTabs.tabs(hostID: nil, session: "work")
         tabs.openFileTabs[0].origin = .terminalWindow("work:1")
         tabs.selectedFileTabId = file.id
-        var completions: [SessionFileTabsState.FileTabCloseResult] = []
+        var completions: [RoomFileTabsState.FileTabCloseResult] = []
         if action != "passive" {
             #expect(tabs.beginClosingHostFileTab(file.id) { completions.append($0) })
         }
@@ -414,10 +414,10 @@ struct DetachedTerminalWindowsTests {
         let detached = try #require(manager.detach(target, position: nil, session: session))
         let tabs = manager.mainTabs.tabs(hostID: nil, session: "work")
         let a = TabDragPayload.window("@1"), b = TabDragPayload.window("@2")
-        let aID = SessionTabID.window(UUID()), bID = SessionTabID.window(UUID())
+        let aID = RoomTabID.window(UUID()), bID = RoomTabID.window(UUID())
         let ids = [a: aID, b: bID]
         let catalog = [aID, bID]
-        var layout = SessionTabLayout(order: alreadyOrdered ? [bID, aID] : catalog, revision: 1)
+        var layout = RoomTabLayout(order: alreadyOrdered ? [bID, aID] : catalog, revision: 1)
         tabs.tabOrder = [b, .git]
         tabs.rightSide = [.git]
         var edits = 0
@@ -467,16 +467,16 @@ struct DetachedTerminalWindowsTests {
             .init(workspaceID: nil, hostID: nil, sessionName: "work", tab: z),
             anchor: nil, position: nil, session: session
         ))
-        let xID = SessionTabID.file(linked.id), zID = SessionTabID.file(returning.id)
+        let xID = RoomTabID.file(linked.id), zID = RoomTabID.file(returning.id)
         let group = UUID()
         let catalog = [xID, zID]
-        var layout = SessionTabLayout(order: catalog, groups: [xID: group, zID: group], revision: 1)
+        var layout = RoomTabLayout(order: catalog, groups: [xID: group, zID: group], revision: 1)
         let destination = SharedWorkbenchTabLayout(snapshot: .init(ids: [x: xID], layout: layout)) { _, _, _, _, _ in
             Issue.record("A hover sent a Host edit")
         }
         tabs.sharedManualTabGroups = destination.snapshot.groups
         detached.tabs.tabs(hostID: nil, session: "work").sharedManualTabGroups = [z: group]
-        func sourceTabs(_ drag: WorkbenchTabDrag) -> SessionFileTabsState? {
+        func sourceTabs(_ drag: WorkbenchTabDrag) -> RoomFileTabsState? {
             manager.store(for: drag.workspaceID)?.existing(hostID: drag.hostID, session: drag.sessionName)
         }
         let context = WorkbenchTabContext(
@@ -515,8 +515,8 @@ struct DetachedTerminalWindowsTests {
 
         #expect(context.drop(drag, at: placement, rightSide: false) { _ in false })
         let displayed = tabs.presentedTabOrder(tabs.tabOrder, panes: panes, layout: .init(ids: [x: xID, z: zID], layout: layout))
-        let xRow = SessionTabEntry<TabDragPayload>.ID.group(.pane("%2"))
-        let zRow = sourcePane.map { SessionTabEntry<TabDragPayload>.ID.group(.pane("%\($0)")) } ?? .tab(z)
+        let xRow = RoomTabEntry<TabDragPayload>.ID.group(.pane("%2"))
+        let zRow = sourcePane.map { RoomTabEntry<TabDragPayload>.ID.group(.pane("%\($0)")) } ?? .tab(z)
         #expect(tabs.tabStripEntries(displayed).map(\.id) == (insertAfter ? [xRow, zRow] : [zRow, xRow]))
     }
 

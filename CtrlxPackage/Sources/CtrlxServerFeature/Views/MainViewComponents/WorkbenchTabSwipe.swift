@@ -68,7 +68,7 @@ struct WorkbenchTabSwipeGesture {
 /// sidebar and modified scrolls to their existing handlers. Interactive content
 /// panes can opt out so horizontal scrolling stays inside the pane.
 struct WorkbenchTabSwipe: NSViewRepresentable {
-    let tabs: SessionFileTabsState
+    let tabs: RoomFileTabsState
     let isEnabled: Bool
     var excludedRects: [CGRect] = []
     let allowsSwipe: @MainActor (_ onRight: Bool) -> Bool
@@ -91,7 +91,7 @@ struct WorkbenchTabSwipe: NSViewRepresentable {
     }
 }
 
-extension SessionFileTabsState {
+extension RoomFileTabsState {
     func allowsTabSwipe(onRight: Bool, leftFileBrowserActive: Bool = false) -> Bool {
         if onRight {
             switch selectedRight {
@@ -111,7 +111,7 @@ extension SessionFileTabsState {
 
 @MainActor
 final class WorkbenchTabSwipeView: NSView {
-    weak var tabs: SessionFileTabsState?
+    weak var tabs: RoomFileTabsState?
     var onSwipe: (@MainActor (_ direction: Int, _ onRight: Bool) -> Void)?
     var allowsSwipe: (@MainActor (_ onRight: Bool) -> Bool)?
     var excludedRects: [CGRect] = []

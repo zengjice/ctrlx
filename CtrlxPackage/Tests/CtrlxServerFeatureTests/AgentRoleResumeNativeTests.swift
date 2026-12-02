@@ -50,7 +50,7 @@ struct AgentRoleResumeNativeTests {
                     }
                     return result
                 }
-                $0[SessionDirectoryClient.self].resolve = { $0 }
+                $0[RoomDirectoryClient.self].resolve = { $0 }
             } operation: {
                 let command = mode == "busy" ? ["/bin/sleep", "60"] : ["/bin/zsh", "-f"]
                 try #require(try await run(["new-session", "-d", "-s", "fixture", "-c", directory.path] + command).isSuccess)

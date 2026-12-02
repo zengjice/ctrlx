@@ -5,12 +5,12 @@ import SwiftUI
 struct SectionHeader<Trailing: View, Popover: View>: View {
     let title: String
     let symbol: Symbols
-    var isNewSessionDisabled: Bool
+    var isNewRoomDisabled: Bool
     let trailing: Trailing
     let popover: Popover
     let hasPopover: Bool
-    let newSessionButtonIdentifier: String?
-    var hasManualSessionOrder = false
+    let newRoomButtonIdentifier: String?
+    var hasManualRoomOrder = false
     var onRestoreAutomaticOrder: (() -> Void)?
     @State private var showingPopover = false
 
@@ -30,15 +30,15 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
                 Button(action: onRestoreAutomaticOrder) {
                     Symbols.arrowUpArrowDown.image
                         .font(.caption)
-                        .foregroundStyle(hasManualSessionOrder ? Color.primary : Color.secondary.opacity(0.5))
+                        .foregroundStyle(hasManualRoomOrder ? Color.primary : Color.secondary.opacity(0.5))
                         .frame(width: 24, height: 24)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .disabled(!hasManualSessionOrder)
+                .disabled(!hasManualRoomOrder)
                 .accessibilityLabel("Restore Automatic Order")
                 .accessibilityIdentifier("restore-automatic-session-order")
-                .help(hasManualSessionOrder ? "Restore Automatic Order" : "Already using automatic order")
+                .help(hasManualRoomOrder ? "Restore Automatic Order" : "Already using automatic order")
             }
 
             if hasPopover {
@@ -49,10 +49,10 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .disabled(isNewSessionDisabled)
-                .accessibilityLabel("Create new session")
-                .accessibilityIdentifier(newSessionButtonIdentifier ?? "")
-                .macShortcutHelp("Create new session", action: newSessionButtonIdentifier == "new-session-local" ? .newSession : nil)
+                .disabled(isNewRoomDisabled)
+                .accessibilityLabel("Create new room")
+                .accessibilityIdentifier(newRoomButtonIdentifier ?? "")
+                .macShortcutHelp("Create new room", action: newRoomButtonIdentifier == "new-session-local" ? .newRoom : nil)
                 .popover(isPresented: $showingPopover) {
                     popover
                 }
@@ -72,11 +72,11 @@ extension SectionHeader where Trailing == EmptyView, Popover == EmptyView {
     init(title: String, symbol: Symbols) {
         self.title = title
         self.symbol = symbol
-        self.isNewSessionDisabled = false
+        self.isNewRoomDisabled = false
         self.trailing = EmptyView()
         self.popover = EmptyView()
         self.hasPopover = false
-        self.newSessionButtonIdentifier = nil
+        self.newRoomButtonIdentifier = nil
     }
 }
 
@@ -85,20 +85,20 @@ extension SectionHeader where Trailing == EmptyView {
     init(
         title: String,
         symbol: Symbols,
-        isNewSessionDisabled: Bool = false,
-        newSessionButtonIdentifier: String? = nil,
-        hasManualSessionOrder: Bool = false,
+        isNewRoomDisabled: Bool = false,
+        newRoomButtonIdentifier: String? = nil,
+        hasManualRoomOrder: Bool = false,
         onRestoreAutomaticOrder: (() -> Void)? = nil,
         @ViewBuilder popover: () -> Popover
     ) {
         self.title = title
         self.symbol = symbol
-        self.isNewSessionDisabled = isNewSessionDisabled
+        self.isNewRoomDisabled = isNewRoomDisabled
         self.trailing = EmptyView()
         self.popover = popover()
         self.hasPopover = true
-        self.newSessionButtonIdentifier = newSessionButtonIdentifier
-        self.hasManualSessionOrder = hasManualSessionOrder
+        self.newRoomButtonIdentifier = newRoomButtonIdentifier
+        self.hasManualRoomOrder = hasManualRoomOrder
         self.onRestoreAutomaticOrder = onRestoreAutomaticOrder
     }
 }
@@ -108,21 +108,21 @@ extension SectionHeader {
     init(
         title: String,
         symbol: Symbols,
-        isNewSessionDisabled: Bool = false,
-        newSessionButtonIdentifier: String? = nil,
-        hasManualSessionOrder: Bool = false,
+        isNewRoomDisabled: Bool = false,
+        newRoomButtonIdentifier: String? = nil,
+        hasManualRoomOrder: Bool = false,
         onRestoreAutomaticOrder: (() -> Void)? = nil,
         @ViewBuilder trailing: () -> Trailing,
         @ViewBuilder popover: () -> Popover
     ) {
         self.title = title
         self.symbol = symbol
-        self.isNewSessionDisabled = isNewSessionDisabled
+        self.isNewRoomDisabled = isNewRoomDisabled
         self.trailing = trailing()
         self.popover = popover()
         self.hasPopover = true
-        self.newSessionButtonIdentifier = newSessionButtonIdentifier
-        self.hasManualSessionOrder = hasManualSessionOrder
+        self.newRoomButtonIdentifier = newRoomButtonIdentifier
+        self.hasManualRoomOrder = hasManualRoomOrder
         self.onRestoreAutomaticOrder = onRestoreAutomaticOrder
     }
 }

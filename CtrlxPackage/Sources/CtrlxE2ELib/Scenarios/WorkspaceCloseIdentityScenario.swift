@@ -102,7 +102,7 @@ public enum WorkspaceCloseIdentityScenario {
             } else {
                 // Keep the native window title distinct from the sidebar target.
                 TestStep.macClickButton(titled: "close-keeper", instance: instance)
-                TestStep.macContextMenuClick(elementTitle: name, menuItem: "Close Session", instance: instance)
+                TestStep.macContextMenuClick(elementTitle: name, menuItem: "Close Room", instance: instance)
             }
         }
     }

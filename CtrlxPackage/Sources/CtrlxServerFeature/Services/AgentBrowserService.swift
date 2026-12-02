@@ -53,7 +53,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
     lazy var bookmarks = BrowserBookmarkStore()
     @Dependency(BrowserDownloadsLocation.self) private var downloadsLocation
     lazy var downloadStore = HostBrowserDownloadStore(directory: downloadsLocation.directory())
-    var resolveResourceSession: ((UUID) throws -> ResourceSession)?
+    var resolveResourceRoom: ((UUID) throws -> ResourceRoom)?
     private let parkingID = UUID()
     private lazy var parkingWindow: NSWindow = {
         _ = NSApplication.shared
@@ -358,7 +358,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
                 tab.grantAgentID = nil
             }
         }
-        for rename in SessionRenameMapping.detect(from: routePanes, to: panes) {
+        for rename in RoomRenameMapping.detect(from: routePanes, to: panes) {
             renameHostSession(from: rename.oldName, to: rename.newName)
         }
         routePanes = panes
@@ -812,7 +812,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
         manualRoutes.removeAll()
     }
 
-    func openResourceBrowser(session: ResourceSession, url: URL? = nil) async throws -> AgentBrowserTabState {
+    func openResourceBrowser(session: ResourceRoom, url: URL? = nil) async throws -> AgentBrowserTabState {
         if let url, !BrowserWebURL.isSupported(url) {
             throw ManualBrowserError.creation("Only HTTP and HTTPS links without embedded usernames or passwords can open in the Host browser.")
         }
@@ -823,7 +823,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
         return tab
     }
 
-    func updateResourceSessions(_ sessions: [ResourceSession]) {
+    func updateResourceRooms(_ sessions: [ResourceRoom]) {
         for tab in tabs.values {
             guard let id = tab.resourceSessionID, let session = sessions.first(where: { $0.id == id }) else { continue }
             if tab.sessionName != session.name {
@@ -838,7 +838,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
         reconcileWorkspaces()
     }
 
-    func closeResourceSession(_ id: UUID, including tabIDs: Set<UUID> = []) {
+    func closeResourceRoom(_ id: UUID, including tabIDs: Set<UUID> = []) {
         for tab in Array(tabs.values) where tab.resourceSessionID == id || tabIDs.contains(tab.id) {
             runtime?.closeTab(tab.identifier)
         }

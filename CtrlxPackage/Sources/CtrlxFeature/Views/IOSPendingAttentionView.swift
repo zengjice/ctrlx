@@ -5,12 +5,12 @@
     struct IOSPendingAttentionView: View {
         let open: (IOSPendingAttention) -> Void
         @Environment(IOSSettings.self) private var settings
-        @Environment(SessionStore.self) private var sessionStore
+        @Environment(RoomStore.self) private var roomStore
         @Environment(\.dismiss) private var dismiss
 
         var body: some View {
             let items = IOSPendingAttention.items(
-                hosts: settings.pairedHosts, paneStates: sessionStore.paneStates, catalogs: sessionStore.workspaceCatalogsByHost
+                hosts: settings.pairedHosts, paneStates: roomStore.paneStates, catalogs: roomStore.workspaceCatalogsByHost
             )
             NavigationStack {
                 Group {

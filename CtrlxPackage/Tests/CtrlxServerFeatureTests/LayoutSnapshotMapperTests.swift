@@ -5,7 +5,7 @@
     import Testing
     @testable import CtrlxServerFeature
 
-    /// Covers the `SessionFileTabsState` ⇄ `SavedFolderLayout` translation:
+    /// Covers the `RoomFileTabsState` ⇄ `SavedFolderLayout` translation:
     /// file/browser tabs survive a round trip, window references re-map by tmux
     /// window *index* (and drop when the target session lacks that index), and
     /// the split arrangement / selection are preserved. See
@@ -15,7 +15,7 @@
     struct LayoutSnapshotMapperTests {
         @Test("A hidden terminal promoted to the shared right is saved as shared")
         func hiddenTerminalLosesPrivateMarkerWhenShared() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
             tabs.openBrowserTabs = [browser]
             tabs.selectedBrowserTabId = browser.id
@@ -41,7 +41,7 @@
 
         @Test("A hidden local-right terminal remains in a saved layout and restores to the right")
         func hiddenLocalTerminalRoundTrip() throws {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let browser = BrowserTab(url: URL(fileURLWithPath: "/tmp/private"))
             tabs.openBrowserTabs = [browser]
             tabs.selectedBrowserTabId = browser.id
@@ -52,7 +52,7 @@
             let saved = try JSONDecoder().decode(SavedFolderLayout.self, from: JSONEncoder().encode(snapshot))
             #expect(saved.localRightTerminalIndex == 0)
             #expect(Set(saved.rightSide) == Set((0..<3).map(SavedTabRef.window(index:))))
-            let restored = SessionFileTabsState()
+            let restored = RoomFileTabsState()
             LayoutSnapshotMapper.apply(
                 saved, to: restored, fileBrowser: nil, windowIdForIndex: { ids.indices.contains($0) ? ids[$0] : nil },
                 makeBrowserState: { BrowserTabState(initialURL: $0.url) }
@@ -77,7 +77,7 @@
         @Test("Viewer resize preserves a Host terminal split beside Host Files")
         func viewerResizePreservesHostFilesSplit() {
             let files = HostFileTab(sessionName: "work", windowID: "@1", sourcePaneID: "%1", initialDirectory: "/tmp")
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openFileTabs = [.init(id: files.id, path: "Files", directoryPath: "/tmp", isDirectory: true)]
             tabs.directoryTabs[files.id] = FileBrowserTab(hostTab: files)
             tabs.selectedFileTabId = files.id
@@ -102,7 +102,7 @@
 
         @Test("A browser order edit retains a terminal anchor even if the folder has never saved it", arguments: [false, true])
         func browserOrderKeepsTerminalAnchor(terminalWasSaved: Bool) {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let browser = BrowserTab(url: URL(fileURLWithPath: "/a/page"))
             let other = SavedBrowserTab(id: UUID(), url: URL(fileURLWithPath: "/a/other"))
             let ref = SavedTabRef.browser(id: browser.id)
@@ -126,7 +126,7 @@
             let keepId = UUID()
             let deletedId = UUID()
 
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openFileTabs = [
                 OpenFileTab(id: keepId, path: "/proj/a.swift", directoryPath: "/proj"),
                 OpenFileTab(id: deletedId, path: "/proj/gone.swift", directoryPath: "/proj", isDeleted: true),
@@ -166,7 +166,7 @@
 
         @Test("Sidebar width is captured when a file browser is present")
         func snapshotCapturesFileTree() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let fileBrowser = FileBrowserState()
             fileBrowser.sidebarWidth = 321
 
@@ -181,7 +181,7 @@
 
         @Test("A layout captured before the tab bar appears already follows shared browser order")
         func initialSnapshotUsesSharedBrowserOrder() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             var first = BrowserTab(url: URL(fileURLWithPath: "/first"))
             var second = BrowserTab(url: URL(fileURLWithPath: "/second"))
             first.isAgentBrowser = true
@@ -202,7 +202,7 @@
 
         @Test("An excluded editor becoming unavailable leaves the destination layout unchanged")
         func excludedEditorDeletionDoesNotChangeLayout() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let file = OpenFileTab(path: "/b/other.md", directoryPath: "/b")
             tabs.openFileTabs = [file]
             tabs.tabOrder = [.window("@1"), .file(file.id)]
@@ -221,7 +221,7 @@
 
         @Test("A projected browser child keeps its parent only when the parent is also saved")
         func browserParentBelongsToSnapshot() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let parent = BrowserTab(url: URL(fileURLWithPath: "/parent"))
             let child = BrowserTab(url: URL(fileURLWithPath: "/child"), parentTabId: parent.id)
             tabs.openBrowserTabs = [parent, child]
@@ -234,7 +234,7 @@
 
         @Test("Adding a private browser tab preserves a parent already in the destination folder")
         func browserAdditionKeepsSavedParent() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let parent = BrowserTab(url: URL(fileURLWithPath: "/parent"))
             let child = BrowserTab(url: URL(fileURLWithPath: "/child"), parentTabId: parent.id)
             tabs.openBrowserTabs = [parent, child]
@@ -399,7 +399,7 @@
 
         @Test("Restoring the current folder merges saved files with an editor opened during startup")
         func earlyEditorStaysOpenWithSavedFiles() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let early = OpenFileTab(path: "/a/early.md", directoryPath: "/a", origin: .terminalWindow("@1"))
             let old = SavedFileTab(id: UUID(), path: "/a/old.md", directoryPath: "/a")
             tabs.openFileTabs = [early]
@@ -424,7 +424,7 @@
 
         @Test("Restoring a folder keeps Git open without replacing its saved file selection")
         func foreignGitDoesNotReplaceSavedFiles() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.selectLeftGit()
             tabs.tabFolders[.git] = ["/a"]
             let draft = SavedFileTab(id: UUID(), path: "/b/draft.md", directoryPath: "/b")
@@ -447,7 +447,7 @@
             let live = OpenFileTab(path: "/b/draft.md", directoryPath: "/b", origin: .terminalWindow("@1"))
             let saved = SavedFileTab(id: UUID(), path: live.path, directoryPath: live.directoryPath)
             let duplicate = SavedFileTab(id: UUID(), path: live.path, directoryPath: live.directoryPath)
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openFileTabs = [live]
             tabs.tabFolders[.file(live.id)] = ["/a"]
             if onRight {
@@ -484,7 +484,7 @@
                 fileTabs: [first, second], tabOrder: [.file(id: first.id), .file(id: second.id)],
                 rightSide: [.file(id: second.id)], selectedLeft: .file(id: first.id), selectedRight: .file(id: second.id)
             )
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             LayoutSnapshotMapper.apply(layout, to: tabs, fileBrowser: nil, windowIdForIndex: { _ in nil }, makeBrowserState: { BrowserTabState(initialURL: $0.url) })
 
             #expect(tabs.openFileTabs.map(\.id) == [first.id])
@@ -509,7 +509,7 @@
             let draft = SavedFileTab(id: UUID(), path: "/b/draft.md", directoryPath: "/b")
             let browser = try BrowserTab(url: #require(URL(string: "https://example.com")))
             let page = BrowserTabState(initialURL: browser.url)
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openFileTabs = [notes]
             tabs.openBrowserTabs = [browser]
             tabs.browserStates[browser.id] = page
@@ -552,7 +552,7 @@
                 rightSide: [.git],
                 selectedRight: .git
             )
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             LayoutSnapshotMapper.apply(
                 layout, to: tabs, fileBrowser: nil, includeGit: includeGit,
                 windowIdForIndex: { _ in "@1" },
@@ -573,7 +573,7 @@
             let webKit = try BrowserTab(url: #require(URL(string: "https://example.com")))
             var chromium = try BrowserTab(url: #require(URL(string: "https://swift.org")))
             chromium.isAgentBrowser = true
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openBrowserTabs = [webKit, chromium]
             tabs.tabOrder = [.browser(webKit.id), .browser(chromium.id)]
             tabs.selectedBrowserTabId = chromium.id
@@ -587,7 +587,7 @@
             #expect(layout.selectedRight == nil)
             #expect(layout.rightSide.isEmpty)
 
-            let restored = SessionFileTabsState()
+            let restored = RoomFileTabsState()
             LayoutSnapshotMapper.apply(
                 layout,
                 to: restored,
@@ -605,7 +605,7 @@
             var resource = try BrowserTab(url: #require(URL(string: "https://example.com")))
             resource.isSimulator = isSimulator
             resource.isAgentBrowser = !isSimulator
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openBrowserTabs = [resource]
             tabs.tabOrder = [.browser(resource.id)]
             tabs.rightSide = [.browser(resource.id)]
@@ -637,7 +637,7 @@
                 fileTree: SavedFileTree(sidebarWidth: 200)
             )
 
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let fileBrowser = FileBrowserState()
             // The restored session only has a window at index 0.
             let idForIndex = [0: "new-0"]
@@ -664,7 +664,7 @@
         func browserRoundTrip() throws {
             let b1 = UUID()
             let b2 = UUID()
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.openBrowserTabs = try [
                 BrowserTab(id: b1, url: #require(URL(string: "https://example.com")), displayTitle: "Ex"),
                 BrowserTab(id: b2, url: #require(URL(string: "https://swift.org")), parentTabId: b1),
@@ -678,7 +678,7 @@
                 windowIndexForId: { _ in nil }
             )
 
-            let restored = SessionFileTabsState()
+            let restored = RoomFileTabsState()
             LayoutSnapshotMapper.apply(
                 layout,
                 to: restored,
@@ -762,7 +762,7 @@
                 splitRatio: 0.6,
                 revision: 1
             )
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             tabs.applySharedTerminalLayout(shared, liveWindowIds: ["@1", "@2"])
 
             #expect(tabs.isPrivateWorkbenchEmpty)
@@ -795,7 +795,7 @@
                 rightSide: [.browser(id: browserId), .window(index: 1)],
                 selectedRight: .window(index: 1)
             )
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             LayoutSnapshotMapper.apply(
                 saved,
                 to: tabs,
@@ -861,7 +861,7 @@
                 selectedRight: .git
             )
             let viewer = LayoutSnapshotMapper.viewerPrivateLayout(from: saved)
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
 
             LayoutSnapshotMapper.apply(
                 viewer,

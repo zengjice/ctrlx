@@ -53,11 +53,11 @@
             #expect(manager.paneStates["%7"]?.agentSession?.completionTurn == nil)
             manager.applyState(pluginID: "codex", sessionID: instance.conversationID, state: .doneWorking(summary: summary), tmuxPane: "%7", projectPath: nil, receivedAt: Date(timeIntervalSince1970: 100.9), completionTurn: second)
             #expect(manager.lastActivity(for: "%7") == firstActivity)
-            #expect(!manager.markSessionHandled(paneId: "%7", completion: staleRead))
+            #expect(!manager.markRoomHandled(paneId: "%7", completion: staleRead))
             #expect(manager.paneStates["%7"]?.agentSession?.state == .doneWorking(summary: summary))
-            #expect(manager.markSessionHandled(paneId: "%7", completion: .init(expectedInstance: instance, expectedCompletion: second)))
+            #expect(manager.markRoomHandled(paneId: "%7", completion: .init(expectedInstance: instance, expectedCompletion: second)))
             #expect(manager.paneStates["%7"]?.agentSession?.state == .idle)
-            #expect(!manager.markSessionHandled(paneId: "%7", completion: staleRead))
+            #expect(!manager.markRoomHandled(paneId: "%7", completion: staleRead))
         }
 
         @Test("Delayed attention and Yolo actions cannot mutate a replacement pane", arguments: [false, true])
@@ -76,7 +76,7 @@
                 workspaceIdentity: replacement
             )])
             #expect(!manager.setYoloMode(enabled: true, for: "%7", expectedWorkspacePane: original))
-            #expect(!manager.markSessionHandled(paneId: "%7", expectedWorkspacePane: original))
+            #expect(!manager.markRoomHandled(paneId: "%7", expectedWorkspacePane: original))
             #expect(!manager.isYoloModeEnabled(for: "%7"))
             #expect(manager.paneStates["%7"]?.agentSession?.needsAttention == true)
             #expect(!manager.setYoloMode(enabled: true, for: "%8", expectedWorkspacePane: replacement))
@@ -87,7 +87,7 @@
             moved.windowID = UUID()
             moved.sessionID = UUID()
             #expect(manager.setYoloMode(enabled: true, for: "%7", expectedWorkspacePane: moved))
-            #expect(manager.markSessionHandled(paneId: "%7", expectedWorkspacePane: moved))
+            #expect(manager.markRoomHandled(paneId: "%7", expectedWorkspacePane: moved))
             #expect(manager.isYoloModeEnabled(for: "%7"))
             #expect(manager.paneStates["%7"]?.agentSession?.state == .idle)
         }
@@ -95,7 +95,7 @@
         private func acknowledge(
             _ target: VisiblePaneAttention,
             manager: MirrorWindowManager,
-            store: SessionStore? = nil,
+            store: RoomStore? = nil,
             visible: Bool = true,
             active: Bool = true
         ) -> Bool {
@@ -108,7 +108,7 @@
         @Test("Both visible split sides clear independently; hidden tabs stay unread", arguments: [false, true])
         func splitSides(remote: Bool) {
             let manager = makeWindowManager()
-            let store = SessionStore()
+            let store = RoomStore()
             for paneId in ["%1", "%2", "%3"] {
                 apply(.doneWorking(summary: "Finished"), paneId: paneId, to: manager)
             }
@@ -131,7 +131,7 @@
         @Test("A pane's state changes even when the pending total stays the same", arguments: [false, true])
         func sameCountCompletionIsObserved(remote: Bool) {
             let manager = makeWindowManager()
-            let store = SessionStore()
+            let store = RoomStore()
             apply(.working, paneId: "%1", to: manager)
             apply(.doneWorking(summary: nil), paneId: "%2", to: manager)
             store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: manager.paneStates))
@@ -161,7 +161,7 @@
         @Test("A remote completion is observed without any local pending-count change")
         func remoteCompletionWithoutLocalActivity() {
             let manager = makeWindowManager()
-            let store = SessionStore()
+            let store = RoomStore()
             let fixture = makeWindowManager()
             apply(.working, paneId: "%7", to: fixture)
             store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: fixture.paneStates))
@@ -185,7 +185,7 @@
         @Test("Background completion remains unread until the app becomes active", arguments: [false, true])
         func activation(remote: Bool) {
             let manager = makeWindowManager()
-            let store = SessionStore()
+            let store = RoomStore()
             apply(.doneWorking(summary: nil), paneId: "%1", to: manager)
             store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: manager.paneStates))
             let target: VisiblePaneAttention = remote ? .remote(hostId: "host", paneId: "%1") : .local(paneId: "%1")
@@ -205,7 +205,7 @@
         ], [false, true])
         func preservesNonCompletion(state: AgentState, remote: Bool) {
             let manager = makeWindowManager()
-            let store = SessionStore()
+            let store = RoomStore()
             apply(state, paneId: "%1", to: manager)
             store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: manager.paneStates))
             let target: VisiblePaneAttention = remote ? .remote(hostId: "host", paneId: "%1") : .local(paneId: "%1")
@@ -228,7 +228,7 @@
         @Test("Local and multiple remote hosts can reuse the same pane ID")
         func hostIdentity() {
             let manager = makeWindowManager()
-            let store = SessionStore()
+            let store = RoomStore()
             apply(.doneWorking(summary: nil), paneId: "%1", to: manager)
             for host in ["host-a", "host-b"] {
                 store.handleStateUpdate(SessionStateMessage(pairId: host, paneStates: manager.paneStates))

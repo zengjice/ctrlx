@@ -7,12 +7,12 @@ import SwiftUI
 @MainActor
 public struct MenuBarStatusLabel: View {
     private let windowManager: MirrorWindowManager
-    private let remoteStore: SessionStore?
+    private let remoteStore: RoomStore?
     private let dashboard: DashboardStore
 
     @Dependency(DockIconService.self) private var dockIconService
 
-    public init(windowManager: MirrorWindowManager, remoteStore: SessionStore?, dashboard: DashboardStore) {
+    public init(windowManager: MirrorWindowManager, remoteStore: RoomStore?, dashboard: DashboardStore) {
         self.windowManager = windowManager
         self.remoteStore = remoteStore
         self.dashboard = dashboard

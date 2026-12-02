@@ -392,7 +392,7 @@
                         .onChange(of: autoRun) { _, _ in persist() }
                         .accessibilityIdentifier("agentAutoRun-\(pluginID)")
 
-                    Toggle("Close session when \(agentDisplayName) exits", isOn: $closePaneOnSessionEnd)
+                    Toggle("Close tab when \(agentDisplayName) exits", isOn: $closePaneOnSessionEnd)
                         .onChange(of: closePaneOnSessionEnd) { _, _ in persist() }
                         .accessibilityIdentifier("agentClosePane-\(pluginID)")
 

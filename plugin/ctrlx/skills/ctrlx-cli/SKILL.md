@@ -1,6 +1,6 @@
 ---
 name: ctrlx-cli
-description: Inspect or control CtrlX sessions, windows and panes with the ctrlx CLI; send input and notifications, manage layouts and plugins, or manage Agents, Orbiters and Workflow runs as Orbie.
+description: Inspect or control CtrlX rooms, windows and panes with the ctrlx CLI; send input and notifications, manage layouts and plugins, or manage Agents, Orbiters and Workflow runs as Orbie.
 ---
 
 # CtrlX CLI
@@ -14,20 +14,21 @@ by the installed version; read only the reference needed for the task below.
 ```bash
 ctrlx ping
 ctrlx identify --json
-ctrlx list-sessions --json
-ctrlx list-windows --session work --json
+ctrlx list-rooms --json
+ctrlx list-windows --room work --json
 ctrlx list-panes --window work:0 --json
 ```
 
-- Use IDs returned by these commands, not example IDs: sessions are names,
+- The older CLI names (such as `list-sessions` and `--session`) still work.
+- Use IDs returned by these commands, not example IDs: room targets are tmux session names,
   windows are `session:index`, panes are `%N`.
 - Most contextual commands infer the calling pane from `$TMUX_PANE`. Outside
   tmux, defaults may fall back to the active UI target; specify the target.
-  `current-session` returns the first attached session, **not** necessarily the
+  `current-room` returns the first attached room, **not** necessarily the
   caller's or the UI selection; use `identify` for caller context.
 - Target flags are command-specific even though help lists shared options:
-  `send` uses `--pane`; window creation uses `--session`; pane listing uses
-  `--window`; session labels use `--session` (not `--pane`/`--window`).
+  `send` uses `--pane`; window creation uses `--room`; pane listing uses
+  `--window`; room labels use `--room` (not `--pane`/`--window`).
 - Socket priority: `--socket` → `$CTRLX_SOCKET` → `$TMPDIR/ctrlx.sock`.
   This is **not** the tmux socket; do not pass it to `tmux -S`.
 
@@ -62,16 +63,16 @@ Orbie's process, socket identity or conversation to use these commands.
 | Intent | Command (replace example targets) |
 |---|---|
 | Read visible output | `ctrlx capture-pane --pane %3` |
-| Create a session/window | `ctrlx new-session --name work --path /path/to/project`; `ctrlx new-window --session work --name logs` |
+| Create a room/window | `ctrlx new-room --name work --path /path/to/project`; `ctrlx new-window --room work --name logs` |
 | Split / focus | `ctrlx split-pane right --pane %3`; `ctrlx select-pane %5` |
-| Switch session/window | `ctrlx select-session work`; `ctrlx select-window work:1` |
+| Switch room/window | `ctrlx select-room work`; `ctrlx select-window work:1` |
 | Rename a window tab | `ctrlx rename-window work:1 logs` |
 | Type / submit / key | `ctrlx send 'text' --pane %3`; add `--enter` to submit; `ctrlx send-key enter --pane %3` |
-| Close a window/session | `ctrlx close-window work:1`; `ctrlx close-session work` |
+| Close a window/room | `ctrlx close-window work:1`; `ctrlx close-room work` |
 
-Inspection does not authorize input or closing sessions. `send` is literal text
+Inspection does not authorize input or closing rooms. `send` is literal text
 without Enter unless `--enter` is given; submitting may execute a shell command.
-Closing a window/session terminates its processes. Verify scope before either.
+Closing a window/room terminates its processes. Verify scope before either.
 
 Capture the visible screen first; use `--scrollback` only for needed history.
 For scripting, most `--json` results are `{id, ok, result}`; check exit status and
@@ -80,7 +81,7 @@ For scripting, most `--json` results are `{id, ok, result}`; check exit status a
 
 ## Task-specific references
 
-- [Session labels, progress, notifications, prompt editor and projects](references/workflows.md).
+- [Room labels, progress, notifications, prompt editor and projects](references/workflows.md).
 - [Reusable layouts, idempotent creation and raw tmux fallback](references/layouts.md).
 - [Installed plugin inspection, trust, updates and removal](references/plugins.md).
 - [Reading collaboration attachments and requesting completion](references/workflows.md#agent-collaboration).

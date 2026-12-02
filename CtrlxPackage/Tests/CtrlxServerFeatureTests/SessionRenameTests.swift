@@ -121,7 +121,7 @@ struct SessionRenameTests {
             pane("%3", session: "new", window: 1),
         ]
 
-        let detected = SessionRenameMapping.detect(from: old, to: new)
+        let detected = RoomRenameMapping.detect(from: old, to: new)
         #expect(detected.count == 1)
         let rename = try #require(detected.first)
         #expect(rename.oldName == "old")
@@ -133,13 +133,13 @@ struct SessionRenameTests {
     func ignoresReconstructedSession() {
         let identity = WorkspacePaneIdentity(serverID: "1:2", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let old = [pane("%1", session: "old", window: 0, identity: identity)]
-        #expect(SessionRenameMapping.detect(from: old, to: [pane("%1", session: "new", window: 0, identity: identity)]).count == 1)
+        #expect(RoomRenameMapping.detect(from: old, to: [pane("%1", session: "new", window: 0, identity: identity)]).count == 1)
         var restarted = identity
         restarted.serverID = "3:4"
         var replaced = identity
         replaced.sessionID = UUID()
         for current in [restarted, replaced, nil] {
-            #expect(SessionRenameMapping.detect(from: old, to: [pane("%1", session: "new", window: 0, identity: current)]).isEmpty)
+            #expect(RoomRenameMapping.detect(from: old, to: [pane("%1", session: "new", window: 0, identity: current)]).isEmpty)
         }
     }
 
@@ -154,7 +154,7 @@ struct SessionRenameTests {
             pane("%2", session: "other", window: 1),
         ]
 
-        #expect(SessionRenameMapping.detect(from: old, to: new).isEmpty)
+        #expect(RoomRenameMapping.detect(from: old, to: new).isEmpty)
     }
 
     @Test("An unchanged linked session with the same pane IDs is not the rename target")
@@ -168,7 +168,7 @@ struct SessionRenameTests {
             pane("%1", session: "linked", window: 4),
         ]
 
-        let detected = SessionRenameMapping.detect(from: old, to: new)
+        let detected = RoomRenameMapping.detect(from: old, to: new)
         #expect(detected.count == 1)
         let rename = try #require(detected.first)
         #expect(rename.oldName == "old")
@@ -186,13 +186,13 @@ struct SessionRenameTests {
             pane("%1", session: "new", window: 0),
         ]
 
-        #expect(SessionRenameMapping.detect(from: old, to: new).isEmpty)
+        #expect(RoomRenameMapping.detect(from: old, to: new).isEmpty)
     }
 
     @Test("Session tab state rewrites all embedded window IDs")
     @MainActor
     func remapsTabState() throws {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let fileID = UUID()
         let browserID = UUID()
         let url = try #require(URL(string: "https://example.com"))

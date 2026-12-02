@@ -19,10 +19,10 @@ struct OrbieSessionOrderingTests {
                 orbieHostID: name == "TeamRoom" ? owner : nil
             )
         }
-        let resources: [ResourceSession] = resourcesOnly ? [.init(id: UUID(), name: "TeamRoom", directory: "/tmp", orbieHostID: owner)] : []
-        let sessions = TmuxSession.groupWindows(TmuxWindow.groupPanes(panes), resources: resources)
+        let resources: [ResourceRoom] = resourcesOnly ? [.init(id: UUID(), name: "TeamRoom", directory: "/tmp", orbieHostID: owner)] : []
+        let sessions = RemoteRoom.groupWindows(TmuxWindow.groupPanes(panes), resources: resources)
         func order(_ preferred: [String]) -> [String] {
-            SessionSortData.sortedRemoteSessions(
+            RoomSortData.sortedRemoteRooms(
                 sessions,
                 mode: mode,
                 sidebarFields: [.sessionName],
@@ -33,7 +33,7 @@ struct OrbieSessionOrderingTests {
         }
         #expect(order([]).last == "TeamRoom")
         #expect(order(["TeamRoom", "project", "Orbie"]) == ["project", "Orbie", "TeamRoom"])
-        let old = try JSONDecoder().decode(ResourceSession.self, from: Data("{\"id\":\"\(UUID())\",\"name\":\"Orbie\",\"directory\":\"/tmp\"}".utf8))
+        let old = try JSONDecoder().decode(ResourceRoom.self, from: Data("{\"id\":\"\(UUID())\",\"name\":\"Orbie\",\"directory\":\"/tmp\"}".utf8))
         #expect(old.orbieHostID == nil)
     }
 }

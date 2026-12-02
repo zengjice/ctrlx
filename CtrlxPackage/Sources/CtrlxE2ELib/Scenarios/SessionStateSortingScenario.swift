@@ -8,7 +8,7 @@ import Foundation
 /// Both sides run the default `statusPriority` mode (attention >
 /// working > idle > plain terminal, session-name tiebreak): the host sorts
 /// with it directly, and iOS uses the activity-first default of the shared
-/// `SessionSortData.sortedRemoteSessions`, independent of Host settings.
+/// `RoomSortData.sortedRemoteRooms`, independent of Host settings.
 ///
 /// Fixture: two idle agent sessions ("alpha-agent" → AlphaProject,
 /// "beta-agent" → BetaProject) and one plain terminal session ("zed-term").
@@ -31,7 +31,7 @@ import Foundation
 ///      idle).
 ///
 /// The menu bar dropdown shares this exact ordering by construction
-/// (`SessionSortData.sortedLocalSessions` — unit-covered; the system menu
+/// (`RoomSortData.sortedLocalRooms` — unit-covered; the system menu
 /// isn't screenshot-able by the harness). iOS-initiated pins are covered by
 /// `SessionStateMenuScenario`; this scenario drives all pins from the host
 /// and treats iOS as the mirror under test.

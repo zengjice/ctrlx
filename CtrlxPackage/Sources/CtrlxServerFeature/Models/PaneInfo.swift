@@ -49,8 +49,8 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
     public let customDescription: String?
     /// Custom color set via the tmux `@ctrlx-color` user option, resolved
     /// with tmux's window-over-session inheritance. `nil` if unset or if the
-    /// stored value isn't a recognised `SessionColor` case.
-    public let customColor: SessionColor?
+    /// stored value isn't a recognised `RoomColor` case.
+    public let customColor: RoomColor?
     /// Custom emoji set via the tmux `@ctrlx-emoji` user option, resolved
     /// with tmux's window-over-session inheritance. `nil` if unset. Free-form
     /// text so any platform-supported emoji works.
@@ -84,7 +84,7 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         windowName: String = "",
         isWindowActive: Bool = false,
         customDescription: String? = nil,
-        customColor: SessionColor? = nil,
+        customColor: RoomColor? = nil,
         customEmoji: String? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
         tmuxServerID: String? = nil,
@@ -175,7 +175,7 @@ public extension PaneInfo {
             // and would silently bridge them to a color tmux never persisted,
             // blurring the distinction between input parsing and storage.
             let raw = components[13]
-            self.customColor = raw.isEmpty ? nil : SessionColor(rawValue: raw.lowercased())
+            self.customColor = raw.isEmpty ? nil : RoomColor(rawValue: raw.lowercased())
         } else {
             self.customColor = nil
         }

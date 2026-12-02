@@ -33,6 +33,41 @@ struct WorkspaceRecoveryStoreTests {
         #expect(loaded.independentFileTabs == nil)
     }
 
+    @Test("Legacy independent Files recover and save under the original snapshot key")
+    func legacyResourceRoomRoundTrip() async throws {
+        let dir = try directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("workspace.json")
+        let roomID = UUID()
+        let fileID = UUID()
+        let legacy = Data("""
+        {
+          "schemaVersion": 2, "generation": 1, "savedAt": 0, "hostID": "\(UUID())", "bootID": "boot-a",
+          "sessions": [], "sessionOrder": [], "scenes": [], "drafts": [], "fileTabs": [],
+          "resourceSessions": [{"id": "\(roomID)", "name": "project", "directory": "/tmp/project"}],
+          "independentFileTabs": [{
+            "id": "\(fileID)", "resourceSessionID": "\(roomID)", "sessionName": "project",
+            "group": "human", "isPrimary": true, "initialDirectory": "/tmp/project"
+          }]
+        }
+        """.utf8)
+        try legacy.write(to: file)
+
+        let store = WorkspaceRecoveryStore.diskBacked(directory: dir)
+        var loaded = try #require(await store.load())
+        #expect(loaded.resourceRooms?.map(\.id) == [roomID])
+        #expect(loaded.independentFileTabs?.map(\.id) == [fileID])
+        #expect(loaded.independentFileTabs?.first?.resourceSessionID == roomID)
+
+        loaded.bootID = "boot-b"
+        let saved = try await store.save(loaded)
+        let encoded = try Data(contentsOf: file)
+        let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(json["resourceSessions"] != nil)
+        #expect(json["resourceRooms"] == nil)
+        #expect(try await WorkspaceRecoveryStore.diskBacked(directory: dir).load() == saved)
+    }
+
     @MainActor
     @Test("Orbie ownership is optional in old snapshots and retained through partial recovery")
     func orbieOwnershipCompatibilityAndPartialRecovery() async throws {

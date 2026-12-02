@@ -175,7 +175,7 @@ struct WorkspaceTmuxRecoveryTests {
                 let panes = await tmux.refreshPanes()
                 try #require(panes.count == 1)
                 #expect(panes[0].currentPath == directory.path)
-                let resources = HostResourceSessionStore(), files = HostFileTabService()
+                let resources = HostResourceRoomStore(), files = HostFileTabService()
                 resources.update(panes)
                 let resource = try resources.resolve(session.id)
                 let file = try files.open(session: resource)
@@ -187,14 +187,14 @@ struct WorkspaceTmuxRecoveryTests {
                 source.serverID = restored.state.serverID
                 source.sessions = restored.state.sessions
                 source.recovery = .init(bootID: source.bootID, pendingAgentPaneIDs: [pane.id])
-                source.resourceSessions = resources.sessions
+                source.resourceRooms = resources.sessions
                 source.independentFileTabs = files.tabs
                 source.scenes = WorkspaceRecoveryPresentationMapper.captureLocal(windows: windows, sessions: source.sessions, mainID: windows.mainSceneID, modelPreferences: preferences, serverID: source.serverID)
                 let journal = directory.appendingPathComponent("Recovery")
                 _ = try await WorkspaceRecoveryStore.diskBacked(directory: journal).save(source)
                 let saved = try #require(try await WorkspaceRecoveryStore.diskBacked(directory: journal).load())
                 #expect(saved.recovery?.pendingAgentPaneIDs == [pane.id])
-                #expect(saved.resourceSessions == [resource] && saved.independentFileTabs == [file])
+                #expect(saved.resourceRooms == [resource] && saved.independentFileTabs == [file])
                 let afterRestart = AgentModelPreferences()
                 WorkspaceRecoveryPresentationMapper.restoreLocal(saved.scenes, live: restored.state, windows: DetachedTerminalWindows(), files: files.tabs, modelPreferences: afterRestart)
                 #expect(afterRestart.tabs[key]?.models == ["hidden-model"])
@@ -378,7 +378,7 @@ struct WorkspaceTmuxRecoveryTests {
                 try #require(panes.allSatisfy { $0.workspaceIdentity != nil })
                 let states = Dictionary(uniqueKeysWithValues: panes.map { ($0.paneId, $0.makePaneState()) })
                 var input = ViewerWorkspaceInputState()
-                input.update(.init(pairId: "fixture", paneStates: states, workspaceIdentity: HostSessionStateSnapshot.workspaceIdentity(hostID: original.hostID, panes: states), supportsWorkspaceInputIdentity: true))
+                input.update(.init(pairId: "fixture", paneStates: states, workspaceIdentity: HostRoomStateSnapshot.workspaceIdentity(hostID: original.hostID, panes: states), supportsWorkspaceInputIdentity: true))
                 for pane in panes {
                     let binding = input.binding(paneID: pane.paneId)
                     #expect(try binding.expectedPane(current: binding) == pane.workspaceIdentity)

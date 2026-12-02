@@ -17,7 +17,7 @@ struct AgentRestartServiceTests {
     func piRuntimeCannotExitTheSource() async throws {
         let identity = try proof(plugin: "pi")
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/runtime/node", arguments: [], version: "v22.0.0") }
         } operation: {
             let core = PiPluginCore(sidecar: EchoPluginCore())
@@ -177,7 +177,7 @@ struct AgentRestartServiceTests {
         var commands: [AgentForkLaunch] = []
         var captures = 0
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
                 .init(executable: "/original/agent", arguments: ["--model", "fixture-model"], configurationRoots: ["CODEX_HOME": "/private/config", "CLAUDE_CONFIG_DIR": "/private/config"])
             }
@@ -227,7 +227,7 @@ struct AgentRestartServiceTests {
         var captures = 0
         var stopped = false
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
                 if failure == "invocation" {
                     throw AgentRestartError("Unavailable startup config")
@@ -260,7 +260,7 @@ struct AgentRestartServiceTests {
         let core: any AgentSessionResuming = plugin == "codex" ? CodexPluginCore() : ClaudeCodePluginCore()
         var stopped = false
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
                 .init(executable: "/agent", arguments: [], providerID: "custom-api")
             }
@@ -283,7 +283,7 @@ struct AgentRestartServiceTests {
             released.continuation.finish()
         }
         try await withDependencies {
-            $0[SessionDirectoryClient.self].resolve = { $0 }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/agent", arguments: []) }
             $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
             $0[AgentResumeExecutableClient.self].resolve = { _, _ in "/agent" }

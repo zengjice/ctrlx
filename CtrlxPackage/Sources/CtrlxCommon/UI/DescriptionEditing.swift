@@ -106,7 +106,7 @@ public struct DescriptionEditingModifier<AdditionalMenu: View>: ViewModifier {
                 Button {
                     beginRenaming()
                 } label: {
-                    Label("Rename Session", symbol: .pencil)
+                    Label("Rename Room", symbol: .pencil)
                 }
                 .disabled(isDisabled)
 
@@ -142,9 +142,9 @@ public struct DescriptionEditingModifier<AdditionalMenu: View>: ViewModifier {
             }
             .modifier(TextEntryPresentation(
                 isPresented: $isEditingName,
-                title: "Rename Session",
-                message: "Enter a new name for this tmux session",
-                placeholder: "Session Name",
+                title: "Rename Room",
+                message: "Enter a new name for this room",
+                placeholder: "Room Name",
                 text: $editedName,
                 onSave: { raw in
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -154,8 +154,8 @@ public struct DescriptionEditingModifier<AdditionalMenu: View>: ViewModifier {
             ))
             .modifier(TextEntryPresentation(
                 isPresented: $isEditingDescription,
-                title: "Session Description",
-                message: "Enter a custom description for this session",
+                title: "Room Description",
+                message: "Enter a custom description for this room",
                 placeholder: "Description",
                 text: $editedDescription,
                 onSave: { raw in
@@ -248,7 +248,7 @@ private struct EmojiEntryPresentation: ViewModifier {
             get: { editedEmoji },
             set: { newValue in
                 editedEmoji = newValue
-                guard SessionEmoji.isValid(newValue) else { return }
+                guard RoomEmoji.isValid(newValue) else { return }
                 isPresented = false
                 onSetEmoji(sessionName, newValue)
             }

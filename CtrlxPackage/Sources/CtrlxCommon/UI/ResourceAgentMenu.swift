@@ -77,12 +77,12 @@ public struct ResourceAgentMenu: View {
                     Spacer()
                     Button("Cancel") { choosing = false }
                 }
-                Text(path == nil ? "Choose a running Agent in this session. It can observe and operate this tab until you revoke access. Human input pauses Agent control." : "Choose the recipient. The path is inserted into its input without sending Return.")
+                Text(path == nil ? "Choose a running Agent in this room. It can observe and operate this tab until you revoke access. Human input pauses Agent control." : "Choose the recipient. The path is inserted into its input without sending Return.")
                     .font(.callout).foregroundStyle(.secondary)
                 if loading {
                     ProgressView()
                 } else if agents.isEmpty {
-                    Text("No running Agent is available in this session.").foregroundStyle(.secondary)
+                    Text("No running Agent is available in this room.").foregroundStyle(.secondary)
                 } else {
                     List(agents) { agent in
                         Button(agent.title) {

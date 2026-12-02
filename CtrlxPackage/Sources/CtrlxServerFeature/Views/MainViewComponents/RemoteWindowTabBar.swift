@@ -33,7 +33,7 @@ struct RemoteWindowTabBar: View {
     /// Per-session tab state (browser tabs, split layout, selections).
     /// `nil` while a session hasn't materialised any tabs yet — the bar
     /// renders as if the lists were empty and `isSplit` were `false`.
-    let sessionTabs: SessionFileTabsState?
+    let sessionTabs: RoomFileTabsState?
     let onSelectWindow: (TmuxWindow) -> Void
     let onCloseWindow: (TmuxWindow) -> Void
     let onNewWindow: () -> Void
@@ -206,7 +206,7 @@ struct RemoteWindowTabBar: View {
             ?? selectedBrowserTabId.map(TabDragPayload.browser) ?? selectedWindow.map { .window($0.stableId) }
         return PaneLinkedTabStrip(
             order: order, sessionOrder: effectiveTabOrder, tabs: sessionTabs, panes: groupPanes,
-            paneOrder: SessionFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
+            paneOrder: RoomFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
             rightSide: rightSide, title: tabTitle, onDrop: handleDrop,
             onEndDrop: { handleEndDrop(payloads: $0, section: section, placement: $1) },
             onUngroup: ungroup, onGroupMoved: { _ in }, trailingDropID: "remote-tab-trailing-drop-\(section.rawValue)"

@@ -28,7 +28,7 @@ struct AgentRestartShellTests {
             env: ["CTRLX_TEST_CONFIG": home.path, "CTRLX_TEST_LOGOUT_STATUS": String(logoutStatus)],
             unsetEnvironment: ["CTRLX_RESTART_VALUE"]
         )).loggingOutFirst(arguments: ["logout"])
-        let preparation = SessionLaunchPreparation(workingDirectory: home.path, fork: command)
+        let preparation = RoomLaunchPreparation(workingDirectory: home.path, fork: command)
         let launch = try #require(try preparation.agentLaunch(shell: shell, tmuxExecutable: tmux.executable.path))
         try tmux.install(launch)
         let process = AgentRestartTerminal.process(
@@ -61,7 +61,7 @@ struct AgentRestartShellTests {
         let rc = home.appendingPathComponent(bash ? ".bashrc" : ".zshrc")
         let profileConfiguration = (bash ? ". \"$HOME/.bashrc\"\n" : "") + "export CTRLX_RESTART_LOGIN=loaded\n"
         try Data(profileConfiguration.utf8).write(to: profile)
-        let preparation = SessionLaunchPreparation(workingDirectory: home.path, fork: AgentForkLaunch(command: .init(
+        let preparation = RoomLaunchPreparation(workingDirectory: home.path, fork: AgentForkLaunch(command: .init(
             command: "restart_probe",
             env: provider ? ["CTRLX_RESTART_PROVIDER": "settings"] : [:],
             unsetEnvironment: provider ? ["CTRLX_RESTART_CLEARED"] : []

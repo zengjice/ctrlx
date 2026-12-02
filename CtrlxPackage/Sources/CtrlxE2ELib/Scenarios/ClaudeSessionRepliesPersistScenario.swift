@@ -45,7 +45,7 @@ public enum ClaudeSessionRepliesPersistScenario {
         TestStep.iosScreenshot(label: "ios-prompt-awaiting-agent-state")
 
         // Navigate back to session list
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.iosWaitForElement(.labelContains("MyProject"), timeout: 5)
 
         // Re-enter session
@@ -129,7 +129,7 @@ public enum ClaudeSessionRepliesPersistScenario {
         TestStep.iosScreenshot(label: "ios-answers-submitted")
 
         // Navigate back to session list
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.iosWaitForElement(.labelContains("MyProject"), timeout: 5)
 
         // Re-enter session
@@ -176,7 +176,7 @@ public enum ClaudeSessionRepliesPersistScenario {
         TestStep.iosScreenshot(label: "ios-permission-accepted")
 
         // Navigate back
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.iosWaitForElement(.labelContains("MyProject"), timeout: 5)
 
         // Re-enter session
@@ -225,7 +225,7 @@ public enum ClaudeSessionRepliesPersistScenario {
         TestStep.iosScreenshot(label: "ios-plan-approved")
 
         // Navigate back
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.iosWaitForElement(.labelContains("MyProject"), timeout: 5)
 
         // Re-enter session

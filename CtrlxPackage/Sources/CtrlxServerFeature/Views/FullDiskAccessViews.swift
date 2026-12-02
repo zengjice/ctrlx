@@ -60,7 +60,7 @@
             VStack(alignment: .leading, spacing: 18) {
                 Text("Allow Full Disk Access for This Host")
                     .font(.title2.bold())
-                Text("Enable Full Disk Access so CtrlX can open files on this Mac for local sessions and connected Viewers without separate Desktop, Documents and Downloads prompts.")
+                Text("Enable Full Disk Access so CtrlX can open files on this Mac for local rooms and connected Viewers without separate Desktop, Documents and Downloads prompts.")
                 Text("This grants CtrlX access to protected files, including other apps’ data. You can revoke it at any time in System Settings.")
                     .foregroundStyle(.secondary)
                 Text("In System Settings → Privacy & Security → Full Disk Access, enable CtrlX. If it is not listed, click + and select the CtrlX app shown in Finder.")

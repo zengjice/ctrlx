@@ -45,7 +45,7 @@ struct AgentModelStatusBar: View {
 
     private var pane: PaneState? {
         if let hostID {
-            return coordinator.remoteSessionStore?.paneState(for: paneID, hostId: hostID)
+            return coordinator.remoteRoomStore?.paneState(for: paneID, hostId: hostID)
         }
         return windowManager.paneStates[paneID]
     }
@@ -64,7 +64,7 @@ struct AgentModelStatusBar: View {
 
     private var shortcutPreferences: AgentModelShortcutPreferences {
         guard let key = preferenceKey else { return .init(hidden: .init()) }
-        if let hostID, let shared = coordinator.remoteSessionStore?.agentModelShortcutsByHost[hostID] {
+        if let hostID, let shared = coordinator.remoteRoomStore?.agentModelShortcutsByHost[hostID] {
             return shared[key.windowID] ?? .init(hidden: .init())
         }
         return coordinator.agentModelPreferences.preferences(for: key)
@@ -282,12 +282,12 @@ struct AgentModelStatusBar: View {
         if
             let hostID,
             connection?.isHostConnected == true,
-            coordinator.remoteSessionStore?.hasReceivedState(for: hostID) == true,
+            coordinator.remoteRoomStore?.hasReceivedState(for: hostID) == true,
             connection?.relayClient.hostSupportsSharedAgentModelShortcuts == false {
             coordinator.agentModelPreferences.update(hidden, for: key)
             return
         }
-        let scope = hostID.flatMap { coordinator.remoteSessionStore?.workspaceCatalogsByHost[$0]?.scope }
+        let scope = hostID.flatMap { coordinator.remoteRoomStore?.workspaceCatalogsByHost[$0]?.scope }
         let id = UUID()
         pendingShortcuts = (id, key, hidden)
         let previous = shortcutWrite
@@ -307,7 +307,7 @@ struct AgentModelStatusBar: View {
                     guard response.success, let value = response.agentModelShortcutPreferences else {
                         throw ModelControlError(response.error ?? "The Host did not save the model shortcuts.")
                     }
-                    coordinator.remoteSessionStore?.acceptAgentModelShortcuts(value, pane: identity, hostID: hostID, scope: scope)
+                    coordinator.remoteRoomStore?.acceptAgentModelShortcuts(value, pane: identity, hostID: hostID, scope: scope)
                 } else {
                     _ = try await coordinator.handleSetAgentModelShortcuts(request, paneID: paneID)
                 }
@@ -356,7 +356,7 @@ struct AgentModelStatusBar: View {
             coordinator.agentModelDisplayCache.store(value, for: key)
             var identities: [WorkspacePaneIdentity]
             if let hostID {
-                identities = coordinator.remoteSessionStore?.paneStates.compactMap { key, pane in
+                identities = coordinator.remoteRoomStore?.paneStates.compactMap { key, pane in
                     key.pairId == hostID ? pane.workspaceIdentity : nil
                 } ?? []
             } else {

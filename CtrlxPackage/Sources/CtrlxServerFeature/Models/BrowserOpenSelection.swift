@@ -3,7 +3,7 @@ import Foundation
 /// Selection at request time, including content that shares the terminal's window ID.
 struct BrowserOpenSelection: Equatable {
     private let localWindowID: String?
-    private let remoteSession: RemoteSessionSelection?
+    private let remoteSession: RemoteRoomSelection?
     private let remoteWindowID: String?
     private let browserTabID: UUID?
     private let fileTabID: UUID?
@@ -14,9 +14,9 @@ struct BrowserOpenSelection: Equatable {
     @MainActor
     init(
         localWindowID: String?,
-        remoteSession: RemoteSessionSelection?,
+        remoteSession: RemoteRoomSelection?,
         remoteWindowID: String?,
-        tabs: SessionFileTabsState?,
+        tabs: RoomFileTabsState?,
         fileBrowserActiveWindowIDs: Set<String>
     ) {
         self.localWindowID = localWindowID

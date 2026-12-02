@@ -607,7 +607,7 @@ tests do not run the iOS-only viewport test.
 On Mac Host and Viewer, the directory toolbar provides independent **New Folder…**
 and **Import Files…** (local Host) / **Upload Files…** (Viewer) icons. On iOS,
 these actions remain in the directory toolbar's **⋯** menu. New Folder accepts
-one literal child name through a native alert and reuses `CreateSessionDirectory`.
+one literal child name through a native alert and reuses `CreateRoomDirectory`.
 It refreshes the list without navigating into the new folder or starting a session.
 The native file picker accepts multiple ordinary files. Import is a copy, never
 a move. Remote upload always writes to the Host, never a matching Viewer path.

@@ -27,7 +27,7 @@ public enum SessionMetadataScenario {
                     TestStep.tmuxStoreDisplayMessage(target: "e2e-metadata", format: "#{@ctrlx-description}:#{@ctrlx-emoji}:#{pane_pid}", storeAs: "metadata-before")
                     let menu = isEmoji ? (instance == 0 ? "Set Emoji" : "Emoji: 🚀") : "Edit Description"
                     TestStep.macContextMenuClick(elementTitle: "e2e-metadata", menuItem: menu, instance: instance)
-                    TestStep.macWaitForElement(titled: isEmoji ? "Search" : "Session Description", timeout: 5, instance: instance)
+                    TestStep.macWaitForElement(titled: isEmoji ? "Search" : "Room Description", timeout: 5, instance: instance)
                     if isEmoji {
                         TestStep.macFocusElement(titled: "Search", instance: instance)
                     }

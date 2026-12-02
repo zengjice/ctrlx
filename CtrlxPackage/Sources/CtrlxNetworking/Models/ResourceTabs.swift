@@ -1,7 +1,7 @@
 import Foundation
 
-/// A Host session can outlive its last terminal while human resources remain open.
-public struct ResourceSession: Codable, Sendable, Hashable, Identifiable {
+/// A Host room can outlive its last terminal while human resources remain open.
+public struct ResourceRoom: Codable, Sendable, Hashable, Identifiable {
     public let id: UUID
     public var name: String
     public var directory: String
@@ -17,13 +17,18 @@ public struct ResourceSession: Codable, Sendable, Hashable, Identifiable {
 
 /// Separate from legacy pane catalogs: older Viewers must never receive fake panes.
 public struct IndependentResourceCatalog: Codable, Sendable, Equatable {
-    public var sessions: [ResourceSession]
+    public var rooms: [ResourceRoom]
     public var files: [HostFileTab]
     public var browsers: [RemoteBrowserTab]
     public var simulators: [RemoteSimulatorTab]
 
-    public init(sessions: [ResourceSession], files: [HostFileTab] = [], browsers: [RemoteBrowserTab] = [], simulators: [RemoteSimulatorTab] = []) {
-        self.sessions = sessions
+    private enum CodingKeys: String, CodingKey {
+        case rooms = "sessions"
+        case files, browsers, simulators
+    }
+
+    public init(rooms: [ResourceRoom], files: [HostFileTab] = [], browsers: [RemoteBrowserTab] = [], simulators: [RemoteSimulatorTab] = []) {
+        self.rooms = rooms
         self.files = files
         self.browsers = browsers
         self.simulators = simulators

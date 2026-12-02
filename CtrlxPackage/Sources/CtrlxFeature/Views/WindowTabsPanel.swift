@@ -27,17 +27,17 @@
         let linkedTabOrder: [PaneLinkedTabID]
         let onReorderLinkedTabs: ([PaneLinkedTabID]) -> Void
         var sharedSessionID: UUID?
-        var sharedTabLayout: SessionTabLayout?
-        var onEditSharedTabs: ((SessionTabLayout.Edit) async throws -> Void)?
+        var sharedTabLayout: RoomTabLayout?
+        var onEditSharedTabs: ((RoomTabLayout.Edit) async throws -> Void)?
         @Environment(\.dismiss) private var dismiss
         @State private var pendingWindowOrder: [String]?
         @State private var reorderError: String?
-        @State private var expandedGroup: SessionTabGroup?
+        @State private var expandedGroup: RoomTabGroup?
         @State private var dropInsertion: TabDropInsertion?
 
         private var orderedWindows: [TmuxWindow] {
             guard let pendingWindowOrder else { return windows }
-            return RemoteSessionOrder.applying(pendingWindowOrder, to: windows, sessionName: \.stableId)
+            return RemoteRoomOrder.applying(pendingWindowOrder, to: windows, sessionName: \.stableId)
         }
 
         private var linkedTabs: IOSPaneLinkedTabs {
@@ -142,7 +142,7 @@
                     .onMove { source, destination in
                         guard isConnected, pendingWindowOrder == nil else { return }
                         let ids = windows.map(\.stableId)
-                        let reordered = RemoteSessionOrder.moving(ids, fromOffsets: source, toOffset: destination)
+                        let reordered = RemoteRoomOrder.moving(ids, fromOffsets: source, toOffset: destination)
                         if reordered != ids {
                             pendingWindowOrder = reordered
                         }
@@ -154,7 +154,7 @@
             }
             ForEach(linkedTabs.groups.filter { $0.id != nil }) { group in
                 if let pane = group.id {
-                    let id = SessionTabGroup.pane(pane)
+                    let id = RoomTabGroup.pane(pane)
                     Section {
                         IOSTabGroupHeader(isExpanded: expansion(id)) {
                             groupLabel(linkedTabs.title(for: pane), count: group.items.count, colorKey: linkedTabs.colorKey(for: pane))
@@ -170,23 +170,23 @@
             }
         }
 
-        private var resources: [SessionTabID: PaneLinkedTabID] {
-            Dictionary(linkedTabs.items.map { ($0.sessionTabID, $0) }, uniquingKeysWith: { first, _ in first })
+        private var resources: [RoomTabID: PaneLinkedTabID] {
+            Dictionary(linkedTabs.items.map { ($0.roomTabID, $0) }, uniquingKeysWith: { first, _ in first })
         }
 
-        private var sharedWindows: [SessionTabID: TmuxWindow] {
+        private var sharedWindows: [RoomTabID: TmuxWindow] {
             Dictionary(orderedWindows.compactMap { window in
-                window.sessionTabID.map { ($0, window) }
+                window.roomTabID.map { ($0, window) }
             }, uniquingKeysWith: { first, _ in first })
         }
 
-        private func sharedTabs(_ layout: SessionTabLayout) -> some View {
+        private func sharedTabs(_ layout: RoomTabLayout) -> some View {
             let windows = sharedWindows
             let resources = resources
             let entries = linkedTabs.sharedEntries(layout, topLevelOrder: topLevelTabOrder)
             let tabs = entries.flatMap(\.tabs)
             return Group {
-                ForEach(orderedWindows.filter { $0.sessionTabID == nil }, id: \.stableId) { window in
+                ForEach(orderedWindows.filter { $0.roomTabID == nil }, id: \.stableId) { window in
                     windowRow(window).frame(minHeight: 44).padding(.horizontal, 14).tabSeparator()
                 }
                 ForEach(entries) { entry in
@@ -209,7 +209,7 @@
                                     guard
                                         let sessionID = sharedSessionID,
                                         tabs.allSatisfy(linkedTabs.isPrivateFile) || (isConnected && layout.supportsGroupReordering == true) else { return NSItemProvider() }
-                                    return IOSSessionTabDrag.provider(hostID: hostID, sessionID: sessionID, tab: first, group: tabs)
+                                    return IOSRoomTabDrag.provider(hostID: hostID, sessionID: sessionID, tab: first, group: tabs)
                                 }
                                 .accessibilityHint("Drag to reorder this tab group.")
                                 .tabSeparator()
@@ -244,14 +244,14 @@
 
         @ViewBuilder
         private func editTarget<Content: View>(
-            _ tab: SessionTabID, layout: SessionTabLayout, members: [SessionTabID]? = nil, @ViewBuilder content: () -> Content
+            _ tab: RoomTabID, layout: RoomTabLayout, members: [RoomTabID]? = nil, @ViewBuilder content: () -> Content
         ) -> some View {
             let row = content().frame(minHeight: 44).padding(.leading, 14).padding(.trailing, members == nil ? 14 : 0).contentShape(.rect)
                 .tabSeparator()
                 .tabInsertionLine(dropInsertion?.line, at: .tab(tab))
             Group {
                 if let sessionID = sharedSessionID, linkedTabs.isPrivateFile(tab) || (isConnected && linkedTabs.isShareable(tab)) {
-                    row.onDrag { IOSSessionTabDrag.provider(hostID: hostID, sessionID: sessionID, tab: tab) }
+                    row.onDrag { IOSRoomTabDrag.provider(hostID: hostID, sessionID: sessionID, tab: tab) }
                 } else {
                     row
                 }
@@ -260,7 +260,7 @@
         }
 
         @ViewBuilder
-        private func sharedRow(_ tab: SessionTabID, windows: [SessionTabID: TmuxWindow], resources: [SessionTabID: PaneLinkedTabID]) -> some View {
+        private func sharedRow(_ tab: RoomTabID, windows: [RoomTabID: TmuxWindow], resources: [RoomTabID: PaneLinkedTabID]) -> some View {
             if let window = windows[tab] {
                 windowRow(window)
             } else if let resource = resources[tab] {
@@ -268,7 +268,7 @@
             }
         }
 
-        private func tabTitle(_ tab: SessionTabID, windows: [SessionTabID: TmuxWindow], resources: [SessionTabID: PaneLinkedTabID]) -> String {
+        private func tabTitle(_ tab: RoomTabID, windows: [RoomTabID: TmuxWindow], resources: [RoomTabID: PaneLinkedTabID]) -> String {
             if let window = windows[tab] {
                 return window.windowName.isEmpty ? "Window \(window.windowIndex)" : window.windowName
             }
@@ -295,14 +295,14 @@
             .accessibilityElement(children: .combine)
         }
 
-        private func expansion(_ group: SessionTabGroup) -> Binding<Bool> {
+        private func expansion(_ group: RoomTabGroup) -> Binding<Bool> {
             Binding(get: { expandedGroup == group }, set: { expandedGroup = $0 ? group : nil })
         }
 
         private func dropTarget(
-            at row: IOSPaneLinkedTabs.RowID? = nil, layout: SessionTabLayout, destination: IOSSessionTabDrop.Destination
+            at row: IOSPaneLinkedTabs.RowID? = nil, layout: RoomTabLayout, destination: IOSRoomTabDrop.Destination
         ) -> IOSTabDropTarget {
-            let drop = IOSSessionTabDrop(
+            let drop = IOSRoomTabDrop(
                 hostID: hostID, sessionID: sharedSessionID, tabs: linkedTabs, layout: layout,
                 topLevelOrder: topLevelTabOrder, isConnected: isConnected, destination: destination
             )
@@ -332,7 +332,7 @@
             }
         }
 
-        private func insertionLine(for source: SessionTabID, action: IOSSessionTabDrop.Action) -> IOSPaneLinkedTabs.InsertionLine? {
+        private func insertionLine(for source: RoomTabID, action: IOSRoomTabDrop.Action) -> IOSPaneLinkedTabs.InsertionLine? {
             guard !action.groupsTabs, let layout = sharedTabLayout else { return nil }
             var model = linkedTabs
             let entries = model.sharedEntries(layout, topLevelOrder: topLevelTabOrder)
@@ -373,7 +373,7 @@
             return IOSPaneLinkedTabs.insertionLine(for: source, from: entries, to: reordered, expandedGroup: expandedGroup, preserveGroupPositions: layout.ordersGroups == true || model.ordersGroups)
         }
 
-        private func edit(_ change: SessionTabLayout.Edit, onSuccess: @escaping () -> Void = { }) {
+        private func edit(_ change: RoomTabLayout.Edit, onSuccess: @escaping () -> Void = { }) {
             Task {
                 do {
                     try await onEditSharedTabs?(change)

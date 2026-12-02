@@ -18,11 +18,11 @@ struct NotificationNavigationTests {
             orbieChatTargets: [.init(agentID: agent, conversationID: conversation)],
             workspaceIdentity: ordinary.scope
         )))
-        let destination = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: chat))
+        let destination = try #require(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: chat))
         #expect(destination.orbieConversationID == conversation)
         #expect(destination.hostId == "office" && destination.paneSelection == nil)
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: ordinary)?.orbieConversationID == nil)
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "home", catalog: chat) == nil)
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: ordinary)?.orbieConversationID == nil)
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "home", catalog: chat) == nil)
         let closed = try #require(ViewerWorkspaceCatalog(state: .init(
             pairId: "office",
             paneStates: [:],
@@ -30,7 +30,7 @@ struct NotificationNavigationTests {
             orbieChatTargets: [.init(agentID: agent, conversationID: conversation)],
             workspaceIdentity: ordinary.scope
         )))
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: closed)?.orbieConversationID == conversation)
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: closed)?.orbieConversationID == conversation)
     }
 
     private func fixture(paneID: String = "%2", pairID: String = "office", session: String = "work", agentID: AgentID = .init(hostID: UUID(), paneID: UUID())) throws -> (AgentID, ViewerWorkspaceCatalog) {
@@ -45,7 +45,7 @@ struct NotificationNavigationTests {
     func targetTab(index: Int) throws {
         let paneID = "%\(index + 1)"
         let (agent, catalog) = try fixture(paneID: paneID)
-        let route = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
+        let route = try #require(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
         let candidates = (0..<3).map {
             WindowSelectionCandidate(windowId: "work:\($0)", paneId: "%\($0 + 1)", isActive: $0 == 0)
         }
@@ -69,21 +69,21 @@ struct NotificationNavigationTests {
     func hostIdentity() throws {
         let (agent, office) = try fixture(paneID: "%1")
         let (_, home) = try fixture(paneID: "%1", pairID: "home")
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "home", catalog: home) == nil)
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "home", catalog: office) == nil)
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "home", catalog: home) == nil)
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "home", catalog: office) == nil)
         let (_, replacement) = try fixture(paneID: "%1", agentID: .init(hostID: agent.hostID, paneID: UUID()))
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: replacement) == nil)
-        #expect(SessionNavigation.notification(agentID: nil, hostID: "office", catalog: office) == nil)
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: replacement) == nil)
+        #expect(RoomNavigation.notification(agentID: nil, hostID: "office", catalog: office) == nil)
         let (_, moved) = try fixture(paneID: "%42", session: "moved", agentID: agent)
-        let route = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: moved))
+        let route = try #require(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: moved))
         #expect(route.sessionName == "moved" && route.paneSelection?.paneID == "%42")
     }
 
     @Test("Repeated taps recreate the destination so manual tab changes cannot suppress selection")
     func repeatedNotification() throws {
         let (agent, catalog) = try fixture()
-        let first = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
-        let next = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
+        let first = try #require(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
+        let next = try #require(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
         #expect(first.paneSelection?.paneID == next.paneSelection?.paneID)
         #expect(Set([first, next]).count == 2)
     }
@@ -91,8 +91,8 @@ struct NotificationNavigationTests {
     @Test("A late snapshot never substitutes the first tab, and selection is not pinned after opening")
     func lateSnapshot() throws {
         let (agent, catalog) = try fixture()
-        #expect(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: nil) == nil)
-        let route = try #require(SessionNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
+        #expect(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: nil) == nil)
+        let route = try #require(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: catalog))
         let first = WindowSelectionCandidate(windowId: "work:0", paneId: "%1", isActive: true)
         let target = WindowSelectionCandidate(windowId: "work:1", paneId: "%2", isActive: false)
         var selection = InitialPaneSelection(paneID: route.paneSelection?.paneID)

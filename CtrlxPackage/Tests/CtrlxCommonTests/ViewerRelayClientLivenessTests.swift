@@ -47,7 +47,7 @@ struct ViewerRelayClientLivenessTests {
         let instance = AgentReplyReadTests.instance()
         var pane = AgentReplyReadTests.pane(instance)
         pane.tmuxWindowId = "@1"
-        let store = SessionStore()
+        let store = RoomStore()
         let command = MarkHandled(expectedInstance: instance, expectedCompletion: pane.agentSession?.completionTurn)
         let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
         try await upgrades.send(hello)

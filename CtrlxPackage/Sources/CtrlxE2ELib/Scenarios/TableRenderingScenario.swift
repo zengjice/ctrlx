@@ -96,7 +96,7 @@ public enum TableRenderingScenario {
         TestStep.log("Forcing re-capture via pane re-selection")
         TestStep.macClickButton(titled: "table-helper")
         TestStep.wait(seconds: 1)
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.wait(seconds: 2)
         TestStep.macClickButton(titled: "table-test")
         TestStep.wait(seconds: 3)

@@ -32,13 +32,13 @@ struct AgentForkHistoryTests {
     @MainActor
     @Test("Viewer Fork capability is explicit and cleared on downgrade/disconnect")
     func viewerCapability() {
-        let store = SessionStore()
+        let store = RoomStore()
         store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: [:], supportsAgentFork: true))
         #expect(store.hostsSupportingAgentFork.contains("host"))
         store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: [:]))
         #expect(!store.hostsSupportingAgentFork.contains("host"))
         store.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: [:], supportsAgentFork: true))
-        store.clearSessions(for: "host")
+        store.clearRooms(for: "host")
         #expect(!store.hostsSupportingAgentFork.contains("host"))
     }
 }

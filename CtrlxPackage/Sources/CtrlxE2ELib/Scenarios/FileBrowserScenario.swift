@@ -520,7 +520,7 @@ public enum FileBrowserScenario {
         // Regression guard for issue #429: opening a long file in a tab,
         // scrolling down, then switching to another tmux window or session
         // and returning used to drop the user back to the top of the file.
-        // The tab now stores its scroll offset on `SessionFileTabsState`,
+        // The tab now stores its scroll offset on `RoomFileTabsState`,
         // so the saved position must be restored on re-mount in both cases.
         //
         // The "BOTTOM MARKER" string is what we assert against — `long.md`

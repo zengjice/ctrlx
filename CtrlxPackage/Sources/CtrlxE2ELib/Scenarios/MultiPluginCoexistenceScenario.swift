@@ -68,7 +68,7 @@ public enum MultiPluginCoexistenceScenario {
 
         // 6. Back to the list, open the Codex session → the same agent-blind reply
         //    form. Submit a Codex-only marker; it must land in the Codex pane.
-        TestStep.iosTap(.label("Sessions"))
+        TestStep.iosTap(.label("Rooms"))
         TestStep.iosWaitForElement(.labelContains("CoexistCodex"), timeout: 10)
         TestStep.iosTap(.labelContains("CoexistCodex"))
         TestStep.iosWaitForElement(.labelContains("Reply to the agent"), timeout: 10)

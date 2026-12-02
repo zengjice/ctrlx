@@ -8,7 +8,7 @@
     struct LinkedTabPlacementTests {
         @Test
         func reusedSimulatorStaysOnTheLeft() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let simulatorID = UUID()
             tabs.rightSide = [.window("@1")]
             tabs.selectedBrowserTabId = simulatorID
@@ -24,7 +24,7 @@
 
         @Test
         func newSimulatorFollowsSourceWithoutDuplicatingSelection() {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let simulatorID = UUID()
             tabs.rightSide = [.window("@1")]
             tabs.selectedBrowserTabId = simulatorID
@@ -40,13 +40,13 @@
 
         @Test
         func preOpenSnapshotSeparatesAdditionalAndNewDevices() {
-            let current = SessionFileTabsState()
+            let current = RoomFileTabsState()
             let extraID = UUID()
             let openedID = UUID()
             let extra = simulator(id: extraID, sourcePaneID: "%1")
 
             current.remoteSimulatorTabs[extraID] = extra
-            let known = SessionFileTabsState.simulatorIDsBeforeOpening(
+            let known = RoomFileTabsState.simulatorIDsBeforeOpening(
                 current: current,
                 hostSimulators: [extra],
                 sessionName: "work"

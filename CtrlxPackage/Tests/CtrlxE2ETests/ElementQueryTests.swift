@@ -31,7 +31,7 @@ struct ElementQueryTests {
             subrole: nil,
             label: nil,
             value: nil,
-            title: "Sessions",
+            title: "Rooms",
             identifier: "sessions-tab",
             help: nil,
             frame: .init(x: 0, y: 0, width: 320, height: 600),
@@ -39,7 +39,7 @@ struct ElementQueryTests {
                 UIElement(
                     role: "AXStaticText",
                     subrole: nil,
-                    label: "Sessions",
+                    label: "Rooms",
                     value: nil,
                     title: nil,
                     identifier: nil,
@@ -100,7 +100,7 @@ struct ElementQueryTests {
 
     @Test("Nested element found via depth-first search")
     func nestedElementSearch() {
-        let query = ElementQuery.labelContains("Sessions")
+        let query = ElementQuery.labelContains("Rooms")
         let result = query.findFirst(in: sampleTree)
         // Should find the nested AXStaticText inside the AXGroup
         #expect(result?.role == "AXStaticText")
@@ -122,10 +122,10 @@ struct ElementQueryTests {
 
     @Test("FindAll returns all matches")
     func findAllMatches() {
-        // "Sessions" appears both as a group title and as a nested static text label
-        let query = ElementQuery.labelContains("Sessions")
+        // "Rooms" appears both as a group title and as a nested static text label
+        let query = ElementQuery.labelContains("Rooms")
         let results = query.findAll(in: sampleTree)
-        #expect(results.count == 1) // Only the nested static text has label containing "Sessions"
+        #expect(results.count == 1) // Only the nested static text has label containing "Rooms"
     }
 
     @Test("Combined query with allOf")
@@ -140,9 +140,9 @@ struct ElementQueryTests {
 
     @Test("RoleAndLabelContains match")
     func roleAndLabelContains() {
-        let query = ElementQuery.roleAndLabelContains(role: "AXStaticText", label: "Sessions")
+        let query = ElementQuery.roleAndLabelContains(role: "AXStaticText", label: "Rooms")
         let result = query.findFirst(in: sampleTree)
         #expect(result != nil)
-        #expect(result?.label == "Sessions")
+        #expect(result?.label == "Rooms")
     }
 }

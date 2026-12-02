@@ -100,8 +100,8 @@ extension AppCoordinator {
         let live = workspaceRecovery?.liveState ?? WorkspaceTmuxState(serverID: source.serverID, sessions: source.sessions)
         recoveredWorkspaceDrafts.updateLocalRoutes(live.sessions)
         snapshot.drafts = recoveredWorkspaceDrafts.capture(editors: editorSessionManager, sessions: live.sessions)
-        let presentationSessions = WorkspaceRecoveryPresentationMapper.includingResources(resourceSessions.sessions, in: live.sessions)
-        snapshot.resourceSessions = resourceSessions.sessions
+        let presentationSessions = WorkspaceRecoveryPresentationMapper.includingResources(resourceRooms.sessions, in: live.sessions)
+        snapshot.resourceRooms = resourceRooms.sessions
         snapshot.independentFileTabs = hostFileTabs.tabs.filter { $0.resourceSessionID != nil }
         let captured = WorkspaceRecoveryPresentationMapper.captureLocal(
             windows: detachedWindows, sessions: presentationSessions, mainID: detachedWindows.mainSceneID,
@@ -260,18 +260,18 @@ extension AppCoordinator {
         }
         windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
         recoveredWorkspaceDrafts.restore(snapshot.drafts, sessions: live.sessions)
-        updateResourceSessions(tmuxService.panes)
-        resourceSessions.restore(snapshot.resourceSessions ?? [])
-        hostFileTabs.restoreIndependent(snapshot.independentFileTabs ?? [], sessions: resourceSessions.sessions)
-        refreshResourceSessions()
+        updateResourceRooms(tmuxService.panes)
+        resourceRooms.restore(snapshot.resourceRooms ?? [])
+        hostFileTabs.restoreIndependent(snapshot.independentFileTabs ?? [], sessions: resourceRooms.sessions)
+        refreshResourceRooms()
         hostFileTabs.restore(snapshot.fileTabs, sessions: live.sessions, serverID: live.serverID)
-        hostFileTabs.migrateRestoredHumanTabs(snapshot.fileTabs, sessions: resourceSessions.sessions)
+        hostFileTabs.migrateRestoredHumanTabs(snapshot.fileTabs, sessions: resourceRooms.sessions)
         let stores = [detachedWindows.mainTabs] + detachedWindows.workspaces.values.map(\.tabs)
         var alreadyPresented: [UUID: Set<UUID>] = [:]
         for store in stores {
             alreadyPresented.merge(store.restoredRecoveryWindowIDs) { $0.union($1) }
         }
-        let presentationSessions = WorkspaceRecoveryPresentationMapper.includingResources(resourceSessions.sessions, in: live.sessions)
+        let presentationSessions = WorkspaceRecoveryPresentationMapper.includingResources(resourceRooms.sessions, in: live.sessions)
         WorkspaceRecoveryPresentationMapper.restoreLocal(
             snapshot.scenes, live: .init(serverID: live.serverID, sessions: presentationSessions), savedSessions: snapshot.sessions,
             windows: detachedWindows, files: hostFileTabs.tabs, modelPreferences: agentModelPreferences

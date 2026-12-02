@@ -123,7 +123,7 @@ private struct PaneRow: View {
                 Symbols.macwindow.image
             }
             .buttonStyle(.borderless)
-            .help("Open session in terminal app")
+            .help("Open room in terminal app")
 
             Button(action: onOpen) {
                 Symbols.arrowRight.image

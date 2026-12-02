@@ -42,7 +42,7 @@ public enum FreshPairingScenario {
         TestStep.iosType(text: "${pairingCode}")
 
         // 7. Verify iOS transitioned to main view and connected
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 15)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 15)
         TestStep.iosWaitForElement(.label("Connected"), timeout: 15)
         TestStep.iosScreenshot(label: "ios-paired")
 

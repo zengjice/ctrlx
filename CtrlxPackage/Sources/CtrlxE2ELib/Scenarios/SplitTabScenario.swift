@@ -276,7 +276,7 @@ public enum SplitTabScenario {
         TestStep.log("Phase 5: Switch to a different session and back; split state survives")
         TestStep.macClickButton(titled: "other")
         // The arrow-icon AX labels for the file tabs should be gone while we're
-        // viewing the other session — its `SessionFileTabsState` is empty.
+        // viewing the other session — its `RoomFileTabsState` is empty.
         TestStep.macWaitForElementToDisappear(titled: "Move file tab to right: hello.txt", timeout: 5)
         TestStep.macScreenshot(label: "mac-split-other-session-no-tabs")
 

@@ -66,7 +66,7 @@ struct OrbieConversationView: View {
                 ) { completion in
                     guard
                         let instance = completion.expectedInstance,
-                        coordinator.windowManager.markSessionHandled(paneId: instance.paneID, completion: completion) else { return }
+                        coordinator.windowManager.markRoomHandled(paneId: instance.paneID, completion: completion) else { return }
                     Task {
                         await coordinator.connectedViewerManager?.pushSessionStateToAll()
                         await coordinator.broadcastBadgeDecreaseIfNeeded()

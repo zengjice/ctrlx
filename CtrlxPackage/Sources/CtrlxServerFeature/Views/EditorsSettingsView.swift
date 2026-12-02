@@ -230,7 +230,7 @@ struct PromptEditorOverrideSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             case .intact:
-                Label("CtrlX's editor is active in sessions", symbol: .checkmarkCircle)
+                Label("CtrlX's editor is active in rooms", symbol: .checkmarkCircle)
                     .font(.caption)
                     .foregroundStyle(.green)
             case .skipped:

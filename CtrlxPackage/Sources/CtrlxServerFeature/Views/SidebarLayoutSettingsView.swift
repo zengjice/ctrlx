@@ -7,10 +7,10 @@ struct SidebarLayoutSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(AppCoordinator.self) private var coordinator
 
-    @State private var selectedSessionType: SessionType = .claude
+    @State private var selectedRoomType: RoomType = .claude
 
-    enum SessionType: String, CaseIterable, Identifiable {
-        case claude = "Agent Sessions"
+    enum RoomType: String, CaseIterable, Identifiable {
+        case claude = "Agent Rooms"
         case terminal = "Terminals"
 
         var id: String {
@@ -24,8 +24,8 @@ struct SidebarLayoutSettingsView: View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 0) {
-                    Picker("Session Type", selection: $selectedSessionType) {
-                        ForEach(SessionType.allCases) { type in
+                    Picker("Room Type", selection: $selectedRoomType) {
+                        ForEach(RoomType.allCases) { type in
                             Text(type.rawValue).tag(type)
                         }
                     }
@@ -43,7 +43,7 @@ struct SidebarLayoutSettingsView: View {
                             ),
                             isSource: false,
                             onAdd: { field in
-                                switch selectedSessionType {
+                                switch selectedRoomType {
                                 case .claude: settings.sidebarFields.append(field)
                                 case .terminal: settings.sidebarTerminalFields.append(field)
                                 }
@@ -53,7 +53,7 @@ struct SidebarLayoutSettingsView: View {
                         FieldList(
                             title: "Visible Fields",
                             height: max(120, min(280, geometry.size.height * 0.4)),
-                            fields: selectedSessionType == .claude
+                            fields: selectedRoomType == .claude
                                 ? $settings.sidebarFields
                                 : $settings.sidebarTerminalFields,
                             isSource: true
@@ -70,7 +70,7 @@ struct SidebarLayoutSettingsView: View {
                     layout {
                         SidebarPreview(
                             fields: activeFields,
-                            isTerminal: selectedSessionType == .terminal
+                            isTerminal: selectedRoomType == .terminal
                         )
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -84,7 +84,7 @@ struct SidebarLayoutSettingsView: View {
                             }
                             .pickerStyle(.radioGroup)
                             .labelsHidden()
-                            Text("Drag sessions to use manual order. Use the sort button beside + to restore automatic sorting.")
+                            Text("Drag rooms to use manual order. Use the sort button beside + to restore automatic sorting.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -105,14 +105,14 @@ struct SidebarLayoutSettingsView: View {
     }
 
     private var activeFields: [SidebarField] {
-        switch selectedSessionType {
+        switch selectedRoomType {
         case .claude: settings.sidebarFields
         case .terminal: settings.sidebarTerminalFields
         }
     }
 
     private var allFieldsForType: [SidebarField] {
-        switch selectedSessionType {
+        switch selectedRoomType {
         case .claude: SidebarField.allCases
         case .terminal: SidebarField.terminalFields
         }
@@ -230,7 +230,7 @@ private struct SidebarPreview: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    SessionFieldsView(
+                    RoomFieldsView(
                         fields: fields,
                         customDescription: "My Feature Branch",
                         projectName: isTerminal ? nil : "CtrlX",

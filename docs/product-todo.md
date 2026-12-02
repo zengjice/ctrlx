@@ -475,7 +475,7 @@ Local / Viewer Files 路由、Mac 参数命令交互及两端独立窗口的 Cod
 - Git 分屏移动复用已有 store，缺少 store 才走统一目录解析，删除空 window ID → Home
   的旧目录函数。
 - 最新源码 **82 项 / 8 个 suite 定向测试通过**，覆盖上轮七个 suite 与新增
-  `RemoteSessionStructureTests`。新测试使用真实 `SessionStore` 更新与多个挂载的
+  `RemoteRoomStructureTests`。新测试使用真实 `RoomStore` 更新与多个挂载的
   SwiftUI 视图验证快照传播、先迁移后清理、Files-only、Host 隔离、元数据刷新、断开和局部移动。
 - Mac Release 构建、签名验证、品牌 / 技术边界、`git diff --check` 通过；本轮模型、
   modifier 和测试格式检查通过。MainView 仍有既有 SwiftFormat `redundantSelf` 解析错误，

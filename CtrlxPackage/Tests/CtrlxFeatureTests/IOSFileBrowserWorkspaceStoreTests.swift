@@ -151,9 +151,9 @@ struct IOSFileBrowserWorkspaceStoreTests {
     func independentSessionLifetime() throws {
         let store = IOSFileBrowserWorkspaceStore(), client = ViewerRelayClient()
         let hostID = UUID(), sessionID = UUID()
-        let session = ResourceSession(id: sessionID, name: "work", directory: "/host/project")
+        let session = ResourceRoom(id: sessionID, name: "work", directory: "/host/project")
         let file = HostFileTab(sessionName: session.name, initialDirectory: session.directory, resourceSessionID: sessionID)
-        let catalog = IndependentResourceCatalog(sessions: [session], files: [file])
+        let catalog = IndependentResourceCatalog(rooms: [session], files: [file])
         let before = SessionStateMessage(pairId: "office", paneStates: [:], workspaceIdentity: .init(hostID: hostID, serverID: "old"), independentResources: catalog)
         store.update(before, client: client)
         let original = try #require(store.workspace(hostID: "office", sessionName: "work"))
@@ -187,7 +187,7 @@ struct IOSFileBrowserWorkspaceStoreTests {
         } operation: {
             let store = IOSFileBrowserWorkspaceStore(), client = ViewerRelayClient()
             await store.prepareRecovery()
-            let state = SessionStateMessage(pairId: "office", paneStates: [:], workspaceIdentity: .init(hostID: hostID, serverID: nil), independentResources: .init(sessions: [.init(id: sessionID, name: "work", directory: "/host/project")], files: [file]))
+            let state = SessionStateMessage(pairId: "office", paneStates: [:], workspaceIdentity: .init(hostID: hostID, serverID: nil), independentResources: .init(rooms: [.init(id: sessionID, name: "work", directory: "/host/project")], files: [file]))
             store.update(state, client: client)
             let workspace = try #require(store.workspace(hostID: "office", sessionName: "work"))
             #expect(workspace.tabs.first?.path == "/host/nested")

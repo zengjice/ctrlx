@@ -4,7 +4,7 @@ import Foundation
 /// menu's terminal-only rows (issue #702 follow-on). Agent-owning sessions are
 /// represented in the menu by their agent panes instead, so a session appears
 /// exactly once whichever bucket it falls in.
-public struct TerminalOnlySession: Equatable, Sendable, Identifiable {
+public struct TerminalOnlyRoom: Equatable, Sendable, Identifiable {
     /// The tmux session name: the stable row identity and leading menu label
     /// regardless of description or working directory (see
     /// `displayTitle(homeDirectory:)` in CtrlxCommon).
@@ -12,9 +12,9 @@ public struct TerminalOnlySession: Equatable, Sendable, Identifiable {
 
     /// The manual "Set State" override, if the session is pinned. With no
     /// agent anywhere in the session this IS the displayed state
-    /// (`CLISessionState.displayed(override:agentState:)` with a nil agent);
+    /// (`CLIRoomState.displayed(override:agentState:)` with a nil agent);
     /// `nil` renders the plain terminal glyph.
-    public let displayedState: CLISessionState?
+    public let displayedState: CLIRoomState?
 
     /// The pane a menu-row click should select: the active window's active
     /// pane, else the first pane by `(windowIndex, paneIndex)`.
@@ -35,7 +35,7 @@ public struct TerminalOnlySession: Equatable, Sendable, Identifiable {
 
     public init(
         sessionName: String,
-        displayedState: CLISessionState?,
+        displayedState: CLIRoomState?,
         representativePaneId: String,
         customDescription: String? = nil,
         currentPath: String? = nil
@@ -94,12 +94,12 @@ public extension Collection where Element == PaneState {
     /// result themselves (the menu uses the sidebar's `SidebarSortMode`). The
     /// override is scanned across every pane in `(windowIndex, paneIndex)`
     /// order — a deterministic winner when siblings disagree, matching the
-    /// sidebar's `TmuxSession.cliSessionState` scan — and a partial stamp
+    /// sidebar's `RemoteRoom.cliSessionState` scan — and a partial stamp
     /// still surfaces. Panes with an empty session name (agent-only upserts
     /// that haven't been reconciled with a tmux scan yet) never form a row.
-    func terminalOnlySessions() -> [TerminalOnlySession] {
+    func terminalOnlyRooms() -> [TerminalOnlyRoom] {
         Dictionary(grouping: self, by: \.sessionName)
-            .compactMap { sessionName, panes -> TerminalOnlySession? in
+            .compactMap { sessionName, panes -> TerminalOnlyRoom? in
                 guard
                     !sessionName.isEmpty,
                     panes.allSatisfy({ $0.agentSession == nil })
@@ -111,7 +111,7 @@ public extension Collection where Element == PaneState {
                     let representative = ordered.first(where: { $0.isWindowActive && $0.isActive })
                     ?? ordered.first
                 else { return nil }
-                return TerminalOnlySession(
+                return TerminalOnlyRoom(
                     sessionName: sessionName,
                     displayedState: ordered.compactMap(\.cliSessionState).first,
                     representativePaneId: representative.paneId,
@@ -130,7 +130,7 @@ public extension Collection where Element == PaneState {
     /// Callers with panes from several hosts must apply this per host so
     /// same-named sessions don't merge.
     var pendingAttentionPanes: [PaneState] {
-        let terminalPaneIDs = Set(terminalOnlySessions().filter { $0.displayedState == .waiting }.map(\.representativePaneId))
+        let terminalPaneIDs = Set(terminalOnlyRooms().filter { $0.displayedState == .waiting }.map(\.representativePaneId))
         var pending = filter { pane in
             if pane.showsWorkflowAttention {
                 return false

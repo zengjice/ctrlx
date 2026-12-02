@@ -95,15 +95,15 @@ extension AppCoordinator {
     }
 
     private func createRoleResume(_ creationID: UUID, descriptor: AgentResumeDescriptor, hostID: UUID) async throws -> WorkspacePaneIdentity {
-        let launch: SessionLaunchPreparation.AgentLaunch
+        let launch: RoomLaunchPreparation.AgentLaunch
         do {
             guard let provider = pluginRegistry?.core(descriptor.pluginID) as? any AgentSessionResuming else { throw AgentWorkflowError("The Agent plugin is unavailable.") }
             let command = try await provider.commandForResume(descriptor)
-            let preparation = SessionLaunchPreparation(workingDirectory: descriptor.projectPath, fork: command)
+            let preparation = RoomLaunchPreparation(workingDirectory: descriptor.projectPath, fork: command)
             guard let prepared = try tmuxService.agentLaunch(preparation) else { throw AgentWorkflowError("The Agent did not provide a resume command.") }
             launch = prepared
         } catch { throw AgentRoleRecovery.NotLaunched(reason: error.localizedDescription) }
-        guard let placement = orbieSessionPlacement else { throw AgentRoleRecovery.NotLaunched(reason: "The Orbie session is unavailable.") }
+        guard let placement = orbieSessionPlacement else { throw AgentRoleRecovery.NotLaunched(reason: "The Orbie room is unavailable.") }
         let identity: WorkspacePaneIdentity
         do {
             identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in

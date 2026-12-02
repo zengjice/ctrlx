@@ -1,0 +1,102 @@
+import CtrlxNetworking
+import Foundation
+
+/// Groups tmux windows that belong to the same session.
+///
+/// Used on iOS to group remote windows by session, and available on macOS
+/// for remote host display. For local tmux sessions on macOS, see `LocalRoom`.
+public struct RemoteRoom: Identifiable, Sendable {
+    /// Unique identifier: the session name
+    public let sessionName: String
+
+    /// Windows in this session, sorted by window index
+    public let windows: [TmuxWindow]
+    public var resourceRoom: ResourceRoom? = nil
+
+    public var isOrbie: Bool {
+        resourceRoom?.orbieHostID != nil || windows.contains { $0.panes.contains { $0.orbieHostID != nil } }
+    }
+
+    public var id: String {
+        sessionName
+    }
+
+    /// The active window in the tmux session, or the first window
+    public var activeWindow: TmuxWindow? {
+        windows.first(where: \.isWindowActive) ?? windows.first
+    }
+
+    /// Whether any window in this session has a Claude session
+    public var hasClaude: Bool {
+        windows.contains(where: \.hasClaude)
+    }
+
+    /// The manual state override propagated from the host, if any pane in the
+    /// session has one set (issue #695). See `customDescription` for the same
+    /// any-pane scan rationale.
+    public var cliSessionState: CLIRoomState? {
+        windows.lazy.flatMap(\.panes).compactMap(\.cliSessionState).first
+    }
+
+    /// The highest-priority agent across all windows and panes, if any.
+    public var agentPane: PaneState? {
+        windows.flatMap(\.panes).representativeAgentPane
+    }
+
+    public var agentSession: AgentSession? {
+        agentPane?.agentSession
+    }
+
+    /// The state bucket currently shown on the sidebar (manual override, else
+    /// agent-derived), used to check the current item in the "Set State" menu.
+    /// `nil` when the session shows the plain terminal glyph (issue #695).
+    public var displayedState: CLIRoomState? {
+        if cliSessionState == nil, agentSession?.hasPendingQuestions == true {
+            return .waiting
+        }
+        return CLIRoomState.displayed(override: cliSessionState, agentState: agentSession?.state)
+    }
+
+    /// The custom description for this session.
+    ///
+    /// Persisted at session scope via the `@ctrlx-description` tmux user
+    /// option, so every pane in the session reports the same value. We scan
+    /// any pane in any window so a partial refresh on the active window
+    /// doesn't briefly flip the value to nil.
+    public var customDescription: String? {
+        windows.compactMap(\.customDescription).first
+    }
+
+    /// The custom color for this session.
+    ///
+    /// Persisted at session scope via the `@ctrlx-color` tmux user option;
+    /// see `customDescription` for the same any-pane fallback rationale.
+    public var customColor: RoomColor? {
+        windows.compactMap(\.customColor).first
+    }
+
+    /// The custom emoji icon for this session.
+    ///
+    /// Persisted at session scope via the `@ctrlx-emoji` tmux user option;
+    /// see `customDescription` for the same any-pane fallback rationale.
+    public var customEmoji: String? {
+        windows.compactMap(\.customEmoji).first
+    }
+
+    /// Groups windows by session and returns sorted sessions
+    public static func groupWindows(_ windows: [TmuxWindow], resources: [ResourceRoom] = []) -> [RemoteRoom] {
+        var grouped = Dictionary(grouping: windows) { $0.sessionName }
+        for session in resources where grouped[session.name] == nil {
+            grouped[session.name] = []
+        }
+
+        return grouped.map { name, sessionWindows in
+            RemoteRoom(
+                sessionName: name,
+                windows: sessionWindows.sorted { $0.windowIndex < $1.windowIndex },
+                resourceRoom: resources.first { $0.name == name }
+            )
+        }
+        .sorted { $0.sessionName < $1.sessionName }
+    }
+}

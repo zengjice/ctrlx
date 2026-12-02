@@ -290,7 +290,7 @@ struct TabStripOrderTests {
     @Test("Opening Git is explicit and idempotent; closing keeps other tabs")
     @MainActor
     func gitLifecycle() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.tabOrder = [.window("@1")]
         #expect(!tabs.isGitOpen)
         tabs.selectLeftGit()
@@ -314,7 +314,7 @@ struct TabStripOrderTests {
     @Test("Human Files start after Git and existing Files, keeping other tabs and split positions")
     @MainActor
     func humanFilesDefaultPosition() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let first = UUID(), second = UUID(), agentFile = UUID(), browser = UUID()
         tabs.directoryTabs[first] = .init(id: first, path: "/repo")
         tabs.directoryTabs[second] = .init(id: second, path: "/other")
@@ -348,13 +348,13 @@ struct TabStripOrderTests {
     @Test("New human Files publish their initial position before the first terminal", arguments: [UInt64(0), UInt64(5)])
     @MainActor
     func humanFilesSharedPosition(revision: UInt64) {
-        let tabs = SessionFileTabsState(), first = UUID(), new = UUID(), terminal = UUID(), browser = UUID()
+        let tabs = RoomFileTabsState(), first = UUID(), new = UUID(), terminal = UUID(), browser = UUID()
         for id in [first, new] {
             tabs.directoryTabs[id] = .init(id: id, path: "/repo")
             tabs.openFileTabs.append(.init(id: id, path: "/repo", directoryPath: "/repo", isDirectory: true))
         }
-        let ids: [TabDragPayload: SessionTabID] = [.window("@1"): .window(terminal), .file(first): .file(first), .file(new): .file(new), .browser(browser): .browser(browser)]
-        var layout = SessionTabLayout(order: [.file(first), .window(terminal), .file(new)], revision: revision)
+        let ids: [TabDragPayload: RoomTabID] = [.window("@1"): .window(terminal), .file(first): .file(first), .file(new): .file(new), .browser(browser): .browser(browser)]
+        var layout = RoomTabLayout(order: [.file(first), .window(terminal), .file(new)], revision: revision)
         tabs.tabOrder = [.git, .file(first), .window("@1"), .file(new)]
         var sent = false
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, done in
@@ -372,7 +372,7 @@ struct TabStripOrderTests {
     @Test("Closing right Git chooses the remaining terminal or collapses the split")
     @MainActor
     func closeRightGit() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.tabOrder = [.window("@1"), .git, .window("@2")]
         tabs.rightSide = [.git, .window("@2")]
         tabs.selectedRight = .git
@@ -392,7 +392,7 @@ struct TabStripOrderTests {
     @Test("Closing background Git leaves the selected file untouched")
     @MainActor
     func closeBackgroundGit() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         let file = OpenFileTab(path: "/tmp/note.md", directoryPath: "/tmp")
         tabs.openFileTabs = [file]
         tabs.selectLeftGit()
@@ -405,7 +405,7 @@ struct TabStripOrderTests {
     @Test("Git alone can occupy the left split until closed")
     @MainActor
     func gitKeepsLeftSplitAlive() {
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.selectLeftGit()
         _ = tabs.selectLeftTerminalWindow("@1")
         tabs.rightSide = [.window("@1")]

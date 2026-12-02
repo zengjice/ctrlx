@@ -62,7 +62,7 @@ public enum LicensingFlowScenario {
         TestStep.wait(seconds: 0.5)
         TestStep.macReadClipboard(storeAs: "pairingCode")
         TestStep.iosType(text: "${pairingCode}")
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 15)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 15)
         TestStep.iosWaitForElement(.label("Connected"), timeout: 15)
         TestStep.verifyServerHasPairings(count: 1)
         TestStep.waitForHostConnected(timeout: 15)
@@ -111,7 +111,7 @@ public enum LicensingFlowScenario {
         TestStep.wait(seconds: 0.5)
         TestStep.macReadClipboard(storeAs: "pairingCode2")
         TestStep.iosType(text: "${pairingCode2}")
-        TestStep.iosWaitForElement(.labelContains("Sessions"), timeout: 15)
+        TestStep.iosWaitForElement(.labelContains("Rooms"), timeout: 15)
         TestStep.verifyServerHasPairings(count: 1)
         TestStep.waitForViewerConnected(timeout: 15)
 

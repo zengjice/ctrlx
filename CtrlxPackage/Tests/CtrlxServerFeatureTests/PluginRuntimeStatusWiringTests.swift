@@ -220,7 +220,7 @@
             #expect(activity <= Date())
             #expect(windowManager.lastActivity(for: "%7") == activity)
 
-            windowManager.markSessionHandled(paneId: "%7")
+            windowManager.markRoomHandled(paneId: "%7")
             #expect(windowManager.paneStates["%7"]?.agentSession?.state == .idle)
             let pane = PaneInfo(
                 paneId: "%7", target: "work:0.0", sessionName: "work",
@@ -348,7 +348,7 @@
                 projectPath: nil
             )
             #expect(windowManager.paneStates["%1"]?.agentSession?.needsAttention == true)
-            windowManager.markSessionHandled(paneId: "%1")
+            windowManager.markRoomHandled(paneId: "%1")
             #expect(windowManager.paneStates["%1"]?.agentSession?.needsAttention == true)
 
             // doneWorking: attention with NO blocking form → viewing clears it.
@@ -360,7 +360,7 @@
                 projectPath: nil
             )
             #expect(windowManager.paneStates["%2"]?.agentSession?.needsAttention == true)
-            windowManager.markSessionHandled(paneId: "%2")
+            windowManager.markRoomHandled(paneId: "%2")
             #expect(windowManager.paneStates["%2"]?.agentSession?.needsAttention == false)
 
             // The agent advances past the question (plain working state): no form,
@@ -372,7 +372,7 @@
                 tmuxPane: "%1",
                 projectPath: nil
             )
-            windowManager.markSessionHandled(paneId: "%1")
+            windowManager.markRoomHandled(paneId: "%1")
             #expect(windowManager.paneStates["%1"]?.agentSession?.needsAttention == false)
         }
 

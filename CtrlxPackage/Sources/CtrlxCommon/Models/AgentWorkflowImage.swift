@@ -73,7 +73,7 @@ struct AgentWorkflowImage: Sendable {
         }
         let base = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
         let filename = (base.isEmpty ? "Image" : base) + "." + optimized.format.fileExtension
-        guard SessionDirectoryName.isValid(filename) else { throw AgentWorkflowError("The image filename is invalid.") }
+        guard RoomDirectoryName.isValid(filename) else { throw AgentWorkflowError("The image filename is invalid.") }
         try Task.checkCancellation()
         return .init(
             data: optimized.data,

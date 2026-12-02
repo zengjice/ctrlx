@@ -18,7 +18,7 @@ public enum WorkspaceCreationScenario {
             if instance == 0 {
                 TestStep.macPressKey(.character("n"), modifiers: .command)
             } else {
-                TestStep.macCGClickElement(query: .help("Create new session"), instance: instance)
+                TestStep.macCGClickElement(query: .help("Create new room"), instance: instance)
             }
             TestStep.macWaitForElement(titled: "New Terminal", timeout: 5, instance: instance)
             TestStep.macClickButton(titled: "New Terminal", instance: instance)

@@ -5,7 +5,7 @@ import CtrlxNetworking
 @MainActor
 enum WorkspaceRecoveryPresentationMapper {
     /// Presentation metadata only; resource sessions are never sent to tmux reconstruction.
-    static func includingResources(_ resources: [ResourceSession], in sessions: [WorkspaceRecoverySession]) -> [WorkspaceRecoverySession] {
+    static func includingResources(_ resources: [ResourceRoom], in sessions: [WorkspaceRecoverySession]) -> [WorkspaceRecoverySession] {
         sessions + resources.filter { resource in !sessions.contains { $0.id == resource.id } }.map {
             .init(id: $0.id, runtimeID: "", name: $0.name, windows: [])
         }
@@ -51,7 +51,7 @@ enum WorkspaceRecoveryPresentationMapper {
         sessions: [WorkspaceRecoverySession], isSessionWindow: Bool = false, sharedLayouts: [String: SharedTerminalLayout] = [:], owns: (String) -> Bool
     ) -> WorkspaceRecoveryScene {
         let presentations = sessions.map { session in
-            let tabs = store.local[session.name] ?? SessionFileTabsState()
+            let tabs = store.local[session.name] ?? RoomFileTabsState()
             var layout = LayoutSnapshotMapper.snapshot(from: tabs, fileBrowser: nil, includeHostFiles: true, includeUnavailableFiles: true) { runtime in
                 session.windows.first { $0.runtimeID == runtime }?.index
             }
@@ -145,7 +145,7 @@ enum WorkspaceRecoveryPresentationMapper {
     }
 
     static func restoredSharedTerminalRequest(
-        from presentation: WorkspaceRecoveryPresentation?, session: WorkspaceRecoverySession, tabs: SessionFileTabsState,
+        from presentation: WorkspaceRecoveryPresentation?, session: WorkspaceRecoverySession, tabs: RoomFileTabsState,
         current: SharedTerminalLayout?, previouslyPresented: Set<UUID>, preferredLeft: String?
     ) -> SetSharedTerminalLayout? {
         if var saved = presentation?.sharedTerminalLayout {

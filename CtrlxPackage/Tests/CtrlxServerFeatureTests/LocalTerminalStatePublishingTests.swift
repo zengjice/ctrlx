@@ -17,12 +17,12 @@
             var main = OrbieRecord(hostID: host)
             main.creation = .init(id: UUID(), pluginID: "codex", providerID: nil, directory: "/tmp", pane: pane)
             let agent = AgentID(hostID: host, paneID: pane.paneID), other = AgentID(hostID: host, paneID: UUID())
-            let targets = HostSessionStateSnapshot.orbieChatTargets(orbie: main, orbiters: [.init(agentID: agent), .init(agentID: other)])
+            let targets = HostRoomStateSnapshot.orbieChatTargets(orbie: main, orbiters: [.init(agentID: agent), .init(agentID: other)])
             #expect(targets == [
                 .init(agentID: agent, conversationID: OrbieChatWire.mainConversation),
                 .init(agentID: other, conversationID: "\(host.uuidString)/\(other.paneID.uuidString)"),
             ])
-            #expect(HostSessionStateSnapshot.orbieChatTargets(orbie: nil, orbiters: []).isEmpty)
+            #expect(HostRoomStateSnapshot.orbieChatTargets(orbie: nil, orbiters: []).isEmpty)
         }
 
         private func pane(path: String = "/tmp") -> PaneInfo {
@@ -105,7 +105,7 @@
                 invalidations.withValue { $0 += 1 }
             }
 
-            let snapshot = HostSessionStateSnapshot.make(
+            let snapshot = HostRoomStateSnapshot.make(
                 windowManager: manager,
                 editorManager: manager.editorSessionManager
             )
@@ -125,7 +125,7 @@
             )
             // A snapshot started before the hook may still omit a newly created pane.
             manager.updatePaneStates(from: [pane()])
-            let snapshot = HostSessionStateSnapshot.make(
+            let snapshot = HostRoomStateSnapshot.make(
                 windowManager: manager, editorManager: manager.editorSessionManager
             )
             #expect(Set(snapshot.keys) == ["%5"])
@@ -137,7 +137,7 @@
                 width: 80, height: 24, isActive: true
             )
             manager.updatePaneStates(from: [pane(), confirmed])
-            let next = HostSessionStateSnapshot.make(
+            let next = HostRoomStateSnapshot.make(
                 windowManager: manager, editorManager: manager.editorSessionManager
             )
             #expect(next["%99"]?.sessionName == "new-work")
@@ -172,9 +172,9 @@
                 _ = await service.refreshPanes()
                 #expect(service.containsSession(named: "work"))
                 #expect(!service.containsSession(named: "missing"))
-                service.resourceSessions = [.init(id: UUID(), name: "resources", directory: "/tmp")]
+                service.resourceRooms = [.init(id: UUID(), name: "resources", directory: "/tmp")]
                 #expect(service.containsSession(named: "resources"))
-                service.resourceSessions = []
+                service.resourceRooms = []
                 #expect(!service.containsSession(named: "resources"))
                 let invalidations = LockIsolated(0)
                 withObservationTracking {

@@ -104,7 +104,7 @@
             #expect(layout.sessionWindowIds == ["@1", "@2", "@3"])
             #expect(manager.sharedTerminalLayouts["coding"]?.sessionWindowIds == nil)
 
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let visible = ["@1", "@3"]
             tabs.applySharedTerminalLayout(layout, liveWindowIds: Set(visible))
             tabs.recordRemoteTerminalPlacement("@1", onRight: true)
@@ -147,7 +147,7 @@
                 )
                 #expect(request?.leftWindowId == "@1")
                 #expect(request?.rightWindowIds == ["@2"])
-                let tabs = SessionFileTabsState()
+                let tabs = RoomFileTabsState()
                 LayoutSnapshotMapper.apply(
                     persisted, to: tabs, fileBrowser: nil, windowIdForIndex: { "@\($0)" },
                     makeBrowserState: { BrowserTabState(initialURL: $0.url) }

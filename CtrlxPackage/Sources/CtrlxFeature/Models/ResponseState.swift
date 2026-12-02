@@ -4,7 +4,7 @@ import Foundation
 
 /// Manages the state of a response to an `AgentResponseRequest` (permission,
 /// prompt, plan, …). Shared between the terminal detail views. Responses are
-/// persisted to `SessionStore` (keyed by `requestID`) so they survive navigation.
+/// persisted to `RoomStore` (keyed by `requestID`) so they survive navigation.
 @MainActor
 @Observable
 final public class ResponseState {
@@ -37,18 +37,18 @@ final public class ResponseState {
     }
 
     /// Reference to the session store for persistence
-    private weak var sessionStore: SessionStore?
+    private weak var roomStore: RoomStore?
 
     /// Flag to prevent didSet from persisting during initialization
     private var isInitialized = false
 
     /// The user's response feedback, if they've responded.
-    /// Setting this persists the response to `SessionStore` (iOS only).
+    /// Setting this persists the response to `RoomStore` (iOS only).
     public var response: ResponseType? {
         didSet {
             guard isInitialized else { return }
             #if os(iOS)
-                sessionStore?.setResponse(response, forRequestID: requestID)
+                roomStore?.setResponse(response, forRequestID: requestID)
             #endif
         }
     }
@@ -57,7 +57,7 @@ final public class ResponseState {
         request: AgentResponseRequest,
         pluginID: String,
         requestID: String,
-        sessionStore: SessionStore? = nil
+        roomStore: RoomStore? = nil
     ) {
         self.request = request
         self.pluginID = pluginID
@@ -67,11 +67,11 @@ final public class ResponseState {
         } else {
             self.viewIdentity = requestID
         }
-        self.sessionStore = sessionStore
+        self.roomStore = roomStore
         // Restore any existing response from the store.
         // isInitialized is false, so didSet won't trigger @Observable mutations.
         #if os(iOS)
-            self.response = sessionStore?.response(forRequestID: requestID)
+            self.response = roomStore?.response(forRequestID: requestID)
         #endif
         self.isInitialized = true
     }

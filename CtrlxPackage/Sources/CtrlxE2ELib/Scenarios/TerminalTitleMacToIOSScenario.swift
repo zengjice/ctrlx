@@ -104,7 +104,7 @@ public enum TerminalTitleMacToIOSScenario {
         TestStep.macScreenshot(label: "host-inactive-pane-title")
 
         // Navigate back to the iOS session list
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.wait(seconds: 2)
 
         // Select the second pane on iOS

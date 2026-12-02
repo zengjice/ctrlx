@@ -257,7 +257,7 @@
 
         @Test("Chromium tabs cannot be persisted/restored as ordinary WebKit tabs")
         func persistence() throws {
-            let tabs = SessionFileTabsState()
+            let tabs = RoomFileTabsState()
             let url = try #require(URL(string: "https://example.com"))
             let manual = BrowserTab(url: url)
             var agent = BrowserTab(url: url)

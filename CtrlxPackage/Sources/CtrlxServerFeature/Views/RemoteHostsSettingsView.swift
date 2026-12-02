@@ -41,7 +41,7 @@ public struct RemoteHostsSettingsView: View {
             } header: {
                 Text("Paired Hosts")
             } footer: {
-                Text("Connect to other Hosts to view their Agent and terminal sessions.")
+                Text("Connect to other Hosts to view their rooms.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -210,7 +210,7 @@ public struct RemoteHostsSettingsView: View {
         }
 
         // Clear cached session data for this host
-        coordinator.remoteSessionStore?.clearSessions(for: host.id)
+        coordinator.remoteRoomStore?.clearRooms(for: host.id)
 
         // Remove from settings
         settings.removeHostPairing(id: host.id)

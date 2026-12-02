@@ -212,11 +212,11 @@ Agent 特有的身份与额度读取放在插件能力中，公共 UI 使用统�
 | [UsageOverview](../CtrlxPackage/Sources/CtrlxNetworking/Models/UsageOverview.swift) | 已有今日总量、最近日趋势和项目汇总；目前缺少完整的数据新鲜度、时区及费用覆盖信息 |
 | [SessionTelemetry](../CtrlxPackage/Sources/CtrlxNetworking/Models/SessionTelemetry.swift) | 定义现有 tokens、缓存和费用口径 |
 | [UsageOverviewViews](../CtrlxPackage/Sources/CtrlxCommon/UI/UsageOverviewViews.swift) | 已有共享格式化和折叠用量展示，可复用适合 Dashboard 的部分 |
-| [ViewerConnectionManager](../CtrlxPackage/Sources/CtrlxCommon/Services/ViewerConnectionManager.swift)、[SessionStore](../CtrlxPackage/Sources/CtrlxCommon/Services/SessionStore.swift) | 已支持多 Host 连接及按 Host 保存用量 |
+| [ViewerConnectionManager](../CtrlxPackage/Sources/CtrlxCommon/Services/ViewerConnectionManager.swift)、[RoomStore](../CtrlxPackage/Sources/CtrlxCommon/Services/RoomStore.swift) | 已支持多 Host 连接及按 Host 保存用量 |
 | [WorkspaceIdentity](../CtrlxPackage/Sources/CtrlxNetworking/Models/WorkspaceIdentity.swift) | 提供 Host 状态实例身份，需确认用于 Dashboard 去重的边界 |
 | [SimulatorResourceClient](../CtrlxPackage/Sources/CtrlxServerFeature/Services/SimulatorResourceClient.swift) | 已读取部分内存、压力、Swap 和磁盘数据；需要提取适合通用 Host 的能力，不能把可回收内存直接当成完整已用内存指标 |
 | [PluginCore](../CtrlxPackage/Sources/CtrlxPluginProtocol/PluginCore.swift) | Agent 插件边界；目前没有 Dashboard 所需的共享账号与额度能力 |
-| [iOS SessionListView](../CtrlxPackage/Sources/CtrlxFeature/Views/SessionListView.swift) | 顶部在线状态当前为展示组件，可作为 Dashboard 入口 |
+| [iOS RoomListView](../CtrlxPackage/Sources/CtrlxFeature/Views/RoomListView.swift) | 顶部在线状态当前为展示组件，可作为 Dashboard 入口 |
 
 当前用量链路说明见 [Services 的 telemetry 章节](services-reference.md#retrospective-telemetry-consumers-issue-598)。
 

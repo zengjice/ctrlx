@@ -12,7 +12,7 @@
         public var description: String?
         /// Sidebar color persisted via the `@ctrlx-color` user option.
         /// Applied at session scope, mirroring `description`.
-        public var color: SessionColor?
+        public var color: RoomColor?
         public var startDirectory: String?
         public var environment: [String: String]
         public var shellCommandBefore: [String]
@@ -32,7 +32,7 @@
         public init(
             sessionName: String,
             description: String? = nil,
-            color: SessionColor? = nil,
+            color: RoomColor? = nil,
             startDirectory: String? = nil,
             environment: [String: String] = [:],
             shellCommandBefore: [String] = [],

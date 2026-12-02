@@ -2,15 +2,15 @@ import AppKit
 import Testing
 @testable import CtrlxServerFeature
 
-struct SessionSwitcherTests {
+struct RoomSwitcherTests {
     @Test("Search matches display titles and hosts without merging same-named sessions")
     func search() {
-        let local = SessionSwitcherItem(id: .local(sessionName: "work"), name: "work", title: "Local project", host: "This Mac")
-        let remote = SessionSwitcherItem(id: .remote(hostID: "office", sessionName: "work"), name: "work", title: "服务器开发", host: "Office")
-        #expect(SessionSwitcherItem.matching([local, remote], query: " work ").map(\.id) == [local.id, remote.id])
-        #expect(SessionSwitcherItem.matching([local, remote], query: "OFFICE 开发").map(\.id) == [remote.id])
-        #expect(SessionSwitcherItem.matching([local, remote], query: "missing").isEmpty)
-        #expect(SessionSwitcherItem.matching([remote, local], query: "  ") == [remote, local])
+        let local = RoomSwitcherItem(id: .local(sessionName: "work"), name: "work", title: "Local project", host: "This Mac")
+        let remote = RoomSwitcherItem(id: .remote(hostID: "office", sessionName: "work"), name: "work", title: "服务器开发", host: "Office")
+        #expect(RoomSwitcherItem.matching([local, remote], query: " work ").map(\.id) == [local.id, remote.id])
+        #expect(RoomSwitcherItem.matching([local, remote], query: "OFFICE 开发").map(\.id) == [remote.id])
+        #expect(RoomSwitcherItem.matching([local, remote], query: "missing").isEmpty)
+        #expect(RoomSwitcherItem.matching([remote, local], query: "  ") == [remote, local])
     }
 }
 
@@ -23,7 +23,7 @@ struct WorkbenchSplitFocusTests {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let view = WorkbenchSplitFocusView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
-        let tabs = SessionFileTabsState()
+        let tabs = RoomFileTabsState()
         tabs.rightSide = [.window("@2")]
         tabs.splitRatio = 0.85
         view.tabs = tabs

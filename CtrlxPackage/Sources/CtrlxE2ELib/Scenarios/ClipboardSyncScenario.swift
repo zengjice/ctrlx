@@ -71,7 +71,7 @@ public enum ClipboardSyncScenario {
         TestStep.log("Phase 2: Clipboard NOT synced when iOS navigates away from pane")
 
         // Navigate back to Sessions list (stops terminal streaming)
-        TestStep.iosTap(.labelContains("Sessions"))
+        TestStep.iosTap(.labelContains("Rooms"))
         TestStep.wait(seconds: 2)
 
         // Clear the iOS clipboard to a known value so we can detect no change

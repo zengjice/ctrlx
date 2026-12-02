@@ -63,7 +63,7 @@ public struct SessionStateMessage: Codable, Sendable {
     /// deliberately narrower than the workbench: auxiliary tab catalogs are
     /// shared separately; placement, selection and scroll stay client-local.
     public let sharedTerminalLayouts: [String: SharedTerminalLayout]?
-    public let sessionTabLayouts: [UUID: SessionTabLayout]?
+    public let sessionTabLayouts: [UUID: RoomTabLayout]?
     /// nil on older Hosts; published once per repository, rather than per pane.
     public let worktreeRepositories: [RepositoryWorktreeStatus]?
     /// Absent on older hosts: viewers retain manual entry and send no lookup.
@@ -267,7 +267,7 @@ public struct SessionStateMessage: Codable, Sendable {
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         independentResources: IndependentResourceCatalog? = nil,
         supportsResourceAuthorization: Bool? = nil,
-        sessionTabLayouts: [UUID: SessionTabLayout]? = nil
+        sessionTabLayouts: [UUID: RoomTabLayout]? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -498,7 +498,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
 
     /// User-assigned color for this session, shown as a dot in the sidebar.
     /// Persisted via the tmux `@ctrlx-color` user option.
-    public var customColor: SessionColor?
+    public var customColor: RoomColor?
 
     // MARK: - Custom Emoji
 
@@ -551,7 +551,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// set-state` command or the sidebar's "Set State" context menu (issue #695).
     /// Overrides the indicator shown in the sidebar until cleared, either
     /// explicitly or by a hook event that updates the underlying session.
-    public var cliSessionState: CLISessionState?
+    public var cliSessionState: CLIRoomState?
 
     // MARK: - Editor Session
 
@@ -615,16 +615,16 @@ public struct PaneState: Codable, Sendable, Identifiable {
     }
 
     /// The state bucket currently shown for this pane: the manual "Set State"
-    /// override wins, else the agent-derived state — matching `SessionStatusBadge`
-    /// and `TmuxSession.displayedState`. `nil` when the pane shows the plain
+    /// override wins, else the agent-derived state — matching `RoomStatusBadge`
+    /// and `RemoteRoom.displayedState`. `nil` when the pane shows the plain
     /// terminal glyph (no override, no agent session). The menu bar dropdown and
     /// its badge count treat `== .waiting` as the needs-attention/pending bucket,
     /// so a manual override is honored there too (issue #702).
-    public var displayedState: CLISessionState? {
+    public var displayedState: CLIRoomState? {
         if cliSessionState == nil, agentSession?.hasPendingQuestions == true {
             return .waiting
         }
-        return CLISessionState.displayed(override: cliSessionState, agentState: agentSession?.state)
+        return CLIRoomState.displayed(override: cliSessionState, agentState: agentSession?.state)
     }
 
     public init(
@@ -643,7 +643,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         windowName: String = "",
         isWindowActive: Bool = false,
         customDescription: String? = nil,
-        customColor: SessionColor? = nil,
+        customColor: RoomColor? = nil,
         customEmoji: String? = nil,
         terminalTitle: String? = nil,
         gitBranch: String? = nil,
@@ -652,7 +652,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         lastAgentActivityAt: Date? = nil,
         codexQuestionID: String? = nil,
         yoloMode: Bool = false,
-        cliSessionState: CLISessionState? = nil,
+        cliSessionState: CLIRoomState? = nil,
         editorSession: EditorSessionInfo? = nil,
         progress: TerminalProgressState? = nil,
         claudeSessionID: String? = nil,

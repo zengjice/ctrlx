@@ -38,15 +38,15 @@ final class OrbieSessionPlacement {
         let marked = try result.stdoutString.split(separator: "\n").compactMap { line -> UUID? in
             let fields = line.split(separator: "\u{1f}", omittingEmptySubsequences: false)
             guard fields.count == 2, fields[1] == Substring(hostID.uuidString) else { return nil }
-            guard let id = UUID(uuidString: String(fields[0])) else { throw AgentWorkflowError("The Orbie session has no verified persistent identity.") }
+            guard let id = UUID(uuidString: String(fields[0])) else { throw AgentWorkflowError("The Orbie room has no verified persistent identity.") }
             return id
         }
-        guard marked.count <= 1 else { throw AgentWorkflowError("Multiple sessions are marked as Orbie. Resolve their ownership before continuing.") }
+        guard marked.count <= 1 else { throw AgentWorkflowError("Multiple rooms are marked as Orbie. Resolve their ownership before continuing.") }
         guard let sessionID = marked.first ?? anchor?.sessionID else { return nil }
         let candidates = panes.filter { $0.workspaceIdentity?.sessionID == sessionID }
         guard let pane = candidates.first(where: { $0.workspaceIdentity?.paneID == anchor?.paneID }) ?? candidates.first else {
             if !marked.isEmpty {
-                throw AgentWorkflowError("The Orbie session could not be inspected. Refresh and try again.")
+                throw AgentWorkflowError("The Orbie room could not be inspected. Refresh and try again.")
             }
             return nil
         }
@@ -63,11 +63,11 @@ final class OrbieSessionPlacement {
     }
 
     private func captureRoute(_ pane: PaneInfo) async throws -> (info: PaneInfo, identity: WorkspacePaneIdentity) {
-        guard let session = pane.tmuxSessionID, let window = pane.tmuxWindowId else { throw AgentWorkflowError("The Orbie session route is unavailable.") }
+        guard let session = pane.tmuxSessionID, let window = pane.tmuxWindowId else { throw AgentWorkflowError("The Orbie room route is unavailable.") }
         let target = "\(session):\(window).\(pane.paneId)"
         let current = try await tmux.captureWorkspacePane(target: target, expectedServerID: pane.tmuxServerID)
         guard current.identity.isSamePane(as: pane.workspaceIdentity), current.identity.isSameSession(as: pane.workspaceIdentity) else {
-            throw AgentWorkflowError("The Orbie session moved during inspection. Refresh and try again.")
+            throw AgentWorkflowError("The Orbie room moved during inspection. Refresh and try again.")
         }
         return current
     }
@@ -170,7 +170,7 @@ final class OrbieSessionPlacement {
             let session, let pane = panes.first(where: {
                 $0.paneId == creation.paneID && $0.tmuxServerID == creation.scope.serverID && $0.workspaceIdentity?.isSameSession(as: session.identity) == true
             }) else {
-            throw AgentWorkflowError("The created Agent is outside the Orbie session. Check its existing tab before retrying.")
+            throw AgentWorkflowError("The created Agent is outside the Orbie room. Check its existing tab before retrying.")
         }
         let current = try await captureRoute(pane)
         _ = try await tmux.runWorkspaceCommand([
@@ -217,7 +217,7 @@ enum OrbieSessionOwnership {
 
     static func validate(output: String) throws {
         guard !output.split(separator: "\n").contains(Substring(rejection)) else {
-            throw WorkspaceRecoveryError("Another live session already belongs to Orbie on this Host. Current terminals were kept; resolve the session ownership before retrying.")
+            throw WorkspaceRecoveryError("Another live room already belongs to Orbie on this Host. Current terminals were kept; resolve the room ownership before retrying.")
         }
     }
 }
@@ -230,7 +230,7 @@ extension TmuxService {
         let panes = result.stdoutString.split(separator: "\n").compactMap { PaneInfo(fromTmuxOutput: String($0)) }
         let matches = panes.filter { source.isSamePane(as: $0.workspaceIdentity) }
         guard matches.count == 1, let pane = matches.first, let current = pane.workspaceIdentity else {
-            throw AgentWorkflowError("The role terminal is missing or linked to multiple sessions. Resolve its location before moving it.")
+            throw AgentWorkflowError("The role terminal is missing or linked to multiple rooms. Resolve its location before moving it.")
         }
         if current.isSameSession(as: destination.identity) {
             try await validate()
@@ -255,7 +255,7 @@ extension TmuxService {
         _ = try await runWorkspaceCommand([guardedDestination], target: pane.paneId, identity: current)
         let moved = try await captureWorkspacePane(target: pane.paneId, expectedServerID: current.serverID)
         guard source.isSamePane(as: moved.identity), moved.identity.isSameSession(as: destination.identity) else {
-            throw AgentWorkflowError("The Agent moved, but its Orbie session could not be confirmed. Refresh its existing tab.")
+            throw AgentWorkflowError("The Agent moved, but its Orbie room could not be confirmed. Refresh its existing tab.")
         }
         return moved.identity
     }

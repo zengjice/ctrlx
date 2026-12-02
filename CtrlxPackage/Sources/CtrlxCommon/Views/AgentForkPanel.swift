@@ -12,12 +12,12 @@ public struct AgentForkConfiguration: Identifiable {
     public let id = UUID()
     let sources: [AgentForkSource]
     let destination: AgentForkDestination
-    let directorySource: SessionDirectorySource?
+    let directorySource: RoomDirectorySource?
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
     public init(
-        sources: [AgentForkSource], destination: AgentForkDestination, directorySource: SessionDirectorySource? = nil,
+        sources: [AgentForkSource], destination: AgentForkDestination, directorySource: RoomDirectorySource? = nil,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
@@ -66,7 +66,7 @@ public struct AgentForkConfiguration: Identifiable {
             guard directorySource != nil else {
                 throw AgentForkError("Forking into another directory is unavailable on this Host.")
             }
-            guard let directory, SessionDirectoryPath.isValid(directory) else {
+            guard let directory, RoomDirectoryPath.isValid(directory) else {
                 throw AgentForkError("Choose or enter an absolute Host directory or ~/… without control characters.")
             }
             targetDirectory = directory == source.workingDirectory ? nil : directory
@@ -293,13 +293,13 @@ public struct AgentForkPanel: View {
                                 .disabled(isLaunching || isCreatingDirectory)
                                 .accessibilityLabel("Fork directory on Host")
                                 .accessibilityIdentifier("agentFork.directory")
-                            if !directory.isEmpty, !SessionDirectoryPath.isValid(directory) {
+                            if !directory.isEmpty, !RoomDirectoryPath.isValid(directory) {
                                 Text("Enter an absolute Host directory or ~/… without control characters.")
                                     .font(.caption).foregroundStyle(.red)
                             }
                             DisclosureGroup("Choose Directory…", isExpanded: $showsDirectoryBrowser) {
                                 if showsDirectoryBrowser {
-                                    SessionDirectoryBrowser(
+                                    RoomDirectoryBrowser(
                                         path: Binding(get: { directory.isEmpty ? source.workingDirectory : directory }, set: { directory = $0 }),
                                         source: directorySource, isCreatingDirectory: $isCreatingDirectory
                                     )

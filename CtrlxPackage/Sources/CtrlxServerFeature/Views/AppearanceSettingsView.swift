@@ -52,8 +52,8 @@ struct AppearanceSettingsView: View {
 
                 TerminalAppearancePreview(fontName: settings.fontName, fontSize: settings.fontSize, theme: settings.theme)
 
-                Toggle("Highlight selected session in sidebar", isOn: $settings.highlightSelectedSidebarSession)
-                    .help("Use a subtle theme-matched background behind the selected local or remote session")
+                Toggle("Highlight selected room in sidebar", isOn: $settings.highlightSelectedSidebarSession)
+                    .help("Use a subtle theme-matched background behind the selected local or remote room")
             }
             .settingsAnchor(.terminalAppearance)
         }

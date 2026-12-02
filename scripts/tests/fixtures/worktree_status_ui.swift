@@ -57,7 +57,7 @@ struct WorktreeFixture: View {
             WorktreeStatusButton(repositories: state.repositories)
             Button("Select session") {}
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .modifier(SessionWorktreeStatusModifier(repositories: state.repositories, paths: ["/repo/feature"]))
+                .modifier(RoomWorktreeStatusModifier(repositories: state.repositories, paths: ["/repo/feature"]))
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

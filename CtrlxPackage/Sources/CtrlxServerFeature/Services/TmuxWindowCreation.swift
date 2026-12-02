@@ -5,11 +5,11 @@ import Foundation
 /// One Host-side entry point for local UI and Viewer requests. Plugin commands
 /// and environment never come from the Viewer. Validate before creating a pane.
 enum TmuxWindowCreation {
-    static func prepare(_ request: CreateTmuxWindow, core: (any PluginCore)?) async throws -> SessionLaunchPreparation {
+    static func prepare(_ request: CreateTmuxWindow, core: (any PluginCore)?) async throws -> RoomLaunchPreparation {
         guard let pluginID = request.pluginID else {
-            return SessionLaunchPreparation(workingDirectory: request.workingDirectory, launch: nil)
+            return RoomLaunchPreparation(workingDirectory: request.workingDirectory, launch: nil)
         }
-        return try await SessionLaunchPreparation.prepare(
+        return try await RoomLaunchPreparation.prepare(
             path: request.workingDirectory,
             pluginID: pluginID,
             requireAgentLaunch: true,

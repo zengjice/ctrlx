@@ -290,7 +290,7 @@ struct WorkspaceViewerRecoveryTests {
         let recovery = WorkspaceViewerRecovery(), windows = DetachedTerminalWindows()
         recovery.restore([scene], windows: windows)
         let store = windows.mainTabs
-        store.userDidSelectSession()
+        store.userDidSelectRoom()
         let choice = WorkbenchTabStore.Selection(hostID: hostID, sessionName: "other", windowID: "@80")
         store.recoverySelection = choice
         recovery.update(state(server: "200:2", offset: 20), windows: windows)

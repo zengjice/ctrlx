@@ -18,7 +18,7 @@ public struct FileBrowserSource {
     public let uploadUnavailableReason: String?
     public let markdownEditingUnavailableReason: String?
     public let creationUnavailableReason: String?
-    public let createDirectory: (@MainActor (CreateSessionDirectory) async throws -> String)?
+    public let createDirectory: (@MainActor (CreateRoomDirectory) async throws -> String)?
     /// Only local Host sources provide this. Remote paths must never become Viewer file URLs.
     public let localFileURL: (@MainActor (FileBrowserEntry) async throws -> URL)?
     /// In-process Host preview read; remote sources keep the bounded wire chunks.
@@ -34,7 +34,7 @@ public struct FileBrowserSource {
         markdownEditingUnavailableReason: String? = nil,
         creationUnavailableReason: String? = nil,
         connectionID: UUID? = nil,
-        createDirectory: (@MainActor (CreateSessionDirectory) async throws -> String)? = nil,
+        createDirectory: (@MainActor (CreateRoomDirectory) async throws -> String)? = nil,
         localFileURL: (@MainActor (FileBrowserEntry) async throws -> URL)? = nil,
         localPreview: (@MainActor (FileBrowserEntry) async throws -> Data)? = nil,
         request: @escaping @MainActor (FileBrowserOperation) async throws -> FileBrowserResponse
