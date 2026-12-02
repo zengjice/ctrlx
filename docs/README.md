@@ -156,6 +156,11 @@ run, and the installed production app was not replaced.
 
 ## Active validation plans
 
+[Mac / iOS App Store implementation plan](app-store-implementation-plan.md)
+defines the pending privacy, Mac sandbox and distribution work, product decisions,
+validation evidence and submission gates. It is based on the 2026-12-02 source
+audit; store readiness and a Mac Store feature scope have not been established.
+
 [Android automation research and validation](android-artemis-validation-plan.md)
 consolidates the October 14–17 AVD / ARTEMIS, camera, network, Google Play and
 Podman/redroid experiments, with an October 18 summary. Start with its
