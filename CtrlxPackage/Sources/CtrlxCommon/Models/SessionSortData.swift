@@ -148,11 +148,12 @@ public struct SessionSortData {
                 homeDirectory: homeDirectory
             )
         }
-        return RemoteSessionOrder.applying(
+        let ordered = RemoteSessionOrder.applying(
             preferredSessionNames,
             to: hostOrder,
             sessionName: \.sessionName
         )
+        return ordered.filter { !$0.isOrbie } + ordered.filter(\.isOrbie)
     }
 }
 

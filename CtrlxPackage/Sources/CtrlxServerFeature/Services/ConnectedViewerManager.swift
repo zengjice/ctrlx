@@ -261,7 +261,8 @@ final public class ConnectedViewerManager {
     public func sendAgentSessionStatusToAll(
         sessionId: String,
         pluginId: String,
-        state: AgentState
+        state: AgentState,
+        completionTurn: PluginWorkflowTurn? = nil
     ) async {
         await withTaskGroup(of: Void.self) { group in
             for connection in connections.values where connection.state.isConnected {
@@ -269,7 +270,8 @@ final public class ConnectedViewerManager {
                     await connection.sendAgentSessionStatus(
                         sessionId: sessionId,
                         pluginId: pluginId,
-                        state: state
+                        state: state,
+                        completionTurn: completionTurn
                     )
                 }
             }

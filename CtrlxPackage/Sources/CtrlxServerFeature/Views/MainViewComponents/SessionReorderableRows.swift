@@ -9,13 +9,16 @@ struct SessionReorderableRows<Session: Identifiable, Row: View>: View {
     let onMove: (String, SessionDropTarget) -> Void
     let rowBackground: (Session) -> Color?
     var onDetach: ((Session, CGPoint?) -> Void)? = nil
+    var canReorder: (Session) -> Bool = { _ in true }
     @ViewBuilder let row: (Session) -> Row
 
     @State private var rowFrames: [String: CGRect] = [:]
     @State private var dragSource: String?
     @State private var dropTarget: SessionDropTarget?
 
-    private var sessionNames: [String] { sessions.map { $0[keyPath: sessionName] } }
+    private var sessionNames: [String] {
+        sessions.filter(canReorder).map { $0[keyPath: sessionName] }
+    }
 
     var body: some View {
         ForEach(sessions) { session in
@@ -32,7 +35,9 @@ struct SessionReorderableRows<Session: Identifiable, Row: View>: View {
                             }
                         }
                     }
-                dragHandle(for: name)
+                if canReorder(session) {
+                    dragHandle(for: name)
+                }
             }
             .background(rowBackground(session) ?? .clear, in: .rect(cornerRadius: 5))
             .background(SidebarSelectionBackground().accessibilityHidden(true))
@@ -48,11 +53,15 @@ struct SessionReorderableRows<Session: Identifiable, Row: View>: View {
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
-                if rowFrames[name] != frame { rowFrames[name] = frame }
+                if rowFrames[name] != frame {
+                    rowFrames[name] = frame
+                }
             }
             .onDisappear {
                 rowFrames.removeValue(forKey: name)
-                if dragSource == name { clearDrag() }
+                if dragSource == name {
+                    clearDrag()
+                }
             }
             .tag(selection(session))
         }
@@ -62,9 +71,13 @@ struct SessionReorderableRows<Session: Identifiable, Row: View>: View {
         SessionReorderHandle(
             isDragging: dragSource == name,
             onChanged: { location in
-                if dragSource != name { dragSource = name }
+                if dragSource != name {
+                    dragSource = name
+                }
                 let target = target(for: name, at: location)
-                if dropTarget != target { dropTarget = target }
+                if dropTarget != target {
+                    dropTarget = target
+                }
             },
             onEnded: { location in
                 defer { clearDrag() }

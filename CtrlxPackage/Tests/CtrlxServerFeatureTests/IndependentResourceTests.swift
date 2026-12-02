@@ -6,6 +6,31 @@ import Testing
 
 @MainActor @Suite("Independent resource sessions")
 struct IndependentResourceTests {
+    @Test("Orbie resource-only sessions keep ownership after their last terminal closes")
+    func resourceOnlyOrbieOwnership() throws {
+        let store = HostResourceSessionStore(), id = UUID(), owner = UUID()
+        let pane = PaneInfo(
+            paneId: "%1",
+            target: "TeamRoom:0.0",
+            sessionName: "TeamRoom",
+            windowIndex: 0,
+            paneIndex: 0,
+            command: "zsh",
+            currentPath: "/tmp",
+            width: 80,
+            height: 24,
+            isActive: true,
+            workspaceIdentity: .init(serverID: "1:1", sessionID: id, windowID: UUID(), paneID: UUID()),
+            orbieHostID: owner
+        )
+        store.update([pane])
+        store.retainResources(in: [id])
+        store.update([])
+        let retained = try store.resolve(id)
+        #expect(retained.orbieHostID == owner)
+        #expect(LocalTmuxSession.groupWindows([], resources: [retained]).first?.isOrbie == true)
+    }
+
     func pane(session: UUID, name: String = "work", directory: String = "/tmp") -> PaneInfo {
         .init(
             paneId: "%1",

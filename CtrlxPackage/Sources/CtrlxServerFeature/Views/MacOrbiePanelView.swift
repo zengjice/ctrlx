@@ -175,7 +175,7 @@ public struct MacOrbiePanelView: View {
                     historyControls
                     if showsConversation {
                         if mountsConversation, !messages.isEmpty {
-                            OrbieConversationView(messages: messages, title: title, orbiterID: selectedID, onStop: { stopMessage = $0 }, onGiveToOrbie: giveToOrbie, onSelectOrbiter: { selectAgent($0) }, originalRequestID: originalRequestID, latestRequestID: latestRequestID)
+                            OrbieConversationView(messages: messages, title: title, orbiterID: selectedID, onStop: { stopMessage = $0 }, onGiveToOrbie: giveToOrbie, onSelectOrbiter: { selectAgent($0) }, originalRequestID: originalRequestID, latestRequestID: latestRequestID, isLatestPage: page.newerPageEndID == nil)
                                 .id(selectedID ?? "orbie")
                                 .accessibilityIdentifier("orbie-panel-conversation")
                                 .frame(maxHeight: .infinity)

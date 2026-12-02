@@ -6,6 +6,51 @@ import Testing
 
 @Suite("iOS Dashboard status")
 struct IOSDashboardStatusTests {
+    @Test("Viewing a chat reply removes its session and global attention entries together")
+    @MainActor
+    func viewedChatClearsAllAttentionSurfaces() {
+        let store = SessionStore()
+        let completion = PluginWorkflowTurn(nativeTurnID: "turn", transcriptPath: "/tmp/conversation.jsonl")
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(),
+            pluginID: "codex",
+            processID: 42,
+            processRuntimeID: "runtime",
+            workspacePane: .init(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1",
+            conversationID: "conversation",
+            displayName: "Orbie",
+            workingDirectory: "/tmp",
+            capabilities: nil,
+            readiness: .ready
+        )
+        let read = PaneState(
+            paneId: "%1",
+            sessionName: "Orbie",
+            agentSession: .init(paneId: "%1", pluginID: "codex", state: .doneWorking(summary: "Finished"), completionTurn: completion),
+            claudeSessionID: "conversation",
+            workspaceIdentity: instance.workspacePane
+        )
+        let other = PaneState(paneId: "%2", sessionName: "Orbie", agentSession: .init(paneId: "%2", state: .doneWorking(summary: "Other Orbiter")))
+        store.handleStateUpdate(.init(pairId: "office", paneStates: ["%1": read, "%2": other]))
+        let hosts = [pairedHost("office")]
+        #expect(IOSPendingAttention.items(hosts: hosts, paneStates: store.paneStates, catalogs: [:]).count == 2)
+        #expect(store.markSessionHandled(paneId: "%1", hostId: "office", completion: .init(expectedInstance: instance, expectedCompletion: completion)))
+        let status = IOSDashboardStatus(
+            pairedHostIDs: ["office"],
+            connectedHostIDs: ["office"],
+            isConnecting: false,
+            paneStates: store.paneStates,
+            dashboardHosts: [],
+            at: now
+        )
+        #expect(status.pendingCount == 1 && status.pendingText == "1")
+        #expect(IOSPendingAttention.items(hosts: hosts, paneStates: store.paneStates, catalogs: [:]).map(\.id.paneId) == ["%2"])
+        store.markSessionHandled(paneId: "%2", hostId: "office")
+        #expect(store.sessions(for: "office").first?.displayedState == .idle)
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: ["office"], refreshedHostIDs: ["office"], store: store) == 0)
+    }
+
     private let now = Date(timeIntervalSince1970: 1_792_232_400)
 
     @Test("Unread completion cannot hide the workflow failure entry", arguments: [false, true])

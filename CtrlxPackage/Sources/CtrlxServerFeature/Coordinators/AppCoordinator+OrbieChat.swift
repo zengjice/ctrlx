@@ -304,7 +304,8 @@ extension AppCoordinator {
                         issue: "This reply exceeds the chat preview limit. Open the Agent tab to read its full reply.",
                         actions: presented.actions.filter { $0.id != "copy" },
                         activityIDs: presented.activityIDs,
-                        source: presented.source
+                        source: presented.source,
+                        completionTurn: presented.completionTurn
                     )
                 }
                 return presented

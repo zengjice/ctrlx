@@ -27,19 +27,23 @@ public struct AgentSession: Codable, Sendable, Equatable {
     public var pendingQuestionIDs: [String]?
     /// Host-verified process incarnation; absent on older Hosts or before detection.
     public var processRuntimeID: String?
+    /// Native completion represented by `doneWorking`; absent on legacy events.
+    public var completionTurn: PluginWorkflowTurn?
 
     public init(
         paneId: String,
         pluginID: String = "claude-code",
         detectedProjectPath: String? = nil,
         state: AgentState = .idle,
-        processRuntimeID: String? = nil
+        processRuntimeID: String? = nil,
+        completionTurn: PluginWorkflowTurn? = nil
     ) {
         self.paneId = paneId
         self.pluginID = pluginID
         self.detectedProjectPath = detectedProjectPath
         self.state = state
         self.processRuntimeID = processRuntimeID
+        self.completionTurn = completionTurn
     }
 
     /// Derived for the many UI/sort read sites that still ask these questions.
@@ -119,6 +123,7 @@ public struct AgentSession: Codable, Sendable, Equatable {
         case state
         case pendingQuestionIDs
         case processRuntimeID
+        case completionTurn
     }
 
     public init(from decoder: Decoder) throws {
@@ -129,5 +134,6 @@ public struct AgentSession: Codable, Sendable, Equatable {
         self.state = try container.decodeIfPresent(AgentState.self, forKey: .state) ?? .idle
         self.pendingQuestionIDs = try container.decodeIfPresent([String].self, forKey: .pendingQuestionIDs)
         self.processRuntimeID = try container.decodeIfPresent(String.self, forKey: .processRuntimeID)
+        self.completionTurn = try container.decodeIfPresent(PluginWorkflowTurn.self, forKey: .completionTurn)
     }
 }

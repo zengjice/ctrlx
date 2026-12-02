@@ -261,6 +261,7 @@ struct RemoteOrbieConversation: View {
                 originalRequestID: originalRequestID,
                 pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot?.instance)
             ).id(conversation)
+                .onRemoteAgentReplyRead(snapshot: snapshot, store: coordinator.remoteSessionStore, connection: manager.connection(for: host.id))
             VStack(alignment: .leading, spacing: 8) {
                 if let attempt = draft.attempt {
                     HStack {

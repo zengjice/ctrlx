@@ -41,6 +41,9 @@ struct OrbieSessionPlacementTests {
             #expect(ordinary.info.sessionName == "Orbie" && ordinary.identity.sessionID != moved.identity.sessionID)
             let destination = try await placement.destination(anchor: nil)
             #expect(destination?.name == "Orbie-renamed")
+            let listed = try await linkedPaneLocations(tmux)
+            #expect(listed.filter { $0.sessionName == "Orbie-renamed" }.allSatisfy { $0.orbieHostID == host })
+            #expect(listed.first { $0.sessionName == "Orbie" }?.orbieHostID == nil)
         }
     }
 

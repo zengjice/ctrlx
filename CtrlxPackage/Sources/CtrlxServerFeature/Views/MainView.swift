@@ -1380,7 +1380,8 @@ public struct MainView: View {
                     sessions: sessions, sessionName: \.sessionName,
                     selection: { .local(sessionName: $0.sessionName) },
                     onMove: moveLocalSession, rowBackground: localSessionBackground,
-                    onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) }
+                    onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
+                    canReorder: { !$0.isOrbie }
                 ) { session in
                     sessionButton(session: session)
                 }
