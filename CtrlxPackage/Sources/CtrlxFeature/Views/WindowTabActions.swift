@@ -18,7 +18,6 @@
         let canCreateIndependentResources: Bool
         let isCreatingWindow: Bool
         let forkUnavailableReason: String?
-        let canForkOtherDirectory: Bool
         var includesWindowManagement = false
         var includesFork = true
         var restartUnavailableReason: String?
@@ -37,7 +36,6 @@
             state.canCreateIndependentResources = canCreateIndependentResources
             state.isCreatingWindow = isCreatingWindow
             state.forkUnavailableReason = forkUnavailableReason
-            state.canForkOtherDirectory = canForkOtherDirectory
             state.includesWindowManagement = includesWindowManagement
             state.includesFork = includesFork
             state.restartUnavailableReason = restartUnavailableReason
@@ -230,13 +228,12 @@
         }
 
         private func forkMenu(_ window: TmuxWindow) -> some View {
-            AgentForkMenu(
+            AgentForkButton(
                 sources: AgentForkConfiguration.orderedSources(panes: window.panes, focusedPaneID: focusedPaneID),
                 unavailableReason: forkUnavailableReason,
-                sourceUnavailableReason: AgentForkSource.unavailableReason(panes: window.panes),
-                allowsOtherDirectory: canForkOtherDirectory
-            ) { destination in
-                choose(.window(stableID: window.stableId, operation: .fork(destination: destination)))
+                sourceUnavailableReason: AgentForkSource.unavailableReason(panes: window.panes)
+            ) {
+                choose(.window(stableID: window.stableId, operation: .fork))
             }
             .disabled(!isConnected || isCreatingWindow)
             .accessibilityIdentifier("window-fork-\(window.stableId)")

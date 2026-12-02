@@ -9,7 +9,8 @@ final class AgentForkService {
     private let source: @MainActor (String) -> AgentForkSource?
     private let core: @MainActor (String) -> (any AgentSessionForking)?
     private let refresh: @MainActor () async -> Void
-    private let inherit: @MainActor (AgentForkSource) async throws -> AgentForkLaunch
+    private let inherit: @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch
+    private let sourceSettings: @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings?
     private let sourceInvocation: @MainActor (AgentForkSource) async throws -> AgentResumeInvocation
     private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     private var operations: [UUID: (request: ForkAgentSession, source: AgentForkSource, task: Task<String, Error>)] = [:]
@@ -19,7 +20,8 @@ final class AgentForkService {
         source: @escaping @MainActor (String) -> AgentForkSource?,
         core: @escaping @MainActor (String) -> (any AgentSessionForking)?,
         refresh: @escaping @MainActor () async -> Void,
-        inherit: @escaping @MainActor (AgentForkSource) async throws -> AgentForkLaunch = { _ in throw AgentForkError("Source configuration is unavailable.") },
+        inherit: @escaping @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch = { _, _ in throw AgentForkError("Source configuration is unavailable.") },
+        sourceSettings: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings? = { _ in nil },
         sourceInvocation: @escaping @MainActor (AgentForkSource) async throws -> AgentResumeInvocation = { _ in throw AgentForkError("The source Agent process configuration is unavailable.") },
         launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     ) {
@@ -27,6 +29,7 @@ final class AgentForkService {
         self.core = core
         self.refresh = refresh
         self.inherit = inherit
+        self.sourceSettings = sourceSettings
         self.sourceInvocation = sourceInvocation
         self.launch = launch
     }
@@ -35,7 +38,10 @@ final class AgentForkService {
         await refresh()
         let captured = try validatedSource(expected, identity: expectedWorkspacePane)
         let agent = try validate(captured)
-        _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
+        let settings = try await sourceSettings(captured)
+        if settings == nil {
+            _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
+        }
         let providers: [AgentProviderOption]
         if let selecting = agent as? any AgentProviderSelecting {
             providers = await selecting.providerOptions()
@@ -60,7 +66,8 @@ final class AgentForkService {
             source: expected,
             worktree: plan,
             worktreeUnavailableReason: unavailableReason,
-            providers: providers
+            providers: providers,
+            sourceSettings: settings
         )
     }
 
@@ -97,9 +104,7 @@ final class AgentForkService {
             sourceDirectory = resolved
             directory = resolved
         }
-        let command = try await request.inheritsSourceConfiguration == true ? inherit(source) : forkCommand(
-            agent, source: source, projectPath: directory, targetProviderID: request.targetProviderID
-        )
+        let command = try await forkCommand(agent, source: source, projectPath: directory, request: request)
         _ = try validate(source)
         if let worktree = request.worktree {
             @Dependency(AgentForkWorktreeClient.self) var worktrees
@@ -114,7 +119,7 @@ final class AgentForkService {
                 agent,
                 source: source,
                 projectPath: directory,
-                targetProviderID: request.targetProviderID
+                request: request
             )
             _ = try validate(source)
             let windowName = request.windowName ?? request.worktree?.name ?? (forkCommand.command.command as NSString).lastPathComponent.appending(" fork")
@@ -128,6 +133,15 @@ final class AgentForkService {
         _ = try validatedSource(expected)
         guard let agent = core(expected.pluginID) else { throw AgentForkError("This Agent is unavailable or does not support native Fork.") }
         return agent
+    }
+
+    private func forkCommand(
+        _ agent: any AgentSessionForking, source: AgentForkSource, projectPath: String, request: ForkAgentSession
+    ) async throws -> AgentForkLaunch {
+        if request.inheritsSourceConfiguration == true {
+            return try await inherit(source, projectPath)
+        }
+        return try await forkCommand(agent, source: source, projectPath: projectPath, targetProviderID: request.targetProviderID)
     }
 
     private func forkCommand(

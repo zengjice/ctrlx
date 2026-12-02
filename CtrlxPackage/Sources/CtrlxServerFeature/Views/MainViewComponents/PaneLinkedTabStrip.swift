@@ -310,6 +310,7 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
 
     var body: some View {
         let marker = insertion
+        let entries = entries
         ForEach(entries) { entry in
             Group {
                 switch entry {
@@ -329,6 +330,11 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         .onChange(of: selection) { expandedGroup = nil }
         accessory()
         trailingDropZone
+            .onChange(of: RoomTabEntry.groupSelection(selection, in: entries), initial: true) { _, selected in
+                if let selected {
+                    tabs?.lastSelectedGroupTabs[rightSide, default: [:]][selected.group] = selected.tab
+                }
+            }
     }
 
     private var trailingDropZone: some View {
@@ -392,17 +398,19 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
     }
 
     private func groupButton(_ id: RoomTabGroup, first: TabDragPayload, members: [TabDragPayload]) -> some View {
-        let name: String
+        let fallbackName: String
         let color: Color
         switch id {
         case let .pane(paneID):
             let pane = panes.first { $0.paneId == paneID }
-            name = groupTitle(pane: pane)
+            fallbackName = groupTitle(pane: pane)
             color = PaneTabGroupStyle.color(for: pane?.workspaceIdentity?.paneID.uuidString ?? paneID)
         case let .manual(uuid):
-            name = title(first)
+            fallbackName = title(first)
             color = PaneTabGroupStyle.color(for: uuid.uuidString)
         }
+        let member = RoomTabEntry.titleMember(in: members, selected: selection, lastSelected: tabs?.lastSelectedGroupTabs[rightSide]?[id])
+        let name = member.map(title) ?? fallbackName
         let isSelected = selection.map(members.contains) ?? false
         let countLabel = members.count == 1 ? "1 tab" : "\(members.count.formatted()) tabs"
         let windowIDs = Set(members.compactMap(\.windowId))

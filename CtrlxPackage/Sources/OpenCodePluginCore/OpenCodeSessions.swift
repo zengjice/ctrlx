@@ -13,8 +13,8 @@ extension OpenCodePluginCore: AgentSourceSessionForking, AgentSessionResuming {
         return values
     }
 
-    static func capture(_ arguments: [String]) throws -> [String] {
-        try AgentResumeArguments.capture(arguments, values: ["--model", "--agent", "--replay-limit"], flags: ["--auto", "--mini", "--pure", "--no-replay"], ignoredValues: ["--session", "--prompt"], ignoredFlags: ["--continue", "--fork"], aliases: ["-m": "--model", "-s": "--session", "-c": "--continue"])
+    static func capture(_ arguments: [String], model: String? = nil) throws -> [String] {
+        try AgentResumeArguments.capture(arguments, values: ["--model", "--agent", "--replay-limit"], flags: ["--auto", "--mini", "--pure", "--no-replay"], ignoredValues: ["--session", "--prompt"], ignoredFlags: ["--continue", "--fork"], aliases: ["-m": "--model", "-s": "--session", "-c": "--continue"], valueOverrides: model.map { [("--model", $0)] } ?? [])
     }
 
     private func verifySession(_ id: String, executable: String, environment: [String: String]) async throws -> String {
@@ -62,7 +62,7 @@ extension OpenCodePluginCore: AgentSourceSessionForking, AgentSessionResuming {
         guard URL(fileURLWithPath: sourceDirectory).standardizedFileURL == URL(fileURLWithPath: projectPath).standardizedFileURL else {
             throw AgentResumeConfigurationError("OpenCode 1.18 Fork keeps the source conversation directory. Use current-directory Fork; other-directory and worktree Fork are not supported by this CLI.")
         }
-        let options = try inherit ? Self.capture(source?.arguments ?? []) : []
+        let options = try inherit ? Self.capture(source?.arguments ?? [], model: source?.forkModelSelection?.model) : []
         return .init(command: .init(command: executable, args: options + ["--session", sessionID, "--fork"], env: environment))
     }
 

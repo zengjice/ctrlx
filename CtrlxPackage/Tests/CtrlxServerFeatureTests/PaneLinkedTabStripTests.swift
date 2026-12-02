@@ -6,6 +6,24 @@ import Testing
 
 @MainActor
 struct PaneLinkedTabStripTests {
+    @Test("Group title follows a member and keeps that member when selection moves outside the group")
+    func groupTitleFollowsSelection() throws {
+        let tabs = RoomFileTabsState()
+        let group = UUID()
+        let first = TabDragPayload.window("@1")
+        let second = TabDragPayload.window("@2")
+        let outside = TabDragPayload.window("@3")
+        tabs.manualTabGroups = [first: group, second: group]
+        let members = [first, second]
+        let entries = tabs.tabStripEntries(members + [outside])
+        let selection = try #require(RoomTabEntry.groupSelection(second, in: entries))
+        #expect(selection.group == .manual(group))
+        #expect(RoomTabEntry.groupSelection(outside, in: entries) == nil)
+        #expect(RoomTabEntry.titleMember(in: members, selected: second, lastSelected: first) == second)
+        #expect(RoomTabEntry.titleMember(in: members, selected: outside, lastSelected: selection.tab) == second)
+        #expect(RoomTabEntry.titleMember(in: [first], selected: outside, lastSelected: selection.tab) == nil)
+    }
+
     @Test("Dissolving two members does not confuse equal retained slots with an unchanged source group")
     func dissolvedGroupsWithEqualIndex() {
         let tabs = RoomFileTabsState(), b = TabDragPayload.window("@1"), group = UUID()

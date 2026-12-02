@@ -303,6 +303,14 @@
             return fileWorkspace.selectedID.map(PaneLinkedTabID.file)
         }
 
+        private var selectedRoomTab: RoomTabID? {
+            selectedLinkedTab?.roomTabID ?? window?.roomTabID
+        }
+
+        private var selectedGroupTab: RoomTabGroupSelection<RoomTabID>? {
+            linkedTabs.groupSelection(selectedRoomTab, layout: sharedTabLayout, topLevelOrder: fileWorkspace.topLevelTabOrder)
+        }
+
         private var selectedLinkedTabShortcuts: (window: TmuxWindow?, scope: WindowShortcutScope)? {
             guard let selectedLinkedTab else { return nil }
             let source = linkedTabs.returnTarget(for: selectedLinkedTab, openedFrom: nil)
@@ -819,6 +827,11 @@
                 }
                 .onChange(of: fileWorkspace.recoverySnapshots) { _, _ in saveFileWorkspace() }
                 .onChange(of: fileWorkspace.selectedID) { _, _ in saveFileWorkspace() }
+                .onChange(of: selectedGroupTab, initial: true) { _, selection in
+                    if let selection {
+                        fileWorkspace.lastSelectedGroupTabs[selection.group] = selection.tab
+                    }
+                }
                 .onChange(of: relayClient.simulatorTabs) { _, _ in
                     let shouldFit = simulatorSelection.syncTabs(Set(roomSimulators.map(\.id)))
                     if shouldFit, terminalIsVisible, relayClient.isHostConnected, scenePhase == .active {
@@ -850,6 +863,8 @@
                         selectedFileID: fileWorkspace.selectedID,
                         selectedBrowserID: browserSelection.selectedID,
                         selectedSimulatorID: simulatorSelection.selectedID,
+                        selectedRoomTab: selectedRoomTab,
+                        lastSelectedGroupTabs: fileWorkspace.lastSelectedGroupTabs,
                         canCloseSimulator: relayClient.hostSupportsSimulatorClosing,
                         canCreateIndependentResources: relayClient.hostSupportsIndependentResources,
                         isConnected: relayClient.isHostConnected,
@@ -1523,7 +1538,6 @@
                 canCreateIndependentResources: relayClient.hostSupportsIndependentResources,
                 isCreatingWindow: isCreatingWindow,
                 forkUnavailableReason: agentForkUnavailableReason(),
-                canForkOtherDirectory: roomStore.hostsSupportingAgentForkDirectory.contains(hostId),
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
                 restartUnavailableReason: roomStore.agentRestartUnavailableReason(hostID: hostId, isConnected: relayClient.isHostConnected),
@@ -1731,14 +1745,14 @@
                         return
                     }
                     pendingBrowserLink = .init(paneID: paneID, hostID: hostId)
-                case let .fork(destination):
+                case .fork:
                     guard !isCreatingWindow else { return }
                     if let reason = agentForkUnavailableReason() {
                         commandError = reason
                         return
                     }
                     creationSheetIsPresented = true
-                    agentForkConfiguration = forkConfiguration(window: target, destination: destination)
+                    agentForkConfiguration = forkConfiguration(window: target)
                 case .rename:
                     renameWindowText = target.windowName
                     renamingWindowBinding = relayClient.workspaceInputState.windowBinding(target: target.stableId)
@@ -1977,7 +1991,7 @@
             )
         }
 
-        private func forkConfiguration(window: TmuxWindow, destination: AgentForkDestination) -> AgentForkConfiguration {
+        private func forkConfiguration(window: TmuxWindow) -> AgentForkConfiguration {
             let inputState = relayClient.workspaceInputState
             let directorySource: RoomDirectorySource? = roomStore.hostsSupportingAgentForkDirectory.contains(hostId) ? .remote(
                 hostID: hostId, connection: connectionManager.connection(for: hostId),
@@ -1986,7 +2000,7 @@
             ) : nil
             return AgentForkConfiguration(
                 sources: AgentForkConfiguration.orderedSources(panes: window.panes, focusedPaneID: activePaneId),
-                destination: destination, directorySource: directorySource,
+                directorySource: directorySource,
                 prepare: { source in
                     if let reason = agentForkUnavailableReason() {
                         throw AgentForkError(reason)

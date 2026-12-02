@@ -339,14 +339,22 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         )
     }
 
-    private static func resumeArguments(_ arguments: [String]) throws -> [String] {
-        try AgentResumeArguments.capture(
+    private static func resumeArguments(_ arguments: [String], selection: AgentModelSelection? = nil) throws -> [String] {
+        var overrides: [(String, String)] = []
+        if let selection {
+            overrides.append(("--model", selection.model))
+            if let effort = selection.effort {
+                overrides.append(("--effort", effort))
+            }
+        }
+        return try AgentResumeArguments.capture(
             arguments,
             values: ["--model", "--permission-mode", "--effort", "--fallback-model", "--agent"],
             flags: ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--brief", "--disable-slash-commands", "--chrome", "--no-chrome"],
             ignoredValues: ["--resume", "--name"],
             ignoredFlags: ["--continue", "--fork-session"],
-            aliases: ["-r": "--resume", "-c": "--continue", "-n": "--name"]
+            aliases: ["-r": "--resume", "-c": "--continue", "-n": "--name"],
+            valueOverrides: overrides
         )
     }
 
@@ -359,14 +367,14 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
 
     public func commandForFork(sessionID: String, projectPath: String, inheriting invocation: AgentResumeInvocation) async throws -> AgentForkLaunch {
         let descriptor = try await recoveryDescriptor(sessionID: sessionID, projectPath: projectPath, invocation: invocation)
-        return try await commandForRestore(descriptor, isFork: true)
+        return try await commandForRestore(descriptor, isFork: true, selection: invocation.forkModelSelection)
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
         try await commandForRestore(descriptor, isFork: false)
     }
 
-    private func commandForRestore(_ descriptor: AgentResumeDescriptor, isFork: Bool) async throws -> AgentForkLaunch {
+    private func commandForRestore(_ descriptor: AgentResumeDescriptor, isFork: Bool, selection: AgentModelSelection? = nil) async throws -> AgentForkLaunch {
         guard
             descriptor.pluginID == Self.pluginID, UUID(uuidString: descriptor.sessionID) != nil,
             descriptor.configurationRoot.hasPrefix("/"), descriptor.projectPath.hasPrefix("/") else {
@@ -379,6 +387,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
             throw AgentForkError("The recorded default Claude configuration directory has changed.")
         }
         guard try Self.resumeArguments(descriptor.arguments) == descriptor.arguments else { throw AgentForkError("Invalid Claude Code recovery options.") }
+        let arguments = try Self.resumeArguments(descriptor.arguments, selection: selection)
         @Dependency(AgentResumeExecutableClient.self) var executables
         let executable = try await executables.resolve(descriptor.executable, settings.commandPath)
         let provider = try await providerConfiguration(descriptor.providerID)
@@ -392,7 +401,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         return AgentForkLaunch(
             command: LaunchCommand(
                 command: executable,
-                args: ["--resume", descriptor.sessionID] + (isFork ? ["--fork-session"] : []) + descriptor.arguments + provider.modelPickerArguments,
+                args: ["--resume", descriptor.sessionID] + (isFork ? ["--fork-session"] : []) + arguments + provider.modelPickerArguments,
                 env: environment
             ),
             unsetEnvironment: Self.unique(provider.unsetEnvironment + (descriptor.usesDefaultConfiguration ? ["CLAUDE_CONFIG_DIR"] : []))

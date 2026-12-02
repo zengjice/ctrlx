@@ -40,7 +40,7 @@ struct WindowTabActionTests {
 
     @Test("Window actions keep their stable target after reorder", arguments: [
         WindowTabAction.WindowOperation.select, .openFiles, .openAnotherFiles, .openBrowser, .openSimulator, .openNewSimulator,
-        .fork(destination: .currentDirectory), .fork(destination: .otherDirectory), .fork(destination: .worktree), .rename, .close,
+        .fork, .rename, .close,
     ])
     func targetAfterReorder(operation: WindowTabAction.WindowOperation) throws {
         let action = WindowTabAction.window(stableID: "@2", operation: operation)

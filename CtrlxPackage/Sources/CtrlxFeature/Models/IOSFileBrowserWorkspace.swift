@@ -37,6 +37,7 @@ final class IOSFileBrowserWorkspace {
     }
 
     var linkedTabOrder: [PaneLinkedTabID] = []
+    var lastSelectedGroupTabs: [RoomTabGroup: RoomTabID] = [:]
     var topLevelTabOrder: [IOSTopLevelTabID] = []
     var ordersTabGroups = false
     // A temporarily incomplete Host catalog does not end a return route.

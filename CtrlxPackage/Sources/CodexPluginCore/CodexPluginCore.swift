@@ -549,7 +549,8 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
         let arguments = try Self.resumeArguments(
             invocation?.arguments ?? [],
             allowsProviderOverrides: invocation?.providerID != nil,
-            preservesSourceOptions: preservesSourceOptions, distribution: distribution
+            preservesSourceOptions: preservesSourceOptions, distribution: distribution,
+            selection: preservesSourceOptions ? invocation?.forkModelSelection : nil
         )
         return AgentResumeDescriptor(
             pluginID: distribution.pluginID,
@@ -565,17 +566,28 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
         )
     }
 
-    private static func resumeArguments(_ arguments: [String], allowsProviderOverrides: Bool = false, preservesSourceOptions: Bool = false, distribution: CodexDistribution = .codex) throws -> [String] {
+    private static func resumeArguments(
+        _ arguments: [String], allowsProviderOverrides: Bool = false, preservesSourceOptions: Bool = false,
+        distribution: CodexDistribution = .codex, selection: AgentModelSelection? = nil
+    ) throws -> [String] {
         let arguments = allowsProviderOverrides && !preservesSourceOptions ? removingProviderOverrides(arguments) : arguments
+        var configOverrides: [String: String] = [:]
+        if let selection {
+            configOverrides["model"] = tomlString(selection.model)
+            if let effort = selection.effort {
+                configOverrides["model_reasoning_effort"] = tomlString(effort)
+            }
+        }
         return try AgentResumeArguments.capture(
             arguments,
             values: distribution.resumeValueOptions,
             flags: ["--oss", "--search", "--no-alt-screen", "--no-daemon", "--strict-config", "--dangerously-bypass-approvals-and-sandbox", "--approve-for-me", bypassHookTrustArgument],
-            ignoredValues: ["--cd", "--image"],
+            ignoredValues: selection == nil ? ["--cd", "--image"] : ["--cd", "--image", "--model"],
             ignoredFlags: ["--last", "--all", "--include-non-interactive", "--worktree"],
             aliases: ["-c": "--config", "-m": "--model", "-p": "--profile", "-s": "--sandbox", "-a": "--ask-for-approval", "-C": "--cd", "-i": "--image"],
             configKeys: ["model", "model_provider", "model_reasoning_effort", "model_reasoning_summary", "service_tier", "approval_policy", "sandbox_mode"],
-            ignoredConfigPrefixes: allowsProviderOverrides ? ["model_providers.", "model_catalog_json"] : []
+            ignoredConfigPrefixes: allowsProviderOverrides ? ["model_providers.", "model_catalog_json"] : [],
+            configOverrides: configOverrides
         )
     }
 

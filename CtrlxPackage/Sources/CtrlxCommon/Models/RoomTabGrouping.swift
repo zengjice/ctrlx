@@ -12,6 +12,17 @@ public enum RoomTabGroup: Hashable, Sendable {
     }
 }
 
+/// Local presentation state. Keep the member ID so its latest title is used.
+package struct RoomTabGroupSelection<Tab: Hashable>: Equatable {
+    package let group: RoomTabGroup
+    package let tab: Tab
+
+    package init(group: RoomTabGroup, tab: Tab) {
+        self.group = group
+        self.tab = tab
+    }
+}
+
 public enum RoomTabEntry<Tab: Hashable>: Identifiable {
     public enum ID: Hashable {
         case tab(Tab)
@@ -38,6 +49,23 @@ public enum RoomTabEntry<Tab: Hashable>: Identifiable {
     public var sourcePaneID: String? {
         guard case let .group(group, _) = self else { return nil }
         return group.paneID
+    }
+
+    package static func groupSelection(_ selection: Tab?, in entries: [Self]) -> RoomTabGroupSelection<Tab>? {
+        guard let selection else { return nil }
+        for entry in entries {
+            if case let .group(group, members) = entry, members.contains(selection) {
+                return .init(group: group, tab: selection)
+            }
+        }
+        return nil
+    }
+
+    package static func titleMember(in members: [Tab], selected: Tab?, lastSelected: Tab?) -> Tab? {
+        if let selected, members.contains(selected) {
+            return selected
+        }
+        return lastSelected.flatMap { members.contains($0) ? $0 : nil }
     }
 
     public static func grouped(_ order: [Tab], paneOrder: [String] = [], preserveGroupPositions: Bool = false, groupID: (Tab) -> RoomTabGroup?) -> [Self] {

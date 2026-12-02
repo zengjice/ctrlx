@@ -6,6 +6,21 @@ import Testing
 
 @MainActor
 struct IOSPaneLinkedTabsTests {
+    @Test("The same selected resource is tracked in its current group, including on older Hosts")
+    func selectedResourceGroupTitle() {
+        let a = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/a"))
+        let b = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/b"))
+        let outside = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/outside"))
+        let model = IOSPaneLinkedTabs(files: [a, b, outside], browsers: [], simulators: [], windows: [], storedOrder: [])
+        let first = RoomTabID.file(a.id), second = RoomTabID.file(b.id), independent = RoomTabID.file(outside.id)
+        let group = UUID()
+        let layout = RoomTabLayout(order: [first, second, independent], groups: [first: group, second: group], revision: 1)
+        #expect(model.groupSelection(second, layout: nil, topLevelOrder: []) == .init(group: .pane("%1"), tab: second))
+        #expect(model.groupSelection(second, layout: layout, topLevelOrder: []) == .init(group: .manual(group), tab: second))
+        #expect(model.groupSelection(independent, layout: layout, topLevelOrder: []) == nil)
+        #expect(RoomTabEntry.titleMember(in: [first, second], selected: independent, lastSelected: second) == second)
+    }
+
     @Test("Two dissolved members mark their new source groups relative to the surviving terminal")
     func dissolvedGroupsWithEqualIndex() throws {
         let b = UUID(), group = UUID()

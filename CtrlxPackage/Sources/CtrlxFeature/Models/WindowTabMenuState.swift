@@ -52,7 +52,6 @@ struct WindowTabMenuState: Equatable, Sendable {
     var canCreateIndependentResources = false
     var isCreatingWindow = false
     var forkUnavailableReason: String?
-    var canForkOtherDirectory = false
     var includesWindowManagement = false
     var includesFork = true
     var restartUnavailableReason: String?

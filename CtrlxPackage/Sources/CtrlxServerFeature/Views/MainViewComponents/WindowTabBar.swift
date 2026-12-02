@@ -258,7 +258,7 @@ struct WindowTabBar: View {
         switch tab {
         case let .window(id):
             session.windows.first(where: { $0.stableId == id }).map { windowTabLabel(windowName: $0.windowName, windowIndex: $0.windowIndex) } ?? "Window"
-        case let .file(id): openFileTabs.first(where: { $0.id == id })?.name ?? "Files"
+        case let .file(id): sessionTabs.directoryTabs[id]?.title ?? openFileTabs.first(where: { $0.id == id })?.name ?? "Files"
         case let .browser(id): openBrowserTabs.first(where: { $0.id == id })?.tabLabel ?? "Browser"
         case .git: "Git"
         case .fileExplorer: "Files"

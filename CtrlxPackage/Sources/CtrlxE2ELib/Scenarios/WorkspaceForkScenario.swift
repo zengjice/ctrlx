@@ -90,7 +90,7 @@ public enum WorkspaceForkScenario {
 
     private static func openFork(instance: Int) -> TestScenario {
         CtrlxE2ELib.scenario("Open Fork", tags: ["shortcut"]) {
-            TestStep.macContextSubmenuClick(elementTitle: "restore-agents:0", parentMenuItem: "Fork", submenuItem: "In Current Directory", instance: instance)
+            TestStep.macContextMenuClick(elementTitle: "restore-agents:0", menuItem: "Fork", instance: instance)
             TestStep.macWaitForElementQuery(.identifier("agentFork.panel"), timeout: 10, instance: instance)
         }
     }

@@ -23,7 +23,7 @@ final class DetachedTerminalWindows {
         case show
         case tab(TabDragPayload)
         case files(paneID: String?)
-        case fork(paneID: String?, destination: AgentForkDestination)
+        case fork(paneID: String?)
         case fileLink(TerminalFileLinkRequest, context: RepositoryFileContext, workspacePane: WorkspacePaneIdentity)
         case url(String, paneID: String)
     }

@@ -1112,10 +1112,10 @@ versions, not an automatic-resume compatibility claim for other CLI versions.
 On Mac, **⌘F** performs **Fork in Place** without a form. It uses the focused
 eligible Agent pane (then the active pane). The source tab and connection are
 resolved when the shortcut is invoked, including after switching tabs or Hosts.
-It keeps the source directory and Provider,
-and preserves the verified executable, configuration root and supported startup
-options, including explicit model, effort and permission settings. It does not
-apply fresh-launch model defaults. The new tab is named
+It keeps the source directory and Provider and preserves the verified executable,
+configuration root and supported startup options. It uses the current model and
+reasoning effort when the Host can read them and the native CLI can apply them
+at startup. The new tab is named
 `<source-tab>-yyyyMMdd-HHmmss-SSS` in the Mac's local time. The existing workbench
 split displays the source on the left and the new Fork on the right at 1:1, with
 keyboard focus in the Fork. This also applies in a detached native window: the
@@ -1124,17 +1124,15 @@ Mac Viewers require `supportsAgentForkInheritance`;
 older Hosts keep the explicit Fork menu available. Unsupported source startup
 options fail before creation rather than silently switching configuration.
 
-Right-click a local or Viewer terminal tab or its content → **Fork → In Current
-Directory / In Other Directory… / In New Worktree…**. Codex and Claude Code
-implement the optional `AgentSessionForking` capability; sidecars retain their
-existing wire contract. These menu destinations open the shared naming panel before creation.
-Current Directory uses the source pane's directory directly. In Other Directory,
-choose an existing directory on the same Host by entering `/…` or `~/…` or by
-browsing folders. The copied conversation and the new tmux window use that
-target. In New Worktree, enter a branch name to preview the new directory under
-the source repository's primary checkout. The branch name also names the new
-window. Current-directory window names may contain spaces or Unicode.
-The target directory and branch fields start empty.
+On Mac, **Fork** in the workbench toolbar or terminal context menu opens the
+shared form. On iOS, use **Fork** in the terminal's **More** list. The form starts
+in the source pane's directory. Expand **Choose Other Directory** to browse or
+enter an existing Host directory using `/…` or `~/…`, then confirm it with
+**Use This Directory**. **In New Worktree** selects the source repository's
+worktree mode and clears the alternate directory. Confirming a directory clears
+the worktree choice. Enter a branch name to preview the new worktree under the
+repository's primary checkout. The branch name also names the new window.
+Window names for existing directories may contain spaces or Unicode.
 Multiple Agent panes require a source choice, defaulting to native focus or the active pane.
 Detection without a native conversation UUID is not enough to enable Fork.
 Unavailable Fork actions show whether the Host is offline/outdated, the native
@@ -1167,14 +1165,10 @@ the same source and process incarnation. A failed native-history lookup remains
 visible in the saved pane and is retried on later checkpoints, because the
 history file may be written after the Agent's initial lifecycle notification.
 
-On iOS, open the terminal's **More** list → **Fork → In Current Directory / In Other
-Directory… / In New Worktree…**. The selected pane is the default source when
-there are multiple recognized Agents. Mac and iOS share `AgentForkPanel`,
-including separate current/other-directory destinations, worktree review,
-dirty-file acknowledgement, target-directory browsing and retrying the same
-request UUID. Enter a window or worktree name for each Fork. The other-directory
-browser initially lists the selected Agent's current directory. Choose a folder or type a path to set
-the required destination. The iPhone sends the captured source to its specific
+Mac and iOS share `AgentForkPanel`, including worktree review, dirty-file
+acknowledgement, target-directory browsing and retrying the same request UUID.
+The directory browser starts from the selected Agent's directory. The iPhone
+sends the captured source to its specific
 Host, which resolves `~`, constructs the Agent command and performs any Git
 operations. Creation is serialized with New Terminal and New Agent. The returned
 pane is selected when state arrives if the user is still on the original window.
@@ -1207,11 +1201,16 @@ Ordinary Terminal windows keep their existing tmux startup behavior.
 Fork is an explicit action, independent of Auto-run. It does not send `/fork`,
 use the last session, send a continuation prompt, or copy source telemetry/approval
 state.
-Menu-based Fork uses the target Provider's launch model/effort and shortcut defaults, not
-source-tab overrides. Quick Fork (⌘F) instead retains the source invocation and its
-model-shortcut display preferences. With no Provider override, it follows the current CLI
-configuration, independently of the configured New Agent Provider. Codex's native
-Fork already resolves the current launch configuration. Claude custom Providers
+Menu-based Fork defaults to the verified source Provider. With that Provider,
+menu-based and Quick Fork share the same source model, reasoning effort and
+model-shortcut inheritance. Verified live selections override recorded startup
+options when supported by the native CLI. If the Host cannot read a live
+selection, the inherited launch uses the recorded startup options. OpenCode
+1.18's interactive CLI accepts a model at startup and resolves the variant
+natively. Hosts that omit source settings still support legacy menu Fork.
+Selecting a different Provider uses its launch settings and shortcut defaults.
+The explicit **Current CLI configuration** choice follows the source
+configuration root and the native CLI's launch settings. Claude custom Providers
 pass their model and optional effort explicitly; otherwise the Host reads the
 fresh-launch model selector through a bounded, metadata-only `initialize`/`get_settings`
 exchange in the destination directory and sets `ANTHROPIC_MODEL`. An explicit

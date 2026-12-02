@@ -21,7 +21,7 @@ enum WindowTabAction: Equatable, Sendable {
         case openBrowser
         case openSimulator
         case openNewSimulator
-        case fork(destination: AgentForkDestination)
+        case fork
         case rename
         case close
     }

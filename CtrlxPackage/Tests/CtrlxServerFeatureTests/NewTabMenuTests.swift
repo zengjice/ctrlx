@@ -83,7 +83,7 @@
             let view = WorkbenchTabToolbar(
                 files: [.init(id: file, path: "/repo")], browsers: [.init(id: browser, url: URL(staticString: "about:blank"))],
                 creationItems: NewTabMenuItem.creationItems(onNewAgent: { }, onNewTerminal: { }),
-                fork: .init(sources: [], unavailableReason: nil, choose: { _ in }),
+                fork: .init(sources: [], unavailableReason: nil, open: { }),
                 isConnected: connected, showsTerminal: false,
                 select: { selected.append($0) }, fit: { }, close: { closes += 1 }
             )

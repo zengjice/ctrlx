@@ -1,4 +1,5 @@
 import CtrlxCommon
+import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import DependenciesMacros
@@ -112,23 +113,34 @@ extension PiPluginCore: AgentSourceSessionForking, AgentSessionResuming {
         return try await sessions.find(id, directory)
     }
 
-    private func startupArguments(_ session: PiSession, invocation: AgentResumeInvocation?) throws -> [String]? {
+    private func startupArguments(_ session: PiSession, invocation: AgentResumeInvocation?, selection: AgentModelSelection? = nil) throws -> [String]? {
         guard let recorded = session.startupArguments else { return nil }
-        var arguments = try Self.capture(recorded)
+        var arguments = try Self.capture(recorded, selection: selection)
         if let directory = invocation?.configurationRoots["PI_CODING_AGENT_SESSION_DIR"], !arguments.contains("--session-dir") {
             arguments += ["--session-dir", directory]
         }
         return arguments
     }
 
-    static func capture(_ arguments: [String]) throws -> [String] {
-        try AgentResumeArguments.capture(
+    static func capture(_ arguments: [String], selection: AgentModelSelection? = nil) throws -> [String] {
+        var overrides: [(String, String)] = []
+        if let selection {
+            let parts = selection.model.split(separator: "/", maxSplits: 1)
+            if parts.count == 2 {
+                overrides += [("--provider", String(parts[0])), ("--model", String(parts[1]))]
+            }
+            if let effort = selection.effort {
+                overrides.append(("--thinking", effort))
+            }
+        }
+        return try AgentResumeArguments.capture(
             arguments,
             values: valueOptions,
             flags: flagOptions,
             ignoredValues: ["--session", "--session-id", "--fork", "--name"],
             ignoredFlags: ["--continue", "--resume"],
-            aliases: ["-e": "--extension", "-c": "--continue", "-r": "--resume", "-n": "--name"]
+            aliases: ["-e": "--extension", "-c": "--continue", "-r": "--resume", "-n": "--name"],
+            valueOverrides: overrides
         )
     }
 
@@ -148,7 +160,7 @@ extension PiPluginCore: AgentSourceSessionForking, AgentSessionResuming {
         guard projectPath.hasPrefix("/") else { throw AgentResumeConfigurationError("Choose an absolute directory for pi Fork.") }
         let executable = try validatedExecutable(invocation?.executable ?? command)
         let session = try await session(sessionID, invocation: source ?? invocation)
-        guard let arguments = try startupArguments(session, invocation: invocation) else { throw AgentResumeConfigurationError("Reload the CtrlX pi extension before Fork; the original startup options have not been confirmed.") }
+        guard let arguments = try startupArguments(session, invocation: invocation, selection: invocation?.forkModelSelection) else { throw AgentResumeConfigurationError("Reload the CtrlX pi extension before Fork; the original startup options have not been confirmed.") }
         return .init(command: .init(command: executable, args: arguments + ["--fork", session.path], env: ["PI_CODING_AGENT_DIR": root(invocation)]))
     }
 

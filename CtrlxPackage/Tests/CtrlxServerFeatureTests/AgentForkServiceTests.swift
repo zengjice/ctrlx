@@ -80,13 +80,13 @@ final private class ForkFixture {
                 MainActor.preconditionIsolated()
                 self.refreshes += 1
             },
-            inherit: { source in
+            inherit: { source, directory in
                 self.inheritedSources.append(source)
                 await Task.detached { }.value
                 if self.changesDuringInheritance {
                     self.current = nil
                 }
-                return AgentForkLaunch(command: LaunchCommand(command: "source-agent", args: ["fork", source.sessionID], env: ["CODEX_HOME": "/source/config"]))
+                return AgentForkLaunch(command: LaunchCommand(command: "source-agent", args: ["fork", source.sessionID, "-C", directory], env: ["CODEX_HOME": "/source/config"]))
             },
             launch: { source, name, preparation, providerID, _, inherited in
                 self.launchInheritance.append(inherited)
@@ -168,6 +168,28 @@ struct AgentForkServiceTests {
                 #expect(fixture.launchInheritance == [true])
             }
             #expect(fixture.inheritedSources == [fixture.original])
+        }
+    }
+
+    @Test("Inherited Fork uses the actual destination for the new Agent", arguments: [false, true])
+    func inheritedDestination(worktree: Bool) async throws {
+        let fixture = try ForkFixture()
+        let service = fixture.service()
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in "/worktree" }
+        } operation: {
+            let request = ForkAgentSession(
+                source: fixture.original, windowName: "branch",
+                worktree: worktree ? .init(name: "branch", expectedHead: "head") : nil,
+                workingDirectory: worktree ? nil : "/other", inheritsSourceConfiguration: true
+            )
+            _ = try await service.fork(request)
+            let preparation = try #require(fixture.launches.first?.preparation)
+            let directory = worktree ? "/worktree" : "/other"
+            #expect(preparation.workingDirectory == directory)
+            #expect(preparation.launch?.args.suffix(2) == ["-C", directory])
+            #expect(fixture.launchInheritance == [true])
         }
     }
 

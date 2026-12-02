@@ -1,9 +1,9 @@
 import CtrlxNetworking
 import SwiftUI
 
-public enum AgentForkDestination: Sendable, Equatable {
+enum AgentForkDestination: Sendable, Equatable {
     case currentDirectory
-    case otherDirectory
+    case otherDirectory(String)
     case worktree
 }
 
@@ -11,18 +11,16 @@ public enum AgentForkDestination: Sendable, Equatable {
 public struct AgentForkConfiguration: Identifiable {
     public let id = UUID()
     let sources: [AgentForkSource]
-    let destination: AgentForkDestination
     let directorySource: RoomDirectorySource?
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
     public init(
-        sources: [AgentForkSource], destination: AgentForkDestination, directorySource: RoomDirectorySource? = nil,
+        sources: [AgentForkSource], directorySource: RoomDirectorySource? = nil,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
         self.sources = sources
-        self.destination = destination
         self.directorySource = directorySource
         self.prepare = prepare
         self.fork = fork
@@ -38,7 +36,7 @@ public struct AgentForkConfiguration: Identifiable {
 
     func worktreeRequest(
         source: AgentForkSource, preparation: AgentForkPreparation?,
-        name: String, allowUncommittedChanges: Bool
+        destination: AgentForkDestination, name: String, allowUncommittedChanges: Bool
     ) throws -> ForkAgentSession.Worktree? {
         guard sources.contains(source) else { throw AgentForkError("Choose a source Agent from this window.") }
         guard destination == .worktree else { return nil }
@@ -50,33 +48,35 @@ public struct AgentForkConfiguration: Identifiable {
 
     func forkRequest(
         source: AgentForkSource, preparation: AgentForkPreparation?,
-        name: String, allowUncommittedChanges: Bool, targetProviderID: String?,
-        directory: String? = nil
+        destination: AgentForkDestination = .currentDirectory, name: String, allowUncommittedChanges: Bool, targetProviderID: String?
     ) throws -> ForkAgentSession {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let worktree = try worktreeRequest(
-            source: source, preparation: preparation, name: name, allowUncommittedChanges: allowUncommittedChanges
+            source: source, preparation: preparation, destination: destination, name: name, allowUncommittedChanges: allowUncommittedChanges
         )
         let targetDirectory: String?
         switch destination {
         case .currentDirectory,
              .worktree:
             targetDirectory = nil
-        case .otherDirectory:
+        case let .otherDirectory(directory):
             guard directorySource != nil else {
                 throw AgentForkError("Forking into another directory is unavailable on this Host.")
             }
-            guard let directory, RoomDirectoryPath.isValid(directory) else {
+            guard RoomDirectoryPath.isValid(directory) else {
                 throw AgentForkError("Choose or enter an absolute Host directory or ~/… without control characters.")
             }
             targetDirectory = directory == source.workingDirectory ? nil : directory
         }
+        let sourceSettings = preparation?.source == source ? preparation?.sourceSettings : nil
+        let inheritsSource = sourceSettings.map { $0.providerID == targetProviderID } ?? false
         let request = ForkAgentSession(
             source: source,
             windowName: name,
             worktree: worktree,
             workingDirectory: targetDirectory,
-            targetProviderID: targetProviderID
+            targetProviderID: inheritsSource ? nil : targetProviderID,
+            inheritsSourceConfiguration: inheritsSource ? true : nil
         )
         try request.validateName()
         return request
@@ -84,72 +84,43 @@ public struct AgentForkConfiguration: Identifiable {
 }
 
 @MainActor
-public struct AgentForkMenu: View {
+public struct AgentForkButton: View {
     let sources: [AgentForkSource]
     let unavailableReason: String?
     let sourceUnavailableReason: String?
-    let allowsOtherDirectory: Bool
-    let choose: (AgentForkDestination) -> Void
+    let open: @MainActor () -> Void
 
     public init(
         sources: [AgentForkSource], unavailableReason: String?, sourceUnavailableReason: String? = nil,
-        allowsOtherDirectory: Bool = true, choose: @escaping (AgentForkDestination) -> Void
+        open: @escaping @MainActor () -> Void
     ) {
         self.sources = sources
         self.unavailableReason = unavailableReason
         self.sourceUnavailableReason = sourceUnavailableReason
-        self.allowsOtherDirectory = allowsOtherDirectory
-        self.choose = choose
+        self.open = open
     }
 
     private var disabledReason: String? {
-        unavailableReason ?? (sources.isEmpty ? sourceUnavailableReason ?? "Fork requires a recognized Codex, Claude Code or Traex conversation." : nil)
+        unavailableReason ?? (sources.isEmpty ? sourceUnavailableReason ?? "Fork requires a recognized Agent with native session support." : nil)
     }
 
     #if os(macOS)
-        /// Native-menu representation used by host-side `stableContextMenu`.
-        /// Keeping the submenu in AppKit prevents periodic pane updates from
-        /// dismissing it while the user moves from Fork to a destination.
-        @MainActor
         public var contextMenuItem: ContextMenuItem {
-            var items: [ContextMenuItem] = [
-                .button(title: "In Current Directory", isEnabled: disabledReason == nil) {
-                    choose(.currentDirectory)
-                },
-                .button(title: "In Other Directory…", isEnabled: disabledReason == nil && allowsOtherDirectory) {
-                    choose(.otherDirectory)
-                },
-                .button(title: "In New Worktree…", isEnabled: disabledReason == nil) {
-                    choose(.worktree)
-                },
-            ]
-            if let disabledReason {
-                items.append(.button(title: disabledReason, isEnabled: false) { })
-            }
-            return .submenu(title: "Fork", symbol: .arrowTriangleBranch, items: items)
+            .button(
+                title: disabledReason.map { "Fork — \($0)" } ?? "Fork",
+                symbol: .arrowTriangleBranch, isEnabled: disabledReason == nil, action: open
+            )
         }
     #endif
 
     public var body: some View {
-        Menu {
-            Button("In Current Directory") { choose(.currentDirectory) }
-                .disabled(disabledReason != nil)
-                .accessibilityIdentifier("agentFork.currentDirectory")
-            Button("In Other Directory…") { choose(.otherDirectory) }
-                .disabled(disabledReason != nil || !allowsOtherDirectory)
-                .accessibilityIdentifier("agentFork.otherDirectory")
-            Button("In New Worktree…") { choose(.worktree) }
-                .disabled(disabledReason != nil)
-                .accessibilityIdentifier("agentFork.worktree")
-            if let reason = disabledReason {
-                Text(reason)
-            }
-        } label: {
+        Button(action: open) {
             Label("Fork", symbol: .arrowTriangleBranch)
         }
+        .disabled(disabledReason != nil)
         .help(disabledReason ?? "Fork this Agent into a new window.")
         .accessibilityHint(disabledReason ?? "Fork this Agent into a new window.")
-        .accessibilityIdentifier("agentFork.menu")
+        .accessibilityIdentifier("agentFork.open")
     }
 }
 
@@ -160,10 +131,11 @@ public struct AgentForkPanel: View {
     @State private var sourceID: String
     @State private var preparation: AgentForkPreparation?
     @State private var forkName = ""
-    @State private var directory = ""
+    @State private var destination = AgentForkDestination.currentDirectory
+    @State private var draftDirectory = ""
     @State private var targetProviderID: String?
     @State private var acceptsCleanWorktree = false
-    @State private var showsDirectoryBrowser: Bool
+    @State private var showsDirectoryBrowser = false
     @State private var isCreatingDirectory = false
     @State private var isLoading = false
     @State private var isLaunching = false
@@ -173,7 +145,6 @@ public struct AgentForkPanel: View {
     public init(configuration: AgentForkConfiguration) {
         self.configuration = configuration
         self._sourceID = State(initialValue: configuration.sources.first?.paneID ?? "")
-        self._showsDirectoryBrowser = State(initialValue: configuration.destination == .otherDirectory)
     }
 
     private var source: AgentForkSource? {
@@ -181,7 +152,7 @@ public struct AgentForkPanel: View {
     }
 
     private var title: String {
-        switch configuration.destination {
+        switch destination {
         case .currentDirectory:
             "Fork in Current Directory"
         case .otherDirectory:
@@ -192,7 +163,7 @@ public struct AgentForkPanel: View {
     }
 
     private var canLaunch: Bool {
-        guard source != nil, !isLoading, !isLaunching, !isCreatingDirectory else { return false }
+        guard let source, preparation?.source == source, !isLoading, !isLaunching, !isCreatingDirectory else { return false }
         do {
             _ = try makeRequest()
             return true
@@ -210,9 +181,12 @@ public struct AgentForkPanel: View {
                     actions.padding().background(.bar)
                 }
             #else
-                VStack(alignment: .leading, spacing: 18) {
+                ViewThatFits(in: .vertical) {
                     fields
-                    actions
+                    ScrollView { fields }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    actions.padding(.top, 12).background(.background)
                 }
                 .padding(24).frame(width: 560)
             #endif
@@ -222,7 +196,9 @@ public struct AgentForkPanel: View {
         .task(id: sourceID) {
             request = nil
             acceptsCleanWorktree = false
-            showsDirectoryBrowser = configuration.destination == .otherDirectory
+            destination = .currentDirectory
+            draftDirectory = ""
+            showsDirectoryBrowser = false
             isCreatingDirectory = false
             targetProviderID = nil
             preparation = nil
@@ -237,8 +213,9 @@ public struct AgentForkPanel: View {
             do {
                 let prepared = try await configuration.prepare(source)
                 try Task.checkCancellation()
+                guard prepared.source == source else { throw AgentForkError("The source Agent changed. Reopen Fork for the current Agent.") }
                 preparation = prepared
-                targetProviderID = AgentLaunchDefaults.providerID(pluginID: source.pluginID, availableIDs: prepared.providers?.map(\.id) ?? [])
+                targetProviderID = prepared.sourceSettings?.providerID
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
@@ -252,7 +229,7 @@ public struct AgentForkPanel: View {
             request = nil
         }
         .onChange(of: acceptsCleanWorktree) { request = nil }
-        .onChange(of: directory) {
+        .onChange(of: destination) {
             errorMessage = nil
             request = nil
         }
@@ -268,7 +245,10 @@ public struct AgentForkPanel: View {
                         let agentName = switch source.pluginID {
                         case "codex": "Codex"
                         case "traex": "Traex"
-                        default: "Claude Code"
+                        case "claude-code": "Claude Code"
+                        case "pi": "Pi"
+                        case "opencode": "OpenCode"
+                        default: source.pluginID
                         }
                         Text("\(agentName) · pane \(source.paneID)").tag(source.paneID)
                     }
@@ -277,64 +257,17 @@ public struct AgentForkPanel: View {
                 .accessibilityIdentifier("agentFork.source")
             }
             if let source {
-                switch configuration.destination {
-                case .currentDirectory,
-                     .worktree:
-                    Text(source.workingDirectory).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                case .otherDirectory:
-                    if let directorySource = configuration.directorySource {
-                        VStack(alignment: .leading, spacing: 8) {
-                            TextField("Directory on Host", text: $directory, prompt: Text("Host directory (required)"))
-                                .textFieldStyle(.roundedBorder)
-                                .autocorrectionDisabled()
-                            #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                            #endif
-                                .disabled(isLaunching || isCreatingDirectory)
-                                .accessibilityLabel("Fork directory on Host")
-                                .accessibilityIdentifier("agentFork.directory")
-                            if !directory.isEmpty, !RoomDirectoryPath.isValid(directory) {
-                                Text("Enter an absolute Host directory or ~/… without control characters.")
-                                    .font(.caption).foregroundStyle(.red)
-                            }
-                            DisclosureGroup("Choose Directory…", isExpanded: $showsDirectoryBrowser) {
-                                if showsDirectoryBrowser {
-                                    RoomDirectoryBrowser(
-                                        path: Binding(get: { directory.isEmpty ? source.workingDirectory : directory }, set: { directory = $0 }),
-                                        source: directorySource, isCreatingDirectory: $isCreatingDirectory
-                                    )
-                                    .padding(.top, 8)
-                                }
-                            }
-                            .disabled(isLaunching || isCreatingDirectory)
-                        }
-                    } else {
-                        Text("Forking into another directory is unavailable on this Host.")
-                            .font(.callout).foregroundStyle(.red)
-                    }
-                }
+                destinationFields(source)
                 Text("Opens a new conversation with the saved history. The original Agent keeps running; no prompt is sent automatically.")
                     .font(.callout)
             }
-            if let providers = preparation?.providers, !providers.isEmpty {
-                Picker("Target Provider", selection: $targetProviderID) {
-                    ForEach(providers) { provider in
-                        Text(provider.name).tag(Optional(provider.id))
-                    }
-                    Text("Current CLI configuration").tag(String?.none)
-                }
-                .pickerStyle(.menu)
-                .disabled(isLaunching)
-                .accessibilityIdentifier("agentFork.provider")
-                Text("The source conversation root stays unchanged; only the copied conversation's Provider changes.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            providerFields
             VStack(alignment: .leading, spacing: 8) {
                 #if os(iOS)
-                    Text(configuration.destination == .worktree ? "Window / Worktree Name" : "Window Name")
+                    Text(destination == .worktree ? "Window / Worktree Name" : "Window Name")
                         .font(.subheadline.weight(.semibold))
                 #endif
-                TextField("Name", text: $forkName, prompt: configuration.destination == .worktree ? Text("Branch name (required)") : Text("Window name (required)"))
+                TextField("Name", text: $forkName, prompt: destination == .worktree ? Text("Branch name (required)") : Text("Window name (required)"))
                     .disabled(isLaunching)
                     .autocorrectionDisabled()
                 #if os(iOS)
@@ -343,10 +276,10 @@ public struct AgentForkPanel: View {
                 #endif
                     .accessibilityLabel("Fork Name")
                     .accessibilityIdentifier("agentFork.name")
-                Text(configuration.destination == .worktree ? "Used for the window, branch and worktree directory." : "Used for the new window.")
+                Text(destination == .worktree ? "Used for the window, branch and worktree directory." : "Used for the new window.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if configuration.destination == .worktree {
+            if destination == .worktree {
                 worktreeFields
             }
             if isLoading || isLaunching {
@@ -354,6 +287,91 @@ public struct AgentForkPanel: View {
             }
             if let errorMessage {
                 Text(errorMessage).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func destinationFields(_ source: AgentForkSource) -> some View {
+        let directory: String = if case let .otherDirectory(path) = destination {
+            path
+        } else {
+            source.workingDirectory
+        }
+        Text(directory).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        if let directorySource = configuration.directorySource {
+            DisclosureGroup("Choose Other Directory", isExpanded: $showsDirectoryBrowser) {
+                if showsDirectoryBrowser {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Directory on Host", text: $draftDirectory, prompt: Text(source.workingDirectory))
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                        #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                        #endif
+                            .disabled(isCreatingDirectory)
+                            .accessibilityIdentifier("agentFork.directory")
+                        RoomDirectoryBrowser(
+                            path: Binding(get: { draftDirectory.isEmpty ? directory : draftDirectory }, set: { draftDirectory = $0 }),
+                            source: directorySource, isCreatingDirectory: $isCreatingDirectory
+                        )
+                        Button("Use This Directory") {
+                            let path = draftDirectory.isEmpty ? directory : draftDirectory
+                            destination = path == source.workingDirectory || path == source.workingDirectory + "/" ? .currentDirectory : .otherDirectory(path)
+                            showsDirectoryBrowser = false
+                        }
+                        .disabled(isCreatingDirectory || !RoomDirectoryPath.isValid(draftDirectory.isEmpty ? directory : draftDirectory))
+                        .accessibilityIdentifier("agentFork.confirmDirectory")
+                    }
+                    .padding(.top, 8)
+                }
+            }
+            .disabled(isLaunching || isCreatingDirectory)
+            .accessibilityIdentifier("agentFork.chooseDirectory")
+        }
+        if case .otherDirectory = destination {
+            Button("Use Source Directory") {
+                destination = .currentDirectory
+                draftDirectory = ""
+            }
+            .disabled(isLaunching || isCreatingDirectory)
+        }
+        Toggle("In New Worktree", isOn: Binding(
+            get: { destination == .worktree },
+            set: { enabled in
+                destination = enabled ? .worktree : .currentDirectory
+                if enabled {
+                    showsDirectoryBrowser = false
+                    draftDirectory = ""
+                }
+            }
+        ))
+        .disabled(isLaunching || isCreatingDirectory)
+        .accessibilityIdentifier("agentFork.worktree")
+    }
+
+    @ViewBuilder
+    private var providerFields: some View {
+        if let preparation, preparation.source == source {
+            let settings = preparation.sourceSettings
+            let providers = preparation.providers ?? []
+            if !providers.isEmpty {
+                Picker("Target Provider", selection: $targetProviderID) {
+                    ForEach(providers) { provider in
+                        Text(provider.name).tag(Optional(provider.id))
+                    }
+                    if let providerID = settings?.providerID, !providers.contains(where: { $0.id == providerID }) {
+                        Text(providerID).tag(Optional(providerID))
+                    }
+                    Text(settings != nil && settings?.providerID == nil ? "Source CLI configuration" : "Current CLI configuration").tag(String?.none)
+                }
+                .pickerStyle(.menu)
+                .disabled(isLaunching)
+                .accessibilityIdentifier("agentFork.provider")
+            }
+            if let settings, settings.providerID == targetProviderID {
+                LabeledContent("Model", value: settings.modelSelection?.model ?? "Source settings")
+                LabeledContent("Reasoning Effort", value: settings.modelSelection?.effort ?? "Source settings")
             }
         }
     }
@@ -386,10 +404,9 @@ public struct AgentForkPanel: View {
     private func makeRequest() throws -> ForkAgentSession {
         guard let source else { throw AgentForkError("Choose a source Agent.") }
         return try configuration.forkRequest(
-            source: source, preparation: preparation, name: forkName,
+            source: source, preparation: preparation, destination: destination, name: forkName,
             allowUncommittedChanges: acceptsCleanWorktree,
-            targetProviderID: targetProviderID,
-            directory: directory
+            targetProviderID: targetProviderID
         )
     }
 
