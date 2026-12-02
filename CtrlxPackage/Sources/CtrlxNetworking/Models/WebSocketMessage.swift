@@ -503,7 +503,8 @@ public extension WebSocketMessage {
             }
 
             // Decrypt the payload
-            let decryptedData = try await e2eeService.decrypt(encryptedMessage.payload)
+            let plaintext = try await e2eeService.decrypt(encryptedMessage.payload)
+            let decryptedData = try RelayPlaintextCodec.decode(plaintext)
 
             // Decode the inner message
             let decoder = JSONDecoder()

@@ -184,6 +184,16 @@ struct WebSocketController: RouteCollection {
         }
         guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
 
+        if let principal {
+            let budget = req.application.relayAccessLimits.ingressBudget
+            guard
+                inbound.configureAccountBudget(budget, account: principal.accountID),
+                heartbeats.configureAccountBudget(budget, account: principal.accountID) else {
+                try? await ws.close(code: .policyViolation)
+                return
+            }
+        }
+
         // Register exactly once. The FIFO keeps early frames buffered until this
         // socket is registered and validated, so message handling never needs to
         // mutate connection ownership.
@@ -249,7 +259,7 @@ struct WebSocketController: RouteCollection {
                 frame: frame, ws: ws, pairId: pairId, deviceType: deviceType,
                 connectionHub: connectionHub, relayService: relayService,
                 access: access, principal: principal, pairingService: pairingService,
-                limits: req.application.relayAccessLimits, logger: req.logger
+                limits: req.application.relayAccessLimits, logger: req.logger, metrics: metricsService
             )
         }
         await inbound.consume { event in
@@ -267,7 +277,8 @@ struct WebSocketController: RouteCollection {
                     principal: principal,
                     pairingService: pairingService,
                     limits: req.application.relayAccessLimits,
-                    logger: req.logger
+                    logger: req.logger,
+                    metrics: metricsService
                 )
             case .connected:
                 guard await connectionHub.isCurrent(pairId: pairId, deviceType: deviceType, webSocket: ws) else { return }
@@ -292,7 +303,8 @@ private func handleIncomingMessage(
     principal: RelayPrincipal?,
     pairingService: PairingService,
     limits: RelayAccessLimits,
-    logger: Logger
+    logger: Logger,
+    metrics: MetricsService
 ) async {
     // A replaced half-open socket may still deliver a frame after its successor
     // registered. It must never reclaim routing or relay stale traffic.
@@ -302,7 +314,53 @@ private func handleIncomingMessage(
     }
 
     do {
+        await metrics.observe(.socketQueue, since: frame.receivedAt)
         let data = frame.data
+        if RelayTransportFrame.recognizes(data) {
+            let chunk = try RelayTransportFrame(decoding: data)
+            let target: DeviceType = deviceType == .host ? .viewer : .host
+            guard
+                !chunk.isAcknowledgement, frame.kind == .binary,
+                await connectionHub.supportsTransport(pairId: pairId, deviceType: deviceType),
+                let destination = await connectionHub.getConnection(pairId: pairId, deviceType: target),
+                destination.relayTransportVersion == RelayTransportFrame.version else {
+                try await ws.close(code: .policyViolation)
+                return
+            }
+            // ACK bytes are Relay egress too; every class shares this budget.
+            let billedBytes = data.count + RelayTransportFrame.headerBytes
+            var chargedQuota: RelayQuotaStatus?
+            if let access, let principal {
+                let started = ContinuousClock.now
+                try await access.pace(principal, bytes: billedBytes)
+                await metrics.observe(.pacing, since: started)
+                try Task.checkCancellation()
+                guard
+                    !ws.isClosed, await connectionHub.isCurrent(pairId: pairId, deviceType: deviceType, webSocket: ws),
+                    await connectionHub.isCurrent(pairId: pairId, deviceType: target, webSocket: destination.webSocket) else {
+                    try await ws.close(code: .goingAway)
+                    return
+                }
+                let ledgerStarted = ContinuousClock.now
+                chargedQuota = try await access.admit(principal, bytes: billedBytes)
+                await metrics.observe(.ledger, since: ledgerStarted)
+            }
+            let started = ContinuousClock.now
+            guard try await connectionHub.forwardTransportChunk(data, frame: chunk, pairId: pairId, sender: deviceType, source: ws, expectedTarget: destination.webSocket) else {
+                try await ws.close(code: .goingAway)
+                return
+            }
+            await metrics.observe(.forwarding, since: started)
+            await metrics.incrementMessagesRelayed()
+            await metrics.recordTransportBytes(billedBytes, chunk: true)
+            if let quota = chargedQuota, quota.remainingBytes == 0, let principal {
+                await connectionHub.rejectAccess(
+                    RelayAccessFailure(code: .quotaExceeded, message: "Relay monthly traffic quota is exhausted.", quota: quota),
+                    pairID: pairId, accountID: principal.accountID, sourceWebSocket: ws
+                )
+            }
+            return
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if
@@ -314,21 +372,30 @@ private func handleIncomingMessage(
             if let access, let principal {
                 let target: DeviceType = deviceType == .host ? .viewer : .host
                 guard await connectionHub.getConnection(pairId: pairId, deviceType: target) != nil else { return }
+                let started = ContinuousClock.now
                 try await access.pace(principal, bytes: data.count)
+                await metrics.observe(.pacing, since: started)
                 try Task.checkCancellation()
                 guard
                     !ws.isClosed,
                     await connectionHub.isCurrent(pairId: pairId, deviceType: deviceType, webSocket: ws),
                     await connectionHub.getConnection(pairId: pairId, deviceType: target) != nil else { return }
+                let startedLedger = ContinuousClock.now
                 chargedQuota = try await access.admit(principal, bytes: data.count)
+                await metrics.observe(.ledger, since: startedLedger)
             }
-            await relayService.handleEncryptedFrame(
+            let startedForwarding = ContinuousClock.now
+            let sent = await relayService.handleEncryptedFrame(
                 rawEncryptedFrame,
                 kind: frame.kind,
                 pairId: pairId,
                 sender: deviceType,
                 sourceWebSocket: ws
             )
+            await metrics.observe(.forwarding, since: startedForwarding)
+            if sent {
+                await metrics.recordTransportBytes(data.count)
+            }
             if let quota = chargedQuota, quota.remainingBytes == 0, let principal {
                 await connectionHub.rejectAccess(
                     RelayAccessFailure(code: .quotaExceeded, message: "Relay monthly traffic quota is exhausted.", quota: quota),
@@ -364,6 +431,8 @@ private func handleIncomingMessage(
         }
     } catch is CancellationError {
         return
+    } catch is RelayTransportError {
+        try? await ws.close(code: .policyViolation)
     } catch {
         guard !Task.isCancelled, !ws.isClosed else { return }
         if let principal {

@@ -7,6 +7,31 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.12 — Rooms, bounded Relay transport and review access
+
+- Rename workspace containers to Rooms across Mac, iOS and the CLI, preserving
+  stored identities, wire fields and legacy CLI aliases. Show progress on
+  collapsed tab groups.
+- Negotiate bounded encrypted transport with forwarding acknowledgements,
+  shared-account scheduling, conditional previews/state/reads and pipelined
+  file downloads. Keep older peers on the legacy path and preserve account
+  metering. Upgrade the Relay before clients; delayed acknowledgements no
+  longer make Host browser audio wait batch by batch.
+- Add account-authenticated, one-use review invitations with a 30-day
+  redemption deadline, restart recovery and revocation. Pairing lasts until
+  explicitly removed; invitation redemption rejects remote cleartext URLs.
+- Add offline bilingual privacy policies and the published policy entry,
+  plus explicit provider-specific consent before cloud voice correction.
+  Preserve local input when consent is declined or withdrawn.
+- Prepare iOS privacy manifests and verified local Store archives/exports,
+  rejecting stale source, altered bundles and recursive export paths.
+  TestFlight/App Store upload remains blocked pending license and regional
+  review; physical-device acceptance remains outstanding.
+- Validation: 466 focused merge regressions, 47 additional tab-group
+  regressions, 7 script tests, iOS device SDK builds, SwiftFormat, documentation
+  links and repository boundary/diff checks passed. Native UI interaction,
+  public-network audio and iPhone acceptance are not implied by these checks.
+
 ## 3.1.11 — Global attention and Agent read synchronization
 
 - Add a shared Needs Attention model and a unified Mac status button for local

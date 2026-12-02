@@ -12,10 +12,12 @@ public struct PeerHelloMessage: Codable, Sendable {
     /// Minimum partner version the sending peer is willing to talk to.
     public let minRequiredPartnerVersion: String
 
+    public let relayTransportVersion: Int?
     public let quickPhraseSync: QuickPhraseSyncOffer?
     public let supportsStableAgentNotifications: Bool?
 
-    public init(appVersion: String, minRequiredPartnerVersion: String, quickPhraseSync: QuickPhraseSyncOffer? = nil, supportsStableAgentNotifications: Bool? = true) {
+    public init(appVersion: String, minRequiredPartnerVersion: String, quickPhraseSync: QuickPhraseSyncOffer? = nil, supportsStableAgentNotifications: Bool? = true, relayTransportVersion: Int? = RelayTransportFrame.version) {
+        self.relayTransportVersion = relayTransportVersion
         self.appVersion = appVersion
         self.minRequiredPartnerVersion = minRequiredPartnerVersion
         self.quickPhraseSync = quickPhraseSync
@@ -758,9 +760,18 @@ public struct ViewerConnectedMessage: Codable, Sendable {
     /// without waiting for a full re-pair.
     public let deviceName: String?
 
-    public init(publicKey: String, publicKeyId: String, deviceName: String? = nil) {
+    /// Stable for one Relay socket, including registration/presence refreshes.
+    public let connectionID: UUID?
+
+    public init(publicKey: String, publicKeyId: String, deviceName: String? = nil, connectionID: UUID? = nil) {
         self.publicKey = publicKey
         self.publicKeyId = publicKeyId
         self.deviceName = deviceName
+        self.connectionID = connectionID
+    }
+
+    public func isSameConnection(as previous: Self?) -> Bool {
+        guard let connectionID, let previous else { return false }
+        return connectionID == previous.connectionID && publicKey == previous.publicKey && publicKeyId == previous.publicKeyId
     }
 }

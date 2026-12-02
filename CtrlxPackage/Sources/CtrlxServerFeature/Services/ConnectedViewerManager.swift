@@ -41,6 +41,9 @@ final public class ConnectedViewerManager {
 
     /// Called when session state is requested by any viewer
     public var onSessionStateRequest: (@Sendable () async -> SessionStateMessage)?
+    private var sessionStateBuild: Task<SessionStateMessage, Never>?
+    private var stateBroadcast: Task<Void, Never>?
+    private var stateBroadcastRequested = false
 
     /// Called when partner's public key is received (for persisting to settings)
     public var onPartnerKeyReceived: (@MainActor @Sendable (String, String, String) async -> Void)?
@@ -356,12 +359,37 @@ final public class ConnectedViewerManager {
     }
 
     /// Push session state to all connected viewers.
-    public func pushSessionStateToAll() async {
-        await withTaskGroup(of: Void.self) { group in
-            for connection in connections.values where connection.state.isConnected && connection.isViewerConnected {
-                group.addTask { await connection.pushSessionState() }
-            }
+    private func currentSessionState() async -> SessionStateMessage {
+        if let sessionStateBuild {
+            return await sessionStateBuild.value
         }
+        let build = Task { await onSessionStateRequest?() ?? SessionStateMessage(pairId: "", paneStates: [:]) }
+        sessionStateBuild = build
+        let result = await build.value
+        sessionStateBuild = nil
+        return result
+    }
+
+    public func pushSessionStateToAll() async {
+        stateBroadcastRequested = true
+        if let stateBroadcast {
+            await stateBroadcast.value
+            return
+        }
+        let broadcast = Task {
+            repeat {
+                stateBroadcastRequested = false
+                let snapshot = await currentSessionState()
+                // Each Viewer drains its own latest-state slot. One slow Viewer
+                // must not delay the next snapshot for the other connections.
+                for connection in connections.values where connection.state.isConnected && connection.isViewerConnected {
+                    _ = connection.enqueueSessionState(snapshot)
+                }
+            } while stateBroadcastRequested
+            stateBroadcast = nil
+        }
+        stateBroadcast = broadcast
+        await broadcast.value
     }
 
     /// Send a silent badge-update push to all connected viewers. Used after
@@ -419,7 +447,7 @@ final public class ConnectedViewerManager {
         }
 
         connection.onSessionStateRequest = { [weak self] in
-            await self?.onSessionStateRequest?() ?? SessionStateMessage(
+            await self?.currentSessionState() ?? SessionStateMessage(
                 pairId: "",
                 paneStates: [:]
             )

@@ -12,6 +12,28 @@ struct MetricsSnapshot: Sendable {
 /// Tracks monotonically-increasing counters for the relay server.
 /// Gauges are not stored here — they're queried live at render time.
 actor MetricsService {
+    enum TransportStage: String, CaseIterable { case socketQueue, pacing, ledger, forwarding }
+    private var transportDurations: [TransportStage: [Int]] = [:]
+    private var transportDurationSums: [TransportStage: Double] = [:]
+    private var transportBytes = 0
+    private(set) var transportChunksForwarded = 0
+    private static let latencyBuckets = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, Double.infinity]
+
+    func observe(_ stage: TransportStage, since start: ContinuousClock.Instant) {
+        let duration = start.duration(to: .now).components
+        let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1E18
+        let index = Self.latencyBuckets.firstIndex { seconds <= $0 } ?? Self.latencyBuckets.count - 1
+        transportDurations[stage, default: Array(repeating: 0, count: Self.latencyBuckets.count)][index] += 1
+        transportDurationSums[stage, default: 0] += seconds
+    }
+
+    func recordTransportBytes(_ count: Int, chunk: Bool = false) {
+        transportBytes += count
+        if chunk {
+            transportChunksForwarded += 1
+        }
+    }
+
     private(set) var messagesRelayedTotal = 0
     private(set) var pushNotificationsTotal = 0
     private(set) var trialStartsTotal = 0
@@ -56,6 +78,23 @@ actor MetricsService {
     /// Render the full Prometheus text exposition for a scrape.
     func render(snapshot: MetricsSnapshot, buildVersion: String) -> String {
         var lines: [String] = []
+
+        lines.append("# TYPE ctrlx_transport_chunks_forwarded_total counter")
+        lines.append("ctrlx_transport_chunks_forwarded_total \(transportChunksForwarded)")
+        lines.append("# TYPE ctrlx_transport_forwarded_bytes_total counter")
+        lines.append("ctrlx_transport_forwarded_bytes_total \(transportBytes)")
+        lines.append("# TYPE ctrlx_transport_stage_seconds histogram")
+        for stage in TransportStage.allCases {
+            let values = transportDurations[stage] ?? Array(repeating: 0, count: Self.latencyBuckets.count)
+            var cumulative = 0
+            for (index, bound) in Self.latencyBuckets.enumerated() {
+                cumulative += values[index]
+                let label = bound.isInfinite ? "+Inf" : String(bound)
+                lines.append("ctrlx_transport_stage_seconds_bucket{stage=\"\(stage.rawValue)\",le=\"\(label)\"} \(cumulative)")
+            }
+            lines.append("ctrlx_transport_stage_seconds_count{stage=\"\(stage.rawValue)\"} \(cumulative)")
+            lines.append("ctrlx_transport_stage_seconds_sum{stage=\"\(stage.rawValue)\"} \(transportDurationSums[stage, default: 0])")
+        }
 
         lines.append("# HELP ctrlx_messages_relayed_total Total encrypted messages relayed since process start.")
         lines.append("# TYPE ctrlx_messages_relayed_total counter")

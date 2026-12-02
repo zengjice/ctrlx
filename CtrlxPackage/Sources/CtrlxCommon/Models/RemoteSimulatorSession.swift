@@ -17,6 +17,7 @@ final public class RemoteSimulatorSession {
     private var inputError: String?
     private var previewError: String?
     public var frameMaxDimension = 1_024
+    @ObservationIgnored private let previewPoller = RemotePreviewPoller()
     public private(set) var controlID: UUID?
     public private(set) var isTakingControl = false
     public private(set) var clipboardMessage: String?
@@ -62,11 +63,11 @@ final public class RemoteSimulatorSession {
         sourcePaneID: String,
         createsNew: Bool = false,
         client: ViewerRelayClient,
-        inputBinding: ViewerWorkspaceInputBinding,
+        inputBinding: ViewerWorkspaceInputBinding
     ) async throws -> RemoteSimulatorTab {
         let result = try await client.sendCommand(
             OpenPaneSimulator(sessionName: sessionName, sourcePaneID: sourcePaneID, createsNew: createsNew),
-            paneId: sourcePaneID, timeout: 240, inputBinding: inputBinding,
+            paneId: sourcePaneID, timeout: 240, inputBinding: inputBinding
         ).get()
         try Task.checkCancellation()
         _ = try inputBinding.expectedPane(current: client.workspaceInputState.binding(paneID: sourcePaneID))
@@ -100,6 +101,7 @@ final public class RemoteSimulatorSession {
                 let sentControl = controlID
                 let response = try await requestFrame(tab, maxDimension: frameMaxDimension)
                 guard epoch == current else { return }
+                previewPoller.received(unchanged: preview?.contentID == response.contentID)
                 tab = response.tab
                 preview = response
                 previewError = nil
@@ -114,11 +116,12 @@ final public class RemoteSimulatorSession {
                 guard epoch == current else { return }
                 previewError = error.localizedDescription
             }
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            await previewPoller.wait()
         }
     }
 
     public func stop() {
+        previewPoller.wake()
         epoch = UUID()
         releaseControl()
         preview = nil
@@ -131,7 +134,7 @@ final public class RemoteSimulatorSession {
             surfaceID: surfaceID,
             controlID: controlID,
             generation: generation ?? self.generation,
-            operation: operation,
+            operation: operation
         )
     }
 
@@ -154,7 +157,7 @@ final public class RemoteSimulatorSession {
                     surfaceID: sent.surfaceID,
                     controlID: result.controlID,
                     generation: result.generation,
-                    operation: .releaseControl,
+                    operation: .releaseControl
                 ))
                 return
             }
@@ -206,7 +209,7 @@ final public class RemoteSimulatorSession {
                 phase: phase,
                 x: pointer.x / Double(displayed.frame.width),
                 y: pointer.y / Double(displayed.frame.height),
-                geometry: geometry,
+                geometry: geometry
             ))
         case .copy: copy()
         case let .paste(content): submit(.paste(content))
@@ -215,6 +218,7 @@ final public class RemoteSimulatorSession {
     }
 
     private func submit(_ operation: RemoteSimulatorControlOperation) {
+        previewPoller.wake()
         guard controlID != nil, let control, preview != nil else { return }
         guard inputs.count < 32 else {
             releaseControl()
@@ -243,6 +247,7 @@ final public class RemoteSimulatorSession {
                 let sent = request(operation, generation: generation)
                 do {
                     let result = try await control(sent)
+                    previewPoller.wake()
                     guard
                         !Task.isCancelled, inputEpoch == current, controlID == sent.controlID,
                         result.controlID == controlID, result.generation == generation else { return }
@@ -278,9 +283,11 @@ final public class RemoteSimulatorSession {
 
     private func requestFrame(_ tab: RemoteSimulatorTab, maxDimension: Int) async throws -> RemoteSimulatorResponse {
         try Task.checkCancellation()
+        let cached = preview
         let response = try await send(BrowseSimulator(
             sessionName: tab.sessionName, tabID: tab.id, frameMaxDimension: maxDimension, surfaceID: surfaceID, controlID: controlID,
-        ))
+            knownFrameID: cached?.contentID
+        )).restoringFrame(from: cached, requestedID: cached?.contentID)
         try Task.checkCancellation()
         guard
             response.tab.id == tab.id, response.tab.sessionName == tab.sessionName,

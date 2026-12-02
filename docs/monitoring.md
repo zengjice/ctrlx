@@ -133,3 +133,39 @@ When `host-oom-kill`, `host-load-high`, or `host-swap-thrash` fires, the relay i
 2. `ssh root@$DEPLOY_HOST 'docker stats --no-stream'` — find the container hogging memory or CPU.
 3. `ssh root@$DEPLOY_HOST 'journalctl -k --since "30 min ago" | grep -i oom'` — find the OOM victim.
 4. If a container is in a restart loop, apply a `--memory` cgroup limit so it dies in its own cgroup without taking down the host: `docker update --memory=2g --memory-swap=2g <name>`.
+
+## Transport observations
+
+Relay exports fixed-cardinality `ctrlx_transport_stage_seconds` histograms with
+`stage` = `socketQueue`, `pacing`, `ledger`, `forwarding`;
+`ctrlx_transport_forwarded_bytes_total` (successful application writes, including
+v2 forwarding ACKs), and `ctrlx_transport_chunks_forwarded_total` (v2 data chunks).
+No account/pane/URL labels or plaintext inspection are required. These are process
+counters, not the durable account ledger or NIC/TLS byte counters. The ledger
+admits before writing, so a failed write can still have reserved/charged bytes.
+`pacing` includes account contention and bandwidth prepayment; `ledger` includes
+its actor/DB wait and admission transaction. Their boundaries do not overlap.
+
+Example P95 and application egress queries:
+
+```promql
+histogram_quantile(0.95, sum by (le, stage) (rate(ctrlx_transport_stage_seconds_bucket[5m])))
+rate(ctrlx_transport_forwarded_bytes_total[5m]) * 8
+```
+
+Shared Apple clients aggregate fixed business categories (interactive, terminal,
+state, preview, audio, file, background) in `RelayTrafficMetrics`. Debug logs every
+10 seconds of outbound activity report message count, raw-data sample count/raw
+bytes, business JSON, sealed bytes and successfully written wire bytes, plus
+histogram buckets for encoding, pure encryption/decryption, decoding, source queue,
+forwarding ACK and command RTT. For text/state without a raw binary payload, use
+JSON bytes; do not treat a missing raw sample as a zero-cost message. ACK timings
+measure local send to Relay feedback, not remote display latency. Existing terminal
+rendering metrics remain the display-side measure. Never subtract clocks from
+different devices without synchronization.
+
+Compare idle, terminal bursts, static/dynamic previews, audio and file transfers,
+then repeat with multiple Viewers and both directions active. Cross-check Relay
+bytes against account usage and NIC egress; proxy/TLS/TCP/heartbeat/APNs traffic
+must be accounted for separately. Collect production observations before replacing
+connection topology, introducing direct/WebRTC media, or relaxing durable billing.

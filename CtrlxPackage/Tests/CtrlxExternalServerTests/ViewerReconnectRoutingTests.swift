@@ -255,6 +255,9 @@ extension EnvSerializedSuites {
                 let hostWS = try await connectClient(
                     port: port, query: "pairId=\(pairId)&deviceType=host&deviceId=host-order", collector: host
                 )
+                // Client upgrade completion precedes the server's registration task.
+                // This test expects the Host to receive the later Viewer presence event.
+                try #require(await waitUntil { await app.connectionHub.isHostConnected(pairId: pairId) })
                 let viewerWS = try await connectClient(
                     port: port, query: "pairId=\(pairId)&deviceType=viewer&deviceId=viewer-order", collector: viewer
                 )

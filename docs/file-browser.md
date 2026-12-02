@@ -841,6 +841,16 @@ remain runtime acceptance checks, not assertions about the download cache size.
 
 ## Transport and bounds
 
+Explicit remote downloads use at most two 128 KiB read requests in flight. Results
+are validated and appended in offset order; a legacy Host's short read cancels and
+joins speculation before resuming at the returned offset. Cancellation/failure
+joins pending reads before discarding the partial local copy. Existing path,
+revision, offset, size and final validation remain in place. Upload commands retain
+their per-upload order; negotiated Relay v2 fragments both directions into bounded
+16 KiB transport chunks so file traffic can share the connection with interaction.
+See [shared Relay transport](streaming-architecture.md#shared-relay-transport-version-2).
+
+
 `BrowseFiles` uses the existing encrypted command/response connection. The Host
 advertises optional `supportsFileBrowsing`; missing/false capability fails before
 sending a command, with an upgrade message. The opaque Relay needs no deployment.

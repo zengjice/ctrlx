@@ -2510,3 +2510,15 @@ Release-21 单台输入专项：实际同步 401×930 pt 产品画布，两档�
 - [simslim 上游容量演示与测量说明](https://github.com/MobAI-App/simslim/blob/e752a72898ca69f703c74dc79b7b047a4f2093a3/README.md)、[per-UDID 离线配置](https://github.com/MobAI-App/simslim/blob/e752a72898ca69f703c74dc79b7b047a4f2093a3/disabled_store.go)、[进程 footprint 测量](https://github.com/MobAI-App/simslim/blob/e752a72898ca69f703c74dc79b7b047a4f2093a3/measure.go)
 
 Release-18 将 `currentGeometry` 改为读取显示回调维护的缓存，移除每次输入中的同步 display RPC。表面或属性变化先清空缓存，只有同一 display、最新刷新代次才能写回；几何尚未就绪时拒绝触点，未改变 GPU 帧复制、独立租约或呈现路径。26 项相关 Swift 回归通过，签名开发 DMG SHA-256 为 `e6de2b35e9302f442e934eca483e080c7c6d68b7d2d185b3bcfa75c172387637`，已隔离安装。两档各首次点击单列、30 次暖点击，全部 AX 计数正确；standard 完整按下 / 抬起 p95 为 7.44 / 13.28 ms，balanced 为 7.92 / 15.44 ms，10 ms 全部输入预算未通过。worker 开始处理到原生发送的 p95 降至 standard 0.221 / 0.153 ms、balanced 0.302 / 0.203 ms；worker 排队 p95 为 6.42 / 11.94 ms、7.41 / 7.82 ms。该比较支持移除同步几何查询的输入收益，不把剩余队列等待完全归因于主线程调度。分段逐事件求和核对通过，分位数不相加；随后真实 Agent 矩阵在 standard 的 landscape-right 旋转确认中遇到暂时为空的缓存而失败，未继续 balanced。已经通过的长按、拖动、一次旋转与旧引用拒绝不代替完整矩阵通过，失败后设备已在 finally 中关闭。Release-19 正在修复：观察请求恢复主动几何读取，触点校验仍读取回调缓存；另将无界面的原生 worker 状态、输入及帧生命周期移到单一串行 I/O 队列，输入依赖顺序与 GPU 租约保持不变。证据为 `release-18-final-perf/input-stages-summary.json`、`release-18-source-validation.json` 与 `release-18-dmg-installation.json`。本构建尚无新的完整显示、CPU、双台或去重内存资格结果。
+
+## Conditional Viewer previews
+
+`BrowseSimulator.knownFrameID` opts into a content hash covering JPEG, dimensions,
+input geometry epoch/version, tab ID and generation. Unchanged responses retain
+current metadata and an explicit marker, with an empty JPEG only for that opted-in
+request. The shared Viewer session restores its exact cached base before existing
+frame/control validation; legacy requests receive full frames. Idle polling backs
+off from 180 ms to at most 2 seconds, with immediate wake on input and completion,
+retaining the 20-second control lease and existing visibility cancellation. This
+uses the existing capture path, not a new Simulator streaming subscription.
+See [shared transport](streaming-architecture.md#shared-relay-transport-version-2).

@@ -640,6 +640,7 @@
                 controlID = lease.id
             }
             return RemoteSimulatorResponse(tab: remoteDescriptor(state), frame: frame, controlID: controlID, generation: state.generation)
+                .omittingUnchangedFrame(knownID: request.knownFrameID)
         }
 
         func disconnectSimulatorViewer(_ viewerID: String) {
