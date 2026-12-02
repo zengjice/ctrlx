@@ -805,17 +805,18 @@
                 }
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: definition, isNew: false, createAgent: nil, initialInstances: [instance]))
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.contentView = hosting
-            window.orderBack(nil)
-            defer { window.close() }
-            try await click("workflow-step-toggle-\(step.id)", in: window)
-            try await wait { element("workflow-step-initial-task-\(step.id)", in: window) != nil }
             let originalPolicy = definition.initialTask(for: step)
             let policies: [AgentWorkflowNode.InitialTask] = [originalPolicy, originalPolicy == .omit ? .textAndAttachments : .omit, originalPolicy == .omit ? .omit : .textAndAttachments]
+            var current = definition
             for (index, expectedPolicy) in policies.enumerated() {
+                let hosting = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: current, isNew: false, createAgent: nil, initialInstances: [instance]))
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer { window.close() }
+                try await click("workflow-step-toggle-\(step.id)", in: window)
+                try await wait { element("workflow-step-initial-task-\(step.id)", in: window) != nil }
                 if index > 0 {
                     try await click("workflow-step-initial-task-\(step.id)", in: window)
                 }
@@ -829,6 +830,7 @@
                 #expect(input.text.contains("Original task") == (expectedPolicy != .omit))
                 #expect(input.attachmentIDs == (expectedPolicy == .textAndAttachments ? [image] : []))
                 #expect(definition.nodes[1].initialTask == policy)
+                current = value
             }
         }
 
