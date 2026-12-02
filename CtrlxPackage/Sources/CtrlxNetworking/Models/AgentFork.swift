@@ -102,21 +102,35 @@ public struct AgentForkWorktree: Codable, Sendable, Equatable {
 }
 
 public struct AgentForkPreparation: Codable, Sendable, Equatable {
+    public struct SourceSettings: Codable, Sendable, Equatable {
+        public let providerID: String?
+        public let modelSelection: AgentModelSelection?
+
+        public init(providerID: String?, modelSelection: AgentModelSelection?) {
+            self.providerID = providerID
+            self.modelSelection = modelSelection
+        }
+    }
+
     public let source: AgentForkSource
     public let worktree: AgentForkWorktree?
     public let worktreeUnavailableReason: String?
     public let providers: [AgentProviderOption]?
+    /// Older Hosts omit this field and only support inheritance for Quick Fork.
+    public let sourceSettings: SourceSettings?
 
     public init(
         source: AgentForkSource,
         worktree: AgentForkWorktree?,
         worktreeUnavailableReason: String? = nil,
-        providers: [AgentProviderOption]? = nil
+        providers: [AgentProviderOption]? = nil,
+        sourceSettings: SourceSettings? = nil
     ) {
         self.source = source
         self.worktree = worktree
         self.worktreeUnavailableReason = worktreeUnavailableReason
         self.providers = providers
+        self.sourceSettings = sourceSettings
     }
 }
 
@@ -156,7 +170,7 @@ public struct ForkAgentSession: CommandSpec, Equatable {
     public let workingDirectory: String?
     /// Optional target Provider. `nil` uses the current CLI configuration.
     public let targetProviderID: String?
-    /// Quick Fork keeps the verified source invocation instead of launch defaults.
+    /// Keep the verified source Provider and invocation instead of launch defaults.
     public let inheritsSourceConfiguration: Bool?
     public init(
         requestID: UUID = UUID(),
@@ -177,8 +191,8 @@ public struct ForkAgentSession: CommandSpec, Equatable {
     }
 
     public func validateName() throws {
-        if inheritsSourceConfiguration == true, worktree != nil || workingDirectory != nil || targetProviderID != nil {
-            throw AgentForkError("An inherited Fork must keep its source directory and Provider.")
+        if inheritsSourceConfiguration == true, targetProviderID != nil {
+            throw AgentForkError("An inherited Fork must keep its source Provider.")
         }
         if let windowName {
             guard

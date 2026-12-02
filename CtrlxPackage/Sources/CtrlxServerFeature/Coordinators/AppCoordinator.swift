@@ -202,9 +202,13 @@
                     windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
                     await refreshAgentCommandIdentity()
                 },
-                inherit: { [weak self] source in
+                inherit: { [weak self] source, projectPath in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
-                    return try await inheritedAgentForkLaunch(source)
+                    return try await inheritedAgentForkLaunch(source, projectPath: projectPath)
+                },
+                sourceSettings: { [weak self] source in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await prepareAgentForkSourceSettings(source)
                 },
                 sourceInvocation: { [weak self] source in
                     guard let self else { throw AgentForkError("Host is shutting down.") }

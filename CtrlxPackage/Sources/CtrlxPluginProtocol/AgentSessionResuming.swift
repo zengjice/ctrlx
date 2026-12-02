@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Foundation
 
 /// Native recovery is optional and does not change the sidecar wire contract.
@@ -48,19 +49,23 @@ public struct AgentResumeInvocation: Sendable {
     public let configurationRoots: [String: String]
     public let providerID: String?
     public let version: String?
+    /// Verified model selection for a native Fork, never persisted for Resume.
+    public var forkModelSelection: AgentModelSelection?
 
     public init(
         executable: String,
         arguments: [String],
         configurationRoots: [String: String] = [:],
         providerID: String? = nil,
-        version: String? = nil
+        version: String? = nil,
+        forkModelSelection: AgentModelSelection? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
         self.configurationRoots = configurationRoots
         self.providerID = providerID
         self.version = version
+        self.forkModelSelection = forkModelSelection
     }
 }
 
@@ -108,7 +113,8 @@ public enum AgentResumeArguments {
     public static func capture(
         _ arguments: [String], values: Set<String>, flags: Set<String>,
         ignoredValues: Set<String>, ignoredFlags: Set<String>, aliases: [String: String] = [:],
-        configKeys: Set<String> = [], ignoredConfigPrefixes: Set<String> = []
+        configKeys: Set<String> = [], ignoredConfigPrefixes: Set<String> = [],
+        valueOverrides: [(String, String)] = [], configOverrides: [String: String] = [:]
     ) throws -> [String] {
         var result: [String] = []
         var index = 0
@@ -146,16 +152,22 @@ public enum AgentResumeArguments {
                 guard configKeys.contains(name), override.contains("=") else {
                     throw AgentResumeConfigurationError("A custom startup configuration cannot be restored automatically: \(name)")
                 }
-                result += [key, override]
+                if configOverrides[name] == nil {
+                    result += [key, override]
+                }
             } else if values.contains(key) {
-                try result += [key, value()]
+                let captured = try value()
+                if !valueOverrides.contains(where: { $0.0 == key }) {
+                    result += [key, captured]
+                }
             } else if flags.contains(key), inline == nil {
                 result.append(key)
             } else {
                 throw AgentResumeConfigurationError("An unsupported startup option must be restored manually: \(key)")
             }
         }
-        return result
+        return result + valueOverrides.flatMap { [$0.0, $0.1] }
+            + configOverrides.sorted { $0.key < $1.key }.flatMap { ["--config", "\($0.key)=\($0.value)"] }
     }
 }
 

@@ -21,7 +21,7 @@ struct AgentForkConfigurationTests {
     func callbackIsolation() async throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
         var calls = 0
-        let config = AgentForkConfiguration(sources: [source], destination: .currentDirectory, prepare: { source in
+        let config = AgentForkConfiguration(sources: [source], prepare: { source in
             MainActor.preconditionIsolated()
             await Task.detached { }.value
             MainActor.preconditionIsolated()
@@ -45,9 +45,9 @@ struct AgentForkConfigurationTests {
     }
 
     private func configuration(
-        sources: [AgentForkSource], destination: AgentForkDestination, directorySource: RoomDirectorySource? = nil
+        sources: [AgentForkSource], directorySource: RoomDirectorySource? = nil
     ) -> AgentForkConfiguration {
-        AgentForkConfiguration(sources: sources, destination: destination, directorySource: directorySource, prepare: { _ in
+        AgentForkConfiguration(sources: sources, directorySource: directorySource, prepare: { _ in
             Issue.record("Validating a draft must not send a preparation request")
             throw CancellationError()
         }, fork: { _ in Issue.record("Validating a draft must not create a window") })
@@ -78,13 +78,8 @@ struct AgentForkConfigurationTests {
             for mixed in [false, true] {
                 let panes = mixed ? [agy, pane("%1", index: 1)] : [agy]
                 let sources = AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: "%9")
-                let menu = AgentForkMenu(sources: sources, unavailableReason: nil, sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes), choose: { _ in })
-                guard case let .submenu(_, _, _, _, items) = menu.contextMenuItem else { Issue.record("Missing native Fork submenu")
-                    return
-                }
-                let buttons = items.compactMap(buttonParts)
-                #expect(buttons.prefix(3).count == 3)
-                #expect(buttons.prefix(3).allSatisfy { $0.isEnabled == mixed })
+                let button = AgentForkButton(sources: sources, unavailableReason: nil, sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes), open: { })
+                #expect(buttonParts(button.contextMenuItem)?.isEnabled == mixed)
                 #expect(sources.map(\.pluginID) == (mixed ? ["codex"] : []))
                 #expect(AgentForkSource(pane: agy) != nil)
             }
@@ -105,27 +100,53 @@ struct AgentForkConfigurationTests {
     @Test("Current-directory Fork needs no Git preparation or dirty-file approval")
     func currentDirectory() throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
-        let config = configuration(sources: [source], destination: .currentDirectory)
-        #expect(try config.worktreeRequest(source: source, preparation: nil, name: "", allowUncommittedChanges: false) == nil)
+        let config = configuration(sources: [source])
+        #expect(try config.worktreeRequest(source: source, preparation: nil, destination: .currentDirectory, name: "", allowUncommittedChanges: false) == nil)
     }
 
     @Test("Fork preserves the form's official, custom and explicit CLI Provider selections", arguments: ["openai", "custom", nil] as [String?])
     func providerSelection(providerID: String?) throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
-        let config = configuration(sources: [source], destination: .currentDirectory)
+        let config = configuration(sources: [source])
         let request = try config.forkRequest(
             source: source, preparation: nil, name: "fork", allowUncommittedChanges: false, targetProviderID: providerID
         )
         #expect(request.targetProviderID == providerID)
     }
 
+    @Test("Choosing the source Provider inherits its settings at every destination", arguments: [nil, "custom"] as [String?])
+    func sourceProviderSelection(providerID: String?) throws {
+        let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
+        let directorySource = RoomDirectorySource(id: "host", list: { _ in throw CancellationError() })
+        let config = configuration(sources: [source], directorySource: directorySource)
+        let prepared = AgentForkPreparation(
+            source: source, worktree: .init(repositoryRoot: "/Host/repo", primaryRoot: "/Host/repo", head: "HEAD", relativeDirectory: "", hasUncommittedChanges: false),
+            sourceSettings: .init(providerID: providerID, modelSelection: .init(model: "source-model", effort: "high"))
+        )
+        for destination: AgentForkDestination in [.currentDirectory, .otherDirectory("/Other"), .worktree] {
+            let request = try config.forkRequest(
+                source: source, preparation: prepared, destination: destination, name: "fork",
+                allowUncommittedChanges: false, targetProviderID: providerID
+            )
+            #expect(request.inheritsSourceConfiguration == true)
+            #expect(request.targetProviderID == nil)
+            #expect((request.worktree != nil) == (destination == .worktree))
+            #expect(request.workingDirectory == (destination == .otherDirectory("/Other") ? "/Other" : nil))
+        }
+        let override = try config.forkRequest(
+            source: source, preparation: prepared, name: "fork", allowUncommittedChanges: false, targetProviderID: "different"
+        )
+        #expect(override.inheritsSourceConfiguration == nil)
+        #expect(override.targetProviderID == "different")
+    }
+
     @Test("Mac/iOS current-directory Fork uses the entered window name without needing Git", arguments: ["codex", "claude-code"])
     func currentDirectoryName(agent: String) throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1, agent: agent)))
-        let config = configuration(sources: [source], destination: .currentDirectory)
+        let config = configuration(sources: [source])
         let request = try config.forkRequest(
             source: source, preparation: nil, name: "  我的 Fork  ", allowUncommittedChanges: false,
-            targetProviderID: nil, directory: "/Other Place"
+            targetProviderID: nil
         )
         #expect(request.windowName == "我的 Fork")
         #expect(request.worktree == nil)
@@ -142,31 +163,31 @@ struct AgentForkConfigurationTests {
     func arbitraryDirectory() throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
         let directorySource = RoomDirectorySource(id: "host", list: { _ in throw CancellationError() })
-        let config = configuration(sources: [source], destination: .otherDirectory, directorySource: directorySource)
+        let config = configuration(sources: [source], directorySource: directorySource)
         let request = try config.forkRequest(
-            source: source, preparation: nil, name: "elsewhere", allowUncommittedChanges: false,
-            targetProviderID: nil, directory: "~/Other Project"
+            source: source, preparation: nil, destination: .otherDirectory("~/Other Project"), name: "elsewhere", allowUncommittedChanges: false,
+            targetProviderID: nil
         )
         #expect(request.workingDirectory == "~/Other Project")
         #expect(request.worktree == nil)
         let unchanged = try config.forkRequest(
-            source: source, preparation: nil, name: "current", allowUncommittedChanges: false,
-            targetProviderID: nil, directory: source.workingDirectory
+            source: source, preparation: nil, destination: .otherDirectory(source.workingDirectory), name: "current", allowUncommittedChanges: false,
+            targetProviderID: nil
         )
         #expect(unchanged.workingDirectory == nil)
-        for directory in [nil, "", "  ", "relative", "~/line\nbreak"] as [String?] {
+        for directory in ["", "  ", "relative", "~/line\nbreak"] {
             #expect(throws: AgentForkError.self) {
                 try config.forkRequest(
-                    source: source, preparation: nil, name: "elsewhere", allowUncommittedChanges: false,
-                    targetProviderID: nil, directory: directory
+                    source: source, preparation: nil, destination: .otherDirectory(directory), name: "elsewhere", allowUncommittedChanges: false,
+                    targetProviderID: nil
                 )
             }
         }
-        let legacyHost = configuration(sources: [source], destination: .otherDirectory)
+        let legacyHost = configuration(sources: [source])
         #expect(throws: AgentForkError.self) {
             try legacyHost.forkRequest(
-                source: source, preparation: nil, name: "legacy", allowUncommittedChanges: false,
-                targetProviderID: nil, directory: "/other"
+                source: source, preparation: nil, destination: .otherDirectory("/other"), name: "legacy", allowUncommittedChanges: false,
+                targetProviderID: nil
             )
         }
     }
@@ -174,20 +195,20 @@ struct AgentForkConfigurationTests {
     @Test("Mac/iOS worktree drafts share one name; correcting a conflict gets a fresh retry identity", arguments: ["codex", "claude-code"])
     func namedWorktree(agent: String) throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1, agent: agent)))
-        let config = configuration(sources: [source], destination: .worktree)
+        let config = configuration(sources: [source])
         let preparation = AgentForkPreparation(source: source, worktree: .init(
             repositoryRoot: "/Host/repo", primaryRoot: "/Host/repo", head: "source-head", relativeDirectory: "", hasUncommittedChanges: false
         ))
         for name in ["", "  "] {
             #expect(throws: AgentForkError.self) {
                 try config.forkRequest(
-                    source: source, preparation: preparation, name: name, allowUncommittedChanges: false, targetProviderID: nil
+                    source: source, preparation: preparation, destination: .worktree, name: name, allowUncommittedChanges: false, targetProviderID: nil
                 )
             }
         }
         let first = try config.forkRequest(
-            source: source, preparation: preparation, name: "  feature  ", allowUncommittedChanges: false,
-            targetProviderID: nil, directory: "/other"
+            source: source, preparation: preparation, destination: .worktree, name: "  feature  ", allowUncommittedChanges: false,
+            targetProviderID: nil
         )
         #expect(first.windowName == "feature")
         #expect(first.worktree?.name == "feature")
@@ -195,7 +216,7 @@ struct AgentForkConfigurationTests {
         #expect(first.source.pluginID == agent)
         #expect(try preparation.worktree?.directory(name: #require(first.windowName)) == "/Host/repo/.worktrees/feature")
         let corrected = try config.forkRequest(
-            source: source, preparation: preparation, name: "feature-2", allowUncommittedChanges: false, targetProviderID: nil
+            source: source, preparation: preparation, destination: .worktree, name: "feature-2", allowUncommittedChanges: false, targetProviderID: nil
         )
         #expect(corrected.requestID != first.requestID)
         #expect(corrected.windowName == corrected.worktree?.name)
@@ -204,35 +225,35 @@ struct AgentForkConfigurationTests {
     @Test("Worktree review preserves the selected source HEAD and requires dirty-file acknowledgement", arguments: [false, true])
     func worktree(hasChanges: Bool) throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
-        let config = configuration(sources: [source], destination: .worktree)
+        let config = configuration(sources: [source])
         let preparation = AgentForkPreparation(source: source, worktree: .init(
             repositoryRoot: "/Host/repo", primaryRoot: "/Host/repo", head: "source-head", relativeDirectory: "src", hasUncommittedChanges: hasChanges
         ))
         if hasChanges {
-            #expect(throws: AgentForkError.self) { try config.worktreeRequest(source: source, preparation: preparation, name: "new", allowUncommittedChanges: false) }
+            #expect(throws: AgentForkError.self) { try config.worktreeRequest(source: source, preparation: preparation, destination: .worktree, name: "new", allowUncommittedChanges: false) }
         }
-        let request = try #require(try config.worktreeRequest(source: source, preparation: preparation, name: "new", allowUncommittedChanges: hasChanges))
+        let request = try #require(try config.worktreeRequest(source: source, preparation: preparation, destination: .worktree, name: "new", allowUncommittedChanges: hasChanges))
         #expect(request == .init(name: "new", expectedHead: "source-head", allowUncommittedChanges: hasChanges))
-        #expect(throws: AgentForkError.self) { try config.worktreeRequest(source: source, preparation: preparation, name: "../escape", allowUncommittedChanges: true) }
+        #expect(throws: AgentForkError.self) { try config.worktreeRequest(source: source, preparation: preparation, destination: .worktree, name: "../escape", allowUncommittedChanges: true) }
     }
 
     @Test("Switching source requires its own preparation; failed checks never downgrade to current-directory Fork")
     func mismatchedPreparation() throws {
         let codex = try #require(AgentForkSource(pane: pane("%1", index: 1)))
         let claude = try #require(AgentForkSource(pane: pane("%2", index: 2, agent: "claude-code")))
-        let config = configuration(sources: [codex, claude], destination: .worktree)
+        let config = configuration(sources: [codex, claude])
         let wrongSource = AgentForkPreparation(source: codex, worktree: .init(
             repositoryRoot: "/Host/repo", primaryRoot: "/Host/repo", head: "codex-head", relativeDirectory: "", hasUncommittedChanges: false
         ))
         let preparations: [AgentForkPreparation?] = [nil, wrongSource, .init(source: claude, worktree: nil, worktreeUnavailableReason: "Not a Git repository")]
         for preparation in preparations {
             #expect(throws: AgentForkError.self) {
-                try config.worktreeRequest(source: claude, preparation: preparation, name: "new", allowUncommittedChanges: true)
+                try config.worktreeRequest(source: claude, preparation: preparation, destination: .worktree, name: "new", allowUncommittedChanges: true)
             }
         }
         let differentWindow = try #require(AgentForkSource(pane: pane("%9", index: 9)))
         #expect(throws: AgentForkError.self) {
-            try configuration(sources: [codex], destination: .currentDirectory).worktreeRequest(source: differentWindow, preparation: nil, name: "", allowUncommittedChanges: false)
+            try configuration(sources: [codex]).worktreeRequest(source: differentWindow, preparation: nil, destination: .currentDirectory, name: "", allowUncommittedChanges: false)
         }
     }
 
@@ -260,11 +281,11 @@ struct AgentForkConfigurationTests {
     }
 
     #if os(macOS)
-        @Test("A blank Fork directory field browses the source Agent's current directory")
-        func browseSourceFromEmptyForkDirectory() async throws {
+        @Test("Fork starts with the directory browser collapsed")
+        func startsWithDirectoryBrowserCollapsed() async throws {
             let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
             var paths: [String] = []
-            let configuration = AgentForkConfiguration(sources: [source], destination: .otherDirectory, directorySource: .init(id: "host") { request in
+            let configuration = AgentForkConfiguration(sources: [source], directorySource: .init(id: "host") { request in
                 paths.append(request.path)
                 return .init(directory: request.path, parentDirectory: "/Host", isExactDirectory: true, entries: [])
             }, prepare: { .init(source: $0, worktree: nil) }, fork: { _ in
@@ -277,53 +298,28 @@ struct AgentForkConfigurationTests {
             window.orderBack(nil)
             defer { window.close() }
 
-            for _ in 0..<100 {
-                if !paths.isEmpty {
-                    break
-                }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            #expect(paths.first == source.workingDirectory)
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(paths.isEmpty)
         }
 
-        @Test("Native window context menu preserves every Fork destination and action")
+        @Test("Native window context menu opens one Fork form directly")
         func nativeForkContextMenu() throws {
             let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
-            var chosen: [AgentForkDestination] = []
-            let menu = AgentForkMenu(
-                sources: [source], unavailableReason: nil, sourceUnavailableReason: nil,
-                allowsOtherDirectory: true, choose: { chosen.append($0) }
-            )
-            guard case let .submenu(title, _, isEnabled, _, items) = menu.contextMenuItem else {
-                Issue.record("Expected a native Fork submenu")
-                return
-            }
-            let buttons = try items.map { try #require(buttonParts($0)) }
-            #expect(title == "Fork")
-            #expect(isEnabled)
-            #expect(buttons.map { $0.title } == ["In Current Directory", "In Other Directory…", "In New Worktree…"])
-            #expect(buttons.allSatisfy { $0.isEnabled })
-            for button in buttons {
-                button.action()
-            }
-            #expect(chosen == [.currentDirectory, .otherDirectory, .worktree])
+            var opened = false
+            let button = AgentForkButton(sources: [source], unavailableReason: nil, open: { opened = true })
+            let item = try #require(buttonParts(button.contextMenuItem))
+            #expect(item.title == "Fork")
+            #expect(item.isEnabled)
+            item.action()
+            #expect(opened)
         }
 
-        @Test("Native window context menu explains an unavailable Fork without hiding its submenu")
+        @Test("Native window context menu explains an unavailable Fork")
         func nativeForkContextMenuUnavailable() throws {
-            let menu = AgentForkMenu(
-                sources: [], unavailableReason: "Host is offline.", sourceUnavailableReason: nil,
-                allowsOtherDirectory: true, choose: { _ in }
-            )
-            guard case let .submenu(title, _, isEnabled, _, items) = menu.contextMenuItem else {
-                Issue.record("Expected a native Fork submenu")
-                return
-            }
-            let buttons = try items.map { try #require(buttonParts($0)) }
-            #expect(title == "Fork")
-            #expect(isEnabled)
-            #expect(buttons.map { $0.title } == ["In Current Directory", "In Other Directory…", "In New Worktree…", "Host is offline."])
-            #expect(buttons.allSatisfy { !$0.isEnabled })
+            let button = AgentForkButton(sources: [], unavailableReason: "Host is offline.", open: { })
+            let item = try #require(buttonParts(button.contextMenuItem))
+            #expect(item.title.contains("Host is offline."))
+            #expect(!item.isEnabled)
         }
 
         private func buttonParts(

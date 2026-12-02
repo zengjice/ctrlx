@@ -3,7 +3,7 @@ import Testing
 @testable import CtrlxNetworking
 
 struct AgentForkTests {
-    @Test("Inherited Fork is additive on the wire and cannot change Provider or destination")
+    @Test("Inherited Fork can change destination while retaining the source Provider")
     func inheritedConfiguration() throws {
         let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/source", agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString)))
         let legacy = ForkAgentSession(source: source)
@@ -12,7 +12,8 @@ struct AgentForkTests {
         #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(inherited)) == inherited)
         try inherited.validateName()
         #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, targetProviderID: "other", inheritsSourceConfiguration: true).validateName() }
-        #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, workingDirectory: "/other", inheritsSourceConfiguration: true).validateName() }
+        try ForkAgentSession(source: source, workingDirectory: "/other", inheritsSourceConfiguration: true).validateName()
+        try ForkAgentSession(source: source, worktree: .init(name: "fork", expectedHead: "head"), inheritsSourceConfiguration: true).validateName()
         let state = SessionStateMessage(pairId: "host", paneStates: [:], supportsAgentForkInheritance: true)
         #expect(state.withPairId("viewer").supportsAgentForkInheritance == true)
         #expect(SessionStateMessage(pairId: "legacy", paneStates: [:]).supportsAgentForkInheritance == nil)

@@ -7,7 +7,7 @@ struct WorkbenchTabToolbar: View {
     let files: [FileBrowserTab]
     let browsers: [BrowserTab]
     let creationItems: [NewTabMenuItem]
-    let fork: AgentForkMenu
+    let fork: AgentForkButton
     let isConnected: Bool
     let showsTerminal: Bool
     var canFit = true

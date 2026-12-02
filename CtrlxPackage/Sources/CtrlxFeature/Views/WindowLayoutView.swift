@@ -1538,7 +1538,6 @@
                 canCreateIndependentResources: relayClient.hostSupportsIndependentResources,
                 isCreatingWindow: isCreatingWindow,
                 forkUnavailableReason: agentForkUnavailableReason(),
-                canForkOtherDirectory: roomStore.hostsSupportingAgentForkDirectory.contains(hostId),
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
                 restartUnavailableReason: roomStore.agentRestartUnavailableReason(hostID: hostId, isConnected: relayClient.isHostConnected),
@@ -1746,14 +1745,14 @@
                         return
                     }
                     pendingBrowserLink = .init(paneID: paneID, hostID: hostId)
-                case let .fork(destination):
+                case .fork:
                     guard !isCreatingWindow else { return }
                     if let reason = agentForkUnavailableReason() {
                         commandError = reason
                         return
                     }
                     creationSheetIsPresented = true
-                    agentForkConfiguration = forkConfiguration(window: target, destination: destination)
+                    agentForkConfiguration = forkConfiguration(window: target)
                 case .rename:
                     renameWindowText = target.windowName
                     renamingWindowBinding = relayClient.workspaceInputState.windowBinding(target: target.stableId)
@@ -1992,7 +1991,7 @@
             )
         }
 
-        private func forkConfiguration(window: TmuxWindow, destination: AgentForkDestination) -> AgentForkConfiguration {
+        private func forkConfiguration(window: TmuxWindow) -> AgentForkConfiguration {
             let inputState = relayClient.workspaceInputState
             let directorySource: RoomDirectorySource? = roomStore.hostsSupportingAgentForkDirectory.contains(hostId) ? .remote(
                 hostID: hostId, connection: connectionManager.connection(for: hostId),
@@ -2001,7 +2000,7 @@
             ) : nil
             return AgentForkConfiguration(
                 sources: AgentForkConfiguration.orderedSources(panes: window.panes, focusedPaneID: activePaneId),
-                destination: destination, directorySource: directorySource,
+                directorySource: directorySource,
                 prepare: { source in
                     if let reason = agentForkUnavailableReason() {
                         throw AgentForkError(reason)

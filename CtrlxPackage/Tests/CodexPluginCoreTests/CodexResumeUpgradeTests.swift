@@ -7,8 +7,8 @@ import Testing
 @testable import CodexPluginCore
 
 struct CodexResumeUpgradeTests {
-    @Test("Quick Fork preserves Codex and Traex source options and executable", arguments: [CodexDistribution.codex, .traex])
-    func inheritedFork(distribution: CodexDistribution) async throws {
+    @Test("Fork preserves source options and applies a verified live selection when available", arguments: [CodexDistribution.codex, .traex], [false, true])
+    func inheritedFork(distribution: CodexDistribution, hasLiveSelection: Bool) async throws {
         let id = UUID().uuidString
         let options = ["--model", "source-model", "--config", "model_reasoning_effort=high", "--sandbox", "workspace-write", "--ask-for-approval", "never"]
         try await withDependencies {
@@ -19,10 +19,16 @@ struct CodexResumeUpgradeTests {
             $0[AgentResumeExecutableClient.self].resolve = { executable, _ in try #require(executable) }
         } operation: {
             let core: any AgentSessionForking = CodexPluginCore(distribution: distribution)
-            let invocation = AgentResumeInvocation(executable: "/source/agent", arguments: options, configurationRoots: [distribution.homeVariable: "/source/config"])
+            let invocation = AgentResumeInvocation(
+                executable: "/source/agent", arguments: options, configurationRoots: [distribution.homeVariable: "/source/config"],
+                forkModelSelection: hasLiveSelection ? .init(model: "active-model", effort: "medium") : nil
+            )
             let command = try await core.commandForFork(sessionID: id, projectPath: "/source/project", inheriting: invocation).command
             #expect(command.command == "/source/agent")
-            #expect(command.args.starts(with: ["fork", id, "-C", "/source/project"] + options))
+            let expectedOptions = hasLiveSelection
+                ? Array(options.dropFirst(4)) + ["--config", #"model="active-model""#, "--config", #"model_reasoning_effort="medium""#]
+                : options
+            #expect(command.args.starts(with: ["fork", id, "-C", "/source/project"] + expectedOptions))
             #expect(command.env[distribution.homeVariable] == "/source/config")
         }
     }
