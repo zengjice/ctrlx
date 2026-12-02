@@ -230,6 +230,7 @@ enum VoiceTranscriptCorrector {
         contextualTerms: [String],
         terminalContext: VoiceInputContextSnapshot? = nil,
         providerSelection: VoiceCorrectionSelection? = nil,
+        providerClient: VoiceCorrectionProviderClient = .init(),
         onStage: (VoiceInputStage) -> Void = { _ in }
     ) async -> VoiceCorrectionResult {
         await correct(
@@ -237,6 +238,7 @@ enum VoiceTranscriptCorrector {
             contextualTerms: contextualTerms,
             terminalContext: terminalContext,
             providerSelection: providerSelection,
+            providerClient: providerClient,
             onStage: onStage
         )
     }
@@ -246,6 +248,7 @@ enum VoiceTranscriptCorrector {
         contextualTerms: [String],
         terminalContext: VoiceInputContextSnapshot? = nil,
         providerSelection: VoiceCorrectionSelection? = nil,
+        providerClient: VoiceCorrectionProviderClient = .init(),
         onStage: (VoiceInputStage) -> Void = { _ in }
     ) async -> VoiceCorrectionResult {
         let original = recognition.bestAvailableTranscript
@@ -269,7 +272,8 @@ enum VoiceTranscriptCorrector {
                             recognition,
                             contextualTerms: contextualTerms,
                             terminalContext: terminalContext,
-                            selection: providerSelection
+                            selection: providerSelection,
+                            client: providerClient
                         )
                     }
                 #endif
@@ -295,7 +299,8 @@ enum VoiceTranscriptCorrector {
             _ recognition: VoiceRecognitionResult,
             contextualTerms: [String],
             terminalContext: VoiceInputContextSnapshot?,
-            selection: VoiceCorrectionSelection
+            selection: VoiceCorrectionSelection,
+            client: VoiceCorrectionProviderClient
         ) async -> VoiceCorrectionAttempt {
             let original = recognition.bestAvailableTranscript
             @Dependency(SecretsService.self) var secrets
@@ -310,6 +315,14 @@ enum VoiceTranscriptCorrector {
                     return .unavailable
                 }
 
+                @Dependency(PreferencesService.self) var preferences
+                guard preferences.string(VoiceCorrectionSettings.providerConsentKey) == selection.provider.rawValue else {
+                    VoiceInputDiagnostics.correctionSkipped(reason: "provider text sharing is disabled", id: recognition.diagnosticID)
+                    return .unavailable
+                }
+                let selectedProvider = VoiceCorrectionProvider(rawValue: preferences.string("voiceCorrectionProvider") ?? "") ?? .volcengineArk
+                guard selectedProvider == selection.provider else { return .unavailable }
+                try Task.checkCancellation()
                 let localeIdentifier = recognition.localeIdentifier
                 VoiceInputDiagnostics.correctionProvider(
                     provider: selection.provider.displayName,
@@ -318,7 +331,7 @@ enum VoiceTranscriptCorrector {
                 )
                 let clock = ContinuousClock()
                 let start = clock.now
-                let candidate = try await VoiceCorrectionProviderClient().correct(
+                let candidate = try await client.correct(
                     recognition: recognition,
                     terminalContext: terminalContext,
                     contextualTerms: contextualTerms,

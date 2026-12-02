@@ -1,0 +1,1 @@
+terminal,tmux,remote,coding,workflow,files,agent,developer

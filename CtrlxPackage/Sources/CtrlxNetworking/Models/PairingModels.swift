@@ -96,10 +96,12 @@ public enum PairingResponse: Codable, Sendable, Equatable {
 public struct RegistrationInfo: Codable, Sendable, Equatable {
     public let pairId: String
     public let relayCredential: String?
+    public let expiresAt: Date?
 
-    public init(pairId: String, relayCredential: String? = nil) {
+    public init(pairId: String, relayCredential: String? = nil, expiresAt: Date? = nil) {
         self.pairId = pairId
         self.relayCredential = relayCredential
+        self.expiresAt = expiresAt
     }
 }
 

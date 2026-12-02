@@ -243,6 +243,7 @@
             )
             do {
                 try await secrets.deleteSecret(account)
+                settings.allowsProviderCorrection = false
                 apiKeyDraft = ""
                 credentialStatus = .missing
                 statusMessage = "API key removed."

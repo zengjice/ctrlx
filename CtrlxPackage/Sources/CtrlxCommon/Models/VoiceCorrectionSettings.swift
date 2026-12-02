@@ -13,7 +13,18 @@
         }
 
         public var provider: VoiceCorrectionProvider = .volcengineArk {
-            didSet { preferences.setString(provider.rawValue, "voiceCorrectionProvider") }
+            didSet {
+                preferences.setString(provider.rawValue, "voiceCorrectionProvider")
+                if oldValue != provider {
+                    allowsProviderCorrection = false
+                }
+            }
+        }
+
+        static let providerConsentKey = "voiceCorrectionAllowsProviderText"
+
+        public var allowsProviderCorrection = false {
+            didSet { preferences.setString(allowsProviderCorrection ? provider.rawValue : nil, Self.providerConsentKey) }
         }
 
         public var modelID = "" {
@@ -25,11 +36,13 @@
         private var testedModelIDsByProvider: [String: [String]] = [:]
 
         public init() {
+            let approvedProvider = preferences.string(Self.providerConsentKey)
             self.language = VoiceInputLanguage(rawValue: preferences.string("voiceInputLanguage") ?? "") ?? .system
             self.provider = VoiceCorrectionProvider(
                 rawValue: preferences.string("voiceCorrectionProvider") ?? ""
             ) ?? .volcengineArk
             self.modelID = preferences.string("voiceCorrectionModelID") ?? ""
+            self.allowsProviderCorrection = approvedProvider == provider.rawValue
             if
                 let data = preferences.data("voiceCorrectionTestedModelIDsByProvider"),
                 let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
@@ -38,7 +51,8 @@
         }
 
         public var selection: VoiceCorrectionSelection? {
-            VoiceCorrectionSelection(provider: provider, modelID: modelID)
+            guard allowsProviderCorrection else { return nil }
+            return VoiceCorrectionSelection(provider: provider, modelID: modelID)
         }
 
         func modelIDs(for provider: VoiceCorrectionProvider) -> [String] {

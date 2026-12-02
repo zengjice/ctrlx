@@ -468,19 +468,17 @@ private struct AddHostSheet: View {
             Text("Add Host")
                 .font(.headline)
 
-            Text("Enter the 6-letter pairing code from the host you want to connect to.")
+            Text("Enter a 6-letter pairing code or paste a review invitation from the Host.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
-            TextField("Pairing Code", text: $pairingCode)
+            TextField("Pairing Code or Review Invitation", text: $pairingCode)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 200)
+                .frame(width: 280)
                 .multilineTextAlignment(.center)
-                .font(.system(size: 24, weight: .bold, design: .monospaced))
+                .font(.system(size: pairingCode.count > 6 ? 14 : 24, weight: .bold, design: .monospaced))
                 .onChange(of: pairingCode) { _, newValue in
-                    let filtered = String(
-                        newValue.uppercased().filter { $0.isLetter }.prefix(6)
-                    )
+                    let filtered = newValue.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                     if filtered != newValue {
                         pairingCode = filtered
                     }
@@ -512,7 +510,7 @@ private struct AddHostSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(pairingCode.count != 6 || isSubmitting)
+                .disabled(normalizedPairingCode == nil || isSubmitting)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -520,14 +518,22 @@ private struct AddHostSheet: View {
         .frame(width: 350)
     }
 
+    private var normalizedPairingCode: String? {
+        let code = pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if code.count == 6, code.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            return code
+        }
+        return ReviewInvitation.token(from: code)
+    }
+
     private func submitPairingCode() async {
-        guard pairingCode.count == 6, !isSubmitting else { return }
+        guard let code = normalizedPairingCode, !isSubmitting else { return }
 
         isSubmitting = true
         errorMessage = nil
 
         do {
-            let response = try await completePairing(code: pairingCode)
+            let response = try await completePairing(code: code)
 
             switch response {
             case let .paired(info):
@@ -559,6 +565,9 @@ private struct AddHostSheet: View {
 
     private func completePairing(code: String) async throws -> PairingResponse {
         let serverURL = settings.externalServerURL.httpURL
+        if ReviewInvitation.token(from: code) != nil {
+            try RelayCredentials.requireSecureTransport(serverURL)
+        }
         guard let url = URL(string: "\(serverURL)/api/pairing/complete") else {
             throw HostPairingError.invalidURL
         }

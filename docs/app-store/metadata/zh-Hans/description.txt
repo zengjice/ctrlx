@@ -1,0 +1,26 @@
+使用 CtrlX，在 iPhone 或 iPad 上连接你的 Mac 开发工作区。
+
+终端与 Agent
+打开 Mac 上的终端会话、发送输入，查看你在 Host 上运行的编码 Agent。通过会话和标签组织工作，Mac 持续执行任务。
+
+文件与浏览器
+浏览 Host 文件、预览文档和图片、传输所选附件，并在设备上查看 Host 的浏览器网页。
+
+工作流
+配置并跟进多步骤 Agent 工作流，查看初始任务、执行进展、答复、待答问题和完成状态。
+
+Orbie
+通过 Orbie 对话界面与所选 Mac Host 上的 Agent 协作。AI 服务使用该 Host 已配置的提供方。
+
+设备间的工作区
+配对设备间的工作区内容使用端到端加密。Relay 转发加密内容，并处理连接、配对、推送及流量元数据。支持自建 Relay。
+
+使用条件
+需要另行安装并运行 CtrlX Mac Host，且保持 Mac 唤醒、在线。iOS App 是该 Host 的 Viewer，Agent 在 Mac 上执行。Agent 和模型服务需要自行配置，可能需要对应提供方账户。
+
+CtrlX 免费下载，App 内不提供账户注册或购买。Relay 运营者可能要求访问密钥。可选的提供方文本纠错默认关闭；开启后，转写候选文本和最近的终端上下文会发送给所选提供方。本机语音输入取决于设备与系统支持。
+
+CtrlX 是基于 Gallager 的独立开源分发版本。
+
+隐私政策：https://ctrlx.zengjice.com:7001/docs/privacy
+支持：https://github.com/zengjice/ctrlx/issues

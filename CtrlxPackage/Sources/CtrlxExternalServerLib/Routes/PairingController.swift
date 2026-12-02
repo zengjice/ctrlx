@@ -7,9 +7,51 @@ struct PairingController: RouteCollection {
         let pairing = routes.grouped("pairing")
 
         pairing.post("register", use: registerPairingCode)
+        pairing.post("review-invitations", use: registerReviewInvitation)
+        pairing.delete("review-invitations", ":pairId", use: revokeReviewInvitation)
         pairing.post("complete", use: completePairing)
         pairing.get(":pairId", "status", use: getPairingStatus)
         pairing.delete(":pairId", use: deletePairing)
+    }
+
+    @Sendable
+    func registerReviewInvitation(req: Request) async throws -> PairingResponse {
+        if let message = req.application.pairingPausedMessage {
+            return .error(ErrorInfo(message: message, code: ErrorMessage.pairingPausedCode))
+        }
+        guard let access = req.application.relayAccess else {
+            return .error("Review invitations require a Relay with access-key authentication.")
+        }
+        let registration = try req.content.decode(PairingRegistration.self)
+        do {
+            _ = try await req.application.relayAccessLimits.authenticate(
+                req, using: access, operation: "review-invitation", limit: 30, role: "account"
+            )
+            return try .registered(await access.register(
+                registration, token: req.headers.bearerAuthorization?.token, isReviewInvitation: true
+            ))
+        } catch {
+            let failure = relayAccessFailure(error)
+            return .error(ErrorInfo(message: failure.message, code: failure.code.rawValue))
+        }
+    }
+
+    @Sendable
+    func revokeReviewInvitation(req: Request) async throws -> HTTPStatus {
+        guard
+            let access = req.application.relayAccess,
+            let pairID = req.parameters.get("pairId")
+        else { throw Abort(.badRequest, reason: "Review invitation unavailable") }
+        do {
+            let principal = try await req.application.relayAccessLimits.authenticate(
+                req, using: access, operation: "review-invitation", limit: 30, role: "account"
+            )
+            try await access.removeOwnedPair(pairID, principal: principal)
+        } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error).message) }
+        await req.application.connectionHub.broadcast(.unpaired, to: pairID)
+        await req.application.pairingService.removePair(pairId: pairID)
+        await req.application.connectionHub.disconnectAll(pairId: pairID)
+        return .noContent
     }
 
     /// Host registers a pairing code

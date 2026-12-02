@@ -71,6 +71,8 @@ the same version and commit, starts the container, then validates `/health` and
 | `GET /source` | Corresponding source and AGPL license |
 | `GET /metrics` | Authenticated Prometheus metrics; disabled without token |
 | `POST /api/pairing/register` | Register a Mac pairing code |
+| `POST /api/pairing/review-invitations` | Authenticated account creates a one-use 30-day review invitation (metered mode) |
+| `DELETE /api/pairing/review-invitations/:pairId` | Owning account revokes an invitation or its redeemed pairing |
 | `POST /api/pairing/complete` | Complete pairing from a viewer |
 | `GET /api/access/status` | Authenticated account allowance in metered mode; mode discovery in open mode |
 | `WS /api/ws` | Encrypted relay stream |
@@ -101,6 +103,19 @@ Remote Access → Relay Traffic and save the key. Pair each Viewer normally.
 Pair-specific Host/Viewer credentials are then saved separately in Keychain.
 Authenticated network access requires HTTPS/WSS; loopback HTTP is permitted
 for local development and SSH tunnels.
+
+For a prepared review Host, Remote Access → Review Invitation creates a 256-bit
+hex token. It can be redeemed once in the iOS or Mac Viewer pairing page within
+30 days. Ordinary codes still expire after five minutes. The Relay stores only
+the invitation hash and Host registration metadata, using the same transactional
+pairing ledger and E2EE exchange. This feature requires metered-mode account
+authentication; older or open-mode Relays reject it explicitly.
+
+Host restart retains the pending invitation's Relay, device/key identity and
+expiry, but not the token. Keep the token in private review notes; it grants full
+Host access through normal pairing. Revocation is available before redemption,
+including after expiry. After redemption, use Paired Viewers to unpair; the
+redemption deadline does not automatically expire a completed pairing.
 
 Authenticated registration, pairing status and WebSocket attempts are limited
 per verified credential; allowance queries are limited per verified account.

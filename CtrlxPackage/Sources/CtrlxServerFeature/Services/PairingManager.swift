@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxCommon
 import CtrlxEncryption
 import Dependencies
@@ -44,6 +45,26 @@ final public class PairingManager {
     /// Task for polling pairing completion
     private var pollingTask: Task<Void, Never>?
 
+    public struct PendingReviewInvitation: Codable, Equatable, Sendable {
+        let pairID: String
+        let serverURL: String
+        let hostDeviceID: String
+        let publicKeyID: String
+        let expiresAt: Date
+    }
+
+    public private(set) var pendingReviewInvitation: PendingReviewInvitation?
+    public private(set) var reviewInvitationToken: String?
+    public private(set) var isCreatingReviewInvitation = false
+    public private(set) var isRevokingReviewInvitation = false
+    public private(set) var reviewInvitationError: String?
+    private var reviewPollingTask: Task<Void, Never>?
+    private var reviewPollingGeneration = 0
+    private static let reviewInvitationKey = "pendingReviewPairingInvitation"
+
+    @ObservationIgnored
+    @Dependency(PreferencesService.self) private var preferences
+
     /// Code expiry duration in seconds (matches server)
     private let codeExpirySeconds: TimeInterval = 300
 
@@ -67,6 +88,14 @@ final public class PairingManager {
     public init(settings: AppSettings, e2eeService: E2EEService) {
         self.settings = settings
         self.e2eeService = e2eeService
+        if let data = preferences.data(Self.reviewInvitationKey) {
+            do {
+                self.pendingReviewInvitation = try JSONDecoder().decode(PendingReviewInvitation.self, from: data)
+            } catch {
+                self.reviewInvitationError = "The saved review invitation could not be read."
+                logger.error("Could not decode the saved review invitation")
+            }
+        }
     }
 
     // MARK: - Public Properties
@@ -87,6 +116,149 @@ final public class PairingManager {
     }
 
     // MARK: - Pairing Flow
+
+    public func createReviewInvitation() async {
+        guard let settings, pendingReviewInvitation == nil, !isCreatingReviewInvitation else { return }
+        let serverURL = settings.externalServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        isCreatingReviewInvitation = true
+        reviewInvitationError = nil
+        defer { isCreatingReviewInvitation = false }
+
+        let token = SymmetricKey(size: .bits256).withUnsafeBytes { bytes in
+            bytes.map { String(format: "%02X", $0) }.joined()
+        }
+        let registration = PairingRegistration(
+            deviceId: settings.deviceId, deviceName: deviceNameClient.current(), pairingCode: token,
+            publicKey: e2eeService.publicKey.base64EncodedString(), publicKeyId: e2eeService.keyId,
+            username: ProcessInfo.processInfo.userName
+        )
+        do {
+            _ = try RelayCredentials.storageKey(server: serverURL, pairID: nil, role: nil)
+            try RelayCredentials.requireSecureTransport(serverURL)
+            let response = try await apiClient.registerReviewInvitation(serverURL, registration)
+            switch response {
+            case let .registered(info):
+                guard
+                    let expiresAt = info.expiresAt, expiresAt > .now,
+                    expiresAt.timeIntervalSinceNow <= ReviewInvitation.lifetime + 60,
+                    info.relayCredential != nil
+                else { throw PairingError.reviewInvitationUnsupported }
+                let pending = PendingReviewInvitation(
+                    pairID: info.pairId, serverURL: serverURL,
+                    hostDeviceID: registration.deviceId,
+                    publicKeyID: registration.publicKeyId, expiresAt: expiresAt
+                )
+                try preferences.setData(JSONEncoder().encode(pending), Self.reviewInvitationKey)
+                pendingReviewInvitation = pending
+                reviewInvitationToken = token
+                resumeReviewInvitation()
+            case let .error(error):
+                reviewInvitationError = error.message
+            case .paired:
+                throw PairingError.invalidResponse
+            }
+        } catch {
+            reviewInvitationError = error.localizedDescription
+        }
+    }
+
+    public func resumeReviewInvitation() {
+        guard let pending = pendingReviewInvitation else { return }
+        stopReviewInvitationPolling()
+        reviewPollingGeneration += 1
+        let generation = reviewPollingGeneration
+        reviewPollingTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if generation == reviewPollingGeneration {
+                    reviewPollingTask = nil
+                }
+            }
+            while !Task.isCancelled, pendingReviewInvitation == pending {
+                if await refreshReviewInvitation() {
+                    break
+                }
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { break }
+            }
+        }
+    }
+
+    /// Returns true when polling should stop. The record never contains the bearer token.
+    func refreshReviewInvitation() async -> Bool {
+        guard !Task.isCancelled, let pending = pendingReviewInvitation, let settings, !isRevokingReviewInvitation else { return true }
+        guard matchesReviewHost(pending, settings: settings)
+        else {
+            reviewInvitationError = "Restore this invitation's Relay and encryption identity, or revoke it."
+            return true
+        }
+        do {
+            let status = try await apiClient.status(pending.serverURL, pending.pairID)
+            guard
+                !Task.isCancelled, !isRevokingReviewInvitation, pendingReviewInvitation == pending,
+                matchesReviewHost(pending, settings: settings)
+            else { return true }
+            if status.pairingCompleted == true || status.viewerConnected {
+                let viewer = PairedViewer(
+                    id: pending.pairID, deviceName: status.viewerDeviceName ?? "Reviewer",
+                    partnerPublicKey: "", partnerPublicKeyId: "", pairedAt: .now
+                )
+                settings.addPairing(viewer)
+                clearReviewInvitation()
+                onViewerPaired?(viewer)
+                return true
+            }
+        } catch {
+            guard !Task.isCancelled, pendingReviewInvitation == pending else { return true }
+            reviewInvitationError = "Could not confirm review pairing: \(error.localizedDescription)"
+        }
+        if pending.expiresAt <= .now {
+            reviewInvitationError = "This invitation has expired. Revoke it before creating another."
+            return true
+        }
+        return false
+    }
+
+    public func revokeReviewInvitation() async {
+        guard let pending = pendingReviewInvitation, !isRevokingReviewInvitation else { return }
+        isRevokingReviewInvitation = true
+        stopReviewInvitationPolling()
+        do {
+            try await apiClient.revokeReviewInvitation(pending.serverURL, pending.pairID)
+            if pendingReviewInvitation == pending {
+                clearReviewInvitation()
+            }
+        } catch {
+            reviewInvitationError = "Could not revoke the invitation: \(error.localizedDescription)"
+        }
+        isRevokingReviewInvitation = false
+        if pendingReviewInvitation != nil {
+            resumeReviewInvitation()
+        }
+    }
+
+    func stopReviewInvitationPolling() {
+        reviewPollingGeneration += 1
+        reviewPollingTask?.cancel()
+        reviewPollingTask = nil
+    }
+
+    private func matchesReviewHost(_ pending: PendingReviewInvitation, settings: AppSettings) -> Bool {
+        guard
+            let current = try? RelayCredentials.storageKey(server: settings.externalServerURL, pairID: nil, role: nil),
+            let saved = try? RelayCredentials.storageKey(server: pending.serverURL, pairID: nil, role: nil)
+        else { return false }
+        return current == saved && settings.deviceId == pending.hostDeviceID && pending.publicKeyID == e2eeService.keyId
+    }
+
+    private func clearReviewInvitation() {
+        stopReviewInvitationPolling()
+        preferences.setData(nil, Self.reviewInvitationKey)
+        pendingReviewInvitation = nil
+        reviewInvitationToken = nil
+        reviewInvitationError = nil
+    }
 
     /// Generate a new pairing code and register it with the server
     public func generatePairingCode() async {
@@ -345,6 +517,7 @@ enum PairingError: LocalizedError {
     case settingsNotAvailable
     case invalidURL
     case invalidResponse
+    case reviewInvitationUnsupported
     case serverError(statusCode: Int)
 
     var errorDescription: String? {
@@ -355,6 +528,8 @@ enum PairingError: LocalizedError {
             "Invalid server URL"
         case .invalidResponse:
             "Invalid server response"
+        case .reviewInvitationUnsupported:
+            "The Relay did not confirm a supported review invitation. Update the Relay and check its access-key settings."
         case let .serverError(statusCode):
             "Server error (status \(statusCode))"
         }

@@ -1,8 +1,8 @@
-# CtrlX Mac / iOS App Store 修复实施方案
+# CtrlX iOS App Store 修复实施方案
 
-目标：补齐隐私与分发要求，形成可提交审核的 iOS 候选包，以及按确认功能范围构建的 Mac App Store 候选包。iOS 通用修复可以先做；Mac 先验证沙箱与 Host 能力的可行性，再确定商店版范围。
+目标：补齐隐私与分发要求，形成可提交审核的 iOS 候选包。Mac 商店版已按用户决定取消，Mac 继续独立分发 Host / Viewer；两端共用的隐私政策及语音授权改进继续保留。
 
-状态：**待实施方案，尚未完成上架修复。** 制定于 2026-12-02，依据 CtrlX `b9504bb9893a8ec8acd527005c46a427704ebd20` 的首轮检查。目标发行版本未定，本文件作为跨版本准备计划，不变更当前版本号；确定发行版本后，再将执行记录纳入对应版本目录。
+状态：**iOS 本地 Store 签名与 IPA 导出已验证，尚未满足正式上传及审核条件；Mac 商店版按用户决定取消。** 制定于 2026-12-02，首轮检查依据 `b9504bb9893a8ec8acd527005c46a427704ebd20`，本次实现基于 `db29e39d` 的未提交工作树。目标发行版本未定，不变更当前版本号。实际结果及未完成门槛见第 6 节。
 
 首轮使用 `app-store-compliance` 提交 `d48a5e16b556d0f8b6cc41bca851fb9d1579c978`，规则包 v2.5.6。原始扫描为 6 Critical、6 High、6 Medium；实验代码、Relay 管理接口和压缩库关键词产生了多项误报。以下工作按源码核验结果安排，不以扫描器等级直接决定改动。
 
@@ -10,18 +10,18 @@
 
 | 决策 | 当前依据 / 待确认内容 | 负责角色与完成条件 | 阻塞范围 |
 |---|---|---|---|
-| D1：许可证分发依据 | [现有上传脚本](../scripts/testflight.sh) 明确阻止 TestFlight / App Store 上传；[原有问题记录](v3.0.0/ISSUES.md) 的 AGPL / Apple 条款审查仍未完成。 | 维护者与法律审查方记录适用源码范围、结论和必要的权利人许可。敏感材料留在维护者环境，仓库记录可核验结论。 | 阻塞上传与发布；不阻塞本地代码修复。不能用删除脚本提示替代解决此项。 |
-| D2：Mac 商店版功能范围 | 当前 Release 未启用沙箱；本地 Host 包含 tmux、外部 Agent CLI、插件安装、浏览器及模拟器能力。 | 产品负责人根据 M1 验证结果选择：保留经验证可行的 Host 能力，或商店版仅提供 Viewer、完整 Host 独立分发。明确功能清单及最低系统要求。 | 阻塞 Mac 正式功能裁剪和商店包定型。此文未替用户选定 Viewer-only。 |
-| D3：应用身份与已有数据 | 现有用户已有配对、Keychain、偏好、文件缓存与工作区数据。 | 维护者确定商店版与独立版是否共存、Bundle ID / App Group / Keychain 策略及数据导入方式；用隔离安装验证。 | 阻塞最终签名配置和迁移实现，不阻塞原型。 |
-| D4：上架地区、账户和收费 | Relay 管理端创建账户不等于 App 内注册；是否提供购买、订阅、外链及哪些 AI 提供商，需要按首发产品确认。 | 产品负责人记录首发地区、收费与注册流程，分别判断 IAP、账户删除、年龄分级和地区要求的适用性。 | 阻塞商店资料与相应条件功能；不能为了扫描通过凭空增加支付或注册系统。 |
+| D1：许可证分发依据 | 用户确认暂无审查结论或额外授权；[上传脚本](../scripts/testflight.sh) 保持阻止。已准备[审查材料](app-store/LICENSE_REVIEW.md)。 | 维护者与法律审查方记录适用源码范围、结论和必要的权利人许可。敏感材料留在维护者环境，仓库记录可核验结论。 | 阻塞上传与发布；不阻塞本地代码修复。不能用删除脚本提示替代解决此项。 |
+| D2：Mac 商店版 | 用户已明确取消 Mac 商店版。 | Mac 继续独立分发 Host / Viewer，M1、M2 取消。 | Mac 商店适配不再是本计划的工作项或 iOS 发行门槛。 |
+| D3：应用身份与已有数据 | 现有用户已有配对、Keychain、偏好、文件缓存与工作区数据。 | iOS 保持现有身份并核验正式 Store 签名。Mac 商店独立 Bundle ID、共存及迁移工作随商店版取消。 | 三份 Store profile 与本地签名已验证，数据升级和真机验收待执行。 |
+| D4：上架地区、账户和收费 | 用户确认中国大陆和美国、免费下载、无 App 内注册。当前无 App 内购买或订阅。 | 中英文文案和年龄问卷已保存；iOS 系统加密实现已核实；中国大陆备案／AI 材料暂无，审核分类尚需确认。 | 正式地区申报与审核仍有外部前置条件，不虚构注册或支付功能。 |
 
-Mac App Store 要求启用 [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox)。独立自更新、代码安装和私有 API 分别涉及审核指南 2.4.5、2.5.1；商店包需处理这些实际执行路径。[Apple 审核指南](https://developer.apple.com/app-store/review/guidelines/)
+Mac 商店可行性探针的结果仅作为历史调查证据保留，不再据此安排商店沙箱适配或 Host 功能裁剪。
 
 ## 2. 修复工作包
 
 ### I1：补齐 iOS 隐私清单
 
-当前提交没有 `PrivacyInfo.xcprivacy`，已有下列需要检查声明的调用：
+实施前基线没有 `PrivacyInfo.xcprivacy`，下列调用已按用途核验并补充声明：
 
 | API 范围 | 实现入口 | 实施要求 |
 |---|---|---|
@@ -49,35 +49,15 @@ Mac App Store 要求启用 [App Sandbox](https://developer.apple.com/documentati
 
 **完成条件：** 未配对时也能从设置访问正式政策；首发语言文案与实际行为一致；权限拒绝及授权撤回可验证；隐私政策、清单和商店隐私标签相互一致。政策入口及第三方 AI 许可分别参照 5.1.1(i)、5.1.2(i)。[Apple 审核指南](https://developer.apple.com/app-store/review/guidelines/)
 
-### M1：Mac 沙箱可行性验证
+### M1 / M2：Mac 商店适配（已取消）
 
-先做隔离的商店构建原型，验证选定范围的完整路径：配对、终端显示与输入、重连、文件上传下载、浏览器 / 模拟器远端展示、Orbie / Workflow 以及退出清理。使用用户选择文件和必要的持久授权处理沙箱文件访问，验证授权失效、拒绝和重启后的行为。
+用户已取消 Mac 商店版。沙箱完整路径验证、商店构建隔离、商店独立 Bundle ID 和迁移工作不再实施；先前的关键路径探针仅保留调查证据。Mac 继续使用现有独立分发、签名与自更新流程，提供 Host / Viewer。
 
-若要求保留本地 Host，则增加 tmux 启停与恢复、Agent CLI 执行和更新、插件安装、CEF helper、后台生命周期、IPA 安装及模拟器的逐项可行性记录。每项给出公开 API、沙箱权限、代码来源和最终包内容依据；不能把 helper 移到包外、动态下载或临时关掉沙箱当作适配完成。
-
-**完成条件：** 用隔离签名 App 证明拟保留功能可运行，形成“保留 / 替换 / 不进入商店包”的清单，并完成 D2。技术原型通过不等于审核许可；远程客户端分类、外部依赖等未明确项写入审核咨询或 Review Notes，不自行假定豁免。
-
-### M2：建立 Mac 商店构建边界
-
-D2 确认后，在现有 workspace / 配置中增加明确的商店构建入口，集中表达渠道差异；只在包依赖与启动边界确有需要处拆分 target，避免散落大量运行时开关。
-
-| 改动 | 现有入口 | 验收重点 |
-|---|---|---|
-| 沙箱与权限 | [Xcode 工程](../Ctrlx.xcodeproj/project.pbxproj)、[Mac entitlements](../Config/CtrlxServer.entitlements) | 商店构建及嵌套 helper 的最终签名权限与用途一致；Hardened Runtime 不能替代沙箱。 |
-| App 自更新 | [CtrlXAppUpdateService](../CtrlxPackage/Sources/CtrlxServerFeature/Distribution/CtrlXAppUpdateService.swift)、Mac About | 商店版移除自更新入口、调度和安装执行路径，由商店更新；独立版原有安装验证仍通过。 |
-| 模拟器私有 API | [Device.m](../CtrlxPackage/Sources/CtrlxSimulatorBridge/Device.m)、[embed-agent-simulator.sh](../scripts/embed-agent-simulator.sh)、Package.swift | 当前调用 CoreSimulator 和 AccessibilityPlatformTranslation 私有框架的代码及 helper 不进入商店包；相关本机入口同步移除或替换。 |
-| 外部代码安装 | [PluginInstaller](../CtrlxPackage/Sources/CtrlxServerFeature/Distribution/PluginInstaller.swift)、[CLIInstaller](../CtrlxPackage/Sources/CtrlxServerFeature/Services/CLIInstaller.swift) | 按 D2 处理所有可达安装入口；只隐藏按钮不能证明执行路径已去除。 |
-| 身份与数据 | D3 确认的 Bundle ID、Keychain、App Group 和沙箱容器 | 采用已验证的迁移或共存方案；配对密钥、偏好、未保存内容与授权文件不会被误覆盖。 |
-
-使用 Viewer-only 方案时，还应确认本机 Host 服务不会启动，商店包不误携带不需要的本机 helper；复用已有 wire capability 判断远端功能可用性，保持与独立分发 Host 的兼容。浏览器、模拟器的远端使用范围以 D2 和审核结论为准。
-
-**完成条件：** 检查最终 App 及所有嵌套代码，包含签名、依赖、资源和动态加载路径。当前私有框架通过 `dlopen` 使用，仅检查链接表不够。商店版隔离 UI 验收通过，独立版 Host / Viewer 与现有自更新测试通过。
-
-### R1：商店签名、资料和审核环境
+### R1：iOS 商店签名、资料和审核环境
 
 复用现有构建管理与锁机制建立明确的商店 archive / export / validation 路径，本地准备可先进行，上传仍须先完成 D1。保留 [package-local-ios.sh](../scripts/package-local-ios.sh) 的 Development / Ad Hoc 用途，不把本地设备包当作商店包；[export-options-ios.plist](../scripts/export-options-ios.plist) 已有导出模板，但不是已验证的完整上传流程。凭证继续由维护者环境提供。
 
-按 D3 校验两端 App ID、嵌套扩展、App Group、Keychain 与 APNs 配置。上传脚本恢复必须同时记录许可证结论和构建检查，不用无条件成功替换现有门禁。同步更新 [RELEASE.md](../RELEASE.md) 和原有许可证待办。
+按 D3 校验 iOS App ID、嵌套扩展、App Group、Keychain 与 APNs 配置。上传脚本恢复必须同时记录许可证结论和构建检查，不用无条件成功替换现有门禁。同步更新 [RELEASE.md](../RELEASE.md) 和原有许可证待办。
 
 准备与候选包一致的截图、简介、支持 URL、隐私 URL、年龄问卷和出口合规信息。按实际销售地区检查地区要求；账户删除及支付流程依据 D4 实施，不机械采用扫描器建议。可创建账户时参照 [Apple 账户删除要求](https://developer.apple.com/help/app-review/guideline-reference/5-1-1-account-deletion)。
 
@@ -85,24 +65,24 @@ D2 确认后，在现有 workspace / 配置中增加明确的商店构建入口�
 
 ## 3. 执行顺序与验收矩阵
 
-建议按以下批次实现，完成一项后记录提交、命令、产物和验收结果；所有修复目前均为待实施。
+以下为实施批次；A、B 和 iOS 本地 archive 准备已落实。C、D 随 Mac 商店版取消，已完成的探针保留为历史证据；iOS 正式发行验收仍有前置条件。
 
 | 批次 | 工作 | 前置条件 | 必须留下的证据 |
 |---|---|---|---|
 | A | I1 隐私清单；P1 数据盘点与政策草案 | 可先开始；正式政策发布需确认内容及地址 | API / bundle 对照、清单、数据表；iOS 设备目标编译与包内检查。 |
 | B | P1 两端入口与授权路径修复 | 数据盘点及正式政策就绪 | 两端 UI 检查；实际需要修复的云端路径有拒绝、撤回和正常使用回归。 |
-| C | M1 沙箱原型及 D2 / D3 决策 | 可与 A、B 并行；D1 / D4 同步推进 | 功能可行性表、隔离运行证据、身份和迁移决定。 |
-| D | M2 商店构建隔离 | C 完成 | 最终包中禁止路径已排除；商店功能通过；独立版回归通过。 |
-| E | R1 商店构建与资料 | D3、D4 完成；对应平台修复完成 | 签名 / archive / export 检查、真实 listing 检查、专用审核环境；上传仍受 D1 限制。 |
+| C | M1 沙箱原型 | 已取消 | 已有隔离探针仅作为历史证据。 |
+| D | M2 Mac 商店构建隔离 | 已取消 | 不再安排实施或商店验收。 |
+| E | R1 iOS 商店构建与资料 | D3、D4 完成；iOS 修复完成 | 签名 / archive / export 检查、真实 listing 检查、专用审核环境；上传仍受 D1 限制。 |
 | F | 候选版本验收及审核交接 | D1、E 完成 | 下表全部适用项通过，例外有依据；保留实际审核及发布结果。 |
 
-两端可以分别形成候选版本；iOS 的提交无需等待 Mac 商店版实现完成，但共用许可证、隐私和审核环境前置项仍需满足。
+本计划只形成 iOS 商店候选版本；许可证、隐私和审核环境前置项仍需满足。
 
 | 验证面 | 方法与完成标准 |
 |---|---|
-| 代码与资源 | 按变更范围运行定向单测、SwiftFormat、品牌 / 技术边界检查及 `git diff --check`。新增测试覆盖真实风险：未授权云端请求、商店包资源遗漏、商店版误启用安装器；不为纯链接位置增加机械测试。 |
+| 代码与资源 | 按变更范围运行定向单测、SwiftFormat、品牌 / 技术边界检查及 `git diff --check`。新增测试覆盖真实风险：未授权云端请求、iOS 商店包资源遗漏；不为纯链接位置增加机械测试。 |
 | iOS | 使用 workspace 的 `Ctrlx` 设备目标；检查 App 与两项扩展。iPhone / iPad 验证配对、终端输入、附件、权限拒绝、推送与后台恢复；IPv6/NAT64、VoiceOver、大字及离线错误另留实测记录。设备编译不能代替运行。 |
-| Mac | 按 D2 的能力清单，用隔离签名候选包验证沙箱文件授权、重启、窗口分离 / 分栏、配对与退出；独立版保留路径做对照回归。尚未实现的迁移不标为可回滚。 |
+| Mac 独立版 | 对共用隐私政策及语音授权改动做回归；Mac 商店包、沙箱及商店迁移验收已取消。 |
 | 数据与身份 | 以隔离测试数据验证旧版升级或并存、Keychain / App Group 访问和权限撤回；确认实际签名与配置，而非仅查看源码。 |
 | 商店资料 | 截图、隐私标签、年龄分级和 Review Notes 对应同一候选构建；确认审核员可完整进入核心流程。 |
 
@@ -139,11 +119,161 @@ python3 "$COMPLIANCE_ROOT/scripts/release-audit.py" "$AUDIT_SOURCE" --metadata "
 ## 5. 提交前完成清单
 
 - [ ] D1 的许可证结论已记录，发布脚本的门禁变化已审查。
-- [ ] 每个平台的功能范围、应用身份与商店分发方式已确认。
+- [ ] iOS 的功能范围、应用身份与商店分发方式已确认。
 - [ ] I1、P1 完成，隐私声明与实际运行数据流一致。
-- [ ] 提交 Mac 时，候选包完成 M1、M2，沙箱、私有 API、自更新与安装路径均有包级验证。
+- Mac 商店版已取消，M1、M2 及其验收不适用。
 - [ ] R1 的签名、扩展、APNs、商店资料和专用审核环境通过检查。
 - [ ] 候选构建、定向测试和设备验收有可追溯记录；未完成项明确列出，不计作通过。
 - [ ] 完成必要上传校验后，再记录 Apple 审核结论和实际发布状态。
 
-本次仅完成方案编写、源码入口与官方规则核对。首轮检查证据留在当前工作区 `outputs/app-store-audit-2026-12-02/`；该目录尚未提交，实施前应保留证据或对新候选重新扫描。没有新增产品修复、构建、设备验证或商店提交结果。
+本地准备不等于上架完成。`scripts/testflight.sh` 的许可证门禁保持不变。首轮没有正式签名，后续已完成本地 Store 签名与导出（见第 7 节）；没有上传、安装替换或提交 Apple 审核。
+
+## 6. 本次实施记录（2026-12-02）
+
+### 已确认的交付范围
+
+- 用户最终决定取消 Mac 商店版，继续 iOS 上架准备。此前关于 Mac 商店版独立 Bundle ID 共存的安排随之取消；独立分发的 Host / Viewer 继续保留。
+- 正式政策使用 [https://ctrlx.zengjice.com:7001/docs/privacy](https://ctrlx.zengjice.com:7001/docs/privacy)，公开联系邮箱由用户指定为 `jicezeng@gmail.com`。
+- 用户授权现有网站增加政策页并部署，随后确认采用独立静态发布：只增加两个精确政策路由，发布自包含 HTML，并热加载 Nginx。没有发布 Relay / Mac 二进制。
+
+### API 与 bundle 对照
+
+| Bundle / API | 实际用途与声明 | 实现依据 |
+|---|---|---|
+| iOS 主 App：UserDefaults | `CA92.1` 本 App 偏好；`1C8F.1` App Group 内 Host 名称等共享数据 | `PreferencesService.swift`、`PairedHostNameStore.swift` |
+| iOS 主 App：FileTimestamp | `C617.1` App / App Group 缓存文件时间，判断下载副本有效性及清理 | `FileBrowserDownloadClient.swift`、`ShareInboxStore.swift` |
+| iOS 主 App：DiskSpace | `E174.1` 下载写入前检查空间，提供容量错误及清理入口 | `FileBrowserDownloadClient.swift` |
+| iOS 主 App：SystemBootTime | `35F9.1` 手势事件的时间间隔，不上传启动时间 | `TerminalBarSwipeGesture.swift` |
+| Share 扩展：FileTimestamp | `C617.1` 清理 App Group 中过期的本地分享暂存文件 | `ShareInboxStore.swift` |
+| Notification 扩展：UserDefaults | `1C8F.1` 从 App Group 读取 Host 名称用于通知显示 | `NotificationService.swift`、`PairedHostNameStore.swift` |
+
+三份 `PrivacyInfo.xcprivacy` 均声明不做 tracking；没有将 Relay 或 Ark 业务端点列为 tracking domain。主 App 的收集声明按以下数据流填写，两个扩展自身不增加对外收集。第三方包自带清单仍需随最终 archive 检查，不把 App 清单当成 SDK 的替代。
+
+### 数据盘点与隐私标签填写依据
+
+| 数据 | 接收方、用途 | 保留 / 删除与声明 |
+|---|---|---|
+| 账户标识、设备 / 配对 ID、设备名、Host 用户名、公钥、推送 token | Relay 用于认证、配对、路由与 APNs；基础设施可接收网络地址和运行日志 | 配对移除会清理配对及对应凭证；账户记录由运营者处理。UserID / DeviceID，关联账户，用于 AppFunctionality。 |
+| 月度流量、时间、限额与调整记录 | Relay 用于配额和服务管理，不是广告分析 | 当前没有账户 / 月度记录自动删除期，联系对应运营者。OtherUsageData，关联账户，用于 AppFunctionality。 |
+| 终端 / Agent 消息、附件和图片 | 用户选定 Host；Host Agent 可发送给用户配置的模型提供方。Relay 只转发配对设备间 E2EE 载荷 | 原生会话与工作区可能在 Host 保留，外部提供方按其条款处理。保守声明 OtherUserContent / PhotosorVideos 与账户关联、AppFunctionality；不以 E2EE 推断所有链路均不收集。 |
+| 语音转写文本、候选与最近终端上下文 | 开启文本纠错后直接发送给火山引擎 Ark；`store:false` 不等于对方承诺零保留 | 默认关闭；显式开启、撤回、移除 Keychain API key 均受控。已有请求不能撤回；OtherUserContent。模型测试仅显式发送内置样本。 |
+| 麦克风音频、选定音视频文件 | 实时听写要求本机识别；旧系统的文件转写在系统授权后可能交给 Apple，SpeechAnalyzer 路径用本机模型 | 不把麦克风音频发给文本纠错提供方；AudioData 按关联数据申报、AppFunctionality；不附 Relay 账户标识并不能证明音频已匿名化。两端 Speech 用途文案已修正。 |
+| API key、配对私钥 | 本机 Keychain；API key 仅用于向用户选择的提供方认证 | 不发送到维护者 Relay；移除 key / 配对可撤销本机凭证。Keychain 可能在卸载后保留。 |
+| 分享暂存、下载缓存、草稿和便签 | 对应设备 / Host / App Group；用户选择后才发送文件 | 本机清理或关闭相应 Agent 标签；关闭标签不删除项目或 Agent 自有历史。 |
+| 浏览器 Cookie、网站内容 | Host 浏览器及用户访问的网站 | 按网站和 Host 的存储控制处理，不能承诺替第三方删除。 |
+| 诊断 | 本机诊断与私密 OSLog；导出由用户发起 | 没有新增自动发送转写给维护者的路径。诊断材料需用户检查后分享。 |
+
+上表为当前源码的标签依据，正式 App Store Connect 问卷仍需结合首发服务范围填写并由维护者确认；没有从账户管理 API 推断 App 提供注册或购买流程。政策 JSON 是原生客户端与网页共用的唯一文案，包含旧版本纠错行为说明，避免新开关上线前产生错误承诺。
+
+### 实现与本地证据
+
+- 两端未配对时均可从设置 About 打开本地政策正文，也可打开正式网页。`PrivacyPolicy.json` 随 `CtrlxCommon` 打包，网站直接读取同一文件。
+- 语音设置新增按 provider 保存的明确开关，旧 API key / 模型配置不会自动授予文本共享；切换提供方或移除 API key 会撤回。异步取 Keychain 后再次检查许可，撤回时保留本地转写。
+- `scripts/check-app-privacy.py` 校验安装包内主 App、两个扩展清单及共享政策与源码一致；本地 iOS 打包在签名前强制执行，回归覆盖缺失和过期资源。
+- 实际 archive 另查出 swift-crypto 4.5.1 的资源清单含空 `NSPrivacyAccessedAPITypes`（主 App 和两个扩展各一份）。按 [Apple TN3181](https://developer.apple.com/documentation/technotes/tn3181-debugging-invalid-privacy-manifest) 在签名前移除这一空键，其余不跟踪 / 不收集声明保持原义。`--prepare` 仅接受已核验的 swift-crypto 声明形状，声明变化会报错要求复核，不修改依赖 checkout 或加密实现。包内验证拒绝其它残留的空 API 数组，回归覆盖三份资源、重复准备和声明变化。
+- `bash scripts/prepare-app-store-ios.sh` 生成本地、未签名的 Release device archive，并校验资源、记录源码版本及未提交状态。它不导出、上传或安装，也不绕过 D1。
+- 沙箱探针使用 `scripts/probe-app-store-sandbox.py` 与独立签名 fixture：非沙箱对照能读自己的外部文件、执行系统工具、启动并清理私有 tmux；沙箱能执行系统工具，但不能读未授权文件，不能执行当前外部 Homebrew tmux。结果仅证明当前路径受限，不能作为完整 Host / Viewer 不可行或已通过的结论。有效报告：`.build-local/upstream-browser-proof.app-store-sandbox-v2/report.json`。
+- 政策独立发布工具留在仓库外维护者环境。首次公开读取失败已自动回滚；修正精确路由后成功。公网正文 SHA-256 为 `a975662d7915cf7ca936fbb153e7e81bfb7c1adc8f47e63c8e849843e7bcf9d7`；尾斜杠路由 308 到正式 URL。Relay `/health` 正常、安装脚本哈希不变、容器启动时间及重启次数不变。记录：`.build-local/app-store-preparation/published-policy.json`、`public-readback.json`。
+
+### 尚未完成的发行门槛
+
+1. D1 AGPL / Apple 分发依据仍未关闭，上传保持阻止。
+2. 三份 Store profile 已在用户登录的 Developer 后台创建、下载并安装，使用共同的 Distribution identity。本地 Store IPA 签名、production APNs、实际 profile 和权限均验证通过。尚未执行 Apple 上传处理及服务端验证，Store IPA 不能作为 Development / Ad Hoc 包安装。
+3. 首发已确认中国大陆和美国、免费下载、无 App 内注册；中英文文案和支持 URL 已准备。已采用用户选定展示名并去掉连接符两侧空格，保存为 `CtrlX-Control Agents Workspace`。后续已完成年龄问卷和 iOS 系统加密核验（见第 7 节）；地区材料和当前构建截图仍未完成。
+4. 用户指定 HomeServer 的现有 Host 与当前 Relay，Host 版本 3.1.11；已核对可连接。用户授权直接使用现有 Host；旧会话已关闭并建立样例会话。可重复配对及审核凭证仍需完成。Review Notes 应解释 iOS 是远端 Viewer，代码 / CLI 在用户选定 Mac 执行；列明测试 Host、配对步骤、示例 Agent、可用模型、可选权限拒绝路径，以及 AI 文本纠错的开关和数据接收方。凭证放 App Store Connect，不能写入公开仓库。
+5. 未做真机配对 / 推送 / 后台、IPv6/NAT64、VoiceOver 和大字验收；原生政策页首次打开及权限面板仍需设备检查。Mac 商店版、全链路沙箱及商店包工作已取消，不列为 iOS 发行门槛。
+
+### 外部扫描结果的分诊
+
+本次工具仍固定 `d48a5e16b556d0f8b6cc41bca851fb9d1579c978` / v2.5.6。扫描目录通过 `git archive HEAD` 加本次未提交代码覆盖生成，包含新资源和脚本，不含 `Local.xcconfig`、Keychain 或其它忽略文件；同时排除了另一项任务正在修改的两份文档。路径与逐文件 SHA-256 在 `.build-local/app-store-audit/snapshot.json`。受信任的 Babel parser 指向扫描目录外既有的 website 依赖，JS / TS 覆盖不再缺失。
+
+Guard 退出码 2：5 Critical、4 High、6 Medium，**没有记为通过，也没有设置 override**。`guard.log` 保留完整结果。主要命中核验如下：
+
+| 规则 | 源码证据与处理 |
+|---|---|
+| APPLE-2.1-STAGING-BACKEND / APPLE-5.1.1-MISSING-USAGE-DESCRIPTION | 分别命中 `experiments/cef-browser-probe/env-restart.js`、`experiments/agent-simulator-probe/EnvironmentFixture.m`；二者不是 App / Package 编译资源，不是发行包的后端或定位能力。无需为探针给产品增加定位权限。 |
+| APPLE-5.1.1-NO-ACCOUNT-DELETION | 命中 Relay `RelayAccessService.createAccount` 管理能力，不是 iOS 内创建账户。D4 若新增 App 内注册，再实现相应账户删除；现有运营账户的删除渠道已在政策说明。 |
+| APPLE-3.1.1-EXTERNAL-PAYMENT | 命中 Mermaid 的 `le.stripe`、`hasStripe` 图形填充，不是 Stripe 支付 SDK。没有据此引入 IAP。 |
+| WEB-COOKIE-CONSENT / WEB-LOCAL-STORAGE / WEB-SESSION-STORAGE | 命中 OrbieChat vendor 中删除 Cookie（1970 年过期）和 `localStorage.clear()` / `sessionStorage.clear()` 的清理工具，及语法高亮关键字；这些命中不证明设置广告 Cookie 或存储敏感 token。正式隐私 / 安全验收仍检查实际页面。 |
+| BOTH-PLACEHOLDER | `PluginCommands.swift` 的 `example.com/plugin.json` 是明确 CLI 安装示例，不是生产端点。 |
+| BOTH-SUBSCRIPTION-HARD-CANCEL | `SidecarTransport.WriteCompletion` 管理一次 I/O write 的锁与 deadline，不是收费订阅取消。 |
+| APPLE-2.5.5-IPV4-ONLY-NETWORKING | 命中 `CtrlxE2ELib` 测试编排器；不能因此证明产品网络失败，也不替代尚未执行的真机 IPv6/NAT64 验收。 |
+| APPLE-2.3.6-SOCIAL-MEDIA-DECLARATION | 命中本地 / Host 文件视频播放器的 AVPlayer 设置，不足以认定社交媒体；正式年龄问卷待填写。 |
+| APPLE-5.1.2-AI-NO-CONSENT-MODAL | 命中开发工具 `.claude/settings.json`。实际个人文本纠错已补充发送前明确开关及撤回测试；Agent 任务是用户主动向选定 Host / provider 发送，尚需设备 UI 验收，不机械增加统一 modal。 |
+| APPLE-ACCESSIBILITY-DYNAMICTYPE / COLORCONTRAST | Mac tab 样式与终端主题是具体展示场景；不据关键词进行全局重写。iOS 大字、对比度和 VoiceOver 的真实验收仍未完成。 |
+| APPLE-2.3-AGE-RATING-2026 | 无实际 App Store listing，保留正式年龄问卷作为发行门槛。 |
+
+Monitor 成功取回公告并生成 42 条模板结果，本次没有 `mock.invalid` 回退。其自动风险描述和跨地区截止日期未逐项法律核验，不当作适用于 CtrlX 的合规结论，也不自动采纳它建议的购买 / 注册功能。正式 metadata 尚不存在，因此没有虚构输入运行 metadata-audit / release-audit。
+
+### 首轮验证记录
+
+| 检查 | 结果与边界 |
+|---|---|
+| Swift 定向回归 | 105 项、18 个套件通过，覆盖语音许可保存、Keychain 等待期间撤回、正常发送及已有语音输入路径。没有向真实模型提供方发送测试内容。日志：`.build-local/app-store-privacy-tests-final.log`。 |
+| 打包脚本回归 | `python3 -m unittest discover -s scripts/tests -p test_app_privacy.py -v`，6 项通过；两份 shell 脚本语法检查通过。 |
+| iOS Release device archive | `bash scripts/prepare-app-store-ios.sh` 完整成功，包括签名前准备、资源校验及记录。产物：`.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-055220.xcarchive`；版本 3.1.11、未签名。`Products` 仅含 `Applications`。日志：`.build-local/app-store-archive-final.log`。 |
+| 实际包清单 | 主 App、两扩展、三份 swift-crypto 资源共 6 份清单均通过固定版本外部结构 validator；App / 扩展与源码声明一致，政策 JSON 与源码一致。记录：`.build-local/app-store-preparation/archive-inspection.json`。尚未运行 Organizer 隐私报告和 Apple 上传处理。 |
+| 网页 | Astro 15 页构建成功；公网 SHA-256 一致，浏览器确认中英文各 9 节、联系邮箱及语言跳转；1000 px 与 390 px 宽度无横向溢出。页面无脚本和外部资源。这是 Chromium 页面检查，不是 iPhone App / Safari 真机验收。截图保存在 `.build-local/app-store-preparation/`。 |
+| 格式与边界 | 12 份受影响 Swift 文件 SwiftFormat lint 通过；品牌、技术边界与 `git diff --check` 通过。单测已编译 Mac 共享 /设置相关源码，但本轮没有单独打包或安装 Mac App。 |
+| 合规扫描 | 最终脚本版本的 guard 仍是 5 Critical / 4 High / 6 Medium、退出码 2，按上表分诊；不得报告扫描全绿或正式上架通过。 |
+
+本次没有提交 Git commit 或推送；另一项任务的文档改动保持原样。后续 Commit 应仅纳入本任务文件。上述未提交代码的核验，不自动覆盖未来修改或新的依赖版本。
+
+
+## 7. 后续发行准备（2026-12-02）
+
+用户确认：首发中国大陆和美国；免费下载、无 App 内注册；没有许可证审查结论或大陆备案／AI 授权材料；真机验收放到最后。审核资源选用 HomeServer 上的现有 Host 与当前 Relay。
+
+### 已完成
+
+- 新增 `scripts/ios_store.py`：归档前后核对 iOS 源码与配置指纹；记录实际 App 内容 SHA-256 及内嵌源码版本。缺少记录、源码过期或 App 被改写时拒绝导出。个人签名配置只进入指纹，不写出其内容。
+- Store 预检严格区分 Development、Ad Hoc、Enterprise 和 App Store Connect profile；要求主 App 和两项扩展共用本机证书、共享组，使用 production APNs、关闭调试并带 Store beta 权限。现有本地设备打包仍仅接受 Development / Ad Hoc。
+- 用户授权并登录 Apple Developer 后，已创建、下载和安装主 App / 通知扩展 / 分享扩展的三份 Store profile。旧 Development / Ad Hoc profile 保持原样。
+- 实际执行本地导出成功：先复制归档，再签名及 `xcodebuild -exportArchive`；最终核对三个 bundle 的签名、具体 profile、权限、版本及共享政策。导出选项固定本地 `destination=export`，不允许自动改版本或改成上传。原始 archive 保留。
+- 审核邀请改动前已验证归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-071654.xcarchive`；对应 IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-Store-Final/package/CtrlX.ipa`，SHA-256 `6f017ddaadb5df1dc90b8af857e6f8b8404501be0fd50f740d3ff9a05d3826f9`。加入邀请后须重新归档，不能把此包当作新功能的验证。本地签名和资源通过不等于 Apple 上传／审核通过。
+- 第一轮复审修复前最后验证的归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-100739.xcarchive` 已完成本地 Store 签名导出；IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-ReviewInvitation-Final/package/CtrlX.ipa`，SHA-256 `d3926dc1292413903bffeea871a57119a36088327b4e64123158b394665bede4`，源码指纹 `ee23d4020993d2a0bd69dc77d99b5adf8d5be36db0c1c4269473ee7d23774f84`。该包的 `uploaded=false`、`distributionReady=false`；复审修复已使源码指纹变化，审查通过后须按最终源码重建，现有包仅保留为历史验证证据。
+- 首先移除未经核验的固定加密豁免声明，随后实际检查 iPhoneOS 的 swift-crypto 编译条件、链接输入及三个 bundle 的符号，确认使用系统 CryptoKit，而非 Linux 使用的 BoringSSL。按 Apple 的 OS-only 文档规则保留 `ITSAppUsesNonExemptEncryption = NO`；技术依据见 Review Notes，没有上传加密文档或添加虚构分类／合规代码。该判断不替代地区材料和政府许可。
+- [中英文商店字段](app-store/metadata/)、[Review Notes、截图与真机步骤](app-store/REVIEW_NOTES.md)、[许可证审查与询问信草稿](app-store/LICENSE_REVIEW.md) 已准备。没有向他人发送咨询或授权请求。
+- 已创建 iOS App Store Connect 条目 `6841834552`（`com.gravtice.ctrlx`，SKU `ctrlx-ios`），展示名 `CtrlX-Control Agents Workspace`，版本 3.1.11，Prepare for Submission。保存中英文介绍、Developer Tools 主分类、免费定价、中国大陆／美国可用地区和手动发布；关闭 iOS App 的 Apple Silicon Mac／Vision Pro 分发。
+- 年龄问卷已按实际能力保存并回读：无限制 Host 网页访问为 Yes；无内置成人、暴力、医疗或博彩主题，无公共社区和用户间聊天。Apple 计算为 16+（173 个地区），韩国 15+；版本 26 之前系统显示全球 17+ 并有地区例外。没有人为降低或提高分级；这不代表已获审核批准。
+- 按用户授权直接复用 HomeServer 现有 Host 3.1.11 和当前 Relay，旧会话已关闭，保留普通终端与 Codex 示例各一会话，使用专用文本／图片。终端输入读取通过；当前 Relay 已启用访问密钥认证；Host 的 AC 防睡眠配置已确认。未另建系统用户，现有文件访问范围仍须在向审核员开放前检查。
+
+### 本轮验证与证据
+
+| 项目 | 结果 |
+|---|---|
+| 签名／归档／打包回归 | 47 项通过；涵盖 Store 与其他 profile 的区分、三个 bundle 的共享权限、陈旧归档与篡改拒绝、本地导出流程以及旧本地打包行为。日志 `.build-local/app-store-preparation/store-targeted-tests.log`。 |
+| 实际原生归档与导出 | Release device archive、内嵌源码版本与 App 指纹、6 份包内清单、Store IPA 导出及权限检查通过。日志 `store-archive.log`、`store-export.log` 与 `store-validation.json`，均在 `.build-local/app-store-preparation/`。 |
+| 文案 | 两个 locale 的名称／简介／关键词／描述／宣传语长度及实际 URL 检查通过；这是本地草稿审查，不是已生效商店资料。日志 `metadata-audit.log`。 |
+| 扩展检查范围 | 较宽的 28 项脚本测试中有 3 项旧 UI 提取夹具编译失败。用未修改 HEAD 单独回放同样三项均失败，确认不是本轮引入；没有修改这些不相关夹具，也没有把广范围检查记为全绿。日志 `store-script-tests.log`、`baseline-ui-tests.log`。 |
+| 上传门禁 | `scripts/testflight.sh` 与 HEAD 完全一致，执行仍返回 1；没有上传 IPA、symbols 或提交审核。 |
+
+### 仍需完成
+
+1. 商店草稿已创建。版权和审核联系方式已按用户授权从 Developer 后台保存并回读；6 类隐私数据均按 App Functionality、关联身份、不跟踪保存为草稿，未 Publish。年龄问卷和 iOS 系统加密核验完成；内容权利和适用地区材料仍待确认。
+2. 许可证书面结论／额外授权；中国大陆的适用备案、AI 服务授权与安全评估材料；远程客户端分类咨询。分别见 Review Notes 和许可证审查材料，不能由代码替代。
+3. 审核 Host 已按用户指定直接复用，防睡眠条件、样例终端和真实 Codex 只读任务通过；尚需验证可重复配对。用户已授权增加专用审核邀请（见第 8 节）。Relay 沿用现有服务，邀请代码的生产部署尚未执行。
+4. 最后进行真机安装、端到端功能、通知、后台、IPv6/NAT64、无障碍和当前构建截图，再据结果修复。尚未上传或进入正式审核。
+
+## 8. 专用审核邀请（本地验证完成，尚未部署）
+
+用户确认增加专用审核邀请，以解决现有 300 秒配对码无法提前提供给审核员的问题。当前选用的 Relay 已启用访问密钥认证，复用其 SQLite 配对账本，不改变普通配对码的期限，也不新增审核后门。
+
+- Host 在 Remote Access 中创建一次性邀请，使用 256 位随机令牌，兑换期限为 30 天；Relay 返回实际到期时间。创建入口要求账户认证，旧 Relay 不支持时明确失败。
+- 邀请只绑定注册时的 Host、E2EE 公钥和 Relay。Relay 持久化令牌哈希，兑换与消费在同一账本事务中完成，保持普通配对的认证及端到端加密流程。
+- Host 保存不含邀请令牌的待配对记录，重启后继续确认兑换结果；撤销使用原有作用域凭证。令牌仅在创建时显示，可复制到 App Store Connect 私密字段，不进入仓库或安装包。
+- iOS／Mac Viewer 可在配对页粘贴邀请，普通六字符配对体验保留。邀请只供一次兑换；兑换后产生正常配对，访问持续到 Host 从设备列表解除配对，兑换期限不冒充配对自动到期时间。
+- 本轮先实现、测试并准备可审查的部署产物；生产 Relay 发布继续使用仓库外维护者入口，不重建发布命令。设备验收仍放在实现与其它本地准备之后。
+
+验收覆盖：普通配对回归、认证和范围检查、邀请到期／撤销／重放、并发兑换、Relay／Host 重启后的恢复、两端输入验证与实际构建。未验证项不能记为通过。
+
+### 邀请实现与验证进展
+
+- 创建／撤销 endpoint、持久化单次兑换、Host 设备／公钥／Relay 范围检查及恢复、两端邀请输入已实现。52 项 Swift 定向测试通过，包含真实私有 Socket 和重启、到期、并发兑换及撤销回放。
+- Mac Host 与 iOS Release 可安装包已构建、签名及资源校验通过；iOS 使用 production APNs，profile 包含现有测试手机，Mac 签名 Team 与 HomeServer 一致。没有安装替换。
+- Linux 解析另发现原有 OpenCode 目标无条件引用 Apple-only SwiftTerm，已改用现有条件依赖 helper。修改前后 Apple `dump-package` 完全相同，Linux lock 重新生成后没有版本变化。Linux amd64 镜像已构建通过，镜像 ID `sha256:795532f75a96ef7393eb510f70f815cabf6aa09956a05fdddda33650f6130ca5`。
+- 私有回环 Linux 容器的实际 HTTP 测试通过：访问密钥认证、30 天兑换期限、重启后兑换、单次消费、公钥保留、撤销后凭证失效及普通六字符配对回归。容器已清理，没有修改生产服务。首次构建因 Docker RPC EOF 中断，首次冒烟脚本未容忍容器就绪前的短暂连接关闭；修正测试启动等待后重跑通过，保留失败日志，没有把失败记为通过。
+- 本地 iOS 打包首次因旧 App wrapper 中的共享资源 Bundle 未更新而失败。失败的未签名产物保留为诊断；重新构建 App wrapper 后政策资源、签名与权限均通过，没有手工塞入资源来绕过校验。
+- 第一轮复审 #1：iOS 和 Mac Viewer 在发送审核邀请前复用 `requireSecureTransport`，拒绝远程明文传输；保留 WSS、loopback 与普通六位码的既有行为。两端实际请求前置代码的 14 组隔离场景通过，分别换回修复前的入口时均能检出回归。
+- 第一轮复审 #2：Store 导出在创建输出目录或复制前，用文件系统身份拒绝归档自身及内部目录，包含本机大小写别名。正常同级导出和只读预检保持通过。
+- 本轮 26 项 Swift 定向测试、48 项打包脚本测试，以及上述传输场景通过；iOS 设备 Release 构建、Ad Hoc 签名、资源与权限检查通过。未做真机点击验收，未提交修复、合并分支或发布。

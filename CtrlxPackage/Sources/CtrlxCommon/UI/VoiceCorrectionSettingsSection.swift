@@ -37,6 +37,12 @@
                     correctionStatus
                 #endif
 
+                Toggle("Allow Provider Text Correction", isOn: $settings.allowsProviderCorrection)
+                    .accessibilityIdentifier("voice-correction-provider-consent")
+                Text("When enabled, transcript candidates and recent terminal context are sent to the selected provider for correction. Turn this off to keep future corrections on this device. Microphone audio is not sent to the provider.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 HStack {
                     Group {
                         if isAPIKeyVisible {
@@ -129,7 +135,7 @@
                         .foregroundStyle(.secondary)
                 }
                 #if os(iOS)
-                    Text("API keys stay in this device’s Keychain. Provider correction sends transcript candidates and recent terminal context directly to the provider; microphone audio is not uploaded.")
+                    Text("API keys stay in this device’s Keychain. When enabled, provider correction sends transcript candidates and recent terminal context directly to the provider; microphone audio is not uploaded.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
@@ -150,7 +156,7 @@
                             + "the current provider's compatible models and sends bundled text transcripts "
                             + "for correction, which uses API credits. These scores measure text correction. "
                             + "Only models passing every critical check can be saved. You can restore the recommendations at any time. API keys stay in this device’s Keychain. "
-                            + "When configured, transcript candidates and recent terminal context are sent directly "
+                            + "When enabled and configured, transcript candidates and recent terminal context are sent directly "
                             + "to the selected provider for correction; microphone audio is not uploaded."
                     )
                 #endif

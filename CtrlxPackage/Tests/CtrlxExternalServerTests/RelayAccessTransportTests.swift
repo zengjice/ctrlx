@@ -147,6 +147,56 @@ extension EnvSerializedSuites {
             }
         }
 
+        @Test("Review invitation HTTP endpoints require account authority and preserve normal E2EE pairing")
+        func reviewInvitationHTTP() async throws {
+            try await withRelay { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "review", monthlyBytes: 100_000)
+                let invitationToken = String(repeating: "AB", count: 32)
+                let registration = PairingRegistration(
+                    deviceId: "review-host", deviceName: "Review Host", pairingCode: invitationToken,
+                    publicKey: "host-key", publicKeyId: "host-id", username: "review"
+                )
+                let body = try JSONEncoder().encode(registration)
+                let denied = try await request(port: port, path: "/api/pairing/review-invitations", method: "POST", body: body)
+                guard case .error = try JSONDecoder().decode(PairingResponse.self, from: denied.0) else {
+                    Issue.record("Anonymous invitation was accepted")
+                    return
+                }
+                let created = try await request(
+                    port: port, path: "/api/pairing/review-invitations", method: "POST", token: key.key, body: body
+                )
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                guard case let .registered(info) = try decoder.decode(PairingResponse.self, from: created.0) else {
+                    Issue.record("Expected an authenticated invitation")
+                    return
+                }
+                #expect(info.expiresAt != nil)
+                let completion = PairingCompletion(
+                    pairingCode: invitationToken, deviceId: "reviewer", deviceName: "Reviewer",
+                    publicKey: "viewer-key", publicKeyId: "viewer-id"
+                )
+                let completed = try await request(
+                    port: port, path: "/api/pairing/complete", method: "POST", body: JSONEncoder().encode(completion)
+                )
+                guard case let .paired(viewer) = try JSONDecoder().decode(PairingResponse.self, from: completed.0) else {
+                    Issue.record("Expected ordinary pairing completion")
+                    return
+                }
+                #expect(viewer.partnerPublicKey == registration.publicKey)
+                #expect(viewer.pairId == info.pairId)
+                let revoked = try await request(
+                    port: port, path: "/api/pairing/review-invitations/\(info.pairId)", method: "DELETE", token: key.key
+                )
+                #expect(revoked.1 == 204)
+                #expect(await app.pairingService.getPair(pairId: info.pairId) == nil)
+                await #expect(throws: RelayAccessFailure.self) {
+                    try await service.authenticate(viewer.relayCredential)
+                }
+            }
+        }
+
         @Test("HTTP status works at zero quota while unauthorized pair deletion is rejected")
         func httpPermissions() async throws {
             try await withRelay { app, port in

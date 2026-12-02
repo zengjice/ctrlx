@@ -4,6 +4,7 @@
 
     struct AboutSettingsView: View {
         @Environment(IOSSettings.self) private var settings
+        @State private var showingPrivacyPolicy = false
 
         var body: some View {
             List {
@@ -22,6 +23,10 @@
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                }
+
+                Section("Privacy") {
+                    Button("Privacy Policy") { showingPrivacyPolicy = true }
                 }
 
                 // Distribution provenance
@@ -62,6 +67,7 @@
                     }
                 }
             }
+            .sheet(isPresented: $showingPrivacyPolicy) { PrivacyPolicyView() }
             .navigationTitle("About CtrlX")
             .navigationBarTitleDisplayMode(.inline)
         }

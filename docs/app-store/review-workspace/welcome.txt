@@ -1,0 +1,5 @@
+Welcome to the CtrlX review workspace.
+
+This directory contains demonstration data only.
+Try pwd, ls, and cat welcome.txt in the dedicated review terminal.
+Keep agent tasks and attachments inside this workspace.

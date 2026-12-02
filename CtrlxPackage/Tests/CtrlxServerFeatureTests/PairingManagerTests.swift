@@ -23,6 +23,8 @@
                 $0[DeviceNameClient.self] = DeviceNameClient(current: { "Test Mac" })
                 $0[PairingAPIClient.self] = PairingAPIClient(
                     register: register,
+                    registerReviewInvitation: { _, _ in .error("Unexpected review invitation") },
+                    revokeReviewInvitation: { _, _ in Issue.record("Unexpected review invitation revocation") },
                     status: { _, _ in
                         PairingStatus(valid: true, hostConnected: true, viewerConnected: false)
                     },

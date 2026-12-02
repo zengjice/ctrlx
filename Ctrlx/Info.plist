@@ -13,7 +13,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>CtrlX shows and enlarges your photos so you can choose images to attach.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>CtrlX converts speech into editable text on your device.</string>
+	<string>CtrlX turns speech into editable text. Transcribing selected audio or video on older system versions may send audio to Apple.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

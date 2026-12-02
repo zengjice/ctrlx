@@ -34,6 +34,15 @@ npm run preview    # serve dist/ locally
 3. Add the page to the `links` array in `src/components/Nav.astro` (and the
    Footer) if it belongs in the chrome.
 
+## Privacy policy
+
+`/docs/privacy/` shares its English and Chinese copy with
+`CtrlxPackage/Sources/CtrlxCommon/Resources/PrivacyPolicy.json`, which the apps
+bundle for offline access. The policy page is a standalone document so it can
+also be served from a Relay origin without the marketing site's routes or
+assets. Keep contact information, client behavior and collection declarations
+consistent when updating the shared copy.
+
 ## Build for deployment
 
 ```bash

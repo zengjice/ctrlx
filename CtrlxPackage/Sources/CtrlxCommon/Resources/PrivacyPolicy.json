@@ -1,0 +1,144 @@
+{
+  "updatedAt": "2026-12-02",
+  "contactEmail": "jicezeng@gmail.com",
+  "languages": {
+    "en": {
+      "title": "CtrlX Privacy Policy",
+      "summary": "CtrlX connects your devices to a Mac Host and the coding agents you choose. This policy explains local storage, Relay metadata, third-party processing, and your controls.",
+      "sections": [
+        {
+          "title": "Your devices and service providers",
+          "paragraphs": [
+            "CtrlX is an independent open-source distribution. You choose the Mac Host, Relay server and agent/model providers you use. A self-hosted Relay or a third-party agent provider is operated by its own administrator; their privacy practices also apply. This policy describes the CtrlX clients and the Relay operated by the CtrlX maintainer."
+          ]
+        },
+        {
+          "title": "Information stored on your devices",
+          "paragraphs": [
+            "Settings, drafts, notes, paired-device information, selected files and downloaded caches are stored on the relevant device or Host. API keys and pairing secrets use the device Keychain. The notification and share extensions use the App Group to decrypt notifications, display Host names and pass selected attachments to the app. These extensions do not upload their contents to an advertising or analytics service.",
+            "Agent conversations and workflow records can remain in the selected Host workspace and the agent's native session files. CtrlX does not automatically delete your project files or the agent's own history when you close a tab."
+          ]
+        },
+        {
+          "title": "Relay account, pairing and usage information",
+          "paragraphs": [
+            "The Relay processes account identifiers, access-key hashes, pairing identifiers, device identifiers and names, Host usernames, public keys, connection timestamps, push tokens and traffic totals. It uses these for authentication, pairing, message routing, notification delivery, traffic limits and service administration. The server infrastructure can also receive network addresses and operational request logs.",
+            "Paired workspace payloads, including terminal content and transferred files, are end-to-end encrypted between your devices. The Relay routes these encrypted payloads; it cannot decrypt them. End-to-end encryption does not hide account, pairing, delivery or traffic metadata from the Relay operator."
+          ]
+        },
+        {
+          "title": "Messages, images and agent providers",
+          "paragraphs": [
+            "When you send a message or attachment to an agent, it is delivered to your chosen Host. The agent you run there can send prompts, images, files and related context to its configured model provider using your account. That provider may retain the submitted content under its own terms. CtrlX cannot delete data already held by an external agent provider; use that provider's account controls or contact it directly.",
+            "Creating an agent, choosing a provider and sending a task are user-directed operations. Review the selected Host, provider and attachments before sending. Do not include secrets or personal information that you do not want that recipient to process."
+          ]
+        },
+        {
+          "title": "Voice input and optional text correction",
+          "paragraphs": [
+            "Live dictation uses on-device recognition where supported. Workflow transcription of an existing audio or video file can use Apple's speech recognition service on older operating systems, after the system speech permission is granted. SpeechAnalyzer-based transcription uses on-device models. Apple processes speech data under its own privacy terms.",
+            "Versions with the Allow Provider Text Correction setting keep provider correction off until you enable it. In older versions, configuring an API key and model can enable provider correction; remove the API key to stop it. When active, CtrlX sends transcript candidates and recent terminal context directly to the selected provider, currently Volcengine Ark. Microphone audio is not sent to this text-correction provider. The API key authenticates the request and is stored locally in Keychain.",
+            "You can turn provider text correction off at any time. Future provider corrections are blocked, and local transcription remains available when supported. A request already sent cannot be recalled. Model Testing sends bundled example text only when you choose to run it; it can use your provider API credits."
+          ]
+        },
+        {
+          "title": "Files, browser pages and notifications",
+          "paragraphs": [
+            "Photos, camera images and files are accessed through the permissions or selections you provide. Shared items are staged in the App Group before you choose where to send them. Browser pages and their cookies or storage are handled on the Host browser; websites you visit have their own privacy practices.",
+            "If you enable notifications, the Relay sends push-delivery metadata and an encrypted notification payload through Apple Push Notification service. Your device decrypts the payload locally. You can disable notifications in system settings."
+          ]
+        },
+        {
+          "title": "Retention and deletion",
+          "paragraphs": [
+            "Device settings and caches remain until you remove them using the app, remove the relevant data, or the operating system removes them. Keychain items may survive app removal; use Remove API Key and pairing controls when you want to remove credentials. Closing an agent tab removes its CtrlX notes, but does not erase the agent's independent history.",
+            "Removing a Relay pairing deletes its pairing record and related access credentials. Account, monthly traffic and adjustment records are retained by the Relay operator for service administration until the operator removes them. There is no promised automatic deletion period for these records. For the maintainer-operated Relay, contact the address below for access, correction or deletion requests. For another Relay or Host, contact its administrator. External AI providers and visited websites manage their own retention and deletion."
+          ]
+        },
+        {
+          "title": "Your choices and security",
+          "paragraphs": [
+            "You can revoke microphone, speech, photo and notification permissions in system settings, disable provider text correction, remove API keys, unpair devices and clear available caches. Permission denial may disable that feature; it does not authorize another upload path. Changing a provider requires enabling text sharing again.",
+            "CtrlX does not use advertising identifiers, sell personal information, or use workspace data for cross-app advertising tracking. Its local usage/diagnostic tools do not by themselves upload terminal transcripts to the maintainer. If you explicitly export diagnostic information, inspect it before sharing. Security also depends on the Host, Relay and providers you choose."
+          ]
+        },
+        {
+          "title": "Contact and policy changes",
+          "paragraphs": [
+            "For privacy questions and requests concerning the maintainer-operated service, use the contact email below. Do not send API keys, access keys, private terminal output or attachments with your initial request. We may need information sufficient to verify your authority over the affected account or device.",
+            "The current policy is available in the app and on the policy webpage. Material changes are reflected in the update date; changes in data processing may require additional notice or permission."
+          ]
+        }
+      ]
+    },
+    "zh": {
+      "title": "CtrlX 隐私政策",
+      "summary": "CtrlX 将你的设备连接到自选的 Mac Host 和编码 Agent。本政策说明本地存储、Relay 元数据、第三方处理方式及你的控制选项。",
+      "sections": [
+        {
+          "title": "你的设备与服务提供方",
+          "paragraphs": [
+            "CtrlX 是独立的开源分发版本。你自行选择 Mac Host、Relay 和 Agent／模型提供方。自建 Relay 或第三方 Agent 服务由对应管理员运营，其隐私规则也适用。本政策描述 CtrlX 客户端和 CtrlX 维护者运营的 Relay。"
+          ]
+        },
+        {
+          "title": "保存在设备上的信息",
+          "paragraphs": [
+            "设置、草稿、便签、配对信息、所选文件与下载缓存保存在相应设备或 Host。API key 和配对密钥保存在设备 Keychain。通知和分享扩展通过 App Group 解密通知、显示 Host 名称并将所选附件交给主 App，不向广告或分析服务上传这些内容。",
+            "Agent 对话和工作流记录可保存在所选 Host 工作区及 Agent 自己的原生会话文件中。关闭标签不会自动删除项目文件或 Agent 自有历史。"
+          ]
+        },
+        {
+          "title": "Relay 账户、配对和流量信息",
+          "paragraphs": [
+            "Relay 处理账户标识、访问密钥的哈希、配对标识、设备标识及名称、Host 用户名、公钥、连接时间、推送 token 和流量总量，用于认证、配对、路由、通知投递、流量限制和服务管理。服务器基础设施也可能收到网络地址及运行请求日志。",
+            "配对设备间的工作区载荷，包括终端内容和传输文件，使用端到端加密。Relay 转发加密载荷，无法解密；但端到端加密并不向 Relay 运营者隐藏账户、配对、投递或流量元数据。"
+          ]
+        },
+        {
+          "title": "消息、图片和 Agent 提供方",
+          "paragraphs": [
+            "发送给 Agent 的消息和附件会交给你选择的 Host。该 Host 上的 Agent 可使用你的账户，将提示词、图片、文件及相关上下文发送给其配置的模型提供方。提供方可能按其条款保留内容。CtrlX 无法替你删除外部提供方已持有的数据，请使用其账户控制或直接联系提供方。",
+            "创建 Agent、选择提供方和发送任务由你主动发起。发送前请核对 Host、提供方和附件，不要包含你不希望接收方处理的密钥或个人信息。"
+          ]
+        },
+        {
+          "title": "语音输入与可选的文本纠错",
+          "paragraphs": [
+            "实时听写在支持的设备上使用本机识别。旧版操作系统对已有音视频文件的工作流转写，可能在取得系统语音权限后使用 Apple 语音识别服务；SpeechAnalyzer 转写使用本机模型。Apple 按自己的隐私条款处理语音数据。",
+            "提供“Allow Provider Text Correction”开关的版本，只有在你开启该设置后才允许提供方文本纠错。旧版本配置 API key 和模型后可能启用此功能；如需停止，请移除该 API key。启用时，CtrlX 将转写候选文本及最近的终端上下文直接发送给所选提供方，目前为火山引擎 Ark。麦克风音频不会发送给这一文本纠错提供方。API key 用于向该提供方认证，并保存在本机 Keychain。",
+            "你可以随时关闭提供方文本纠错，阻止后续云端纠错；设备支持时仍可使用本机转写。已发出的请求无法撤回。只有主动执行 Model Testing 时才会发送内置示例文本，且可能消耗提供方 API 额度。"
+          ]
+        },
+        {
+          "title": "文件、网页与通知",
+          "paragraphs": [
+            "照片、相机图片和文件按照你授予的权限或选择进行访问。分享内容会先暂存在 App Group，之后由你选择发送位置。浏览器网页及其 Cookie、存储在 Host 浏览器中处理，所访问网站有各自的隐私规则。",
+            "启用通知后，Relay 通过 Apple 推送通知服务传递投递元数据和加密通知载荷，由你的设备本地解密。你可以在系统设置中关闭通知。"
+          ]
+        },
+        {
+          "title": "保留和删除",
+          "paragraphs": [
+            "设备设置和缓存保留到你在 App 中清理、删除相应数据或由系统清理为止。Keychain 项目可能在卸载后保留；需要删除凭证时，请使用 Remove API Key 和配对管理。关闭 Agent 标签会清理其 CtrlX 便签，但不会删除 Agent 自有历史。",
+            "移除 Relay 配对会删除对应配对记录和访问凭证。账户、月度流量和调整记录由 Relay 运营者为服务管理而保留，直到运营者删除；这些记录没有承诺的自动删除期限。维护者运营的 Relay 可通过下方邮箱请求访问、更正或删除；其它 Relay 或 Host 请联系其管理员。外部 AI 提供方和网站自行管理其保留与删除。"
+          ]
+        },
+        {
+          "title": "你的选择与安全",
+          "paragraphs": [
+            "你可以在系统设置撤回麦克风、语音、照片和通知权限，关闭提供方文本纠错，移除 API key、解除配对并清理可用缓存。拒绝权限可能使相应功能不可用，不会因此授权其它上传路径。切换纠错提供方需要重新开启文本共享。",
+            "CtrlX 不使用广告标识、不出售个人信息，也不把工作区数据用于跨 App 广告跟踪。本机用量和诊断工具本身不会将终端转写上传给维护者；若主动导出诊断信息，请先检查再分享。安全性也取决于你选择的 Host、Relay 和提供方。"
+          ]
+        },
+        {
+          "title": "联系与政策变更",
+          "paragraphs": [
+            "维护者运营服务的隐私问题及请求可发送到下方邮箱。首次联系时请勿发送 API key、访问密钥、私密终端输出或附件。处理请求时可能需要核实你对相关账户或设备的管理权限。",
+            "当前政策同时在 App 和政策网页提供。实质变更会更新日期；数据处理方式改变时，可能需要额外告知或取得许可。"
+          ]
+        }
+      ]
+    }
+  }
+}
