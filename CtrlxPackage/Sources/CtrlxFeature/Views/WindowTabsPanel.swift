@@ -198,9 +198,10 @@
                             VStack(spacing: 0) {
                                 let title = group.paneID.map { linkedTabs.title(for: $0) } ?? tabTitle(first, windows: windows, resources: resources)
                                 let key = group.paneID.flatMap { linkedTabs.colorKey(for: $0) } ?? String(describing: group)
-                                let attention = AgentAttention(panes: tabs.compactMap { windows[$0] }.flatMap(\.panes))
+                                let panes = tabs.compactMap { windows[$0] }.flatMap(\.panes)
+                                let attention = AgentAttention(panes: panes)
                                 IOSTabGroupHeader(
-                                    isExpanded: expansion(group), canUngroup: isConnected,
+                                    isExpanded: expansion(group), progress: panes.effectiveProgress, canUngroup: isConnected,
                                     onUngroup: group.paneID == nil ? { edit(.ungroup(first)) } : nil
                                 ) {
                                     groupLabel(title, count: tabs.count, colorKey: key, attention: attention)
