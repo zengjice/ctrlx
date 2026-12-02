@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.13 — Fork settings, tab groups and terminal streaming
+
+- Simplify Fork on Mac and iOS. Supported agents can carry over the source
+  Provider and model settings when forking, including to another directory or worktree.
+- Show the selected tab's title in its group on Mac and iOS. On iOS, changing
+  the model or reasoning effort updates the selection and keeps the panel open.
+- Batch tmux output on the Host while preserving event order, and report
+  additional traffic and latency diagnostics. Compatible with Relay 3.1.12.
+
 ## 3.1.12 — Rooms, bounded Relay transport and review access
 
 - Rename workspace containers to Rooms across Mac, iOS and the CLI, preserving
