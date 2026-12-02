@@ -53,7 +53,36 @@ struct FileBrowserTransferTests {
             #expect(try Data(contentsOf: url) == data)
             #expect(transfer.receivedBytes == size)
             #expect(!transfer.isPreparing)
-            #expect(offsets == (size == 0 ? [0] : [0, FileBrowserLimits.chunkBytes]))
+            #expect(offsets.sorted() == (size == 0 ? [0] : [0, FileBrowserLimits.chunkBytes]))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func boundedReadAheadPreservesOrderIncludingLegacyShortReads(shortReads: Bool) async throws {
+        let root = root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let size = FileBrowserLimits.chunkBytes * 3 + 17
+        let contents = Data((0..<size).map { UInt8($0 % 251) })
+        let info = FileBrowserEntry(path: "/Host/f.bin", name: "f.bin", kind: .unsupported, size: size, revision: "1")
+        var active = 0, maximum = 0
+        let source = FileBrowserSource(id: "pipeline", paneID: nil) { operation in
+            if case .info = operation {
+                return .info(info)
+            }
+            guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected read") }
+            active += 1
+            maximum = max(maximum, active)
+            defer { active -= 1 }
+            try await Task.sleep(for: .milliseconds(offset == 0 ? 40 : 5))
+            let length = shortReads ? FileBrowserLimits.chunkBytes / 2 : FileBrowserLimits.chunkBytes
+            return .chunk(.init(path: path, revision: revision, offset: offset, data: contents.subdata(in: offset..<min(offset + length, size))))
+        }
+        try await withDependencies { $0[FileBrowserDownloadClient.self] = client(FileBrowserDownloads(root: root)) } operation: {
+            let transfer = FileBrowserTransfer()
+            let url = try await transfer.fileForOpening(path: info.path, source: source)
+            #expect(try Data(contentsOf: url) == contents)
+            #expect(maximum == 2)
+            #expect(active == 0)
         }
     }
 

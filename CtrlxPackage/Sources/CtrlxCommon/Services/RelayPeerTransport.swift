@@ -1,0 +1,330 @@
+import CtrlxEncryption
+import CtrlxNetworking
+import Foundation
+
+/// Socket-scoped, bounded sender. Four chunks at most may wait inside the Relay.
+/// Enqueue is synchronous so task scheduling cannot reorder a terminal stream.
+@MainActor
+final public class RelayPeerTransport {
+    @MainActor
+    final private class Job {
+        let id = UUID()
+        let message: WebSocketMessage
+        let plaintext: Data
+        let queuedAt = ContinuousClock.now
+        let completion: AsyncStream<Bool>.Continuation
+        let encode: @MainActor (Data) async throws -> EncryptedPayload
+        let send: @MainActor (Data) async -> Bool
+        let isValid: @MainActor () -> Bool
+        let waitForForwarding: Bool
+        var body: Data?
+        var preparing = false
+        var cancelled = false
+        var offset = 0
+        var pending = 0
+        init(
+            message: WebSocketMessage,
+            plaintext: Data,
+            completion: AsyncStream<Bool>.Continuation,
+            encode: @escaping @MainActor (Data) async throws -> EncryptedPayload,
+            send: @escaping @MainActor (Data) async -> Bool,
+            isValid: @escaping @MainActor () -> Bool,
+            waitForForwarding: Bool
+        ) {
+            self.message = message
+            self.plaintext = plaintext
+            self.completion = completion
+            self.encode = encode
+            self.send = send
+            self.isValid = isValid
+            self.waitForForwarding = waitForForwarding
+        }
+    }
+
+    private struct Flight {
+        let frame: RelayTransportFrame
+        let sentAt: ContinuousClock.Instant
+    }
+
+    private var jobs: [Job] = []
+    private var flights: [String: Flight] = [:]
+    private var worker: Task<Void, Never>?
+    private var generation = UUID()
+    private var sequence = 0
+    private var reassembly = RelayTransportReassembly()
+    private var outgoingState = SessionStateWireCache()
+    private actor Decoder {
+        private var state = SessionStateWireCache()
+        func decode(_ plaintext: Data) throws -> WebSocketMessage {
+            let started = ContinuousClock.now
+            defer { RelayTrafficMetrics.shared.recordWait(.decoding, since: started) }
+            let json = try state.decode(RelayPlaintextCodec.decode(plaintext))
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(WebSocketMessage.self, from: json)
+        }
+    }
+
+    private var incomingDecoder = Decoder()
+    private var requestedStateRecovery = false
+    public var onFailure: (@MainActor () async -> Void)?
+    public var pendingBytes: Int {
+        jobs.reduce(0) { $0 + $1.plaintext.count }
+    }
+
+    public var inFlightChunks: Int {
+        flights.count
+    }
+
+    public init() { }
+
+    public func enqueue(
+        _ message: WebSocketMessage,
+        isValid: @escaping @MainActor () -> Bool = { true },
+        waitForForwarding: Bool = true,
+        encode: @escaping @MainActor (Data) async throws -> EncryptedPayload,
+        send: @escaping @MainActor (Data) async -> Bool
+    ) -> Task<Bool, Never> {
+        let plaintext: Data
+        let started = ContinuousClock.now
+        do { plaintext = try RelayPayloadLimits.encodeFrame(message) }
+        catch { return Task { false } }
+        RelayTrafficMetrics.shared.recordWait(.encoding, since: started)
+        if case .sessionState = message {
+            for job in jobs where !job.preparing && job.body == nil {
+                if case .sessionState = job.message {
+                    finish(job, sent: false)
+                }
+            }
+        }
+        let interactive = message.trafficClass.priority < 2
+        let queueLimit = (interactive ? 4 : 3) * RelayTransportFrame.maximumMessageBytes
+        guard
+            jobs.count < (interactive ? 256 : 224), plaintext.count <= RelayPlaintextCodec.maximumBytes,
+            pendingBytes + plaintext.count <= queueLimit else {
+            if message.trafficClass == .terminal {
+                let failed = onFailure
+                reset()
+                return Task { await failed?()
+                    return false
+                }
+            }
+            return Task { false }
+        }
+        let (stream, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let job = Job(message: message, plaintext: plaintext, completion: continuation, encode: encode, send: send, isValid: isValid, waitForForwarding: waitForForwarding)
+        jobs.append(job)
+        kick()
+        let jobID = job.id
+        return Task { [weak self] in
+            await withTaskCancellationHandler {
+                for await result in stream {
+                    return result
+                }
+                return false
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.cancelUnstarted(jobID) }
+            }
+        }
+    }
+
+    public func receive(_ data: Data) throws -> WebSocketMessage? {
+        let frame = try RelayTransportFrame(decoding: data)
+        if frame.isAcknowledgement {
+            let key = Self.key(frame)
+            guard let flight = flights[key] else { return nil } // ACK from a previous peer/connection generation.
+            guard flight.frame.total == frame.total else { throw RelayTransportError.invalidFrame }
+            flights.removeValue(forKey: key)
+            RelayTrafficMetrics.shared.recordWait(.forwarding, since: flight.sentAt)
+            if let job = jobs.first(where: { $0.id == frame.id }) {
+                job.pending -= 1
+                if job.offset == job.body?.count, job.pending == 0 {
+                    finish(job, sent: true)
+                }
+            }
+            kick()
+            return nil
+        }
+        guard let payload = try reassembly.append(frame) else { return nil }
+        return .encrypted(.init(payload: payload))
+    }
+
+    public static func encryptLegacy(_ message: WebSocketMessage, using service: E2EEService) async throws -> WebSocketMessage {
+        guard message.shouldEncrypt else { return message }
+        let encodingStart = ContinuousClock.now
+        let plaintext = try RelayPayloadLimits.encodeFrame(message)
+        RelayTrafficMetrics.shared.recordWait(.encoding, since: encodingStart)
+        let start = ContinuousClock.now
+        let payload = try await service.encrypt(plaintext)
+        TerminalTransportMetrics.shared.recordDuration(.encryption, since: start)
+        RelayTrafficMetrics.shared.recordWait(.encryption, since: start)
+        RelayTrafficMetrics.shared.recordMessage(
+            message.trafficClass,
+            jsonBytes: plaintext.count,
+            sealedBytes: payload.ciphertext.count,
+            rawBytes: message.rawContentBytes
+        )
+        return .encrypted(.init(payload: payload))
+    }
+
+    public func forceFullState() {
+        outgoingState.reset()
+    }
+
+    public func requestStateRecovery() -> Bool {
+        guard !requestedStateRecovery else { return false }
+        requestedStateRecovery = true
+        return true
+    }
+
+    public func decrypt(_ message: WebSocketMessage, using service: E2EEService) async throws -> WebSocketMessage {
+        guard case let .encrypted(envelope) = message else { return message }
+        let epoch = generation
+        let decryptStarted = ContinuousClock.now
+        let plaintext = try await service.decrypt(envelope.payload)
+        RelayTrafficMetrics.shared.recordWait(.decryption, since: decryptStarted)
+        guard epoch == generation else { throw CancellationError() }
+        let result = try await incomingDecoder.decode(plaintext)
+        guard epoch == generation else { throw CancellationError() }
+        if case .sessionState = result {
+            requestedStateRecovery = false
+        }
+        return result
+    }
+
+    public func reset() {
+        generation = UUID()
+        worker?.cancel()
+        worker = nil
+        for job in jobs {
+            job.completion.yield(false)
+            job.completion.finish()
+        }
+        jobs.removeAll()
+        flights.removeAll()
+        reassembly = RelayTransportReassembly()
+        outgoingState.reset()
+        incomingDecoder = Decoder()
+        requestedStateRecovery = false
+    }
+
+    private func cancelUnstarted(_ id: UUID) {
+        guard let job = jobs.first(where: { $0.id == id }), job.offset == 0 else { return }
+        job.cancelled = true
+        finish(job, sent: false)
+    }
+
+    private func finish(_ job: Job, sent: Bool) {
+        jobs.removeAll { $0 === job }
+        job.completion.yield(sent)
+        job.completion.finish()
+    }
+
+    private func kick() {
+        guard worker == nil else { return }
+        let epoch = generation
+        worker = Task { [weak self] in
+            guard let self else { return }
+            await pump(epoch: epoch)
+            if generation == epoch {
+                worker = nil
+            }
+        }
+    }
+
+    private func nextJob() -> Job? {
+        for job in jobs where job.body == nil && !job.preparing && job.message.trafficClass == .audio {
+            if job.queuedAt.duration(to: .now) > .milliseconds(500) {
+                finish(job, sent: false)
+            }
+        }
+        var keys: Set<String> = []
+        let active = jobs.filter { $0.body != nil }
+        let reserved = active.reduce(0) { $0 + ($1.body?.count ?? 0) }
+        let candidates = jobs.filter { job in
+            // A fully written message cannot be overtaken on the same socket.
+            // Its ACK still holds a credit, but need not serialize later input.
+            if let body = job.body, job.offset == body.count {
+                return false
+            }
+            guard keys.insert(job.message.transportOrderingKey).inserted else { return false }
+            if let body = job.body {
+                return job.offset < body.count
+            }
+            let interactive = job.message.trafficClass.priority < 2
+            return active.count < (interactive ? 8 : 6)
+                && reserved + job.plaintext.count + 256 <= (interactive ? 4 : 3) * RelayTransportFrame.maximumMessageBytes
+        }
+        // Every eighth turn admits the oldest eligible bulk job, preventing starvation.
+        sequence &+= 1
+        if sequence.isMultiple(of: 8) {
+            return candidates.first
+        }
+        return candidates.min { $0.message.trafficClass.priority < $1.message.trafficClass.priority }
+    }
+
+    private func pump(epoch: UUID) async {
+        while
+            generation == epoch, !Task.isCancelled, flights.count < RelayTransportFrame.maximumInFlightChunks,
+            let job = nextJob() {
+            do {
+                if job.offset == 0, !job.isValid() {
+                    finish(job, sent: false)
+                    continue
+                }
+                if job.body == nil {
+                    job.preparing = true
+                    RelayTrafficMetrics.shared.recordWait(.sourceQueue, since: job.queuedAt)
+                    let kind = job.message.trafficClass
+                    let plaintext: Data
+                    if case .sessionState = job.message {
+                        plaintext = try outgoingState.encodeSnapshot(job.plaintext)
+                    } else {
+                        plaintext = job.plaintext
+                    }
+                    let encoded = try RelayPlaintextCodec.encode(plaintext, compress: kind != .preview && kind != .audio && kind != .file)
+                    let started = ContinuousClock.now
+                    let encrypted = try await job.encode(encoded)
+                    TerminalTransportMetrics.shared.recordDuration(.encryption, since: started)
+                    RelayTrafficMetrics.shared.recordWait(.encryption, since: started)
+                    guard generation == epoch, !Task.isCancelled else { return }
+                    guard !job.cancelled, job.isValid() else {
+                        // A state base cannot advance without delivering its snapshot.
+                        if case .sessionState = job.message {
+                            outgoingState.reset()
+                        }
+                        finish(job, sent: false)
+                        continue
+                    }
+                    job.body = try RelayTransportFrame.envelope(encrypted)
+                    RelayTrafficMetrics.shared.recordMessage(kind, jsonBytes: job.plaintext.count, sealedBytes: encrypted.ciphertext.count, rawBytes: job.message.rawContentBytes)
+                }
+                guard let body = job.body else { return }
+                let end = min(job.offset + RelayTransportFrame.chunkBytes, body.count)
+                let frame = RelayTransportFrame(id: job.id, offset: job.offset, total: body.count, bytes: body.subdata(in: job.offset..<end))
+                let wire = try frame.encode()
+                job.offset = end
+                job.pending += 1
+                flights[Self.key(frame)] = Flight(frame: frame, sentAt: .now)
+                guard await job.send(wire) else { throw RelayTransportError.disconnected }
+                RelayTrafficMetrics.shared.recordWire(job.message.trafficClass, bytes: wire.count)
+                guard generation == epoch else { return }
+                if job.offset == body.count, !job.waitForForwarding {
+                    job.completion.yield(true)
+                    job.completion.finish()
+                }
+            } catch {
+                guard generation == epoch else { return }
+                reset()
+                await onFailure?()
+                return
+            }
+        }
+    }
+
+    /// Pacing can legitimately exceed RPC deadlines at an operator-selected low
+    /// rate. Socket liveness owns connection failure; credits bound queued work.
+    private static func key(_ frame: RelayTransportFrame) -> String {
+        "\(frame.id):\(frame.offset)"
+    }
+}

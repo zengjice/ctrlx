@@ -270,6 +270,7 @@ extension AgentBrowserService {
         try checkExtensionControl(control)
         try Task.checkCancellation()
         return RemoteBrowserResponse(tab: descriptor(responseTab), frame: frame, controlID: id, extensions: result)
+            .omittingUnchangedFrame(knownID: request.knownFrameID)
     }
 
     private func extensionItem(_ id: String, tab: AgentBrowserTabState, control: BrowserExtensionControl) async throws -> BrowserExtensionListEntry {

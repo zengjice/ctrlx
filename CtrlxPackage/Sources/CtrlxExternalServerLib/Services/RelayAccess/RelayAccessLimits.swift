@@ -5,6 +5,7 @@ import Vapor
 
 /// Authenticated traffic and anonymous attempts never share a rate-limit bucket.
 actor RelayAccessLimits {
+    nonisolated let ingressBudget = RelayAccountIngressBudget()
     private struct Bucket {
         var start: ContinuousClock.Instant
         var count: Int

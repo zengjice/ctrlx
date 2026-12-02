@@ -770,8 +770,11 @@ its private native PCM ring on a 40 ms cadence, independently of screenshot and
 network sends. The native ring retains 24,576 frames (512 ms) so a brief Host UI
 stall does not splice out audio. Each read drains up to 8192 frames (171 ms),
 allowing subsequent polls to catch up; each wire batch still holds up to
-8 packets/16 KiB. A single sender per stream keeps pending
-and in-flight audio within 24,576 frames (512 ms). It discards the oldest unsent
+8 packets/16 KiB. A single sender per stream keeps audio waiting for a socket
+write within 24,576 frames (512 ms). With Relay transport v2, a completed socket
+write lets the next audio batch proceed; the Relay ACK still holds one of the
+four forwarding credits. Capture therefore does not depend on one round trip per
+batch, and stalled ACKs still apply backpressure. It discards the oldest unsent
 batches only when that budget is exceeded; ordinary terminal send-queue bursts
 no longer discard audio at the connection boundary. Stopping a stream cancels
 both capture and delivery and clears unsent batches.
@@ -1399,3 +1402,17 @@ terminal. The native owner key is AgentID + plugin + conversation, without the
 tmux server generation; current run tokens, process checks, revoked grants and
 human takeover remain independent. Simulator sources use the same persistent
 pane rule. See [Agent identity](agent-identity.md).
+
+## Conditional Viewer previews
+
+Frame requests (including extension-manager frames) can carry `knownFrameID`. The
+Host hashes the captured JPEG together with its dimensions and navigation/input
+generation; matching requests receive an explicit unchanged marker plus current
+metadata/control information. Older requests still receive JPEGs. The Viewer
+requires the exact cached base and keeps normal geometry and lease checks. Idle
+polls back off from 180 ms to at most 2 seconds; input and its completion wake
+the poller. Existing scene/visibility cancellation still stops watching. This
+reduces captures while idle and avoids retransmitting identical images; it does
+not introduce a CEF paint subscription or skip the capture needed for comparison.
+The 2-second idle ceiling retains frequent renewal of the existing 20-second lease.
+See [shared transport](streaming-architecture.md#shared-relay-transport-version-2).

@@ -1,0 +1,127 @@
+import Foundation
+
+/// Fixed, content-free categories. Classification affects scheduling, never billing.
+public enum RelayTrafficClass: String, CaseIterable, Sendable {
+    case interactive
+    case terminal
+    case state
+    case preview
+    case audio
+    case file
+    case background
+
+    public var priority: Int {
+        switch self {
+        case .interactive: 0
+        case .terminal,
+             .audio: 1
+        case .state: 2
+        case .preview,
+             .file,
+             .background: 3
+        }
+    }
+}
+
+public extension WebSocketMessage {
+    /// Bytes before binary data is represented as JSON. Nonbinary state/commands
+    /// have no meaningful raw-byte measure and are reported by JSON size instead.
+    var rawContentBytes: Int? {
+        switch self {
+        case let .terminalStream(frame):
+            switch frame.updateType {
+            case let .dataChunk(chunk): Self.base64Bytes(chunk.dataBase64)
+            case let .initialState(state),
+                 let .resetState(state): Self.base64Bytes(state.contentBase64)
+            default: nil
+            }
+        case let .browserAudio(audio): audio.packets.reduce(0) { $0 + $1.count }
+        case let .commandResponse(response):
+            if let jpeg = response.browser?.frame?.jpeg {
+                jpeg.count
+            } else if let jpeg = response.simulator?.frame.jpeg {
+                jpeg.count
+            } else if case let .chunk(chunk) = response.fileBrowser {
+                chunk.data.count
+            } else {
+                nil
+            }
+        case let .command(command):
+            if case let .browseFiles(request) = command.command, case let .upload(.append(_, _, data)) = request.operation {
+                data.count
+            } else {
+                nil
+            }
+        default: nil
+        }
+    }
+
+    private static func base64Bytes(_ string: String) -> Int {
+        string.utf8.count / 4 * 3 - string.suffix(2).filter { $0 == "=" }.count
+    }
+
+    var trafficClass: RelayTrafficClass {
+        switch self {
+        case .terminalStream: .terminal
+        case .browserAudio: .audio
+        case .sessionState,
+             .agentSessionStatus,
+             .pluginPresentations: .state
+        case let .commandResponse(response):
+            if response.browser?.frame != nil || response.simulator != nil {
+                .preview
+            } else if response.fileBrowser != nil {
+                .file
+            } else if response.dashboard != nil || response.orbieChat != nil || response.agentWorkflow != nil {
+                .background
+            } else {
+                .interactive
+            }
+        case let .command(command):
+            switch command.command {
+            case .browseSimulator: .preview
+            case let .browseBrowser(request): request.operation == .frame || request.operation == .extensions(.frame) ? .preview : .interactive
+            case .browseFiles: .file
+            case .readDashboard: .background
+            case let .manageOrbieChat(request): request.operation.isMutation ? .interactive : .background
+            case let .manageAgentWorkflows(request): request.operation.isMutation ? .interactive : .background
+            default: .interactive
+            }
+        default: .interactive
+        }
+    }
+
+    /// Input and side effects keep their original order, even across priorities.
+    var transportOrderingKey: String {
+        switch self {
+        case let .terminalStream(frame): "terminal:" + frame.paneId
+        case let .command(command):
+            switch command.command {
+            case let .browseFiles(request):
+                switch request.operation {
+                case let .upload(operation):
+                    switch operation {
+                    case let .begin(id, _, _, _),
+                         let .append(id, _, _),
+                         let .finish(id, _),
+                         let .cancel(id): "upload:" + id.uuidString
+                    }
+                default: "file:" + command.id.uuidString
+                }
+            case let .browseBrowser(request):
+                request.operation == .frame || request.operation == .extensions(.frame)
+                    ? "preview:" + command.id.uuidString : "browser:" + (request.tabID?.uuidString ?? request.sessionName)
+            case .browseSimulator,
+                 .readDashboard: "read:" + command.id.uuidString
+            case let .controlSimulator(request): "simulator:" + request.tabID.uuidString
+            default: command.conditionalReadKey == nil ? "commands" : "read:" + command.id.uuidString
+            }
+        case .sessionState,
+             .agentSessionStatus,
+             .pluginPresentations: "state"
+        case .browserAudio: "audio"
+        case let .commandResponse(response): "response:" + response.commandId.uuidString
+        default: "events"
+        }
+    }
+}

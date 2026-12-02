@@ -99,6 +99,8 @@ public struct BrowseBrowser: CommandSpec, Equatable {
     public let generation: UInt64?
     /// Optional, so older Hosts ignore it and older Viewers keep the legacy size.
     public let frameMaxDimension: Int?
+    /// Opts in to a response without image bytes when this exact frame is unchanged.
+    public let knownFrameID: String?
     /// Opt in to Viewer-rendered select menus. Older peers omit/ignore this field.
     public let selectMenus: Bool?
     public let operation: RemoteBrowserOperation
@@ -113,7 +115,8 @@ public struct BrowseBrowser: CommandSpec, Equatable {
         frameMaxDimension: Int? = nil,
         selectMenus: Bool? = nil,
         operation: RemoteBrowserOperation,
-        sourcePaneID: String? = nil
+        sourcePaneID: String? = nil,
+        knownFrameID: String? = nil
     ) {
         self.sessionName = sessionName
         self.tabID = tabID
@@ -124,6 +127,7 @@ public struct BrowseBrowser: CommandSpec, Equatable {
         self.selectMenus = selectMenus
         self.operation = operation
         self.sourcePaneID = sourcePaneID
+        self.knownFrameID = knownFrameID
     }
 
     public var commandType: CommandType {
@@ -316,6 +320,7 @@ public struct RemoteBrowserResponse: Codable, Sendable, Equatable {
     public let clipboard: WorkspaceClipboardContent?
     public let bookmarks: [BrowserBookmark]?
     public let selectMenu: RemoteBrowserSelectMenu?
+    public let unchangedFrameID: String?
     public init(
         tab: RemoteBrowserTab? = nil,
         frame: RemoteBrowserFrame? = nil,
@@ -323,7 +328,8 @@ public struct RemoteBrowserResponse: Codable, Sendable, Equatable {
         extensions: RemoteBrowserExtensionResult? = nil,
         clipboard: WorkspaceClipboardContent? = nil,
         bookmarks: [BrowserBookmark]? = nil,
-        selectMenu: RemoteBrowserSelectMenu? = nil
+        selectMenu: RemoteBrowserSelectMenu? = nil,
+        unchangedFrameID: String? = nil
     ) {
         self.tab = tab
         self.frame = frame
@@ -332,6 +338,7 @@ public struct RemoteBrowserResponse: Codable, Sendable, Equatable {
         self.clipboard = clipboard
         self.bookmarks = bookmarks
         self.selectMenu = selectMenu
+        self.unchangedFrameID = unchangedFrameID
     }
 }
 

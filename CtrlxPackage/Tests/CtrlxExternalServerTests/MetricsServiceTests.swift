@@ -4,6 +4,19 @@ import Testing
 
 @Suite("MetricsService")
 struct MetricsServiceTests {
+    @Test("Transport counters and cumulative histograms keep fixed labels")
+    func transportObservations() async {
+        let service = MetricsService()
+        await service.recordTransportBytes(100, chunk: true)
+        await service.recordTransportBytes(200)
+        await service.observe(.pacing, since: .now - .milliseconds(60))
+        let body = await service.render(snapshot: .init(activePairs: 0, hostsConnected: 0, viewersConnected: 0, uptimeSeconds: 0), buildVersion: "test")
+        #expect(body.contains("ctrlx_transport_forwarded_bytes_total 300"))
+        #expect(body.contains("ctrlx_transport_chunks_forwarded_total 1"))
+        #expect(body.contains("ctrlx_transport_stage_seconds_count{stage=\"pacing\"} 1"))
+        #expect(body.contains("ctrlx_transport_stage_seconds_bucket{stage=\"pacing\",le=\"+Inf\"} 1"))
+    }
+
     @Test("New service has zero counters")
     func zeroOnInit() async {
         let service = MetricsService()

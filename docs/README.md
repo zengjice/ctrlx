@@ -29,10 +29,10 @@ recorded media is not available yet.
 | Layout persistence | [Layout contract](folder-layout-persistence-plan.md) | `CtrlxServerFeature/Services/LayoutPersistence/`, `CtrlxFeature/Models/IOSFileBrowserWorkspace.swift` |
 | Quick actions, phrases, voice input and custom buttons | [Quick actions](terminal-quick-actions.md) | `CtrlxCommon/` shared models/UI/voice core; `CtrlxFeature/` iOS and `CtrlxServerFeature/` Mac input UI |
 | Wire compatibility, pairing and encryption | [Architecture](architecture.md), [E2EE design](e2ee-encryption-plan.md), [self-hosting](self-hosting.md) | `CtrlxNetworking/Models/`, `CtrlxEncryption/`, `CtrlxExternalServerLib/` |
-| Client/Relay communication inventory and optimization | [Communication audit](relay-communication-audit.md) | `CtrlxCommon/Services/ViewerRelayClient.swift`, `CtrlxServerFeature/Services/ConnectedViewer.swift`, `CtrlxExternalServerLib/` |
 | Notifications and actionable replies | [Current notification delivery](services-reference.md#push-notifications), [push design/history](push-notifications-plan.md) | `CtrlxCommon/Services/`, `CtrlxFeature/Services/`, `CtrlxExternalServerLib/Services/APNsService.swift` |
 | Build, test, install or publish | [Contributing](../CONTRIBUTING.md), [E2E](e2e-testing.md), [release](../RELEASE.md) | Repository `scripts/`, `Config/`, `Ctrlx.xcworkspace` |
 | Relay operations | [Self-hosting](self-hosting.md), [monitoring](monitoring.md), [staging](staging-relay.md) | `CtrlxExternalServerLib/configure.swift`, repository `sbin/` |
+| Client–Relay communication, traffic amplification and queueing | [Communication audit and root-cause analysis](relay-communication-audit.md) | `CtrlxCommon/Services/ViewerRelayClient.swift`, `CtrlxServerFeature/Services/ConnectedViewer.swift`, `CtrlxExternalServerLib/Routes/WebSocketController.swift` |
 | CLI or common Swift patterns | [CLI API](ctrlx-cli-api.md), [Swift patterns](swift-patterns.md), [emoji](emoji-search.md) | `CtrlxCLI/`, `CtrlxCommon/`, `CtrlxEmoji/` |
 
 ## Active product backlog

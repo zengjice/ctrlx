@@ -236,6 +236,16 @@ final public class ViewerRelayClient {
     private var awaitingPong = false
 
     /// Task for receiving messages
+    private var commandSendTasks: [UUID: Task<Void, Never>] = [:]
+    private let readCache = RelayReadCache()
+    private let sharedReads = RelayReadCoalescer()
+    private let peerTransport = RelayPeerTransport()
+    private let messageInbox = RelayMessageInbox()
+    private var relaySupportsTransport = false
+    private var peerSupportsTransport = false
+    private var localTransportHelloSent = false
+    private var peerConnection: ViewerConnectedMessage?
+
     private var receiveTask: Task<Void, Never>?
 
     /// Task for ping/pong keep-alive
@@ -565,6 +575,20 @@ final public class ViewerRelayClient {
         inputBinding: ViewerWorkspaceInputBinding? = nil,
         expectedHostConnectionEpoch: UUID? = nil
     ) async -> Result<C.Response, Error> {
+        await sendCommand(
+            command,
+            paneId: paneId,
+            timeout: timeout,
+            inputBinding: inputBinding,
+            expectedHostConnectionEpoch: expectedHostConnectionEpoch,
+            coalesce: true
+        )
+    }
+
+    private func sendCommand<C: CommandSpec>(
+        _ command: C, paneId: String, timeout: TimeInterval, inputBinding: ViewerWorkspaceInputBinding?,
+        expectedHostConnectionEpoch: UUID?, coalesce: Bool
+    ) async -> Result<C.Response, Error> {
         let expectedEpoch: UUID?
         if case let .markHandled(spec) = command.commandType, spec.isConditional {
             expectedEpoch = expectedHostConnectionEpoch ?? hostConnectionEpoch
@@ -744,7 +768,37 @@ final public class ViewerRelayClient {
         } else {
             expectedWorkspacePane = nil
         }
-        let commandMessage = CommandMessage(paneId: paneId, command: command.commandType, expectedWorkspacePane: expectedWorkspacePane)
+        let readKey = CommandMessage(paneId: paneId, command: command.commandType, expectedWorkspacePane: expectedWorkspacePane).conditionalReadKey
+        if coalesce, peerConnection?.connectionID != nil, let readKey, C.Response.self == CommandResponseMessage.self {
+            let result = await sharedReads.read(key: "\(hostConnectionEpoch):\(timeout):\(readKey)") { [self] in
+                let result = await sendCommand(
+                    command,
+                    paneId: paneId,
+                    timeout: timeout,
+                    inputBinding: inputBinding,
+                    expectedHostConnectionEpoch: expectedEpoch,
+                    coalesce: false
+                )
+                return result.flatMap { response in
+                    guard let response = response as? CommandResponseMessage else { return .failure(RelayTransportError.invalidFrame) }
+                    return .success(response)
+                }
+            }
+            return result.flatMap { response in
+                guard let response = response as? C.Response else { return .failure(RelayTransportError.invalidFrame) }
+                return .success(response)
+            }
+        }
+        let cachedRead = readCache.get(readKey)
+        let readEpoch = hostConnectionEpoch
+        let commandMessage = CommandMessage(
+            paneId: paneId,
+            command: command.commandType,
+            expectedWorkspacePane: expectedWorkspacePane,
+            knownResponseID: cachedRead?.contentID,
+            readLifetimeMilliseconds: Int(max(0, min(600, timeout)) * 1_000)
+        )
+        let commandStarted = ContinuousClock.now
 
         // Fire-and-forget: just write to the WebSocket and return a synthetic success.
         // The command type declares it doesn't need a response, so no handler or timeout.
@@ -778,10 +832,26 @@ final public class ViewerRelayClient {
                     continuation.resume(returning: .failure(CancellationError()))
                     return
                 }
-                pendingCommands[commandMessage.id] = { result in
+                pendingCommands[commandMessage.id] = { [weak self] result in
+                    RelayTrafficMetrics.shared.recordWait(.commandRoundTrip, since: commandStarted)
                     switch result {
                     case let .success(anyResponse):
-                        if let typedResponse = anyResponse as? C.Response {
+                        let restored: Any
+                        do {
+                            if let response = anyResponse as? CommandResponseMessage {
+                                let full = try response.restoringRead(from: cachedRead, requestedID: commandMessage.knownResponseID)
+                                if self?.hostConnectionEpoch == readEpoch {
+                                    self?.readCache.store(full, for: readKey)
+                                }
+                                restored = full
+                            } else {
+                                restored = anyResponse
+                            }
+                        } catch {
+                            continuation.resume(returning: .failure(error))
+                            return
+                        }
+                        if let typedResponse = restored as? C.Response {
                             continuation.resume(returning: .success(typedResponse))
                         } else {
                             continuation.resume(returning: .failure(ViewerRelayClientError.commandFailed("Unexpected response type")))
@@ -791,7 +861,8 @@ final public class ViewerRelayClient {
                     }
                 }
 
-                Task {
+                self.commandSendTasks[commandMessage.id] = Task {
+                    defer { self.commandSendTasks.removeValue(forKey: commandMessage.id) }
                     guard self.pendingCommands[commandMessage.id] != nil else { return }
                     guard
                         await self.sendEncrypted(
@@ -812,7 +883,9 @@ final public class ViewerRelayClient {
                 let commandId = commandMessage.id
                 timeoutTasks[commandId] = Task {
                     try? await Task.sleep(for: .seconds(timeout))
+                    guard !Task.isCancelled else { return }
                     self.timeoutTasks.removeValue(forKey: commandId)
+                    self.commandSendTasks.removeValue(forKey: commandId)?.cancel()
                     if let handler = self.pendingCommands.removeValue(forKey: commandId) {
                         handler(.failure(ViewerRelayClientError.timeout))
                     }
@@ -821,6 +894,7 @@ final public class ViewerRelayClient {
         } onCancel: {
             Task { @MainActor in
                 self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
+                self.commandSendTasks.removeValue(forKey: commandMessage.id)?.cancel()
                 self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(CancellationError()))
             }
         }
@@ -980,6 +1054,7 @@ final public class ViewerRelayClient {
             ]
         )
         if await sendEncrypted(.peerHello(hello)), connectionGeneration.isCurrent(generation) {
+            localTransportHelloSent = true
             quickPhraseSync?.didSendHello()
         }
     }
@@ -1210,9 +1285,45 @@ final public class ViewerRelayClient {
         }
 
         do {
+            if RelayTransportFrame.recognizes(data) {
+                let frame = try RelayTransportFrame(decoding: data)
+                if frame.isAcknowledgement {
+                    _ = try peerTransport.receive(data)
+                } else {
+                    guard
+                        messageInbox.enqueue(bytes: data.count, handle: { [weak self] in
+                            guard let self else { return }
+                            do {
+                                guard self.relaySupportsTransport else { throw RelayTransportError.invalidFrame }
+                                if let assembled = try self.peerTransport.receive(data) {
+                                    await self.handleWebSocketMessage(assembled, using: task, generation: generation)
+                                }
+                            } catch {
+                                self.logger.error("Invalid Relay transport frame: \(error)")
+                                await self.handleDisconnection(failedTask: task, generation: generation)
+                            }
+                        }) else {
+                        await handleDisconnection(failedTask: task, generation: generation)
+                        return
+                    }
+                }
+                return
+            }
             let wsMessage = try await messageDecoder.decode(data)
             guard connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
-            await handleWebSocketMessage(wsMessage, using: task, generation: generation)
+            let size: Int
+            if case let .encrypted(envelope) = wsMessage {
+                size = envelope.payload.ciphertext.count
+            } else {
+                size = data.count
+            }
+            guard
+                messageInbox.enqueue(wsMessage, bytes: size, handle: { [weak self] message in
+                    await self?.handleWebSocketMessage(message, using: task, generation: generation)
+                }) else {
+                await handleDisconnection(failedTask: task, generation: generation)
+                return
+            }
         } catch {
             logger.error("Failed to decode WebSocket message: \(error)")
         }
@@ -1232,7 +1343,12 @@ final public class ViewerRelayClient {
                 return
             }
             do {
-                decryptedMessage = try await message.decrypt(using: e2eeService)
+                decryptedMessage = try await peerTransport.decrypt(message, using: e2eeService)
+            } catch RelayTransportError.missingBase {
+                if peerTransport.requestStateRecovery() {
+                    await requestSessionState()
+                }
+                return
             } catch {
                 logger.error("Failed to decrypt message: \(error)")
                 return
@@ -1245,6 +1361,7 @@ final public class ViewerRelayClient {
 
         switch decryptedMessage {
         case let .viewerRegistered(response):
+            relaySupportsTransport = response.relayTransportVersion == RelayTransportFrame.version
             if response.success {
                 logger.info("Successfully registered with relay server as viewer")
 
@@ -1378,7 +1495,17 @@ final public class ViewerRelayClient {
             terminalStreamHandlers.deliver(streamMessage)
 
         case let .hostConnected(connectedMessage):
+            if isHostConnected, connectedMessage.isSameConnection(as: peerConnection) {
+                if let name = connectedMessage.deviceName {
+                    connectedHostName = name
+                }
+                await sendPeerHello()
+                return
+            }
+            isHostConnected = false
+            localTransportHelloSent = false
             resetFileUploads()
+            peerConnection = connectedMessage
             resetBrowserState()
             resetCtrlXAppUpdate()
             hostSupportsTerminalPaste = false
@@ -1434,20 +1561,24 @@ final public class ViewerRelayClient {
             }
 
         case let .peerHello(peerHello):
-            resetFileUploads()
-            resetBrowserState()
-            resetCtrlXAppUpdate()
-            hostSupportsTerminalPaste = false
-            workspaceInputState.invalidate()
-            hostSupportsCodexQuestionAcknowledgement = false
-            hostSupportsDirectoryCreation = false
-            hostSupportsSessionWorktrees = false
-            hostSupportsFileBrowsing = false
-            hostSupportsRepositoryFileLinks = false
-            hostSupportsFileDownloads = false
-            hostSupportsTerminalFit = false
-            hostSupportsPaneSplitSizing = false
-            hostSupportsAgentForkInheritance = false
+            // Registration refreshes may repeat hello while chunks are in flight.
+            // Socket/Host presence changes own the transport lifetime.
+            if !isHostConnected {
+                resetFileUploads(resetTransport: false)
+                resetBrowserState()
+                resetCtrlXAppUpdate()
+                hostSupportsTerminalPaste = false
+                workspaceInputState.invalidate()
+                hostSupportsCodexQuestionAcknowledgement = false
+                hostSupportsDirectoryCreation = false
+                hostSupportsSessionWorktrees = false
+                hostSupportsFileBrowsing = false
+                hostSupportsRepositoryFileLinks = false
+                hostSupportsFileDownloads = false
+                hostSupportsTerminalFit = false
+                hostSupportsPaneSplitSizing = false
+                hostSupportsAgentForkInheritance = false
+            }
             logger.info(
                 "Received peerHello from host",
                 metadata: ["appVersion": "\(peerHello.appVersion)"]
@@ -1464,6 +1595,7 @@ final public class ViewerRelayClient {
             // Compatible — now safe to surface the host as connected and ask for state.
             isHostConnected = true
             if case .encrypted = message {
+                peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
                 quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
             }
             await requestSessionState()
@@ -1590,7 +1722,8 @@ final public class ViewerRelayClient {
     private func send(
         _ message: WebSocketMessage,
         using task: URLSessionWebSocketTask,
-        generation: UInt64
+        generation: UInt64,
+        trafficClass: RelayTrafficClass? = nil
     ) async -> Bool {
         guard connectionGeneration.isCurrent(generation), webSocketTask === task else {
             return false
@@ -1623,6 +1756,9 @@ final public class ViewerRelayClient {
                 return false
             }
             try await task.send(.data(data))
+            if let trafficClass {
+                RelayTrafficMetrics.shared.recordWire(trafficClass, bytes: data.count)
+            }
             guard connectionGeneration.isCurrent(generation), webSocketTask === task else {
                 return false
             }
@@ -1689,12 +1825,57 @@ final public class ViewerRelayClient {
             return false
         }
 
-        do {
-            let encryptionStart = ContinuousClock.now
-            defer {
-                TerminalTransportMetrics.shared.recordDuration(.encryption, since: encryptionStart)
+        if relaySupportsTransport, peerSupportsTransport, localTransportHelloSent, message.shouldEncrypt, message.messageType != "peerHello" {
+            let waitForForwarding: Bool
+            if case let .command(command) = message {
+                waitForForwarding = command.command.requiresResponse
+            } else {
+                waitForForwarding = true
             }
-            let encryptedMessage = try await message.encrypt(using: e2eeService)
+            peerTransport.onFailure = { [weak self, weak task] in
+                guard let self, let task else { return }
+                await self.handleDisconnection(failedTask: task, generation: generation)
+            }
+            let transfer = peerTransport.enqueue(message, isValid: { [weak self, weak task] in
+                guard
+                    let self, let task, self.connectionGeneration.isCurrent(generation), self.webSocketTask === task,
+                    self.matchesHostConnection(expectedHostConnectionEpoch) else { return false }
+                if
+                    let legacyRenameBinding, case let .command(command) = message, case let .setWindowName(rename) = command.command,
+                    self.workspaceInputState.windowBinding(target: rename.windowId) != legacyRenameBinding {
+                    return false
+                }
+                if
+                    case let .command(command) = message, case let .markHandled(spec) = command.command,
+                    spec.isConditional, !self.workspaceInputState.supportsConditionalMarkHandled {
+                    return false
+                }
+                return true
+            }, waitForForwarding: waitForForwarding, encode: { data in
+                try await e2eeService.encrypt(data)
+            }, send: { [weak self, weak task] data in
+                guard
+                    let self, let task, self.connectionGeneration.isCurrent(generation), self.webSocketTask === task,
+                    self.matchesHostConnection(expectedHostConnectionEpoch) else { return false }
+                if
+                    let legacyRenameBinding, case let .command(command) = message, case let .setWindowName(rename) = command.command,
+                    self.workspaceInputState.windowBinding(target: rename.windowId) != legacyRenameBinding {
+                    return false
+                }
+                if
+                    case let .command(command) = message, case let .markHandled(spec) = command.command,
+                    spec.isConditional, !self.workspaceInputState.supportsConditionalMarkHandled {
+                    return false
+                }
+                do { try await task.send(.data(data))
+                    return true
+                } catch { return false }
+            })
+            return await withTaskCancellationHandler { await transfer.value } onCancel: { transfer.cancel() }
+        }
+
+        do {
+            let encryptedMessage = try await RelayPeerTransport.encryptLegacy(message, using: e2eeService)
             guard
                 connectionGeneration.isCurrent(generation), webSocketTask === task,
                 matchesHostConnection(expectedHostConnectionEpoch) else {
@@ -1710,7 +1891,7 @@ final public class ViewerRelayClient {
                 workspaceInputState.windowBinding(target: rename.windowId) != legacyRenameBinding {
                 return false
             }
-            return await send(encryptedMessage, using: task, generation: generation)
+            return await send(encryptedMessage, using: task, generation: generation, trafficClass: message.trafficClass)
         } catch {
             logger.error("Failed to encrypt message: \(error)")
             return false
@@ -1830,6 +2011,9 @@ final public class ViewerRelayClient {
     }
 
     private func cleanupConnection() async {
+        localTransportHelloSent = false
+        messageInbox.reset()
+        relaySupportsTransport = false
         viewerRegistrationConfirmed = false
         resetFileUploads()
         resetBrowserState()
@@ -1877,13 +2061,24 @@ final public class ViewerRelayClient {
             handler(.failure(ViewerRelayClientError.notConnected))
         }
         pendingCommands.removeAll()
+        for task in commandSendTasks.values {
+            task.cancel()
+        }
+        commandSendTasks.removeAll()
     }
 
-    private func resetFileUploads() {
+    private func resetFileUploads(resetTransport: Bool = true) {
+        if resetTransport {
+            sharedReads.reset()
+            readCache.reset()
+            peerTransport.reset()
+            peerConnection = nil
+            hostConnectionEpoch = UUID()
+        }
+        peerSupportsTransport = false
         hostSupportsFileUploads = false
         hostSupportsMarkdownEditing = false
         hostSupportsPaneFiles = false
-        hostConnectionEpoch = UUID()
     }
 
     private func resetBrowserState() {

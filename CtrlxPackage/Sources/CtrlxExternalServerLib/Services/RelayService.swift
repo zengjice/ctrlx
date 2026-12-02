@@ -45,7 +45,8 @@ actor RelayService {
             let connectedMessage = ViewerConnectedMessage(
                 publicKey: hostKeyInfo.key,
                 publicKeyId: hostKeyInfo.keyId,
-                deviceName: hostDeviceName
+                deviceName: hostDeviceName,
+                connectionID: await connectionHub.getConnection(pairId: pairId, deviceType: .host)?.id
             )
             message = .hostConnected(connectedMessage)
         case (.host, false):
@@ -60,7 +61,8 @@ actor RelayService {
             let connectedMessage = ViewerConnectedMessage(
                 publicKey: viewerKeyInfo.key,
                 publicKeyId: viewerKeyInfo.keyId,
-                deviceName: viewerDeviceName
+                deviceName: viewerDeviceName,
+                connectionID: await connectionHub.getConnection(pairId: pairId, deviceType: .viewer)?.id
             )
             message = .viewerConnected(connectedMessage)
         case (.viewer, false):
@@ -76,13 +78,14 @@ actor RelayService {
     /// already validated the outer envelope; the relay cannot inspect the
     /// ciphertext, so preserve the original bytes instead of base64 decoding
     /// and JSON re-encoding them.
+    @discardableResult
     func handleEncryptedFrame(
         _ data: Data,
         kind: RelayFrameKind,
         pairId: String,
         sender: DeviceType,
         sourceWebSocket: WebSocket
-    ) async {
+    ) async -> Bool {
         let target: DeviceType = sender == .host ? .viewer : .host
         let isConnected = if target == .host {
             await connectionHub.isHostConnected(pairId: pairId)
@@ -95,18 +98,21 @@ actor RelayService {
                 "pairId": "\(pairId)",
                 "target": "\(target)",
             ])
-            return
+            return false
         }
 
-        await metricsService.incrementMessagesRelayed()
         logger.trace("Relaying raw encrypted frame", metadata: [
             "pairId": "\(pairId)",
             "bytes": "\(data.count)",
         ])
-        await connectionHub.sendRawEncryptedFrame(
+        let sent = await connectionHub.sendRawEncryptedFrame(
             data, kind: kind, to: pairId, deviceType: target,
             sender: sender, sourceWebSocket: sourceWebSocket
         )
+        if sent {
+            await metricsService.incrementMessagesRelayed()
+        }
+        return sent
     }
 
     /// Handle incoming message from host
@@ -195,6 +201,7 @@ actor RelayService {
     // MARK: - Registration Handlers
 
     private func handleHostRegistration(_ registration: RegisterHostMessage, pairId: String) async {
+        await connectionHub.setTransportVersion(registration.relayTransportVersion, pairId: pairId, deviceType: .host)
         // Store host's public key, username, and current device name for the pair.
         // Updating the name here lets the host change its display name and have
         // viewers pick it up on the next connection without re-pairing.
@@ -223,7 +230,8 @@ actor RelayService {
             success: true,
             viewerDeviceName: viewerDeviceName,
             viewerPublicKey: viewerKeyInfo?.key,
-            viewerPublicKeyId: viewerKeyInfo?.keyId
+            viewerPublicKeyId: viewerKeyInfo?.keyId,
+            relayTransportVersion: RelayTransportFrame.version
         )
 
         await connectionHub.send(.hostRegistered(response), to: pairId, deviceType: .host)
@@ -234,7 +242,8 @@ actor RelayService {
         let hostConnectedMessage = ViewerConnectedMessage(
             publicKey: registration.publicKey,
             publicKeyId: registration.publicKeyId,
-            deviceName: registration.deviceName
+            deviceName: registration.deviceName,
+            connectionID: await connectionHub.getConnection(pairId: pairId, deviceType: .host)?.id
         )
         logger.info("Notifying viewer that host registered with public key")
         await connectionHub.send(.hostConnected(hostConnectedMessage), to: pairId, deviceType: .viewer)
@@ -245,7 +254,8 @@ actor RelayService {
             let connectedMessage = ViewerConnectedMessage(
                 publicKey: viewerKeyInfo.key,
                 publicKeyId: viewerKeyInfo.keyId,
-                deviceName: viewerDeviceName
+                deviceName: viewerDeviceName,
+                connectionID: await connectionHub.getConnection(pairId: pairId, deviceType: .viewer)?.id
             )
             await connectionHub.send(.viewerConnected(connectedMessage), to: pairId, deviceType: .host)
             // Also request current session state from host
@@ -254,6 +264,7 @@ actor RelayService {
     }
 
     private func handleViewerRegistration(_ registration: RegisterViewerMessage, pairId: String) async {
+        await connectionHub.setTransportVersion(registration.relayTransportVersion, pairId: pairId, deviceType: .viewer)
         // Store viewer's public key and current device name for the pair.
         // Updating the name here lets the user rename their iOS device in
         // settings and have hosts pick up the new name on the next reconnect.
@@ -283,7 +294,8 @@ actor RelayService {
             hostDeviceName: hostDeviceName,
             hostPublicKey: hostKeyInfo?.key,
             hostPublicKeyId: hostKeyInfo?.keyId,
-            hostUsername: hostUsername
+            hostUsername: hostUsername,
+            relayTransportVersion: RelayTransportFrame.version
         )
 
         await connectionHub.send(.viewerRegistered(response), to: pairId, deviceType: .viewer)
@@ -294,7 +306,8 @@ actor RelayService {
         let viewerConnectedMessage = ViewerConnectedMessage(
             publicKey: registration.publicKey,
             publicKeyId: registration.publicKeyId,
-            deviceName: registration.deviceName
+            deviceName: registration.deviceName,
+            connectionID: await connectionHub.getConnection(pairId: pairId, deviceType: .viewer)?.id
         )
         logger.info("Notifying host that viewer registered with public key")
         await connectionHub.send(.viewerConnected(viewerConnectedMessage), to: pairId, deviceType: .host)
@@ -305,7 +318,8 @@ actor RelayService {
             let connectedMessage = ViewerConnectedMessage(
                 publicKey: hostKeyInfo.key,
                 publicKeyId: hostKeyInfo.keyId,
-                deviceName: hostDeviceName
+                deviceName: hostDeviceName,
+                connectionID: await connectionHub.getConnection(pairId: pairId, deviceType: .host)?.id
             )
             await connectionHub.send(.hostConnected(connectedMessage), to: pairId, deviceType: .viewer)
             // Also request current session state from host

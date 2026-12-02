@@ -44,13 +44,15 @@ public struct BrowseSimulator: CommandSpec, Equatable {
 
     public let surfaceID: UUID?
     public let controlID: UUID?
+    public let knownFrameID: String?
 
-    public init(sessionName: String, tabID: UUID, frameMaxDimension: Int = 1_024, surfaceID: UUID? = nil, controlID: UUID? = nil) {
+    public init(sessionName: String, tabID: UUID, frameMaxDimension: Int = 1_024, surfaceID: UUID? = nil, controlID: UUID? = nil, knownFrameID: String? = nil) {
         self.sessionName = sessionName
         self.tabID = tabID
         self.frameMaxDimension = frameMaxDimension
         self.surfaceID = surfaceID
         self.controlID = controlID
+        self.knownFrameID = knownFrameID
     }
 
     public var commandType: CommandType {
@@ -134,12 +136,15 @@ public struct RemoteSimulatorResponse: Codable, Sendable, Equatable {
 
     public let controlID: UUID?
     public let generation: Int?
+    /// Only sent when the request supplies a matching knownFrameID. Geometry remains present.
+    public let unchangedFrameID: String?
 
-    public init(tab: RemoteSimulatorTab, frame: RemoteSimulatorFrame, controlID: UUID? = nil, generation: Int? = nil) {
+    public init(tab: RemoteSimulatorTab, frame: RemoteSimulatorFrame, controlID: UUID? = nil, generation: Int? = nil, unchangedFrameID: String? = nil) {
         self.tab = tab
         self.frame = frame
         self.controlID = controlID
         self.generation = generation
+        self.unchangedFrameID = unchangedFrameID
     }
 }
 
