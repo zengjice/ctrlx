@@ -574,8 +574,9 @@ divider. It uses the same capsule style as the other
 input-toolbar controls. Its
 **Model** and **Effort** tabs use the same in-page overlay, backdrop, Close action
 and adaptive button grid as `/` Commands. It does not add an entry inside the
-Commands panel or borrow terminal focus. Selecting an option waits for Host
-confirmation before closing; failures stay in the panel with an actionable alert.
+Commands panel or borrow terminal focus. After Host confirmation, the panel
+shows the updated selection and stays open until the user closes it. Failures
+stay in the panel with an actionable alert.
 Selected Model and Effort choices use a tinted fill, accent border and checkmark
 with primary text. The current selection remains legible even though it cannot
 be selected again; unavailable alternatives stay visually dimmed.
