@@ -1039,7 +1039,18 @@ The Host reuses each plugin's existing Resume descriptor and command, preserving
 its configuration root, Provider identity and supported startup options. Native
 history, executable and configuration are checked before exit. Unverified IDs or
 unsupported startup options fail before signalling. Arbitrary shell environment
-and unsent drafts are not captured. Codex resumes with `--no-daemon`.
+from the active process and unsent drafts are not captured. Codex resumes with
+`--no-daemon`.
+
+For plain Exit and Resume with native Codex and its default or built-in Provider,
+the Host checks `account/read` in the project's directory and the recorded Codex
+home before stopping the source process. An interactive login shell prepares the
+exported environment from the target tmux session in a temporary PTY. The account
+check and the resumed CLI use that environment with the same scoped overrides.
+The Host retries a workspace-routing failure once within the account lookup
+deadline. If the check fails, the source process keeps running. Local-model
+launches and CLI profiles that app-server cannot load use the ordinary Resume
+preparation.
 
 When the Host verifies a different active Codex conversation in the same
 process, it refreshes the tab's conversation identity and asks the user to

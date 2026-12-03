@@ -602,6 +602,31 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
         try await commandForRestore(descriptor, isFork: false)
     }
 
+    public func commandForExitAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentRestartLaunch {
+        let launch = try await commandForResume(descriptor)
+        guard
+            distribution == .codex,
+            descriptor.providerID == nil || descriptor.providerID == CodexSettings.builtInProviderID,
+            !descriptor.arguments.contains("--oss"),
+            // The native CLI accepts --profile for Resume, but rejects it for app-server.
+            !descriptor.arguments.contains("--profile") else { return .init(resume: launch) }
+
+        let providerArguments = zip(launch.command.args, launch.command.args.dropFirst()).flatMap { flag, value in
+            (flag == "-c" || flag == "--config") && value.hasPrefix("model_provider=") ? [flag, value] : []
+        }
+        @Dependency(CodexAccountClient.self) var account
+        return AgentRestartLaunch(resume: launch) { environment in
+            do {
+                let probe = LaunchCommand(command: launch.command.command, args: providerArguments, env: environment)
+                try await account.checkResume(probe, descriptor.projectPath)
+            } catch CodexAccountError.workspaceRouting {
+                throw AgentResumeConfigurationError("Codex could not load ChatGPT workspace routing. The current Agent is still running. Check connectivity and retry Exit and Resume.")
+            } catch CodexAccountError.timeout {
+                throw AgentResumeConfigurationError("Codex account readiness check timed out. The current Agent is still running. Try Exit and Resume again.")
+            }
+        }
+    }
+
     private func commandForRestore(_ descriptor: AgentResumeDescriptor, isFork: Bool) async throws -> AgentForkLaunch {
         guard
             descriptor.pluginID == distribution.pluginID, UUID(uuidString: descriptor.sessionID) != nil,

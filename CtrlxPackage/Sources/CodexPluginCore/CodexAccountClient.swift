@@ -1,5 +1,6 @@
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Dependencies
 import DependenciesMacros
 import Foundation
@@ -10,6 +11,7 @@ import Foundation
 @DependencyClient
 struct CodexAccountClient: Sendable {
     var read: @Sendable (_ command: String, _ configRoot: String?) async throws -> CodexAccountReply
+    var checkResume: @Sendable (_ command: LaunchCommand, _ directory: String) async throws -> Void
 }
 
 struct CodexAccountReply: Sendable {
@@ -30,18 +32,35 @@ extension CodexAccountClient: DependencyKey {
         #else
             throw CodexAccountError.unavailable
         #endif
+    }, checkResume: { command, directory in
+        #if os(macOS)
+            try await CodexAppServerProcess().run(
+                command: command.command, configRoot: nil,
+                arguments: command.args, directory: directory, environment: command.env
+            ) { server, input in
+                do {
+                    _ = try await server.request(2, method: "account/read", params: ["refreshToken": false], input: input)
+                } catch CodexAccountError.workspaceRouting {
+                    _ = try await server.request(3, method: "account/read", params: ["refreshToken": false], input: input)
+                }
+            }
+        #else
+            throw CodexAccountError.unavailable
+        #endif
     })
 }
 
-enum CodexAccountError: Error, LocalizedError {
+enum CodexAccountError: Error, LocalizedError, Equatable {
     case unavailable
     case invalidResponse
     case timeout
+    case workspaceRouting
     var errorDescription: String? {
         switch self {
         case .unavailable: "Codex account information is unavailable. Check CLI sign-in and version."
         case .invalidResponse: "Codex returned an unsupported account response."
         case .timeout: "Codex account lookup timed out."
+        case .workspaceRouting: "Codex could not load ChatGPT workspace routing."
         }
     }
 }
@@ -55,6 +74,9 @@ enum CodexAccountError: Error, LocalizedError {
         func run<Output: Sendable>(
             command: String,
             configRoot: String?,
+            arguments: [String] = [],
+            directory: String? = nil,
+            environment: [String: String]? = nil,
             exchange: @escaping @Sendable (isolated CodexAppServerProcess, FileHandle) async throws -> Output
         ) async throws -> Output {
             let process = Process()
@@ -65,15 +87,19 @@ enum CodexAccountError: Error, LocalizedError {
             }
             let output = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [command, "app-server", "--stdio"]
-            process.currentDirectoryURL = FileManager.default.temporaryDirectory
-            @Dependency(LoginShellPath.self) var loginShellPath
-            var environment = ProcessInfo.processInfo.environment
-            environment["PATH"] = ProcessRunner.effectivePath(resolved: loginShellPath.resolve(), inherited: environment["PATH"])
-            if let configRoot {
-                environment["CODEX_HOME"] = configRoot
+            process.arguments = [command, "app-server", "--stdio"] + arguments
+            process.currentDirectoryURL = directory.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
+            if let environment {
+                process.environment = environment
+            } else {
+                @Dependency(LoginShellPath.self) var loginShellPath
+                var inherited = ProcessInfo.processInfo.environment
+                inherited["PATH"] = ProcessRunner.effectivePath(resolved: loginShellPath.resolve(), inherited: inherited["PATH"])
+                if let configRoot {
+                    inherited["CODEX_HOME"] = configRoot
+                }
+                process.environment = inherited
             }
-            process.environment = environment
             process.standardInput = input
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
@@ -167,6 +193,12 @@ enum CodexAccountError: Error, LocalizedError {
                     buffer.removeSubrange(...newline)
                     guard let message = try JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
                     guard message["id"] as? Int == id else { continue }
+                    if
+                        method == "account/read", let error = message["error"] as? [String: Any],
+                        error["code"] as? Int == -32_603,
+                        (error["message"] as? String)?.contains("workspace routing discovery") == true {
+                        throw CodexAccountError.workspaceRouting
+                    }
                     guard let result = message["result"], message["error"] == nil else { throw CodexAccountError.unavailable }
                     return try JSONSerialization.data(withJSONObject: result)
                 }

@@ -5,11 +5,16 @@ import Foundation
 public protocol AgentSessionResuming: PluginCore {
     func recoveryDescriptor(sessionID: String, projectPath: String, invocation: AgentResumeInvocation?) async throws -> AgentResumeDescriptor
     func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch
+    func commandForExitAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentRestartLaunch
     func commandForLogoutAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch
     func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String?
 }
 
 public extension AgentSessionResuming {
+    func commandForExitAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentRestartLaunch {
+        try await AgentRestartLaunch(resume: commandForResume(descriptor))
+    }
+
     func commandForLogoutAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
         throw AgentResumeConfigurationError("This Agent does not support logging out and resuming.")
     }
@@ -22,6 +27,18 @@ public extension AgentSessionResuming {
             return "The Agent CLI changed or is unavailable. Choose Resume to reopen it explicitly."
         }
         return nil
+    }
+}
+
+/// The Host checks readiness with the same exported environment it will use
+/// to resume, before stopping the active process.
+public struct AgentRestartLaunch: Sendable {
+    public let resume: AgentForkLaunch
+    public let checkReadiness: (@Sendable ([String: String]) async throws -> Void)?
+
+    public init(resume: AgentForkLaunch, checkReadiness: (@Sendable ([String: String]) async throws -> Void)? = nil) {
+        self.resume = resume
+        self.checkReadiness = checkReadiness
     }
 }
 

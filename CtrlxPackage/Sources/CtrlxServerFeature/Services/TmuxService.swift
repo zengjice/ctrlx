@@ -391,11 +391,65 @@ final public class TmuxService {
         return false
     }
 
-    func restartAgent(_ proof: AgentSessionIdentity, command: AgentForkLaunch, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
+    func restartAgent(_ proof: AgentSessionIdentity, command: AgentRestartLaunch, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
+        let launch = try await prepareAgentRestart(command, source: proof.source)
         try await gate.human(paneID: proof.source.paneID) {
-            try await self.performAgentRestart(proof, command: command, validate: validate)
+            try await self.performAgentRestart(proof, process: launch.process, environment: launch.environment, payload: launch.payload, validate: validate)
         }
+    }
+
+    private func prepareAgentRestart(_ restart: AgentRestartLaunch, source: AgentForkSource) async throws -> (process: [String], environment: [String], payload: String?) {
+        let shell = await recoveryShell()
+        var prefix = overrideCommandPrefix()
+        var command = restart.resume
+        if let checkReadiness = restart.checkReadiness {
+            let inherited = try await restartEnvironment(source, overrides: shell.environment)
+            let login = try await AgentRestartTerminal.loginEnvironment(
+                shell: loginShellPath, prefix: prefix, directory: source.workingDirectory, environment: inherited, runner: processRunner
+            )
+            var prepared = login.variables
+            for key in command.unsetEnvironment + command.command.unsetEnvironment {
+                prepared.removeValue(forKey: key)
+            }
+            prepared.merge(command.command.env) { _, scoped in scoped }
+            try await checkReadiness(prepared)
+            command = AgentForkLaunch(command: LaunchCommand(command: command.command.command, args: command.command.args, env: prepared))
+            prefix = "umask \(login.fileCreationMask)"
+        }
+        let exactEnvironment = restart.checkReadiness != nil
+        let preparation = RoomLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
+        guard let launch = try preparation.agentLaunch(shell: loginShellPath, tmuxExecutable: tmuxPath, exactEnvironment: exactEnvironment) else {
+            throw AgentRestartError("The Agent returned no Resume command.")
+        }
+        let process = AgentRestartTerminal.process(
+            loginShell: exactEnvironment ? nil : loginShellPath, invocation: launch.command,
+            prefix: prefix, shellCommand: shell.command
+        )
+        return (process, shell.environment, launch.payload)
+    }
+
+    private func restartEnvironment(_ source: AgentForkSource, overrides: [String]) async throws -> [String: String] {
+        guard let workspace = source.workspaceIdentity else { throw AgentRestartError("The Agent terminal identity is not verified.") }
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("ctrlx-resume-environment-\(UUID().uuidString)")
+        try files.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: root) }
+        let snapshot = root.appendingPathComponent("environment")
+        // run-shell supplies the target session's tmux environment. Redirect
+        // it privately so neither stdout nor an error reaches the source pane.
+        let path = snapshot.path.replacingOccurrences(of: "#", with: "##").posixSingleQuoted
+        let capture = "umask 077; (/usr/bin/env -0 > \(path)) 2>/dev/null; true"
+        _ = try await runWorkspaceCommand([["run-shell", "-t", source.paneID, capture]], target: source.paneID, identity: workspace)
+        var environment = try AgentRestartTerminal.environment(from: Data(contentsOf: snapshot))
+        environment["TMUX_PANE"] = source.paneID
+        for variable in overrides {
+            let parts = variable.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                environment[String(parts[0])] = String(parts[1])
+            }
+        }
+        return environment
     }
 
     /// Read-only preflight; Resume repeats this check inside its input queue.
@@ -455,13 +509,9 @@ final public class TmuxService {
         return try AgentRestartTerminal.Snapshot(output: result.stdoutString)
     }
 
-    private func performAgentRestart(_ proof: AgentSessionIdentity, command: AgentForkLaunch, validate: @MainActor @Sendable () async throws -> Void) async throws {
+    private func performAgentRestart(_ proof: AgentSessionIdentity, process: [String], environment: [String], payload: String?, validate: @MainActor @Sendable () async throws -> Void) async throws {
         let source = proof.source
         guard let workspace = source.workspaceIdentity else { throw AgentRestartError("The Agent terminal identity is not verified.") }
-        let preparation = RoomLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
-        guard let launch = try agentLaunch(preparation) else { throw AgentRestartError("The Agent returned no Resume command.") }
-        let shell = await recoveryShell()
-        let process = AgentRestartTerminal.process(loginShell: loginShellPath, invocation: launch.command, prefix: overrideCommandPrefix(), shellCommand: shell.command)
         let original = try await restartTerminal(source)
         let retain = AgentRestartTerminal.guardedCommands(paneID: source.paneID, snapshot: original, commands: [["set-option", "-p", "-t", source.paneID, "remain-on-exit", "on"]])
         let retained = try await runWorkspaceCommand(retain, target: source.paneID, identity: workspace)
@@ -499,7 +549,7 @@ final public class TmuxService {
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            let commands = try AgentRestartTerminal.launchCommands(paneID: source.paneID, original: original, ready: ready, directory: source.workingDirectory, process: process, environment: shell.environment, payload: launch.payload)
+            let commands = try AgentRestartTerminal.launchCommands(paneID: source.paneID, original: original, ready: ready, directory: source.workingDirectory, process: process, environment: environment, payload: payload)
             let guarded = try WorkspaceTerminalInputGuard.arguments(target: source.paneID, identity: workspace, commands: commands)
             var arguments = ["source-file", "-"]
             if let socketPath {

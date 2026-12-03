@@ -1,6 +1,7 @@
 import Clocks
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 import Testing
@@ -174,6 +175,58 @@ struct CodexAccountTests {
             }
             let methods = try String(contentsOf: directory.appendingPathComponent("methods"), encoding: .utf8)
             #expect(methods.split(separator: "\n").map(String.init) == Array(repeating: ["initialize", "initialized", "account/read", "account/rateLimits/read"], count: 5).flatMap { $0 })
+        }
+
+        @Test(arguments: [false, true])
+        func resumeRetriesWorkspaceRoutingOnce(persistent: Bool) async throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-resume-routing-\(UUID())")
+            let project = root.appendingPathComponent("project")
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = root.appendingPathComponent("fixture codex")
+            let script = #"""
+            #!/usr/bin/env python3
+            import json, os, sys
+            from pathlib import Path
+            root = Path(__file__).resolve().parent
+            assert Path(os.environ['CODEX_HOME']).resolve() == root
+            assert Path.cwd() == root / 'project'
+            assert sys.argv[1:] == ['app-server', '--stdio', '-c', 'model_provider="openai"']
+            for line in sys.stdin:
+                request = json.loads(line)
+                method = request['method']
+                if method == 'initialized':
+                    continue
+                reply = {'id': request['id'], 'result': {}}
+                if method != 'initialize':
+                    assert method == 'account/read' and request['params'] == {'refreshToken': False}
+                    with (root / 'reads').open('a') as reads:
+                        reads.write(str(request['id']) + '\n')
+                    if request['id'] == 2 or (root / 'persistent').is_file():
+                        reply = {'id': request['id'], 'error': {'code': -32603, 'message': 'account/read failed: workspace routing discovery failed'}}
+                print(json.dumps(reply), flush=True)
+            """#
+            try Data(script.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            if persistent {
+                try Data().write(to: root.appendingPathComponent("persistent"))
+            }
+            let command = LaunchCommand(command: executable.path, args: ["-c", #"model_provider="openai""#], env: [
+                "CODEX_HOME": root.path,
+                "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+            ])
+            try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                if persistent {
+                    await #expect(throws: CodexAccountError.workspaceRouting) {
+                        try await CodexAccountClient.liveValue.checkResume(command, project.path)
+                    }
+                } else {
+                    try await CodexAccountClient.liveValue.checkResume(command, project.path)
+                }
+            }
+            #expect(try String(contentsOf: root.appendingPathComponent("reads"), encoding: .utf8) == "2\n3\n")
         }
 
         @Test(arguments: [false, true])

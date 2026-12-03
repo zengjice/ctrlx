@@ -8,7 +8,7 @@ import Foundation
 final class AgentRestartService {
     private let capture: @MainActor (RestartAgentSession, WorkspacePaneIdentity?) async throws -> AgentSessionIdentity
     private let core: @MainActor (String) -> (any AgentSessionResuming)?
-    private let resume: @MainActor (AgentSessionIdentity, AgentForkLaunch) async throws -> Void
+    private let resume: @MainActor (AgentSessionIdentity, AgentRestartLaunch) async throws -> Void
     private var operations: [UUID: (request: RestartAgentSession, task: Task<Void, Error>)] = [:]
     private var completed: [UUID] = []
     private var pendingPanes: Set<String> = []
@@ -16,7 +16,7 @@ final class AgentRestartService {
     init(
         capture: @escaping @MainActor (RestartAgentSession, WorkspacePaneIdentity?) async throws -> AgentSessionIdentity,
         core: @escaping @MainActor (String) -> (any AgentSessionResuming)?,
-        resume: @escaping @MainActor (AgentSessionIdentity, AgentForkLaunch) async throws -> Void
+        resume: @escaping @MainActor (AgentSessionIdentity, AgentRestartLaunch) async throws -> Void
     ) {
         self.capture = capture
         self.core = core
@@ -53,7 +53,9 @@ final class AgentRestartService {
         let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
         let descriptor = try await agent.recoveryDescriptor(sessionID: proof.source.sessionID, projectPath: proof.source.workingDirectory, invocation: invocation)
         // Resolve history, configuration and executable before asking the Agent to exit.
-        let command = try await request.logoutBeforeResume ? agent.commandForLogoutAndResume(descriptor) : agent.commandForResume(descriptor)
+        let command = try await request.logoutBeforeResume
+            ? AgentRestartLaunch(resume: agent.commandForLogoutAndResume(descriptor))
+            : agent.commandForExitAndResume(descriptor)
         let current = try await capture(request, workspace)
         guard request.matches(current.source, runtimeID: current.runtimeID), current.processID == proof.processID, current.runtimeID == proof.runtimeID else {
             throw AgentRestartError("The Agent process changed before restart. Reopen its tab's menu.")
