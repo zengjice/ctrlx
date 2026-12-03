@@ -4,6 +4,8 @@
 
 状态：**iOS 本地 Store 签名与 IPA 导出已验证，尚未满足正式上传及审核条件；Mac 商店版按用户决定取消。** 制定于 2026-12-02，首轮检查依据 `b9504bb9893a8ec8acd527005c46a427704ebd20`，实现从 `db29e39d` 开始，已提交为 `5447b093`，复审修复已提交为 `f9128acb`。Room 命名、通信优化和折叠标签组进度也已合入主分支；独立 Mac 3.1.12 (128) 与 Relay 3.1.12 已发布，审核 HomeServer 已更新。iOS 商店条目仍为 3.1.11 草稿，历史候选包须按最终源码重建。实际结果及未完成门槛见第 6–8 节。
 
+**2026-12-03 后续决定与进展：** 维护者要求推进 App Store 审查，不等待 Gustavo；本次先提交美国，大陆待材料齐备后开放，TestFlight 不在本次范围内。后台版本已保存为 3.1.13，当前源码 `78a7ec40` 的 3.1.13 (129) Store 归档与签名导出已通过。HomeServer 3.1.13、两个样例会话与 AC 防休眠已重新确认。已授权隔离模拟器截图；真实设备当前不可用，真机验收仍放最后。尚未上传或提交审核，不把维护者的推进决定记为法律审查通过。以下首轮记录保留为历史，最新状态见 [Review Notes](app-store/REVIEW_NOTES.md) 与 [许可证材料](app-store/LICENSE_REVIEW.md)。
+
 首轮使用 `app-store-compliance` 提交 `d48a5e16b556d0f8b6cc41bca851fb9d1579c978`，规则包 v2.5.6。原始扫描为 6 Critical、6 High、6 Medium；实验代码、Relay 管理接口和压缩库关键词产生了多项误报。以下工作按源码核验结果安排，不以扫描器等级直接决定改动。
 
 ## 1. 先确认的边界
@@ -288,3 +290,25 @@ Monitor 成功取回公告并生成 42 条模板结果，本次没有 `mock.inva
 - Mac 安装包已完成 COS 匿名完整下载 SHA-256 和 Range 校验，安装脚本与签名已成对发布。两次网络超时均保留失败记录；确认旧入口完整且无遗留发布锁后，通过发布机已有代理重试成功，没有替换包或跳过校验。发布报告在 `dist/qcloud-release/3.1.12/publish-report-1796219043121947000.json`。
 - 审核 HomeServer 已用正式安装入口升级至 3.1.12 (128)，签名、票据、Gatekeeper 和 CLI 启动检查通过；原两个 Room 的窗口与窗格 ID 均保留。本机运行中的 CtrlX 未替换，未安装 iPhone。
 - 以上不是 iOS 商店发布：许可证和大陆地区材料门槛仍保留；商店草稿版本、最终源码的 iOS Store 归档／导出、实际审核邀请交付和真机验收仍需完成。未上传 TestFlight、提交审核或公开发布 iOS。
+
+## 9. App Store 实际推进（2026-12-03）
+
+本节是当前状态，前述未部署、未上传等记录保留为当时的验证历史。维护者明确要求推进 App Store 审查，不等待 Gustavo 回信；首发改为仅美国，中国大陆材料后补。没有将此决定记为额外授权或法律审查通过，也没有修改 TestFlight 上传脚本。
+
+- App Store Connect 的 3.1.13 条目、美国可用地区、免费定价、手动发布、内容权利信息和 6 类已发布隐私标签已保存并回读。Apple Silicon Mac／Vision Pro 分发保持关闭。
+- 在主工作区以外的 `app-store-review` 隔离工作区固定候选。真实模拟器首次安装暴露未配对页面缺少 `IOSShareInbox` 环境导致崩溃，提交 `ec0b31a7` 修复；`bcd9ef27` 增加配对页右上角 Privacy 入口。iPhone 与 iPad 原生首次启动、政策打开及关闭后保留配对输入均验证通过，SwiftFormat、边界和 diff 检查通过。
+- 最终源码 `bcd9ef271a15df87675b351a74a53285073b7503` 已发布到公共 `app-store-review` 分支并验证可访问。主工作区的其它并行开发未纳入候选，两个修复也已镜像回主工作区，尚未合并该分支。
+- 3.1.13 (129) 的 device Release archive、Store 签名导出及资源／权限校验完成。本地 IPA SHA-256：`119e81014392af4ada7d5086e85018cb3b23b88fa04fc6662161523a1494bcb1`。产物与记录位于 `.worktrees/app-store-review/.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261203-bcd9ef27/`。
+- 首次上传因 Xcode 的开发者账号授权失效中止。维护者重新登录后，11:48 CST 重试明确返回 `Upload succeeded`、`Uploaded package is processing`。构建已上传至 App Store Connect，尚未提交 App Review，也没有开启 TestFlight 测试或自动发布。
+- 当前生产 Relay／HomeServer 的邀请已在隔离 iPhone 上完成一次真实兑换，读取了两个样例 Room 和 Codex 回复。测试令牌已消费，不用于正式审核。Apple 当前必需的截图尺寸为 iPhone 中屏 1206×2622 和 iPad 13 英寸 2064×2752；对应隔离设备已就绪，最终截图等待新的正常配对凭证。CtrlX 工具不支持 iPad，改用项目已有的隔离 UIKit 测试 runner；未修改 App 数据或绕过配对。
+- Apple 已完成处理，129 号构建已保存到版本；iPhone 与 iPad 已分别通过正常邀请配对。另有未兑换邀请和接入说明已保存至私密审核字段。后续提交结果如下。
+
+### 正式提交结果（2026-12-03 18:34 CST）
+
+- 3.1.13 (129) 已点击 Submit for Review，App Store Connect 回读为 **Waiting for Review**。Submission ID 为 `3f56250a-3f42-4dad-bfb8-061d107dd618`。仅面向美国，保持手动发布；未公开上架，也没有开启 TestFlight 测试。
+- iPhone 和 iPad 各上传两张当前候选的真实截图，展示 Agent 代码／测试结果及 Orbie 对话／HTML 预览。素材与 SHA-256 保存在忽略目录 `.build-local/app-store-preparation/screenshots-3.1.13/final/`。
+- 提交前校验发现简体中文资料缺少隐私政策 URL，已补齐与英文相同的正式地址，随后通过提交校验。公网政策返回 HTTP 200。
+- 未兑换的 30 天审核邀请及 Relay 地址、普通配对步骤已回读核对；仅存放于私密审核字段及忽略的本地文件。审核 HomeServer 保持在线，现有 Codex 与 Orbie 样例会话可用。
+- 维护者确认昨晚已进行真机验证，本轮不重复整套验收，不将未提供的逐项结果或构建身份记为通过。新增首次启动修复及隐私入口已有隔离模拟器验证；真机不再作为本次提交阻塞。
+- 截图时发现 Host 3.1.13 新建 Orbie 空 conversationID 导致首次发送被拒绝；通过普通终端建立原生会话后，Orbie 连续对话及 HTML 预览通过。缺陷未随当前候选修复，保留单独跟进。
+- 截图用 iPhone／iPad 模拟器与 UIKit runner 已停止，保留正常配对数据；未关闭审核 Host 或撤销 Apple 邀请。
