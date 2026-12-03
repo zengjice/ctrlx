@@ -7,6 +7,26 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.14 — Role-based workflows and recovery fixes
+
+- Recover Agent model controls after CLI upgrades. Retry failed or empty
+  version probes instead of caching transient discovery failures as an
+  unsupported runtime, and refresh capabilities without restarting the Agent.
+- Configure Workflows by role, including selectable role-specific Agent
+  bindings, template duplication and per-run assignments. Migrate saved
+  configurations while preserving historical run definitions and legacy Orbie
+  message identities.
+- Provide the iOS share inbox during first launch and expose the privacy policy
+  before pairing. Center single-line Orbie drafts in the Mac panel.
+- Refresh the App Store submission status, review materials and screenshots.
+- Validation: the complete serial Swift test suite passed with
+  `--save-space`; the real Apple Intelligence `StopFinalityEvaluationSuite`
+  was explicitly skipped because it requires a supported physical evaluation
+  environment. SwiftFormat, CtrlX brand/technical boundary checks, Python
+  packaging/workspace tests, documentation checks and Git diff checks passed.
+- This release builds and publishes macOS only. No local Mac installation,
+  iPhone installation or Relay deployment is included.
+
 ## 3.1.13 — Fork settings, tab groups and terminal streaming
 
 - Simplify Fork on Mac and iOS. Supported agents can carry over the source
