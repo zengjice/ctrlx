@@ -64,7 +64,6 @@
             .environment(roomStore)
             .environment(dashboardStore)
             .environment(fileWorkspaces)
-            .environment(shareInbox)
             .preferredColorScheme(settings.appearanceMode.colorScheme)
             .fileBrowserCacheMaintenance()
             .task(id: scenePhase) {
@@ -81,6 +80,7 @@
                     SharedItemsNotice()
                 }
             }
+            .environment(shareInbox)
             .task {
                 #if DEBUG
                     await VoiceCorrectionBenchmarkRunner.shared.runIfRequested(

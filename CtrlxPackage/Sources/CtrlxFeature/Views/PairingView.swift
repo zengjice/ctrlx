@@ -14,6 +14,7 @@
         @State private var reviewInvitation = ""
         @State private var isLoading = false
         @State private var errorMessage: String?
+        @State private var showsPrivacyPolicy = false
         @FocusState private var isInputFocused: Bool
 
         /// Called when pairing is successful with the new PairedHost
@@ -55,6 +56,15 @@
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Pair with Host")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Privacy") { showsPrivacyPolicy = true }
+                        .accessibilityLabel("Privacy Policy")
+                }
+            }
+            .sheet(isPresented: $showsPrivacyPolicy) {
+                PrivacyPolicyView()
+            }
         }
 
         private var compactHeaderSection: some View {
