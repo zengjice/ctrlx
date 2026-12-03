@@ -385,6 +385,64 @@
             #expect(mutations.count == 2)
         }
 
+        @Test
+        func quickStartChangesTheRolesAgentWithoutEditingTheSavedConfiguration() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), roleID = UUID()
+            func instance(_ name: String, pid: Int32) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: pid,
+                    processRuntimeID: "\(pid):start",
+                    workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "native-\(pid)",
+                    displayName: name,
+                    workingDirectory: "/work",
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            let original = instance("Original Agent", pid: 1), replacement = instance("Replacement Agent", pid: 2)
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: roleID)
+            var saved = AgentWorkflowDefinition(name: "Role bindings", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            saved.participants = [.init(agentInstanceID: roleID, name: "Developer")]
+            saved.usesRoles = true
+            saved.bind(original.target, to: roleID)
+            var started: AgentWorkflowDefinition?
+            let navigation = AgentWorkflowNavigation()
+            let endpoint = AgentWorkflowEndpoint(id: "roles-start", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definition: response.definition = saved
+                case .catalog: response.instances = .init(items: [original, replacement], nextOffset: nil)
+                case let .start(_, revision, id, expires, _, bindings):
+                    #expect(revision == saved.revision)
+                    #expect(bindings == [roleID: replacement.target])
+                    let effective = try saved.applyingRoleBindings(bindings)
+                    #expect(effective.nodes == saved.nodes && effective.agents == saved.agents)
+                    started = effective
+                    response.run = .init(.init(id: id, definition: effective, instances: [replacement], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [replacement])
+                default: Issue.record("Changing a role before starting must not save the configuration")
+                }
+                return response
+            }
+            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            _ = try press(await waitForElement("workflow-role-agent-\(roleID)"))
+            _ = try press(await waitForElement("workflow-choose-agent-\(replacement.id)"))
+            try await waitUntil { window.sheets.isEmpty }
+            _ = try press(#require(element("workflow-start-confirm", in: window)))
+            try await waitUntil { started != nil }
+            #expect(saved.agentTargets == [roleID: original.target])
+        }
+
         @Test(arguments: [false, true])
         func quickStartEditsTheTaskAndUploadsNativeImagesWithoutSavingConfiguration(failFirstUpload: Bool) async throws {
             _ = NSApplication.shared
@@ -399,6 +457,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .definition: response.definition = saved
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     if failFirstUpload && !failedOnce {
                         failedOnce = true
@@ -410,7 +469,7 @@
                     uploaded += 1
                 case .uploadAttachment(.cancel),
                      .discardAttachments: break
-                case let .start(_, revision, id, expires, input):
+                case let .start(_, revision, id, expires, input, _):
                     #expect(revision == saved.revision)
                     started = input
                     var definition = saved
@@ -495,6 +554,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .definition: response.definition = saved
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case let .run(id):
                     #expect(id == occupied.id)
                     opened = true
@@ -582,8 +642,8 @@
                 try await wait { attempts.count == 2 }
                 if rejected {
                     guard
-                        case let .start(_, _, firstID, _, firstInput) = attempts[0],
-                        case let .start(_, _, nextID, _, nextInput) = attempts[1] else {
+                        case let .start(_, _, firstID, _, firstInput, _) = attempts[0],
+                        case let .start(_, _, nextID, _, nextInput, _) = attempts[1] else {
                         Issue.record("Expected start operations")
                         return
                     }
@@ -619,6 +679,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .definition: response.definition = saved
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     uploaded.append(id)
                     remaining.insert(id)
@@ -630,7 +691,7 @@
                         throw AgentWorkflowError("The Host refuses oversized cleanup or removal of run-owned images.")
                     }
                     remaining.subtract(ids)
-                case let .start(_, _, id, expires, input):
+                case let .start(_, _, id, expires, input, _):
                     var definition = saved
                     definition.initialInput = try #require(input)
                     owned = Set(definition.initialInput.attachmentIDs)

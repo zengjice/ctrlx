@@ -348,11 +348,12 @@ struct AgentWorkflowConfigurationView: View {
                         ForEach(definition.initialInput.attachmentIDs, id: \.self) { AgentWorkflowAttachmentLabel(attachment: attachments?[$0]) }
                     }
                 }
-                Section("Participating Agents") {
+                Section("Roles") {
                     ForEach(definition.agents) { participant in
                         let instance = definition.instance(for: participant.id, in: instances ?? [])
                         VStack(alignment: .leading) {
-                            Text(instance?.displayName ?? missingAgentLabel).font(.headline)
+                            Text(participant.name).font(.headline)
+                            Text(instance?.displayName ?? missingAgentLabel).font(.caption).foregroundStyle(.secondary)
                             if let instance {
                                 Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary)
                             }
@@ -466,6 +467,9 @@ struct AgentWorkflowConfigurationView: View {
             if node.kind == .content {
                 Text("Content node").font(.caption).foregroundStyle(.secondary)
             } else if let instance = definition.instance(for: node.agentInstanceID, in: instances ?? []) {
+                if let role = definition.agents.first(where: { $0.id == node.agentInstanceID }) {
+                    Text(role.name).font(.caption).foregroundStyle(.secondary)
+                }
                 Text("\(instance.displayName) · \(instance.readiness.title)")
                     .font(.caption).foregroundStyle(.secondary)
             } else {

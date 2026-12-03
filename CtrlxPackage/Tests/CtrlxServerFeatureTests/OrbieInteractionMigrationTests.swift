@@ -6,12 +6,30 @@ import Testing
 
 @MainActor
 struct OrbieInteractionMigrationTests {
+    private func reloadLegacyLedger(_ store: AgentWorkflowStore, targetlessDefinitionID: UUID? = nil) async throws -> AgentWorkflowStore {
+        var archive = try await store.snapshot()
+        let fileURL = await store.fileURL
+        archive.schemaVersion = 12
+        for index in archive.definitions.indices {
+            archive.definitions[index].usesRoles = nil
+            if archive.definitions[index].id == targetlessDefinitionID {
+                archive.definitions[index].agentTargets = nil
+                archive.instances = []
+            }
+        }
+        for index in archive.runs.indices {
+            archive.runs[index].definition.usesRoles = nil
+        }
+        try JSONEncoder().encode(archive).write(to: fileURL, options: .atomic)
+        return AgentWorkflowStore(fileURL: fileURL, hostID: archive.hostID, migrateRolesOnLoad: false)
+    }
+
     @Test(arguments: [false, true], [false, true])
-    func referencedSingleReplyMigratesOnceAndKeepsEditedDefinitions(edited: Bool, prepared: Bool) async throws {
+    func reloadedSingleReplyMigratesOnceAndKeepsEditedDefinitions(edited: Bool, prepared: Bool) async throws {
         let f = try await AgentInteractionTestSupport()
         let main = await f.orbie()
         try await main.create(pluginID: "codex", providerID: nil)
-        let ledger = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("ledger.json"), hostID: f.hostID)
+        var ledger = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("ledger.json"), hostID: f.hostID)
         let instance = try #require(await ledger.reconcile(f.observations).first)
         let id = UUID()
         let node = AgentWorkflowNode(name: "Reply", agentInstanceID: instance.id)
@@ -33,12 +51,25 @@ struct OrbieInteractionMigrationTests {
         record.legacyPendingRunID = id
         try await store.save(record)
         let orbiters = OrbiterStore(paths: f.paths, hostID: f.hostID)
+        ledger = try await reloadLegacyLedger(ledger, targetlessDefinitionID: ordinaryID)
+        let namingInstances = try await ledger.snapshot().instancesForNames
         try await OrbieInteractionMigration.migrate(orbie: store, orbiters: orbiters, workflows: ledger, messages: f.interaction.store)
+        try await ledger.migrateRoles(using: namingInstances)
         try await OrbieInteractionMigration.migrate(orbie: store, orbiters: orbiters, workflows: ledger, messages: f.interaction.store)
+        let migrated = try await ledger.snapshot()
+        try await ledger.migrateRoles(using: namingInstances)
+        #expect(try await ledger.snapshot() == migrated)
         #expect(try await store.load().messageIDs == [id])
         #expect(try await f.interaction.store.message(id)?.status == .cancelled)
         #expect(try await ledger.snapshot().runs.isEmpty)
         #expect(try await ledger.snapshot().definitions.count == (edited ? 2 : 1))
+        #expect(migrated.definitions.allSatisfy { $0.usesRoles == true })
+        #expect(migrated.definitions.first { $0.id == ordinaryID }?.revision == 2)
+        #expect(migrated.definitions.first { $0.id == ordinaryID }?.agentTargets == [instance.id: instance.target])
+        if edited {
+            #expect(migrated.definitions.first { $0.id == id }?.name == "My edited workflow")
+            #expect(migrated.definitions.first { $0.id == id }?.revision == 3)
+        }
         #expect(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("ledger.json.pre-3fix.backup").path))
         #expect(f.writes.isEmpty)
         try await f.cleanup()
@@ -79,8 +110,10 @@ struct OrbieInteractionMigrationTests {
         }
         #expect(try await ledger.snapshot().runs.count == 1)
         #expect(try await store.load().legacyRunIDs == [id])
+        let namingInstances = try await ledger.snapshot().instancesForNames
         for _ in 0..<2 {
             try await OrbieInteractionMigration.migrate(orbie: store, orbiters: orbiters, workflows: ledger, messages: f.interaction.store)
+            try await ledger.migrateRoles(using: namingInstances)
         }
         let message = try #require(await f.interaction.store.message(id))
         #expect(message.status == status && message.instance == instance)
@@ -122,7 +155,7 @@ struct OrbieInteractionMigrationTests {
         let f = try await AgentInteractionTestSupport()
         let main = await f.orbie()
         try await main.create(pluginID: "codex", providerID: nil)
-        let ledger = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("ledger.json"), hostID: f.hostID)
+        var ledger = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("ledger.json"), hostID: f.hostID)
         let instance = try #require(await ledger.reconcile(f.observations).first)
         let data = Data([1, 2, 3]), attachmentID = UUID(), id = UUID()
         _ = try await ledger.uploadAttachment(.begin(id: attachmentID, name: "selected.png", mediaType: "image/png", size: data.count))
@@ -144,8 +177,19 @@ struct OrbieInteractionMigrationTests {
         record.draft = "Newer draft"
         try await store.save(record)
         let orbiters = OrbiterStore(paths: f.paths, hostID: f.hostID)
+        ledger = try await reloadLegacyLedger(ledger)
+        let blocked = f.root.appendingPathComponent("blocked-migration")
+        try Data("not a directory".utf8).write(to: blocked)
+        await #expect(throws: (any Error).self) {
+            try await OrbieInteractionMigration.migrate(orbie: store, orbiters: orbiters, workflows: ledger, messages: AgentMessageStore(directory: blocked))
+        }
+        #expect(try await ledger.snapshot().definitions.first?.revision == 1)
+        #expect(try await ledger.snapshot().definitions.first?.usesRoles != true)
+        ledger = AgentWorkflowStore(fileURL: await ledger.fileURL, hostID: f.hostID, migrateRolesOnLoad: false)
+        let namingInstances = try await ledger.snapshot().instancesForNames
         for _ in 0..<2 {
             try await OrbieInteractionMigration.migrate(orbie: store, orbiters: orbiters, workflows: ledger, messages: f.interaction.store)
+            try await ledger.migrateRoles(using: namingInstances)
         }
         let message = try #require(await f.interaction.store.message(id))
         #expect(message.status == .cancelled && message.text == "Never submitted")

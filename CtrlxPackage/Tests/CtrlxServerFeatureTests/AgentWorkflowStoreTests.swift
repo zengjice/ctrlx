@@ -6,8 +6,52 @@ import Testing
 struct AgentWorkflowStoreTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    @Test
+    func runRoleBindingsDoNotEditTheSavedConfigurationAndRetriesKeepTheirBindings() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let replacement = AgentWorkflowObservation(
+            pluginID: "codex", processID: 900, processRuntimeID: "replacement",
+            workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%9", conversationID: "replacement", displayName: "New Developer", workingDirectory: "/work",
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let catalog = try await f.store.reconcile(f.observations + [replacement])
+        let agent = try #require(catalog.first { $0.processID == 900 })
+        let role = try #require(f.definition.nodes[0].agentInstanceID)
+        var configured = f.definition
+        configured.nodes[0].modelSelection = .init(model: "previous-provider-model", effort: "high")
+        let saved = try await f.store.saveDefinition(configured, expectedRevision: configured.revision)
+        let id = UUID()
+        let bindings = [role: agent.target]
+        let run = try await f.store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: id, now: now, authorizationExpiresAt: now.addingTimeInterval(60), roleBindings: bindings)
+        #expect(run.definition.nodes.map(\.agentInstanceID) == saved.nodes.map(\.agentInstanceID))
+        #expect(run.definition.agents == saved.agents)
+        #expect(run.definition.nodes[0].modelSelection == nil)
+        #expect(run.definition.instance(for: role, in: run.instances)?.id == agent.id)
+        #expect(try await f.store.snapshot().definitions == [saved])
+        let retried = try await f.store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: id, now: now, authorizationExpiresAt: now.addingTimeInterval(60), roleBindings: bindings)
+        #expect(retried == run)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await f.store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: id, now: now, authorizationExpiresAt: now.addingTimeInterval(60), roleBindings: [role: f.instances[0].target])
+        }
+        #expect(try await f.store.snapshot().runs.count == 1)
+    }
+
     @Test(arguments: [false, true])
-    func savingStoresSpecificAgentNamesInsteadOfRoleAliases(restarted: Bool) async throws {
+    func invalidRunRoleBindingsDoNotCreateARun(foreignHost: Bool) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let role = foreignHost ? try #require(f.definition.agents.first?.id) : UUID()
+        let target = foreignHost ? AgentWorkflowTarget(hostID: UUID(), windowID: UUID(), paneID: UUID()) : f.instances[0].target
+        await #expect(throws: AgentWorkflowError.self) {
+            try await f.store.start(definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60), roleBindings: [role: target])
+        }
+        #expect(try await f.store.snapshot().runs.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func savingPreservesRoleNamesWhenTheAssignedAgentChanges(restarted: Bool) async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.directory) }
         var definition = f.definition
@@ -23,7 +67,8 @@ struct AgentWorkflowStoreTests {
         }
         let current = try await f.store.reconcile(observations)
         let saved = try await f.store.saveDefinition(definition, expectedRevision: definition.revision)
-        #expect(saved.agents.map(\.name) == current.map(\.displayName))
+        #expect(saved.agents.map(\.name) == definition.agents.map(\.name))
+        #expect(saved.agents.compactMap { saved.instance(for: $0.id, in: current)?.id } == current.map(\.id))
         #expect(saved.nodes == definition.nodes)
         #expect(saved.edges == definition.edges)
         #expect(saved.agentInstanceIDs == definition.agentInstanceIDs)
@@ -31,12 +76,13 @@ struct AgentWorkflowStoreTests {
     }
 
     @Test(arguments: [String(repeating: "a", count: 256), String(repeating: "a", count: 262), String(repeating: "中", count: 86), String(repeating: "🙂", count: 65), String(repeating: "a", count: 255) + "🙂"])
-    func migratedAgentNamesRemainValidForSavingAndStarting(displayName: String) async throws {
+    func legacyRoleNamesRemainIndependentOfLongAgentNames(displayName: String) async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.directory) }
         var archive = try await f.store.snapshot()
         archive.definitions[0].participants = f.instances.map { .init(agentInstanceID: $0.id, name: "Old role") }
         archive.instances[0].displayName = displayName
+        archive.definitions[0].usesRoles = nil
         let original = archive.definitions[0]
         try JSONEncoder().encode(archive).write(to: f.file, options: .atomic)
 
@@ -45,11 +91,8 @@ struct AgentWorkflowStoreTests {
         try AgentWorkflowWire.validate(migrated)
         let storedName = try #require(migrated.agents.first?.name)
         #expect(storedName.utf8.count <= 256)
-        #expect(!storedName.isEmpty && displayName.hasPrefix(storedName))
+        #expect(storedName == "Old role")
         #expect(!storedName.contains("�"))
-        if displayName.utf8.count == 256 {
-            #expect(storedName == displayName)
-        }
         #expect(migrated.nodes == original.nodes && migrated.edges == original.edges)
         #expect(migrated.revision == original.revision + 1)
         let reloaded = try await AgentWorkflowStore(fileURL: f.file, hostID: f.hostID).snapshot()
@@ -154,7 +197,7 @@ struct AgentWorkflowStoreTests {
         #expect(catalog[0].id != f.instances[0].id)
         #expect(try await f.store.reconcile(observations).map(\.id) == catalog.map(\.id))
         var definition = f.definition
-        definition.nodes[0].agentInstanceID = catalog[0].id
+        try definition.bind(catalog[0].target, to: #require(definition.nodes[0].agentInstanceID))
         let saved = try await f.store.saveDefinition(definition, expectedRevision: definition.revision)
         let run = try await f.store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60))
         #expect(run.instances[0].id == catalog[0].id)

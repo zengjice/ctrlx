@@ -66,7 +66,8 @@
         }
 
         private func addExistingAgent(_ instance: AgentWorkflowInstance, in window: NSWindow) async throws {
-            try await click("workflow-add-existing-agent", in: window)
+            try await click("workflow-add-role", in: window)
+            try await click("Add existing Agent", in: window, attributeName: "accessibilityLabel")
             let id = "workflow-choose-agent-\(instance.id)"
             try await wait { element(id, in: window) != nil }
             let button = try #require(element(id, in: window))
@@ -131,7 +132,7 @@
         }
 
         @Test(arguments: [
-            "pending", "save-after-timeout", "cancel-after-timeout", "save-timeout-in-editor", "cancel-timeout-in-editor",
+            "pending", "save-legacy-pending", "save-after-timeout", "cancel-after-timeout", "save-timeout-in-editor", "cancel-timeout-in-editor",
             "save-catalog-timeout-in-editor", "cancel-catalog-timeout-in-editor",
         ])
         func configurationAndEditorShareReads(mode: String) async throws {
@@ -148,12 +149,15 @@
             let attachment = AgentWorkflowAttachment(
                 id: UUID(), name: "diagram.png", mediaType: "image/png", byteCount: 900, sha256: String(repeating: "a", count: 64)
             )
-            let definition = AgentWorkflowDefinition(
+            var definition = AgentWorkflowDefinition(
                 name: "Saved workflow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id,
                 initialInput: .init(text: "Task", attachmentIDs: [attachment.id])
             )
+            if !mode.contains("legacy") {
+                definition.rememberTargets(from: [instance])
+            }
             let catalogTimesOut = mode.contains("catalog-")
-            let attachmentTimesOut = mode != "pending" && !catalogTimesOut
+            let attachmentTimesOut = !mode.hasSuffix("pending") && !catalogTimesOut
             let timeoutInEditor = mode.hasSuffix("-in-editor")
             let shouldSave = mode.hasPrefix("save-")
             let timeout = "Attachment request timed out."
@@ -255,9 +259,9 @@
             if catalogTimesOut {
                 try await wait("The shared directory request must fail during editing") { shows(catalogError, in: editor) }
             } else {
+                try await click("workflow-agents-toggle", in: editor)
                 try await wait("The editor must show the Agent after the catalog returns") {
-                    guard let toggle = element("workflow-agents-toggle", in: editor) else { return false }
-                    return (attribute("accessibilityLabel", from: toggle) as? String)?.contains(instance.displayName) == true
+                    shows(instance.displayName, in: editor)
                 }
             }
             attachments.continuation.finish()
@@ -520,7 +524,8 @@
                     #expect(value.agents.first?.id == saved[0].agents.first?.id)
                 }
             }
-            try await click("workflow-add-existing-agent", in: window)
+            try await click("workflow-add-role", in: window)
+            try await click("Add existing Agent", in: window, attributeName: "accessibilityLabel")
             try await wait { element("workflow-choose-agent-\(instances[2].id)", in: window) != nil }
             #expect(element("workflow-choose-agent-\(instances[0].id)", in: window) == nil)
             #expect(element("workflow-choose-agent-\(instances[1].id)", in: window) == nil)
@@ -561,29 +566,13 @@
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
-            try await click("workflow-editor-save", in: window)
-            #expect(saved == nil)
             try await click("workflow-agents-toggle", in: window)
-            try await addExistingAgent(instances[1], in: window)
-            try await click("workflow-agents-toggle", in: window)
-            for index in copy.nodes.indices where copy.nodes[index].kind == .agent {
-                if index == 1 {
-                    try await click("workflow-agents-toggle", in: window)
-                    try await addExistingAgent(instances[0], in: window)
-                    try await click("workflow-agents-toggle", in: window)
-                }
-                let node = copy.nodes[index]
-                try await click("workflow-step-toggle-\(node.id)", in: window)
-                try await click("workflow-step-agent-\(node.id)", in: window)
-                let instance = instances[index == 1 ? 0 : 1]
+            for (role, instance) in zip(copy.agents, [instances[1], instances[0]]) {
+                try await click("workflow-role-agent-\(role.id)", in: window)
                 try await click("workflow-choose-agent-\(instance.id)", in: window)
                 try await wait { window.sheets.isEmpty }
-                #expect(inputs(in: hosting).first?.string == node.input.text)
-                if node.id != copy.nodes.last?.id {
-                    try await click("workflow-editor-save", in: window)
-                    #expect(saved == nil)
-                }
             }
+            try await click("workflow-agents-toggle", in: window)
             try await click("workflow-editor-save", in: window)
             try await wait { saved != nil }
             let value = try #require(saved)
@@ -738,6 +727,7 @@
             expected.agentTargets = Dictionary(uniqueKeysWithValues: original.agents.enumerated().map {
                 ($0.element.agentInstanceID, catalog[$0.offset].target)
             })
+            expected.migrateToRoles(from: catalog)
             if edit {
                 expected.nodes[0].input.text = "Updated instructions, kept after switching steps"
             }
@@ -871,18 +861,18 @@
             defer { window.close() }
             try await wait { loaded }
             try await click("workflow-add-agent-step", in: window)
-            try await wait { element("workflow-choose-agent-\(instances[0].id)", in: window) != nil }
+            try await wait { element("workflow-choose-role-\(definition.agents[0].id)", in: window) != nil }
             #expect(element("workflow-choose-agent-\(instances[1].id)", in: window) == nil)
             if let contentView = window.sheets.first?.contentView {
                 try capture(contentView, name: "agent-picker")
             }
-            try await click("workflow-agent-picker-cancel", in: window)
+            try await click("workflow-role-picker-cancel", in: window)
             try await wait { window.sheets.isEmpty }
             for _ in 0..<2 {
                 try await click("workflow-add-agent-step", in: window)
-                try await wait { element("workflow-choose-agent-\(instances[0].id)", in: window) != nil }
+                try await wait { element("workflow-choose-role-\(definition.agents[0].id)", in: window) != nil }
                 #expect(element("workflow-choose-agent-\(instances[1].id)", in: window) == nil)
-                try await click("workflow-choose-agent-\(instances[0].id)", in: window)
+                try await click("workflow-choose-role-\(definition.agents[0].id)", in: window)
                 try await wait { window.sheets.isEmpty && inputs(in: hosting).count == 1 }
             }
             try capture(hosting, name: "direct-agent-steps")
@@ -939,7 +929,7 @@
             window.orderBack(nil)
             defer { window.close() }
             try await wait { refreshCount > 0 }
-            let warning = "Some Agents are unavailable"
+            let warning = "Some roles have no available Agent"
             try await wait("The missing target must show the unavailable warning") {
                 guard
                     let toggle = element("workflow-agents-toggle", in: window),
@@ -949,7 +939,7 @@
             available = true
             try await click("workflow-agents-toggle", in: window)
             #expect(element("Refresh Agents", in: window, attributeName: "accessibilityLabel") == nil)
-            try await click("workflow-add-existing-agent", in: window)
+            try await click("workflow-role-agent-\(original.id)", in: window)
             try await wait { refreshCount > 1 }
             let refreshesBeforeManualReload = refreshCount
             try await click("Refresh Agents", in: window, attributeName: "accessibilityLabel")
@@ -965,16 +955,13 @@
             try await click("workflow-agents-toggle", in: window)
             if bindUnassignedStep {
                 try await click("workflow-step-toggle-\(unassigned.id)", in: window)
-                try await click("workflow-step-agent-\(unassigned.id)", in: window)
+                try await click("workflow-step-role-\(unassigned.id)", in: window)
             } else {
                 try await click("workflow-add-agent-step", in: window)
             }
-            try await wait { element("workflow-choose-agent-\(live.id)", in: window) != nil }
+            try await wait { element("workflow-choose-role-\(original.id)", in: window) != nil }
             #expect(element("workflow-choose-agent-\(unrelated.id)", in: window) == nil)
-            let previousRefreshCount = refreshCount
-            try await click("Refresh Agents", in: window, attributeName: "accessibilityLabel")
-            try await wait { refreshCount > previousRefreshCount }
-            try await click("workflow-choose-agent-\(live.id)", in: window)
+            try await click("workflow-choose-role-\(original.id)", in: window)
             try await wait { window.sheets.isEmpty }
             try await click("workflow-editor-save", in: window)
             try await wait { saved != nil }
@@ -1000,12 +987,15 @@
             var definition = AgentWorkflowDefinition(name: "Configured", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, participants: [.init(agentInstanceID: original.id, name: "Configured role")])
             definition.rememberTargets(from: instances)
             if state == "empty" {
-                definition.participants = []
+                definition.agentTargets?[original.id] = nil
             }
+            definition.participants?.append(.init(agentInstanceID: instances[1].id, name: "Other role"))
+            definition.agentTargets?[instances[1].id] = instances[1].target
+
             if restarted {
                 instances[0] = .init(hostID: hostID, pluginID: "codex", processID: 200, processRuntimeID: "restarted", workspacePane: .init(serverID: "new-server", sessionID: UUID(), windowID: UUID(), paneID: original.workspacePane.paneID), paneID: "%99", conversationID: "resumed", displayName: "Configured", workingDirectory: "/fixture", capabilities: original.capabilities, readiness: .ready)
             }
-            let picker = AgentWorkflowAgentPicker(instances: state == "unavailable" ? [instances[1]] : instances, definition: definition, purpose: .step, refreshing: false, error: nil, refresh: { }) { _ in
+            let picker = AgentWorkflowAgentPicker(instances: state == "unavailable" ? [instances[1]] : instances, definition: definition, purpose: .role(original.id), refreshing: false, error: nil, refresh: { }) { _ in
                 Issue.record("Inspecting the picker must not select an Agent")
             }
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 500), styleMask: .titled, backing: .buffered, defer: false)
@@ -1013,7 +1003,7 @@
             window.contentView = NSHostingView(rootView: picker)
             window.orderBack(nil)
             defer { window.close() }
-            if state != "ready" {
+            if state == "unavailable" {
                 try await wait { element("workflow-agent-picker-empty", in: window) != nil }
                 #expect(element("workflow-choose-agent-\(instances[0].id)", in: window) == nil)
             } else {
@@ -1133,13 +1123,13 @@
                 window.close()
             }
             try await wait { element("workflow-agents-toggle", in: window) != nil }
-            #expect(element("workflow-new-agent-tab", in: window) == nil)
             try await click("workflow-agents-toggle", in: window)
+            try await click("workflow-add-role", in: window)
             #expect(element("Refresh Agents", in: window, attributeName: "accessibilityLabel") == nil)
-            let existingAgent = try #require(element("workflow-add-existing-agent", in: window))
-            let newAgent = try #require(element("workflow-new-agent-tab", in: window))
+            let existingAgent = try #require(element("Add existing Agent", in: window, attributeName: "accessibilityLabel"))
+            let newAgent = try #require(element("New Agent…", in: window, attributeName: "accessibilityLabel"))
             #expect(try frame(newAgent).maxY <= frame(existingAgent).minY)
-            try await click("workflow-new-agent-tab", in: window)
+            try await click("New Agent…", in: window, attributeName: "accessibilityLabel")
             try await wait("New Agent must expose its toolbar close button") { element("workflow-new-agent-close", in: window) != nil }
             try await wait("The launch sheet must show two Agent cards at its initial height") { window.sheets.first?.frame.height ?? 0 >= 600 }
             try await Task.sleep(for: .milliseconds(150))
@@ -1160,7 +1150,7 @@
             try await click("workflow-new-agent-close", in: window)
             try await wait("The toolbar X must dismiss the launch sheet") { window.sheets.isEmpty }
             try await Task.sleep(for: .milliseconds(300))
-            try await click("workflow-new-agent-tab", in: window)
+            try await click("New Agent…", in: window, attributeName: "accessibilityLabel")
             try await wait("Reopening must load the Agent form") { element("workflow-new-agent-close", in: window) != nil }
             try await click("Start Codex", in: window, attributeName: "accessibilityLabel")
             try await wait("The Start button must reach the launch operation") { launched }
@@ -1174,7 +1164,7 @@
                 try await wait("Successful creation must dismiss the outer sheet") { window.sheets.isEmpty }
                 #expect(launchCount == 1)
                 try await click("workflow-add-agent-step", in: window)
-                try await click("workflow-choose-agent-\(instance.id)", in: window)
+                try await click("Role 1", in: window, attributeName: "accessibilityLabel")
                 try await wait { window.sheets.isEmpty }
                 try await click("workflow-editor-save", in: window)
                 try await wait { saved != nil }

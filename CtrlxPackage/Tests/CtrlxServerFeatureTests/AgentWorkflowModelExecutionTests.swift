@@ -84,11 +84,13 @@ struct AgentWorkflowModelExecutionTests {
         let file = root.appendingPathComponent("ledger.json")
         let hostID = UUID()
         let node = AgentWorkflowNode(name: "Agent", agentInstanceID: UUID())
-        let definition = AgentWorkflowDefinition(name: "Legacy", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+        var definition = AgentWorkflowDefinition(name: "Legacy", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
         let archive = AgentWorkflowArchive(schemaVersion: 5, hostID: hostID, definitions: [definition])
         try JSONEncoder().encode(archive).write(to: file)
         let restored = try await AgentWorkflowStore(fileURL: file, hostID: hostID).snapshot()
         #expect(restored.schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
+        definition.migrateToRoles(from: [])
+        definition.revision += 1
         #expect(restored.definitions == [definition])
         #expect(restored.definitions.first?.nodes.first?.modelSelection == nil)
     }

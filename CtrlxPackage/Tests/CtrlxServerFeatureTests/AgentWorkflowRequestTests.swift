@@ -73,18 +73,19 @@ struct AgentWorkflowRequestTests {
         var archive = try await f.store.snapshot()
         archive.schemaVersion = 7
         archive.definitions[0].agentTargets = nil
+        archive.definitions[0].usesRoles = nil
         archive.instances = []
         let file = f.root.appendingPathComponent("ledger.json")
         try JSONEncoder().encode(archive).write(to: file, options: .atomic)
         let reopened = AgentWorkflowStore(fileURL: file, hostID: f.hostID)
         let legacy = try #require(try await reopened.snapshot().definitions.first)
-        #expect(legacy.agentTargets == nil)
+        #expect(legacy.agentTargets == [f.instances[0].id: f.instances[0].target])
         let service = AgentWorkflowService(store: reopened, scan: { _ in [] }, schedule: { _ in }, now: { now })
         let response = try await service.handle(.init(.start(definitionID: legacy.id, expectedRevision: legacy.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)), expectedHostID: f.hostID))
         #expect(response.run == nil)
         #expect(response.startRejection?.conflicts.map(\.id) == [occupied.summary.id])
         #expect(response.startRejection?.conflicts.first?.agentNames == [f.instances[0].displayName])
-        #expect(try await reopened.snapshot().definitions.first?.agentTargets == nil)
+        #expect(try await reopened.snapshot().definitions.first?.agentTargets == legacy.agentTargets)
     }
 
     @Test(arguments: [false, true], [false, true])

@@ -184,6 +184,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// Launch preference only; it grants no execution or terminal access.
     public var creationSession: AgentWorkflowSessionReference?
     public var participants: [AgentWorkflowParticipant]?
+    /// Participant IDs identify roles; agentTargets supplies their optional runtime binding.
+    public var usesRoles: Bool?
     public var agentTargets: [UUID: AgentWorkflowTarget]?
     public var tags: [String]?
     /// Absent or false sends only the workflow's completion notification.
@@ -230,13 +232,14 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         if let target = agentTargets?[agentID] {
             return target.agentID.resolve(in: instances, identity: { $0.agentID }).value
         }
+        guard usesRoles != true else { return nil }
         return instances.first { $0.id == agentID && $0.hostID == hostID }
     }
 
     public mutating func rememberTargets(from instances: [AgentWorkflowInstance]) {
         let ids = agentInstanceIDs.union(agents.map(\.id))
         var targets = (agentTargets ?? [:]).filter { ids.contains($0.key) }
-        for id in ids where targets[id] == nil {
+        for id in ids where usesRoles != true && targets[id] == nil {
             targets[id] = instances.first { $0.id == id && $0.hostID == hostID }?.target
         }
         agentTargets = targets.isEmpty ? nil : targets
@@ -260,12 +263,44 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         }
     }
 
-    /// The legacy participants field stores Agent names, not user-defined role aliases.
-    public mutating func updateAgentNames(from instances: [AgentWorkflowInstance]) {
-        guard let participants else { return }
-        self.participants = participants.map { agent in
-            .init(agentInstanceID: agent.id, name: AgentWorkflowWire.boundedName(instance(for: agent.id, in: instances)?.displayName ?? "Agent unavailable"))
+    public mutating func migrateToRoles(from instances: [AgentWorkflowInstance]) {
+        guard usesRoles != true, !agents.isEmpty else { return }
+        rememberTargets(from: instances)
+        var roles = agents
+        if
+            roles.count == 2,
+            let reviewer = nodes.first(where: { $0.kind == .agent && $0.name.caseInsensitiveCompare("Review") == .orderedSame })?.agentInstanceID,
+            roles.contains(where: { $0.id == reviewer }) {
+            for index in roles.indices {
+                roles[index].name = roles[index].id == reviewer ? "Reviewer" : "Developer"
+            }
         }
+        participants = roles
+        usesRoles = true
+    }
+
+    public mutating func bind(_ target: AgentWorkflowTarget?, to roleID: UUID) {
+        guard agents.contains(where: { $0.id == roleID }) else { return }
+        if agentTargets?[roleID]?.agentID != target?.agentID {
+            for index in nodes.indices where nodes[index].agentInstanceID == roleID {
+                nodes[index].modelSelection = nil
+            }
+        }
+        agentTargets = agentTargets ?? [:]
+        agentTargets?[roleID] = target
+    }
+
+    public func applyingRoleBindings(_ bindings: [UUID: AgentWorkflowTarget]?) throws -> Self {
+        guard let bindings else { return self }
+        guard Set(bindings.keys).isSubset(of: Set(agents.map(\.id))), bindings.values.allSatisfy({ $0.hostID == hostID }) else {
+            throw AgentWorkflowError("Choose Agents on this Host for the workflow's roles.")
+        }
+        var copy = self
+        for (role, target) in bindings {
+            copy.bind(target, to: role)
+        }
+        try copy.validate()
+        return copy
     }
 
     public var usesSteps: Bool {
@@ -310,7 +345,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     }
 
     public func validate() throws {
-        let targets = (agentTargets ?? [:]).filter { agentInstanceIDs.contains($0.key) }
+        let targets = (agentTargets ?? [:]).filter { id, _ in agents.contains { $0.id == id } }
         guard
             targets.values.allSatisfy({ $0.hostID == hostID }),
             Set(targets.values.map(\.agentID)).count == targets.count else {
@@ -324,13 +359,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             throw AgentWorkflowError("Choose an entry and distinct workflow nodes.")
         }
         guard nodes.allSatisfy({ $0.kind == .agent ? $0.agentInstanceID != nil : $0.agentInstanceID == nil && !$0.allowsFinish && $0.completion == .replyEnded }) else {
-            throw AgentWorkflowError("Agent nodes need an instance. Content nodes cannot bind an Agent or request completion.")
+            throw AgentWorkflowError("Agent steps need a role. Content steps cannot bind a role or request completion.")
         }
         guard
             Set(agents.map(\.id)).count == agents.count,
             agents.allSatisfy({ !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
             agentInstanceIDs.isSubset(of: Set(agents.map(\.id))) else {
-            throw AgentWorkflowError("Choose distinct Agents and bind every Agent step to one of them.")
+            throw AgentWorkflowError("Choose distinct roles and assign each Agent step to a role.")
         }
         guard nodes.allSatisfy({ !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             throw AgentWorkflowError("Each step needs a name.")

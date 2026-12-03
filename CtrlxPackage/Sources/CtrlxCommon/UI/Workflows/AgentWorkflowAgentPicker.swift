@@ -4,8 +4,7 @@ import SwiftUI
 @MainActor
 struct AgentWorkflowAgentPicker: View {
     enum Purpose {
-        case step
-        case addParticipant
+        case role(UUID)
     }
 
     let instances: [AgentWorkflowInstance]
@@ -18,16 +17,10 @@ struct AgentWorkflowAgentPicker: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
 
-    private var hasParticipants: Bool {
-        !definition.agents.isEmpty
-    }
-
     private var available: [AgentWorkflowInstance] {
-        let currentIDs = Set(definition.agents.compactMap { definition.instance(for: $0.id, in: instances)?.id })
         switch purpose {
-        case .step:
-            return instances.filter { currentIDs.contains($0.id) }
-        case .addParticipant:
+        case let .role(roleID):
+            let currentIDs = Set(definition.agents.filter { $0.id != roleID }.compactMap { definition.instance(for: $0.id, in: instances)?.id })
             return instances.filter { !currentIDs.contains($0.id) }
         }
     }
@@ -42,13 +35,7 @@ struct AgentWorkflowAgentPicker: View {
     @ViewBuilder
     private var emptyState: some View {
         switch purpose {
-        case .step:
-            ContentUnavailableView(
-                hasParticipants ? "No participating Agents available" : "No participating Agents configured",
-                symbol: .sparkles,
-                description: hasParticipants ? "Refresh this list or choose a replacement in Participating Agents." : "Add an Agent in Participating Agents before choosing one for this step."
-            )
-        case .addParticipant:
+        case .role:
             ContentUnavailableView("No more Agents available", symbol: .sparkles, description: "Start an Agent tab on this Host, then refresh this list.")
         }
     }
@@ -89,7 +76,7 @@ struct AgentWorkflowAgentPicker: View {
                 }
             }
             .searchable(text: $search, prompt: "Find an Agent")
-            .navigationTitle(purpose == .step ? "Add Agent step" : "Add existing Agent")
+            .navigationTitle("Choose role's Agent")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }.accessibilityIdentifier("workflow-agent-picker-cancel")

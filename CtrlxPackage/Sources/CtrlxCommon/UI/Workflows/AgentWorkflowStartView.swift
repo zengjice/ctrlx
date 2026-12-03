@@ -11,6 +11,10 @@ struct AgentWorkflowStartView: View {
     let openAgent: (AgentWorkflowInstance) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var definition: AgentWorkflowDefinition?
+    @State private var instances: [AgentWorkflowInstance] = []
+    @State private var refreshingAgents = false
+    @State private var agentError: String?
+    @State private var choosingRoleAgent: AgentWorkflowParticipant?
     @State private var input = AgentWorkflowInput()
     @State private var attachments: [UUID: AgentWorkflowAttachment] = [:]
     @State private var importedIDs: Set<UUID> = []
@@ -26,6 +30,17 @@ struct AgentWorkflowStartView: View {
         NavigationStack {
             Form {
                 if let definition {
+                    if !definition.agents.isEmpty {
+                        Section("Roles for this run") {
+                            AgentWorkflowRoles(definition: Binding(get: { self.definition ?? definition }, set: { self.definition = $0 }), instances: instances, chooseAgent: { choosingRoleAgent = $0 })
+                                .disabled(busy || pendingStart != nil)
+                            Text("Changes apply only to this run. The saved role assignments stay unchanged.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let agentError {
+                                Text(agentError).foregroundStyle(.red)
+                            }
+                        }
+                    }
                     Section {
                         AgentWorkflowImageInput(
                             endpoint: endpoint,
@@ -114,6 +129,13 @@ struct AgentWorkflowStartView: View {
         .frame(minWidth: 480, idealWidth: 600, minHeight: 400, idealHeight: 560)
         #endif
         .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil)
+        .sheet(item: $choosingRoleAgent) { role in
+            if let definition {
+                AgentWorkflowAgentPicker(instances: instances, definition: definition, purpose: .role(role.id), refreshing: refreshingAgents, error: agentError, refresh: refreshInstances) { instance in
+                    self.definition?.bind(instance.target, to: role.id)
+                }
+            }
+        }
         .task(id: activeImport?.id) {
             guard let activeImport else { return }
             await activeImport.perform()
@@ -127,10 +149,29 @@ struct AgentWorkflowStartView: View {
                 definition = value
                 input = value.initialInput
                 attachments = Dictionary(uniqueKeysWithValues: metadata.map { ($0.id, $0) })
+                if !value.agents.isEmpty {
+                    await refreshInstances()
+                }
             } catch {
                 if !Task.isCancelled {
                     self.error = error.localizedDescription
                 }
+            }
+        }
+    }
+
+    private func refreshInstances() async {
+        guard !refreshingAgents else { return }
+        refreshingAgents = true
+        defer { refreshingAgents = false }
+        do {
+            let values = try await endpoint.instances(hostID: hostID)
+            try Task.checkCancellation()
+            instances = values
+            agentError = nil
+        } catch {
+            if !Task.isCancelled {
+                agentError = error.localizedDescription
             }
         }
     }
@@ -142,7 +183,8 @@ struct AgentWorkflowStartView: View {
             expectedRevision: definition.revision,
             requestID: UUID(),
             authorizationExpiresAt: expiresAt,
-            initialInput: input
+            initialInput: input,
+            roleBindings: definition.agentTargets
         )
         pendingStart = attempt
         startRejection = nil

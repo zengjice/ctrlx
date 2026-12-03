@@ -43,14 +43,14 @@ struct AgentWorkflowRecoveryTests {
         let encoder = JSONEncoder()
         let originalBytes = try encoder.encode(original).count
         var candidate = original
-        candidate.updateAgentNames(from: [instance])
+        candidate.migrateToRoles(from: [instance])
         candidate.revision += 1
         let growth = try encoder.encode(candidate).count - originalBytes
-        let targetBytes = AgentWorkflowWire.maximumDefinitionBytes - (scenario == "over-limit" ? 64 : growth) + (scenario == "revision-growth" ? 1 : 0)
+        let targetBytes = AgentWorkflowWire.maximumDefinitionBytes - growth + (scenario == "exact-limit" ? 0 : 1)
         original.initialInput.text = String(repeating: "x", count: targetBytes - originalBytes)
         try AgentWorkflowWire.validate(original)
         candidate = original
-        candidate.updateAgentNames(from: [instance])
+        candidate.migrateToRoles(from: [instance])
         candidate.revision += 1
         if scenario == "exact-limit" {
             #expect(try encoder.encode(candidate).count == AgentWorkflowWire.maximumDefinitionBytes)
@@ -102,7 +102,7 @@ struct AgentWorkflowRecoveryTests {
     }
 
     @Test(arguments: ["live", "restarted", "historical", "missing"])
-    func roleAliasesMigrateToAgentNamesWithoutRebindingOrChangingHistory(source: String) async throws {
+    func legacyDefinitionsKeepRoleNamesWithoutRebindingOrChangingHistory(source: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("workflow-agent-names-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -113,6 +113,7 @@ struct AgentWorkflowRecoveryTests {
         let agent = try #require(saved.instances.first)
         saved.definitions[0].participants = [.init(agentInstanceID: agent.id, name: "Old role alias")]
         saved.definitions[0].revision = 4
+        saved.definitions[0].usesRoles = nil
         var observation = AgentWorkflowObservation(agent)
         observation.displayName = "workspace · dev"
         if source == "restarted" {
@@ -129,9 +130,8 @@ struct AgentWorkflowRecoveryTests {
 
         let store = AgentWorkflowStore(fileURL: file, hostID: saved.hostID)
         let restored = try await store.snapshot()
-        let expectedName = ["live", "restarted"].contains(source) ? "workspace · dev" : source == "historical" ? agent.displayName : "Agent unavailable"
         var expected = saved.definitions[0]
-        expected.participants = [.init(agentInstanceID: agent.id, name: expectedName)]
+        expected.migrateToRoles(from: saved.instances + saved.runs.flatMap(\.instances))
         expected.revision += 1
         #expect(restored.definitions == [expected])
         #expect(restored.runs == saved.runs)
@@ -202,7 +202,8 @@ struct AgentWorkflowRecoveryTests {
         #expect(restored.schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
         var expectedDefinitions = saved.definitions
         for index in expectedDefinitions.indices {
-            expectedDefinitions[index].rememberTargets(from: saved.instances)
+            expectedDefinitions[index].migrateToRoles(from: saved.instances)
+            expectedDefinitions[index].revision += 1
         }
         #expect(restored.definitions == expectedDefinitions)
         #expect(run.id == saved.runs[0].id)

@@ -33,8 +33,10 @@ extension AppCoordinator {
             let hostID = try await identity.load()
             let gate = AgentWorkflowInputGate()
             try await setupAgentInteraction(hostID: hostID, paths: paths, gate: gate)
+            // Legacy Orbie records must retain their original revision until imported.
             let store = AgentWorkflowStore(
                 fileURL: paths.stateRoot.appendingPathComponent("Workflows/ledger.json"), hostID: hostID,
+                migrateRolesOnLoad: false,
                 onNotificationPending: { [weak self] in
                     Task { @MainActor [weak self] in await self?.flushWorkflowNotifications() }
                 }
@@ -44,6 +46,7 @@ extension AppCoordinator {
             if let messages = agentMessages {
                 try await OrbieInteractionMigration.migrate(orbie: OrbieStore(paths: paths, hostID: hostID), orbiters: OrbiterStore(paths: paths, hostID: hostID), workflows: store, messages: messages.store)
             }
+            try await store.migrateRoles(using: original.instancesForNames)
             try await store.recoverAttachmentStorage()
             agentWorkflowStore = store
             let notifications = AgentWorkflowNotificationDelivery(store: store, destinations: { [weak self] in

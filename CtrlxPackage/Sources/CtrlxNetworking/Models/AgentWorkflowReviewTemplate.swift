@@ -1,6 +1,12 @@
 import Foundation
 
 public enum AgentWorkflowReviewTemplate {
+    public static func apply(to definition: inout AgentWorkflowDefinition) {
+        apply(to: &definition, developerID: UUID(), reviewerID: UUID())
+        definition.usesRoles = true
+        definition.agentTargets = nil
+    }
+
     public static func apply(to definition: inout AgentWorkflowDefinition, developerID: UUID, reviewerID: UUID) {
         let develop = AgentWorkflowNode(name: "Initial development", agentInstanceID: developerID, initialTask: .textAndAttachments, completion: .explicit)
         let review = AgentWorkflowNode(

@@ -4263,7 +4263,8 @@ struct AgentWorkflowNativeEventsTests {
         _ = try await router.receive(f.event(.stopCandidate, text: "Clarification", turn: "next"), peer: f.peer)
         available.setValue(true)
         for _ in 0..<100 {
-            if try await f.store.snapshot().runs[0].invocations[0].stepTurn?.stopped == true {
+            let turn = try await f.store.snapshot().runs[0].invocations[0].stepTurn
+            if turn?.id == "next", turn?.stopped == true {
                 break
             }
             try await Task.sleep(for: .milliseconds(20))

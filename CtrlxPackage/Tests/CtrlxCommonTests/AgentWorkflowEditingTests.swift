@@ -31,11 +31,11 @@ struct AgentWorkflowEditingTests {
         let restarted = AgentWorkflowInstance(hostID: hostID, pluginID: a.pluginID, processID: 200, processRuntimeID: "new", workspacePane: a.workspacePane, paneID: a.paneID, conversationID: "resumed", displayName: "Restarted A", workingDirectory: a.workingDirectory, capabilities: a.capabilities, readiness: .ready)
         let live = [restarted, b]
         draft = draft.resolvingAgents(in: live)
-        draft.updateAgentNames(from: live)
+        draft.migrateToRoles(from: live)
         let reusedID = draft.addAgent(restarted, in: live)
         #expect(reusedID == addedID && draft.agents.count == 2)
         #expect(draft.agentTargets == [originalID: b.target, addedID: a.target])
-        #expect(draft.agents.last?.name == restarted.displayName)
+        #expect(draft.agents.last?.name == "A")
         draft.appendStep(.init(name: "New step", agentInstanceID: reusedID))
         try AgentWorkflowWire.validate(draft)
         #expect(draft.nodes.map(\.agentInstanceID) == [originalID, addedID])
@@ -63,14 +63,15 @@ struct AgentWorkflowEditingTests {
             reviewer: .init(hostID: hostID, windowID: UUID(), paneID: UUID()),
         ]
         var copy = original.duplicated()
-        #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(copy) }
+        try AgentWorkflowWire.validate(copy)
         #expect(copy.id != original.id && copy.id != original.duplicated().id)
         #expect(copy.revision == 1 && original.revision == 8)
         #expect(copy.name.hasPrefix("Copy of "))
         #expect(copy.hostID == original.hostID)
         #expect(copy.initialInput == .init() && copy.attachmentIDs.isEmpty)
-        #expect(copy.agents.isEmpty && copy.agentTargets == nil && copy.creationSession == nil)
-        #expect(copy.agentInstanceIDs.isEmpty && copy.nodes.allSatisfy { $0.modelSelection == nil })
+        #expect(copy.agents == original.agents && copy.agentTargets == nil && copy.creationSession == nil)
+        #expect(copy.agentInstanceIDs == original.agentInstanceIDs && copy.nodes.allSatisfy { $0.modelSelection == nil })
+        #expect(copy.usesRoles == true && copy.instance(for: developer, in: []) == nil)
         #expect(copy.edges == original.edges && copy.entryNodeID == original.entryNodeID && copy.loop == original.loop)
         #expect(copy.nodes.map(\.id) == original.nodes.map(\.id))
         for (step, source) in zip(copy.nodes, original.nodes) {

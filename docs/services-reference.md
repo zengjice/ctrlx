@@ -2493,6 +2493,8 @@ before detaching verified internal runs/templates. Interrupted migration is
 idempotent. Edited definitions, unrelated user runs and unknown structures remain
 in Workflows for inspection. Native chat histories and user-produced files are
 never rewritten. Unsent or unconfirmed content does not authorize a new send.
+Host startup defers Workflow role migration until this import and detachment
+finish, preserving the original revision used to identify legacy messages.
 
 `AgentRoleRecovery` retains previously verified `AgentResumeDescriptor` values at
 `<stateRoot>/orbie/resume.json`, separately from the workspace snapshot that an

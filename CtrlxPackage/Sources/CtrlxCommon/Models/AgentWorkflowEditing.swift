@@ -25,9 +25,10 @@ extension AgentWorkflowDefinition {
     }
 
     func duplicated() -> Self {
+        var original = self
+        original.migrateToRoles(from: [])
         let steps = nodes.map { node in
             var step = node
-            step.agentInstanceID = nil
             step.modelSelection = nil
             step.input.attachmentIDs = []
             return step
@@ -35,10 +36,19 @@ extension AgentWorkflowDefinition {
         var copy = Self(
             name: AgentWorkflowWire.boundedName("Copy of \(name)"), hostID: hostID,
             nodes: steps, edges: edges, entryNodeID: entryNodeID,
-            loop: loop, participants: []
+            loop: loop, participants: original.agents
         )
+        copy.usesRoles = true
         copy.tags = tags
         return copy
+    }
+
+    @discardableResult
+    mutating func addRole(name: String? = nil) -> UUID {
+        let id = UUID()
+        participants = agents + [.init(agentInstanceID: id, name: name ?? "Role \(agents.count + 1)")]
+        usesRoles = true
+        return id
     }
 
     var terminalSteps: [AgentWorkflowNode] {

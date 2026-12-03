@@ -190,7 +190,7 @@ extension PluginWorkflowEvent {
 }
 
 struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 12
+    static let currentSchemaVersion = 13
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
@@ -207,6 +207,24 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         // Current locations win; history supplies names only for absent Agents.
         var seen = Set(instances.map(\.agentID))
         return instances + runs.reversed().flatMap(\.instances).filter { seen.insert($0.agentID).inserted }
+    }
+
+    mutating func migrateRoles(using namingInstances: [AgentWorkflowInstance]) throws {
+        for index in definitions.indices {
+            let previous = definitions[index]
+            var candidate = previous
+            candidate.migrateToRoles(from: namingInstances)
+            if candidate != previous {
+                candidate.revision += 1
+            }
+            // Migration must not make an otherwise valid archive unreadable.
+            if try JSONEncoder().encode(candidate).count > AgentWorkflowWire.maximumDefinitionBytes {
+                try AgentWorkflowWire.validate(previous)
+                continue
+            }
+            try AgentWorkflowWire.validate(candidate)
+            definitions[index] = candidate
+        }
     }
 
     func pendingFailure(for invocation: AgentWorkflowInvocation) -> PluginWorkflowEvent? {
@@ -255,6 +273,7 @@ actor AgentWorkflowStore {
 
     let fileURL: URL
     private let hostID: UUID
+    private let migrateRolesOnLoad: Bool
     private let onCompleted: @Sendable (AgentWorkflowRun) -> Void
     private let onNotificationPending: @Sendable () -> Void
     private var archive: AgentWorkflowArchive?
@@ -268,15 +287,25 @@ actor AgentWorkflowStore {
     var attachmentExpiry: Task<Void, Never>?
     var attachmentUploadsClosed = false
 
-    init(fileURL: URL, hostID: UUID, onNotificationPending: @escaping @Sendable () -> Void = { }, onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }) {
+    init(fileURL: URL, hostID: UUID, migrateRolesOnLoad: Bool = true, onNotificationPending: @escaping @Sendable () -> Void = { }, onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }) {
         self.fileURL = fileURL
         self.hostID = hostID
+        self.migrateRolesOnLoad = migrateRolesOnLoad
         self.onCompleted = onCompleted
         self.onNotificationPending = onNotificationPending
     }
 
     func snapshot() throws -> AgentWorkflowArchive {
         try load()
+    }
+
+    func migrateRoles(using instances: [AgentWorkflowInstance]) throws {
+        let previous = try load()
+        var updated = previous
+        try updated.migrateRoles(using: instances)
+        if updated != previous {
+            try commit(updated)
+        }
     }
 
     /// Called after the router has matched an authenticated peer and the exact delivery text.
@@ -790,7 +819,7 @@ actor AgentWorkflowStore {
         let previousAttachments = updated.definitions.first { $0.id == definition.id }?.attachmentIDs ?? []
         var saved = definition
         saved.rememberTargets(from: updated.instances)
-        saved.updateAgentNames(from: updated.instancesForNames)
+        saved.migrateToRoles(from: updated.instancesForNames)
         if let index = updated.definitions.firstIndex(where: { $0.id == definition.id }) {
             guard expectedRevision == updated.definitions[index].revision else {
                 throw AgentWorkflowError("Another Viewer changed this workflow. Reload before saving.")
@@ -822,12 +851,13 @@ actor AgentWorkflowStore {
     }
 
     @discardableResult
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, expectedInstances: [AgentWorkflowInstance]? = nil, retain: Bool = false) throws -> AgentWorkflowRun {
+    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [AgentWorkflowInstance]? = nil, retain: Bool = false) throws -> AgentWorkflowRun {
         var updated = try load()
         if let existing = updated.runs.first(where: { $0.id == requestID }) {
             guard
                 existing.definition.id == definitionID, existing.definition.revision == expectedRevision,
-                initialInput == nil || initialInput == existing.definition.initialInput else {
+                initialInput == nil || initialInput == existing.definition.initialInput,
+                roleBindings?.allSatisfy({ existing.definition.agentTargets?[$0.key] == $0.value }) ?? true else {
                 throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
             }
             return existing
@@ -838,6 +868,7 @@ actor AgentWorkflowStore {
         if let initialInput {
             definition.initialInput = initialInput
         }
+        definition = try definition.applyingRoleBindings(roleBindings)
         try AgentWorkflowWire.validate(definition)
         try validateAttachments(definition.attachmentIDs, in: updated)
         definition = definition.resolvingAgents(in: updated.instances)
@@ -1228,21 +1259,8 @@ actor AgentWorkflowStore {
             }
             loaded.runs[index] = execution.run
         }
-        let namingInstances = loaded.instancesForNames
-        for index in loaded.definitions.indices {
-            let previous = loaded.definitions[index]
-            var candidate = previous
-            candidate.updateAgentNames(from: namingInstances)
-            if candidate != previous {
-                candidate.revision += 1
-            }
-            // Display metadata must not make an otherwise valid archive unreadable.
-            if try JSONEncoder().encode(candidate).count > AgentWorkflowWire.maximumDefinitionBytes {
-                try AgentWorkflowWire.validate(previous)
-                continue
-            }
-            try AgentWorkflowWire.validate(candidate)
-            loaded.definitions[index] = candidate
+        if migrateRolesOnLoad {
+            try loaded.migrateRoles(using: loaded.instancesForNames)
         }
         if loaded.schemaVersion < AgentWorkflowArchive.currentSchemaVersion {
             let backup = fileURL.appendingPathExtension("schema-\(loaded.schemaVersion).backup")

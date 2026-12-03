@@ -19,6 +19,7 @@ struct AgentWorkflowEditor: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft: AgentWorkflowDefinition
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var legacyRoleIDs: Set<UUID>
     @State private var loadedInstances: Bool
     @State private var agentError: String?
     @State private var error: String?
@@ -32,10 +33,10 @@ struct AgentWorkflowEditor: View {
     @State private var importedIDs: Set<UUID> = []
     @State private var importing = false
     @State private var activeImport: AgentWorkflowImageImport?
-    @State private var showingReviewTemplate = false
     @State private var showingAgentPicker = false
-    @State private var showingParticipantPicker = false
-    @State private var choosingAgentFor: UUID?
+    @State private var choosingRoleForStep: UUID?
+    @State private var choosingRoleAgent: AgentWorkflowParticipant?
+    @State private var creatingRoleID: UUID?
     @State private var addingAfterLoopFrom: UUID?
     @State private var showingInitialTask = false
     @State private var showingAgents = false
@@ -59,10 +60,8 @@ struct AgentWorkflowEditor: View {
         self._instances = State(initialValue: initialInstances ?? [])
         self._loadedInstances = State(initialValue: initialInstances != nil)
         var editable = definition.resolvingAgents(in: initialInstances ?? [])
-        editable.participants = definition.agents
-        if let initialInstances {
-            editable.updateAgentNames(from: initialInstances)
-        }
+        self._legacyRoleIDs = State(initialValue: definition.usesRoles == true ? [] : Set(editable.agents.filter { editable.agentTargets?[$0.id] == nil }.map(\.id)))
+        editable.migrateToRoles(from: initialInstances ?? [])
         for index in editable.nodes.indices {
             editable.nodes[index].initialTask = definition.initialTask(for: definition.nodes[index])
         }
@@ -102,52 +101,35 @@ struct AgentWorkflowEditor: View {
                 }
                 if draft.nodes.isEmpty {
                     Section("Quick start") {
-                        Button("Develop, review and repair…") { showingReviewTemplate = true }
-                            .disabled(instances.count < 2)
+                        Button("Develop, review and repair…") { AgentWorkflowReviewTemplate.apply(to: &draft) }
                             .accessibilityIdentifier("workflow-review-template")
-                        Text("Choose a Developer and a Reviewer. Repeat review, judgment and repair, then commit and merge after approval.")
+                        Text("Adds Developer and Reviewer roles. Assign their Agents below, then review, repair, commit and merge after approval.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Section {
                     DisclosureGroup(isExpanded: expansion($showingAgents)) {
-                        ForEach(draft.agents) { participant in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Picker("Agent", selection: participantBinding(participant.id)) {
-                                    ForEach(instances.filter { draft.participantID(for: $0, in: instances) == participant.id || draft.participantID(for: $0, in: instances) == nil }) { instance in
-                                        Text(instance.displayName).tag(instance.id)
-                                    }
-                                    if draft.instance(for: participant.id, in: instances) == nil {
-                                        Text(loadedInstances || agentError != nil ? "Agent unavailable · choose a replacement" : "Checking Agent…").tag(participant.id)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .accessibilityIdentifier("workflow-participant-agent-\(participant.id)")
-                                Button("Remove Agent", role: .destructive) {
-                                    draft.participants?.removeAll { $0.id == participant.id }
-                                }.disabled(draft.nodes.contains { $0.agentInstanceID == participant.id })
-                            }
-                        }
-                        Button { showingParticipantPicker = true } label: { Label("Add existing Agent", symbol: .plus) }
-                            .accessibilityIdentifier("workflow-add-existing-agent")
-                        if createAgent != nil {
-                            Button("New Agent tab") { showingCreation = true }.disabled(createdAgent != nil || importing)
-                                .accessibilityIdentifier("workflow-new-agent-tab")
-                        }
+                        AgentWorkflowRoles(definition: $draft, instances: instances, editable: true, chooseAgent: { choosingRoleAgent = $0 }, newAgent: createAgent == nil ? nil : { role in
+                            guard createdAgent == nil, !importing else { return }
+                            creatingRoleID = role.id
+                            showingCreation = true
+                        })
                         if createdAgent != nil {
                             Text("Agent created. Complete any setup in its terminal, then refresh Agents.")
                                 .font(.caption).foregroundStyle(.secondary)
-                            Button("Choose another Agent") { createdAgent = nil }.disabled(importing)
+                            Button("Choose another Agent") { createdAgent = nil
+                                creatingRoleID = nil
+                            }.disabled(importing)
                         }
-                        Text("Each selection binds a specific Agent and conversation. Multiple steps can use the same Agent.")
+                        Text("Steps select a role. Each role runs on its assigned Agent and conversation; you can change the Agent before each run.")
                             .font(.caption).foregroundStyle(.secondary)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Participating Agents")
-                            Text(draft.agents.isEmpty ? "Add Agents here, then choose them in your steps." : draft.agents.map { agentName($0.id) }.joined(separator: ", "))
+                            Text("Roles")
+                            Text(draft.agents.isEmpty ? "Add roles, then assign their Agents." : draft.agents.map(\.name).joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             if loadedInstances, !refreshing, draft.agents.contains(where: { draft.instance(for: $0.id, in: instances) == nil }) {
-                                Text("Some Agents are unavailable. Choose a replacement.").font(.caption).foregroundStyle(.orange)
+                                Text("Some roles have no available Agent. Assign one here or before starting.").font(.caption).foregroundStyle(.orange)
                             }
                         }
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-agents-toggle", disabled: importing))
@@ -165,26 +147,24 @@ struct AgentWorkflowEditor: View {
                                 .accessibilityIdentifier("workflow-step-name-\(node.id)")
                             if node.kind == .agent {
                                 if node.agentInstanceID == nil {
-                                    Button("Choose Agent…") {
-                                        choosingAgentFor = node.id
+                                    Button("Choose role…") {
+                                        choosingRoleForStep = node.id
                                         showingAgentPicker = true
                                     }
-                                    .accessibilityIdentifier("workflow-step-agent-\(node.id)")
+                                    .accessibilityIdentifier("workflow-step-role-\(node.id)")
                                 } else {
-                                    Picker("Agent", selection: Binding(get: { node.agentInstanceID }, set: { replacement in
+                                    Picker("Role", selection: Binding(get: { node.agentInstanceID }, set: { replacement in
                                         guard node.agentInstanceID != replacement else { return }
                                         node.agentInstanceID = replacement
                                         node.modelSelection = nil
                                     })) {
-                                        ForEach(draft.agents) { participant in
-                                            Text(agentName(participant.id)).tag(Optional(participant.id))
-                                        }
-                                        if !draft.agents.contains(where: { $0.id == node.agentInstanceID }) {
-                                            Text("Choose a participating Agent").tag(node.agentInstanceID)
+                                        Text("Choose a role").tag(UUID?.none)
+                                        ForEach(draft.agents) { role in
+                                            Text(role.name).tag(Optional(role.id))
                                         }
                                     }
                                     .pickerStyle(.menu)
-                                    .accessibilityIdentifier("workflow-step-agent-\(node.id)")
+                                    .accessibilityIdentifier("workflow-step-role-\(node.id)")
                                 }
                                 if let instance = draft.instance(for: node.agentInstanceID, in: instances) {
                                     if let issue = instance.capabilityIssue {
@@ -425,30 +405,22 @@ struct AgentWorkflowEditor: View {
                 }
             }
         }
-        .sheet(isPresented: $showingReviewTemplate) {
-            AgentWorkflowReviewTemplatePicker(instances: instances) { developer, reviewer in
-                AgentWorkflowReviewTemplate.apply(to: &draft, developerID: developer, reviewerID: reviewer)
-                draft.updateAgentNames(from: instances)
-            }
-        }
-        .sheet(isPresented: $showingAgentPicker, onDismiss: {
-            choosingAgentFor = nil
-            addingAfterLoopFrom = nil
+        .sheet(isPresented: $showingAgentPicker, onDismiss: { addingAfterLoopFrom = nil
+            choosingRoleForStep = nil
         }) {
-            AgentWorkflowAgentPicker(instances: instances, definition: draft, purpose: .step, refreshing: refreshing, error: agentError, refresh: { await refreshInstances() }) { instance in
-                guard !importing, let participantID = draft.participantID(for: instance, in: instances) else { return }
-                if let choosingAgentFor {
-                    guard let index = draft.nodes.firstIndex(where: { $0.id == choosingAgentFor }) else { return }
-                    draft.nodes[index].agentInstanceID = participantID
+            AgentWorkflowRolePicker(roles: draft.agents) { role in
+                guard !importing else { return }
+                if let choosingRoleForStep, let index = draft.nodes.firstIndex(where: { $0.id == choosingRoleForStep }) {
+                    draft.nodes[index].agentInstanceID = role.id
                 } else {
-                    addNode(.init(name: AgentWorkflowWire.boundedName("\(instance.displayName) task"), agentInstanceID: participantID, initialTask: draft.nodes.isEmpty ? .textAndAttachments : .omit), afterLoopFrom: addingAfterLoopFrom)
+                    addNode(.init(name: AgentWorkflowWire.boundedName("\(role.name) task"), agentInstanceID: role.id, initialTask: draft.nodes.isEmpty ? .textAndAttachments : .omit), afterLoopFrom: addingAfterLoopFrom)
                 }
             }
         }
-        .sheet(isPresented: $showingParticipantPicker) {
-            AgentWorkflowAgentPicker(instances: instances, definition: draft, purpose: .addParticipant, refreshing: refreshing, error: agentError, refresh: { await refreshInstances() }) { instance in
+        .sheet(item: $choosingRoleAgent) { role in
+            AgentWorkflowAgentPicker(instances: instances, definition: draft, purpose: .role(role.id), refreshing: refreshing, error: agentError, refresh: { await refreshInstances() }) { instance in
                 guard !importing else { return }
-                draft.addAgent(instance, in: instances)
+                draft.bind(instance.target, to: role.id)
             }
         }
         .task {
@@ -474,7 +446,7 @@ struct AgentWorkflowEditor: View {
 
     private var validationIssue: String? {
         if draft.nodes.contains(where: { $0.kind == .agent && $0.agentInstanceID == nil }) {
-            return "Choose an Agent for each Agent step before saving."
+            return "Choose a role for each Agent step before saving."
         }
         do { try AgentWorkflowWire.validate(draft)
             return nil
@@ -502,7 +474,7 @@ struct AgentWorkflowEditor: View {
     }
 
     private func stepSummary(_ node: AgentWorkflowNode) -> some View {
-        let agent = node.agentInstanceID.map(agentName) ?? (node.kind == .content ? "Content" : "Choose an Agent")
+        let agent = node.agentInstanceID.map(agentName) ?? (node.kind == .content ? "Content" : "Choose a role")
         let upstream = draft.upstream(of: node.id).map { stepTitle($0) }
         return VStack(alignment: .leading, spacing: 4) {
             Text(stepTitle(node)).font(.headline)
@@ -536,23 +508,7 @@ struct AgentWorkflowEditor: View {
     }
 
     private func agentName(_ id: UUID) -> String {
-        draft.instance(for: id, in: instances)?.displayName
-            ?? (loadedInstances || agentError != nil ? "Agent unavailable · \(id.uuidString.prefix(8))" : "Checking Agent…")
-    }
-
-    private func participantBinding(_ id: UUID) -> Binding<UUID> {
-        Binding(get: { draft.instance(for: id, in: instances)?.id ?? id }, set: { replacement in
-            guard
-                let target = instances.first(where: { $0.id == replacement })?.target,
-                draft.agentTargets?[id]?.agentID != target.agentID,
-                let index = draft.participants?.firstIndex(where: { $0.id == id }) else { return }
-            draft.agentTargets = draft.agentTargets ?? [:]
-            draft.agentTargets?[id] = target
-            draft.participants?[index].name = AgentWorkflowWire.boundedName(agentName(id))
-            for step in draft.nodes.indices where draft.nodes[step].agentInstanceID == id {
-                draft.nodes[step].modelSelection = nil
-            }
-        })
+        draft.agents.first { $0.id == id }?.name ?? "Choose a role"
     }
 
     private func addNode(_ node: AgentWorkflowNode, afterLoopFrom source: UUID? = nil) {
@@ -607,11 +563,23 @@ struct AgentWorkflowEditor: View {
             try Task.checkCancellation()
             instances = values
             loadedInstances = true
+            // Legacy instance IDs may need the directory that was still loading when editing began.
+            for id in legacyRoleIDs where draft.agents.contains(where: { $0.id == id }) {
+                guard let target = values.first(where: { $0.id == id })?.target else { continue }
+                if draft.agentTargets?[id] == nil {
+                    draft.agentTargets = draft.agentTargets ?? [:]
+                    draft.agentTargets?[id] = target
+                }
+                legacyRoleIDs.remove(id)
+            }
             draft = draft.resolvingAgents(in: values)
-            draft.updateAgentNames(from: values)
+            draft.migrateToRoles(from: values)
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
                 draft.creationSession = AgentWorkflowSessionReference(instance.workspacePane)
-                draft.addAgent(instance, in: instances)
+                if let creatingRoleID {
+                    draft.bind(instance.target, to: creatingRoleID)
+                }
+                creatingRoleID = nil
                 createdAgent = nil
             }
             agentError = nil
