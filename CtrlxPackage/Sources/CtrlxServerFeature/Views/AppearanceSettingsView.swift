@@ -1,7 +1,7 @@
 import CtrlxCommon
 import SwiftUI
 
-/// Preferences tab for choosing the macOS app appearance (System / Light / Dark).
+/// App and terminal appearance share one preset; font settings remain independent.
 struct AppearanceSettingsView: View {
     @Environment(AppSettings.self) private var settings
 
@@ -11,28 +11,27 @@ struct AppearanceSettingsView: View {
         Form {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("App Appearance").font(.headline)
-                    HStack(spacing: 12) {
-                        ForEach(AppearanceMode.allCases) { mode in
+                    Text("Appearance").font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 100))], alignment: .leading, spacing: 12) {
+                        ForEach(AppearancePreset.allCases) { preset in
                             AppearanceTile(
-                                mode: mode,
-                                isSelected: settings.appearanceMode == mode
+                                preset: preset,
+                                isSelected: settings.appearancePreset == preset
                             ) {
-                                settings.appearanceMode = mode
+                                settings.appearancePreset = preset
                             }
                         }
                     }
                     .padding(.vertical, 4)
                 }
-            }
-            .settingsAnchor(.appAppearance)
+                .settingsAnchor(.appAppearance)
 
-            Section("Terminal Appearance") {
                 Picker("Font", selection: $settings.fontName) {
                     ForEach(availableFonts, id: \.self) { font in
                         Text(font).tag(font)
                     }
                 }
+                .settingsAnchor(.terminalAppearance)
 
                 HStack {
                     Text("Size")
@@ -44,18 +43,11 @@ struct AppearanceSettingsView: View {
                         .frame(width: 40)
                 }
 
-                Picker("Terminal Colors", selection: $settings.theme) {
-                    ForEach(TerminalTheme.allCases, id: \.self) { theme in
-                        Text(theme.rawValue).tag(theme)
-                    }
-                }
-
                 TerminalAppearancePreview(fontName: settings.fontName, fontSize: settings.fontSize, theme: settings.theme)
 
                 Toggle("Highlight selected room in sidebar", isOn: $settings.highlightSelectedSidebarSession)
                     .help("Use a subtle theme-matched background behind the selected local or remote room")
             }
-            .settingsAnchor(.terminalAppearance)
         }
         .formStyle(.grouped)
     }
@@ -65,14 +57,14 @@ struct AppearanceSettingsView: View {
 /// the appearance's representative colours, the mode's display name, and a
 /// blue rounded border when selected.
 private struct AppearanceTile: View {
-    let mode: AppearanceMode
+    let preset: AppearancePreset
     let isSelected: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             VStack(spacing: 8) {
-                AppearancePreview(mode: mode)
+                AppearancePreview(preset: preset)
                     .frame(width: 80, height: 54)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay(
@@ -83,14 +75,17 @@ private struct AppearanceTile: View {
                             )
                     )
 
-                Text(mode.displayName)
-                    .font(.callout)
+                Text(preset.displayName)
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .frame(height: 30)
                     .foregroundStyle(isSelected ? Color.accentColor : .secondary)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(mode.displayName)
+        .accessibilityLabel(preset.displayName)
+        .accessibilityIdentifier("appearance-preset-\(preset.rawValue)")
         .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
     }
 }
@@ -101,14 +96,14 @@ private struct AppearanceTile: View {
 /// previews so the picker hints at "follows the system" without committing
 /// to either side.
 private struct AppearancePreview: View {
-    let mode: AppearanceMode
+    let preset: AppearancePreset
 
     var body: some View {
-        switch mode {
+        switch preset {
         case .system:
             ZStack {
-                MiniWindow(scheme: .light)
-                MiniWindow(scheme: .dark)
+                MiniWindow(theme: .codexLight)
+                MiniWindow(theme: .anysphereDark)
                     .mask {
                         GeometryReader { proxy in
                             Path { path in
@@ -120,27 +115,17 @@ private struct AppearancePreview: View {
                         }
                     }
             }
-        case .light:
-            MiniWindow(scheme: .light)
-        case .dark:
-            MiniWindow(scheme: .dark)
+        default:
+            MiniWindow(theme: preset.terminalTheme(for: .light))
         }
     }
 }
 
 private struct MiniWindow: View {
-    let scheme: ColorScheme
+    let theme: TerminalTheme
 
     private var background: Color {
-        scheme == .dark ? Color(white: 0.12) : Color(white: 0.96)
-    }
-
-    private var contentBackground: Color {
-        scheme == .dark ? Color(white: 0.20) : Color.white
-    }
-
-    private var lineColor: Color {
-        scheme == .dark ? Color(white: 0.45) : Color(white: 0.70)
+        theme.workspaceColorScheme == .dark ? Color(white: 0.12) : Color(white: 0.96)
     }
 
     var body: some View {
@@ -158,12 +143,12 @@ private struct MiniWindow: View {
             VStack(spacing: 4) {
                 Spacer().frame(height: 18)
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(contentBackground)
+                    .fill(Color(nsColor: theme.palette.background.nativeColor))
                     .overlay(
                         VStack(alignment: .leading, spacing: 3) {
-                            ForEach(0..<3, id: \.self) { _ in
+                            ForEach(0..<3, id: \.self) { index in
                                 RoundedRectangle(cornerRadius: 1)
-                                    .fill(lineColor)
+                                    .fill(Color(nsColor: theme.palette.ansiColors[index + 2].nativeColor))
                                     .frame(height: 2)
                             }
                         }
@@ -178,7 +163,7 @@ private struct MiniWindow: View {
 
 #Preview("Light") {
     let settings = AppSettings()
-    settings.appearanceMode = .light
+    settings.appearancePreset = .light
     return AppearanceSettingsView()
         .environment(settings)
         .frame(width: 600, height: 300)
@@ -186,7 +171,7 @@ private struct MiniWindow: View {
 
 #Preview("Dark") {
     let settings = AppSettings()
-    settings.appearanceMode = .dark
+    settings.appearancePreset = .dark
     return AppearanceSettingsView()
         .environment(settings)
         .frame(width: 600, height: 300)

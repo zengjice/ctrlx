@@ -19,7 +19,7 @@ struct RoomSidebarRenderingTests {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let settings = AppSettings()
-            settings.theme = .defaultDark
+            settings.appearancePreset = .dark
             settings.sidebarFields = [.sessionName]
             let state = RowState(data: data(title: "First description", progress: 40, remote: remote))
             let host = NSHostingView(rootView: RowFixture(state: state, remote: remote).environment(settings).environment(\.colorScheme, .dark))
@@ -40,7 +40,7 @@ struct RoomSidebarRenderingTests {
             try await Task.sleep(for: .milliseconds(400))
             let dark = try bitmap(host)
             // Default themes both use semantic .primary. Codex Light changes the row's explicit color.
-            settings.theme = .codexLight
+            settings.appearancePreset = .light
             try await Task.sleep(for: .milliseconds(100))
             #expect(try bitmap(host) != dark)
         }

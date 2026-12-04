@@ -33,6 +33,16 @@ Host; an older Viewer still disables the action locally from cached Working stat
 See [Codex hook approval](plugins/codex.md#approving-changed-hooks-without-leaving-the-conversation)
 for input checks and compatibility limits.
 
+## Mac appearance
+
+Settings → Appearance uses one preset for the app and terminal: **Light** pairs
+the light app with Codex Light, **Dark** pairs the dark app with Anysphere Dark,
+and **Solarized Light** / **Solarized Dark** pair the matching app appearance
+with the existing Solarized terminal palette. **System** switches between Light
+and Dark when macOS changes appearance. Font, size and sidebar highlighting
+remain on the same page. Existing named terminal palettes migrate to their
+matching presets; legacy Default Dark uses the previous app appearance.
+
 ## Mac tab actions
 
 Click a collapsed tab group to activate the member shown in its title: the
