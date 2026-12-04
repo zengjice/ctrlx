@@ -35,6 +35,13 @@ for input checks and compatibility limits.
 
 ## Mac tab actions
 
+Click a collapsed tab group to activate the member shown in its title: the
+currently selected member, otherwise the last selected member on that side of
+the workbench. A group without a valid selection history opens its first member.
+Double-click the header to show its tab list. VoiceOver's **Show Tabs** action
+also opens the list. This applies to automatic and manual groups on Host, Mac
+Viewer and detached workbenches; the iOS expansion gesture stays unchanged.
+
 The workbench toolbar follows the iOS tab toolbar: choose existing Files,
 Browser or Simulator tabs, create tabs from **+**, Fork, fit the terminal, and
 close the selected tab. These actions follow the focused side of a split and

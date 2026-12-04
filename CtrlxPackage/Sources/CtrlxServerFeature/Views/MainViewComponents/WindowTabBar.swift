@@ -242,7 +242,7 @@ struct WindowTabBar: View {
         return PaneLinkedTabStrip(
             order: order, sessionOrder: effectiveTabOrder, tabs: sessionTabs, panes: groupPanes,
             paneOrder: RoomFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
-            rightSide: rightSide, title: tabTitle, onDrop: handleDrop,
+            rightSide: rightSide, title: tabTitle, onSelect: selectTab, onDrop: handleDrop,
             onEndDrop: { handleEndDrop(payloads: $0, section: section, placement: $1) },
             onUngroup: ungroup, onGroupMoved: { $0.forEach(onMoveTab) }, trailingDropID: "tab-trailing-drop-\(section.rawValue)"
         ) {
@@ -251,6 +251,19 @@ struct WindowTabBar: View {
             if section != .right, let suggestion = openSuggestionStore.suggestionsBySession[session.sessionName] {
                 openSuggestionBar(suggestion)
             }
+        }
+    }
+
+    private func selectTab(_ tab: TabDragPayload) {
+        switch tab {
+        case let .window(id):
+            if let window = session.windows.first(where: { $0.stableId == id }) {
+                onSelectWindow(window)
+            }
+        case let .file(id): onSelectFileTab(id)
+        case let .browser(id): onSelectBrowserTab(id)
+        case .git: onSelectGitBrowser()
+        case .fileExplorer: onSelectFileBrowser()
         }
     }
 
