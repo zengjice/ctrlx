@@ -613,12 +613,15 @@ struct TerminalContainerView: NSViewRepresentable {
                 // locally by SwiftTerm's delegate (terminalView.onTitleChange) and then reported
                 // back to PaneStreamManager via reportTitleChange(), which forwards to other
                 // subscribers. This avoids a circular callback loop.
-                let result = try await paneStreamManager.subscribe(
+                let result = try await paneStreamManager.subscribeLocal(
                     paneId: paneID,
                     target: target,
                     expectedWorkspacePane: expectedWorkspacePane,
                     onData: { [weak self] data in
-                        self?.handleData(data)
+                        guard let self, !self.isStopped else { return true }
+                        guard self.feedCoalescer.queuedBytes + data.count <= 512 * 1_024 else { return false }
+                        self.handleData(data)
+                        return true
                     },
                     onDimensionChange: { [weak self] newWidth, newHeight in
                         guard let self, !self.isStopped else { return }
@@ -643,6 +646,7 @@ struct TerminalContainerView: NSViewRepresentable {
                 if !result.initialContent.isEmpty {
                     handleData(result.initialContent)
                 }
+                await paneStreamManager.activateLocalSubscription(result.subscriptionId)
 
                 // capture-pane doesn't include DEC private mode state (mouse
                 // tracking). Query tmux for the pane's mouse flags and inject
@@ -663,11 +667,9 @@ struct TerminalContainerView: NSViewRepresentable {
 
             // Report to PaneStreamManager so other subscribers (e.g., TerminalStreamService) are notified
             if let paneState, let subscriptionId {
-                paneStreamManager?.reportTitleChange(
-                    paneId: paneState.paneId,
-                    title: title,
-                    fromSubscription: subscriptionId
-                )
+                let manager = paneStreamManager
+                let paneID = paneState.paneId
+                Task { await manager?.reportTitleChange(paneId: paneID, title: title, fromSubscription: subscriptionId) }
             }
         }
 
@@ -853,16 +855,16 @@ struct TerminalContainerView: NSViewRepresentable {
 
         func handleExternalDimensionChange(width: Int, height: Int) {
             guard externalDimensionTracker.record(width: width, height: height) else { return }
-
-            // Resize terminal immediately to avoid cursor misposition.
-            // Without this, the shell's prompt redraw (via pipe-pane) arrives
-            // while the terminal still has the old grid, then absolute cursor
-            // positions can land outside the visible mirror.
-            updateTerminalDimensions(cols: width, rows: height)
-
-            // The shared stream manager turns the size change into one
-            // authoritative reset for every local and remote subscriber.
-            paneStreamManager?.updateDimensions(paneId: paneState?.paneId ?? "", width: width, height: height)
+            guard let manager = paneStreamManager, let subscriptionId, let paneID = paneState?.paneId else {
+                updateTerminalDimensions(cols: width, rows: height)
+                return
+            }
+            Task { [weak self] in
+                await manager.refreshDimensions(paneId: paneID)
+                let dimensions = await manager.dimensions(for: paneID)
+                guard let self, !self.isStopped, self.subscriptionId == subscriptionId, let dimensions else { return }
+                self.updateTerminalDimensions(cols: dimensions.width, rows: dimensions.height)
+            }
         }
 
         private func handleStreamDimensionChange(width: Int, height: Int) {

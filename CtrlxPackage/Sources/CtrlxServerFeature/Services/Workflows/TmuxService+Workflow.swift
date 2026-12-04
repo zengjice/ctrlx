@@ -60,13 +60,16 @@ extension TmuxService {
         }
     }
 
-    func runHumanTmuxInput(_ arguments: [String], target: String, editsInput: Bool = true, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws -> ProcessResult {
+    nonisolated func runHumanTmuxInput(_ arguments: [String], target: String, editsInput: Bool = true, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws -> ProcessResult {
         guard let workflowInputGate else { return try await runTmuxCommand(arguments, launch: launch) }
         let paneID: String
         if target.first == "%", UInt64(target.dropFirst()) != nil {
             paneID = target
         } else {
-            paneID = try await captureWorkspacePane(target: target).info.paneId
+            let result = try await runTmuxCommand(["display-message", "-p", "-t", target, "#{pane_id}"])
+            let id = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard result.isSuccess, id.first == "%", UInt64(id.dropFirst()) != nil else { throw TmuxError.invalidPane(target: target) }
+            paneID = id
         }
         return try await workflowInputGate.human(paneID: paneID, editsInput: editsInput) {
             try await self.runTmuxCommand(arguments, launch: launch)

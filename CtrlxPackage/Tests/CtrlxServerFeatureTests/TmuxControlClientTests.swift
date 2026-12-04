@@ -11,7 +11,7 @@
     /// Captures every event a `PipePaneReader` emits so tests can assert on the
     /// exact stream the delegate sees. Lives on the main actor (matching the
     /// `PipePaneReaderDelegate` isolation).
-    @MainActor
+    @TerminalIOActor
     final private class CapturingDelegate: PipePaneReaderDelegate {
         var notifications: [TerminalStreamMessage.TerminalNotification] = []
         var titles: [String] = []
@@ -48,7 +48,7 @@
         }
     }
 
-    @MainActor
+    @TerminalIOActor
     final private class CapturingControlOutput {
         var events: [String] = []
         var dataEvents: [Data] = []
@@ -60,7 +60,7 @@
         @Suite("Control Output")
         struct ControlOutputTests {
             @Test("Alternate-screen exit is detected across output chunks", arguments: [47, 1_047, 1_049])
-            @MainActor
+            @TerminalIOActor
             func alternateExitIsFramed(mode: Int) async {
                 let client = TmuxControlClient()
                 let capture = CapturingControlOutput()
@@ -111,7 +111,7 @@
             }
 
             @Test("A UTF-8 scalar split across output notifications is delivered byte-exactly")
-            @MainActor
+            @TerminalIOActor
             func splitUTF8ScalarIsReassembled() async {
                 let client = TmuxControlClient()
                 let capture = CapturingControlOutput()
@@ -134,7 +134,7 @@
             }
 
             @Test("An ANSI token crossing a snapshot response stays after the boundary")
-            @MainActor
+            @TerminalIOActor
             func splitANSISequenceStaysAtomicAcrossSnapshotBoundary() async throws {
                 let client = TmuxControlClient()
                 let capture = CapturingControlOutput()
@@ -171,7 +171,7 @@
             }
 
             @Test("A token prefix observed before subscription is retained")
-            @MainActor
+            @TerminalIOActor
             func preSubscriptionPrefixIsRetained() async {
                 let client = TmuxControlClient()
                 let capture = CapturingControlOutput()
@@ -189,7 +189,7 @@
             }
 
             @Test("Snapshot callback is ordered between surrounding output")
-            @MainActor
+            @TerminalIOActor
             func snapshotBoundaryIsOrdered() async throws {
                 let client = TmuxControlClient()
                 let capture = CapturingControlOutput()
@@ -250,7 +250,7 @@
         @Suite("Process Lifecycle")
         struct ProcessLifecycleTests {
             @Test("A rejected write never reaches the control pipe or corrupts its response queue")
-            @MainActor
+            @TerminalIOActor
             func rejectedInputDoesNotCorruptThePipe() async throws {
                 let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())
                 let socketPath = "/tmp/ctrlx-input-\(UUID().uuidString.prefix(8)).sock"
@@ -258,7 +258,7 @@
                 try await withDependencies {
                     $0[ProcessRunner.self] = .liveValue
                 } operation: {
-                    let tmux = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
+                    let tmux = await TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
                     let created = try await tmux.createSession(baseName: "input-guard", width: 80, height: 24)
                     let client = TmuxControlClient(tmuxPath: tmuxPath, socketPath: socketPath)
                     do {
@@ -284,7 +284,7 @@
             }
 
             @Test("Disconnect reaps only the control client and preserves its tmux pane")
-            @MainActor
+            @TerminalIOActor
             func disconnectReapsControlClient() async throws {
                 let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())
                 let suffix = UUID().uuidString.lowercased()
@@ -295,7 +295,7 @@
                 try await withDependencies {
                     $0[ProcessRunner.self] = .liveValue
                 } operation: {
-                    let tmux = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
+                    let tmux = await TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
                     let created = try await tmux.createSession(
                         baseName: sessionName,
                         width: 80,
@@ -331,7 +331,7 @@
             }
 
             @Test("A real control client delivers pane output bytes")
-            @MainActor
+            @TerminalIOActor
             func realControlOutputDelivery() async throws {
                 let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())
                 let suffix = UUID().uuidString.lowercased()
@@ -342,7 +342,7 @@
                 try await withDependencies {
                     $0[ProcessRunner.self] = .liveValue
                 } operation: {
-                    let tmux = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
+                    let tmux = await TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
                     let created = try await tmux.createSession(
                         baseName: sessionName,
                         width: 80,
@@ -390,42 +390,42 @@
         @Suite("Session Name Extraction")
         struct SessionNameExtractionTests {
             @Test("Full pane target extracts session name")
-            @MainActor
+            @TerminalIOActor
             func fullPaneTarget() {
                 let result = TmuxControlClientManager.extractSessionName(from: "mysession:0.1")
                 #expect(result == "mysession")
             }
 
             @Test("Window target extracts session name")
-            @MainActor
+            @TerminalIOActor
             func windowTarget() {
                 let result = TmuxControlClientManager.extractSessionName(from: "mysession:0")
                 #expect(result == "mysession")
             }
 
             @Test("Session only returns session name")
-            @MainActor
+            @TerminalIOActor
             func sessionOnly() {
                 let result = TmuxControlClientManager.extractSessionName(from: "mysession")
                 #expect(result == "mysession")
             }
 
             @Test("Session with spaces before colon")
-            @MainActor
+            @TerminalIOActor
             func sessionWithSpaces() {
                 let result = TmuxControlClientManager.extractSessionName(from: "my session:0.1")
                 #expect(result == "my session")
             }
 
             @Test("Session with numbers")
-            @MainActor
+            @TerminalIOActor
             func sessionWithNumbers() {
                 let result = TmuxControlClientManager.extractSessionName(from: "session123:2.0")
                 #expect(result == "session123")
             }
 
             @Test("Stable IDs require tmux resolution, not string parsing", arguments: ["%0", "@1", "$2", ""])
-            @MainActor
+            @TerminalIOActor
             func stableIdFormat(target: String) {
                 let result = TmuxControlClientManager.extractSessionName(from: target)
                 #expect(result == nil)
@@ -514,7 +514,7 @@
     @Suite("Block Parsing")
     struct BlockParsingTests {
         @Test("A timed-out capture drains its late responses without completing the next request")
-        @MainActor
+        @TerminalIOActor
         func timeoutKeepsResponseAlignment() async throws {
             let client = TmuxControlClient()
             await client.testMarkInitialAttachHandled()
@@ -550,7 +550,7 @@
         }
 
         @Test("A capture transaction marks its boundary only after its final response", arguments: [false, true])
-        @MainActor
+        @TerminalIOActor
         func commandListBoundaryFollowsAllResponses(diagnostics: Bool) async throws {
             let metrics = HostPerformanceMetrics()
             metrics.setEnabled(diagnostics)
@@ -587,8 +587,8 @@
             #expect(responses.map(\.output) == ["history", "screen", "5,8,1"])
             #expect(capture.events == ["boundary", "live"])
             #expect(await client.testPendingCommandCount == 0)
-            #expect(metrics.snapshot().timings[.responseMainActorWait]?.count ?? 0 == (diagnostics ? 1 : 0))
-            #expect(metrics.snapshot().timings[.outputMainActorWait]?.count ?? 0 == (diagnostics ? 1 : 0))
+            #expect(metrics.snapshot().timings[.responseRuntimeWait]?.count ?? 0 == (diagnostics ? 1 : 0))
+            #expect(metrics.snapshot().timings[.outputRuntimeWait]?.count ?? 0 == (diagnostics ? 1 : 0))
             #expect(metrics.snapshot().timings[.outputCallback]?.count ?? 0 == (diagnostics ? 1 : 0))
         }
 
@@ -838,7 +838,7 @@
         }
 
         @Suite("Scan-only OSC parsing")
-        @MainActor
+        @TerminalIOActor
         struct ScanOnlyOSCParsingTests {
             @Test("Plain data is discarded while OSC events keep flowing")
             func scanOnlyStillEmitsOSC() async {

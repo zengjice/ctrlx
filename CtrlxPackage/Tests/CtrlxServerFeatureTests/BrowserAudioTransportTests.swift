@@ -19,7 +19,7 @@
         @Test(arguments: [false, true])
         func continuousAudioSurvivesDelayedAcknowledgements(supportsTransport: Bool) async throws {
             let app = try await Application.make(.testing)
-            let relay = DelayedAudioRelay(supportsTransport: supportsTransport)
+            let relay = RelayStreamTestPeer(supportsTransport: supportsTransport)
             let (incoming, continuation) = AsyncStream<(WebSocket, Data)>.makeStream()
             app.webSocket("api", "ws") { _, socket in
                 socket.onBinary { socket, buffer in
@@ -103,71 +103,4 @@
         }
     }
 
-    /// A local WebSocket peer with real E2EE and a fixed 100 ms Relay ACK delay.
-    @MainActor
-    final private class DelayedAudioRelay {
-        let crypto = E2EEService(keyPair: .generateNew())
-        let transport = RelayPeerTransport()
-        let version: Int?
-        var sequences: [UInt64] = []
-        var binaryFrames = 0
-        var pendingAcknowledgements = 0
-        var maximumPendingAcknowledgements = 0
-        private var acknowledgements: [Task<Void, Never>] = []
-
-        init(supportsTransport: Bool) {
-            self.version = supportsTransport ? RelayTransportFrame.version : nil
-        }
-
-        func receive(_ data: Data, from socket: WebSocket) async throws {
-            let message: WebSocketMessage
-            if RelayTransportFrame.recognizes(data) {
-                let frame = try RelayTransportFrame(decoding: data)
-                binaryFrames += 1
-                pendingAcknowledgements += 1
-                maximumPendingAcknowledgements = max(maximumPendingAcknowledgements, pendingAcknowledgements)
-                acknowledgements.append(Task {
-                    defer { pendingAcknowledgements -= 1 }
-                    do {
-                        try await Task.sleep(for: .milliseconds(100))
-                        try await socket.send(raw: frame.acknowledgement.encode(), opcode: .binary)
-                    } catch is CancellationError { }
-                    catch { Issue.record(error) }
-                })
-                guard let assembled = try transport.receive(data) else { return }
-                message = try await transport.decrypt(assembled, using: crypto)
-            } else {
-                message = try await transport.decrypt(JSONDecoder().decode(WebSocketMessage.self, from: data), using: crypto)
-            }
-            switch message {
-            case let .registerHost(registration):
-                try await crypto.establishSession(
-                    partnerPublicKey: #require(Data(base64Encoded: registration.publicKey)),
-                    partnerKeyId: registration.publicKeyId,
-                    pairId: registration.pairId
-                )
-                try await send(.hostRegistered(.init(success: true, relayTransportVersion: version)), to: socket)
-                try await send(.viewerConnected(.init(publicKey: crypto.publicKey.base64EncodedString(), publicKeyId: crypto.keyId)), to: socket)
-            case .peerHello:
-                let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.0", minRequiredPartnerVersion: "", relayTransportVersion: version))
-                try await send(RelayPeerTransport.encryptLegacy(hello, using: crypto), to: socket)
-            case let .browserAudio(audio):
-                sequences.append(audio.sequence)
-            case .ping:
-                try await send(.pong, to: socket)
-            default:
-                Issue.record("Unexpected audio fixture message: \(message.messageType)")
-            }
-        }
-
-        func cancelAcknowledgements() {
-            for task in acknowledgements {
-                task.cancel()
-            }
-        }
-
-        private func send(_ message: WebSocketMessage, to socket: WebSocket) async throws {
-            try await socket.send(raw: RelayPayloadLimits.encodeFrame(message), opcode: .binary)
-        }
-    }
 #endif

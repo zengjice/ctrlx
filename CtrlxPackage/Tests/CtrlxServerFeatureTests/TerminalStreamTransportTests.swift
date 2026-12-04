@@ -13,8 +13,8 @@
     @Suite("Ordered terminal stream transport", .serialized, .dependency(SecretsService.inMemory()), .dependency(RelayCredentials.inMemory()))
     @MainActor
     struct TerminalStreamTransportTests {
-        @Test("Concurrent fan-out preserves Shell redraw bytes for every viewer", arguments: [1, 2, 7, 8_192])
-        func shellRedrawRemainsOrdered(fragmentSize: Int) async throws {
+        @Test("Concurrent fan-out preserves Shell redraw bytes for every viewer", arguments: [1, 2, 7, 8_192], [false, true])
+        func shellRedrawRemainsOrdered(fragmentSize: Int, backgroundRuntime: Bool) async throws {
             let oldVersion = VersionCompatibility.appVersionOverride
             VersionCompatibility.appVersionOverride = "3.0.50"
             defer { VersionCompatibility.appVersionOverride = oldVersion }
@@ -31,6 +31,13 @@
                     e2eeService: encryption,
                     keyPair: encryption.storedKeyPair
                 )
+                if backgroundRuntime {
+                    let tmux = TmuxService(tmuxPath: "/must/not/run")
+                    let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                    let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                    let streams = TerminalStreamService(streamSender: manager.terminalConnections, paneStreamManager: panes)
+                    manager.configureTerminalRuntime(streams, executor: TmuxCommandExecutor(tmuxService: tmux))
+                }
                 var peers: [TerminalTransportPeer] = []
                 do {
                     for pairID in ["viewer-a", "viewer-b"] {
@@ -100,11 +107,15 @@
                     }
                 } catch {
                     await manager.disconnectAll()
-                    for peer in peers { try await peer.stop() }
+                    for peer in peers {
+                        try await peer.stop()
+                    }
                     throw error
                 }
                 await manager.disconnectAll()
-                for peer in peers { try await peer.stop() }
+                for peer in peers {
+                    try await peer.stop()
+                }
             }
         }
 
@@ -137,20 +148,23 @@
     }
 
     @MainActor
-    private final class TerminalTransportTranscript: TerminalDelegate {
+    final private class TerminalTransportTranscript: TerminalDelegate {
         private(set) var messages: [TerminalStreamMessage] = []
         private(set) var bytes = Data()
         lazy var terminal = SwiftTerm.Terminal(delegate: self, options: TerminalOptions(cols: 69, rows: 57))
 
         func receive(_ message: TerminalStreamMessage) {
             messages.append(message)
-            guard case let .dataChunk(chunk) = message.updateType,
-                  let data = Data(base64Encoded: chunk.dataBase64) else { return }
+            guard
+                case let .dataChunk(chunk) = message.updateType,
+                let data = Data(base64Encoded: chunk.dataBase64) else { return }
             bytes.append(data)
             terminal.feed(buffer: Array(data)[...])
         }
 
-        var firstLine: String { terminal.getLine(row: 0)?.translateToString(trimRight: true) ?? "" }
+        var firstLine: String {
+            terminal.getLine(row: 0)?.translateToString(trimRight: true) ?? ""
+        }
 
         nonisolated func showCursor(source _: SwiftTerm.Terminal) { }
         nonisolated func hideCursor(source _: SwiftTerm.Terminal) { }
@@ -178,7 +192,9 @@
                 // from introducing the same per-frame Task ordering hole.
                 let input = AsyncStream<Data>.makeStream()
                 let consumer = Task {
-                    for await data in input.stream { await relay.receive(data, from: socket) }
+                    for await data in input.stream {
+                        await relay.receive(data, from: socket)
+                    }
                 }
                 socket.onBinary { _, data in input.continuation.yield(Data(data.readableBytesView)) }
                 socket.onClose.whenComplete { _ in

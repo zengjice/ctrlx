@@ -11,6 +11,7 @@ public actor TmuxCommandExecutor {
 
     private let logger = Logger(label: "com.jicezeng.ctrlx.commandexecutor")
     private let tmuxService: TmuxService
+    private let didFit: @Sendable ([FittedTerminalPane]) async -> Void
     private let sendRawInputIfConnected: @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool
 
     // MARK: - Initialization
@@ -19,8 +20,32 @@ public actor TmuxCommandExecutor {
         tmuxService: TmuxService,
         sendRawInputIfConnected: @escaping @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool = { _, _, _ in false }
     ) {
+        self.didFit = { _ in }
         self.tmuxService = tmuxService
         self.sendRawInputIfConnected = sendRawInputIfConnected
+    }
+
+    init(
+        tmuxService: TmuxService,
+        didFit: @escaping @Sendable ([FittedTerminalPane]) async -> Void,
+        sendRawInputIfConnected: @escaping @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool
+    ) {
+        self.tmuxService = tmuxService
+        self.didFit = didFit
+        self.sendRawInputIfConnected = sendRawInputIfConnected
+    }
+
+    /// Terminal I/O has no dependency on an observable Host UI model refresh.
+    func executeTerminal(_ command: CommandMessage) async -> CommandResponseMessage {
+        if case let .resizeTmuxPane(spec) = command.command {
+            guard spec.userInitiated == true else { return .failure(for: command.id, error: "Terminal resize requires explicit user action") }
+            do {
+                let dimensions = try await tmuxService.commitWindowFit(command.paneId, width: spec.width, height: spec.height, expectedWorkspacePane: command.expectedWorkspacePane)
+                await didFit(dimensions)
+                return .success(for: command.id)
+            } catch { return .failure(for: command.id, error: error.localizedDescription) }
+        }
+        return await execute(command)
     }
 
     // MARK: - Command Execution

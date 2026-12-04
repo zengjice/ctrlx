@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
@@ -42,7 +43,7 @@ struct WorkspaceStreamLifetimeTests {
             #expect(fixture.sender.frames.allSatisfy { $0.leaseId == lease })
             #expect(fixture.sender.frames.filter(\.isInitial).count == initialCount)
             #expect(!fixture.sender.frames.contains { $0.updateType == .streamEnd })
-            #expect(fixture.service.isStreaming(paneId: "%0"))
+            #expect(await fixture.service.isStreaming(paneId: "%0"))
         }
     }
 
@@ -70,10 +71,10 @@ struct WorkspaceStreamLifetimeTests {
     func reconnectOutput(guarded: Bool) async throws {
         try await withFixture { fixture in
             let original = try await fixture.createSession("same")
-            var oldBytes = Data()
+            let oldBytes = LockIsolated(Data())
             let old = try await fixture.panes.subscribe(
                 paneId: "%0", target: "%0", expectedWorkspacePane: guarded ? original : nil,
-                onData: { oldBytes.append($0) }
+                onData: { data in oldBytes.withValue { $0.append(data) } }
             )
             _ = try await fixture.run(["kill-server"])
             let restored = try await fixture.createSession("same")
@@ -82,28 +83,28 @@ struct WorkspaceStreamLifetimeTests {
             }
             try await fixture.write("NEW_SERVER")
             try await Task.sleep(for: .milliseconds(100))
-            #expect(!String(decoding: oldBytes, as: UTF8.self).contains("NEW_SERVER"))
+            #expect(!String(decoding: oldBytes.value, as: UTF8.self).contains("NEW_SERVER"))
             #expect(await fixture.panes.currentContent(for: "%0") == nil)
 
-            var freshBytes = Data()
+            let freshBytes = LockIsolated(Data())
             let fresh = try await fixture.panes.subscribe(
                 paneId: "%0", target: "%0", expectedWorkspacePane: guarded ? restored : nil,
-                onData: { freshBytes.append($0) }
+                onData: { data in freshBytes.withValue { $0.append(data) } }
             )
             #expect(String(decoding: fresh.initialContent, as: UTF8.self).contains("NEW_SERVER"))
             await fixture.panes.unsubscribe(old.subscriptionId)
             try await fixture.write("STILL_STREAMING")
-            try await fixture.waitUntil { String(decoding: freshBytes, as: UTF8.self).contains("STILL_STREAMING") }
-            #expect(!String(decoding: oldBytes, as: UTF8.self).contains("STILL_STREAMING"))
+            try await fixture.waitUntil { String(decoding: freshBytes.value, as: UTF8.self).contains("STILL_STREAMING") }
+            #expect(!String(decoding: oldBytes.value, as: UTF8.self).contains("STILL_STREAMING"))
 
             var sideEffects = 0
-            fixture.panes.onNotification = { _, _ in sideEffects += 1 }
-            fixture.panes.onTitleChange = { _, _, _ in sideEffects += 1 }
-            fixture.panes.onProgress = { _, _ in sideEffects += 1 }
+            await fixture.panes.setOnNotification { _, _ in sideEffects += 1 }
+            await fixture.panes.setOnTitleChange { _, _, _ in sideEffects += 1 }
+            await fixture.panes.setOnProgress { _, _ in sideEffects += 1 }
             let obsolete = PipePaneReader(paneId: "%0", fifoDirectory: fixture.root)
-            fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveTitle: "STALE")
-            fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveNotification: .init(body: "STALE"))
-            fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveProgress: .removed)
+            await fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveTitle: "STALE")
+            await fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveNotification: .init(body: "STALE"))
+            await fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveProgress: .removed)
             #expect(sideEffects == 0)
             let stalePane = PaneInfo(
                 paneId: "%0", target: "same:0.0", sessionName: "same", windowIndex: 0,
@@ -112,8 +113,8 @@ struct WorkspaceStreamLifetimeTests {
                 workspaceIdentity: guarded ? original : nil, tmuxServerID: original.serverID
             )
             await fixture.panes.updateMonitoring(panes: [stalePane])
-            #expect(fixture.panes.dimensions(for: "%0")?.width == 100)
-            #expect(fixture.panes.terminalTitle(for: "%0") != "STALE_TITLE")
+            #expect(await fixture.panes.dimensions(for: "%0")?.width == 100)
+            #expect(await fixture.panes.terminalTitle(for: "%0") != "STALE_TITLE")
             #expect(sideEffects == 0)
             await fixture.panes.unsubscribe(fresh.subscriptionId)
         }
@@ -129,7 +130,7 @@ struct WorkspaceStreamLifetimeTests {
             let restored = try await fixture.createSession("after")
             let newLease = UUID()
             try await fixture.service.startStreaming(paneId: "%0", target: "%0", viewerId: "viewer", leaseId: newLease, expectedWorkspacePane: restored)
-            #expect(fixture.service.isStreaming(paneId: "%0"))
+            #expect(await fixture.service.isStreaming(paneId: "%0"))
             #expect(fixture.sender.frames.contains { $0.leaseId == newLease && $0.isInitial })
             #expect(fixture.sender.frames.contains { $0.leaseId == oldLease && $0.updateType == .streamEnd })
             await fixture.service.stopStreaming(paneId: "%0", viewerId: "viewer", leaseId: oldLease)
@@ -163,7 +164,7 @@ struct WorkspaceStreamLifetimeTests {
             _ = try await fixture.clients.serverIdentity(for: "same")
             try await Task.sleep(for: .milliseconds(100))
             #expect(!connected)
-            #expect(!fixture.panes.hasActiveStream(paneId: "%0"))
+            #expect(await !fixture.panes.hasActiveStream(paneId: "%0"))
         }
     }
 
@@ -177,7 +178,7 @@ struct WorkspaceStreamLifetimeTests {
             let restored = try await fixture.createSession("same")
             try await fixture.waitUntil { (try? await fixture.clients.serverIdentity(for: "same")) == restored.serverID }
             let fresh = PipePaneReader(paneId: "%0", fifoDirectory: fixture.root)
-            let sink = SideEffects()
+            let sink = await SideEffects()
             await fresh.setDelegate(sink)
             do {
                 try await fresh.startPipePane(controlClientManager: fixture.clients, sessionName: "same", expectedServerID: restored.serverID)
@@ -188,7 +189,7 @@ struct WorkspaceStreamLifetimeTests {
                 let pipe = try await fixture.run(["display-message", "-p", "-t", "%0", "#{pane_pipe}"])
                 #expect(pipe.stdoutString.trimmingCharacters(in: .newlines) == "1")
                 try await fixture.tmux.sendRawBytes("%0", data: Data("\u{1B}]0;STILL_SCANNING\u{7}".utf8))
-                try await fixture.waitUntil { sink.titles.contains("STILL_SCANNING") }
+                try await fixture.waitUntil { await sink.titles.contains("STILL_SCANNING") }
             } catch {
                 await old.stopPipePane(controlClientManager: fixture.clients, sessionName: "same")
                 await fresh.stopPipePane(controlClientManager: fixture.clients, sessionName: "same")
@@ -317,7 +318,7 @@ struct WorkspaceStreamLifetimeTests {
         }
     }
 
-    @MainActor
+    @TerminalIOActor
     final private class SideEffects: PipePaneReaderDelegate {
         var titles: [String] = []
         func pipePaneReader(_: PipePaneReader, paneId _: String, didReceiveTitle title: String) {

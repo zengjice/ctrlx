@@ -86,7 +86,7 @@ struct AgentWorkflowTerminalTransportTests {
             changed = true
             try input.authorization.performConfiguration { }
             if mode == "human" {
-                human = Task { try await gate.human(paneID: f.instance.paneID) { } }
+                human = Task { try await gate.human(paneID: f.instance.paneID) { @MainActor in } }
                 while (try? gate.validate(input.claim)) != nil {
                     await Task.yield()
                 }
@@ -161,7 +161,7 @@ struct AgentWorkflowTerminalTransportTests {
         let claim = gate.claim(paneID: fixture.instance.paneID)
         var human: Task<Void, any Error>?
         let delivery = AgentWorkflowTerminalTransport(store: fixture.store, gate: gate, temporaryDirectory: fixture.root.appendingPathComponent("input"), inspect: { $0 }, submit: { _, _, _, validate, _ in
-            human = Task { try await gate.human(paneID: fixture.instance.paneID) { } }
+            human = Task { try await gate.human(paneID: fixture.instance.paneID) { @MainActor in } }
             while (try? gate.validate(claim)) != nil {
                 await Task.yield()
             }

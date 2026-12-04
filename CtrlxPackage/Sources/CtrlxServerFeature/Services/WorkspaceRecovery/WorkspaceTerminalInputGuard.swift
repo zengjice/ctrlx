@@ -68,14 +68,14 @@ extension TmuxService {
         try WorkspaceTerminalInputGuard.validate(output: result.stdoutString)
     }
 
-    func sendWorkspaceInput(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity, editsInput: Bool = true, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
+    nonisolated func sendWorkspaceInput(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity, editsInput: Bool = true, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
         let arguments = try WorkspaceTerminalInputGuard.arguments(target: target, identity: identity, commands: commands)
         let result = try await runHumanTmuxInput(arguments, target: target, editsInput: editsInput, launch: launch)
         guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
         try WorkspaceTerminalInputGuard.validate(output: result.stdoutString)
     }
 
-    func runWorkspaceCommand(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity?, scope: WorkspaceTerminalInputGuard.Scope = .pane, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws -> ProcessResult {
+    nonisolated func runWorkspaceCommand(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity?, scope: WorkspaceTerminalInputGuard.Scope = .pane, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws -> ProcessResult {
         let arguments: [String]
         if let identity {
             arguments = try WorkspaceTerminalInputGuard.arguments(target: target, identity: identity, scope: scope, commands: commands)

@@ -43,7 +43,7 @@
                     }
                     if arguments.contains("resize-window") {
                         resizeArguments.withValue { $0 = arguments }
-                        return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                        return ProcessResult(exitCode: 0, stdout: Data("1:1\t%5\t132\t48\n".utf8), stderr: Data())
                     }
                     if arguments.contains("list-clients") {
                         return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
@@ -100,8 +100,14 @@
             try await withDependencies {
                 $0[ProcessRunner.self].run = { @Sendable _, arguments, _, _ in
                     commands.withValue { $0.append(arguments) }
-                    let output = arguments.contains("display-message")
-                        ? "@1\t\(hostWidth)x\(hostWidth == 80 ? 24 : 60),0,0,5\n" : ""
+                    let output: String
+                    if arguments.contains("display-message") {
+                        output = "@1\t\(hostWidth)x\(hostWidth == 80 ? 24 : 60),0,0,5\n"
+                    } else if arguments.contains("list-panes"), arguments.contains("#{pid}:#{start_time}\t#{pane_id}\t#{pane_width}\t#{pane_height}") {
+                        output = "1:1\t%5\t80\t24\n"
+                    } else {
+                        output = ""
+                    }
                     return ProcessResult(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
                 }
             } operation: {
@@ -127,7 +133,8 @@
                 }
                 #expect(commands.value.first?.contains("display-message") == true)
                 if hostWidth == 80 {
-                    #expect(commands.value.count == 1)
+                    #expect(!commands.value.contains { $0.contains("resize-window") })
+                    #expect(commands.value.contains { $0.contains("list-panes") })
                 } else {
                     let resize = try #require(commands.value.first { $0.contains("resize-window") })
                     #expect(resize.contains("80"))

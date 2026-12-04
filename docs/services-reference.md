@@ -93,7 +93,10 @@ See [Host-backed Files tabs](file-browser.md) for capabilities, bounds and tests
 
 ### TmuxService (`CtrlxServerFeature/Services/TmuxService.swift`)
 
-`@Observable @MainActor` class abstracting tmux CLI interactions.
+`@Observable @MainActor` UI/discovery facade over tmux CLI interactions. Capture,
+terminal input and committed Fit I/O are nonisolated; immutable dependency capture
+and a locked command-configuration snapshot permit background callers. UI refresh
+and session metadata remain on MainActor.
 
 **Methods:**
 - `refreshPanes()` - discovers all panes across sessions
@@ -497,7 +500,7 @@ Actor managing a `tmux -C attach -f ignore-size` control connection for commands
 
 ### TmuxControlClientManager (`CtrlxServerFeature/Services/TmuxControlClientManager.swift`)
 
-`@Observable @MainActor` managing `TmuxControlClient` instances per session.
+`@TerminalIOActor` managing `TmuxControlClient` instances per session. Output, dimensions and snapshot boundaries use this executor; pane-discovery callbacks project asynchronously to MainActor.
 
 **Methods:**
 - `getClient(for:)` - returns existing or creates new client for session
@@ -528,7 +531,7 @@ Multiple panes in the same session share one control connection. Snapshots and l
 
 ### PaneStreamManager (`CtrlxServerFeature/Services/PaneStreamManager.swift`)
 
-`@Observable @MainActor` owning one scan-only `PipePaneReader` per known pane and multiplexing control-mode terminal output to subscribers.
+`@Observable @TerminalIOActor` owning one scan-only `PipePaneReader` per known pane and multiplexing control-mode terminal output to subscribers. Local AppKit subscribers use `subscribeLocal` / `activateLocalSubscription` and bounded delivery with local-only snapshot recovery. The shared stream never awaits their drawing.
 
 **Per-pane lifecycle:**
 - New pane discovered → `startReader` creates a `PipePaneReader`, attaches the manager as delegate, calls `startPipePane()` (scan-only mode)
@@ -554,10 +557,12 @@ tmux ──pipe-pane──→ FIFO ──→ PipePaneReader ──OSC side effec
 **Methods:**
 - `startMonitoring(panes:)` - create readers for all initial panes (called once on startup)
 - `updateMonitoring(panes:)` - tear down readers for dead panes, start readers for new panes (called on periodic refresh and on `%session-changed`)
-- `subscribe(paneId:target:onData:onDimensionChange:onTitleChange:onNotification:onClipboard:)` - subscribe with callbacks
+- `subscribe(paneId:target:onData:onDimensionChange:onTitleChange:onNotification:onClipboard:)` - subscribe with runtime callbacks
+- `subscribeLocal(...)` / `activateLocalSubscription(_:)` - apply local bootstrap before activating bounded MainActor delivery
 - `unsubscribe(_:)` - remove subscription (disables pane output if last)
 - `currentContent(for:)` - capture current terminal content without subscribing (for multi-device initial state)
-- `updateDimensions(paneId:width:height:)` - propagate dimension changes
+- `updateDimensions(paneId:width:height:)` - propagate authoritative dimension changes
+- `refreshDimensions(paneId:)` - verify delayed UI/discovery geometry on the ordered control connection
 - `reportTitleChange(paneId:title:fromSubscription:)` - forward a title detected by a subscriber's SwiftTerm to other subscribers
 - `mouseModeSequences(for:)` - DEC private mode escape sequences for the pane's current mouse tracking mode
 - `disconnectAll()` - shutdown cleanup
@@ -767,7 +772,12 @@ conditions, merge rules, and current acceptance evidence.
 
 ### ConnectedViewer (`CtrlxServerFeature/Services/ConnectedViewer.swift`)
 
-`@Observable @MainActor` Host-side WebSocket connection to a paired Mac or iOS Viewer.
+`@Observable @MainActor` Host-side connection facade for a paired Mac or iOS Viewer.
+Configured production sockets use `HostTerminalConnection` for background receive,
+send, E2EE/ACK scheduling, ping/pong and ordered terminal commands. The facade
+retains handshake/version validation, reconnect initiation and UI commands.
+`HostTerminalConnections` admits per-Viewer terminal sends on `TerminalIOActor`.
+See [runtime boundaries](streaming-architecture.md#4-remote-streaming-mac--server).
 
 **States:** `disconnected` → `connecting` → `connected` | `reconnecting(attempt)` | `error`
 
@@ -801,7 +811,7 @@ Completed pairings retain the normal explicit-unpair lifecycle.
 
 ### TerminalStreamService (`CtrlxServerFeature/Services/TerminalStreamService.swift`)
 
-`@Observable @MainActor` streaming terminal data to subscribed Viewer devices.
+`@TerminalIOActor` streaming terminal data to subscribed Viewer devices through the background connection registry.
 
 **Batching:** 16ms fixed cadence, 8KB max batch size
 
@@ -820,9 +830,9 @@ Completed pairings retain the normal explicit-unpair lifecycle.
 
 Actor executing commands from paired Mac/iOS Viewers.
 
-- Receives `CommandMessage` from `ConnectedViewerManager`
+- Receives terminal `CommandMessage` from `HostTerminalConnection`; other commands retain the coordinator/facade path
 - Dispatches to `TmuxService` (sendKeys, sendInterrupt, etc.)
-- Returns `CommandResponseMessage` (success/failure)
+- Returns `CommandResponseMessage` (success/failure); background Fit commits tmux geometry and runtime resync boundaries before success, then schedules UI refresh separately
 
 ### Plugin installation and settings
 

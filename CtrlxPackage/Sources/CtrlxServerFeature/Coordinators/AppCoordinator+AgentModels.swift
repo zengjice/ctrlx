@@ -208,7 +208,7 @@ extension AppCoordinator {
                 try gate.validate(workflowInput.claim)
                 cache.selection = try await change(workflowInput.claim)
             } else {
-                cache.selection = try await gate.human(paneID: paneID) {
+                cache.selection = try await gate.human(paneID: paneID) { @MainActor in
                     try await change(gate.claim(paneID: paneID))
                 }
             }

@@ -49,8 +49,8 @@
             )
         }
 
-        @Test("A registered half-open Host socket is detected and reconnected")
-        func registeredHalfOpenSocketTriggersReconnect() async throws {
+        @Test("A registered half-open Host socket is detected and reconnected", arguments: [false, true])
+        func registeredHalfOpenSocketTriggersReconnect(backgroundRuntime: Bool) async throws {
             let upgrades = HostUpgradeCounter()
             let relay = try await RegisteringMuteHostRelay.start(countingUpgradesInto: upgrades)
             defer { relay.stop() }
@@ -69,8 +69,17 @@
                 pongTimeoutSeconds: 1
             )
 
-            await connection.connect(
-                serverURL: URL(string: "ws://127.0.0.1:\(relay.port)")!,
+            if backgroundRuntime {
+                let tmux = TmuxService(tmuxPath: "/must/not/run")
+                let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                let connections = HostTerminalConnections()
+                let streams = TerminalStreamService(streamSender: connections, paneStreamManager: panes)
+                connection.configureTerminalRuntime(streams, executor: TmuxCommandExecutor(tmuxService: tmux), connections: connections)
+            }
+
+            try await connection.connect(
+                serverURL: #require(URL(string: "ws://127.0.0.1:\(relay.port)")),
                 deviceId: "host-device",
                 deviceName: "Test Host",
                 username: "tester",
@@ -93,7 +102,9 @@
         ) async -> Bool {
             let deadline = ContinuousClock.now + timeout
             while ContinuousClock.now < deadline {
-                if await condition() { return true }
+                if await condition() {
+                    return true
+                }
                 try? await Task.sleep(for: .milliseconds(25))
             }
             return await condition()
@@ -153,7 +164,7 @@
         case noPort
     }
 
-    private final class HostUpgradeCounter: @unchecked Sendable {
+    final private class HostUpgradeCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
 

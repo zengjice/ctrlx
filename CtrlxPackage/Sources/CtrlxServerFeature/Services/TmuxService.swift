@@ -4,6 +4,7 @@ import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 import Logging
+import os.lock
 
 /// Errors that can occur when interacting with tmux
 enum TmuxError: Error, LocalizedError {
@@ -116,7 +117,12 @@ enum PaneSurfaceRetry {
 @Observable
 @MainActor
 final public class TmuxService {
-    @ObservationIgnored var workflowInputGate: AgentWorkflowInputGate?
+    @ObservationIgnored private nonisolated let gateStorage = OSAllocatedUnfairLock<AgentWorkflowInputGate?>(initialState: nil)
+    nonisolated var workflowInputGate: AgentWorkflowInputGate? {
+        get { gateStorage.withLock { $0 } }
+        set { gateStorage.withLock { $0 = newValue } }
+    }
+
     /// Base environment variables set on all sessions/windows/panes created by the app.
     /// Includes Claude Code rendering/accessibility config, color + locale fidelity
     /// hints for the mirror, and oh-my-zsh update suppression.
@@ -394,7 +400,7 @@ final public class TmuxService {
     func restartAgent(_ proof: AgentSessionIdentity, command: AgentRestartLaunch, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
         let launch = try await prepareAgentRestart(command, source: proof.source)
-        try await gate.human(paneID: proof.source.paneID) {
+        try await gate.human(paneID: proof.source.paneID) { @MainActor in
             try await self.performAgentRestart(proof, process: launch.process, environment: launch.environment, payload: launch.payload, validate: validate)
         }
     }
@@ -471,7 +477,7 @@ final public class TmuxService {
         guard let identity = pane.workspaceIdentity, let gate = workflowInputGate else {
             throw AgentRoleRecovery.NotLaunched(reason: "The terminal identity or input queue is unavailable.")
         }
-        try await gate.human(paneID: pane.paneId) {
+        try await gate.human(paneID: pane.paneId) { @MainActor in
             let arguments: [String]
             do {
                 @Dependency(RoomDirectoryClient.self) var directories
@@ -574,11 +580,20 @@ final public class TmuxService {
         }
     }
 
-    @ObservationIgnored
-    @Dependency(ProcessRunner.self) private var processRunner
+    @ObservationIgnored private nonisolated let processDependencies = TmuxProcessDependencies()
+    private nonisolated var processRunner: ProcessRunner {
+        processDependencies.runner
+    }
+
     private let logger = Logger(label: "com.jicezeng.ctrlx.tmuxservice")
-    private var tmuxPath: String
-    private var socketPath: String?
+    @ObservationIgnored private nonisolated let commandConfiguration = OSAllocatedUnfairLock(initialState: (path: "/opt/homebrew/bin/tmux", socket: String?.none))
+    private nonisolated var tmuxPath: String {
+        commandConfiguration.withLock { $0.path }
+    }
+
+    private nonisolated var socketPath: String? {
+        commandConfiguration.withLock { $0.socket }
+    }
 
     /// Current list of available panes (updated by refreshPanes)
     public private(set) var panes: [PaneInfo] = [] {
@@ -701,8 +716,7 @@ final public class TmuxService {
     private var themeProvider: @MainActor () -> TerminalTheme = { .defaultDark }
 
     public init(tmuxPath: String = "/opt/homebrew/bin/tmux", socketPath: String? = nil) {
-        self.tmuxPath = tmuxPath
-        self.socketPath = socketPath
+        commandConfiguration.withLock { $0 = (tmuxPath, socketPath) }
     }
 
     /// Wire up the source of truth for the mirror theme. The closure is
@@ -715,8 +729,7 @@ final public class TmuxService {
 
     /// Updates the tmux configuration
     public func configure(tmuxPath: String, socketPath: String?) {
-        self.tmuxPath = tmuxPath
-        self.socketPath = socketPath?.isEmpty == true ? nil : socketPath
+        commandConfiguration.withLock { $0 = (tmuxPath, socketPath?.isEmpty == true ? nil : socketPath) }
         hasCompletedInitialRefresh = false
         hasAuthoritativePaneSnapshot = false
         cachedAgentProcessSnapshot = nil
@@ -1366,7 +1379,7 @@ final public class TmuxService {
     }
 
     /// Resolves stable pane IDs without treating them as control-connection keys.
-    func getPaneSessionName(_ paneId: String) async throws -> String {
+    nonisolated func getPaneSessionName(_ paneId: String) async throws -> String {
         let result = try await runTmuxCommand([
             "display-message", "-t", paneId, "-p", "#{session_name}",
         ])
@@ -1378,7 +1391,7 @@ final public class TmuxService {
     }
 
     /// Gets the dimensions of a pane
-    public func getPaneDimensions(_ target: String) async throws -> (width: Int, height: Int) {
+    public nonisolated func getPaneDimensions(_ target: String) async throws -> (width: Int, height: Int) {
         let result = try await runTmuxCommand([
             "display-message",
             "-t", target,
@@ -1410,7 +1423,7 @@ final public class TmuxService {
     }
 
     /// Queries the mouse tracking mode of a tmux pane.
-    public func getPaneMouseMode(_ target: String) async throws -> PaneMouseMode {
+    public nonisolated func getPaneMouseMode(_ target: String) async throws -> PaneMouseMode {
         let result = try await runTmuxCommand([
             "display-message",
             "-t", target,
@@ -1458,7 +1471,7 @@ final public class TmuxService {
         return result.stdout
     }
 
-    private static let streamingScreenStateFormat = "#{cursor_x},#{cursor_y},#{cursor_flag},#{alternate_on},#{alternate_saved_x},#{alternate_saved_y}"
+    private nonisolated static let streamingScreenStateFormat = "#{cursor_x},#{cursor_y},#{cursor_flag},#{alternate_on},#{alternate_saved_x},#{alternate_saved_y}"
 
     /// Captures pane content with scrollback via subprocess.
     /// Kept for standalone capture tests and fallback scenarios. Streaming must
@@ -1515,7 +1528,7 @@ final public class TmuxService {
         )
     }
 
-    func paneStreamTarget(_ paneID: String) async throws -> (sessionName: String, serverID: String, persistentPaneID: UUID?) {
+    nonisolated func paneStreamTarget(_ paneID: String) async throws -> (sessionName: String, serverID: String, persistentPaneID: UUID?) {
         let format = "#{session_name}\u{1F}#{pid}:#{start_time}\u{1F}#{\(WorkspaceTmuxRecovery.paneKey)}"
         let result = try await runTmuxCommand(["display-message", "-p", "-t", paneID, format])
         let fields = result.stdoutString.trimmingCharacters(in: .newlines).components(separatedBy: "\u{1F}")
@@ -1539,7 +1552,7 @@ final public class TmuxService {
     ///   - sessionName: The session name for the control client
     ///   - scrollbackLineLimit: Maximum retained history lines to capture
     /// - Returns: Terminal data for scrollback + visible area
-    public func capturePaneViaControlMode(
+    public nonisolated func capturePaneViaControlMode(
         paneId: String,
         width: Int,
         height: Int,
@@ -1548,7 +1561,7 @@ final public class TmuxService {
         scrollbackLineLimit: Int = TerminalScrollbackPolicy.defaultLineLimit,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         expectedServerID: String? = nil,
-        onSnapshotBoundary: (@MainActor @Sendable () -> Void)? = nil
+        onSnapshotBoundary: (@TerminalIOActor @Sendable () -> Void)? = nil
     ) async throws -> Data {
         // Address the pane by its stable tmux pane ID rather than a
         // session:window.pane target string. With `renumber-windows on`,
@@ -1614,7 +1627,7 @@ final public class TmuxService {
     /// capture paths. Scrollback lines have escape codes filtered to SGR only,
     /// while the visible area uses filtered ANSI codes with cursor positioning.
     /// Internal for testing.
-    func processCapturePaneForStreaming(
+    nonisolated func processCapturePaneForStreaming(
         scrollbackOutput: String?,
         visibleOutput: String,
         cursorOutput: String,
@@ -1651,7 +1664,7 @@ final public class TmuxService {
         return output
     }
 
-    private func renderCapturedScreen(
+    private nonisolated func renderCapturedScreen(
         scrollbackOutput: String?, visibleOutput: String, cursorOutput: String,
         width: Int, height: Int
     ) -> Data {
@@ -1899,7 +1912,7 @@ final public class TmuxService {
     /// cell (`> 0`) from a genuinely blank one: only the former gets the
     /// carried SGR state restored, so a multi-row background band's
     /// continuation rows keep their bg while truly default rows stay default.
-    func countVisibleColumns(_ filtered: String) -> Int {
+    nonisolated func countVisibleColumns(_ filtered: String) -> Int {
         var count = 0
         var i = filtered.startIndex
         while i < filtered.endIndex {
@@ -1964,7 +1977,7 @@ final public class TmuxService {
     /// plain ASCII (e.g. 'q' instead of '─').
     ///
     /// Internal for testing
-    func filterToColorCodesOnly(_ input: String) -> String {
+    nonisolated func filterToColorCodesOnly(_ input: String) -> String {
         var result = ""
         var i = input.startIndex
         // Resets per call — callers must invoke per-line (as processCapturePaneForStreaming does)
@@ -2066,7 +2079,7 @@ final public class TmuxService {
     /// Maps ASCII characters to their UTF-8 box-drawing equivalents when the terminal
     /// is in the DEC Special Graphics charset (activated via SO after `ESC ) 0`).
     /// Reference: VT100 User Guide, Table 5-13
-    private static func translateDECGraphics(_ char: Character) -> Character {
+    private nonisolated static func translateDECGraphics(_ char: Character) -> Character {
         switch char {
         case "`": return "\u{25c6}" // ◆
         case "a": return "\u{2592}" // ▒
@@ -2127,7 +2140,7 @@ final public class TmuxService {
     /// so the joined prefix re-emitted per row stays small in practice.
     ///
     /// Internal for testing
-    func accumulateSGRState(_ activeSGRs: inout [String], from filtered: String) {
+    nonisolated func accumulateSGRState(_ activeSGRs: inout [String], from filtered: String) {
         var i = filtered.startIndex
         while i < filtered.endIndex {
             if
@@ -2181,7 +2194,7 @@ final public class TmuxService {
     /// `\e[K` BCE clears the tail with the right (default) background.
     ///
     /// Internal for testing
-    func trimTrailingDefaultBackgroundSpaces(_ filtered: String, carriedSGRs: [String]) -> String {
+    nonisolated func trimTrailingDefaultBackgroundSpaces(_ filtered: String, carriedSGRs: [String]) -> String {
         // Background carried into this row from earlier rows. Replayed in order
         // so a later partial reset wins, matching tmux's cross-line SGR state.
         // (An order-insensitive `contains` would be wrong: a trailing `\e[49m`
@@ -2260,7 +2273,7 @@ final public class TmuxService {
     /// (keep) from default-bg padding (drop) in scrollback (#580).
     ///
     /// Internal for testing
-    func sgrBackgroundChange(_ sgr: String) -> Bool? {
+    nonisolated func sgrBackgroundChange(_ sgr: String) -> Bool? {
         guard sgr.hasPrefix("\u{1b}["), sgr.hasSuffix("m") else { return nil }
         let body = sgr.dropFirst(2).dropLast()
         // `\e[m` (empty params) is an implicit full reset.
@@ -2315,7 +2328,7 @@ final public class TmuxService {
     ///   may cause the cursor column check to be off, since tmux reports `cursor_x` in column units.
     ///
     /// Internal for testing
-    func extractActiveSGR(from lines: [String], cursorX: Int, cursorY: Int) -> String {
+    nonisolated func extractActiveSGR(from lines: [String], cursorX: Int, cursorY: Int) -> String {
         var activeSGRs: [String] = []
 
         for lineIndex in 0...min(cursorY, lines.count - 1) {
@@ -2569,7 +2582,7 @@ final public class TmuxService {
     }
 
     /// Forces a pane to redraw by sending Ctrl+L
-    public func forceRedraw(_ target: String) async throws {
+    public nonisolated func forceRedraw(_ target: String) async throws {
         _ = try await runTmuxCommand([
             "send-keys",
             "-t", target,
@@ -2581,7 +2594,7 @@ final public class TmuxService {
     ///
     /// Used for escape sequences (e.g., mouse events) that can't be represented
     /// as TmuxKey values and must be forwarded to the terminal application as-is.
-    public func sendRawBytes(_ target: String, data: Data, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+    public nonisolated func sendRawBytes(_ target: String, data: Data, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         var args = ["send-keys", "-t", target, "-H"]
         args.append(contentsOf: data.map { String(format: "%02x", $0) })
         if let expectedWorkspacePane {
@@ -2598,7 +2611,7 @@ final public class TmuxService {
     ///   - target: The pane target
     ///   - keys: The keys to send (can be literal text or tmux key names like "Enter", "C-c")
     ///   - literal: If true, sends keys literally without interpreting special names
-    public func sendKeys(_ target: String, keys: String, literal: Bool = false, expectedWorkspacePane: WorkspacePaneIdentity? = nil, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
+    public nonisolated func sendKeys(_ target: String, keys: String, literal: Bool = false, expectedWorkspacePane: WorkspacePaneIdentity? = nil, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
         var args = ["send-keys", "-t", target]
         if literal {
             args.append("-l") // Disable key name lookup
@@ -2626,7 +2639,7 @@ final public class TmuxService {
     /// - Parameters:
     ///   - target: The pane target
     ///   - keys: Array of tmux key names (e.g., ["Enter", "Up", "C-c"])
-    public func sendBatchKeys(_ target: String, keys: [String], expectedWorkspacePane: WorkspacePaneIdentity? = nil, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
+    public nonisolated func sendBatchKeys(_ target: String, keys: [String], expectedWorkspacePane: WorkspacePaneIdentity? = nil, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
         guard !keys.isEmpty else { return }
         var args = ["send-keys", "-t", target]
         if let expectedWorkspacePane {
@@ -2646,7 +2659,7 @@ final public class TmuxService {
     /// concatenated into a single `send-keys -l`, runs of named keys go through
     /// `sendBatchKeys`, and a `.delay` flushes the current batch then sleeps.
     /// Shared by the keystroke-command path and the plugin `sendKeys` sink.
-    public func sendKeystrokes(_ target: String, keys: [TmuxKey], expectedWorkspacePane: WorkspacePaneIdentity? = nil, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
+    public nonisolated func sendKeystrokes(_ target: String, keys: [TmuxKey], expectedWorkspacePane: WorkspacePaneIdentity? = nil, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
         var batch: [TmuxKey] = []
         var batchIsLiteral = false
 
@@ -2669,7 +2682,7 @@ final public class TmuxService {
         try await flushKeystrokeBatch(target, keys: &batch, literal: batchIsLiteral, expectedWorkspacePane: expectedWorkspacePane, launch: launch)
     }
 
-    private func flushKeystrokeBatch(_ target: String, keys: inout [TmuxKey], literal: Bool, expectedWorkspacePane: WorkspacePaneIdentity?, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
+    private nonisolated func flushKeystrokeBatch(_ target: String, keys: inout [TmuxKey], literal: Bool, expectedWorkspacePane: WorkspacePaneIdentity?, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws {
         guard !keys.isEmpty else { return }
         if literal {
             try await sendKeys(target, keys: keys.map(\.tmuxKeyName).joined(), literal: true, expectedWorkspacePane: expectedWorkspacePane, launch: launch)
@@ -2682,7 +2695,7 @@ final public class TmuxService {
     /// Tmux strips a trailing ";" from the last argv entry, treating it
     /// as a command separator. Escaping it as "\;" prevents this.
     /// This affects standalone ";" and any string ending in ";" (e.g. ";;;;;").
-    private func escapeTmuxSemicolon(_ key: String) -> String {
+    private nonisolated func escapeTmuxSemicolon(_ key: String) -> String {
         key.hasSuffix(";") ? String(key.dropLast()) + "\\;" : key
     }
 
@@ -2694,7 +2707,7 @@ final public class TmuxService {
     /// `bufferName` is unique per-call so concurrent pastes don't trample tmux's
     /// global anonymous buffer. `paste-buffer -d` deletes the named buffer
     /// after pasting so it doesn't accumulate across drops.
-    public func loadAndPasteBuffer(
+    public nonisolated func loadAndPasteBuffer(
         target: String,
         content: String,
         bufferName: String,
@@ -2765,6 +2778,11 @@ final public class TmuxService {
 
     /// Local and Viewer Fit keep the current split tree and relative sizes.
     public func fitWindow(_ target: String, width: Int, height: Int, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+        _ = try await commitWindowFit(target, width: width, height: height, expectedWorkspacePane: expectedWorkspacePane)
+        await refreshPanes()
+    }
+
+    nonisolated func commitWindowFit(_ target: String, width: Int, height: Int, expectedWorkspacePane: WorkspacePaneIdentity?) async throws -> [FittedTerminalPane] {
         let snapshot = try await runWorkspaceCommand([[
             "display-message", "-p", "-t", target, "#{window_id}\t#{window_layout}",
         ]], target: target, identity: expectedWorkspacePane, scope: .window)
@@ -2774,13 +2792,19 @@ final public class TmuxService {
             let fitted = TmuxWindowFitLayout.layoutString(layout, width: width, height: height) else {
             throw TmuxError.commandFailed(message: "Terminal size cannot fit the current pane layout")
         }
-        guard layout.width != width || layout.height != height else { return }
-        // One tmux command queue: no intermediate layout is published by us.
-        _ = try await runWorkspaceCommand([
-            ["resize-window", "-t", fields[0], "-x", String(width), "-y", String(height)],
-            ["select-layout", "-t", fields[0], fitted],
-        ], target: fields[0], identity: expectedWorkspacePane, scope: .window)
-        await refreshPanes()
+        var commands: [[String]] = []
+        if layout.width != width || layout.height != height {
+            commands += [
+                ["resize-window", "-t", fields[0], "-x", String(width), "-y", String(height)],
+                ["select-layout", "-t", fields[0], fitted],
+            ]
+        }
+        // Read every split's committed geometry in the same guarded tmux queue.
+        commands.append(["list-panes", "-t", fields[0], "-F", "#{pid}:#{start_time}\t#{pane_id}\t#{pane_width}\t#{pane_height}"])
+        let result = try await runWorkspaceCommand(commands, target: fields[0], identity: expectedWorkspacePane, scope: .window)
+        let panes = try result.stdoutString.split(separator: "\n").map { try FittedTerminalPane(line: String($0)) }
+        guard !panes.isEmpty else { throw TmuxError.commandFailed(message: "Terminal resized but its dimensions could not be verified. Check the tab before retrying.") }
+        return panes
     }
 
     /// Splits a tmux pane in the given direction
@@ -4108,25 +4132,27 @@ final public class TmuxService {
         "=\(sessionName):\(windowIndex)"
     }
 
-    func runTmuxCommand(
+    nonisolated func runTmuxCommand(
         _ arguments: [String],
         launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
     ) async throws -> ProcessResult {
+        try Task.checkCancellation()
+        let configuration = commandConfiguration.withLock { $0 }
         var args = arguments
 
-        // Add socket path if configured
-        if let socket = socketPath {
+        // Use one configuration snapshot across a concurrent settings update.
+        if let socket = configuration.socket {
             args = ["-S", socket] + args
         }
 
         if let launch {
             return try await processRunner.runWithLaunch(
-                executable: tmuxPath, arguments: args, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, launch: launch
+                executable: configuration.path, arguments: args, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, launch: launch
             )
         }
 
         return try await processRunner.run(
-            executable: tmuxPath,
+            executable: configuration.path,
             arguments: args,
             // The Mac app process can inherit `TMUX` / `TMUX_PANE` from the
             // launching shell when started by hand from a tmux pane. tmux uses
@@ -4167,4 +4193,30 @@ final public class TmuxService {
             "set-option", "-pu", "-t", paneID, RoomLaunchPreparation.launchPayloadOption,
         ])
     }
+}
+
+/// Authoritative geometry committed by one guarded Fit operation.
+public struct FittedTerminalPane: Sendable {
+    let serverID: String
+    let paneID: String
+    let width: Int
+    let height: Int
+
+    init(line: String) throws {
+        let fields = line.components(separatedBy: "\t")
+        guard
+            fields.count == 4, fields[1].hasPrefix("%"),
+            let width = Int(fields[2]), width > 0, let height = Int(fields[3]), height > 0 else {
+            throw TmuxError.commandFailed(message: "Terminal resized but its dimensions could not be verified. Check the tab before retrying.")
+        }
+        self.serverID = fields[0]
+        self.paneID = fields[1]
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Preserve Dependencies' creation scope and per-operation overrides off MainActor.
+private struct TmuxProcessDependencies: Sendable {
+    @Dependency(ProcessRunner.self) var runner
 }

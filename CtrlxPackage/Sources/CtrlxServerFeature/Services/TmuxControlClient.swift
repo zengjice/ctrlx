@@ -158,12 +158,12 @@ actor TmuxControlClient {
     private var cachedDimensions: [String: (width: Int, height: Int)] = [:]
 
     // Callbacks for notifications
-    private var _onDimensionChange: (@Sendable (String, Int, Int) -> Void)?
+    private var _onDimensionChange: (@TerminalIOActor @Sendable (String, Int, Int) -> Void)?
     private var _onPaneExited: (@Sendable (String) -> Void)?
     private var _onLayoutChange: (@Sendable () -> Void)?
     private var _onSessionChanged: (@Sendable (String, String) -> Void)?
     private var _onExit: (@Sendable (String?) -> Void)?
-    private var _onOutput: (@MainActor @Sendable (String, Data, Bool) -> Void)?
+    private var _onOutput: (@TerminalIOActor @Sendable (String, Data, Bool) -> Void)?
     private var outputEnabledPaneIds: Set<String> = []
     private var outputFramers: [String: TerminalOutputTokenFramer] = [:]
     private var outputSanitizers: [String: TerminalOutputSanitizer] = [:]
@@ -179,7 +179,7 @@ actor TmuxControlClient {
         let responseCount: Int
         var responses: [CommandResponse] = []
         var continuation: CheckedContinuation<[CommandResponse], any Error>?
-        let onResponse: (@MainActor @Sendable (CommandResponse) -> Void)?
+        let onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)?
     }
 
     private var pendingCommandQueue: [PendingCommand] = []
@@ -215,7 +215,7 @@ actor TmuxControlClient {
 
     // MARK: - Callback Setters
 
-    func setOnDimensionChange(_ handler: @escaping @Sendable (String, Int, Int) -> Void) {
+    func setOnDimensionChange(_ handler: @escaping @TerminalIOActor @Sendable (String, Int, Int) -> Void) {
         _onDimensionChange = handler
     }
 
@@ -235,7 +235,7 @@ actor TmuxControlClient {
         _onExit = handler
     }
 
-    func setOnOutput(_ handler: @escaping @MainActor @Sendable (String, Data, Bool) -> Void) {
+    func setOnOutput(_ handler: @escaping @TerminalIOActor @Sendable (String, Data, Bool) -> Void) {
         _onOutput = handler
     }
 
@@ -448,7 +448,7 @@ actor TmuxControlClient {
         _ command: String,
         timeout: TimeInterval = 5,
         onWritten: (@Sendable () -> Void)? = nil,
-        onResponse: (@MainActor @Sendable (CommandResponse) -> Void)? = nil,
+        onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)? = nil,
         beforeWrite: (@Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
     ) async throws -> CommandResponse {
         let responses = try await sendCommandList(
@@ -464,7 +464,7 @@ actor TmuxControlClient {
         _ commands: [String],
         timeout: TimeInterval = 5,
         onWritten: (@Sendable () -> Void)? = nil,
-        onResponse: (@MainActor @Sendable (CommandResponse) -> Void)? = nil,
+        onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)? = nil,
         additionalResponseCount: Int = 0,
         beforeWrite: (@Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
     ) async throws -> [CommandResponse] {
@@ -587,7 +587,7 @@ actor TmuxControlClient {
         }
 
         if line.hasPrefix("%layout-change ") {
-            handleLayoutChange(line)
+            await handleLayoutChange(line)
         } else if line.hasPrefix("%begin ") {
             parseBeginBlock(line)
         } else if line.hasPrefix("%exit") {
@@ -627,9 +627,9 @@ actor TmuxControlClient {
         guard !Task.isCancelled, let onOutput = _onOutput else { return }
         let metrics = performanceMetrics
         let waiting = metrics.begin()
-        await MainActor.run {
+        await TerminalIOActor.run {
             guard !Task.isCancelled else { return }
-            metrics.record(.outputMainActorWait, since: waiting)
+            metrics.record(.outputRuntimeWait, since: waiting)
             let delivering = metrics.begin()
             defer { metrics.record(.outputCallback, since: delivering) }
             for output in batch {
@@ -640,7 +640,7 @@ actor TmuxControlClient {
 
     // MARK: - Layout Change Handling
 
-    private func handleLayoutChange(_ line: String) {
+    private func handleLayoutChange(_ line: String) async {
         logger.debug("Layout change detected")
 
         // Extract pane dimensions directly from the layout string in the event.
@@ -652,7 +652,7 @@ actor TmuxControlClient {
         if parts.count >= 3 {
             let layoutString = String(parts[2].split(separator: " ").first ?? parts[2])
             if let layout = TmuxLayoutParser.parse(layoutString) {
-                updateTrackedDimensionsFromLayout(layout)
+                await updateTrackedDimensionsFromLayout(layout)
             }
         }
 
@@ -668,7 +668,7 @@ actor TmuxControlClient {
 
     /// Walks the layout tree and fires dimension change callbacks for tracked panes
     /// whose dimensions differ from cached values.
-    private func updateTrackedDimensionsFromLayout(_ node: LayoutNode) {
+    private func updateTrackedDimensionsFromLayout(_ node: LayoutNode) async {
         switch node {
         case let .pane(id, width, height):
             let paneId = "%\(id)"
@@ -681,12 +681,12 @@ actor TmuxControlClient {
                     "width": "\(width)",
                     "height": "\(height)",
                 ])
-                _onDimensionChange?(paneId, width, height)
+                await _onDimensionChange?(paneId, width, height)
             }
         case let .horizontal(children, _, _),
              let .vertical(children, _, _):
             for child in children {
-                updateTrackedDimensionsFromLayout(child)
+                await updateTrackedDimensionsFromLayout(child)
             }
         }
     }
@@ -720,7 +720,7 @@ actor TmuxControlClient {
                         "width": "\(width)",
                         "height": "\(height)",
                     ])
-                    _onDimensionChange?(paneId, width, height)
+                    await _onDimensionChange?(paneId, width, height)
                 }
             }
 
@@ -815,8 +815,8 @@ actor TmuxControlClient {
                     if let onResponse = entry.onResponse {
                         let metrics = performanceMetrics
                         let waiting = metrics.begin()
-                        await MainActor.run {
-                            metrics.record(.responseMainActorWait, since: waiting)
+                        await TerminalIOActor.run {
+                            metrics.record(.responseRuntimeWait, since: waiting)
                             onResponse(response)
                         }
                     }
@@ -897,7 +897,7 @@ actor TmuxControlClient {
     /// Returns the resolved response (or throws on error/timeout). Tests only.
     func testEnqueueCommand(
         id: Int,
-        onResponse: (@MainActor @Sendable (CommandResponse) -> Void)? = nil
+        onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)? = nil
     ) async throws -> CommandResponse {
         let responses = try await testEnqueueCommandList(id: id, count: 1, onResponse: onResponse)
         return responses[0]
@@ -906,7 +906,7 @@ actor TmuxControlClient {
     func testEnqueueCommandList(
         id: Int,
         count: Int,
-        onResponse: (@MainActor @Sendable (CommandResponse) -> Void)? = nil
+        onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)? = nil
     ) async throws -> [CommandResponse] {
         try await withCheckedThrowingContinuation { continuation in
             pendingCommandQueue.append(PendingCommand(

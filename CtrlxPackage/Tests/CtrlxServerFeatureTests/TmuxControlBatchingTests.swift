@@ -5,7 +5,7 @@
     @testable import CtrlxServerFeature
 
     @Suite("Ordered tmux output batches", .timeLimit(.minutes(1)))
-    @MainActor
+    @TerminalIOActor
     struct TmuxControlBatchingTests {
         @Test("Bursts retain cross-pane order with one actor hop per bounded batch")
         func burst() async {
@@ -22,7 +22,7 @@
             let input = (0..<200).map { "%output %\(7 + $0 % 2) \($0)\n" }.joined()
             await client.testProcessIncomingData(Data(input.utf8))
             #expect(received.value == expected)
-            #expect(metrics.snapshot().timings[.outputMainActorWait]?.count == 4)
+            #expect(metrics.snapshot().timings[.outputRuntimeWait]?.count == 4)
             #expect(metrics.snapshot().timings[.outputCallback]?.count == 4)
         }
 
@@ -37,7 +37,7 @@
             let body = String(repeating: "x", count: 30_000)
             await client.testProcessIncomingData(Data(String(repeating: "%output %7 \(body)\n", count: 3).utf8))
             #expect(received.value == Data(String(repeating: body, count: 3).utf8))
-            #expect(metrics.snapshot().timings[.outputMainActorWait]?.count == 2)
+            #expect(metrics.snapshot().timings[.outputRuntimeWait]?.count == 2)
         }
 
         @Test("Snapshots, screen exits, layout and session changes remain ordered barriers")
@@ -108,7 +108,7 @@
             producer = Task { await client.testProcessIncomingData(Data(String(repeating: "%output %7 x\n", count: 200).utf8)) }
             await producer?.value
             #expect(count == 64)
-            #expect(metrics.snapshot().timings[.outputMainActorWait]?.count == 1)
+            #expect(metrics.snapshot().timings[.outputRuntimeWait]?.count == 1)
         }
     }
 

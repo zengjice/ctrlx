@@ -485,8 +485,10 @@
             self.paneStreamManager = PaneStreamManager(
                 tmuxService: tmuxService,
                 controlClientManager: controlClientManager,
-                scrollbackLineLimitProvider: { [settings] in settings.scrollbackLines }
+                scrollbackLineLimit: settings.scrollbackLines
             )
+
+            paneStreamManager.bindScrollbackPolicy(settings)
 
             // Create terminal stream service
             self.terminalStreamService = TerminalStreamService()
@@ -3611,7 +3613,7 @@
             }
 
             // Configure terminal stream service with connection manager
-            terminalStreamService.configureWithConnectionManager(
+            await terminalStreamService.configureWithConnectionManager(
                 connectionManager: connectionManager,
                 paneStreamManager: paneStreamManager
             )
@@ -3642,7 +3644,7 @@
 
             // Wire terminal notification display (fires for any monitored pane, regardless of streaming)
             let notificationService = terminalNotificationService
-            paneStreamManager.onNotification = { [weak self] paneId, notification in
+            await paneStreamManager.setOnNotification { [weak self] paneId, notification in
                 notificationService.showNotification(paneId, AgentNotificationPresentation(
                     title: notification.title ?? "Terminal",
                     body: notification.body,
@@ -3653,12 +3655,12 @@
 
             // Wire title changes from background notification readers to window manager
             let wm = windowManager
-            paneStreamManager.onTitleChange = { paneId, _, title in
+            await paneStreamManager.setOnTitleChange { paneId, _, title in
                 wm.updateTerminalTitle(paneId: paneId, title: title)
             }
 
             // Wire OSC 9;4 progress updates to the sidebar progress bar.
-            paneStreamManager.onProgress = { [weak self] paneId, state in
+            await paneStreamManager.setOnProgress { [weak self] paneId, state in
                 self?.applyProgressUpdate(paneId: paneId, state: state)
             }
 
@@ -3671,7 +3673,7 @@
             windowManager.updatePaneStates(from: initialPanes)
             await windowManager.refreshGitBranches()
             await paneStreamManager.startMonitoring(panes: initialPanes)
-            paneStreamManager.startPeriodicPaneRefresh(tmuxService: tmuxService)
+            await paneStreamManager.startPeriodicPaneRefresh(tmuxService: tmuxService)
 
             // Detect coding-agent instances already running in tmux panes, using
             // each enabled plugin's manifest `process_names` (spec §6). The same
@@ -3687,7 +3689,7 @@
             let tmuxForCleanup = tmuxService
             let terminalStreaming = terminalStreamService
             let paneStreaming = paneStreamManager
-            controlClientManager.setOnPanesChanged { [weak self] in
+            await controlClientManager.setOnPanesChanged { @MainActor [weak self] in
                 Task {
                     let panes = await tmuxForCleanup.refreshPanes()
                     self?.updateResourceRooms(panes)
@@ -3701,11 +3703,19 @@
             }
 
             // Create command executor
-            let executor = TmuxCommandExecutor(tmuxService: tmuxService) { [weak paneStreamManager] paneId, data, expectedWorkspacePane in
+            let executor = TmuxCommandExecutor(tmuxService: tmuxService, didFit: { [weak paneStreamManager] in await paneStreamManager?.applyFittedDimensions($0) }) { [weak paneStreamManager] paneId, data, expectedWorkspacePane in
                 guard let paneStreamManager else { return false }
                 return try await paneStreamManager.sendRawBytesIfConnected(paneId: paneId, data: data, expectedWorkspacePane: expectedWorkspacePane)
             }
             commandExecutor = executor
+            connectionManager.configureTerminalRuntime(terminalStreamService, executor: executor)
+            connectionManager.onTerminalLayoutChanged = { [weak self, weak connectionManager] in
+                guard let self else { return }
+                let panes = await self.tmuxService.refreshPanes()
+                self.windowManager.updatePaneStates(from: panes)
+                await self.paneStreamManager.updateMonitoring(panes: panes)
+                await connectionManager?.pushSessionStateToAll()
+            }
 
             // Set up command handler - called when any viewer sends a command
             let streamService = terminalStreamService
