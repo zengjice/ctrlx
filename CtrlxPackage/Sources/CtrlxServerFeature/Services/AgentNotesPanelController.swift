@@ -5,16 +5,20 @@ import SwiftUI
 @MainActor
 final class AgentNotesPanelController: NSObject, NSWindowDelegate {
     private(set) var window: NSPanel?
-    private var closeRequest: ((Bool) -> Bool)?
+    private var closeRequest: ((Bool) async -> Bool)?
+    private var presentationID = UUID()
 
-    func show(scope: AgentNoteScope, title: String, store: AgentNotesStore, newNote: Bool, shortcuts: MacKeyboardShortcuts? = nil, isAvailable: @escaping @MainActor () -> Bool) {
+    func show(access: RoomNotesAccess, title: String, newNote: Bool, shortcuts: MacKeyboardShortcuts? = nil) async {
+        let requestID = UUID()
+        presentationID = requestID
+        let parent = window?.parent ?? NSApp.keyWindow ?? NSApp.mainWindow
         if let old = window {
-            if closeRequest?(false) == false, window === old {
+            if await closeRequest?(false) == false, window === old {
                 return
             }
             close(old)
         }
-        guard let parent = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        guard presentationID == requestID, let parent else { return }
         let panel = NotesPanel(
             contentRect: .init(x: 0, y: 0, width: max(540, min(880, parent.frame.width - 32)), height: 480),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -29,8 +33,8 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
         panel.appearance = parent.effectiveAppearance
         panel.delegate = self
         panel.setAccessibilityIdentifier("agent-notes-panel")
-        panel.contentView = NSHostingView(rootView: AgentNotesView(
-            store: store, scope: scope, title: title, newNote: newNote, isAvailable: isAvailable,
+        panel.contentView = NSHostingView(rootView: RoomNotesView(
+            access: access, title: title, newNote: newNote,
             registerClose: { [weak self, weak panel] handler in
                 guard let self, self.window === panel else { return }
                 self.closeRequest = handler
@@ -48,8 +52,9 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
     }
 
     func dismiss() {
+        presentationID = UUID()
         if let closeRequest {
-            _ = closeRequest(false)
+            Task { _ = await closeRequest(false) }
         } else {
             close(window)
         }
@@ -57,7 +62,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
 
     func windowShouldClose(_: NSWindow) -> Bool {
         if let closeRequest {
-            _ = closeRequest(true)
+            Task { _ = await closeRequest(true) }
         } else {
             close(window)
         }

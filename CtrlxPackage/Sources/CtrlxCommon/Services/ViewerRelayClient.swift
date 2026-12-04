@@ -98,6 +98,11 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsFileBrowsing = false
     public private(set) var hostSupportsPaneFiles = false
     public private(set) var resourceRooms: [ResourceRoom] = []
+    public private(set) var roomNotesRevision: UUID?
+    public var hostSupportsRoomNotes: Bool {
+        roomNotesRevision != nil
+    }
+
     public private(set) var hostSupportsIndependentResources = false
     public private(set) var hostSupportsResourceAuthorization = false
     public private(set) var fileTabs: [HostFileTab] = []
@@ -414,6 +419,7 @@ final public class ViewerRelayClient {
             simulatorTabs = []
             fileTabs = []
             resourceRooms = []
+            roomNotesRevision = nil
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -628,6 +634,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
+        case .manageRoomNotes where !hostSupportsRoomNotes:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
         case .resourceTab where !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use independent resource tabs."))
         case let .forkAgentSession(spec) where spec.inheritsSourceConfiguration == true && !hostSupportsAgentForkInheritance:
@@ -952,6 +960,8 @@ final public class ViewerRelayClient {
     @discardableResult
     public func send(_ command: CommandType, paneId: String, inputBinding: ViewerWorkspaceInputBinding? = nil) async -> Bool {
         switch command {
+        case let .manageRoomNotes(spec):
+            return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .resourceTab(spec):
             guard hostSupportsIndependentResources else { return false }
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
@@ -1478,6 +1488,7 @@ final public class ViewerRelayClient {
             hostSupportsPaneFiles = sessionState.supportsPaneFiles == true
             fileTabs = sessionState.fileTabs ?? []
             resourceRooms = sessionState.independentResources?.rooms ?? []
+            roomNotesRevision = sessionState.roomNotesRevision
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2115,6 +2126,7 @@ final public class ViewerRelayClient {
     private func resetFileUploads(resetTransport: Bool = true) {
         if resetTransport {
             fileRequests.reset()
+            roomNotesRevision = nil
             sharedReads.reset()
             readCache.reset()
             peerTransport.reset()

@@ -13,6 +13,7 @@ struct WorkbenchTabToolbar: View {
     var canFit = true
     var sourceIsAgent = false
     var revealSource: (() -> Void)?
+    var showNotes: ((Bool) -> Void)?
     let select: (TabDragPayload) -> Void
     let fit: () -> Void
     let close: () -> Void
@@ -25,6 +26,10 @@ struct WorkbenchTabToolbar: View {
                 }
                 .help("Return to this tab's source terminal")
             }
+            RoomNotesButton { showNotes?($0) }
+                .disabled(showNotes == nil)
+                .help("Create a note or view this Room's notes")
+                .accessibilityIdentifier("agent-notes-open")
             Group {
                 if files.count > 1 {
                     Menu {

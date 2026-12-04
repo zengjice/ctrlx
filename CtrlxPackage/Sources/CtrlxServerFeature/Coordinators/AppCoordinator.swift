@@ -3522,6 +3522,10 @@
             )
             connectedViewerManager = connectionManager
 
+            agentNotes.onChange = { [weak self] in
+                Task { await self?.connectedViewerManager?.pushSessionStateToAll() }
+            }
+
             ctrlXAppUpdateService.onStateChange = { [weak self] in
                 guard let self, let connectionManager = self.connectedViewerManager else { return }
                 Task { await connectionManager.pushSessionStateToAll() }
@@ -3708,6 +3712,12 @@
             let tmux = tmuxService
             let editorManager = editorSessionManager
             connectionManager.onCommand = { [weak self, executor, streamService, tmux, winManager, editorManager, paneStreaming, weak connectionManager] viewerId, command in
+                if case let .manageRoomNotes(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        return try CommandResponseMessage(commandId: command.id, success: true, roomNotes: self.handleRoomNotes(spec, senderID: viewerId))
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
                 if case let .resourceTab(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
@@ -4330,7 +4340,8 @@
                     ctrlXAppUpdate: await self?.ctrlXAppUpdateService.state,
                     independentResources: await self?.independentResourceCatalog,
                     supportsResourceAuthorization: await self?.agentBrowser.supportsResourceGrants,
-                    sessionTabLayouts: await self?.sharedSessionTabLayouts
+                    sessionTabLayouts: await self?.sharedSessionTabLayouts,
+                    roomNotesRevision: await self?.agentNotes.revision
                 )
             }
 
@@ -4361,9 +4372,6 @@
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
                 self?.updateResourceRooms(panes)
-                if self?.tmuxService.hasAuthoritativePaneSnapshot == true, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
-                    self?.agentNotes.reconcile(hostID: nil, livePanes: Set(panes.compactMap { $0.workspaceIdentity?.paneID }))
-                }
             }) { [weak connectionManager] in
                 await connectionManager?.pushSessionStateToAll()
             }

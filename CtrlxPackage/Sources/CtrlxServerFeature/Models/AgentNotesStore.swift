@@ -4,52 +4,98 @@ import Dependencies
 import Foundation
 import Observation
 
-/// Local notes follow a persistent pane, including moves between workbench windows.
-struct AgentNoteScope: Codable, Hashable, Sendable {
+/// Local notes follow a persistent room across tabs, renames and workbench windows.
+struct RoomNoteScope: Codable, Hashable, Sendable {
     let hostID: String?
-    let paneID: UUID
+    let roomID: UUID
 }
 
-struct AgentNote: Codable, Equatable, Identifiable, Sendable {
-    let id: UUID
-    var text: String
-    let createdAt: Date
-    var updatedAt: Date
-
-    var preview: String {
-        String(text.prefix(600))
-    }
-}
+typealias AgentNote = RoomNote
 
 @MainActor @Observable
 final class AgentNotesStore {
-    private struct PaneCatalog {
+    private struct RoomCatalog {
         let revision = UUID()
-        let panes: Set<UUID>
+        let rooms: Set<UUID>
     }
 
     private struct Collection: Codable {
-        let scope: AgentNoteScope
+        let scope: RoomNoteScope
         var notes: [AgentNote]
+        var importedIDs: Set<UUID>?
+    }
+
+    private struct LegacyScope: Codable, Hashable {
+        let hostID: String?
+        let paneID: UUID
+    }
+
+    private struct LegacyCollection: Codable {
+        let scope: LegacyScope
+        var notes: [AgentNote]
+    }
+
+    private struct LegacyArchive: Decodable {
+        var collections: [LegacyCollection]
+    }
+
+    private struct ArchiveVersion: Decodable {
+        let version: Int
     }
 
     private struct Archive: Codable {
         let version: Int
         var collections: [Collection]
+        var pendingPaneCollections: [LegacyCollection]?
     }
 
+    private struct Snapshot {
+        let revision: UUID
+        let data: Data
+        var lastRead: Date
+    }
+
+    private struct ImportKey: Hashable {
+        let senderID: String
+        let transferID: UUID
+    }
+
+    private struct PendingImport {
+        let scope: RoomNoteScope
+        let total: Int
+        var data: Data
+        var lastWrite: Date
+    }
+
+    @ObservationIgnored private var snapshots: [RoomNoteScope: Snapshot] = [:]
+    @ObservationIgnored private var pendingImports: [ImportKey: PendingImport] = [:]
+
     static let storageKey = "agentNotes.v1"
+    private(set) var revision = UUID()
     private(set) var issue: String?
-    private var collections: [AgentNoteScope: [AgentNote]] = [:]
-    @ObservationIgnored private var paneCatalogs: [String?: PaneCatalog] = [:]
+    @ObservationIgnored var onChange: (() -> Void)?
+    @ObservationIgnored private var importedIDs: [RoomNoteScope: Set<UUID>] = [:]
+    private var collections: [RoomNoteScope: [AgentNote]] = [:]
+    @ObservationIgnored private var pendingPaneNotes: [LegacyScope: [AgentNote]] = [:]
+    @ObservationIgnored private var roomCatalogs: [String?: RoomCatalog] = [:]
     @ObservationIgnored @Dependency(PreferencesService.self) private var preferences
     @ObservationIgnored @Dependency(\.date.now) private var now
 
     init() {
         guard let data = preferences.data(Self.storageKey) else { return }
         do {
-            let archive = try JSONDecoder().decode(Archive.self, from: data)
-            guard archive.version == 1 else { throw NoteError("These notes were saved by a newer version of CtrlX.") }
+            let decoder = JSONDecoder()
+            let version = try decoder.decode(ArchiveVersion.self, from: data).version
+            let archive: Archive
+            switch version {
+            case 1:
+                let legacy = try decoder.decode(LegacyArchive.self, from: data)
+                archive = Archive(version: 2, collections: [], pendingPaneCollections: legacy.collections)
+            case 2:
+                archive = try decoder.decode(Archive.self, from: data)
+            default:
+                throw NoteError("These notes were saved by a newer version of CtrlX.")
+            }
             for collection in archive.collections {
                 guard
                     collections[collection.scope] == nil,
@@ -57,23 +103,33 @@ final class AgentNotesStore {
                     throw NoteError("The saved notes contain duplicate entries.")
                 }
                 collections[collection.scope] = collection.notes
+                importedIDs[collection.scope] = collection.importedIDs
+            }
+            for collection in archive.pendingPaneCollections ?? [] {
+                guard
+                    pendingPaneNotes[collection.scope] == nil,
+                    Set(collection.notes.map(\.id)).count == collection.notes.count else {
+                    throw NoteError("The saved notes contain duplicate entries.")
+                }
+                pendingPaneNotes[collection.scope] = collection.notes
             }
         } catch {
             self.collections = [:]
+            self.pendingPaneNotes = [:]
             self.issue = "Saved notes could not be read. The original data has been kept. \(error.localizedDescription)"
         }
     }
 
-    func notes(for scope: AgentNoteScope) -> [AgentNote] {
+    func notes(for scope: RoomNoteScope) -> [AgentNote] {
         collections[scope] ?? []
     }
 
-    /// A captured editor remains valid until a later confirmed catalog closes its pane.
-    func availability(for scope: AgentNoteScope) -> @MainActor () -> Bool {
-        let openedAt = paneCatalogs[scope.hostID]?.revision
+    /// A captured editor remains valid until a later confirmed catalog closes its room.
+    func availability(for scope: RoomNoteScope) -> @MainActor () -> Bool {
+        let openedAt = roomCatalogs[scope.hostID]?.revision
         return { [weak self] in
-            guard let catalog = self?.paneCatalogs[scope.hostID] else { return true }
-            return catalog.revision == openedAt || catalog.panes.contains(scope.paneID)
+            guard let catalog = self?.roomCatalogs[scope.hostID] else { return true }
+            return catalog.revision == openedAt || catalog.rooms.contains(scope.roomID)
         }
     }
 
@@ -81,11 +137,14 @@ final class AgentNotesStore {
         guard
             state.hasAuthoritativePaneSnapshot == true, state.workspaceIdentity != nil,
             state.paneStates.values.allSatisfy({ $0.workspaceIdentity != nil }) else { return }
-        reconcile(hostID: state.pairId, livePanes: Set(state.paneStates.values.compactMap { $0.workspaceIdentity?.paneID }))
+        reconcile(
+            hostID: state.pairId, livePanes: state.paneStates.values.compactMap(\.workspaceIdentity),
+            resourceRoomIDs: Set(state.independentResources?.rooms.map(\.id) ?? [])
+        )
     }
 
     @discardableResult
-    func save(_ text: String, id: UUID? = nil, for scope: AgentNoteScope) throws -> UUID? {
+    func save(_ text: String, id: UUID? = nil, for scope: RoomNoteScope) throws -> UUID? {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         var notes = notes(for: scope)
         let note: AgentNote
@@ -105,7 +164,7 @@ final class AgentNotesStore {
         return note.id
     }
 
-    func delete(_ id: UUID, for scope: AgentNoteScope) throws {
+    func delete(_ id: UUID, for scope: RoomNoteScope) throws {
         var updated = collections
         updated[scope]?.removeAll { $0.id == id }
         if updated[scope]?.isEmpty == true {
@@ -114,23 +173,193 @@ final class AgentNotesStore {
         try commit(updated)
     }
 
-    /// Only call with a complete, current pane catalog; disconnects are not closes.
-    func reconcile(hostID: String?, livePanes: Set<UUID>) {
-        paneCatalogs[hostID] = PaneCatalog(panes: livePanes)
-        let updated = collections.filter { $0.key.hostID != hostID || livePanes.contains($0.key.paneID) }
-        guard updated.count != collections.count else { return }
-        do { try commit(updated) }
+    /// Only call with a complete, current room catalog; disconnects are not closes.
+    func reconcile(hostID: String?, livePanes: [WorkspacePaneIdentity], resourceRoomIDs: Set<UUID> = []) {
+        let rooms = Set(livePanes.map(\.sessionID)).union(resourceRoomIDs)
+        pruneTransfers()
+        snapshots = snapshots.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
+        pendingImports = pendingImports.filter { $0.value.scope.hostID != hostID || rooms.contains($0.value.scope.roomID) }
+        roomCatalogs[hostID] = RoomCatalog(rooms: rooms)
+        var updated = collections.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
+        var pending = pendingPaneNotes
+        let paneRooms = Dictionary(grouping: livePanes, by: \.paneID).compactMapValues { identities -> UUID? in
+            let rooms = Set(identities.map(\.sessionID))
+            return rooms.count == 1 ? rooms.first : nil
+        }
+        for (scope, notes) in pendingPaneNotes where scope.hostID == hostID {
+            guard let roomID = paneRooms[scope.paneID] else { continue }
+            let destination = RoomNoteScope(hostID: hostID, roomID: roomID)
+            updated[destination, default: []].append(contentsOf: notes)
+            updated[destination]?.sort {
+                if $0.updatedAt != $1.updatedAt {
+                    return $0.updatedAt > $1.updatedAt
+                }
+                return $0.id.uuidString < $1.id.uuidString
+            }
+            pending.removeValue(forKey: scope)
+        }
+        let imports = importedIDs.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
+        guard updated != collections || pending != pendingPaneNotes || imports != importedIDs else { return }
+        do { try commit(updated, pending: pending, imports: imports) }
         catch { issue = error.localizedDescription }
     }
 
-    private func commit(_ updated: [AgentNoteScope: [AgentNote]]) throws {
+    func access(for scope: RoomNoteScope) -> RoomNotesAccess {
+        let available = availability(for: scope)
+        return .init(revision: { self.revision }, isAvailable: available) { operation in
+            guard available() else { throw NoteError("This Room was closed.") }
+            return try self.apply(operation, for: scope)
+        }
+    }
+
+    /// Validate the wire request before changing storage. Writes return a small
+    /// acknowledgement; collection bodies travel only through snapshot chunks.
+    func handle(_ request: ManageRoomNotes, senderID: String) throws -> RoomNotesReply {
+        try RoomNotesWire.validate(request)
         if let issue {
             throw NoteError(issue)
         }
-        let entries = updated.map { Collection(scope: $0.key, notes: $0.value) }
-        let data = try JSONEncoder().encode(Archive(version: 1, collections: entries))
-        preferences.setData(entries.isEmpty ? nil : data, Self.storageKey)
+        pruneTransfers()
+        let scope = RoomNoteScope(hostID: nil, roomID: request.roomID)
+        switch request.operation {
+        case .list:
+            return try snapshot(for: scope, offset: 0, expectedRevision: nil)
+        case let .read(offset, revision):
+            return try snapshot(for: scope, offset: offset, expectedRevision: revision)
+        case let .importChunk(transferID, offset, total, data):
+            guard
+                total > 0, offset >= 0, offset < total,
+                !data.isEmpty, data.count <= RoomNotesWire.chunkBytes,
+                data.count <= total - offset else { throw NoteError("Invalid notes transfer chunk.") }
+            let key = ImportKey(senderID: senderID, transferID: transferID)
+            if offset == 0 {
+                guard pendingImports[key] != nil || pendingImports.keys.filter({ $0.senderID == senderID }).count < 8 else {
+                    throw NoteError("Too many notes transfers. Please retry shortly.")
+                }
+                pendingImports[key] = .init(scope: scope, total: total, data: Data(), lastWrite: now)
+            }
+            guard
+                var transfer = pendingImports.removeValue(forKey: key), transfer.scope == scope,
+                transfer.total == total, transfer.data.count == offset else {
+                throw NoteError("The notes transfer expired or changed. Retry to keep transferring your local notes.")
+            }
+            transfer.data.append(data)
+            transfer.lastWrite = now
+            if transfer.data.count == total {
+                pendingImports.removeValue(forKey: key)
+                _ = try apply(.importLegacy(RoomNotesWire.decode(transfer.data)), for: scope)
+            } else {
+                pendingImports[key] = transfer
+            }
+            return .acknowledged
+        case .save,
+             .delete,
+             .importLegacy:
+            _ = try apply(request.operation, for: scope)
+            return .acknowledged
+        }
+    }
+
+    private func snapshot(for scope: RoomNoteScope, offset: Int, expectedRevision: UUID?) throws -> RoomNotesReply {
+        guard expectedRevision == nil || expectedRevision == revision else {
+            throw NoteError("Notes changed during loading. Refresh Notes to load the current list.")
+        }
+        var snapshot = try snapshots[scope] ?? Snapshot(revision: revision, data: RoomNotesWire.encode(notes(for: scope)), lastRead: now)
+        guard snapshot.revision == revision, offset >= 0, offset < snapshot.data.count else {
+            throw NoteError("Invalid notes page. Refresh Notes to load the current list.")
+        }
+        let end = min(snapshot.data.count, offset + RoomNotesWire.chunkBytes)
+        let reply = RoomNotesChunk(revision: revision, offset: offset, total: snapshot.data.count, data: snapshot.data.subdata(in: offset..<end))
+        if end == snapshot.data.count {
+            snapshots.removeValue(forKey: scope)
+        } else {
+            snapshot.lastRead = now
+            snapshots[scope] = snapshot
+        }
+        return .chunk(reply)
+    }
+
+    private func pruneTransfers() {
+        snapshots = snapshots.filter { now.timeIntervalSince($0.value.lastRead) < 60 }
+        pendingImports = pendingImports.filter { now.timeIntervalSince($0.value.lastWrite) < 60 }
+    }
+
+    func apply(_ operation: ManageRoomNotes.Operation, for scope: RoomNoteScope) throws -> [RoomNote] {
+        if let issue {
+            throw NoteError(issue)
+        }
+        switch operation {
+        case .list: break
+        case .read,
+             .importChunk: throw NoteError("Use the Host notes transfer API to transfer chunks.")
+        case let .save(id, text, expectedText):
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NoteError("A note cannot be empty.") }
+            var notes = notes(for: scope)
+            if let index = notes.firstIndex(where: { $0.id == id }) {
+                if notes[index].text == text {
+                    return notes
+                }
+                guard notes[index].text == expectedText else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
+                var note = notes.remove(at: index)
+                note.text = text
+                note.updatedAt = now
+                notes.insert(note, at: 0)
+            } else {
+                guard expectedText == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
+                notes.insert(.init(id: id, text: text, createdAt: now, updatedAt: now), at: 0)
+            }
+            var updated = collections
+            updated[scope] = notes
+            try commit(updated)
+        case let .delete(id): try delete(id, for: scope)
+        case let .importLegacy(legacy):
+            var notes = notes(for: scope)
+            var imported = importedIDs
+            for note in legacy where imported[scope]?.contains(note.id) != true {
+                if !notes.contains(where: { $0.id == note.id }) {
+                    notes.append(note)
+                }
+                imported[scope, default: []].insert(note.id)
+            }
+            notes.sort { $0.updatedAt == $1.updatedAt ? $0.id.uuidString < $1.id.uuidString : $0.updatedAt > $1.updatedAt }
+            var updated = collections
+            updated[scope] = notes
+            try commit(updated, imports: imported)
+        }
+        return notes(for: scope)
+    }
+
+    /// Remove only the exact local copies confirmed by the Host.
+    func removeImported(_ notes: [RoomNote], for scope: RoomNoteScope) throws {
+        var updated = collections
+        updated[scope]?.removeAll { notes.contains($0) }
+        if updated[scope]?.isEmpty == true {
+            updated.removeValue(forKey: scope)
+        }
+        try commit(updated)
+    }
+
+    private func commit(_ updated: [RoomNoteScope: [AgentNote]], pending: [LegacyScope: [AgentNote]]? = nil, imports: [RoomNoteScope: Set<UUID>]? = nil) throws {
+        if let issue {
+            throw NoteError(issue)
+        }
+        guard updated.values.allSatisfy({ Set($0.map(\.id)).count == $0.count }) else {
+            throw NoteError("The saved notes contain duplicate entries.")
+        }
+        let pending = pending ?? pendingPaneNotes
+        let imports = imports ?? importedIDs
+        guard updated != collections || pending != pendingPaneNotes || imports != importedIDs else { return }
+        let scopes = Set(updated.keys).union(imports.keys)
+        let entries = scopes.map { Collection(scope: $0, notes: updated[$0] ?? [], importedIDs: imports[$0]) }
+        let legacy = pending.map { LegacyCollection(scope: $0.key, notes: $0.value) }
+        let data = try JSONEncoder().encode(Archive(version: 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
+        preferences.setData(entries.isEmpty && legacy.isEmpty ? nil : data, Self.storageKey)
         collections = updated
+        pendingPaneNotes = pending
+        importedIDs = imports
+        revision = UUID()
+        snapshots.removeAll()
+        onChange?()
     }
 
     struct NoteError: Error, LocalizedError {
@@ -142,21 +371,5 @@ final class AgentNotesStore {
         var errorDescription: String? {
             message
         }
-    }
-}
-
-/// A shallow fan leaves the leading edge of every card clickable.
-struct AgentNoteFanPosition: Equatable {
-    let x: Double
-    let y: Double
-    let angle: Double
-
-    init(index: Int, count: Int, width: Double) {
-        let center = Double(max(count - 1, 0)) / 2
-        let normalized = center == 0 ? 0 : (Double(index) - center) / center
-        let spacing = count <= 1 ? 0 : min(136, max(0, width - 256) / Double(count - 1))
-        self.x = (Double(index) - center) * spacing
-        self.y = normalized * normalized * 32
-        self.angle = normalized * 12
     }
 }

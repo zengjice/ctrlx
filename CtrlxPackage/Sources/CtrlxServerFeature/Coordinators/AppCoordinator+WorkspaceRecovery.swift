@@ -89,6 +89,7 @@ extension AppCoordinator {
         windowManager.defersWorkspaceLayoutInitialization = false
         windowManager.initializeSharedTerminalLayoutsIfNeeded()
         workspaceRecoveryReady = true
+        refreshResourceRooms()
     }
 
     private func captureWorkspace(_ source: WorkspaceRecoverySnapshot) async throws -> WorkspaceRecoverySnapshot {

@@ -1244,6 +1244,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     case browseBrowser(BrowseBrowser)
     case browseSimulator(BrowseSimulator)
     case controlSimulator(ControlSimulator)
+    case manageRoomNotes(ManageRoomNotes)
     case resourceTab(ResourceTabRequest)
     case openPaneSimulator(OpenPaneSimulator)
     case closeSimulator(CloseSimulator)
@@ -1569,6 +1570,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let browser: RemoteBrowserResponse?
     public let simulator: RemoteSimulatorResponse?
     public let simulatorControl: RemoteSimulatorControlResponse?
+    public let roomNotes: RoomNotesReply?
     public let resourceTab: ResourceTabResponse?
     public let simulatorTab: RemoteSimulatorTab?
     public let dashboard: DashboardSnapshot?
@@ -1604,6 +1606,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         simulatorControl: RemoteSimulatorControlResponse? = nil,
         simulatorTab: RemoteSimulatorTab? = nil,
         resourceTab: ResourceTabResponse? = nil,
+        roomNotes: RoomNotesReply? = nil,
         dashboard: DashboardSnapshot? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
@@ -1634,6 +1637,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.simulator = simulator
         self.simulatorControl = simulatorControl
         self.simulatorTab = simulatorTab
+        self.roomNotes = roomNotes
         self.resourceTab = resourceTab
         self.dashboard = dashboard
         self.ctrlXAppUpdate = ctrlXAppUpdate

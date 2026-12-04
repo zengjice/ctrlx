@@ -32,6 +32,46 @@ import Vapor
 )
 @MainActor
 struct ViewerRelayClientLivenessTests {
+    @Test("Room notes are gated on Host capability and reset on disconnect")
+    func roomNotesCapability() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(pairedDevice: .init(id: "notes-pair", hostName: "Host", username: "test", partnerPublicKey: key.base64EncodedString(), partnerPublicKeyId: "host-key"), e2eeService: e2ee)
+        let client = connection.relayClient
+        try await connection.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), deviceId: "notes-viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId)
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:])))
+        try #require(await waitUntil { client.isHostConnected })
+        try #require(await waitUntil { upgrades.inboundFrames >= 2 })
+        let before = upgrades.inboundFrames
+        let request = ManageRoomNotes(roomID: UUID(), operation: .list)
+        if
+            case let .failure(error as ViewerRelayClientError) = await client.sendCommand(request, paneId: "", timeout: 0.2),
+            case let .commandFailed(message) = error {
+            #expect(message.contains("Update the Host"))
+        } else {
+            Issue.record("Notes must not reach an older Host")
+        }
+        #expect(upgrades.inboundFrames == before)
+        let revision = UUID()
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision)))
+        try #require(await waitUntil { client.hostSupportsRoomNotes })
+        #expect(client.roomNotesAccess(roomID: request.roomID).revision() == revision)
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(request, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Capable Host should receive notes commands")
+        }
+        #expect(await waitUntil { upgrades.inboundFrames > before })
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hostSupportsRoomNotes)
+    }
+
     @Test("Conditional chat reads never downgrade to legacy acknowledgements")
     func conditionalReadsRequireHostCapability() async throws {
         let upgrades = UpgradeCounter()
