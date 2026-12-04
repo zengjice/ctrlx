@@ -23,7 +23,7 @@ public enum AppearanceModeScenario {
         // ── macOS ──────────────────────────────────────────────────
 
         TestStep.macSelectSettingsTab("Appearance")
-        TestStep.macWaitForElement(titled: "Theme", timeout: 5)
+        TestStep.macWaitForElement(titled: "System", timeout: 5)
         TestStep.wait(seconds: 0.5)
 
         // 1. Default System selected (light chrome in CI).

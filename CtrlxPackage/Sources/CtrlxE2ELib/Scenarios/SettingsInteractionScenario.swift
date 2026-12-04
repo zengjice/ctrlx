@@ -16,7 +16,7 @@ public enum SettingsInteractionScenario {
         TestStep.macWaitForElementQuery(.identifier("settings-terminal-preview"))
         TestStep.macClickMenuItem(menuButtonTitle: "SF Mono", itemTitle: "Menlo")
         TestStep.macWaitForElement(titled: "Terminal preview, Menlo")
-        TestStep.macClickMenuItem(menuButtonTitle: "Default Dark", itemTitle: "Codex Light")
+        TestStep.macClickButton(titled: "Light")
         TestStep.macWaitForElementQuery(.allOf([.identifier("settings-terminal-preview"), .labelContains("Codex Light")]))
         if ProcessInfo.processInfo.environment["CTRLX_SETTINGS_UI_SNAPSHOTS"] != nil {
             TestStep.macScreenshot(label: "settings-appearance-narrow", compare: false)

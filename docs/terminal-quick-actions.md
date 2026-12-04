@@ -33,6 +33,16 @@ Host; an older Viewer still disables the action locally from cached Working stat
 See [Codex hook approval](plugins/codex.md#approving-changed-hooks-without-leaving-the-conversation)
 for input checks and compatibility limits.
 
+## Mac appearance
+
+Settings → Appearance uses one preset for the app and terminal: **Light** pairs
+the light app with Codex Light, **Dark** pairs the dark app with Anysphere Dark,
+and **Solarized Light** / **Solarized Dark** pair the matching app appearance
+with the existing Solarized terminal palette. **System** switches between Light
+and Dark when macOS changes appearance. Font, size and sidebar highlighting
+remain on the same page. Existing named terminal palettes migrate to their
+matching presets; legacy Default Dark uses the previous app appearance.
+
 ## Mac tab actions
 
 Click a collapsed tab group to activate the member shown in its title: the
@@ -208,14 +218,33 @@ request budget is rejected before sending or saving; its draft stays open for
 shortening or editing on the Host. Existing large notes remain readable and can
 migrate in chunks without truncation.
 
-A new note opens with the text editor focused. Paste plain text and use **Save & Close**;
+A new note opens with the editor focused. Paste text or an image at the caret,
+including between existing text, and use **Save & Close**. Mac and iOS share the
+same inline content. Image-only notes also save; selecting an image allows normal
+Copy, Cut and Delete, and undo restores removed content. The card list previews
+the first image. PNG/JPEG bytes are retained; other clipboard image formats are
+converted to PNG. Each image is limited to 8 MiB and the encoded note to 16 MiB;
+size or connection errors retain the draft. Image writes use the same bounded
+chunk transport as reads, with one atomic save after the final chunk. Older Hosts
+require an update to accept images. Older Viewers can read text summaries but
+cannot overwrite image notes. Image archives use a version older Hosts refuse
+to rewrite, preserving their contents after a downgrade.
+
+Use **Save & Close** to finish;
 on Mac, **Escape** and **Command-Return** also save and close. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored
 cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
 start with the leading card's pink. Both surfaces adapt to light and dark mode.
 Use Left/Right to choose a card and Return to open it, or click it. Existing text
-starts selected for Command-C. The editor and card context menu also offer Copy and Delete.
+starts selected for Command-C. The editor and card context menu offer Copy and
+**Done**. Done saves any editor changes and moves the note out of the active list;
+it never deletes text or images. Each card also has a green completion button in
+its lower-right corner. The trash-style **Done Notes** button at the lower-right
+of the list shows the completed count and opens the retained notes, even when no
+active notes remain. Open a completed note to read/edit it, or choose **Restore**
+to return it to the active list. Completion is stored on the Host and shared
+across Mac and iOS. Older Hosts require an update before completion is enabled.
 Large collections use pages to keep every card reachable. Command-W closes the
 notes panel before closing the underlying tab.
 

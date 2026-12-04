@@ -225,9 +225,9 @@ final public class AppSettings {
         didSet { preferences.setInt(scrollbackLines, Keys.scrollbackLines) }
     }
 
-    /// Terminal color theme
-    public var theme: TerminalTheme = Defaults.theme {
-        didSet { preferences.setString(theme.rawValue, Keys.theme) }
+    /// Resolved colors also drive workbench surfaces, terminal rendering and tmux OSC declarations.
+    public var theme: TerminalTheme {
+        appearancePreset.terminalTheme(for: systemColorScheme)
     }
 
     /// Whether the selected session row uses the system accent color.
@@ -237,26 +237,31 @@ final public class AppSettings {
 
     // MARK: - Appearance Settings
 
-    /// Window appearance (System / Light / Dark). Applied to `NSApp.appearance`
-    /// whenever it changes.
-    ///
-    /// Note: the didSet uses optional chaining because the App-protocol init
-    /// runs before SwiftUI sets up `NSApplication`. The initial application is
-    /// done explicitly via `applyAppearance()` from a SwiftUI lifecycle hook
-    /// once `NSApp` exists.
-    public var appearanceMode: AppearanceMode = Defaults.appearanceMode {
+    public var appearancePreset: AppearancePreset = .system {
         didSet {
-            preferences.setString(appearanceMode.rawValue, Keys.appearanceMode)
+            preferences.setString(appearancePreset.rawValue, Keys.appearancePreset)
             applyAppearance()
         }
     }
 
-    /// Apply the persisted appearance to `NSApp`. Safe to call multiple times.
-    /// Must be invoked from a SwiftUI lifecycle hook (`.task`/`.onAppear`)
-    /// after launch, since `NSApp` is not yet wired during App init —
-    /// optional chaining keeps it a no-op until then.
+    private var systemColorScheme: ColorScheme = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+    @ObservationIgnored private var appearanceObservation: NSKeyValueObservation?
+
+    /// Called after launch once NSApp exists; observing the app avoids feedback from themed windows.
     public func applyAppearance() {
-        NSApp?.appearance = appearanceMode.nsAppearance
+        guard let app = NSApp else { return }
+        app.appearance = appearancePreset.appearanceMode.nsAppearance
+        updateSystemAppearance()
+        if appearanceObservation == nil {
+            appearanceObservation = app.observe(\.effectiveAppearance) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.updateSystemAppearance() }
+            }
+        }
+    }
+
+    private func updateSystemAppearance() {
+        guard let app = NSApp else { return }
+        systemColorScheme = app.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
     }
 
     // MARK: - Behavior Settings
@@ -532,10 +537,14 @@ final public class AppSettings {
             Self.maxFontSize
         )
         self.scrollbackLines = preferences.optionalInt(Keys.scrollbackLines) ?? Defaults.scrollbackLines
-        self.theme = TerminalTheme(rawValue: preferences.string(Keys.theme) ?? "") ?? Defaults.theme
+        self.appearancePreset = preferences.string(Keys.appearancePreset).flatMap(AppearancePreset.init(rawValue:))
+            ?? AppearancePreset.migrating(
+                appearanceMode: preferences.string(Keys.appearanceMode).flatMap(AppearanceMode.init(rawValue:)),
+                theme: preferences.string(Keys.theme).flatMap(TerminalTheme.init(rawValue:))
+            )
+        preferences.setString(appearancePreset.rawValue, Keys.appearancePreset)
         self.highlightSelectedSidebarSession = preferences.optionalBool(Keys.highlightSelectedSidebarSession)
             ?? Defaults.highlightSelectedSidebarSession
-        self.appearanceMode = AppearanceMode(rawValue: preferences.string(Keys.appearanceMode) ?? "") ?? Defaults.appearanceMode
         self.openPanesWindowOnLaunch = preferences.optionalBool(Keys.openPanesWindowOnLaunch) ?? Defaults.openPanesWindowOnLaunch
         self.showStatusBar = preferences.optionalBool(Keys.showStatusBar) ?? Defaults.showStatusBar
         self.autoReconnect = preferences.optionalBool(Keys.autoReconnect) ?? Defaults.autoReconnect
@@ -655,6 +664,7 @@ final public class AppSettings {
         case theme
         case highlightSelectedSidebarSession
         case appearanceMode
+        case appearancePreset
         case openPanesWindowOnLaunch
         case showStatusBar
         case autoReconnect
@@ -702,9 +712,7 @@ final public class AppSettings {
         // swiftlint:disable:next custom_no_number_decimals
         static let fontSize = 12.0
         static let scrollbackLines = TerminalScrollbackPolicy.defaultLineLimit
-        static let theme = TerminalTheme.defaultDark
         static let highlightSelectedSidebarSession = false
-        static let appearanceMode = AppearanceMode.system
         static let openPanesWindowOnLaunch = true
         static let showStatusBar = true
         static let autoReconnect = true

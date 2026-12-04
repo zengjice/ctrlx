@@ -6,12 +6,16 @@ import Foundation
 public struct RoomNotesAccess {
     public let isAvailable: () -> Bool
     public let revision: () -> UUID?
+    public let supportsImages: () -> Bool
+    public let supportsCompletion: () -> Bool
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
         self.perform = perform
+        self.supportsImages = supportsImages
+        self.supportsCompletion = supportsCompletion
     }
 }
 
@@ -19,6 +23,8 @@ public extension RoomNotesAccess {
     static func remote(
         roomID: UUID,
         revision: @escaping () -> UUID?,
+        supportsImages: @escaping () -> Bool = { true },
+        supportsCompletion: @escaping () -> Bool = { true },
         request: @escaping (ManageRoomNotes) async throws -> RoomNotesReply
     ) -> Self {
         let send: (ManageRoomNotes.Operation) async throws -> RoomNotesReply = { operation in
@@ -51,9 +57,26 @@ public extension RoomNotesAccess {
             }
             throw RoomNotesWire.Failure("The Host did not return Room notes.")
         }
-        return .init(revision: revision) { operation in
+        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion) { operation in
+            if case .setCompleted = operation, !supportsCompletion() {
+                throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
+            }
             switch operation {
             case .list: return try await read()
+            case let .saveContent(_, content, _):
+                guard supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                try content.validate()
+                let data = try JSONEncoder().encode(operation)
+                guard data.count <= RoomNotesWire.maximumContentWriteBytes else { throw RoomNotesWire.Failure("This note is too large to save. Its draft has been kept.") }
+                let transferID = UUID()
+                var offset = 0
+                while offset < data.count {
+                    let end = min(data.count, offset + RoomNotesWire.chunkBytes)
+                    guard case .acknowledged = try await send(.writeChunk(transferID: transferID, offset: offset, total: data.count, data: data.subdata(in: offset..<end))) else {
+                        throw RoomNotesWire.Failure("The Host did not confirm the note change.")
+                    }
+                    offset = end
+                }
             case let .importLegacy(notes):
                 let data = try RoomNotesWire.encode(notes)
                 let transferID = UUID()
@@ -66,11 +89,13 @@ public extension RoomNotesAccess {
                     offset = end
                 }
             case .save,
+                 .setCompleted,
                  .delete:
                 guard case .acknowledged = try await send(operation) else {
                     throw RoomNotesWire.Failure("The Host did not confirm the note change.")
                 }
             case .read,
+                 .writeChunk,
                  .importChunk:
                 throw RoomNotesWire.Failure("Open the notes list to read or transfer notes.")
             }
@@ -81,7 +106,7 @@ public extension RoomNotesAccess {
 
 public extension ViewerRelayClient {
     func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
-        .remote(roomID: roomID, revision: { self.roomNotesRevision }) { request in
+        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }) { request in
             let response = try await self.sendCommand(request, paneId: "").get()
             guard response.success, let reply = response.roomNotes else {
                 throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return Room notes.")

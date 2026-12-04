@@ -63,6 +63,7 @@ final class AgentNotesStore {
     private struct PendingImport {
         let scope: RoomNoteScope
         let total: Int
+        let contentWrite: Bool
         var data: Data
         var lastWrite: Date
     }
@@ -91,7 +92,9 @@ final class AgentNotesStore {
             case 1:
                 let legacy = try decoder.decode(LegacyArchive.self, from: data)
                 archive = Archive(version: 2, collections: [], pendingPaneCollections: legacy.collections)
-            case 2:
+            case 2,
+                 3,
+                 4:
                 archive = try decoder.decode(Archive.self, from: data)
             default:
                 throw NoteError("These notes were saved by a newer version of CtrlX.")
@@ -151,6 +154,7 @@ final class AgentNotesStore {
         if let id {
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
             var existing = notes.remove(at: index)
+            guard existing.richContent == nil else { throw NoteError("Update CtrlX to edit notes with images.") }
             existing.text = text
             existing.updatedAt = now
             note = existing
@@ -226,33 +230,49 @@ final class AgentNotesStore {
             return try snapshot(for: scope, offset: 0, expectedRevision: nil)
         case let .read(offset, revision):
             return try snapshot(for: scope, offset: offset, expectedRevision: revision)
-        case let .importChunk(transferID, offset, total, data):
+        case let .importChunk(transferID, offset, total, data),
+             let .writeChunk(transferID, offset, total, data):
+            let contentWrite: Bool
+            if case .writeChunk = request.operation {
+                contentWrite = true
+            } else {
+                contentWrite = false
+            }
             guard
                 total > 0, offset >= 0, offset < total,
                 !data.isEmpty, data.count <= RoomNotesWire.chunkBytes,
-                data.count <= total - offset else { throw NoteError("Invalid notes transfer chunk.") }
+                data.count <= total - offset,
+                !contentWrite || total <= RoomNotesWire.maximumContentWriteBytes else { throw NoteError("Invalid notes transfer chunk.") }
             let key = ImportKey(senderID: senderID, transferID: transferID)
             if offset == 0 {
                 guard pendingImports[key] != nil || pendingImports.keys.filter({ $0.senderID == senderID }).count < 8 else {
                     throw NoteError("Too many notes transfers. Please retry shortly.")
                 }
-                pendingImports[key] = .init(scope: scope, total: total, data: Data(), lastWrite: now)
+                pendingImports[key] = .init(scope: scope, total: total, contentWrite: contentWrite, data: Data(), lastWrite: now)
             }
             guard
                 var transfer = pendingImports.removeValue(forKey: key), transfer.scope == scope,
-                transfer.total == total, transfer.data.count == offset else {
+                transfer.total == total, transfer.contentWrite == contentWrite, transfer.data.count == offset else {
                 throw NoteError("The notes transfer expired or changed. Retry to keep transferring your local notes.")
             }
             transfer.data.append(data)
             transfer.lastWrite = now
             if transfer.data.count == total {
                 pendingImports.removeValue(forKey: key)
-                _ = try apply(.importLegacy(RoomNotesWire.decode(transfer.data)), for: scope)
+                if contentWrite {
+                    let operation = try JSONDecoder().decode(ManageRoomNotes.Operation.self, from: transfer.data)
+                    guard case .saveContent = operation else { throw NoteError("Invalid note write.") }
+                    _ = try apply(operation, for: scope)
+                } else {
+                    _ = try apply(.importLegacy(RoomNotesWire.decode(transfer.data)), for: scope)
+                }
             } else {
                 pendingImports[key] = transfer
             }
             return .acknowledged
         case .save,
+             .saveContent,
+             .setCompleted,
              .delete,
              .importLegacy:
             _ = try apply(request.operation, for: scope)
@@ -291,6 +311,7 @@ final class AgentNotesStore {
         switch operation {
         case .list: break
         case .read,
+             .writeChunk,
              .importChunk: throw NoteError("Use the Host notes transfer API to transfer chunks.")
         case let .save(id, text, expectedText):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NoteError("A note cannot be empty.") }
@@ -299,6 +320,7 @@ final class AgentNotesStore {
                 if notes[index].text == text {
                     return notes
                 }
+                guard notes[index].richContent == nil else { throw NoteError("Update CtrlX to edit notes with images.") }
                 guard notes[index].text == expectedText else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
                 var note = notes.remove(at: index)
                 note.text = text
@@ -311,11 +333,44 @@ final class AgentNotesStore {
             var updated = collections
             updated[scope] = notes
             try commit(updated)
+        case let .saveContent(id, content, expectedContent):
+            try content.validate()
+            var notes = notes(for: scope)
+            let richContent = content.images.isEmpty ? nil : content
+            if let index = notes.firstIndex(where: { $0.id == id }) {
+                if notes[index].content == content {
+                    return notes
+                }
+                guard notes[index].content == expectedContent else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
+                var note = notes.remove(at: index)
+                note.text = content.plainText
+                note.richContent = richContent
+                note.updatedAt = now
+                notes.insert(note, at: 0)
+            } else {
+                guard expectedContent == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
+                notes.insert(.init(id: id, text: content.plainText, createdAt: now, updatedAt: now, richContent: richContent), at: 0)
+            }
+            var updated = collections
+            updated[scope] = notes
+            try commit(updated)
+        case let .setCompleted(id, completed):
+            var notes = notes(for: scope)
+            guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
+            guard notes[index].isCompleted != completed else { return notes }
+            notes[index].completedAt = completed ? now : nil
+            notes[index].updatedAt = now
+            var updated = collections
+            updated[scope] = notes
+            try commit(updated)
         case let .delete(id): try delete(id, for: scope)
         case let .importLegacy(legacy):
             var notes = notes(for: scope)
             var imported = importedIDs
             for note in legacy where imported[scope]?.contains(note.id) != true {
+                if let content = note.richContent {
+                    try content.validate()
+                }
                 if !notes.contains(where: { $0.id == note.id }) {
                     notes.append(note)
                 }
@@ -352,7 +407,12 @@ final class AgentNotesStore {
         let scopes = Set(updated.keys).union(imports.keys)
         let entries = scopes.map { Collection(scope: $0, notes: updated[$0] ?? [], importedIDs: imports[$0]) }
         let legacy = pending.map { LegacyCollection(scope: $0.key, notes: $0.value) }
-        let data = try JSONEncoder().encode(Archive(version: 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
+        // Older Hosts must refuse archives whose state they cannot preserve.
+        let hasImages = entries.contains { $0.notes.contains { $0.richContent != nil } }
+            || legacy.contains { $0.notes.contains { $0.richContent != nil } }
+        let hasCompleted = entries.contains { $0.notes.contains(where: \.isCompleted) }
+            || legacy.contains { $0.notes.contains(where: \.isCompleted) }
+        let data = try JSONEncoder().encode(Archive(version: hasCompleted ? 4 : hasImages ? 3 : 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
         preferences.setData(entries.isEmpty && legacy.isEmpty ? nil : data, Self.storageKey)
         collections = updated
         pendingPaneNotes = pending

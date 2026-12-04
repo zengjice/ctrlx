@@ -3,11 +3,21 @@ import Testing
 @testable import CtrlxNetworking
 
 struct RoomNotesProtocolTests {
+    @Test("Image limits reject empty images and bound document size before encoding")
+    func imageLimits() {
+        #expect(throws: RoomNotesWire.Failure.self) { try RoomNoteContent().validate() }
+        #expect(throws: RoomNotesWire.Failure.self) { try RoomNoteContent(blocks: [.image(.init(data: Data(), format: .png))]).validate() }
+        let oversized = RoomNoteImage(data: Data(count: RoomNoteImage.maximumBytes + 1), format: .png)
+        #expect(throws: RoomNotesWire.Failure.self) { try RoomNoteContent(blocks: [.image(oversized)]).validate() }
+        let maximum = RoomNoteImage(data: Data(count: RoomNoteImage.maximumBytes), format: .png)
+        #expect(throws: RoomNotesWire.Failure.self) { try RoomNoteContent(blocks: [.image(maximum), .image(maximum)]).validate() }
+    }
+
     @Test("Room notes commands and snapshots round-trip over the existing wire")
     func roundTrip() throws {
         let room = UUID()
         let note = RoomNote(id: UUID(), text: "  A thought 👩🏽‍💻\n", createdAt: .distantPast, updatedAt: .distantFuture)
-        let operations: [ManageRoomNotes.Operation] = [.list, .save(id: note.id, text: note.text, expectedText: nil), .delete(id: note.id), .importLegacy([note])]
+        let operations: [ManageRoomNotes.Operation] = [.list, .save(id: note.id, text: note.text, expectedText: nil), .setCompleted(id: note.id, completed: true), .setCompleted(id: note.id, completed: false), .delete(id: note.id), .importLegacy([note])]
         for operation in operations {
             let command = ManageRoomNotes(roomID: room, operation: operation).commandType
             #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command)) == command)
@@ -48,8 +58,12 @@ struct RoomNotesProtocolTests {
         let revision = UUID()
         let old = SessionStateMessage(pairId: "old", paneStates: [:])
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(old)).roomNotesRevision == nil)
-        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision)
+        #expect(old.supportsRoomNoteImages == nil)
+        #expect(old.supportsRoomNoteCompletion == nil)
+        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision, supportsRoomNoteImages: true, supportsRoomNoteCompletion: true)
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).roomNotesRevision == revision)
         #expect(state.withPairId("viewer").roomNotesRevision == revision)
+        #expect(state.withPairId("viewer").supportsRoomNoteImages == true)
+        #expect(state.withPairId("viewer").supportsRoomNoteCompletion == true)
     }
 }

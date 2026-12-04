@@ -26,14 +26,14 @@
         }
 
         @MainActor
-        @Test("Codex Light persists without changing the default for existing users")
+        @Test("Light persists with the Codex Light terminal palette")
         func codexLightPreference() {
             withDependencies {
                 $0[PreferencesService.self] = .inMemory()
             } operation: {
                 let settings = AppSettings()
-                #expect(settings.theme == .defaultDark)
-                settings.theme = .codexLight
+                #expect(settings.appearancePreset == .system)
+                settings.appearancePreset = .light
                 #expect(AppSettings().theme == .codexLight)
             }
         }

@@ -69,6 +69,10 @@ public struct ClipboardClient: Sendable {
     public var getImage: @Sendable () -> ClipboardImage? = { nil }
 
     public var setImage: @Sendable (_ image: ClipboardImage) -> Void
+
+    public var hasDataTypes: @Sendable (_ types: [String]) -> Bool = { _ in false }
+    public var getData: @Sendable (_ type: String) -> Data? = { _ in nil }
+    public var setItems: @Sendable (_ items: [String: Data]) throws -> Void
 }
 
 // MARK: - File-Backed Implementation (E2E)
@@ -90,6 +94,11 @@ public extension ClipboardClient {
             hasImage: { store.readImage() != nil },
             getImage: { store.readImage() },
             setImage: { store.writeImage($0) },
+            hasDataTypes: { types in let items = store.readItems()
+                return types.contains { items[$0] != nil || $0 == "public.utf8-plain-text" && store.read() != nil }
+            },
+            getData: { store.readItems()[$0] },
+            setItems: { try store.writeItems($0) }
         )
     }
 }
@@ -97,7 +106,7 @@ public extension ClipboardClient {
 final private class FileBackedClipboard: Sendable {
     private static let logger = Logger(
         subsystem: "com.jicezeng.ctrlx",
-        category: "FileBackedClipboard",
+        category: "FileBackedClipboard"
     )
 
     private let lock = OSAllocatedUnfairLock()
@@ -133,6 +142,7 @@ final private class FileBackedClipboard: Sendable {
                 try value.write(toFile: path, atomically: true, encoding: .utf8)
                 try? FileManager.default.removeItem(atPath: imagePath)
                 try? FileManager.default.removeItem(atPath: imageFormatPath)
+                try? FileManager.default.removeItem(atPath: path + ".items")
             } catch {
                 Self.logger.error("Failed to write clipboard file at \(self.path): \(error)")
             }
@@ -145,6 +155,7 @@ final private class FileBackedClipboard: Sendable {
                 try "".write(toFile: path, atomically: true, encoding: .utf8)
                 try? FileManager.default.removeItem(atPath: imagePath)
                 try? FileManager.default.removeItem(atPath: imageFormatPath)
+                try? FileManager.default.removeItem(atPath: path + ".items")
             } catch {
                 Self.logger.error("Failed to clear clipboard file at \(self.path): \(error)")
             }
@@ -170,9 +181,34 @@ final private class FileBackedClipboard: Sendable {
                 try Data().write(to: URL(fileURLWithPath: path))
                 try image.data.write(to: URL(fileURLWithPath: imagePath))
                 try image.format.rawValue.write(toFile: imageFormatPath, atomically: true, encoding: .utf8)
+                try? FileManager.default.removeItem(atPath: path + ".items")
             } catch {
                 Self.logger.error("Failed to write clipboard image: \(error)")
             }
+        }
+    }
+
+    func readItems() -> [String: Data] {
+        lock.withLock {
+            guard let data = FileManager.default.contents(atPath: path + ".items") else { return [:] }
+            do { return try JSONDecoder().decode([String: Data].self, from: data) }
+            catch { Self.logger.error("Failed to read clipboard representations: \(error)")
+                return [:]
+            }
+        }
+    }
+
+    func writeItems(_ items: [String: Data]) throws {
+        try lock.withLock {
+            try (items["public.utf8-plain-text"] ?? Data()).write(to: URL(fileURLWithPath: path), options: .atomic)
+            if let png = items["public.png"] ?? items["public.jpeg"] {
+                try png.write(to: URL(fileURLWithPath: imagePath), options: .atomic)
+                try (items["public.png"] == nil ? "jpeg" : "png").write(toFile: imageFormatPath, atomically: true, encoding: .utf8)
+            } else {
+                try? FileManager.default.removeItem(atPath: imagePath)
+                try? FileManager.default.removeItem(atPath: imageFormatPath)
+            }
+            try JSONEncoder().encode(items).write(to: URL(fileURLWithPath: path + ".items"), options: .atomic)
         }
     }
 }
@@ -191,6 +227,9 @@ extension ClipboardClient: DependencyKey {
             hasImage: { false },
             getImage: { nil },
             setImage: { _ in },
+            hasDataTypes: { types in types.contains { store.items[$0] != nil || $0 == "public.utf8-plain-text" && store.value != nil } },
+            getData: { store.items[$0] },
+            setItems: { store.items = $0 }
         )
     }
 
@@ -231,6 +270,14 @@ extension ClipboardClient: DependencyKey {
                     }
                     NSPasteboard.general.setData(image.data, forType: type)
                 },
+                hasDataTypes: { types in NSPasteboard.general.availableType(from: types.map { NSPasteboard.PasteboardType($0) }) != nil },
+                getData: { NSPasteboard.general.data(forType: .init($0)) },
+                setItems: { items in
+                    NSPasteboard.general.clearContents()
+                    for (type, data) in items {
+                        guard NSPasteboard.general.setData(data, forType: .init(type)) else { throw CocoaError(.fileWriteUnknown) }
+                    }
+                }
             )
         #elseif os(iOS)
             ClipboardClient(
@@ -269,6 +316,9 @@ extension ClipboardClient: DependencyKey {
                     }
                     UIPasteboard.general.setItems([[type: image.data]])
                 },
+                hasDataTypes: { UIPasteboard.general.contains(pasteboardTypes: $0) },
+                getData: { UIPasteboard.general.data(forPasteboardType: $0) },
+                setItems: { UIPasteboard.general.setItems([$0]) }
             )
         #endif
     }
@@ -292,10 +342,26 @@ extension ClipboardClient: DependencyKey {
 #endif
 
 final private class InMemoryClipboard: Sendable {
-    private let lock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private struct State { var value: String?
+        var items: [String: Data] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
 
     var value: String? {
-        get { lock.withLock { $0 } }
-        set { lock.withLock { $0 = newValue } }
+        get { lock.withLock { $0.value } }
+        set { lock.withLock { $0.items.removeAll()
+            $0.value = newValue
+        } }
+    }
+
+    var items: [String: Data] {
+        get { lock.withLock { $0.items } }
+        set {
+            lock.withLock {
+                $0.items = newValue
+                $0.value = newValue["public.utf8-plain-text"].flatMap { String(data: $0, encoding: .utf8) }
+            }
+        }
     }
 }

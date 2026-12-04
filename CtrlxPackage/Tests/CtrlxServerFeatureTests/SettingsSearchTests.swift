@@ -5,6 +5,9 @@ struct SettingsSearchTests {
     @Test("Search accepts setting names, aliases and Chinese keywords", arguments: [
         ("font", SettingsTab.appearance, SettingsSection.terminalAppearance),
         ("字体", .appearance, .terminalAppearance),
+        ("terminal colors", .appearance, .appAppearance),
+        ("solarized", .appearance, .appAppearance),
+        ("app appearance", .appearance, .appAppearance),
         ("休眠", .general, .behavior),
         ("tmux socket", .general, .tmux),
         ("provider", .agents, .agentProviders),
