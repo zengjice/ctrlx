@@ -11,6 +11,31 @@ import Testing
 
 @MainActor
 struct AgentModelShortcutDefaultsTests {
+    @Test("New custom Codex tabs hide None without changing Traex", arguments: ["codex", "traex"])
+    func customEffortDefaults(pluginID: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-custom-effort-defaults-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: { () async throws in
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let settings = CodexSettings(providers: [
+                .init(id: "first", name: "First", baseURL: "https://example.com", model: "deepseek-v4-1-flash-261017", environmentKey: "FIRST_KEY", reasoningEffort: .max),
+                .init(id: "second", name: "Second", baseURL: "https://example.org", model: "deepseek-v4-1-flash-261201", environmentKey: "SECOND_KEY", reasoningEffort: .high),
+            ], defaultProviderID: "second", modelShortcutDefaults: ["first": .init(efforts: ["none"])])
+            #expect(try await coordinator.setPluginSettings(id: pluginID, JSONEncoder().encode(settings)) == nil)
+            let defaults = coordinator.newAgentModelShortcuts(pluginID: pluginID, providerID: nil)
+            let visible = CodexReasoningEffort.allCases.filter { defaults.shows(effort: $0.rawValue, selection: nil) }
+            #expect(visible == (pluginID == "codex" ? [.minimal, .low, .medium, .high, .xhigh, .max, .ultra] : CodexReasoningEffort.allCases))
+            #expect(coordinator.newAgentModelShortcuts(pluginID: pluginID, providerID: "first") == .init(efforts: ["none"]))
+            #expect(coordinator.forkAgentModelShortcuts(pluginID: pluginID, providerID: "second") == defaults)
+            #expect(coordinator.forkAgentModelShortcuts(pluginID: pluginID, providerID: nil) == .init())
+        }
+    }
+
     @Test("Provider settings read native model metadata without starting a conversation", arguments: [("codex", false), ("codex", true), ("traex", false)])
     func catalog(pluginID: String, official: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-shortcut-catalog-\(UUID().uuidString)")

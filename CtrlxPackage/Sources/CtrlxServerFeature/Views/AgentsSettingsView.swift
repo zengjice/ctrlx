@@ -589,7 +589,10 @@
             .sheet(item: $modelShortcutProvider) { provider in
                 AgentProviderModelShortcuts(
                     pluginID: pluginID, provider: provider,
-                    hidden: Binding(get: { modelShortcutDefaults[provider.providerID ?? ""] ?? .init() }, set: { value in
+                    defaults: CodexSettings(
+                        providers: pluginID == CodexPluginCore.pluginID ? providers.map { $0.codexProfile() } : []
+                    ).modelShortcuts(forProviderID: provider.providerID ?? ""),
+                    hidden: Binding(get: { modelShortcuts(forProviderID: provider.providerID) }, set: { value in
                         modelShortcutDefaults[provider.providerID ?? ""] = value
                         persist()
                     })
@@ -608,6 +611,14 @@
         }
 
         // MARK: - Computed helpers
+
+        private func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
+            guard pluginID == CodexPluginCore.pluginID else { return modelShortcutDefaults[providerID ?? ""] ?? .init() }
+            return CodexSettings(
+                providers: providers.map { $0.codexProfile() },
+                modelShortcutDefaults: modelShortcutDefaults
+            ).modelShortcuts(forProviderID: providerID ?? "")
+        }
 
         private var providerSettingsSection: some View {
             Section {

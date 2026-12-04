@@ -10,6 +10,7 @@ struct AgentProviderModelShortcutPresentation: Identifiable {
 struct AgentProviderModelShortcuts: View {
     let pluginID: String
     let provider: AgentProviderModelShortcutPresentation
+    let defaults: AgentModelShortcuts
     @Binding var hidden: AgentModelShortcuts
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.dismiss) private var dismiss
@@ -22,7 +23,7 @@ struct AgentProviderModelShortcuts: View {
         AgentModelCustomization(
             snapshot: snapshot, hidden: $hidden,
             unavailableReason: error, refreshing: refreshing,
-            refresh: { revision += 1 }, done: { dismiss() },
+            refresh: { revision += 1 }, done: { dismiss() }, defaults: defaults,
             title: provider.name,
             modelsTitle: "Default Model Buttons",
             effortsTitle: "Default Effort Buttons",

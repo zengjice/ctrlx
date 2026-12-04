@@ -198,6 +198,12 @@ written to recovery snapshots.
   CLI configuration. Settings exposes `minimal`, `low`, `medium`, `high`,
   `xhigh`, `max` and `ultra`. An existing `none` override appears as
   **Saved override** and continues to apply until you save a different choice.
+- Without saved Model Shortcuts preferences, custom Provider tabs hide None and
+  show the other effort buttons. The current effort always remains visible,
+  including None when it is active. This does not change the native catalog or
+  claim endpoint support for any level. Explicit shortcut preferences remain
+  scoped to the Provider ID and take precedence, independently of similar model
+  names in other Providers.
 - A custom launch passes `model_provider`, `model_providers.<id>.*`,
   `wire_api="responses"`, `requires_openai_auth=false`, optional
   `model_reasoning_effort`, a generated `model_catalog_json` and `--model` as

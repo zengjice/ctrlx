@@ -183,6 +183,17 @@ public struct CodexSettings: Codable, Sendable, Equatable {
         return defaultProviderID
     }
 
+    public func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
+        let id = providerID ?? resolvedDefaultProviderID ?? ""
+        if let saved = modelShortcutDefaults[id] {
+            return saved
+        }
+        guard providers.contains(where: { $0.id == id }) else { return .init() }
+        // Custom catalogs advertise every level, without verifying endpoint support.
+        // None is opt-in; the live selection always remains visible too.
+        return .init(efforts: [CodexReasoningEffort.none.rawValue])
+    }
+
     public static func isValidProviderID(_ id: String) -> Bool {
         id != builtInProviderID
             && id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil

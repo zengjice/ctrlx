@@ -17,8 +17,9 @@ extension AppCoordinator {
     func newAgentModelShortcuts(pluginID: String, providerID: String?) -> AgentModelShortcuts {
         let data = pluginSettingsData(id: pluginID)
         switch pluginID {
-        case CodexPluginCore.pluginID,
-             "traex":
+        case CodexPluginCore.pluginID:
+            return CodexSettings.decode(from: data).modelShortcuts(forProviderID: providerID)
+        case "traex":
             let settings = CodexSettings.decode(from: data)
             return settings.modelShortcutDefaults[(providerID ?? settings.resolvedDefaultProviderID) ?? ""] ?? .init()
         case ClaudeCodePluginCore.pluginID:

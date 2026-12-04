@@ -1,5 +1,6 @@
 import CtrlxCommon
 import CtrlxEncryption
+import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
@@ -7,6 +8,35 @@ import Testing
 @testable import CodexPluginCore
 
 struct CodexProviderModelsTests {
+    @Test("Custom Provider shortcuts hide None without sharing preferences across similar model IDs")
+    func shortcutDefaults() throws {
+        let first = CodexProviderProfile(id: "first", name: "First", baseURL: "https://example.com", model: "deepseek-v4-1-flash-261017", environmentKey: "FIRST_KEY", reasoningEffort: .max)
+        let second = CodexProviderProfile(id: "second", name: "Second", baseURL: "https://example.org", model: "deepseek-v4-1-flash-261201", environmentKey: "SECOND_KEY", reasoningEffort: .high)
+        let firstSaved = AgentModelShortcuts(models: ["hidden-model"], efforts: ["none", "minimal"])
+        var settings = CodexSettings(providers: [first, second], defaultProviderID: "second", modelShortcutDefaults: ["first": firstSaved])
+        let secondDefaults = settings.modelShortcuts(forProviderID: "second")
+        #expect(secondDefaults.efforts == ["none"])
+        #expect(CodexReasoningEffort.allCases.filter { secondDefaults.shows(effort: $0.rawValue, selection: nil) } == [.minimal, .low, .medium, .high, .xhigh, .max, .ultra])
+        #expect(secondDefaults.models.isEmpty)
+        #expect(settings.modelShortcuts(forProviderID: nil) == secondDefaults)
+        #expect(settings.modelShortcuts(forProviderID: "first") == firstSaved)
+        #expect(settings.modelShortcuts(forProviderID: "openai") == .init())
+        #expect(settings.modelShortcuts(forProviderID: "") == .init())
+        settings.modelShortcutDefaults["second"] = .init()
+        let restored = try JSONDecoder().decode(CodexSettings.self, from: JSONEncoder().encode(settings))
+        #expect(restored.modelShortcuts(forProviderID: "second") == .init())
+    }
+
+    @Test("Custom Provider defaults keep a current None visible even when following the CLI")
+    func liveEffortShortcut() {
+        let profile = CodexProviderProfile(id: "team", name: "Team", baseURL: "https://example.com", model: "model", environmentKey: "API_KEY")
+        let settings = CodexSettings(providers: [profile])
+        let defaults = settings.modelShortcuts(forProviderID: "team")
+        let selection = AgentModelSelection(model: "model", effort: "none")
+        #expect(defaults.efforts == ["none"])
+        #expect(defaults.shows(effort: "none", selection: selection))
+    }
+
     @Test("Legacy single-model profiles and new lists keep the launch default")
     func persistence() throws {
         let legacy = Data(#"{"id":"team","name":"Team","base_url":"https://example.com","model":"model-a","environment_key":"API_KEY"}"#.utf8)

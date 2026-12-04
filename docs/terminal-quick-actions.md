@@ -286,7 +286,8 @@ Main, detached and split workspaces use the same horizontally scrolling,
 fixed-height strip. Switching the target recreates the strip's transient state,
 so an old pane's async result cannot replace the new pane's model list or error.
 Without Provider defaults, every discovered model and the selected model's
-supported efforts is initially visible. The current choice has a tinted background and checkmark.
+supported efforts is initially visible, except for custom Codex Providers as
+described below. The current choice has a tinted background and checkmark.
 Model and effort buttons use the same regular bordered controls, callout font and
 minimum label height as Commands and Quick Phrases; the selected choice keeps its accent color.
 Right-click a button to hide it, or open the adjacent customization popover to
@@ -319,8 +320,14 @@ not the Agent's launch model or reasoning effort.
 New Agent tabs and the first Agent tab in a new session copy the actual selected
 Provider's defaults once. An omitted Provider uses the Host's configured default;
 when that also follows the CLI, it uses the current CLI configuration's defaults.
+Custom Codex Providers without saved button preferences initially hide None and
+show the other effort buttons. The verified current effort always remains visible,
+including None when active. The custom catalog lists all generic effort levels
+without confirming endpoint support; Model Shortcuts can explicitly enable None.
+Official login and current CLI configuration keep their existing defaults, and an
+explicitly saved selection (including all buttons) takes precedence.
 Later Provider edits affect future tabs only. Each tab keeps its own creation
-snapshot for Restore Defaults (all buttons when no defaults were configured).
+snapshot for Restore Defaults.
 Fork tabs that keep the source Provider also copy the source tab's model
 shortcut preferences. Selecting a different Provider copies its defaults once.
 The explicit Current CLI configuration choice uses the CLI configuration's
