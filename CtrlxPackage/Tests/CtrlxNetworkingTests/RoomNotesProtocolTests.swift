@@ -17,7 +17,7 @@ struct RoomNotesProtocolTests {
     func roundTrip() throws {
         let room = UUID()
         let note = RoomNote(id: UUID(), text: "  A thought 👩🏽‍💻\n", createdAt: .distantPast, updatedAt: .distantFuture)
-        let operations: [ManageRoomNotes.Operation] = [.list, .save(id: note.id, text: note.text, expectedText: nil), .delete(id: note.id), .importLegacy([note])]
+        let operations: [ManageRoomNotes.Operation] = [.list, .save(id: note.id, text: note.text, expectedText: nil), .setCompleted(id: note.id, completed: true), .setCompleted(id: note.id, completed: false), .delete(id: note.id), .importLegacy([note])]
         for operation in operations {
             let command = ManageRoomNotes(roomID: room, operation: operation).commandType
             #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command)) == command)
@@ -59,9 +59,11 @@ struct RoomNotesProtocolTests {
         let old = SessionStateMessage(pairId: "old", paneStates: [:])
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(old)).roomNotesRevision == nil)
         #expect(old.supportsRoomNoteImages == nil)
-        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision, supportsRoomNoteImages: true)
+        #expect(old.supportsRoomNoteCompletion == nil)
+        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision, supportsRoomNoteImages: true, supportsRoomNoteCompletion: true)
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).roomNotesRevision == revision)
         #expect(state.withPairId("viewer").roomNotesRevision == revision)
         #expect(state.withPairId("viewer").supportsRoomNoteImages == true)
+        #expect(state.withPairId("viewer").supportsRoomNoteCompletion == true)
     }
 }

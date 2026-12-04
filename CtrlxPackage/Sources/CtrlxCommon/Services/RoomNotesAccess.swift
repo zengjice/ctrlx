@@ -7,13 +7,15 @@ public struct RoomNotesAccess {
     public let isAvailable: () -> Bool
     public let revision: () -> UUID?
     public let supportsImages: () -> Bool
+    public let supportsCompletion: () -> Bool
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
         self.perform = perform
         self.supportsImages = supportsImages
+        self.supportsCompletion = supportsCompletion
     }
 }
 
@@ -22,6 +24,7 @@ public extension RoomNotesAccess {
         roomID: UUID,
         revision: @escaping () -> UUID?,
         supportsImages: @escaping () -> Bool = { true },
+        supportsCompletion: @escaping () -> Bool = { true },
         request: @escaping (ManageRoomNotes) async throws -> RoomNotesReply
     ) -> Self {
         let send: (ManageRoomNotes.Operation) async throws -> RoomNotesReply = { operation in
@@ -54,7 +57,10 @@ public extension RoomNotesAccess {
             }
             throw RoomNotesWire.Failure("The Host did not return Room notes.")
         }
-        return .init(revision: revision, supportsImages: supportsImages) { operation in
+        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion) { operation in
+            if case .setCompleted = operation, !supportsCompletion() {
+                throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
+            }
             switch operation {
             case .list: return try await read()
             case let .saveContent(_, content, _):
@@ -83,6 +89,7 @@ public extension RoomNotesAccess {
                     offset = end
                 }
             case .save,
+                 .setCompleted,
                  .delete:
                 guard case .acknowledged = try await send(operation) else {
                     throw RoomNotesWire.Failure("The Host did not confirm the note change.")
@@ -99,7 +106,7 @@ public extension RoomNotesAccess {
 
 public extension ViewerRelayClient {
     func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
-        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }) { request in
+        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }) { request in
             let response = try await self.sendCommand(request, paneId: "").get()
             guard response.success, let reply = response.roomNotes else {
                 throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return Room notes.")

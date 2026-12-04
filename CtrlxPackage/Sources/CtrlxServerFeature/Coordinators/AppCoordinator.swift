@@ -4342,7 +4342,8 @@
                     supportsResourceAuthorization: await self?.agentBrowser.supportsResourceGrants,
                     sessionTabLayouts: await self?.sharedSessionTabLayouts,
                     roomNotesRevision: await self?.agentNotes.revision,
-                    supportsRoomNoteImages: true
+                    supportsRoomNoteImages: true,
+                    supportsRoomNoteCompletion: true
                 )
             }
 

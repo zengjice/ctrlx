@@ -100,6 +100,7 @@ final public class ViewerRelayClient {
     public private(set) var resourceRooms: [ResourceRoom] = []
     public private(set) var roomNotesRevision: UUID?
     public private(set) var hostSupportsRoomNoteImages = false
+    public private(set) var hostSupportsRoomNoteCompletion = false
     public var hostSupportsRoomNotes: Bool {
         roomNotesRevision != nil
     }
@@ -422,6 +423,7 @@ final public class ViewerRelayClient {
             resourceRooms = []
             roomNotesRevision = nil
             hostSupportsRoomNoteImages = false
+            hostSupportsRoomNoteCompletion = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -638,11 +640,13 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
         case .manageRoomNotes where !hostSupportsRoomNotes:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
-        case let .manageRoomNotes(request) where !hostSupportsRoomNoteImages:
+        case let .manageRoomNotes(request):
             switch request.operation {
             case .saveContent,
                  .writeChunk:
-                return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in Room notes."))
+                guard hostSupportsRoomNoteImages else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in Room notes.")) }
+            case .setCompleted:
+                guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete Room notes.")) }
             default: break
             }
         case .resourceTab where !hostSupportsIndependentResources:
@@ -1499,6 +1503,7 @@ final public class ViewerRelayClient {
             resourceRooms = sessionState.independentResources?.rooms ?? []
             roomNotesRevision = sessionState.roomNotesRevision
             hostSupportsRoomNoteImages = sessionState.supportsRoomNoteImages == true
+            hostSupportsRoomNoteCompletion = sessionState.supportsRoomNoteCompletion == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2138,6 +2143,7 @@ final public class ViewerRelayClient {
             fileRequests.reset()
             roomNotesRevision = nil
             hostSupportsRoomNoteImages = false
+            hostSupportsRoomNoteCompletion = false
             sharedReads.reset()
             readCache.reset()
             peerTransport.reset()

@@ -93,7 +93,8 @@ final class AgentNotesStore {
                 let legacy = try decoder.decode(LegacyArchive.self, from: data)
                 archive = Archive(version: 2, collections: [], pendingPaneCollections: legacy.collections)
             case 2,
-                 3:
+                 3,
+                 4:
                 archive = try decoder.decode(Archive.self, from: data)
             default:
                 throw NoteError("These notes were saved by a newer version of CtrlX.")
@@ -271,6 +272,7 @@ final class AgentNotesStore {
             return .acknowledged
         case .save,
              .saveContent,
+             .setCompleted,
              .delete,
              .importLegacy:
             _ = try apply(request.operation, for: scope)
@@ -352,6 +354,15 @@ final class AgentNotesStore {
             var updated = collections
             updated[scope] = notes
             try commit(updated)
+        case let .setCompleted(id, completed):
+            var notes = notes(for: scope)
+            guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
+            guard notes[index].isCompleted != completed else { return notes }
+            notes[index].completedAt = completed ? now : nil
+            notes[index].updatedAt = now
+            var updated = collections
+            updated[scope] = notes
+            try commit(updated)
         case let .delete(id): try delete(id, for: scope)
         case let .importLegacy(legacy):
             var notes = notes(for: scope)
@@ -396,10 +407,12 @@ final class AgentNotesStore {
         let scopes = Set(updated.keys).union(imports.keys)
         let entries = scopes.map { Collection(scope: $0, notes: updated[$0] ?? [], importedIDs: imports[$0]) }
         let legacy = pending.map { LegacyCollection(scope: $0.key, notes: $0.value) }
-        // Old Hosts must refuse image archives rather than rewriting them as plain text.
+        // Older Hosts must refuse archives whose state they cannot preserve.
         let hasImages = entries.contains { $0.notes.contains { $0.richContent != nil } }
             || legacy.contains { $0.notes.contains { $0.richContent != nil } }
-        let data = try JSONEncoder().encode(Archive(version: hasImages ? 3 : 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
+        let hasCompleted = entries.contains { $0.notes.contains(where: \.isCompleted) }
+            || legacy.contains { $0.notes.contains(where: \.isCompleted) }
+        let data = try JSONEncoder().encode(Archive(version: hasCompleted ? 4 : hasImages ? 3 : 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
         preferences.setData(entries.isEmpty && legacy.isEmpty ? nil : data, Self.storageKey)
         collections = updated
         pendingPaneNotes = pending

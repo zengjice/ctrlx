@@ -6,13 +6,19 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
     public let createdAt: Date
     public var updatedAt: Date
     public var richContent: RoomNoteContent?
+    public var completedAt: Date?
 
-    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil) {
+    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.richContent = richContent
+        self.completedAt = completedAt
+    }
+
+    public var isCompleted: Bool {
+        completedAt != nil
     }
 
     public var content: RoomNoteContent {
@@ -37,6 +43,7 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case save(id: UUID, text: String, expectedText: String?)
         case saveContent(id: UUID, content: RoomNoteContent, expectedContent: RoomNoteContent?)
         case writeChunk(transferID: UUID, offset: Int, total: Int, data: Data)
+        case setCompleted(id: UUID, completed: Bool)
         case delete(id: UUID)
         case importLegacy([RoomNote])
     }
@@ -122,6 +129,7 @@ public extension CommandType {
             case .save: "save"
             case .saveContent: "saveContent"
             case .writeChunk: "writeChunk"
+            case .setCompleted: "setCompleted"
             case .delete: "delete"
             case .importLegacy: "importLegacy"
             case .importChunk: "importChunk"

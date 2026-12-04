@@ -21,6 +21,11 @@ public struct RoomNotesView: View {
         let busy: Bool
     }
 
+    private struct CardPageID: Hashable {
+        let page: Int
+        let showingDone: Bool
+    }
+
     @State private var loading = true
     @State private var didLoad = false
     @State private var loadError: String?
@@ -28,6 +33,7 @@ public struct RoomNotesView: View {
     @State private var originalContent: RoomNoteContent?
     @State private var pendingID = UUID()
     @State private var editing: Bool
+    @State private var showingDone = false
     @State private var noteID: UUID?
     @State private var draft = RoomNoteContent()
     @State private var editorID = UUID()
@@ -60,12 +66,24 @@ public struct RoomNotesView: View {
         AgentNotePalette.color(at: noteID.flatMap { id in notes.firstIndex { $0.id == id } } ?? 0)
     }
 
+    private var visibleNotes: [RoomNote] {
+        notes.filter { $0.isCompleted == showingDone }
+    }
+
+    private var doneCount: Int {
+        notes.count(where: \.isCompleted)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
+                if showingDone, !editing {
+                    Button { showingDone = false } label: { Symbols.chevronLeft.image }
+                        .help("Show active notes").accessibilityLabel("Show Active Notes")
+                }
                 Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(editing ? (noteID == nil ? "New Note" : "Note") : "Room Notes").font(.headline)
+                    Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Room Notes")).font(.headline)
                     Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
@@ -105,15 +123,6 @@ public struct RoomNotesView: View {
                 ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load this Room's notes.")
             } else if editing {
                 editor
-            } else if notes.isEmpty {
-                VStack(spacing: 14) {
-                    Symbols.noteText.image.font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
-                    Text("No notes for this Room yet").font(.headline)
-                    Text("Paste text or an image to keep with this Room.").foregroundStyle(.secondary)
-                    Button("New Note") { Task { await beginNew() } }.buttonStyle(.borderedProminent)
-                        .disabled(!didLoad)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 cards
             }
@@ -145,7 +154,10 @@ public struct RoomNotesView: View {
                 catch { return }
                 close()
             }
-            .onChange(of: notes.count) { _, count in selectedIndex = min(selectedIndex, max(0, count - 1)) }
+            .onChange(of: visibleNotes.count) { _, count in selectedIndex = min(selectedIndex, max(0, count - 1)) }
+            .onChange(of: showingDone) { _, _ in page = 0
+                selectedIndex = 0
+            }
     }
 
     private var editor: some View {
@@ -166,8 +178,11 @@ public struct RoomNotesView: View {
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
             HStack {
-                if let noteID {
-                    Button(role: .destructive) { Task { await delete(noteID) } } label: { Label("Delete", symbol: .trash) }
+                if let note = notes.first(where: { $0.id == noteID }) {
+                    Button { Task { await toggleCompleted(note) } } label: { Label(note.isCompleted ? "Restore" : "Done", symbol: .checkmarkCircle) }
+                        .buttonStyle(.bordered).tint(.green)
+                        .disabled(!access.supportsCompletion())
+                        .accessibilityIdentifier("agent-note-editor-done")
                     Button { copy(draft) } label: { Label("Copy", symbol: .docOnDoc) }.disabled(!hasContent)
                 }
                 Spacer()
@@ -185,12 +200,23 @@ public struct RoomNotesView: View {
     private var cards: some View {
         GeometryReader { geometry in
             let pageSize = max(1, min(7, Int((geometry.size.width - 80) / 100)))
-            let pageCount = max(1, (notes.count + pageSize - 1) / pageSize)
+            let pageCount = max(1, (visibleNotes.count + pageSize - 1) / pageSize)
             let currentPage = min(page, pageCount - 1)
             let start = currentPage * pageSize
-            let visible = Array(notes.dropFirst(start).prefix(pageSize))
+            let visible = Array(visibleNotes.dropFirst(start).prefix(pageSize))
             VStack(spacing: 0) {
                 ZStack {
+                    if visibleNotes.isEmpty {
+                        VStack(spacing: 14) {
+                            (showingDone ? Symbols.checkmarkCircle : Symbols.noteText).image.font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
+                            Text(showingDone ? "No done notes yet" : "No active notes for this Room").font(.headline)
+                            Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this Room.").foregroundStyle(.secondary)
+                            if !showingDone {
+                                Button("New Note") { Task { await beginNew() } }.buttonStyle(.borderedProminent)
+                            }
+                        }
+                        .padding(20)
+                    }
                     ForEach(Array(visible.enumerated()), id: \.element.id) { index, note in
                         let position = AgentNoteFanPosition(index: index, count: visible.count, width: geometry.size.width)
                         let positioned = (expanded && !closing) || reduceMotion
@@ -198,6 +224,25 @@ public struct RoomNotesView: View {
                             AgentNoteCard(note: note, colorIndex: start + index, selected: selectedIndex == start + index)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Note \(start + index + 1): \(String(note.text.prefix(100)))")
+                        .accessibilityHint("Open and select all text")
+                        .accessibilityIdentifier("agent-note-open-\(note.id)")
+                        .overlay(alignment: .bottomTrailing) {
+                            Button { Task { await toggleCompleted(note) } } label: {
+                                (note.isCompleted ? Symbols.checkmarkCircleFill : Symbols.checkmarkCircle).image
+                                    .font(.system(size: 25, weight: .medium))
+                                    .foregroundStyle(.green)
+                                    .background(.background.opacity(0.85), in: Circle())
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!access.supportsCompletion())
+                            .help(access.supportsCompletion() ? (note.isCompleted ? "Restore note" : "Mark as done") : "Update the Host Mac to complete Room notes.")
+                            .accessibilityLabel(note.isCompleted ? "Restore Note" : "Done")
+                            .accessibilityIdentifier("agent-note-done-\(note.id)")
+                            .padding(7)
+                        }
                         .rotationEffect(.degrees(positioned ? position.angle : 0), anchor: .bottom)
                         .scaleEffect(positioned ? 1 : 0.15, anchor: .bottom)
                         .offset(
@@ -216,16 +261,15 @@ public struct RoomNotesView: View {
                             Button("Open") { open(note) }
                             Button("Copy") { copy(note.content) }
                             Divider()
-                            Button("Delete", role: .destructive) { Task { await delete(note.id) } }
+                            Button(note.isCompleted ? "Restore" : "Done") { Task { await toggleCompleted(note) } }
+                                .disabled(!access.supportsCompletion())
                         }
-                        .accessibilityLabel("Note \(start + index + 1): \(String(note.text.prefix(100)))")
-                        .accessibilityHint("Open and select all text")
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 HStack {
-                    Text("\(notes.count) notes · Select a card to copy or edit")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(showingDone ? "\(visibleNotes.count) done notes" : "\(visibleNotes.count) notes · Select a card to copy or edit")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer()
                     if pageCount > 1 {
                         Button { page = max(0, currentPage - 1)
@@ -238,6 +282,26 @@ public struct RoomNotesView: View {
                         } label: { Symbols.chevronRight.image }
                             .disabled(currentPage == pageCount - 1).accessibilityLabel("Next Notes")
                     }
+                    Button { showingDone.toggle() } label: {
+                        Symbols.trash.image
+                            .font(.system(size: 28, weight: .regular))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(showingDone ? .primary : .secondary)
+                            .frame(width: 44, height: 44)
+                            .background(showingDone ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(alignment: .topTrailing) {
+                                Text("\(doneCount)").font(.caption2.bold().monospacedDigit())
+                                    .foregroundStyle(.white).padding(.horizontal, 5)
+                                    .frame(minWidth: 18, minHeight: 18)
+                                    .background(.tint, in: Capsule())
+                                    .accessibilityHidden(true)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .help(showingDone ? "Show active notes" : "View done notes")
+                    .accessibilityLabel("Done Notes")
+                    .accessibilityValue("\(doneCount) done notes")
+                    .accessibilityIdentifier("agent-notes-done-list")
                 }
                 .padding(20)
             }
@@ -249,11 +313,11 @@ public struct RoomNotesView: View {
                 return .handled
             }
             .onKeyPress(.return) {
-                guard !notes.isEmpty else { return .ignored }
-                open(notes[min(selectedIndex, notes.count - 1)])
+                guard !visibleNotes.isEmpty else { return .ignored }
+                open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
                 return .handled
             }
-            .task(id: currentPage) {
+            .task(id: CardPageID(page: currentPage, showingDone: showingDone)) {
                 expanded = false
                 await Task.yield()
                 guard !Task.isCancelled else { return }
@@ -278,8 +342,8 @@ public struct RoomNotesView: View {
     }
 
     private func moveSelection(_ delta: Int, pageSize: Int) {
-        guard !notes.isEmpty else { return }
-        selectedIndex = min(max(0, selectedIndex + delta), notes.count - 1)
+        guard !visibleNotes.isEmpty else { return }
+        selectedIndex = min(max(0, selectedIndex + delta), visibleNotes.count - 1)
         page = selectedIndex / pageSize
     }
 
@@ -341,6 +405,7 @@ public struct RoomNotesView: View {
         originalContent = nil
         pendingID = UUID()
         draft = RoomNoteContent()
+        showingDone = false
         editing = true
         editorID = UUID()
     }
@@ -364,12 +429,15 @@ public struct RoomNotesView: View {
         editing = true
     }
 
-    private func delete(_ id: UUID) async {
+    private func toggleCompleted(_ note: RoomNote) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        if editing {
+            guard await saveDraft() else { return }
+        }
         do {
-            notes = try await access.perform(.delete(id: id))
+            notes = try await access.perform(.setCompleted(id: note.id, completed: !note.isCompleted))
             noteID = nil
             originalContent = nil
             pendingID = UUID()
@@ -396,8 +464,10 @@ struct AgentNoteCard: View {
                 RoomNoteThumbnail(image: image).frame(maxWidth: .infinity, maxHeight: 90)
             }
             Text(note.preview).font(.system(size: 14)).foregroundStyle(.primary)
+                .strikethrough(note.isCompleted)
                 .lineLimit(note.richContent == nil ? 9 : 4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary)
+                .padding(.trailing, 34)
         }
         .padding(18)
         .frame(width: 184, height: 244)

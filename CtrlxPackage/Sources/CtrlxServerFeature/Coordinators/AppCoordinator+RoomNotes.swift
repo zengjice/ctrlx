@@ -14,6 +14,8 @@ extension AppCoordinator {
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.roomNotesRevision
         }, supportsImages: { [weak self] in
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteImages == true
+        }, supportsCompletion: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteCompletion == true
         }) { [weak self] operation in
             guard let self, let client = self.viewerConnectionManager?.connection(for: hostID)?.relayClient else {
                 throw ViewerRelayClientError.notConnected
