@@ -34,6 +34,10 @@
             fatalError("init(coder:) has not been implemented")
         }
 
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
         override func draw(_ dirtyRect: NSRect) {
             guard showsIndicator, isFocused else { return }
 
@@ -214,6 +218,16 @@
             bounds.contains(point) ? self : nil
         }
 
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            // A plain click should fit the terminal even when it also activates its detached window.
+            guard
+                let interactive = interactiveView, interactive.fitsOnWindowActivationClick,
+                interactive.onContentClick != nil,
+                let event, event.type == .leftMouseDown, canRequestContentFit(for: event) else { return false }
+            let point = interactive.convert(event.locationInWindow, from: nil)
+            return !interactive.isClickOnInterceptableURL(at: point, allowedSchemes: TerminalURLDetector.defaultAllowedSchemes)
+        }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             if let existing = trackingArea {
@@ -308,13 +322,17 @@
             }
         }
 
-        override func mouseDown(with event: NSEvent) {
-            cancelContentClick()
-            contentClickEligible = event.clickCount == 1
+        private func canRequestContentFit(for event: NSEvent) -> Bool {
+            event.clickCount == 1
                 && event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
                 && interactiveView?.isEditorActive == false
                 && interactiveView?.terminalView.hasMarkedText() == false
                 && interactiveView?.shouldReportMouseEvent(event) == false
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            cancelContentClick()
+            contentClickEligible = canRequestContentFit(for: event)
             voicePress.cancel()
             voiceOwnsMouseSequence = false
             if
@@ -758,6 +776,7 @@
         private var pendingFocusRestoration = false
         /// A completed plain content click, separate from programmatic focus and selections.
         var onContentClick: (@MainActor () -> Void)?
+        var fitsOnWindowActivationClick = false
         var onContextMenu: (@MainActor () -> [ContextMenuItem])?
 
         func contentMenuItems(for event: NSEvent) -> [ContextMenuItem]? {

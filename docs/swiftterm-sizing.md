@@ -385,6 +385,7 @@ After resizing, programmatic terminal focus or the next ordinary single click in
 content fits that terminal's owned tmux window once, using the current scene/split
 viewport. Repeated focus changes or clicks with the same successfully fitted target
 grid do not fit again.
+A plain content click can activate an independent window and request the same Fit.
 Moving a terminal right or back left reuses this focus path for both Local and Viewer,
 including when the mounted view changes but its tmux window ID stays the same.
 Only a programmatic first-responder transition requests focus Fit. Mouse-down only
