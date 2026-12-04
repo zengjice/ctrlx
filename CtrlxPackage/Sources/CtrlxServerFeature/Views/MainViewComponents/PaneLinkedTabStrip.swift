@@ -283,6 +283,7 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
     let selection: TabDragPayload?
     let rightSide: Bool
     let title: (TabDragPayload) -> String
+    let onSelect: (TabDragPayload) -> Void
     let onDrop: ([TabDragPayload], WorkbenchTabDropPlacement) -> Bool
     let onEndDrop: ([TabDragPayload], WorkbenchTabDropPlacement) -> Bool
     let onUngroup: (TabDragPayload) -> Void
@@ -415,7 +416,7 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         let countLabel = members.count == 1 ? "1 tab" : "\(members.count.formatted()) tabs"
         let windowIDs = Set(members.compactMap(\.windowId))
         let progress = expandedGroup == id ? nil : panes.lazy.filter { windowIDs.contains($0.stableWindowId) }.effectiveProgress
-        return Button { expandedGroup = expandedGroup == id ? nil : id } label: {
+        return Button { onSelect(member ?? first) } label: {
             HStack(spacing: 5) {
                 Text(name).lineLimit(1).frame(maxWidth: 125)
                 Text(members.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
@@ -439,8 +440,12 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 3).padding(.vertical, 3)
-        .help("\(name) · \(countLabel)")
+        .help("\(name) · \(countLabel)\nClick to open the last selected tab; double-click to show tabs.")
         .accessibilityLabel("\(name), \(countLabel)")
+        .accessibilityIdentifier("tab-group-header")
+        .accessibilityHint("Click to open the last selected tab; double-click to show tabs.")
+        .accessibilityAction(named: Text("Show Tabs")) { expandedGroup = expandedGroup == id ? nil : id }
+        .simultaneousGesture(TapGesture(count: 2).onEnded { expandedGroup = expandedGroup == id ? nil : id })
         .accessibilityValue(progress.map { "Terminal progress \($0.accessibilityValueString)" } ?? "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {

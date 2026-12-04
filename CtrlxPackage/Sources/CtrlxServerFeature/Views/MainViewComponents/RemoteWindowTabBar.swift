@@ -207,12 +207,25 @@ struct RemoteWindowTabBar: View {
         return PaneLinkedTabStrip(
             order: order, sessionOrder: effectiveTabOrder, tabs: sessionTabs, panes: groupPanes,
             paneOrder: RoomFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
-            rightSide: rightSide, title: tabTitle, onDrop: handleDrop,
+            rightSide: rightSide, title: tabTitle, onSelect: selectTab, onDrop: handleDrop,
             onEndDrop: { handleEndDrop(payloads: $0, section: section, placement: $1) },
             onUngroup: ungroup, onGroupMoved: { _ in }, trailingDropID: "remote-tab-trailing-drop-\(section.rawValue)"
         ) {
             tabView(for: $0)
         } accessory: { EmptyView() }
+    }
+
+    private func selectTab(_ tab: TabDragPayload) {
+        switch tab {
+        case let .window(id):
+            if let window = windows.first(where: { $0.stableId == id }) {
+                onSelectWindow(window)
+            }
+        case let .file(id): onSelectFileTab?(id)
+        case let .browser(id): onSelectBrowserTab(id)
+        case .git,
+             .fileExplorer: break
+        }
     }
 
     private func tabTitle(_ tab: TabDragPayload) -> String {
