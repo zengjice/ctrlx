@@ -55,6 +55,83 @@
 
         private enum UIError: Error { case missing(String) }
 
+        @Test(arguments: ["host", "configuration", "run"])
+        func listRowsCanBeOpenedAgainAfterGoingBack(destination: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let node = AgentWorkflowNode(name: "Brief", content: .init(text: "Fixture task"))
+            let definition = AgentWorkflowDefinition(name: "Reopen workflow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            run.status = .completed
+            var reads = 0
+            let endpoint = AgentWorkflowEndpoint(id: "reopen-fixture", name: "Private Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions:
+                    if destination == "host" {
+                        reads += 1
+                    }
+                    response.definitions = .init(items: [.init(definition)], nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(run)], nextOffset: nil)
+                case .definition:
+                    reads += 1
+                    response.definition = definition
+                case .run:
+                    reads += 1
+                    response.run = .init(run, currentInstances: [])
+                case .runDefinition: response.definition = definition
+                case .invocations: response.invocations = .init(items: [], nextOffset: nil)
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                default: Issue.record("Unexpected request while reopening a workflow")
+                }
+                return response
+            }
+            let navigation = AgentWorkflowNavigation()
+            let originalPath: [AgentWorkflowNavigation.Destination] = destination == "host" ? [] : [.host(endpoint.id)]
+            navigation.path = originalPath
+            let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, navigation: navigation)
+                .environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            let rowID: String
+            let target: AgentWorkflowNavigation.Destination
+            switch destination {
+            case "host":
+                rowID = "workflow-open-host-\(endpoint.id)"
+                target = .host(endpoint.id)
+            case "configuration":
+                rowID = "workflow-open-configuration-\(definition.id)"
+                target = .configuration(route: endpoint.id, hostID: hostID, id: definition.id)
+            default:
+                rowID = "workflow-open-run-\(run.id)"
+                target = .run(route: endpoint.id, hostID: hostID, id: run.id)
+            }
+            for attempt in 0..<3 {
+                try await waitUntil { element(rowID, in: window) != nil }
+                hosting.layoutSubtreeIfNeeded()
+                let previousReads = reads
+                let entry = try #require(element(rowID, in: window))
+                try #require(press(entry))
+                if destination != "host" {
+                    _ = press(entry)
+                }
+                do {
+                    try await waitUntil { navigation.path == originalPath + [target] && reads > previousReads }
+                } catch {
+                    Issue.record("Open \(destination), attempt \(attempt + 1): path \(navigation.path), reads \(reads), previously \(previousReads)")
+                    throw error
+                }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { navigation.path.removeLast() }
+                try await waitUntil { navigation.path == originalPath && element(rowID, in: window) != nil }
+            }
+        }
+
         private func waitUntil(_ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {

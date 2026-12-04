@@ -36,6 +36,7 @@ public struct AgentWorkflowsView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityIdentifier("workflow-open-host-\(endpoint.id)")
                         .listRowBackground(endpoint.id == "local" ? Color.accentColor.opacity(0.08) : nil)
                     }
                     if endpoints().isEmpty {
@@ -78,6 +79,27 @@ public struct AgentWorkflowsView: View {
             }
         }
         .accessibilityIdentifier("agent-workflows")
+    }
+}
+
+@MainActor
+private struct AgentWorkflowListLink<Content: View>: View {
+    let destination: AgentWorkflowNavigation.Destination
+    let navigation: AgentWorkflowNavigation
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        #if os(macOS)
+            // List can retain a NavigationLink's selection after going back.
+            // Each click should push, even when it targets the same row again.
+            Button {
+                guard navigation.path.last != destination else { return }
+                navigation.path.append(destination)
+            } label: { content }
+                .buttonStyle(.plain)
+        #else
+            NavigationLink(value: destination) { content }
+        #endif
     }
 }
 
@@ -142,11 +164,12 @@ private struct AgentWorkflowHostView: View {
                     TextField("Filter by tag", text: $tagFilter)
                     ForEach(filteredDefinitions) { definition in
                         HStack {
-                            NavigationLink(value: AgentWorkflowNavigation.Destination.configuration(route: endpoint.id, hostID: configurations.hostID, id: definition.id)) {
+                            AgentWorkflowListLink(destination: .configuration(route: endpoint.id, hostID: configurations.hostID, id: definition.id), navigation: navigation) {
                                 definitionLabel(definition)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
                             }
+                            .accessibilityIdentifier("workflow-open-configuration-\(definition.id)")
                             Button { starting = definition } label: { Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly) }
                                 .buttonStyle(.borderless)
                                 .disabled(duplicating || !endpoint.isConnected)
@@ -165,7 +188,7 @@ private struct AgentWorkflowHostView: View {
                 Section("Runs") {
                     ForEach(runs ?? []) { run in
                         HStack {
-                            NavigationLink(value: AgentWorkflowNavigation.Destination.run(route: endpoint.id, hostID: configurations.hostID, id: run.id)) {
+                            AgentWorkflowListLink(destination: .run(route: endpoint.id, hostID: configurations.hostID, id: run.id), navigation: navigation) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(run.name)
                                     runStatusLabel(run)
@@ -176,6 +199,7 @@ private struct AgentWorkflowHostView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
+                            .accessibilityIdentifier("workflow-open-run-\(run.id)")
                             if run.status.isTerminal {
                                 deleteButton(run).labelStyle(.iconOnly).buttonStyle(.borderless)
                                     .help("Delete run")
