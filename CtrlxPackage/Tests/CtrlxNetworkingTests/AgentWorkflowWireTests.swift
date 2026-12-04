@@ -5,6 +5,34 @@ import Foundation
 import Testing
 
 struct AgentWorkflowWireTests {
+    @Test(arguments: [false, true])
+    func runSummariesIncludeAgentsAndDecodeOlderHosts(contentOnly: Bool) throws {
+        let hostID = UUID()
+        let agents = ["Workspace · Developer", "Workspace · Reviewer"].enumerated().map { index, name in
+            AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: Int32(100 + index), processRuntimeID: "runtime-\(index)",
+                workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%\(index)", conversationID: "native-\(index)", displayName: name, workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+        }
+        let nodes = contentOnly
+            ? [AgentWorkflowNode(name: "Brief", content: .init(text: "Task"))]
+            : [0, 1, 0].enumerated().map { step, agent in AgentWorkflowNode(name: "Step \(step)", agentInstanceID: agents[agent].id) }
+        let edges = zip(nodes, nodes.dropFirst()).map { AgentWorkflowEdge(source: $0.0.id, target: $0.1.id) }
+        let definition = AgentWorkflowDefinition(name: "Work", hostID: hostID, nodes: nodes, edges: edges, entryNodeID: nodes[0].id)
+        try definition.validate()
+        let run = AgentWorkflowRun(definition: definition, instances: contentOnly ? [] : agents, createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let summary = AgentWorkflowRunSummary(run)
+        #expect(summary.agentNames == (contentOnly ? [] : ["Workspace · Developer", "Workspace · Reviewer"]))
+        let data = try JSONEncoder().encode(summary)
+        #expect(try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: data) == summary)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "agentNames")
+        let old = try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(old.agentNames == nil && old.id == summary.id && old.status == summary.status)
+    }
+
     @Test
     func startRejectionRoundTripsAndAbsentFieldRemainsUnconfirmed() throws {
         let hostID = UUID()
