@@ -182,7 +182,7 @@ public struct MacOrbiePanelView: View {
                         } else {
                             Spacer(minLength: 0)
                         }
-                        if status != .ready, status != .working {
+                        if status != .ready, status != .working, status != .confirming, status != .verifying {
                             statusCard.padding(.horizontal, 20).padding(.vertical, 10)
                         }
                         if let notice {

@@ -2381,6 +2381,11 @@ actions retain the shared per-conversation model-switch guards. Operation errors
 remain visible even while a different reply is pending. Give to Orbie stages a
 report as its draft and selects Orbie only after staging succeeds.
 
+Normal delivery confirmation, work and reply verification use the inline chat
+pending row without an extra status card above the composer. The header keeps
+its phase label. Setup, human input, uncertain results, failure and recovery
+retain their actionable cards.
+
 Return sends, Shift+Return adds a line, and native IME composition consumes its
 own Return before submission handling. Cmd-K opens the native options menu;
 Escape closes a popup before dismissing the window. Background completion does

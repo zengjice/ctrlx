@@ -300,8 +300,8 @@ struct OrbiePanelRedesignTests {
         try await f.cleanup()
     }
 
-    @Test(arguments: [ColorScheme.light, .dark], [AgentWorkflowInvocationStatus.running, .uncertain])
-    func nativePanelShowsActionablePendingReplyAndKeepsComposerVisible(scheme: ColorScheme, delivery: AgentWorkflowInvocationStatus) async throws {
+    @Test(arguments: [ColorScheme.light, .dark], ["confirming", "working", "verifying", "uncertain"])
+    func nativePanelShowsActionablePendingReplyAndKeepsComposerVisible(scheme: ColorScheme, phase: String) async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
@@ -313,8 +313,11 @@ struct OrbiePanelRedesignTests {
             let original = await f.orbie()
             try await original.create(pluginID: "codex", providerID: nil)
             var message = try AgentMessage(instance: #require(original.instance), text: "Review the Orbie panel interaction and suggest the next step.")
-            message.status = delivery
-            if delivery == .uncertain {
+            message.status = phase == "confirming" ? .awaitingAcceptance : phase == "uncertain" ? .uncertain : .running
+            if phase == "verifying" {
+                message.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: "turn", transcriptPath: "/isolated/transcript", text: "candidate")
+            }
+            if phase == "uncertain" {
                 var activity = AgentTurnActivityLog()
                 activity.record(id: "read", kind: .file, text: "Read panel.swift")
                 message.activity = activity.entries
@@ -337,7 +340,7 @@ struct OrbiePanelRedesignTests {
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(250))
             hosting.layoutSubtreeIfNeeded()
-            let identifiers = ["orbie-panel-terminal", "orbie-panel-draft", "orbie-panel-send"] + (delivery == .uncertain ? ["orbie-panel-open-agent"] : [])
+            let identifiers = ["orbie-panel-terminal", "orbie-panel-draft", "orbie-panel-send"] + (phase == "uncertain" ? ["orbie-panel-open-agent"] : [])
             for identifier in identifiers {
                 let control = try #require(find(identifier, in: hosting))
                 let selector = NSSelectorFromString("accessibilityFrame")
@@ -345,9 +348,9 @@ struct OrbiePanelRedesignTests {
                 let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(control, selector)
                 #expect(frame.width > 0 && frame.height > 0 && window.frame.contains(frame), Comment(rawValue: "\(identifier): \(frame), window: \(window.frame)"))
             }
-            let expected = delivery == .uncertain ? "Read panel.swift" : "Working…"
+            let expected = phase == "uncertain" ? "Read panel.swift" : "Working…"
             _ = try await waitForConversation("document.querySelector('.pending-status .activity-label')?.textContent==='\(expected)' && document.querySelector('.reply').hidden && !!document.querySelector('.pending-actions button')", in: hosting)
-            if delivery == .running {
+            if phase != "uncertain" {
                 #expect(find("orbie-panel-open-agent", in: hosting) == nil)
             }
             #expect(find("orbie-panel-search", in: hosting) == nil)
