@@ -31,6 +31,17 @@ extension AppCoordinator {
             + agentSimulator.sharedSimulatorTabs.compactMap(\.resourceSessionID)
         resourceRooms.retainResources(in: Set(ids))
         tmuxService.resourceRooms = resourceRooms.sessions.filter { (try? resourceRooms.resolve($0.id)) != nil }
+        let panes = tmuxService.layoutPanes
+        if workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
+            var retainedRooms = Set(tmuxService.resourceRooms.map(\.id))
+            if let recovery = workspaceRecovery, recovery.phase != .ready || recovery.snapshot?.recovery != nil {
+                retainedRooms.formUnion(recovery.snapshot?.sessions.map(\.id) ?? [])
+            }
+            agentNotes.reconcile(
+                hostID: nil, livePanes: panes.compactMap(\.workspaceIdentity),
+                resourceRoomIDs: retainedRooms
+            )
+        }
     }
 
     func handleResourceTab(_ request: ResourceTabRequest) async throws -> ResourceTabResponse {

@@ -143,8 +143,8 @@ Git directory, then the home directory, without taking the other side's Files pa
 | Command-N | Open the local New Session picker |
 | Command-T | Create a shell below the focused terminal pane in the same tab; bottom : top starts at 1:5 |
 | Command-F | Fork in place with source settings; show source left and Fork right at 1:1 |
-| Command-Shift-N | Create a note for the focused Agent, ready to paste |
-| Command-Option-N | Open that Agent's note cards |
+| Command-Shift-N | Create a note for the current Room, ready to paste |
+| Command-Option-N | Open the current Room's note cards |
 | Command-P | Search local and paired-Host sessions, then switch with Return |
 | Command-R | Reload the Browser in the focused split; otherwise refresh sessions |
 | Command-L | Focus and select the active Browser's address |
@@ -168,17 +168,22 @@ Rich-text and control-sequence copy remain menu actions without default shortcut
 The standard macOS copy/paste, Settings, Quit and window-management shortcuts,
 plus Return/Escape inside dialogs, retain their normal behavior.
 
-### Mac Agent notes
+### Mac Room notes
 
-The **Notes** toolbar button and the two note shortcuts use the focused Agent
-pane, including in split and detached workbenches on Host and Viewer. Each pane
-has its own local collection, separated by paired Host; moving a pane keeps its
-notes. Notes stay on this Mac and are not sent to the Agent or synced to Viewers.
-Closing the Agent's terminal tab removes its notes. A remote disconnect does not.
-Remote cleanup requires a Host snapshot that explicitly confirms a complete
-terminal catalog. Older Hosts without that confirmation keep the notes. Closing
-the panel during a disconnect still saves its draft against the captured Agent;
-a later confirmed closure clears it without allowing an open editor to restore it.
+The **Notes** toolbar button and the two note shortcuts use the current Room,
+including in split and detached workbenches on Host and Viewer. All tabs in a
+Room share its local collection, separated by paired Host and persistent Room ID.
+Renaming the Room or switching between terminal, Files, browser and Git tabs keeps
+the same notes available. Notes stay on this Mac and are not sent to the Agent or synced to Viewers.
+Closing a terminal tab keeps the Room's notes while another terminal or Host resource remains.
+A confirmed Room closure removes its notes. A remote disconnect keeps the notes,
+and closing the panel during a disconnect saves its draft against the captured Room.
+Cleanup waits for a Host snapshot that confirms a complete catalog.
+
+Existing pane-scoped notes migrate automatically when their persistent pane identities
+can be resolved to a Room. Notes from multiple tabs merge by update time, retaining
+each note's ID, text and timestamps. Pending collections remain in the archive until
+their Host and Room can be identified; repeated discovery does not import them again.
 
 A new note opens with the text editor focused. Paste plain text, then press
 **Escape** or **Command-Return** to save and close; an empty draft is skipped.
@@ -189,7 +194,7 @@ start with the leading card's pink. Both surfaces adapt to light and dark mode.
 Use Left/Right to choose a card and Return to open it, or click it. Existing text
 starts selected for Command-C. The editor and card context menu also offer Copy and Delete.
 Large collections use pages to keep every card reachable. Command-W closes the
-notes panel before closing the underlying Agent tab.
+notes panel before closing the underlying tab.
 
 Mac terminal and Git content areas also support two-finger trackpad swipes: move
 fingers left for the previous (left-hand) tab and right for the next (right-hand)

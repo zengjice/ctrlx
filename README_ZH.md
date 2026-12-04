@@ -18,7 +18,7 @@ CtrlX 是一款面向多 Agent 协作的 AI 工作台。用带上下文的语音
 | | **快速 Fork**：带着已有讨论，分出 Agent 处理另一项需求或 bug。 |
 | **体验增强** | **工作区恢复**：找回标签、布局、编辑器草稿和可恢复的 Agent 对话。 |
 | | **自带工作台**：Browser、Files、iOS 模拟器中直接操作和验收。 |
-| | **便签（Mac）**：随 Agent 保存要点、命令和待办。 |
+| | **便签（Mac）**：随 Room 保存要点、命令和待办。 |
 | | **Agent 升级**：检查、更新 Codex 和 Claude Code。 |
 | | **标签组**：Agent 与关联工具放在一起。 |
 | | **分栏**：并排对照终端和运行结果。 |
@@ -122,7 +122,7 @@ CtrlX 以 [GNU AGPL-3.0](LICENSE) 发布。已发布二进制和托管中继服�
 | | iPhone 系统分享 | 从其他 App 分享后，可把照片加入所选 Agent 的草稿，或把文件上传到当前 Files 目录。 |
 | | 远程剪贴板 | 复制 Host 文件里的文字或图片到当前设备，也可把剪贴板图片粘贴到 Host 目录。 |
 | | 截图标注 | 在文件预览、网页或模拟器里圈出问题，把标注图放进所选 Agent 的输入框。 |
-| | Agent 便签 | 在 Mac 上为各 Agent 保存要点、命令和待办，随时查看或补充。 |
+| | Room 便签 | 在 Mac 上为各 Room 保存要点、命令和待办，随时查看或补充。 |
 | **Agent 协作** | 全局 Agent · Orbie | 在本机启用 Orbie，到 **Settings → General → Orbie** 设好快捷键，就能从任意 Mac App 唤起同一段对话。 |
 | | 任务分身 · Orbiter | 从 Orbie 的对话分出一个 Orbiter，让它带着已有上下文独立处理支线。 |
 | | 快速 Fork | 在 Mac 的 Codex 或 Claude Code 标签按 ⌘F 分出新对话，可在 **Target Provider** 选择同一 CLI 已配置的另一家服务。要隔离代码改动，可从 Fork 菜单新建 Git worktree。 |

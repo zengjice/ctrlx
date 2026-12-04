@@ -12,24 +12,108 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct AgentNotesTests {
-    @Test("Notes preserve pasted text, reload, edit in place and stay isolated by pane and Host")
+    private func legacyArchive(_ entries: [(host: String?, pane: UUID, notes: [AgentNote])]) throws -> Data {
+        let collections = entries.map { entry -> [String: Any] in
+            var scope: [String: Any] = ["paneID": entry.pane.uuidString]
+            scope["hostID"] = entry.host
+            let notes = entry.notes.map { note -> [String: Any] in
+                ["id": note.id.uuidString, "text": note.text, "createdAt": note.createdAt.timeIntervalSinceReferenceDate, "updatedAt": note.updatedAt.timeIntervalSinceReferenceDate]
+            }
+            return ["scope": scope, "notes": notes]
+        }
+        return try JSONSerialization.data(withJSONObject: ["version": 1, "collections": collections])
+    }
+
+    @Test("Legacy pane notes merge into their Rooms once, retaining identities, timestamps and offline notes", arguments: [nil, "remote"] as [String?])
+    func migratePaneNotes(hostID: String?) throws {
+        let preferences = PreferencesService.inMemory()
+        try withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let room = RoomNoteScope(hostID: hostID, roomID: UUID())
+            let lateRoom = RoomNoteScope(hostID: hostID, roomID: UUID())
+            let first = AgentNote(id: UUID(), text: "  Original 👩🏽‍💻\n", createdAt: .distantPast, updatedAt: Date(timeIntervalSince1970: 100))
+            let second = AgentNote(id: UUID(), text: "From another tab", createdAt: .distantPast, updatedAt: Date(timeIntervalSince1970: 200))
+            let pending = AgentNote(id: UUID(), text: "Host not yet connected", createdAt: .distantPast, updatedAt: Date(timeIntervalSince1970: 300))
+            let panes = [first, second, pending].map { _ in UUID() }
+            let otherHost = "another-host"
+            let original = try legacyArchive([
+                (hostID, panes[0], [first]), (hostID, panes[1], [second]), (hostID, panes[2], [pending]),
+                (otherHost, panes[0], [first]),
+            ])
+            preferences.setData(original, AgentNotesStore.storageKey)
+            let store = AgentNotesStore()
+            #expect(store.issue == nil && store.notes(for: room).isEmpty)
+            #expect(preferences.data(AgentNotesStore.storageKey) == original)
+            let identities = panes.prefix(2).map {
+                WorkspacePaneIdentity(serverID: "fixture", sessionID: room.roomID, windowID: UUID(), paneID: $0)
+            }
+            store.reconcile(hostID: hostID, livePanes: identities)
+            #expect(store.notes(for: room) == [second, first])
+            let reloaded = AgentNotesStore()
+            #expect(reloaded.notes(for: room) == [second, first])
+            reloaded.reconcile(hostID: hostID, livePanes: identities)
+            #expect(reloaded.notes(for: room) == [second, first])
+            try reloaded.delete(first.id, for: room)
+            // Closing every terminal preserves the Room's notes while its Files/browser remain open.
+            reloaded.reconcile(hostID: hostID, livePanes: [], resourceRoomIDs: [room.roomID])
+            #expect(reloaded.notes(for: room) == [second])
+            let late = AgentNotesStore()
+            late.reconcile(hostID: hostID, livePanes: [
+                .init(serverID: "fixture", sessionID: lateRoom.roomID, windowID: UUID(), paneID: panes[2]),
+            ], resourceRoomIDs: [room.roomID])
+            #expect(late.notes(for: lateRoom) == [pending])
+            #expect(late.notes(for: room) == [second])
+            late.reconcile(hostID: otherHost, livePanes: identities)
+            #expect(late.notes(for: .init(hostID: otherHost, roomID: room.roomID)) == [first])
+            #expect(AgentNotesStore().notes(for: lateRoom) == [pending])
+        }
+    }
+
+    @Test("Incomplete remote discovery preserves legacy notes until their Room can be identified")
+    func migrationWaitsForIdentity() throws {
+        let preferences = PreferencesService.inMemory()
+        try withDependencies {
+            $0[PreferencesService.self] = preferences
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let pane = UUID()
+            let room = RoomNoteScope(hostID: "remote", roomID: UUID())
+            let note = AgentNote(id: UUID(), text: "Keep", createdAt: .distantPast, updatedAt: .distantFuture)
+            let original = try legacyArchive([("remote", pane, [note])])
+            preferences.setData(original, AgentNotesStore.storageKey)
+            let store = AgentNotesStore()
+            for confirmed in [false, true] {
+                store.reconcile(.init(pairId: "remote", paneStates: ["%1": .init(paneId: "%1")], workspaceIdentity: .init(hostID: UUID(), serverID: "fixture"), hasAuthoritativePaneSnapshot: confirmed))
+                #expect(preferences.data(AgentNotesStore.storageKey) == original)
+            }
+            let newID = try #require(try store.save("Added before migration", for: room))
+            let reloaded = AgentNotesStore()
+            reloaded.reconcile(.init(pairId: "remote", paneStates: ["%1": .init(paneId: "%1", sessionName: "work", workspaceIdentity: .init(serverID: "fixture", sessionID: room.roomID, windowID: UUID(), paneID: pane))], workspaceIdentity: .init(hostID: UUID(), serverID: "fixture"), hasAuthoritativePaneSnapshot: true))
+            #expect(reloaded.notes(for: room).map(\.id) == [note.id, newID])
+            #expect(reloaded.notes(for: room).first == note)
+            #expect(AgentNotesStore().notes(for: room) == reloaded.notes(for: room))
+        }
+    }
+
+    @Test("Notes preserve pasted text, reload, edit in place and stay isolated by Room and Host")
     func persistenceAndIsolation() throws {
         let preferences = PreferencesService.inMemory()
         try withDependencies {
             $0[PreferencesService.self] = preferences
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
-            let local = AgentNoteScope(hostID: nil, paneID: UUID())
-            let other = AgentNoteScope(hostID: nil, paneID: UUID())
-            let remote = AgentNoteScope(hostID: "remote-pair", paneID: local.paneID)
+            let local = RoomNoteScope(hostID: nil, roomID: UUID())
+            let other = RoomNoteScope(hostID: nil, roomID: UUID())
+            let remote = RoomNoteScope(hostID: "remote-pair", roomID: local.roomID)
             let text = "  第一行 👩🏽‍💻\n\t<repo:src/main.swift>\n"
             let store = AgentNotesStore()
             let first = try #require(try store.save(text, for: local))
-            try store.save("Other Agent", for: other)
+            try store.save("Other Room", for: other)
             try store.save("Other Host", for: remote)
             let reloaded = AgentNotesStore()
             #expect(reloaded.notes(for: local).first?.text == text)
-            #expect(reloaded.notes(for: other).first?.text == "Other Agent")
+            #expect(reloaded.notes(for: other).first?.text == "Other Room")
             #expect(reloaded.notes(for: remote).first?.text == "Other Host")
             try reloaded.save("Updated\n", id: first, for: local)
             #expect(reloaded.notes(for: local).map(\.id) == [first])
@@ -37,16 +121,16 @@ struct AgentNotesTests {
         }
     }
 
-    @Test("Empty notes are skipped; deletion and pane closure persist without clearing other Agents")
+    @Test("Empty notes are skipped; deletion and Room closure persist without clearing other Rooms")
     func cleanup() throws {
         let preferences = PreferencesService.inMemory()
         try withDependencies {
             $0[PreferencesService.self] = preferences
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
-            let a = AgentNoteScope(hostID: nil, paneID: UUID())
-            let b = AgentNoteScope(hostID: nil, paneID: UUID())
-            let remote = AgentNoteScope(hostID: "remote", paneID: a.paneID)
+            let a = RoomNoteScope(hostID: nil, roomID: UUID())
+            let b = RoomNoteScope(hostID: nil, roomID: UUID())
+            let remote = RoomNoteScope(hostID: "remote", roomID: a.roomID)
             let store = AgentNotesStore()
             #expect(try store.save(" \n\t ", for: a) == nil)
             #expect(preferences.data(AgentNotesStore.storageKey) == nil)
@@ -56,7 +140,7 @@ struct AgentNotesTests {
             try store.save("Remote", for: remote)
             try store.delete(id, for: a)
             #expect(throws: AgentNotesStore.NoteError.self) { try store.save("Stale editor", id: id, for: a) }
-            store.reconcile(hostID: nil, livePanes: [b.paneID])
+            store.reconcile(hostID: nil, livePanes: [], resourceRoomIDs: [b.roomID])
             let reloaded = AgentNotesStore()
             #expect(reloaded.notes(for: a).isEmpty)
             #expect(reloaded.notes(for: b).first?.text == "Keep")
@@ -66,7 +150,7 @@ struct AgentNotesTests {
         }
     }
 
-    @Test("Unreadable or future notes are retained rather than overwritten", arguments: ["{", #"{"version":2,"collections":[]}"#])
+    @Test("Unreadable or future notes are retained rather than overwritten", arguments: ["{", #"{"version":3,"collections":[]}"#])
     func invalidArchive(text: String) throws {
         let preferences = PreferencesService.inMemory()
         let original = Data(text.utf8)
@@ -78,7 +162,7 @@ struct AgentNotesTests {
             let store = AgentNotesStore()
             #expect(store.issue != nil)
             #expect(throws: AgentNotesStore.NoteError.self) {
-                try store.save("New", for: .init(hostID: nil, paneID: UUID()))
+                try store.save("New", for: .init(hostID: nil, roomID: UUID()))
             }
             #expect(preferences.data(AgentNotesStore.storageKey) == original)
         }
@@ -124,9 +208,9 @@ struct AgentNotesTests {
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let notes = AgentNotesStore()
-            let remote = AgentNoteScope(hostID: "remote", paneID: UUID())
-            let other = AgentNoteScope(hostID: "other", paneID: remote.paneID)
-            let local = AgentNoteScope(hostID: nil, paneID: remote.paneID)
+            let remote = RoomNoteScope(hostID: "remote", roomID: UUID())
+            let other = RoomNoteScope(hostID: "other", roomID: remote.roomID)
+            let local = RoomNoteScope(hostID: nil, roomID: remote.roomID)
             for scope in [remote, other, local] {
                 try notes.save("Keep", for: scope)
             }
@@ -211,9 +295,9 @@ struct AgentNotesTests {
         }
     }
 
-    enum CloseReason: CaseIterable, Sendable { case panel, hostDisconnected, transportInterrupted, terminalClosed }
+    enum CloseReason: CaseIterable, Sendable { case panel, hostDisconnected, transportInterrupted, terminalClosed, anotherTabRemains, resourcesRemain }
 
-    @Test("Panel close and both disconnects save drafts; confirmed terminal closure prevents resurrection", arguments: CloseReason.allCases)
+    @Test("Closing a tab keeps the Room draft; confirmed Room closure prevents resurrection", arguments: CloseReason.allCases)
     func draftLifecycle(reason: CloseReason) async throws {
         try await withMainSerialExecutor {
             try await withDependencies {
@@ -223,7 +307,7 @@ struct AgentNotesTests {
             } operation: {
                 _ = NSApplication.shared
                 let store = AgentNotesStore()
-                let scope = AgentNoteScope(hostID: "remote", paneID: UUID())
+                let scope = RoomNoteScope(hostID: "remote", roomID: UUID())
                 let manager = try await ViewerConnectionManager()
                 let sessions = RoomStore()
                 manager.onSessionState = { sessions.handleStateUpdate($0) }
@@ -231,7 +315,7 @@ struct AgentNotesTests {
                 manager.onTransportInterrupted = { sessions.clearRooms(for: $0) }
                 AppCoordinator.wireAgentNotes(on: manager, into: store)
                 let receive = try #require(manager.onSessionState)
-                let identity = WorkspacePaneIdentity(serverID: "100:1", sessionID: UUID(), windowID: UUID(), paneID: scope.paneID)
+                let identity = WorkspacePaneIdentity(serverID: "100:1", sessionID: scope.roomID, windowID: UUID(), paneID: UUID())
                 let state = SessionStateMessage(
                     pairId: "remote", paneStates: ["%1": .init(paneId: "%1", sessionName: "work", workspaceIdentity: identity)],
                     workspaceIdentity: .init(hostID: UUID(), serverID: identity.serverID), hasAuthoritativePaneSnapshot: true
@@ -243,7 +327,7 @@ struct AgentNotesTests {
                 let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 let host = NSHostingView(rootView: AgentNotesView(
-                    store: store, scope: scope, title: "Fixture Agent", newNote: true,
+                    store: store, scope: scope, title: "Fixture Room", newNote: true,
                     isAvailable: available, registerClose: { closeRequest = $0 }, close: { closed = true }
                 ))
                 window.contentView = host
@@ -272,10 +356,15 @@ struct AgentNotesTests {
                 case .transportInterrupted: await manager.onTransportInterrupted?("remote")
                 case .terminalClosed:
                     receive(SessionStateMessage(pairId: "remote", paneStates: [:], workspaceIdentity: state.workspaceIdentity, hasAuthoritativePaneSnapshot: true))
+                case .anotherTabRemains:
+                    let replacement = WorkspacePaneIdentity(serverID: identity.serverID, sessionID: scope.roomID, windowID: UUID(), paneID: UUID())
+                    receive(SessionStateMessage(pairId: "remote", paneStates: ["%2": .init(paneId: "%2", sessionName: "work", workspaceIdentity: replacement)], workspaceIdentity: state.workspaceIdentity, hasAuthoritativePaneSnapshot: true))
+                case .resourcesRemain:
+                    receive(SessionStateMessage(pairId: "remote", paneStates: [:], workspaceIdentity: state.workspaceIdentity, hasAuthoritativePaneSnapshot: true, independentResources: .init(rooms: [.init(id: scope.roomID, name: "work", directory: "/tmp")])))
                 }
                 let paneClosed = reason == .terminalClosed
                 #expect(available() == !paneClosed)
-                if reason != .panel {
+                if reason != .panel, reason != .anotherTabRemains {
                     #expect(sessions.windows(for: "remote").isEmpty)
                 }
                 let finish = try #require(closeRequest)
@@ -295,7 +384,7 @@ struct AgentNotesTests {
         _ = NSApplication.shared
         let texts = ["接下来要做\n\n把交互再打磨一点。\n让记录一个想法像呼吸一样轻。", "常用命令\n\ngit status --short\nswift test", "一段灵感\n\n卡片沿弧线展开，\n像桌面上随手铺开的便签。", "下次继续\n\n记得检查保存后的反馈。", "给未来的自己\n\n保持简单。\n先把重要的一件事做好。"]
         let preview = VStack(alignment: .leading, spacing: 20) {
-            Text("Agent Notes").font(.title2.bold()).padding(.horizontal, 24)
+            Text("Room Notes").font(.title2.bold()).padding(.horizontal, 24)
             ZStack {
                 ForEach(Array(texts.enumerated()), id: \.offset) { index, text in
                     let position = AgentNoteFanPosition(index: index, count: texts.count, width: 840)

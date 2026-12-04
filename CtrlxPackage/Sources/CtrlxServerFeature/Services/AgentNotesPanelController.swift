@@ -7,7 +7,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
     private(set) var window: NSPanel?
     private var closeRequest: ((Bool) -> Bool)?
 
-    func show(scope: AgentNoteScope, title: String, store: AgentNotesStore, newNote: Bool, shortcuts: MacKeyboardShortcuts? = nil, isAvailable: @escaping @MainActor () -> Bool) {
+    func show(scope: RoomNoteScope, title: String, store: AgentNotesStore, newNote: Bool, shortcuts: MacKeyboardShortcuts? = nil, isAvailable: @escaping @MainActor () -> Bool) {
         if let old = window {
             if closeRequest?(false) == false, window === old {
                 return

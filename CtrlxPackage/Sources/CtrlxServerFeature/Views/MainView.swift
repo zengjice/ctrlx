@@ -1203,15 +1203,7 @@ public struct MainView: View {
                 }
             }
             .modifier(menuCommands)
-            .onChange(of: agentNoteTarget?.scope) { agentNotesPanel.dismiss() }
-            .onChange(of: Set(tmuxService.panes.compactMap { $0.workspaceIdentity?.paneID })) { _, live in
-                guard tmuxService.hasAuthoritativePaneSnapshot, tmuxService.panes.allSatisfy({ $0.workspaceIdentity != nil }) else { return }
-                coordinator.agentNotes.reconcile(hostID: nil, livePanes: live)
-            }
-            .onChange(of: tmuxService.hasAuthoritativePaneSnapshot, initial: true) { _, ready in
-                guard ready, tmuxService.panes.allSatisfy({ $0.workspaceIdentity != nil }) else { return }
-                coordinator.agentNotes.reconcile(hostID: nil, livePanes: Set(tmuxService.panes.compactMap { $0.workspaceIdentity?.paneID }))
-            }
+            .onChange(of: roomNoteTarget?.scope) { agentNotesPanel.dismiss() }
             .onDisappear { agentNotesPanel.dismiss() }
             .onChange(of: coordinator.pendingMenuBarSelection) {
                 applyPendingMenuBarSelection()
@@ -1230,8 +1222,8 @@ public struct MainView: View {
         let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !isPresentingRoomPicker ? openRoomSwitcher : nil
         let voice: (@MainActor () -> Void)? = settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
-        let newNote: (@MainActor () -> Void)? = agentNoteTarget == nil ? nil : { @MainActor in showAgentNotes(newNote: true) }
-        let showNotes: (@MainActor () -> Void)? = agentNoteTarget == nil ? nil : { @MainActor in showAgentNotes(newNote: false) }
+        let newNote: (@MainActor () -> Void)? = roomNoteTarget == nil ? nil : { @MainActor in showRoomNotes(newNote: true) }
+        let showNotes: (@MainActor () -> Void)? = roomNoteTarget == nil ? nil : { @MainActor in showRoomNotes(newNote: false) }
         return MenuCommandsModifier(
             onOpenContentSearch: { handleOpenContentSearch() },
             tabCount: navigableTabCount,
@@ -2841,12 +2833,12 @@ public struct MainView: View {
 
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         ToolbarItem(id: "ctrlx.toolbar.agent-notes", placement: .automatic) {
-            Button { showAgentNotes(newNote: false) } label: { Label("Notes", symbol: .noteText) }
-                .disabled(agentNoteTarget == nil)
-                .help(settings.keyboardShortcuts.help("Agent Notes", for: .showAgentNotes) + " · " + settings.keyboardShortcuts.help("New Note", for: .newAgentNote))
+            Button { showRoomNotes(newNote: false) } label: { Label("Notes", symbol: .noteText) }
+                .disabled(roomNoteTarget == nil)
+                .help(settings.keyboardShortcuts.help("Room Notes", for: .showAgentNotes) + " · " + settings.keyboardShortcuts.help("New Note", for: .newAgentNote))
                 .accessibilityIdentifier("agent-notes-open")
                 .contextMenu {
-                    Button("New Note") { showAgentNotes(newNote: true) }.disabled(agentNoteTarget == nil)
+                    Button("New Note") { showRoomNotes(newNote: true) }.disabled(roomNoteTarget == nil)
                 }
         }
         if detachedWorkspace == nil {
@@ -3742,24 +3734,21 @@ public struct MainView: View {
         )
     }
 
-    private var agentNoteTarget: (scope: AgentNoteScope, title: String)? {
-        guard let target = terminalSplitTarget, let identity = target.workspacePane else { return nil }
-        let scope = AgentNoteScope(hostID: target.hostID, paneID: identity.paneID)
-        let pane: PaneState?
-        let title: String
-        if let hostID = target.hostID {
-            pane = coordinator.remoteRoomStore?.paneState(for: target.paneID, hostId: hostID)
-            title = coordinator.remoteRoomStore?.windows(for: hostID).first { $0.stableId == target.windowID }?.windowName ?? target.sessionName
-        } else {
-            pane = windowManager.paneStates[target.paneID]
-            title = tmuxService.windows.first { $0.stableId == target.windowID }?.windowName ?? target.sessionName
+    private var roomNoteTarget: (scope: RoomNoteScope, title: String)? {
+        if let remote = selectedRemoteRoom {
+            guard
+                let room = coordinator.remoteRoomStore?.room(named: remote.sessionName, hostId: remote.hostId),
+                let roomID = room.resourceRoom?.id ?? room.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first else { return nil }
+            return (.init(hostID: remote.hostId, roomID: roomID), room.sessionName)
         }
-        guard pane?.agentSession != nil || !coordinator.agentNotes.notes(for: scope).isEmpty else { return nil }
-        return (scope, title)
+        guard
+            let room = currentLocalRoom(),
+            let roomID = room.resourceRoom?.id ?? room.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first else { return nil }
+        return (.init(hostID: nil, roomID: roomID), room.sessionName)
     }
 
-    private func showAgentNotes(newNote: Bool) {
-        guard let target = agentNoteTarget else { return }
+    private func showRoomNotes(newNote: Bool) {
+        guard let target = roomNoteTarget else { return }
         let scope = target.scope
         agentNotesPanel.show(
             scope: scope, title: target.title, store: coordinator.agentNotes, newNote: newNote, shortcuts: settings.keyboardShortcuts,

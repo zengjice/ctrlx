@@ -4361,9 +4361,6 @@
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
                 self?.updateResourceRooms(panes)
-                if self?.tmuxService.hasAuthoritativePaneSnapshot == true, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
-                    self?.agentNotes.reconcile(hostID: nil, livePanes: Set(panes.compactMap { $0.workspaceIdentity?.paneID }))
-                }
             }) { [weak connectionManager] in
                 await connectionManager?.pushSessionStateToAll()
             }

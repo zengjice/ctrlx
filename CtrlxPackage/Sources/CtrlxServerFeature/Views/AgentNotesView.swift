@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 struct AgentNotesView: View {
     let store: AgentNotesStore
-    let scope: AgentNoteScope
+    let scope: RoomNoteScope
     let title: String
     let isAvailable: @MainActor () -> Bool
     let registerClose: (@escaping (Bool) -> Bool) -> Void
@@ -27,7 +27,7 @@ struct AgentNotesView: View {
 
     init(
         store: AgentNotesStore,
-        scope: AgentNoteScope,
+        scope: RoomNoteScope,
         title: String,
         newNote: Bool,
         isAvailable: @escaping @MainActor () -> Bool,
@@ -60,7 +60,7 @@ struct AgentNotesView: View {
             HStack(spacing: 10) {
                 Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(editing ? (noteID == nil ? "New Note" : "Note") : "Agent Notes").font(.headline)
+                    Text(editing ? (noteID == nil ? "New Note" : "Note") : "Room Notes").font(.headline)
                     Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
@@ -90,7 +90,7 @@ struct AgentNotesView: View {
             } else if notes.isEmpty {
                 VStack(spacing: 14) {
                     Symbols.noteText.image.font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
-                    Text("No notes for this Agent yet").font(.headline)
+                    Text("No notes for this Room yet").font(.headline)
                     Text("Paste a thought, a command, or a piece of text.").foregroundStyle(.secondary)
                     Button("New Note") { beginNew() }.buttonStyle(.borderedProminent)
                         .disabled(store.issue != nil)

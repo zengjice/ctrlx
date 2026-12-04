@@ -18,7 +18,7 @@ CtrlX is an AI workbench for working with multiple agents. Describe what you nee
 | | **Quick Fork:** give another agent the discussion so far to handle a separate feature or bug. |
 | **Everyday experience** | **Workspace recovery:** restore tabs, layouts, editor drafts and resumable agent conversations. |
 | | **Built-in tools:** inspect and test results in Browser, Files and the iOS Simulator. |
-| | **Agent notes on Mac:** keep details, commands and to-dos with each agent. |
+| | **Room notes on Mac:** keep details, commands and to-dos with each Room. |
 | | **Agent updates:** check and update Codex and Claude Code. |
 | | **Tab groups:** keep an agent and its tools together. |
 | | **Split views:** compare the terminal and its results side by side. |
@@ -125,7 +125,7 @@ version and source information through `/version` and `/source`. See
 | | iPhone share sheet | Share from another app, then add photos to the chosen agent’s draft or upload files to the current Files folder. |
 | | Remote clipboard | Copy text or images from Host files to your device, or paste an image from your clipboard into a Host folder. |
 | | Screenshot annotations | Mark a problem in a file preview, web page or simulator and add the image to the agent draft you choose. |
-| | Agent notes | Save useful details, commands and to-dos for each agent on Mac, then revisit or add to them. |
+| | Room notes | Save useful details, commands and to-dos for each Room on Mac, then revisit or add to them. |
 | **Working with agents** | Orbie, your global agent | Enable Orbie on your Mac and set a shortcut in **Settings → General → Orbie** to open the same conversation from any Mac app. |
 | | Orbiters | Fork an Orbiter from your conversation with Orbie so it can handle a side task independently with the context you’ve already shared. |
 | | Quick Fork | Press ⌘F in a Codex or Claude Code tab on Mac to fork a conversation. **Target Provider** lets you choose another provider configured for the same CLI. For separate code changes, create a Git worktree from the Fork menu. |

@@ -24,10 +24,10 @@ public struct WorkbenchKeyboardCommands: Commands {
                 .disabled(actions?.fork == nil)
                 .help("Fork beside the source terminal with the same configuration")
             Divider()
-            Button("New Agent Note") { actions?.newAgentNote?() }
+            Button("New Room Note") { actions?.newAgentNote?() }
                 .macKeyboardShortcut(.newAgentNote, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newAgentNote == nil)
-            Button("Show Agent Notes") { actions?.showAgentNotes?() }
+            Button("Show Room Notes") { actions?.showAgentNotes?() }
                 .macKeyboardShortcut(.showAgentNotes, settings: settings.keyboardShortcuts)
                 .disabled(actions?.showAgentNotes == nil)
         }
