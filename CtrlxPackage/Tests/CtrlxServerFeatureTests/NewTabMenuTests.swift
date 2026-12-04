@@ -93,7 +93,7 @@
             window.orderBack(nil)
             window.contentView?.layoutSubtreeIfNeeded()
             defer { window.close() }
-            for id in ["workbench-new-tab", "workbench-open-files", "workbench-open-browser", "workbench-open-simulator"] {
+            for id in ["agent-notes-open", "workbench-new-tab", "workbench-open-files", "workbench-open-browser", "workbench-open-simulator"] {
                 _ = try await element(id, in: window)
             }
             func press(_ button: NSObject) throws {

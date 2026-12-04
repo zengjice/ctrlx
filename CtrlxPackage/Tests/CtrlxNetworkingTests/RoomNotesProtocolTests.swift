@@ -1,0 +1,55 @@
+import Foundation
+import Testing
+@testable import CtrlxNetworking
+
+struct RoomNotesProtocolTests {
+    @Test("Room notes commands and snapshots round-trip over the existing wire")
+    func roundTrip() throws {
+        let room = UUID()
+        let note = RoomNote(id: UUID(), text: "  A thought 👩🏽‍💻\n", createdAt: .distantPast, updatedAt: .distantFuture)
+        let operations: [ManageRoomNotes.Operation] = [.list, .save(id: note.id, text: note.text, expectedText: nil), .delete(id: note.id), .importLegacy([note])]
+        for operation in operations {
+            let command = ManageRoomNotes(roomID: room, operation: operation).commandType
+            #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command)) == command)
+        }
+        let reply = RoomNotesReply.chunk(.init(revision: UUID(), offset: 0, total: 2, data: Data("[]".utf8)))
+        let response = CommandResponseMessage(commandId: UUID(), success: true, roomNotes: reply)
+        #expect(try JSONDecoder().decode(CommandResponseMessage.self, from: JSONEncoder().encode(response)).roomNotes == reply)
+        let oldResponse = CommandResponseMessage.success(for: UUID())
+        #expect(try JSONDecoder().decode(CommandResponseMessage.self, from: JSONEncoder().encode(oldResponse)).roomNotes == nil)
+    }
+
+    @Test("Notes diagnostics contain operation and Room identity without payloads")
+    func redactedDiagnostics() {
+        let room = UUID()
+        let note = RoomNote(id: UUID(), text: "SECRET_IMPORT", createdAt: .distantPast, updatedAt: .distantPast)
+        let operations: [ManageRoomNotes.Operation] = [
+            .list, .read(offset: 10, revision: UUID()),
+            .save(id: UUID(), text: "SECRET_NEW", expectedText: "SECRET_OLD"),
+            .delete(id: UUID()), .importLegacy([note]),
+            .importChunk(transferID: UUID(), offset: 0, total: 12, data: Data("SECRET_CHUNK".utf8)),
+        ]
+        let names = ["list", "read", "save", "delete", "importLegacy", "importChunk"]
+        for (operation, name) in zip(operations, names) {
+            let summary = ManageRoomNotes(roomID: room, operation: operation).commandType.diagnosticDescription
+            #expect(summary == "manageRoomNotes.\(name) roomID=\(room.uuidString)")
+            for secret in ["SECRET_NEW", "SECRET_OLD", "SECRET_IMPORT", "SECRET_CHUNK"] {
+                #expect(!summary.contains(secret))
+            }
+        }
+        let paste = CommandType.pasteTerminalText(.init(text: "SECRET_PASTE"))
+        #expect(paste.diagnosticDescription == "pasteTerminalText")
+        let ordinary = CommandType.markHandled(.init())
+        #expect(ordinary.diagnosticDescription == String(describing: ordinary))
+    }
+
+    @Test("Old Hosts omit note capability; paired snapshots retain the revision")
+    func stateCompatibility() throws {
+        let revision = UUID()
+        let old = SessionStateMessage(pairId: "old", paneStates: [:])
+        #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(old)).roomNotesRevision == nil)
+        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision)
+        #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).roomNotesRevision == revision)
+        #expect(state.withPairId("viewer").roomNotesRevision == revision)
+    }
+}

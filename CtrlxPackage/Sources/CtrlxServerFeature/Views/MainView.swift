@@ -2832,15 +2832,6 @@ public struct MainView: View {
     }
 
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
-        ToolbarItem(id: "ctrlx.toolbar.agent-notes", placement: .automatic) {
-            Button { showRoomNotes(newNote: false) } label: { Label("Notes", symbol: .noteText) }
-                .disabled(roomNoteTarget == nil)
-                .help(settings.keyboardShortcuts.help("Room Notes", for: .showAgentNotes) + " · " + settings.keyboardShortcuts.help("New Note", for: .newAgentNote))
-                .accessibilityIdentifier("agent-notes-open")
-                .contextMenu {
-                    Button("New Note") { showRoomNotes(newNote: true) }.disabled(roomNoteTarget == nil)
-                }
-        }
         if detachedWorkspace == nil {
             ToolbarItem(id: "ctrlx.toolbar.orbie", placement: .automatic) {
                 Button { coordinator.presentOrbiePanel(openWindow: openWindow) } label: { Label("Orbie", symbol: .sparkles) }
@@ -2982,6 +2973,7 @@ public struct MainView: View {
             isConnected: connected, showsTerminal: target != nil,
             canFit: hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsTerminalFit == true } ?? true,
             sourceIsAgent: source?.agentSession != nil, revealSource: reveal,
+            showNotes: roomNoteTarget == nil ? nil : { showRoomNotes(newNote: $0) },
             select: { payload in
                 tabs?.isRightPaneFocused = tabs?.rightSide.contains(payload) == true
                 if let remote = selectedRemoteRoom {
@@ -3750,10 +3742,10 @@ public struct MainView: View {
     private func showRoomNotes(newNote: Bool) {
         guard let target = roomNoteTarget else { return }
         let scope = target.scope
-        agentNotesPanel.show(
-            scope: scope, title: target.title, store: coordinator.agentNotes, newNote: newNote, shortcuts: settings.keyboardShortcuts,
-            isAvailable: coordinator.agentNotes.availability(for: scope)
-        )
+        let access = coordinator.roomNotesAccess(for: scope)
+        Task {
+            await agentNotesPanel.show(access: access, title: target.title, newNote: newNote, shortcuts: settings.keyboardShortcuts)
+        }
     }
 
     private var newTerminalShortcutAction: (@MainActor () -> Void)? {

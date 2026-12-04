@@ -29,11 +29,7 @@ public actor TmuxCommandExecutor {
     /// - Parameter command: The command to execute
     /// - Returns: Response indicating success or failure
     public func execute(_ command: CommandMessage) async -> CommandResponseMessage {
-        let logType = if case .pasteTerminalText = command.command {
-            "pasteTerminalText"
-        } else {
-            String(describing: command.command)
-        }
+        let logType = command.command.diagnosticDescription
         logger.info("Executing command", metadata: [
             "command": "\(logType)",
             "paneId": "\(command.paneId)",
@@ -134,6 +130,7 @@ public actor TmuxCommandExecutor {
                  .browseSimulator,
                  .controlSimulator,
                  .resourceTab,
+                 .manageRoomNotes,
                  .openPaneSimulator,
                  .closeSimulator,
                  .stopTerminalStream,

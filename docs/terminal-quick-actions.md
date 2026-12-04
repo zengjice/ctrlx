@@ -168,25 +168,41 @@ Rich-text and control-sequence copy remain menu actions without default shortcut
 The standard macOS copy/paste, Settings, Quit and window-management shortcuts,
 plus Return/Escape inside dialogs, retain their normal behavior.
 
-### Mac Room notes
+### Room notes
 
-The **Notes** toolbar button and the two note shortcuts use the current Room,
-including in split and detached workbenches on Host and Viewer. All tabs in a
-Room share its local collection, separated by paired Host and persistent Room ID.
-Renaming the Room or switching between terminal, Files, browser and Git tabs keeps
-the same notes available. Notes stay on this Mac and are not sent to the Agent or synced to Viewers.
+The **Notes** menu sits immediately before **Files** in the Mac and iOS Agent
+toolbars and offers **New Note** and **Show Notes**. It opens the same colored
+editor/card list as the Mac note shortcuts, including split and detached workbenches.
+The Host stores one collection per persistent Room ID. Mac Host, Mac Viewer and
+iOS share that collection over the existing encrypted command connection; note
+contents are never sent to the Agent. Renaming the Room or switching tabs keeps
+the same collection. Older Hosts show an update-required message without receiving
+unsupported commands. Open lists refresh when the Host announces a note revision.
 Closing a terminal tab keeps the Room's notes while another terminal or Host resource remains.
-A confirmed Room closure removes its notes. A remote disconnect keeps the notes,
-and closing the panel during a disconnect saves its draft against the captured Room.
-Cleanup waits for a Host snapshot that confirms a complete catalog.
+A confirmed Room closure removes its notes. A remote disconnect keeps saved notes on the Host. A draft that cannot be saved
+stays open with its error; retry after reconnecting. Concurrent changes to the same
+note are reported rather than overwriting another device's edit. Cleanup waits for
+a Host snapshot that confirms a complete catalog.
 
 Existing pane-scoped notes migrate automatically when their persistent pane identities
 can be resolved to a Room. Notes from multiple tabs merge by update time, retaining
 each note's ID, text and timestamps. Pending collections remain in the archive until
 their Host and Room can be identified; repeated discovery does not import them again.
+Existing Mac Viewer-local Room notes transfer when that Room's notes are first
+opened. IDs and timestamps are retained, retries are deduplicated (including after
+a transferred note was deleted), and local copies are removed only after Host
+confirmation. Unreadable archives are preserved.
 
-A new note opens with the text editor focused. Paste plain text, then press
-**Escape** or **Command-Return** to save and close; an empty draft is skipped.
+Remote collection reads and legacy imports use 256 KiB data chunks; successful
+writes return only an acknowledgement. Concurrent edits invalidate an unfinished
+read so it can refresh from one consistent revision. Notes and clipboard contents
+are excluded from command diagnostics. A Viewer write over the 512 KiB encoded
+request budget is rejected before sending or saving; its draft stays open for
+shortening or editing on the Host. Existing large notes remain readable and can
+migrate in chunks without truncation.
+
+A new note opens with the text editor focused. Paste plain text and use **Save & Close**;
+on Mac, **Escape** and **Command-Return** also save and close. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored
 cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes

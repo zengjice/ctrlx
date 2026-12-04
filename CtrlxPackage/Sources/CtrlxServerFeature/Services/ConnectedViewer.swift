@@ -968,11 +968,7 @@ final public class ConnectedViewer: Identifiable {
                 }
                 return
             }
-            let logType = if case .pasteTerminalText = command.command {
-                "pasteTerminalText"
-            } else {
-                String(describing: command.command)
-            }
+            let logType = command.command.diagnosticDescription
             logger.info("Received command from viewer", metadata: ["type": "\(logType)"])
             if let onCommand {
                 // Acknowledged terminal actions still share the keyboard FIFO.

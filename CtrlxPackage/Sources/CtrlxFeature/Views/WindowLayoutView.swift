@@ -30,6 +30,13 @@
         @State private var selectedWindowId: String?
         @State private var didPrepareEntrySelection = false
         @State private var pendingFileLink: TerminalFileLinkRequest?
+        private struct NotesPresentation: Identifiable {
+            let id: UUID
+            let title: String
+            let newNote: Bool
+        }
+
+        @State private var notesPresentation: NotesPresentation?
         @State private var artifactPreview: TerminalArtifactPreview?
         @State private var artifactPreviewIsPresented = false
         @State private var previewFilesLink: TerminalFileLinkRequest?
@@ -420,7 +427,7 @@
 
         private var terminalInputSuspension: TerminalInputSuspension {
             .init(
-                external: !terminalIsVisible || artifactPreview != nil,
+                external: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil,
                 quickActionEditor: quickActionPresentation.suspendsTerminalInput
             )
         }
@@ -441,7 +448,7 @@
         private var canAcknowledgeCompletion: Bool {
             isViewVisible && visibleTerminalWindow != nil && scenePhase == .active
                 && !showsTabPanel && copySnapshotPaneID == nil && !creationSheetIsPresented && roomInfoSource == nil
-                && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
+                && notesPresentation == nil && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
                 && closeConfirmation == nil && logoutConfirmation == nil && commandError == nil && hookTrustMessage == nil
                 && terminalLinkOrAlertPaneIDs.isEmpty && !attachmentPresentationIsActive && pendingBrowserLink == nil
         }
@@ -558,7 +565,7 @@
             ))
             .modifier(TerminalVoiceInputOverlay(
                 session: voiceSession, context: activePhraseContext,
-                isSuspended: !terminalIsVisible || artifactPreview != nil || quickActionPresentation.isPresented,
+                isSuspended: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil || quickActionPresentation.isPresented,
                 insert: insertVoiceTranscript
             ))
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -845,6 +852,16 @@
                     }
                 }
                 .onDisappear(perform: saveFileWorkspace)
+                .sheet(item: $notesPresentation) { presentation in
+                    RoomNotesView(
+                        access: relayClient.roomNotesAccess(roomID: presentation.id),
+                        title: presentation.title, newNote: presentation.newNote,
+                        close: { notesPresentation = nil }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
                 .sheet(item: $artifactPreview, onDismiss: artifactPreviewDidDismiss) { preview in
                     TerminalArtifactPreviewSheet(preview: preview) { request in
                         previewFilesLink = request
@@ -1488,6 +1505,12 @@
                         }
                         .disabled(!resourceNavigationEnabled)
                     }
+                    RoomNotesButton { newNote in
+                        guard let id = sharedTabSessionID else { return }
+                        notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
+                    }
+                    .disabled(sharedTabSessionID == nil || !relayClient.isHostConnected)
+                    .accessibilityIdentifier("agent-notes-open")
                     if window != nil || relayClient.hostSupportsIndependentResources {
                         windowActions(window, scope: scope)
                     }

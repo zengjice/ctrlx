@@ -66,6 +66,8 @@ public struct SessionStateMessage: Codable, Sendable {
     /// shared separately; placement, selection and scroll stay client-local.
     public let sharedTerminalLayouts: [String: SharedTerminalLayout]?
     public let sessionTabLayouts: [UUID: RoomTabLayout]?
+    /// Presence advertises Host-owned Room notes; changes invalidate open lists.
+    public let roomNotesRevision: UUID?
     /// nil on older Hosts; published once per repository, rather than per pane.
     public let worktreeRepositories: [RepositoryWorktreeStatus]?
     /// Absent on older hosts: viewers retain manual entry and send no lookup.
@@ -160,6 +162,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case sidebarSortMode
         case sharedTerminalLayouts
         case sessionTabLayouts
+        case roomNotesRevision
         case worktreeRepositories
         case supportsDirectoryBrowsing
         case supportsDirectoryCreation
@@ -269,7 +272,8 @@ public struct SessionStateMessage: Codable, Sendable {
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         independentResources: IndependentResourceCatalog? = nil,
         supportsResourceAuthorization: Bool? = nil,
-        sessionTabLayouts: [UUID: RoomTabLayout]? = nil
+        sessionTabLayouts: [UUID: RoomTabLayout]? = nil,
+        roomNotesRevision: UUID? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -286,6 +290,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.usageOverview = usageOverview
         self.sidebarSortMode = sidebarSortMode
         self.sharedTerminalLayouts = sharedTerminalLayouts
+        self.roomNotesRevision = roomNotesRevision
         self.sessionTabLayouts = sessionTabLayouts
         self.worktreeRepositories = worktreeRepositories
         self.supportsDirectoryBrowsing = supportsDirectoryBrowsing
@@ -401,7 +406,8 @@ public struct SessionStateMessage: Codable, Sendable {
             ctrlXAppUpdate: ctrlXAppUpdate,
             independentResources: independentResources,
             supportsResourceAuthorization: supportsResourceAuthorization,
-            sessionTabLayouts: sessionTabLayouts
+            sessionTabLayouts: sessionTabLayouts,
+            roomNotesRevision: roomNotesRevision
         )
     }
 }

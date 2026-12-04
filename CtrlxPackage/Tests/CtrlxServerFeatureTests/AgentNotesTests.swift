@@ -1,12 +1,12 @@
 import AppKit
 import ConcurrencyExtras
-import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import Dependencies
 import Foundation
 import SwiftUI
 import Testing
+@testable import CtrlxCommon
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -297,6 +297,57 @@ struct AgentNotesTests {
 
     enum CloseReason: CaseIterable, Sendable { case panel, hostDisconnected, transportInterrupted, terminalClosed, anotherTabRemains, resourcesRemain }
 
+    @Test("A failed remote save retains the draft and retries with the same note identity")
+    func remoteDraftRetry() async throws {
+        try await withMainSerialExecutor {
+            _ = NSApplication.shared
+            var closeRequest: ((Bool) async -> Bool)?
+            var closed = false
+            var shouldFail = true
+            var saved: [RoomNote] = []
+            var sentIDs: [UUID] = []
+            let access = RoomNotesAccess(revision: { nil }) { operation in
+                switch operation {
+                case .list: return saved
+                case let .save(id, text, _):
+                    sentIDs.append(id)
+                    if shouldFail {
+                        throw AgentNotesStore.NoteError("Host disconnected")
+                    }
+                    saved = [.init(id: id, text: text, createdAt: .distantPast, updatedAt: .distantPast)]
+                    return saved
+                default: Issue.record("Unexpected note operation")
+                    return saved
+                }
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: RoomNotesView(access: access, title: "Remote Room", newNote: true, registerClose: { closeRequest = $0 }, close: { closed = true }))
+            window.contentView = host
+            defer { closeRequest = nil
+                window.contentView = nil
+                window.close()
+            }
+            host.layoutSubtreeIfNeeded()
+            await Task.megaYield()
+            func editor(in view: NSView) -> AgentNoteNativeTextView? {
+                (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor(in: $0) }.first
+            }
+            let textView = try #require(editor(in: host))
+            textView.insertText("Keep this thought", replacementRange: .init(location: 0, length: 0))
+            await Task.megaYield()
+            let finish = try #require(closeRequest)
+            #expect(await finish(false) == false)
+            #expect(!closed)
+            #expect(textView.string == "Keep this thought")
+            shouldFail = false
+            #expect(await finish(false))
+            #expect(closed)
+            #expect(saved.map(\.text) == ["Keep this thought"])
+            #expect(sentIDs.count == 2 && Set(sentIDs).count == 1)
+        }
+    }
+
     @Test("Closing a tab keeps the Room draft; confirmed Room closure prevents resurrection", arguments: CloseReason.allCases)
     func draftLifecycle(reason: CloseReason) async throws {
         try await withMainSerialExecutor {
@@ -322,13 +373,13 @@ struct AgentNotesTests {
                 )
                 receive(state)
                 let available = store.availability(for: scope)
-                var closeRequest: ((Bool) -> Bool)?
+                var closeRequest: ((Bool) async -> Bool)?
                 var closed = false
                 let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
-                let host = NSHostingView(rootView: AgentNotesView(
-                    store: store, scope: scope, title: "Fixture Room", newNote: true,
-                    isAvailable: available, registerClose: { closeRequest = $0 }, close: { closed = true }
+                let host = NSHostingView(rootView: RoomNotesView(
+                    access: store.access(for: scope), title: "Fixture Room", newNote: true,
+                    registerClose: { closeRequest = $0 }, close: { closed = true }
                 ))
                 window.contentView = host
                 defer {
@@ -368,7 +419,7 @@ struct AgentNotesTests {
                     #expect(sessions.windows(for: "remote").isEmpty)
                 }
                 let finish = try #require(closeRequest)
-                _ = finish(false)
+                _ = await finish(false)
                 #expect(closed)
                 #expect(store.notes(for: scope).map(\.text) == (paneClosed ? [] : ["  A pasted thought 👩🏽‍💻\n"]))
                 if !paneClosed {

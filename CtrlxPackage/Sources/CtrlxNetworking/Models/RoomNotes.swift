@@ -1,0 +1,123 @@
+import Foundation
+
+public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public var text: String
+    public let createdAt: Date
+    public var updatedAt: Date
+
+    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var preview: String {
+        String(text.prefix(600))
+    }
+}
+
+/// Notes belong to a stable Host room, including rooms without terminals.
+public struct ManageRoomNotes: CommandSpec, Equatable {
+    public typealias Response = CommandResponseMessage
+    public let roomID: UUID
+    public let operation: Operation
+
+    public enum Operation: Codable, Sendable, Equatable {
+        case list
+        case read(offset: Int, revision: UUID)
+        case importChunk(transferID: UUID, offset: Int, total: Int, data: Data)
+        case save(id: UUID, text: String, expectedText: String?)
+        case delete(id: UUID)
+        case importLegacy([RoomNote])
+    }
+
+    public init(roomID: UUID, operation: Operation) {
+        self.roomID = roomID
+        self.operation = operation
+    }
+
+    public var commandType: CommandType {
+        .manageRoomNotes(self)
+    }
+}
+
+/// Data is a slice of one JSON-encoded note collection, so even an existing large
+/// note can be read without truncating its text or increasing Relay limits.
+public struct RoomNotesChunk: Codable, Sendable, Equatable {
+    public let revision: UUID
+    public let offset: Int
+    public let total: Int
+    public let data: Data
+
+    public init(revision: UUID, offset: Int, total: Int, data: Data) {
+        self.revision = revision
+        self.offset = offset
+        self.total = total
+        self.data = data
+    }
+}
+
+public enum RoomNotesReply: Codable, Sendable, Equatable {
+    case chunk(RoomNotesChunk)
+    case acknowledged
+}
+
+public enum RoomNotesWire {
+    public static let chunkBytes = 256 * 1_024
+    /// Leaves room for encryption and the legacy JSON/Base64 envelope.
+    public static let maximumMessageBytes = 512 * 1_024
+
+    public static func validate(_ request: ManageRoomNotes) throws {
+        let message = WebSocketMessage.command(.init(paneId: "", command: request.commandType))
+        guard try RelayPayloadLimits.encodeFrame(message).count <= maximumMessageBytes else {
+            throw Failure("This note is too large to save from a Viewer. Its draft has been kept; shorten it or edit it on the Host.")
+        }
+    }
+
+    public static func encode(_ notes: [RoomNote]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        // A reader may resume after another reader evicts the cached snapshot.
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(notes)
+    }
+
+    public static func decode(_ data: Data) throws -> [RoomNote] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode([RoomNote].self, from: data)
+    }
+
+    public struct Failure: Error, LocalizedError {
+        public let message: String
+        public init(_ message: String) {
+            self.message = message
+        }
+
+        public var errorDescription: String? {
+            message
+        }
+    }
+}
+
+public extension CommandType {
+    /// Keep content-bearing notes and clipboard payloads out of diagnostics.
+    var diagnosticDescription: String {
+        switch self {
+        case let .manageRoomNotes(request):
+            let operation = switch request.operation {
+            case .list: "list"
+            case .read: "read"
+            case .save: "save"
+            case .delete: "delete"
+            case .importLegacy: "importLegacy"
+            case .importChunk: "importChunk"
+            }
+            return "manageRoomNotes.\(operation) roomID=\(request.roomID.uuidString)"
+        case .pasteTerminalText: return "pasteTerminalText"
+        default: return String(describing: self)
+        }
+    }
+}
