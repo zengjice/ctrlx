@@ -11,6 +11,69 @@
     @MainActor
     @Suite(.serialized)
     struct AgentWorkflowHistoryUITests {
+        @Test(arguments: ["agents", "content", "legacy"], [false, true])
+        func runListShowsAgentsWithoutFetchingEachRun(mode: String, completed: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let instances = ["Workspace · Developer", "Workspace · Reviewer"].enumerated().map { index, name in
+                AgentWorkflowInstance(
+                    hostID: hostID, pluginID: "codex", processID: Int32(100 + index), processRuntimeID: "runtime-\(index)",
+                    workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(index)", conversationID: "native-\(index)", displayName: name, workingDirectory: "/work",
+                    capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+                )
+            }
+            let nodes = mode == "agents"
+                ? instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
+                : [AgentWorkflowNode(name: "Brief", content: .init(text: "Task"))]
+            let edges = zip(nodes, nodes.dropFirst()).map { AgentWorkflowEdge(source: $0.0.id, target: $0.1.id) }
+            let definition = AgentWorkflowDefinition(name: "Run agents fixture", hostID: hostID, nodes: nodes, edges: edges, entryNodeID: nodes[0].id)
+            try definition.validate()
+            var run = AgentWorkflowRun(definition: definition, instances: mode == "agents" ? instances : [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            run.status = completed ? .completed : .running
+            var summary = AgentWorkflowRunSummary(run)
+            if mode == "legacy" {
+                var encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(summary)) as? [String: Any])
+                encoded.removeValue(forKey: "agentNames")
+                summary = try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONSerialization.data(withJSONObject: encoded))
+            }
+            let endpoint = AgentWorkflowEndpoint(id: "run-agents-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions: response.definitions = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [summary], nextOffset: nil)
+                default: Issue.record("Showing Run agents must use the list summary")
+                }
+                return response
+            }
+            let navigation = AgentWorkflowNavigation()
+            navigation.path = [.host(endpoint.id)]
+            let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, navigation: navigation)
+                .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 900), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            let rowID = "workflow-open-run-\(run.id)"
+            let expected = mode == "agents" ? "Agents: Workspace · Developer · Workspace · Reviewer" : mode == "content" ? "Content only" : "Agents unavailable"
+            try await waitUntil("Run Agent names") {
+                guard let row = element(rowID, in: window) else { return false }
+                return containsText(expected, in: row)
+            }
+            #expect(navigation.path == [.host(endpoint.id)])
+        }
+
+        private func containsText(_ text: String, in root: Any) -> Bool {
+            guard let node = root as? NSObject else { return false }
+            if ["accessibilityLabel", "accessibilityValue", "accessibilityTitle"].contains(where: { (attribute($0, from: node) as? String)?.contains(text) == true }) {
+                return true
+            }
+            let children = (attribute("accessibilityChildren", from: node) as? [Any] ?? []) + ((node as? NSView)?.subviews ?? [])
+            return children.contains { containsText(text, in: $0) }
+        }
+
         @Test(arguments: [false, true], [false, true])
         func refreshHistoryKeepsNewerResults(newerFirst: Bool, addsRecord: Bool) async throws {
             let clock = TestClock()

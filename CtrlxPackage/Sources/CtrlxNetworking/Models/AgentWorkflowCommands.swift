@@ -152,6 +152,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let isLooping: Bool
     public let status: AgentWorkflowRunStatus
     public let issue: String?
+    /// Names from this run's bindings; absent in summaries from older Hosts.
+    public let agentNames: [String]?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
 
@@ -165,6 +167,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.isLooping = run.definition.loop != nil && !run.hasExitedLoop
         self.status = run.status
         self.issue = run.issue
+        self.agentNames = run.instances.map(\.displayName)
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
     }

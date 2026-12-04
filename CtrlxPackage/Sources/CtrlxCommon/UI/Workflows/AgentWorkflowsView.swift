@@ -157,6 +157,16 @@ private struct AgentWorkflowHostView: View {
         .foregroundStyle(.secondary)
     }
 
+    private func runAgentsLabel(_ run: AgentWorkflowRunSummary) -> some View {
+        let title: String
+        if let names = run.agentNames {
+            title = names.isEmpty ? "Content only" : "Agents: \(names.joined(separator: " · "))"
+        } else {
+            title = "Agents unavailable"
+        }
+        return Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(title)
+    }
+
     var body: some View {
         List {
             if let configurations {
@@ -192,6 +202,7 @@ private struct AgentWorkflowHostView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(run.name)
                                     runStatusLabel(run)
+                                    runAgentsLabel(run)
                                     if let issue = run.issue {
                                         Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                     }

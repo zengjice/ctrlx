@@ -8,6 +8,23 @@ import Testing
 @MainActor
 struct AgentWorkflowServiceTests {
     @Test
+    func runListKeepsHistoricalAgentNamesAfterCatalogChanges() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let started = try await start(f)
+        _ = try await f.service.end(runID: started.id, expectedRevision: started.revision)
+        for index in f.backend.observations.indices {
+            f.backend.observations[index].displayName = "Renamed Agent \(index)"
+        }
+        let current = try await f.service.refreshInstancesCatalog()
+        #expect(current.map(\.displayName) != started.instances.map(\.displayName))
+        let response = try await f.service.handle(.init(.runs(offset: 0), expectedHostID: f.definition.hostID))
+        let summary = try #require(response.runs?.items.first)
+        #expect(summary.id == started.id && summary.status == .ended)
+        #expect(summary.agentNames == started.instances.map(\.displayName))
+    }
+
+    @Test
     func expiredRunRequiresExplicitRenewalAndKeepsItsIdentity() async throws {
         let clock = LockIsolated(Date(timeIntervalSince1970: 1_800_000_000))
         let f = try await fixture(clock: { clock.value })
