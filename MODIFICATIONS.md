@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.16 — Room Notes, appearance and remote terminal responsiveness
+
+- Paste images inline in Room Notes and mark finished notes as Done to archive
+  them. Reopen completed notes when they need more work.
+- Choose a unified Mac appearance preset for the app and terminal. Click a
+  collapsed tab group once to return to its most recently active tab.
+- Keep remote terminal input and output responsive when the Mac Host UI stalls,
+  while preserving the order of snapshots and live output.
+- Show participating Agents in Workflow run lists, synchronize Workflow
+  notification read state, and prevent duplicate Orbie progress cards.
+
 ## 3.1.15 — Shared Room Notes and resilient workflows
 
 - Share Notes at the Room level across Mac and iOS, with stable identities,
