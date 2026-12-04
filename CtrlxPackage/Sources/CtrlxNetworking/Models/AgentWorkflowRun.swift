@@ -175,8 +175,10 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public let createdAt: Date
     public var authorizationExpiresAt: Date
     public var revision: Int
-    /// Changes only for explicit operator control, independently of receipt verification.
+    /// Changes for workflow control, independently of receipt verification.
     public var controlRevision: Int?
+    /// Preserve manual/restart pause intent even when a late failure replaces its issue.
+    public var automaticRetrySuppressed: Bool?
     public var round: Int
     public var roundLimit: Int
     public var status: AgentWorkflowRunStatus

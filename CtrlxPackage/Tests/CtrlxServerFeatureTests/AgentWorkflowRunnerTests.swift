@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxNetworking
 import Foundation
 import Testing
@@ -71,6 +72,43 @@ struct AgentWorkflowRunnerTests {
             try await Task.sleep(for: .milliseconds(1))
         }
         throw AgentWorkflowError("Timed out waiting for the test's workflow transition.")
+    }
+
+    @Test
+    func automaticRetryCreatesOneNewDeliveryAndWaitsForItsVerifiedResult() async throws {
+        let fixture = try await fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = LockIsolated(now)
+        let probe = WorkflowDeliveryProbe()
+        let runner = AgentWorkflowRunner(store: fixture.store, transport: .init(inspect: { $0 }, prepare: { _, _ in }, write: { invocation, _ in
+            let run = try await fixture.store.snapshot().runs[0]
+            let persisted = try #require(run.invocations.first { $0.id == invocation.id })
+            await probe.written(invocation, persistedStatus: persisted.status)
+        }), now: { clock.value }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let service = AgentWorkflowService(store: fixture.store, scan: { _ in fixture.run.instances.map(AgentWorkflowObservation.init) }, schedule: { await runner.schedule(runID: $0) }, now: { clock.value })
+        await runner.schedule(runID: fixture.run.id)
+        try await waitUntil { await probe.writes.count == 1 }
+        let original = try #require(await probe.writes.first)
+        let instance = try #require(original.instance)
+        try await runner.accepted(runID: fixture.run.id, invocationID: original.id, instance: instance, nativeTurnID: "original")
+        try await runner.failed(runID: fixture.run.id, invocationID: original.id, instance: instance, nativeTurnID: "original", reason: "Error running remote compact task: Connection failed: error sending request")
+        try await service.checkActiveRuns()
+        #expect(await probe.writes.count == 1)
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+        try await waitUntil { await probe.writes.count == 2 }
+        let retried = await probe.writes[1]
+        #expect(retried.id != original.id && retried.nodeID == original.nodeID && retried.round == original.round)
+        #expect(try await fixture.store.snapshot().runs[0].invocations.first?.status == .failed)
+        try await runner.accepted(runID: fixture.run.id, invocationID: retried.id, instance: instance, nativeTurnID: "retried")
+        try await runner.succeeded(runID: fixture.run.id, result: .init(invocationID: retried.id, nativeTurnID: "retried", text: "Recovered answer", completedAt: clock.value), instance: instance)
+        try await waitUntil { await probe.writes.count == 4 }
+        let writes = await probe.writes
+        #expect(Set(writes.map(\.id)).count == 4)
+        #expect(Set(writes.dropFirst(2).map(\.nodeID)) == Set(fixture.run.definition.nodes.dropFirst().map(\.id)))
+        #expect(try await fixture.store.snapshot().runs[0].invocations.first { $0.id == retried.id }?.result?.text == "Recovered answer")
+        await runner.shutdown()
+        await service.shutdown()
     }
 
     @Test

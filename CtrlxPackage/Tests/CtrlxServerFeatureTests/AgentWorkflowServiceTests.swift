@@ -98,6 +98,263 @@ struct AgentWorkflowServiceTests {
         )
     }
 
+    private func failEntry(_ f: Fixture, runID: UUID, reason: String, at timestamp: Date) async throws -> AgentWorkflowRun {
+        let current = try #require(await f.store.snapshot().runs.first { $0.id == runID })
+        let node = try #require(current.definition.nodes.first { $0.id == current.definition.entryNodeID })
+        let instance = try #require(current.definition.instance(for: node.agentInstanceID, in: current.instances))
+        return try await f.store.update(runID: runID) {
+            let call = try $0.prepareInvocation(nodeID: f.definition.entryNodeID, now: timestamp)
+            try $0.beginWriting(invocationID: call.id, instance: instance, now: timestamp)
+            let turnID = UUID().uuidString
+            try $0.accept(invocationID: call.id, instance: instance, nativeTurnID: turnID)
+            try $0.fail(invocationID: call.id, instance: instance, nativeTurnID: turnID, reason: reason)
+        }
+    }
+
+    @Test
+    func transientFailuresRetryWithBackoffAndKeepABoundedHistory() async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        let reason = "Error running remote compact task: Connection failed: error sending request"
+        for (index, delay) in AgentWorkflowRetryPolicy.delays.enumerated() {
+            _ = try await failEntry(f, runID: run.id, reason: reason, at: clock.value)
+            try await f.service.checkActiveRuns()
+            clock.withValue { $0 = $0.addingTimeInterval(delay - 1) }
+            try await f.service.checkActiveRuns()
+            #expect(try await f.store.snapshot().runs[0].status == .paused)
+            clock.withValue { $0 = $0.addingTimeInterval(1) }
+            try await f.service.checkActiveRuns()
+            let resumed = try await f.store.snapshot().runs[0]
+            #expect(resumed.status == .running && resumed.round == 1)
+            #expect(resumed.invocations.count == index + 1 && resumed.invocations.allSatisfy { $0.status == .failed })
+            #expect(f.backend.scheduled.count == index + 2)
+        }
+        let exhausted = try await failEntry(f, runID: run.id, reason: reason, at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(300) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0] == exhausted)
+        #expect(f.backend.scheduled.count == 4)
+    }
+
+    @Test(arguments: ["pause", "end", "restart", "uncertain", "permanent"])
+    func automaticRetryDoesNotOverrideManualOrUnverifiedStates(scenario: String) async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        if scenario == "uncertain" {
+            let node = try #require(run.definition.nodes.first { $0.id == run.definition.entryNodeID })
+            let instance = try #require(run.definition.instance(for: node.agentInstanceID, in: run.instances))
+            _ = try await f.store.update(runID: run.id) {
+                let call = try $0.prepareInvocation(nodeID: node.id, now: clock.value)
+                try $0.beginWriting(invocationID: call.id, instance: instance, now: clock.value)
+                try $0.writeUncertain(invocationID: call.id, reason: "Connection failed")
+            }
+            try await f.service.checkActiveRuns()
+            clock.withValue { $0 = $0.addingTimeInterval(300) }
+            try await f.service.checkActiveRuns()
+            #expect(try await f.store.snapshot().runs[0].invocations[0].status == .uncertain)
+            #expect(f.backend.scheduled == [run.id])
+            return
+        }
+        let failed = try await failEntry(f, runID: run.id, reason: scenario == "permanent" ? "HTTP 429: insufficient_quota" : "Connection failed", at: clock.value)
+        try await f.service.checkActiveRuns()
+        switch scenario {
+        case "pause": _ = try await f.service.pause(runID: run.id, expectedRevision: failed.revision)
+        case "end": _ = try await f.service.end(runID: run.id, expectedRevision: failed.revision)
+        case "restart":
+            let restarted = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: run.definition.hostID)
+            let service = AgentWorkflowService(store: restarted, scan: { _ in await f.backend.observations }, schedule: { _ in Issue.record("Restart must require manual Continue") }, now: { clock.value })
+            clock.withValue { $0 = $0.addingTimeInterval(300) }
+            try await service.checkActiveRuns()
+            try await service.checkActiveRuns()
+            #expect(try await restarted.snapshot().runs[0].status == .paused)
+            #expect(try await restarted.snapshot().runs[0].issue?.contains("Host restarted") == true)
+            return
+        default: break
+        }
+        clock.withValue { $0 = $0.addingTimeInterval(300) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status != .running)
+        #expect(f.backend.scheduled == [run.id])
+    }
+
+    @Test
+    func operatorPauseDuringAutomaticRecoveryWinsAndConcurrentMonitorsCoalesce() async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        _ = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish()
+            release.continuation.finish()
+        }
+        let recoveries = LockIsolated(0)
+        let service = AgentWorkflowService(store: f.store, scan: { _ in await f.backend.observations }, schedule: { _ in Issue.record("Operator pause must prevent scheduling") }, recoverResults: { original in
+            recoveries.withValue { $0 += 1 }
+            entered.continuation.yield()
+            for await _ in release.stream {
+                break
+            }
+            return original
+        }, now: { clock.value })
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        let checking = Task { try await service.checkActiveRuns() }
+        var iterator = entered.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        try await service.checkActiveRuns()
+        let latest = try await f.store.snapshot().runs[0]
+        let paused = try await f.service.pause(runID: run.id, expectedRevision: latest.revision)
+        release.continuation.yield()
+        try await checking.value
+        #expect(try await f.store.snapshot().runs[0] == paused)
+        #expect(recoveries.value == 1)
+        #expect(f.backend.scheduled == [run.id])
+    }
+
+    @Test(arguments: [false, true])
+    func lateFailurePreservesManualAndRestartPauseUntilManualContinue(restart: Bool) async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        let node = try #require(run.definition.nodes.first { $0.id == run.definition.entryNodeID })
+        let instance = try #require(run.definition.instance(for: node.agentInstanceID, in: run.instances))
+        let accepted = try await f.store.update(runID: run.id) {
+            let call = try $0.prepareInvocation(nodeID: node.id, now: now)
+            try $0.beginWriting(invocationID: call.id, instance: instance, now: now)
+            try $0.accept(invocationID: call.id, instance: instance, nativeTurnID: "accepted")
+        }
+        let call = try #require(accepted.invocations.first)
+        let store: AgentWorkflowStore
+        if restart {
+            store = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: run.definition.hostID)
+            _ = try await store.snapshot()
+        } else {
+            store = f.store
+            _ = try await f.service.pause(runID: run.id, expectedRevision: accepted.revision)
+        }
+        _ = try await store.update(runID: run.id) {
+            try $0.fail(invocationID: call.id, instance: instance, nativeTurnID: "accepted", reason: "Connection failed")
+        }
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(store: store, scan: { _ in await f.backend.observations }, schedule: { id in scheduled.withValue { $0.append(id) } }, now: { clock.value })
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(300) }
+        try await service.checkActiveRuns()
+        let paused = try await store.snapshot().runs[0]
+        #expect(paused.status == .paused && paused.issue == "Connection failed" && paused.automaticRetrySuppressed == true)
+        #expect(scheduled.value.isEmpty)
+        let resumed = try await service.resume(runID: run.id, expectedRevision: paused.revision)
+        #expect(resumed.status == .running && resumed.automaticRetrySuppressed == nil)
+        #expect(scheduled.value == [run.id])
+    }
+
+    @Test(arguments: ["busy", "draft", "awaitingHuman", "unavailable", "replacement"])
+    func automaticRetryWaitsForTheSameAgentToBeReady(scenario: String) async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        let failed = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        let bound = try #require(failed.invocations.first?.instance)
+        let index = try #require(f.backend.observations.firstIndex { $0.matchesProcess(bound) })
+        let original = f.backend.observations[index]
+        try await f.service.checkActiveRuns()
+        if scenario == "replacement" {
+            f.backend.observations[index].processRuntimeID = "replacement"
+        } else {
+            f.backend.observations[index].readiness = try #require(AgentWorkflowReadiness(rawValue: scenario))
+        }
+        clock.withValue { $0 = $0.addingTimeInterval(300) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(f.backend.scheduled == [run.id])
+        if scenario != "replacement" {
+            f.backend.observations[index] = original
+            try await f.service.checkActiveRuns()
+            #expect(try await f.store.snapshot().runs[0].status == .running)
+            #expect(f.backend.scheduled == [run.id, run.id])
+        }
+    }
+
+    @Test
+    func automaticRetryAcceptsInspectionProgressButManualResumeKeepsRevisionChecks() async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        let failed = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        let candidate = try #require(AgentWorkflowRetryPolicy.candidate(in: failed))
+        let bound = try #require(failed.invocations.first?.instance)
+        _ = try await f.store.update(runID: run.id) {
+            $0.waitForAgent(bound, reason: "Inspection temporarily unavailable")
+        }
+        let latest = try await f.store.snapshot().runs[0]
+        #expect(latest.revision > failed.revision && AgentWorkflowRetryPolicy.candidate(in: latest) == candidate)
+        await #expect(throws: AgentWorkflowError.self) { try await f.service.resume(runID: run.id, expectedRevision: failed.revision) }
+        let resumed = try await f.service.resume(runID: run.id, expectedRevision: failed.revision, automaticRetry: candidate)
+        #expect(resumed.status == .running)
+        #expect(f.backend.scheduled == [run.id, run.id])
+    }
+
+    @Test(arguments: ["running-peer", "permanent-peer", "buffered-failure"])
+    func automaticRetryPreflightsParallelFailuresWithoutSendingPeerReminders(scenario: String) async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value }, completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let root = AgentWorkflowNode(name: "Brief", content: .init(text: "Parallel task"))
+        let agents = f.definition.nodes
+        let definition = try await f.service.save(.init(
+            name: "Parallel", hostID: f.definition.hostID, nodes: [root] + agents,
+            edges: agents.map { .init(source: root.id, target: $0.id) }, entryNodeID: root.id
+        ), expectedRevision: nil)
+        let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let failed = try await f.store.update(runID: run.id) { execution in
+            _ = try execution.prepareInvocation(nodeID: root.id, now: now)
+            for node in agents {
+                let instance = try #require(definition.instance(for: node.agentInstanceID, in: run.instances))
+                let call = try execution.prepareInvocation(nodeID: node.id, now: now)
+                try execution.beginWriting(invocationID: call.id, instance: instance, now: now)
+                try execution.accept(invocationID: call.id, instance: instance, nativeTurnID: node.id.uuidString, transcriptPath: "/fixture/\(node.id).jsonl")
+            }
+            let calls = execution.run.invocations.filter { $0.nodeID != root.id }
+            for (index, call) in calls.enumerated() where index == 0 || scenario == "permanent-peer" {
+                let instance = try #require(call.instance)
+                try execution.fail(invocationID: call.id, instance: instance, nativeTurnID: #require(call.nativeTurnID), reason: index == 0 ? "Connection failed" : "HTTP 401: Unauthorized")
+            }
+        }
+        let peer = try #require(failed.invocations.last)
+        let peerInstance = try #require(peer.instance)
+        let scheduled = LockIsolated<[UUID]>([])
+        let store = f.store
+        let service = AgentWorkflowService(store: store, scan: { _ in await f.backend.observations }, schedule: { id in scheduled.withValue { $0.append(id) } }, synchronizeEvents: { id in
+            if scenario == "buffered-failure", id == peer.id {
+                var archive = try await store.snapshot()
+                let turn = try PluginWorkflowTurn(nativeTurnID: #require(peer.nativeTurnID), transcriptPath: #require(peer.nativeTranscriptPath))
+                var receipt = AgentWorkflowPendingReceipt(conversationID: peerInstance.conversationID, turn: turn)
+                receipt.completion = .init(kind: .failed, nativeTurnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath, text: "HTTP 401: Unauthorized")
+                if archive.pendingReceipts == nil {
+                    archive.pendingReceipts = [:]
+                }
+                archive.pendingReceipts?[peer.id] = receipt
+                try await store.commit(archive)
+            }
+        }, resumeStep: { _, _ in Issue.record("Automatic retry must not send Continue to a running peer") }, now: { clock.value })
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+        let current = try await store.snapshot().runs[0]
+        #expect(current.status == (scenario == "running-peer" ? .running : .paused))
+        #expect(scheduled.value == (scenario == "running-peer" ? [run.id] : []))
+        #expect(current.invocations.count == 3 && current.invocations.last?.result == nil)
+    }
+
     @Test(arguments: [false, true])
     func anotherWorkflowStartsAfterFirstReceiptConfirmsSharedCatalog(coldCatalog: Bool) async throws {
         let f = try await fixture(unboundDeveloper: true)

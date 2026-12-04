@@ -152,6 +152,7 @@ struct AgentWorkflowExecution: Sendable {
                 }
             }
             self.run.status = .paused
+            self.run.automaticRetrySuppressed = true
             self.run.issue = "Host restarted. Verify Agent identities and pending tasks before continuing."
             changed()
         }
@@ -609,6 +610,7 @@ struct AgentWorkflowExecution: Sendable {
         run.status = .paused
         run.issue = reason
         if operatorInitiated {
+            run.automaticRetrySuppressed = true
             run.controlRevision = (run.controlRevision ?? 0) + 1
         }
         changed()
@@ -716,6 +718,7 @@ struct AgentWorkflowExecution: Sendable {
         }
         run.roundLimit = limit
         run.status = run.finishRequest == nil ? .running : .finishing
+        run.automaticRetrySuppressed = nil
         run.issue = issue
         settle(now: now)
         run.controlRevision = (run.controlRevision ?? 0) + 1

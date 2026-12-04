@@ -18,6 +18,8 @@ actor AgentWorkflowService {
     private var refreshing: Task<[AgentWorkflowInstance], Error>?
     private var monitoring: Task<Void, Never>?
     private var idleSince: [UUID: Date] = [:]
+    private var retryWaits: [UUID: (candidate: AgentWorkflowRetryPolicy.Candidate, after: Date)] = [:]
+    private var retrying: Set<UUID> = []
     private let attachmentReader = AgentWorkflowAttachmentReader()
 
     init(
@@ -71,6 +73,7 @@ actor AgentWorkflowService {
         let monitored = try await store.snapshot().runs.filter { !$0.status.isTerminal }
         guard !monitored.isEmpty else {
             idleSince.removeAll()
+            retryWaits.removeAll()
             return
         }
         for run in monitored where run.status != .paused && run.authorizationExpiresAt <= timestamp {
@@ -83,6 +86,7 @@ actor AgentWorkflowService {
             throw error
         }
         try Task.checkCancellation()
+        try await retryFailedRuns(at: now())
         let runs = try await store.snapshot().runs.filter { $0.status == .running || $0.status == .finishing }
         var observedIdle: Set<UUID> = []
         for run in runs {
@@ -120,6 +124,47 @@ actor AgentWorkflowService {
             }
         }
         idleSince = idleSince.filter { observedIdle.contains($0.key) }
+    }
+
+    private func retryFailedRuns(at timestamp: Date) async throws {
+        let archive = try await store.snapshot()
+        let candidates = archive.runs.compactMap { run -> (AgentWorkflowRun, AgentWorkflowRetryPolicy.Candidate)? in
+            guard
+                run.authorizationExpiresAt > timestamp, archive.pendingFailure(in: run) == nil,
+                let candidate = AgentWorkflowRetryPolicy.candidate(in: run) else { return nil }
+            return (run, candidate)
+        }
+        let eligible = Set(candidates.map { $0.0.id })
+        retryWaits = retryWaits.filter { eligible.contains($0.key) }
+        for (run, candidate) in candidates {
+            guard !retrying.contains(run.id) else { continue }
+            if retryWaits[run.id]?.candidate != candidate {
+                retryWaits[run.id] = (candidate, timestamp.addingTimeInterval(candidate.delay))
+            }
+            guard
+                let wait = retryWaits[run.id], timestamp >= wait.after,
+                retryAgentsReady(in: run, candidate: candidate, instances: archive.instances) else { continue }
+            retryWaits.removeValue(forKey: run.id)
+            retrying.insert(run.id)
+            defer { retrying.remove(run.id) }
+            do {
+                _ = try await resume(runID: run.id, expectedRevision: run.revision, automaticRetry: candidate)
+            } catch {
+                try Task.checkCancellation()
+                // A newer operator action or different failure owns the pause now.
+                try await store.update(runID: run.id) {
+                    guard AgentWorkflowRetryPolicy.candidate(in: $0.run) == candidate else { return }
+                    $0.pause(reason: "Automatic retry stopped. Continue manually after checking the Agent: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func retryAgentsReady(in run: AgentWorkflowRun, candidate: AgentWorkflowRetryPolicy.Candidate, instances: [AgentWorkflowInstance]) -> Bool {
+        run.invocations.filter { candidate.invocationIDs.contains($0.id) }.allSatisfy { call in
+            guard let bound = run.instance(for: call) else { return false }
+            return instances.contains { bound.matchesBinding($0) && $0.readiness == .ready && $0.capabilityIssue == nil }
+        }
     }
 
     private func reportMonitorFailure(_ reason: String) {
@@ -215,8 +260,10 @@ actor AgentWorkflowService {
         }
     }
 
-    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil) async throws -> AgentWorkflowRun {
-        guard var original = try await store.snapshot().runs.first(where: { $0.id == runID }), original.revision == expectedRevision else {
+    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil, automaticRetry: AgentWorkflowRetryPolicy.Candidate? = nil) async throws -> AgentWorkflowRun {
+        guard
+            var original = try await store.snapshot().runs.first(where: { $0.id == runID }),
+            automaticRetry.map({ AgentWorkflowRetryPolicy.candidate(in: original) == $0 }) ?? (original.revision == expectedRevision) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
         if let authorizationExpiresAt {
@@ -257,9 +304,16 @@ actor AgentWorkflowService {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
         let instances = preflight.instances
+        if let automaticRetry {
+            guard
+                AgentWorkflowRetryPolicy.candidate(in: verified) == automaticRetry,
+                preflight.pendingFailure(in: verified) == nil,
+                retryAgentsReady(in: verified, candidate: automaticRetry, instances: instances) else { return verified }
+        }
+        try Task.checkCancellation()
         let run = try await store.resume(runID: runID, expectedRevision: verified.revision, roundLimit: roundLimit, now: now())
         guard run.status != .paused else { return run }
-        for invocation in run.invocations where invocation.status == .running && invocation.round == run.round {
+        for invocation in run.invocations where automaticRetry == nil && invocation.status == .running && invocation.round == run.round {
             guard
                 run.status == .running,
                 let turn = invocation.stepTurn, !turn.completionRequested,
@@ -329,6 +383,7 @@ actor AgentWorkflowService {
     func shutdown() async {
         monitoring?.cancel()
         refreshing?.cancel()
+        retryWaits.removeAll()
         await monitoring?.value
         monitoring = nil
         _ = try? await refreshing?.value
