@@ -55,6 +55,8 @@ public enum FileBrowserKind: String, Codable, Sendable {
 }
 
 public enum FileBrowserLimits {
+    public static let maximumConcurrentRequests = 4
+    public static let busyError = "Too many file requests. Please retry."
     public static let directoryPageSize = 200
     public static let maximumDirectoryEntries = 50_000
     public static let chunkBytes = 128 * 1_024

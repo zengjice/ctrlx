@@ -276,6 +276,7 @@ final public class ViewerRelayClient {
 
     /// Type-erased response handlers keyed by command ID.
     private var pendingCommands: [UUID: @MainActor (Result<Any, Error>) -> Void] = [:]
+    private let fileRequests = ViewerFileRequestQueue()
 
     /// Timeout tasks keyed by command ID (for cancellation on response).
     /// These MUST be cancelled when responses arrive to prevent timeout handlers
@@ -575,14 +576,37 @@ final public class ViewerRelayClient {
         inputBinding: ViewerWorkspaceInputBinding? = nil,
         expectedHostConnectionEpoch: UUID? = nil
     ) async -> Result<C.Response, Error> {
-        await sendCommand(
-            command,
-            paneId: paneId,
-            timeout: timeout,
-            inputBinding: inputBinding,
-            expectedHostConnectionEpoch: expectedHostConnectionEpoch,
-            coalesce: true
-        )
+        let epoch = hostConnectionEpoch
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        var attemptTimeout = timeout
+        var retryDelay: Duration = .milliseconds(100)
+        while true {
+            let result = await sendCommand(
+                command,
+                paneId: paneId,
+                timeout: attemptTimeout,
+                inputBinding: inputBinding,
+                expectedHostConnectionEpoch: expectedHostConnectionEpoch,
+                coalesce: true
+            )
+            guard
+                command.commandType.usesFileRequestQueue,
+                case let .failure(error as ViewerRelayClientError) = result,
+                case let .commandFailed(message) = error,
+                message == FileBrowserLimits.busyError else { return result }
+            // Only this explicit rejection proves the Host never started the operation.
+            // A timed-out older request may still occupy a Host slot.
+            guard hostConnectionEpoch == epoch else { return .failure(ViewerRelayClientError.notConnected) }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return .failure(ViewerRelayClientError.timeout) }
+            do { try await Task.sleep(for: min(retryDelay, remaining)) }
+            catch { return .failure(CancellationError()) }
+            guard hostConnectionEpoch == epoch else { return .failure(ViewerRelayClientError.notConnected) }
+            let components = ContinuousClock.now.duration(to: deadline).components
+            attemptTimeout = Double(components.seconds) + Double(components.attoseconds) / 1E18
+            guard attemptTimeout > 0 else { return .failure(ViewerRelayClientError.timeout) }
+            retryDelay = min(retryDelay * 2, .seconds(1))
+        }
     }
 
     private func sendCommand<C: CommandSpec>(
@@ -863,7 +887,23 @@ final public class ViewerRelayClient {
 
                 self.commandSendTasks[commandMessage.id] = Task {
                     defer { self.commandSendTasks.removeValue(forKey: commandMessage.id) }
-                    guard self.pendingCommands[commandMessage.id] != nil else { return }
+                    if commandMessage.command.usesFileRequestQueue {
+                        do { try await self.fileRequests.acquire(commandMessage.id) }
+                        catch {
+                            self.fileRequests.release(commandMessage.id)
+                            self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
+                            self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(error))
+                            return
+                        }
+                    }
+                    guard
+                        !Task.isCancelled, self.pendingCommands[commandMessage.id] != nil,
+                        self.hostConnectionEpoch == readEpoch else {
+                        self.fileRequests.release(commandMessage.id)
+                        self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
+                        self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(ViewerRelayClientError.notConnected))
+                        return
+                    }
                     guard
                         await self.sendEncrypted(
                             .command(commandMessage),
@@ -872,6 +912,7 @@ final public class ViewerRelayClient {
                             expectedHostConnectionEpoch: expectedEpoch,
                             legacyRenameBinding: legacyRenameBinding
                         ) else {
+                        self.fileRequests.release(commandMessage.id)
                         self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
                         if let handler = self.pendingCommands.removeValue(forKey: commandMessage.id) {
                             handler(.failure(ViewerRelayClientError.commandFailed("Unable to send relay message")))
@@ -886,6 +927,7 @@ final public class ViewerRelayClient {
                     guard !Task.isCancelled else { return }
                     self.timeoutTasks.removeValue(forKey: commandId)
                     self.commandSendTasks.removeValue(forKey: commandId)?.cancel()
+                    self.fileRequests.release(commandId)
                     if let handler = self.pendingCommands.removeValue(forKey: commandId) {
                         handler(.failure(ViewerRelayClientError.timeout))
                     }
@@ -893,7 +935,9 @@ final public class ViewerRelayClient {
             }
         } onCancel: {
             Task { @MainActor in
-                self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
+                if !self.fileRequests.hasSlot(commandMessage.id) {
+                    self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
+                }
                 self.commandSendTasks.removeValue(forKey: commandMessage.id)?.cancel()
                 self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(CancellationError()))
             }
@@ -1471,6 +1515,7 @@ final public class ViewerRelayClient {
 
         case let .commandResponse(response):
             logger.info("Received command response from host")
+            fileRequests.release(response.commandId)
             timeoutTasks[response.commandId]?.cancel()
             timeoutTasks.removeValue(forKey: response.commandId)
             if let updateState = response.ctrlXAppUpdate {
@@ -2069,6 +2114,7 @@ final public class ViewerRelayClient {
 
     private func resetFileUploads(resetTransport: Bool = true) {
         if resetTransport {
+            fileRequests.reset()
             sharedReads.reset()
             readCache.reset()
             peerTransport.reset()

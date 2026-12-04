@@ -23,7 +23,9 @@ final public class ExternalServerClient {
         case error(String)
 
         public var isConnected: Bool {
-            if case .connected = self { return true }
+            if case .connected = self {
+                return true
+            }
             return false
         }
 
@@ -523,11 +525,12 @@ final public class ExternalServerClient {
         case let .command(command):
             if case .browseFiles = command.command, let onCommand {
                 let socket = webSocketTask
-                if !fileRequests.enqueue(command, execute: onCommand, reply: { [weak self] response in
-                    guard let self, self.webSocketTask === socket else { return }
-                    await self.sendEncrypted(.commandResponse(response))
-                }) {
-                    await sendEncrypted(.commandResponse(.failure(for: command.id, error: "Too many file requests. Please retry.")))
+                if
+                    !fileRequests.enqueue(command, execute: onCommand, reply: { [weak self] response in
+                        guard let self, self.webSocketTask === socket else { return }
+                        await self.sendEncrypted(.commandResponse(response))
+                    }) {
+                    await sendEncrypted(.commandResponse(.failure(for: command.id, error: FileBrowserLimits.busyError)))
                 }
                 return
             }

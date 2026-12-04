@@ -133,29 +133,28 @@
                         }
                         self.isReady = true
                         self.timeoutTask?.cancel()
-                        for reference in references {
-                            var image: Data?
-                            var svg = ""
-                            var failure: String?
-                            do {
-                                guard let loader = self.imageLoader else { throw FileBrowserError.message("Image loading is unavailable.") }
-                                let bytes = try await loader(reference)
-                                if TerminalArtifactPreview.isSVG(path: URLComponents(string: reference)?.path ?? "") {
-                                    svg = try TerminalArtifactPreview.svgSource(bytes)
-                                } else {
-                                    image = try await Task.detached(priority: .userInitiated) {
-                                        try ArtifactPreviewImage.png(from: bytes, maximumPixelSize: 1_600)
-                                    }.value
+                        try await withThrowingTaskGroup(of: Void.self) { group in
+                            var remaining = references.makeIterator()
+                            // Bound transfers and thumbnail memory without queuing behind one slow image.
+                            for _ in 0..<min(4, references.count) {
+                                if let reference = remaining.next() {
+                                    group.addTask { [self] in
+                                        try await self.loadMarkdownImage(reference, generation: token)
+                                    }
                                 }
-                            } catch is CancellationError { return }
-                            catch { failure = error.localizedDescription }
-                            try Task.checkCancellation()
-                            guard self.generation == token else { return }
-                            _ = try await webView.callAsyncJavaScript(
-                                "await window.setMarkdownImage(reference, base64, svg, error);",
-                                arguments: ["reference": reference, "base64": image?.base64EncodedString() ?? "", "svg": svg, "error": failure ?? ""],
-                                in: nil, contentWorld: .page
-                            )
+                            }
+                            while try await group.next() != nil {
+                                try Task.checkCancellation()
+                                guard self.generation == token else {
+                                    group.cancelAll()
+                                    return
+                                }
+                                if let reference = remaining.next() {
+                                    group.addTask { [self] in
+                                        try await self.loadMarkdownImage(reference, generation: token)
+                                    }
+                                }
+                            }
                         }
                     } else {
                         guard let base64 = result as? String, let png = Data(base64Encoded: base64) else {
@@ -171,6 +170,35 @@
                     self.timeoutTask?.cancel()
                 }
             }
+        }
+
+        private func loadMarkdownImage(_ reference: String, generation token: UUID) async throws {
+            try Task.checkCancellation()
+            guard generation == token else { return }
+            var image: Data?
+            var svg = ""
+            var failure: String?
+            do {
+                guard let loader = imageLoader else { throw FileBrowserError.message("Image loading is unavailable.") }
+                let bytes = try await loader(reference)
+                try Task.checkCancellation()
+                guard generation == token else { return }
+                if TerminalArtifactPreview.isSVG(path: URLComponents(string: reference)?.path ?? "") {
+                    svg = try TerminalArtifactPreview.svgSource(bytes)
+                } else {
+                    image = try await Task.detached(priority: .userInitiated) {
+                        try ArtifactPreviewImage.png(from: bytes, maximumPixelSize: 1_600)
+                    }.value
+                }
+            } catch is CancellationError { return }
+            catch { failure = error.localizedDescription }
+            try Task.checkCancellation()
+            guard generation == token else { return }
+            _ = try await webView.callAsyncJavaScript(
+                "await window.setMarkdownImage(reference, base64, svg, error);",
+                arguments: ["reference": reference, "base64": image?.base64EncodedString() ?? "", "svg": svg, "error": failure ?? ""],
+                in: nil, contentWorld: .page
+            )
         }
 
         func webView(_: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

@@ -1458,6 +1458,30 @@ public enum CommandType: Codable, Sendable, Equatable {
 // MARK: - Response Requirements
 
 public extension CommandType {
+    /// Admission policy shared by the Host's I/O queue and the Viewer's sender.
+    var usesFileRequestQueue: Bool {
+        switch self {
+        case .trustAgentHooks,
+             .prepareAgentFork,
+             .forkAgentSession,
+             .restartAgentSession,
+             .recoverWorkspacePane,
+             .agentModelControls,
+             .editSessionTabLayout,
+             .setAgentModelShortcuts,
+             .readDashboard,
+             .checkCtrlXAppUpdate,
+             .installCtrlXAppUpdate,
+             .manageAgentWorkflows,
+             .manageOrbieChat,
+             .browseFiles,
+             .createSessionDirectory,
+             .prepareSessionWorktree: true
+        case let .createTmuxSession(spec): spec.worktree != nil
+        default: false
+        }
+    }
+
     /// Whether the host should send a `CommandResponseMessage` after executing.
     /// Most commands require a response; high-frequency fire-and-forget commands
     /// (e.g. keystrokes) return `false` to avoid wasting bandwidth.

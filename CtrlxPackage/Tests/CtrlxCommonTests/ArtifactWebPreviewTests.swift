@@ -491,28 +491,106 @@
         }
 
         @Test
+        func markdownImagesLoadConcurrentlyWithoutWaitingForTheFirstImage() async throws {
+            let renderer = ArtifactWebRenderer()
+            let window = mount(renderer)
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            var pending: [String: CheckedContinuation<Data, any Error>] = [:]
+            var requested: [String] = []
+            var holdsImages = true
+            var active = 0
+            var maximumActive = 0
+            defer {
+                renderer.stop()
+                for continuation in pending.values {
+                    continuation.resume(throwing: CancellationError())
+                }
+                window.close()
+            }
+            let source = "# Gallery\n" + (0..<8).map { "![Image \($0)](\($0).png)" }.joined(separator: "\n") + "\n![Repeated](1.png)"
+            renderer.load(content: source, kind: .markdown, dark: false, imageLoader: { reference in
+                requested.append(reference)
+                active += 1
+                maximumActive = max(maximumActive, active)
+                defer { active -= 1 }
+                if reference == "5.png" {
+                    throw FileBrowserError.message("Image missing")
+                }
+                if holdsImages {
+                    return try await withCheckedThrowingContinuation { pending[reference] = $0 }
+                }
+                return png
+            })
+            try await wait(renderer)
+            try await waitUntil { pending.count == 4 }
+            #expect(Set(requested) == Set((0..<4).map { "\($0).png" }))
+            #expect(renderer.isReady)
+
+            // Keep image 0 suspended: image 1 must display and free a slot for image 4.
+            let secondImage = pending.removeValue(forKey: "1.png")
+            try #require(secondImage).resume(returning: png)
+            try await waitUntil {
+                guard pending["4.png"] != nil else { return false }
+                return try await renderer.webView.evaluateJavaScript(
+                    "document.querySelector('img[alt=\"Image 1\"]').complete && document.querySelector('img[alt=\"Image 1\"]').naturalWidth > 0"
+                ) as? Bool == true
+            }
+            #expect(pending["0.png"] != nil)
+            holdsImages = false
+            let waiting = pending
+            pending.removeAll()
+            for continuation in waiting.values {
+                continuation.resume(returning: png)
+            }
+            try await waitUntil {
+                try await renderer.webView.evaluateJavaScript(
+                    "document.querySelectorAll('img[src]').length === 8 && document.querySelectorAll('.markdown-error').length === 1 && document.querySelector('.markdown-error').textContent.includes('Image missing')"
+                ) as? Bool == true
+            }
+            #expect(requested.count == 8)
+            #expect(maximumActive == 4)
+            #expect(renderer.error == nil)
+        }
+
+        @Test
         func markdownIsReadableDuringImageLoadingAndRejectsLateResults() async throws {
             let renderer = ArtifactWebRenderer()
             let window = mount(renderer)
+            var pending: [CheckedContinuation<Data, Never>] = []
+            var requested = 0
             defer { renderer.stop()
+                for continuation in pending {
+                    continuation.resume(returning: Data())
+                }
                 window.close()
             }
-            var pending: CheckedContinuation<Data, Never>?
             let source = "# Old document\n" + (0..<30).map { "![Image](\($0).png)" }.joined(separator: "\n")
             renderer.load(content: source, kind: .markdown, dark: false, imageLoader: { _ in
-                await withCheckedContinuation { pending = $0 }
+                requested += 1
+                return await withCheckedContinuation { pending.append($0) }
             })
             try await wait(renderer)
-            #expect(pending != nil)
+            try await waitUntil { pending.count == 4 }
             #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('h1').textContent") as? String == "Old document")
             #expect(try await renderer.webView.evaluateJavaScript("Array.from(document.querySelectorAll('.markdown-error')).filter(e => e.textContent.includes('at most 24')).length") as? Int == 6)
             renderer.load(content: "# New document", kind: .markdown, dark: true)
-            pending?.resume(returning: Data())
-            pending = nil
+            for continuation in pending {
+                continuation.resume(returning: Data())
+            }
+            pending.removeAll()
             try await wait(renderer)
+            #expect(requested == 4)
             #expect(renderer.error == nil)
             #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('h1').textContent") as? String == "New document")
             #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('img') === null") as? Bool == true)
+        }
+
+        private func waitUntil(_ condition: @MainActor () async throws -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while try !(await condition()), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(try await condition(), "Image loading did not reach the expected state")
         }
 
         private func mount(_ renderer: ArtifactWebRenderer) -> NSWindow {

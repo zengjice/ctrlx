@@ -7,6 +7,10 @@ import DependenciesTestSupport
 import Foundation
 import Testing
 import Vapor
+#if os(macOS)
+    import AppKit
+    import WebKit
+#endif
 @testable import CtrlxCommon
 @testable import CtrlxServerFeature
 
@@ -867,7 +871,7 @@ struct FileBrowserConnectionTests {
                 } else {
                     Issue.record("Missing encrypted file chunk")
                 }
-                let requests = (0..<4).map { index in
+                let requests = (0..<6).map { index in
                     Task { await viewer.sendCommand(BrowseFiles(.info(path: "/old/\(index)")), paneId: "%7", timeout: 5) }
                 }
                 try await waitUntil { waiters.count == 4 }
@@ -877,6 +881,12 @@ struct FileBrowserConnectionTests {
                     #expect(error is CancellationError)
                 } else {
                     Issue.record("Cancelled request unexpectedly succeeded")
+                }
+                requests[4].cancel()
+                if case let .failure(error) = await requests[4].value {
+                    #expect(error is CancellationError)
+                } else {
+                    Issue.record("A cancelled queued request reached the Host")
                 }
                 await viewer.disconnect()
                 #expect(!viewer.hostSupportsFileDownloads)
@@ -935,6 +945,148 @@ struct FileBrowserConnectionTests {
         await app.server.shutdown()
         try await app.asyncShutdown()
     }
+
+    #if os(macOS)
+        @Test("Markdown galleries share the connection budget with existing file I/O", arguments: [1, 2])
+        func markdownGalleriesOverlapFileIO(previewCount: Int) async throws {
+            let previousVersion = VersionCompatibility.appVersionOverride
+            VersionCompatibility.appVersionOverride = "3.1.14"
+            defer { VersionCompatibility.appVersionOverride = previousVersion }
+            let relay = PhraseTestRelay()
+            let app = try await Application.make(.testing)
+            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
+                ws.onBinary { ws, bytes in
+                    let data = Data(bytes.readableBytesView)
+                    Task { await relay.receive(data, from: ws) }
+                }
+            }
+            try await app.asyncBoot()
+            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            do {
+                let port = try #require(app.http.server.shared.localAddress?.port)
+                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                let host = ConnectedViewer(pairedViewer: .init(id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId), e2eeService: hostEncryption)
+                let connection = ViewerConnection(pairedDevice: .init(id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId), e2eeService: viewerEncryption)
+                let viewer = connection.relayClient
+                let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+                let (busyGate, busyRelease) = AsyncStream<Void>.makeStream()
+                let (imagesGate, imagesRelease) = AsyncStream<Void>.makeStream()
+                defer { busyRelease.finish()
+                    imagesRelease.finish()
+                }
+                var busyStarted = false, typed = false
+                var active = 0, peak = 0
+                var busyReplies = 0, missingRequests = 0
+                host.onSessionStateRequest = {
+                    .init(pairId: "", paneStates: ["%7": .init(paneId: "%7", sessionName: "test", tmuxWindowId: "@1")], supportsFileBrowsing: true, supportsRepositoryFileLinks: true)
+                }
+                host.onCommand = { command in
+                    if case .sendKeystroke = command.command {
+                        typed = true
+                        return .success(for: command.id)
+                    }
+                    guard case let .browseFiles(spec) = command.command else { return .failure(for: command.id, error: "Unexpected command") }
+                    active += 1
+                    peak = max(peak, active)
+                    defer { active -= 1 }
+                    if case .info("/busy") = spec.operation {
+                        busyStarted = true
+                        for await _ in busyGate { }
+                        return .success(for: command.id)
+                    }
+                    if case .info("/missing") = spec.operation {
+                        missingRequests += 1
+                        return .failure(for: command.id, error: "Image missing")
+                    }
+                    for await _ in imagesGate { }
+                    if previewCount == 2, case .info("/Host/docs/gallery0-0.png") = spec.operation, busyReplies == 0 {
+                        busyReplies += 1
+                        return .failure(for: command.id, error: FileBrowserLimits.busyError)
+                    }
+                    let files: FileBrowserResponse
+                    switch spec.operation {
+                    case let .repositoryInfo(path, _):
+                        files = .info(.init(path: "/Host/" + path, name: "image.png", kind: .image, size: png.count, revision: "1"))
+                    case let .info(path):
+                        files = .info(.init(path: path, name: "image.png", kind: .image, size: png.count, revision: "1"))
+                    case let .read(path, offset, revision):
+                        files = .chunk(.init(path: path, revision: revision, offset: offset, data: png))
+                    default:
+                        return .failure(for: command.id, error: "Unexpected file operation")
+                    }
+                    return .init(commandId: command.id, success: true, fileBrowser: files)
+                }
+                await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostEncryption.publicKey.base64EncodedString(), publicKeyId: hostEncryption.keyId)
+                do {
+                    await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                    try await waitUntil { host.isViewerConnected && viewer.hostSupportsFileBrowsing }
+                    let background = Task { await viewer.sendCommand(BrowseFiles(.info(path: "/busy")), paneId: "%7", timeout: 15) }
+                    defer { background.cancel() }
+                    try await waitUntil { busyStarted }
+                    _ = NSApplication.shared
+                    var renderers: [ArtifactWebRenderer] = []
+                    var windows: [NSWindow] = []
+                    defer {
+                        for renderer in renderers {
+                            renderer.stop()
+                        }
+                        for window in windows {
+                            window.close()
+                        }
+                    }
+                    let source = FileBrowserSource.remote(hostID: "pair", paneID: "%7", connection: connection)
+                    let preview = TerminalArtifactPreview(link: .init(path: "docs/preview.md", paneID: "%7", hostID: "pair"), context: .init(pluginID: "codex", sessionID: "conversation", projectDirectory: "/Host"), source: source, path: "/Host/docs/preview.md")
+                    for index in 0..<previewCount {
+                        let renderer = ArtifactWebRenderer()
+                        let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 600), styleMask: .borderless, backing: .buffered, defer: false)
+                        window.isReleasedWhenClosed = false
+                        window.contentView = renderer.webView
+                        window.orderBack(nil)
+                        renderers.append(renderer)
+                        windows.append(window)
+                        let markdown = (0..<8).map { "![Image](gallery\(index)-\($0).png)" }.joined(separator: "\n")
+                        renderer.load(content: markdown, kind: .markdown, dark: false, imageLoader: preview.loadDocumentImage)
+                    }
+                    try await waitUntil { active == 4 }
+                    _ = try await viewer.sendCommand(SendKeystroke([.text("typing")]), paneId: "%7").get()
+                    try await waitUntil { typed }
+                    #expect(active == 4, "Keyboard input must bypass occupied file slots")
+                    imagesRelease.finish()
+                    try await waitUntil {
+                        for renderer in renderers {
+                            guard
+                                renderer.error == nil, renderer.isReady,
+                                (try? await renderer.webView.evaluateJavaScript("document.querySelectorAll('img').length === 8 && Array.from(document.querySelectorAll('img')).every(i => i.complete && i.naturalWidth > 0) && document.querySelectorAll('.markdown-error').length === 0")) as? Bool == true else { return false }
+                        }
+                        return true
+                    }
+                    #expect(peak == FileBrowserLimits.maximumConcurrentRequests)
+                    #expect(active == 1, "All images should finish while the original operation is still in flight")
+                    #expect(busyReplies == (previewCount == 2 ? 1 : 0))
+                    if case .failure = await viewer.sendCommand(BrowseFiles(.info(path: "/missing")), paneId: "%7") { } else {
+                        Issue.record("A missing image should remain a real failure")
+                    }
+                    #expect(missingRequests == 1, "Only an explicit pre-execution busy rejection may retry")
+                    busyRelease.finish()
+                    #expect(try await background.value.get().success)
+                    #expect(await relay.errors.isEmpty)
+                } catch {
+                    await viewer.disconnect()
+                    await host.disconnect()
+                    throw error
+                }
+                await viewer.disconnect()
+                await host.disconnect()
+            } catch {
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+                throw error
+            }
+            await app.server.shutdown()
+            try await app.asyncShutdown()
+        }
+    #endif
 
     private func connect(_ viewer: ViewerRelayClient, url: URL, encryption: E2EEService, hostEncryption: E2EEService) async {
         await viewer.connect(

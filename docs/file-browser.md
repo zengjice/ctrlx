@@ -427,6 +427,13 @@ references load after document rendering. Each image uses captured Host/pane con
 bounded revision-checked reads and a static thumbnail of at most 1600 pixels;
 UTF-8 SVG up to 512 KiB is sanitized and displayed as an isolated image. Missing or
 unsupported images show an inline error without hiding the document.
+Up to four images load and decode concurrently, in document order as slots become
+available; a slow image does not hold up the others. Duplicate references share
+one load. Closing or reloading the preview cancels the batch and discards late results.
+Remote previews share the Viewer's four-request Host I/O budget with Files and
+other queued Host operations. Excess requests wait locally; keyboard input does
+not use these slots. Only an explicit Host queue-full rejection retries, with
+backoff within the original request deadline; ordinary file errors remain errors.
 
 Document-relative image and file paths are resolved against the Markdown file's
 workspace location, including `../` only within that workspace. The Host still

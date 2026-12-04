@@ -6,12 +6,16 @@ import Foundation
 final class FileBrowserCommandQueue {
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private let limit: Int
-    init(limit: Int = 4) { self.limit = limit }
+    init(limit: Int = FileBrowserLimits.maximumConcurrentRequests) {
+        self.limit = limit
+    }
 
     @discardableResult
-    func enqueue(_ command: CommandMessage,
-                 execute: @escaping @MainActor (CommandMessage) async -> CommandResponseMessage?,
-                 reply: @escaping @MainActor (CommandResponseMessage) async -> Void) -> Bool {
+    func enqueue(
+        _ command: CommandMessage,
+        execute: @escaping @MainActor (CommandMessage) async -> CommandResponseMessage?,
+        reply: @escaping @MainActor (CommandResponseMessage) async -> Void
+    ) -> Bool {
         guard tasks.count < limit, tasks[command.id] == nil else { return false }
         tasks[command.id] = Task { [weak self] in
             let response = await execute(command)
@@ -23,7 +27,9 @@ final class FileBrowserCommandQueue {
     }
 
     func cancelAll() {
-        for task in tasks.values { task.cancel() }
+        for task in tasks.values {
+            task.cancel()
+        }
         tasks.removeAll()
     }
 }

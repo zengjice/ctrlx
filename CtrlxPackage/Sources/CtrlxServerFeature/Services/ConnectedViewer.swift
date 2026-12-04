@@ -927,27 +927,7 @@ final public class ConnectedViewer: Identifiable {
                 }
                 return
             }
-            let isFileRequest: Bool = switch command.command {
-            case .trustAgentHooks,
-                 .prepareAgentFork,
-                 .forkAgentSession,
-                 .restartAgentSession,
-                 .recoverWorkspacePane,
-                 .agentModelControls,
-                 .editSessionTabLayout,
-                 .setAgentModelShortcuts,
-                 .readDashboard,
-                 .checkCtrlXAppUpdate,
-                 .installCtrlXAppUpdate,
-                 .manageAgentWorkflows,
-                 .manageOrbieChat,
-                 .browseFiles,
-                 .createSessionDirectory,
-                 .prepareSessionWorktree: true
-            case let .createTmuxSession(spec): spec.worktree != nil
-            default: false
-            }
-            if isFileRequest, let onCommand {
+            if command.command.usesFileRequestQueue, let onCommand {
                 let generation = connectionGeneration.current
                 let uploads = fileUploads
                 if
@@ -964,7 +944,7 @@ final public class ConnectedViewer: Identifiable {
                         guard let self, self.connectionGeneration.isCurrent(generation) else { return }
                         await self.enqueueEncrypted(.commandResponse(response.omittingUnchangedRead(for: command)), isValid: replyIsCurrent).value
                     }) {
-                    await sendEncrypted(.commandResponse(.failure(for: command.id, error: "Too many file requests. Please retry.")))
+                    await sendEncrypted(.commandResponse(.failure(for: command.id, error: FileBrowserLimits.busyError)))
                 }
                 return
             }
