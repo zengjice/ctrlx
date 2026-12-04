@@ -244,6 +244,8 @@
             try await wait("Configuration details must appear while Agent and attachment reads are pending") {
                 element("Start workflow…", in: detailWindow, attributeName: "accessibilityLabel") != nil
             }
+            #expect(element("workflow-diagram", in: detailWindow) != nil)
+            #expect(element("workflow-diagram-step-\(node.id)", in: detailWindow) != nil)
             if attachmentTimesOut, !timeoutInEditor {
                 attachments.continuation.finish()
                 try await wait("The detail must show the first attachment error") { shows(timeout, in: detailWindow) }
@@ -807,6 +809,9 @@
                 defer { window.close() }
                 try await click("workflow-step-toggle-\(step.id)", in: window)
                 try await wait { element("workflow-step-initial-task-\(step.id)", in: window) != nil }
+                let preview = try #require(element("workflow-step-preview-\(step.id)", in: window))
+                #expect(attribute("accessibilityLabel", from: preview) as? String == (kind == .content ? "Preview output" : "Preview task input"))
+                #expect(element("workflow-step-upstream-\(step.id)", in: window) == nil)
                 if index > 0 {
                     try await click("workflow-step-initial-task-\(step.id)", in: window)
                 }

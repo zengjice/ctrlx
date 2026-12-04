@@ -187,6 +187,10 @@ struct AgentWorkflowEditor: View {
                                 ? "Currently includes text only. Turn off and on to also include attachments."
                                 : "When enabled, includes all task text and attachments.")
                                 .font(.caption).foregroundStyle(.secondary)
+                            NavigationLink(node.kind == .content ? "Preview output" : "Preview task input") {
+                                AgentWorkflowInputPreview(definition: draft, node: node, attachments: attachments)
+                            }
+                            .accessibilityIdentifier("workflow-step-preview-\(node.id)")
                             DisclosureGroup("More options") {
                                 if node.kind == .agent {
                                     if let instance = draft.instance(for: node.agentInstanceID, in: instances) {
@@ -195,9 +199,6 @@ struct AgentWorkflowEditor: View {
                                     }
                                     AgentWorkflowModelSettings(endpoint: endpoint, hostID: draft.hostID, instance: draft.instance(for: node.agentInstanceID, in: instances), selection: $node.modelSelection)
                                         .accessibilityIdentifier("workflow-model-\(node.id)")
-                                }
-                                NavigationLink(node.kind == .content ? "Preview output" : "Preview task input") {
-                                    AgentWorkflowInputPreview(definition: draft, node: node, attachments: attachments)
                                 }
                                 if node.kind == .agent {
                                     Picker("Complete step", selection: $node.completion) {

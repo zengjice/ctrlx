@@ -8,10 +8,47 @@ enum AgentRestartTerminal {
     static let success = "ctrlx-agent-resumed"
     static let format = "#{pane_pid}\u{1f}#{pane_tty}\u{1f}#{pane_dead}\u{1f}#{pane_current_command}"
 
-    static func process(loginShell: String, invocation: String, prefix: String?, shellCommand: String) -> [String] {
+    static func process(loginShell: String?, invocation: String, prefix: String?, shellCommand: String) -> [String] {
         let line = prefix.map { "\($0); \(invocation)" } ?? invocation
         // Return to a shell even if Resume reports a CLI error, preserving this tab.
-        return [loginShell, "-l", "-i", "-c", line + "; exec /bin/sh -c " + shellCommand.posixSingleQuoted]
+        let shell = loginShell.map { [$0, "-l", "-i"] } ?? ["/bin/sh"]
+        return shell + ["-c", line + "; exec /bin/sh -c " + shellCommand.posixSingleQuoted]
+    }
+
+    static func environment(from data: Data) throws -> [String: String] {
+        guard data.last == 0 else { throw AgentRestartError("Could not read the Resume shell environment. The Agent was kept running.") }
+        var environment: [String: String] = [:]
+        for entry in data.split(separator: 0) {
+            guard let text = String(data: entry, encoding: .utf8), let equals = text.firstIndex(of: "=") else { continue }
+            let key = String(text[..<equals])
+            environment[key] = String(text[text.index(after: equals)...])
+        }
+        return environment
+    }
+
+    static func loginEnvironment(shell: String, prefix: String?, directory: String, environment: [String: String], runner: ProcessRunner) async throws -> (variables: [String: String], fileCreationMask: String) {
+        let marker = "CTRLX_RESUME_\(UUID().uuidString)="
+        let printEnvironment = "printf '\\n%s' '\(marker)'; command umask; exec /bin/sh -c '/usr/bin/env -0 | /usr/bin/base64'"
+        let command = prefix.map { "\($0); \(printEnvironment)" } ?? printEnvironment
+        // Give startup scripts a terminal, while keeping their output off the
+        // original Agent's pane and separate from the environment data.
+        let arguments = ["-qe", "/dev/null", "/usr/bin/env", "-C", directory, shell, "-l", "-i", "-c", command]
+        let result = try await runner.runWithExactEnvironment("/usr/bin/script", arguments, environment, 8, 1_048_576, Data())
+        let output = result.stdoutString
+        let lines = output.range(of: marker, options: .backwards).map { output[$0.upperBound...].split(whereSeparator: \.isNewline) } ?? []
+        guard
+            result.isSuccess, !result.outputTruncated, lines.count >= 2,
+            lines[0].range(of: #"^[0-7]{1,4}$"#, options: .regularExpression) != nil,
+            let data = Data(base64Encoded: String(lines[1])) else {
+            throw AgentRestartError("Could not read the Resume shell environment. The Agent was kept running.")
+        }
+        // Replay ordinary exports, leaving the new shell to supply its own
+        // readonly process metadata.
+        let readonly: Set = ["BASH_VERSINFO", "EUID", "PPID", "SHELLOPTS", "UID"]
+        let variables = try Self.environment(from: data).filter { key, _ in
+            !readonly.contains(key) && key.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil
+        }
+        return (variables, String(lines[0]))
     }
 
     struct Snapshot: Sendable {

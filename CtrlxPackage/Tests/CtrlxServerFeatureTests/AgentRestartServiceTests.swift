@@ -1,5 +1,4 @@
 import ClaudeCodePluginCore
-import CodexPluginCore
 import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxEncryption
@@ -9,6 +8,7 @@ import Dependencies
 import Foundation
 import PiPluginCore
 import Testing
+@testable import CodexPluginCore
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -183,6 +183,12 @@ struct AgentRestartServiceTests {
             }
             $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
             $0[AgentResumeExecutableClient.self].resolve = { recorded, _ in try #require(recorded) }
+            $0[CodexAccountClient.self].checkResume = { command, directory in
+                #expect(plugin == "codex" && !logout)
+                #expect(command.command == "/original/agent")
+                #expect(command.env["CODEX_HOME"] == "/private/config")
+                #expect(directory == proof.source.workingDirectory)
+            }
         } operation: {
             let service = AgentRestartService(capture: { request, _ in
                 #expect(request.matches(proof.source, runtimeID: proof.runtimeID))
@@ -190,7 +196,8 @@ struct AgentRestartServiceTests {
                 return proof
             }, core: { _ in core }, resume: { identity, command in
                 #expect(identity == proof)
-                commands.append(command)
+                try await command.checkReadiness?(command.resume.command.env)
+                commands.append(command.resume)
             })
             let request = RestartAgentSession(source: proof.source, runtimeID: proof.runtimeID, logoutBeforeResume: logout)
             try await service.restart(request)
@@ -241,6 +248,7 @@ struct AgentRestartServiceTests {
                 return try #require(roots.first)
             }
             $0[AgentResumeExecutableClient.self].resolve = { _, _ in "/original/agent" }
+            $0[CodexAccountClient.self].checkResume = { _, _ in }
         } operation: {
             let service = AgentRestartService(capture: { _, _ in
                 captures += 1
@@ -251,6 +259,34 @@ struct AgentRestartServiceTests {
             }, core: { _ in CodexPluginCore() }, resume: { _, _ in stopped = true })
             await #expect(throws: AgentRestartError.self) { try await service.restart(.init(source: proof.source, runtimeID: proof.runtimeID, logoutBeforeResume: logout)) }
             #expect(!stopped)
+        }
+    }
+
+    @Test("Unavailable Codex workspace routing keeps the current Agent running")
+    func codexWorkspaceRoutingFailureKeepsSource() async throws {
+        let source = try proof(plugin: "codex")
+        var resumed = false
+        await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/agent", arguments: ["-c", #"model_provider="openai""#])
+            }
+            $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
+            $0[AgentResumeExecutableClient.self].resolve = { _, _ in "/agent" }
+            $0[CodexAccountClient.self].checkResume = { command, _ in
+                #expect(command.args == ["--config", #"model_provider="openai""#])
+                throw CodexAccountError.workspaceRouting
+            }
+        } operation: {
+            let service = AgentRestartService(capture: { _, _ in source }, core: { _ in CodexPluginCore() }, resume: { _, command in
+                try await command.checkReadiness?(command.resume.command.env)
+                resumed = true
+            })
+            let error = await #expect(throws: AgentResumeConfigurationError.self) {
+                try await service.restart(.init(source: source.source, runtimeID: source.runtimeID))
+            }
+            #expect(error?.message.contains("workspace routing") == true)
+            #expect(!resumed)
         }
     }
 
@@ -287,6 +323,7 @@ struct AgentRestartServiceTests {
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/agent", arguments: []) }
             $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
             $0[AgentResumeExecutableClient.self].resolve = { _, _ in "/agent" }
+            $0[CodexAccountClient.self].checkResume = { _, _ in }
         } operation: {
             var count = 0
             let service = AgentRestartService(capture: { _, _ in proof }, core: { _ in CodexPluginCore() }, resume: { _, _ in

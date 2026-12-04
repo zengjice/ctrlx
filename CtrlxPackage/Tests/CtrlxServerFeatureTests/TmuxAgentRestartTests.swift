@@ -13,7 +13,7 @@ struct TmuxAgentRestartTests {
         let description: String
     }
 
-    @Test("Restart and SessionEnd preserve the pane; ordinary and successor exits still close it", arguments: ["direct", "shell", "environment", "changed", "busy", "busy-late", "busy-cached", "busy-cached-late", "cli-error", "normal-exit", "terminate-error", "successor-exit", "successor-cached-exit"])
+    @Test("Restart and SessionEnd preserve the pane; ordinary and successor exits still close it", arguments: ["direct", "shell", "environment", "preflight-ready", "preflight-failed", "changed", "busy", "busy-late", "busy-cached", "busy-cached-late", "cli-error", "normal-exit", "terminate-error", "successor-exit", "successor-cached-exit"])
     func terminalLifecycle(mode: String) async throws {
         let directory = URL(fileURLWithPath: "/tmp/ctrlx-restart-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -50,6 +50,7 @@ struct TmuxAgentRestartTests {
                 }
                 $0[AgentSessionIdentityClient.self].runtimeID = { AgentSessionIdentityClient.processRuntimeID($0) }
                 $0[ProcessRunner.self].run = execute
+                $0[ProcessRunner.self].runWithExactEnvironment = runner.runWithExactEnvironment
                 $0[ProcessRunner.self].runWithInput = { path, arguments, supplied, timeout, input in
                     #expect(!arguments.joined().contains("private-provider-value"))
                     return try await runner.runWithInput(executable: path, arguments: arguments, environment: (supplied ?? [:]).merging(environment) { _, isolated in isolated }, timeout: timeout, input: input)
@@ -114,13 +115,51 @@ struct TmuxAgentRestartTests {
                     #expect(!coordinator.windowManager.isYoloModeEnabled(for: source.paneID))
                 }
                 let marker = directory.appendingPathComponent("resumed.txt")
+                let startupLoads = directory.appendingPathComponent("startup-loads")
+                let proxy = "http://127.0.0.1:24681"
+                let usesPreflight = mode.hasPrefix("preflight-")
                 if mode == "environment" {
                     for file in [".bash_profile", ".zshrc"] {
                         try Data("unset HISTFILE\nexport CTRLX_RESTART_UPDATED_ENV=fresh\n".utf8).write(to: directory.appendingPathComponent(file))
                     }
                 }
-                let output = mode == "environment" ? #"printf 'resumed[%s]' "$CTRLX_RESTART_UPDATED_ENV""# : "printf resumed"
-                let launch = AgentForkLaunch(command: .init(command: mode == "cli-error" ? "/usr/bin/false" : "/bin/sh", args: mode == "cli-error" ? [] : ["-c", "\(output) > \(marker.path.posixSingleQuoted); exec /bin/cat"], env: ["CTRLX_RESTART_FIXTURE": "private-provider-value"]))
+                if usesPreflight {
+                    let startup = """
+                    unset HISTFILE CTRLX_RESTART_CLEARED
+                    export PPID
+                    umask 077
+                    if test -t 0; then export HTTPS_PROXY=\(proxy); fi
+                    printf 'loaded\\n' >> \(startupLoads.path.posixSingleQuoted)
+                    """
+                    for file in [".bash_profile", ".zshrc"] {
+                        try Data(startup.utf8).write(to: directory.appendingPathComponent(file))
+                    }
+                    try #require(try await run(["set-environment", "-r", "-t", "fixture", "HTTPS_PROXY"]).isSuccess)
+                    try #require(try await run(["set-environment", "-t", "fixture", "CTRLX_RESTART_CLEARED", "old"]).isSuccess)
+                }
+                let output = if usesPreflight {
+                    #"printf '%s|%s|%s|%s' "$HTTPS_PROXY" "$CTRLX_RESTART_FIXTURE" "${CTRLX_RESTART_CLEARED+x}" "${CTRLX_RESTART_LATE+x}""#
+                } else if mode == "environment" {
+                    #"printf 'resumed[%s]' "$CTRLX_RESTART_UPDATED_ENV""#
+                } else {
+                    "printf resumed"
+                }
+                let resume = AgentForkLaunch(command: .init(command: mode == "cli-error" ? "/usr/bin/false" : "/bin/sh", args: mode == "cli-error" ? [] : ["-c", "\(output) > \(marker.path.posixSingleQuoted); exec /bin/cat"], env: ["CTRLX_RESTART_FIXTURE": "private-provider-value"]))
+                let launch: AgentRestartLaunch
+                if usesPreflight {
+                    launch = AgentRestartLaunch(resume: resume) { environment in
+                        #expect(environment["HTTPS_PROXY"] == proxy)
+                        #expect(environment["TMUX_PANE"] == info.paneId)
+                        #expect(environment["CTRLX_RESTART_FIXTURE"] == "private-provider-value")
+                        #expect(environment["CTRLX_RESTART_CLEARED"] == nil)
+                        if mode == "preflight-failed" {
+                            throw AgentRestartError("Fixture: workspace routing unavailable")
+                        }
+                        try #require(try await run(["set-environment", "-t", "fixture", "CTRLX_RESTART_LATE", "late"]).isSuccess)
+                    }
+                } else {
+                    launch = .init(resume: resume)
+                }
                 let restart = {
                     try await tmux.restartAgent(.init(source: source, processID: pid, runtimeID: runtime), command: launch) {
                         if mode == "changed" {
@@ -134,11 +173,15 @@ struct TmuxAgentRestartTests {
                         }
                     }
                 }
-                if mode == "changed" || mode == "terminate-error" {
-                    await #expect(throws: AgentRestartError.self) { try await restart() }
+                let restartRejected = mode == "changed" || mode == "preflight-failed"
+                if restartRejected || mode == "terminate-error" {
+                    let error = await #expect(throws: AgentRestartError.self) { try await restart() }
+                    if mode == "preflight-failed" {
+                        #expect(error?.message == "Fixture: workspace routing unavailable")
+                    }
                     #expect(!FileManager.default.fileExists(atPath: marker.path))
                     #expect(AgentSessionIdentityClient.processRuntimeID(pid) == runtime)
-                    if mode == "changed" {
+                    if restartRejected {
                         let event = PluginEvent(pluginID: source.pluginID, sessionID: source.sessionID, tmuxPane: source.paneID)
                         #expect(try tmux.shouldCloseAgentPane(after: #require(AgentSessionEndContext(event: event, pane: pane)), eligible: true))
                     }
@@ -175,11 +218,19 @@ struct TmuxAgentRestartTests {
                         for _ in 0..<80 where !FileManager.default.fileExists(atPath: marker.path) {
                             try await Task.sleep(for: .milliseconds(25))
                         }
-                        #expect(try String(contentsOf: marker, encoding: .utf8) == (mode == "environment" ? "resumed[fresh]" : "resumed"))
+                        let expected = usesPreflight ? "\(proxy)|private-provider-value||" : (mode == "environment" ? "resumed[fresh]" : "resumed")
+                        #expect(try String(contentsOf: marker, encoding: .utf8) == expected)
+                        if usesPreflight {
+                            let permissions = try FileManager.default.attributesOfItem(atPath: marker.path)[.posixPermissions] as? Int
+                            #expect(permissions == 0o600)
+                        }
                     } else {
                         try await Task.sleep(for: .milliseconds(200))
                     }
                     #expect(AgentSessionIdentityClient.processRuntimeID(pid) == nil)
+                }
+                if usesPreflight {
+                    #expect(try String(contentsOf: startupLoads, encoding: .utf8) == "loaded\n")
                 }
                 if ["normal-exit", "terminate-error", "successor-exit", "successor-cached-exit"].contains(mode) {
                     if mode.hasPrefix("successor") {
@@ -219,10 +270,10 @@ struct TmuxAgentRestartTests {
                     #expect(try await !run(["has-session", "-t", "fixture"]).isSuccess)
                     return
                 }
-                if !busy, mode != "changed" {
+                if !busy, !restartRejected {
                     await end()
                 }
-                if mode != "changed" {
+                if !restartRejected {
                     // Includes a late end after restart returned (CLI error and
                     // busy timeout), beyond the auto-close task's two-second grace.
                     try await Task.sleep(for: .milliseconds(2_300))

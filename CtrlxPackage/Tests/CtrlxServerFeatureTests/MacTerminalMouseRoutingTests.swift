@@ -255,6 +255,43 @@
             }
         }
 
+        @Test("Only a plain content click can activate and fit a detached terminal", arguments: ["detached", "main", "link", "mouse", "shift"])
+        func activationContentClick(action: String) async throws {
+            let (window, panes) = makeTerminalWindow()
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[0]
+            view.fitsOnWindowActivationClick = action != "main"
+            var clicks = 0
+            view.onContentClick = { clicks += 1 }
+            if action == "link" {
+                view.feed(byteArray: Array("\u{1b}[Hhttps://example.com".utf8)[...])
+            }
+            if action == "mouse" {
+                enableMouseMode(1_002, in: view)
+            }
+            let event = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: view.terminalView.convert(
+                    NSPoint(x: 2 * view.cellSize.width, y: view.terminalView.frame.height - view.cellSize.height / 2),
+                    to: nil
+                ),
+                modifierFlags: action == "shift" ? .shift : [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ))
+            let recipient = try mouseRecipient(in: view)
+            #expect(!window.isKeyWindow)
+            let acceptsActivationClick = recipient.acceptsFirstMouse(for: event)
+            #expect(acceptsActivationClick == (action == "detached"))
+            if acceptsActivationClick {
+                let testWindow = try #require(window as? TerminalMouseTestWindow)
+                testWindow.keyForTesting = true
+                try gesture(in: view, steps: [(.leftMouseDown, 2), (.leftMouseUp, 2)], modifiers: [])
+                #expect(clicks == 0)
+                try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
+                #expect(clicks == 1)
+            }
+        }
+
         @Test("Selection, links and application mouse clicks never request content Fit", arguments: ["drag", "doubleClick", "tripleClick", "link", "mouse", "shift", "editor", "ime"], [false, true])
         func contentClickExclusions(action: String, fromOtherPane: Bool) async throws {
             let (window, panes) = makeTerminalWindow(key: true)

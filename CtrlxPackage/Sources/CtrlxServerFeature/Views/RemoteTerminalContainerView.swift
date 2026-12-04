@@ -602,6 +602,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
     @Environment(\.terminalContentMenu) private var contextMenu
+    @Environment(\.workbenchWindowID) private var workbenchWindowID
 
     private var openPathAction: (@MainActor (String, NSEvent.ModifierFlags) -> Void)? {
         guard let openFileLink else { return nil }
@@ -655,6 +656,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         coordinator.terminalView.onOpenURL = { url, behavior in onOpenURL?(url, paneId, behavior) ?? false }
         coordinator.terminalView.onOpenPath = openPathAction
         coordinator.terminalView.onContentClick = { viewportInteraction?(connection.id, paneId) }
+        coordinator.terminalView.fitsOnWindowActivationClick = workbenchWindowID != nil
         if let contextMenu {
             coordinator.terminalView.onContextMenu = { contextMenu(connection.id, paneId) }
         }

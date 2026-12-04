@@ -37,7 +37,7 @@ struct RoomLaunchPreparation: Sendable {
     /// a fixed-size entry point, so shell startup cannot truncate it at the
     /// terminal's canonical-input limit. The payload is cleared before the Agent
     /// starts and is never inherited by another pane.
-    func agentLaunch(shell: String, tmuxExecutable: String) throws -> AgentLaunch? {
+    func agentLaunch(shell: String, tmuxExecutable: String, exactEnvironment: Bool = false) throws -> AgentLaunch? {
         guard let command = launch else { return nil }
         // Keep simple command names bare so existing shell aliases still
         // expand. Paths with spaces/metacharacters are a single shell word.
@@ -45,7 +45,7 @@ struct RoomLaunchPreparation: Sendable {
             ? command.command : command.command.posixSingleQuoted
         let invocation = ([executable] + command.args.map(\.posixSingleQuoted)).joined(separator: " ")
         let unset = environmentToUnset.filter { command.env[$0] == nil }
-        guard !command.env.isEmpty || !unset.isEmpty else {
+        guard exactEnvironment || !command.env.isEmpty || !unset.isEmpty else {
             return AgentLaunch(command: invocation, payload: nil)
         }
         switch (shell as NSString).lastPathComponent {
@@ -54,9 +54,19 @@ struct RoomLaunchPreparation: Sendable {
              "sh",
              "dash",
              "ksh":
-            let script = (unset.map { "unset \($0.posixSingleQuoted)" }
-                + command.env.sorted { $0.key < $1.key }.map { "export \($0.key)=\($0.value.posixSingleQuoted)" }
-                + [invocation]).joined(separator: "\n") + "\n"
+            let exports = command.env.sorted { $0.key < $1.key }.map { "export \($0.key)=\($0.value.posixSingleQuoted)" }
+            let script: String
+            if exactEnvironment {
+                // Feed the prepared exports on a separate descriptor. The Agent
+                // still receives the tmux tty on stdin and no secret in argv.
+                let delimiter = "CTRLX_ENV_\(UUID().uuidString)"
+                let arguments = ([command.command] + command.args).map(\.posixSingleQuoted).joined(separator: " ")
+                script = ([
+                    #"/usr/bin/env -i /bin/sh -c '. /dev/fd/3 || exit; exec 3<&-; exec "$@"' ctrlx-resume "# + arguments + " 3<<" + delimiter.posixSingleQuoted,
+                ] + exports + [delimiter, ""]).joined(separator: "\n")
+            } else {
+                script = (unset.map { "unset \($0.posixSingleQuoted)" } + exports + [invocation, ""]).joined(separator: "\n")
+            }
             return AgentLaunch(
                 command: Self.payloadEntryCommand(tmuxExecutable: tmuxExecutable),
                 payload: Data(script.utf8).base64EncodedString()

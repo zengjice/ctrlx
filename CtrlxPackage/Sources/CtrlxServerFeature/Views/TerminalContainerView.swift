@@ -64,6 +64,7 @@ struct TerminalContainerView: NSViewRepresentable {
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
     @Environment(\.terminalContentMenu) private var contextMenu
+    @Environment(\.workbenchWindowID) private var workbenchWindowID
 
     private var openPathAction: (@MainActor (String, NSEvent.ModifierFlags) -> Void)? {
         guard let openFileLink else { return nil }
@@ -103,6 +104,7 @@ struct TerminalContainerView: NSViewRepresentable {
         coordinator.terminalView.onOpenURL = { url, behavior in onOpenURL?(url, paneState.paneId, behavior) ?? false }
         coordinator.terminalView.onOpenPath = openPathAction
         coordinator.terminalView.onContentClick = { viewportInteraction?(nil, paneState.paneId) }
+        coordinator.terminalView.fitsOnWindowActivationClick = workbenchWindowID != nil
         if let contextMenu {
             coordinator.terminalView.onContextMenu = { contextMenu(nil, paneState.paneId) }
         }

@@ -363,6 +363,9 @@ struct AgentWorkflowConfigurationView: View {
                         Text(agentError).font(.caption).foregroundStyle(.red)
                     }
                 }
+                if !definition.nodes.isEmpty {
+                    Section("Workflow map") { AgentWorkflowDiagram(definition: definition) }
+                }
                 Section("Steps") {
                     ForEach(definition.nodes) { node in
                         if node.kind == .content {
