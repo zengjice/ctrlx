@@ -7,6 +7,27 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.15 — Shared Room Notes and resilient workflows
+
+- Share Notes at the Room level across Mac and iOS, with stable identities,
+  bounded transfer, conflict detection and migration from existing pane Notes.
+- Render Markdown images concurrently while preserving readable content and
+  rejecting stale results. Separate Viewer file requests from unrelated
+  commands so they no longer compete with terminal traffic.
+- Improve Workflow configuration navigation, restore run history details after
+  navigating back, and add rule-based retries for incomplete runs.
+- Verify Codex workspace routing before exit and resume, expose custom Provider
+  models without showing an invalid default, and preserve recovery state.
+- Fit detached Mac terminals when activated and apply the latest terminal,
+  shortcut and product-navigation fixes.
+- Validation: focused tests covering Room Notes, Viewer file queues, Markdown
+  previews, Workflow editor/history/retry behavior, Codex account recovery,
+  Provider models, Agent restart and detached-terminal routing passed. All
+  affected Swift files passed SwiftFormat; CtrlX boundary checks and Git diff
+  checks passed.
+- This release builds and publishes macOS only. No local Mac installation,
+  iPhone installation or Relay deployment is included.
+
 ## 3.1.14 — Role-based workflows and recovery fixes
 
 - Recover Agent model controls after CLI upgrades. Retry failed or empty
