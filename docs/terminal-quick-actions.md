@@ -218,7 +218,19 @@ request budget is rejected before sending or saving; its draft stays open for
 shortening or editing on the Host. Existing large notes remain readable and can
 migrate in chunks without truncation.
 
-A new note opens with the text editor focused. Paste plain text and use **Save & Close**;
+A new note opens with the editor focused. Paste text or an image at the caret,
+including between existing text, and use **Save & Close**. Mac and iOS share the
+same inline content. Image-only notes also save; selecting an image allows normal
+Copy, Cut and Delete, and undo restores removed content. The card list previews
+the first image. PNG/JPEG bytes are retained; other clipboard image formats are
+converted to PNG. Each image is limited to 8 MiB and the encoded note to 16 MiB;
+size or connection errors retain the draft. Image writes use the same bounded
+chunk transport as reads, with one atomic save after the final chunk. Older Hosts
+require an update to accept images. Older Viewers can read text summaries but
+cannot overwrite image notes. Image archives use a version older Hosts refuse
+to rewrite, preserving their contents after a downgrade.
+
+Use **Save & Close** to finish;
 on Mac, **Escape** and **Command-Return** also save and close. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored
 cards, with a short opening animation that respects Reduce Motion.

@@ -68,6 +68,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let sessionTabLayouts: [UUID: RoomTabLayout]?
     /// Presence advertises Host-owned Room notes; changes invalidate open lists.
     public let roomNotesRevision: UUID?
+    public let supportsRoomNoteImages: Bool?
     /// nil on older Hosts; published once per repository, rather than per pane.
     public let worktreeRepositories: [RepositoryWorktreeStatus]?
     /// Absent on older hosts: viewers retain manual entry and send no lookup.
@@ -163,6 +164,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case sharedTerminalLayouts
         case sessionTabLayouts
         case roomNotesRevision
+        case supportsRoomNoteImages
         case worktreeRepositories
         case supportsDirectoryBrowsing
         case supportsDirectoryCreation
@@ -273,7 +275,8 @@ public struct SessionStateMessage: Codable, Sendable {
         independentResources: IndependentResourceCatalog? = nil,
         supportsResourceAuthorization: Bool? = nil,
         sessionTabLayouts: [UUID: RoomTabLayout]? = nil,
-        roomNotesRevision: UUID? = nil
+        roomNotesRevision: UUID? = nil,
+        supportsRoomNoteImages: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -291,6 +294,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.sidebarSortMode = sidebarSortMode
         self.sharedTerminalLayouts = sharedTerminalLayouts
         self.roomNotesRevision = roomNotesRevision
+        self.supportsRoomNoteImages = supportsRoomNoteImages
         self.sessionTabLayouts = sessionTabLayouts
         self.worktreeRepositories = worktreeRepositories
         self.supportsDirectoryBrowsing = supportsDirectoryBrowsing
@@ -407,7 +411,8 @@ public struct SessionStateMessage: Codable, Sendable {
             independentResources: independentResources,
             supportsResourceAuthorization: supportsResourceAuthorization,
             sessionTabLayouts: sessionTabLayouts,
-            roomNotesRevision: roomNotesRevision
+            roomNotesRevision: roomNotesRevision,
+            supportsRoomNoteImages: supportsRoomNoteImages
         )
     }
 }

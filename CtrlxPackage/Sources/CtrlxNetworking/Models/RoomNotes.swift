@@ -5,12 +5,18 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
     public var text: String
     public let createdAt: Date
     public var updatedAt: Date
+    public var richContent: RoomNoteContent?
 
-    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date) {
+    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.richContent = richContent
+    }
+
+    public var content: RoomNoteContent {
+        richContent ?? .init(text: text)
     }
 
     public var preview: String {
@@ -29,6 +35,8 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case read(offset: Int, revision: UUID)
         case importChunk(transferID: UUID, offset: Int, total: Int, data: Data)
         case save(id: UUID, text: String, expectedText: String?)
+        case saveContent(id: UUID, content: RoomNoteContent, expectedContent: RoomNoteContent?)
+        case writeChunk(transferID: UUID, offset: Int, total: Int, data: Data)
         case delete(id: UUID)
         case importLegacy([RoomNote])
     }
@@ -68,6 +76,7 @@ public enum RoomNotesWire {
     public static let chunkBytes = 256 * 1_024
     /// Leaves room for encryption and the legacy JSON/Base64 envelope.
     public static let maximumMessageBytes = 512 * 1_024
+    public static let maximumContentWriteBytes = 40 * 1_024 * 1_024
 
     public static func validate(_ request: ManageRoomNotes) throws {
         let message = WebSocketMessage.command(.init(paneId: "", command: request.commandType))
@@ -111,6 +120,8 @@ public extension CommandType {
             case .list: "list"
             case .read: "read"
             case .save: "save"
+            case .saveContent: "saveContent"
+            case .writeChunk: "writeChunk"
             case .delete: "delete"
             case .importLegacy: "importLegacy"
             case .importChunk: "importChunk"

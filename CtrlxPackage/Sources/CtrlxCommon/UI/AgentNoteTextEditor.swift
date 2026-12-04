@@ -1,0 +1,303 @@
+import CtrlxNetworking
+import Dependencies
+import SwiftUI
+#if os(macOS)
+    import AppKit
+
+    struct AgentNoteTextEditor: NSViewRepresentable {
+        @Environment(\.isEnabled) private var isEnabled
+        @Binding var content: RoomNoteContent
+        let selectAll: Bool
+        let supportsImages: Bool
+        let onError: (String) -> Void
+        let onEscape: () -> Void
+
+        func makeNSView(context: Context) -> NSScrollView {
+            let scroll = NSScrollView()
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            let editor = AgentNoteNativeTextView()
+            editor.isRichText = true
+            editor.importsGraphics = false
+            editor.frame = .init(x: 0, y: 0, width: 640, height: 330)
+            editor.minSize = .init(width: 0, height: 280)
+            editor.maxSize = .init(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            editor.allowsUndo = true
+            editor.drawsBackground = false
+            editor.font = .systemFont(ofSize: 15)
+            editor.textColor = .labelColor
+            editor.insertionPointColor = .controlAccentColor
+            editor.textContainerInset = .init(width: 10, height: 12)
+            editor.isVerticallyResizable = true
+            editor.isHorizontallyResizable = false
+            editor.autoresizingMask = [.width]
+            editor.textContainer?.widthTracksTextView = true
+            editor.textContainer?.containerSize = .init(width: 0, height: CGFloat.greatestFiniteMagnitude)
+            editor.isAutomaticQuoteSubstitutionEnabled = false
+            editor.isAutomaticDashSubstitutionEnabled = false
+            editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(content))
+            editor.typingAttributes = RoomNoteRichText.textAttributes
+            editor.selectOnFocus = selectAll
+            editor.supportsImages = supportsImages
+            editor.onError = onError
+            editor.onEscape = onEscape
+            editor.delegate = context.coordinator
+            scroll.documentView = editor
+            return scroll
+        }
+
+        func updateNSView(_ view: NSScrollView, context: Context) {
+            context.coordinator.parent = self
+            guard let editor = view.documentView as? AgentNoteNativeTextView else { return }
+            editor.isEditable = isEnabled
+            if (try? RoomNoteRichText.content(editor.attributedString())) != content, !editor.hasMarkedText() {
+                editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(content, width: editor.imageWidth))
+            }
+            editor.supportsImages = supportsImages
+            editor.onError = onError
+            editor.onEscape = onEscape
+        }
+
+        func makeCoordinator() -> Coordinator {
+            Coordinator(self)
+        }
+
+        @MainActor
+        final class Coordinator: NSObject, NSTextViewDelegate {
+            var parent: AgentNoteTextEditor
+            init(_ parent: AgentNoteTextEditor) {
+                self.parent = parent
+            }
+
+            func textDidChange(_ notification: Notification) {
+                guard let editor = notification.object as? AgentNoteNativeTextView else { return }
+                do { parent.content = try RoomNoteRichText.content(editor.attributedString()) }
+                catch {
+                    editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(parent.content, width: editor.imageWidth))
+                    parent.onError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    final class AgentNoteNativeTextView: NSTextView {
+        @Dependency(RoomNoteClipboardClient.self) private var clipboard
+        var selectOnFocus = false
+        var supportsImages = true
+        var onError: ((String) -> Void)?
+        var onEscape: (() -> Void)?
+        private var focusTask: Task<Void, Never>?
+
+        var imageWidth: CGFloat {
+            max(1, bounds.width - textContainerInset.width * 2 - (textContainer?.lineFragmentPadding ?? 5) * 2)
+        }
+
+        override func paste(_ sender: Any?) {
+            guard isEditable else { return }
+            do {
+                if let content = try clipboard.read() {
+                    guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    insertText(RoomNoteRichText.attributed(content, width: imageWidth), replacementRange: selectedRange())
+                    typingAttributes = RoomNoteRichText.textAttributes
+                } else {
+                    pasteAsPlainText(sender)
+                }
+            } catch { onError?(error.localizedDescription) }
+        }
+
+        override func copy(_: Any?) {
+            _ = copySelection()
+        }
+
+        override func cut(_: Any?) {
+            guard isEditable, copySelection() else { return }
+            insertText("", replacementRange: selectedRange())
+        }
+
+        private func copySelection() -> Bool {
+            guard selectedRange().length > 0 else { return false }
+            do {
+                try clipboard.write(RoomNoteRichText.content(attributedString().attributedSubstring(from: selectedRange())))
+                return true
+            } catch { onError?(error.localizedDescription)
+                return false
+            }
+        }
+
+        override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)), isEditable, clipboard.hasContent() {
+                return true
+            }
+            return super.validateUserInterfaceItem(item)
+        }
+
+        override func layout() {
+            super.layout()
+            if let textStorage, RoomNoteRichText.resizeAttachments(textStorage, width: imageWidth) {
+                layoutManager?.invalidateLayout(forCharacterRange: .init(location: 0, length: textStorage.length), actualCharacterRange: nil)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            focusTask?.cancel()
+            guard let window else { return }
+            focusTask = Task { @MainActor [weak self, weak window] in
+                await Task.yield()
+                guard !Task.isCancelled, let self, let window, self.window === window else { return }
+                window.makeFirstResponder(self)
+                if selectOnFocus {
+                    selectAll(nil)
+                }
+            }
+        }
+
+        override func cancelOperation(_: Any?) {
+            onEscape?()
+        }
+    }
+#else
+    import UIKit
+
+    struct AgentNoteTextEditor: UIViewRepresentable {
+        @Environment(\.isEnabled) private var isEnabled
+        @Binding var content: RoomNoteContent
+        let selectAll: Bool
+        let supportsImages: Bool
+        let onError: (String) -> Void
+        let onEscape: () -> Void
+
+        func makeUIView(context: Context) -> AgentNoteNativeTextView {
+            let editor = AgentNoteNativeTextView()
+            editor.selectOnFocus = selectAll
+            editor.supportsImages = supportsImages
+            editor.onError = onError
+            editor.backgroundColor = .clear
+            editor.font = .preferredFont(forTextStyle: .body)
+            editor.adjustsFontForContentSizeCategory = true
+            editor.textContainerInset = .init(top: 12, left: 10, bottom: 12, right: 10)
+            editor.attributedText = RoomNoteRichText.attributed(content)
+            editor.typingAttributes = RoomNoteRichText.textAttributes
+            editor.delegate = context.coordinator
+            return editor
+        }
+
+        func updateUIView(_ editor: AgentNoteNativeTextView, context: Context) {
+            context.coordinator.parent = self
+            editor.isEditable = isEnabled
+            if (try? RoomNoteRichText.content(editor.attributedText)) != content, editor.markedTextRange == nil {
+                editor.attributedText = RoomNoteRichText.attributed(content, width: editor.imageWidth)
+            }
+            editor.supportsImages = supportsImages
+            editor.onError = onError
+        }
+
+        func makeCoordinator() -> Coordinator {
+            Coordinator(self)
+        }
+
+        final class Coordinator: NSObject, UITextViewDelegate {
+            var parent: AgentNoteTextEditor
+            init(_ parent: AgentNoteTextEditor) {
+                self.parent = parent
+            }
+
+            func textViewDidChange(_ editor: UITextView) {
+                do { parent.content = try RoomNoteRichText.content(editor.attributedText) }
+                catch {
+                    editor.attributedText = RoomNoteRichText.attributed(parent.content)
+                    parent.onError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    final class AgentNoteNativeTextView: UITextView {
+        @Dependency(RoomNoteClipboardClient.self) private var clipboard
+        var selectOnFocus = false
+        var supportsImages = true
+        var onError: ((String) -> Void)?
+        private var focusTask: Task<Void, Never>?
+        var imageWidth: CGFloat {
+            max(1, bounds.width - textContainerInset.left - textContainerInset.right - textContainer.lineFragmentPadding * 2)
+        }
+
+        override func paste(_ sender: Any?) {
+            guard isEditable else { return }
+            do {
+                if let content = try clipboard.read() {
+                    guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    try replace(content, range: selectedRange)
+                } else {
+                    super.paste(sender)
+                }
+            } catch { onError?(error.localizedDescription) }
+        }
+
+        override func copy(_: Any?) {
+            _ = copySelection()
+        }
+
+        override func cut(_: Any?) {
+            guard isEditable, copySelection() else { return }
+            do { try replace(.init(), range: selectedRange) }
+            catch { onError?(error.localizedDescription) }
+        }
+
+        private func copySelection() -> Bool {
+            guard selectedRange.length > 0 else { return false }
+            do {
+                try clipboard.write(RoomNoteRichText.content(attributedText.attributedSubstring(from: selectedRange)))
+                return true
+            } catch { onError?(error.localizedDescription)
+                return false
+            }
+        }
+
+        private func replace(_ content: RoomNoteContent, range: NSRange, selection: NSRange? = nil) throws {
+            let previous = try RoomNoteRichText.content(attributedText.attributedSubstring(from: range))
+            let oldSelection = selectedRange
+            let value = RoomNoteRichText.attributed(content, width: imageWidth)
+            let inserted = NSRange(location: range.location, length: value.length)
+            undoManager?.registerUndo(withTarget: self) { editor in
+                MainActor.assumeIsolated {
+                    do { try editor.replace(previous, range: inserted, selection: oldSelection) }
+                    catch { editor.onError?(error.localizedDescription) }
+                }
+            }
+            textStorage.replaceCharacters(in: range, with: value)
+            selectedRange = selection ?? .init(location: inserted.location + inserted.length, length: 0)
+            typingAttributes = RoomNoteRichText.textAttributes
+            delegate?.textViewDidChange?(self)
+        }
+
+        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+            if action == #selector(paste(_:)), isEditable, clipboard.hasContent() {
+                return true
+            }
+            return super.canPerformAction(action, withSender: sender)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if RoomNoteRichText.resizeAttachments(textStorage, width: imageWidth) {
+                layoutManager.invalidateLayout(forCharacterRange: .init(location: 0, length: textStorage.length), actualCharacterRange: nil)
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            focusTask?.cancel()
+            guard window != nil else { return }
+            focusTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard !Task.isCancelled, let self, window != nil else { return }
+                becomeFirstResponder()
+                if selectOnFocus {
+                    selectAll(nil)
+                }
+            }
+        }
+    }
+#endif

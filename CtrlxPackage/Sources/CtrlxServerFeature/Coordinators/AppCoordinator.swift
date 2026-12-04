@@ -4341,7 +4341,8 @@
                     independentResources: await self?.independentResourceCatalog,
                     supportsResourceAuthorization: await self?.agentBrowser.supportsResourceGrants,
                     sessionTabLayouts: await self?.sharedSessionTabLayouts,
-                    roomNotesRevision: await self?.agentNotes.revision
+                    roomNotesRevision: await self?.agentNotes.revision,
+                    supportsRoomNoteImages: true
                 )
             }
 
