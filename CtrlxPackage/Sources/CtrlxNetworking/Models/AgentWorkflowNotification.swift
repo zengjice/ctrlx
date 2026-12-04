@@ -53,6 +53,7 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public let round: Int
     public let issue: String?
     public let createdAt: Date
+    public var viewedAt: Date?
     public var nodeName: String?
     public var agentID: AgentID?
     public var paneID: String?
@@ -61,6 +62,10 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public var deliveries: [Delivery]?
     public var id: UUID {
         target.eventID
+    }
+
+    public var needsAttention: Bool {
+        kind == .attention && viewedAt == nil
     }
 
     public var title: String {

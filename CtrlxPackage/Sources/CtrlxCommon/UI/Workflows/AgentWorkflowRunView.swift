@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import Dependencies
 import SwiftUI
 
 @MainActor
@@ -20,6 +21,10 @@ struct AgentWorkflowRunView: View {
     @State private var renewingAuthorization = false
     @State private var roundLimit = 1
     @State private var taskRefresh = 0
+    @State private var detailVisible = false
+    @State private var supportsNotificationRead = false
+    @State private var notificationReadError: String?
+    @Dependency(\.continuousClock) private var clock
 
     init(endpoint: AgentWorkflowEndpoint, hostID: UUID, runID: UUID, openAgent: @escaping (AgentWorkflowInstance) -> Void) {
         self.endpoint = endpoint
@@ -56,7 +61,7 @@ struct AgentWorkflowRunView: View {
                     Section("Workflow map") { AgentWorkflowDiagram(definition: definition, state: state) }
                 }
                 if let notification = state.notification {
-                    WorkflowNotificationStatus(notification: notification)
+                    WorkflowNotificationStatus(notification: notification, supportsRead: supportsNotificationRead, readError: notificationReadError)
                 }
                 Section("Steps · current round") {
                     ForEach(state.nodes) { node in
@@ -106,6 +111,7 @@ struct AgentWorkflowRunView: View {
                                 Text("Round \(invocation.round) · \(invocation.status.title)").font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityIdentifier("workflow-history-\(invocation.id)-\(invocation.status.rawValue)")
                     }
                     if history.isEmpty {
                         Text("No tasks have been sent yet.").foregroundStyle(.secondary)
@@ -183,8 +189,14 @@ struct AgentWorkflowRunView: View {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
                 await refresh()
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                do { try await clock.sleep(for: .seconds(3)) } catch { return }
             }
+        }
+        .onAppear { detailVisible = true }
+        .onDisappear { detailVisible = false }
+        .task(id: notificationToRead?.target) {
+            guard let event = notificationToRead else { return }
+            await acknowledgeNotification(event.target)
         }
         .accessibilityIdentifier("workflow-run")
     }
@@ -233,16 +245,22 @@ struct AgentWorkflowRunView: View {
         guard !changing else { return }
         do {
             let response = try await endpoint.request(.run(runID), hostID: hostID)
-            guard let updated = response.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
-            let invocations = try await endpoint.invocations(runID: runID, hostID: hostID)
+            guard var updated = response.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
             try Task.checkCancellation()
             guard !changing, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
+            supportsNotificationRead = response.supportsNotificationRead == true
+            if let seen = state?.notification, seen.viewedAt != nil, seen.target == updated.notification?.target {
+                updated.notification?.viewedAt = seen.viewedAt
+            }
             state = updated
             if updated.summary.status == .completed {
                 viewedCompletion = true
             }
-            history = invocations
             roundLimit = max(roundLimit, updated.summary.roundLimit)
+            let invocations = try await endpoint.invocations(runID: runID, hostID: hostID)
+            try Task.checkCancellation()
+            guard !changing, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
+            history = invocations
             error = nil
         } catch is CancellationError {
             // Leaving this screen cancels its polling task.
@@ -250,6 +268,37 @@ struct AgentWorkflowRunView: View {
             if !Task.isCancelled {
                 self.error = error.localizedDescription
             }
+        }
+    }
+
+    private var notificationToRead: AgentWorkflowNotification? {
+        guard
+            detailVisible, scenePhase == .active, endpoint.isConnected, supportsNotificationRead,
+            let event = state?.notification, event.viewedAt == nil,
+            event.target.hostID == hostID, event.target.runID == runID,
+            event.approvalRequestID == nil, event.action == nil else { return nil }
+        return event
+    }
+
+    private func acknowledgeNotification(_ target: AgentWorkflowNotificationTarget) async {
+        notificationReadError = nil
+        while !Task.isCancelled {
+            do {
+                let response = try await endpoint.request(.acknowledgeNotification(runID: target.runID, eventID: target.eventID), hostID: target.hostID)
+                try Task.checkCancellation()
+                guard let event = response.run?.notification, event.target == target, event.viewedAt != nil else { return }
+                if state?.notification?.target == target {
+                    state?.notification = event
+                }
+                notificationReadError = nil
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                notificationReadError = "Could not confirm this notification was viewed. Retrying: \(error.localizedDescription)"
+            }
+            do { try await clock.sleep(for: .seconds(3)) } catch { return }
         }
     }
 
@@ -461,26 +510,43 @@ extension AgentWorkflowInvocationStatus {
 @MainActor
 private struct WorkflowNotificationStatus: View {
     let notification: AgentWorkflowNotification
+    let supportsRead: Bool
+    let readError: String?
 
     var body: some View {
         Section {
             Text(notification.title)
+            if notification.viewedAt != nil {
+                Text("Viewed").foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workflow-notification-viewed")
+            } else if !supportsRead, notification.approvalRequestID == nil, notification.action == nil {
+                Text("Update the Host to synchronize viewed notifications.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let readError {
+                Text(readError).font(.caption).foregroundStyle(.orange)
+                    .accessibilityIdentifier("workflow-notification-read-error")
+            }
             if notification.deliveries == nil {
-                Text("Pending · will retry").foregroundStyle(.secondary)
+                Text(pendingStatus).foregroundStyle(.secondary)
             }
             ForEach(notification.deliveries ?? [], id: \.destination) { delivery in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(notificationDestination(delivery.destination))
-                    Text(delivery.submittedAt == nil ? "Pending · will retry" : "Submitted")
+                    Text(delivery.submittedAt == nil ? pendingStatus : "Submitted")
                         .font(.caption).foregroundStyle(.secondary)
                     if let issue = delivery.error {
                         Text(issue).font(.caption).foregroundStyle(.orange)
                     }
                 }
             }
-        } header: { Text("Notifications") } footer: {
-            Text("Submitted confirms the local notification request or the Host's Relay socket send. Device permissions, Focus and APNs can still affect display. Pending requests retry while the Host is running.")
+        } header: { Text("Notification delivery history") } footer: {
+            Text("Delivery records remain after viewing; they are not unread reminders. Submitted confirms a local request or Relay send, not display on another device. Viewing does not resume the workflow or resolve questions and approvals.")
         }
+    }
+
+    private var pendingStatus: String {
+        notification.viewedAt == nil ? "Pending · will retry" : "Not sent · already viewed"
     }
 
     private func notificationDestination(_ destination: String) -> String {

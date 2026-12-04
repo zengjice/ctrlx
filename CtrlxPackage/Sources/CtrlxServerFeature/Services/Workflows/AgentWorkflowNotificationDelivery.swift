@@ -27,7 +27,7 @@ actor AgentWorkflowNotificationDelivery {
         flushing = true
         defer { flushing = false }
         let currentDestinations = Set(await destinations())
-        let events = try await store.snapshot().notifications?.values.sorted { $0.createdAt < $1.createdAt } ?? []
+        let events = try await store.snapshot().notifications?.values.filter { $0.viewedAt == nil }.sorted { $0.createdAt < $1.createdAt } ?? []
         for event in events {
             let deliveries = event.deliveries ?? currentDestinations.sorted().map { .init(destination: $0) }
             try await store.setNotificationDeliveries(eventID: event.id, runID: event.target.runID, deliveries: deliveries)
@@ -38,7 +38,9 @@ actor AgentWorkflowNotificationDelivery {
                 if let last = delivery.lastAttemptAt, timestamp.timeIntervalSince(last) < delay {
                     continue
                 }
-                guard try await store.snapshot().notifications?[event.target.runID]?.id == event.id else { break }
+                guard
+                    let current = try await store.snapshot().notifications?[event.target.runID],
+                    current.id == event.id, current.viewedAt == nil else { break }
                 delivery.attempts += 1
                 delivery.lastAttemptAt = timestamp
                 do {
@@ -58,6 +60,16 @@ actor AgentWorkflowNotificationDelivery {
 }
 
 extension AgentWorkflowStore {
+    func acknowledgeNotification(runID: UUID, eventID: UUID, now: Date = Date()) throws {
+        var archive = try snapshot()
+        guard
+            var event = archive.notifications?[runID], event.id == eventID, event.viewedAt == nil,
+            event.approvalRequestID == nil, event.action == nil else { return }
+        event.viewedAt = now
+        archive.notifications?[runID] = event
+        try commit(archive)
+    }
+
     struct NotificationContext: Sendable {
         let run: AgentWorkflowRun
         let invocation: AgentWorkflowInvocation

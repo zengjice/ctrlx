@@ -1,6 +1,8 @@
 #if os(macOS)
     import AppKit
+    import Clocks
     import CtrlxNetworking
+    import Dependencies
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
@@ -99,7 +101,7 @@
             for iteration in 0..<2 {
                 reads.removeAll()
                 let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, navigation: navigation)
-                    .environment(\.scenePhase, .active))
+                    .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
                 window.contentView = hosting
                 window.orderBack(nil)
                 try await wait {

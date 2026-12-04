@@ -404,7 +404,7 @@ extension AppCoordinator {
     private func publishWorkflowPresentation(_ archive: AgentWorkflowArchive) async {
         let statuses = AgentWorkflowPaneStatus.presentations(
             runs: archive.runs, hostID: archive.hostID,
-            attentionRunIDs: Set(archive.notifications?.values.filter { $0.kind == .attention }.map { $0.target.runID } ?? [])
+            attentionRunIDs: Set(archive.notifications?.values.filter(\.needsAttention).map { $0.target.runID } ?? [])
         )
         if windowManager.applyWorkflowPresentation(statuses) {
             await connectedViewerManager?.pushSessionStateToAll()
