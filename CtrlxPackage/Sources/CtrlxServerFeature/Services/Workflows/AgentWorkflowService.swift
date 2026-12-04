@@ -360,6 +360,10 @@ actor AgentWorkflowService {
         try await store.deleteRun(id: id, expectedRevision: expectedRevision)
     }
 
+    func acknowledgeNotification(runID: UUID, eventID: UUID) async throws {
+        try await store.acknowledgeNotification(runID: runID, eventID: eventID, now: now())
+    }
+
     func attachments(_ ids: [UUID]) async throws -> [AgentWorkflowAttachment] {
         try await store.attachmentMetadata(ids)
     }

@@ -5,6 +5,67 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct AgentWorkflowNotificationTests {
+    @Test(arguments: [false, true])
+    func viewingAcknowledgesOnlyTheEventAndKeepsTheRunAndDeliveryHistory(completed: Bool) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let run = completed ? try await f.complete() : try await f.store.update(runID: f.run.id) { $0.pause(reason: "Agent failed") }
+        let event = try #require(await f.store.snapshot().notifications?[run.id])
+        let service = AgentWorkflowService(store: f.store, scan: { _ in [] }, schedule: { _ in })
+        let unread = try await service.handle(.init(.run(run.id), expectedHostID: run.definition.hostID))
+        #expect(unread.supportsNotificationRead == true && unread.run?.notification?.viewedAt == nil)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await service.handle(.init(.acknowledgeNotification(runID: run.id, eventID: event.id)))
+        }
+        let response = try await service.handle(.init(.acknowledgeNotification(runID: run.id, eventID: event.id), expectedHostID: run.definition.hostID))
+        let seen = try #require(response.run?.notification)
+        #expect(seen.viewedAt != nil && !seen.needsAttention && seen.id == event.id)
+        #expect(try await f.store.snapshot().runs.first == run)
+        try await f.store.acknowledgeNotification(runID: run.id, eventID: event.id, now: Date().addingTimeInterval(60))
+        #expect(try await f.store.snapshot().notifications?[run.id] == seen)
+        let delivery = AgentWorkflowNotificationDelivery(store: f.store, destinations: { ["local", "phone"] }, send: { _, _ in Issue.record("Viewed notifications must not be retried") })
+        try await delivery.flush()
+        let reopened = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: run.definition.hostID)
+        #expect(try await reopened.snapshot().notifications?[run.id] == seen)
+    }
+
+    @Test
+    func staleReadCannotDismissANewerFailureOrAnApproval() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        _ = try await f.store.update(runID: f.run.id) { $0.pause(reason: "First failure") }
+        let first = try #require(await f.store.snapshot().notifications?[f.run.id])
+        try await f.store.acknowledgeNotification(runID: f.run.id, eventID: first.id)
+        _ = try await f.store.update(runID: f.run.id) { $0.pause(reason: "Second failure") }
+        let second = try #require(await f.store.snapshot().notifications?[f.run.id])
+        #expect(second.id != first.id && second.needsAttention)
+        try await f.store.acknowledgeNotification(runID: f.run.id, eventID: first.id)
+        #expect(try await f.store.snapshot().notifications?[f.run.id] == second)
+        var archive = try await f.store.snapshot()
+        archive.notifications?[f.run.id]?.approvalRequestID = "approval"
+        try await f.store.commit(archive)
+        try await f.store.acknowledgeNotification(runID: f.run.id, eventID: second.id)
+        #expect(try await f.store.snapshot().notifications?[f.run.id]?.needsAttention == true)
+    }
+
+    @Test
+    func viewingDuringDeliveryStopsTheRemainingDestinations() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        _ = try await f.complete()
+        let sent = LockIsolated<[String]>([])
+        let delivery = AgentWorkflowNotificationDelivery(store: f.store, destinations: { ["local", "phone"] }, send: { event, destination in
+            sent.withValue { $0.append(destination) }
+            try await f.store.acknowledgeNotification(runID: event.target.runID, eventID: event.id)
+        })
+        try await delivery.flush()
+        try await delivery.flush()
+        let event = try #require(await f.store.snapshot().notifications?[f.run.id])
+        #expect(sent.value == ["local"] && event.viewedAt != nil)
+        #expect(event.deliveries?.first { $0.destination == "local" }?.submittedAt != nil)
+        #expect(event.deliveries?.first { $0.destination == "phone" }?.submittedAt == nil)
+    }
+
     private struct Fixture {
         let directory: URL
         let store: AgentWorkflowStore

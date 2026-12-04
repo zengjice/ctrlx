@@ -182,7 +182,7 @@ private struct WorkflowTerminalStatus: View {
         switch run.summary.status {
         case .completed: .checkmarkCircleFill
         case .ended: .stopCircleFill
-        case .paused: run.notification == nil ? .pause : .exclamationmarkTriangle
+        case .paused: run.notification?.needsAttention == true ? .exclamationmarkTriangle : .pause
         case .running,
              .finishing: .flowchart
         }
@@ -201,7 +201,7 @@ private struct WorkflowTerminalStatus: View {
             } icon: { symbol.image }
         }
         .buttonStyle(.plain)
-        .foregroundStyle(run.summary.status == .completed && !viewedCompletion ? Color.green : Color.secondary)
+        .foregroundStyle(run.summary.status == .completed && !viewedCompletion && run.notification?.viewedAt == nil ? Color.green : Color.secondary)
         .help("\(run.summary.name) · \(run.progressDetail)")
         .accessibilityLabel("\(run.summary.name) · \(run.progressDetail)")
         .accessibilityIdentifier("workflow-terminal-status")
@@ -210,7 +210,7 @@ private struct WorkflowTerminalStatus: View {
 
 public extension AgentWorkflowRunState {
     var progressTitle: String {
-        if summary.status == .paused, let notification {
+        if summary.status == .paused, let notification, notification.needsAttention {
             return notification.approvalRequestID == nil ? "Needs attention" : "Needs approval"
         }
         if

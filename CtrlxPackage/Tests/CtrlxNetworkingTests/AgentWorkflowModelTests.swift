@@ -3,6 +3,25 @@ import Testing
 @testable import CtrlxNetworking
 
 struct AgentWorkflowModelTests {
+    @Test
+    func notificationReadsAreAdditiveAndScopedToOneEvent() throws {
+        let node = AgentWorkflowNode(name: "Task", content: .init(text: "Task"))
+        let definition = AgentWorkflowDefinition(name: "Work", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id)
+        var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        run.status = .paused
+        let original = AgentWorkflowNotification(run: run, hostID: definition.hostID, kind: .attention)
+        #expect(try JSONDecoder().decode(AgentWorkflowNotification.self, from: JSONEncoder().encode(original)).viewedAt == nil)
+        var viewed = original
+        viewed.viewedAt = Date()
+        #expect(!viewed.needsAttention && original.needsAttention)
+        #expect(try JSONDecoder().decode(AgentWorkflowNotification.self, from: JSONEncoder().encode(viewed)) == viewed)
+        let operation = ManageAgentWorkflows.Operation.acknowledgeNotification(runID: run.id, eventID: original.id)
+        #expect(operation.isMutation)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.Operation.self, from: JSONEncoder().encode(operation)) == operation)
+        let oldResponse = AgentWorkflowResponse(hostID: definition.hostID)
+        #expect(try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(oldResponse)).supportsNotificationRead == nil)
+    }
+
     private func graph() -> AgentWorkflowDefinition {
         let nodes = ["Developer", "Reviewer A", "Reviewer B", "Summary"].map {
             AgentWorkflowNode(name: $0, agentInstanceID: UUID())

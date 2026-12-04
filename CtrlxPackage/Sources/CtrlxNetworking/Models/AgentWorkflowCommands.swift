@@ -60,6 +60,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil)
         case runs(offset: Int)
         case run(UUID)
+        case acknowledgeNotification(runID: UUID, eventID: UUID)
         case runDefinition(UUID)
         case invocations(runID: UUID, offset: Int)
         case text(runID: UUID, invocationID: UUID, part: TextPart, offset: Int)
@@ -84,6 +85,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .renewAndResume,
                  .end,
                  .deleteRun,
+                 .acknowledgeNotification,
                  .uploadAttachment,
                  .discardAttachments,
                  .linkConversion: true
@@ -292,6 +294,7 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var text: AgentWorkflowTextPage?
     public var attachments: [AgentWorkflowAttachment]?
     public var supportsAttachmentReading: Bool?
+    public var supportsNotificationRead: Bool?
     public var attachmentChunk: AgentWorkflowAttachmentChunk?
     public var uploadedOffset: Int?
     public var modelSnapshot: AgentModelSnapshot?

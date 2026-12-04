@@ -11,6 +11,60 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct MenuBarStatusLabelTests {
+    @Test("Viewing a workflow clears its Dock badge without clearing other attention", arguments: [false, true], [false, true])
+    func viewedWorkflowUpdatesDockBadge(remoteHost: Bool, otherAttention: Bool) async throws {
+        let badges = LockIsolated<[Int]>([])
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .previewValue
+            $0[LoginItemService.self] = .previewValue
+            $0[DockIconService.self].setBadgeCount = { count in badges.withValue { $0.append(count) } }
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let fixture = Fixture(), remote = RoomStore()
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-badge-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let hostID = UUID()
+            let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID)
+            let identity = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let instance = try #require(await store.reconcile([.init(pluginID: "codex", processID: 123, processRuntimeID: "123:start", workspacePane: identity, paneID: "%1", conversationID: "native", displayName: "Agent", workingDirectory: "/work", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)]).first)
+            let node = AgentWorkflowNode(name: "Task", agentInstanceID: instance.id)
+            let definition = try await store.saveDefinition(.init(name: "Work", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
+            let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let run = try await store.update(runID: started.id) { $0.pause(reason: "Agent interrupted") }
+            let event = try #require(await store.snapshot().notifications?[run.id])
+            var workflowPane = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: identity)
+            workflowPane.workflow = .init(run: run, hostID: hostID, needsAttention: event.needsAttention)
+            let extra = otherAttention ? [pane("%2")] : []
+            if remoteHost {
+                remote.handleStateUpdate(.init(pairId: "remote", paneStates: Dictionary(uniqueKeysWithValues: ([workflowPane] + extra).map { ($0.paneId, $0) })))
+            } else {
+                fixture.manager.setPaneStatesForPreview([workflowPane] + extra)
+                #expect(try fixture.manager.applyWorkflowPresentation([identity: #require(workflowPane.workflow)]))
+            }
+            let hosting = NSHostingView(rootView: MenuBarStatusLabel(windowManager: fixture.manager, remoteStore: remote, dashboard: fixture.dashboard))
+            let window = makeWindow(hosting)
+            defer { window.close() }
+            let remaining = otherAttention ? 1 : 0
+            try await expectLabel(hosting, pending: remaining + 1, lowQuota: 0)
+            #expect(badges.value.last == remaining + 1)
+            try await store.acknowledgeNotification(runID: run.id, eventID: event.id)
+            let archive = try await store.snapshot()
+            let statuses = AgentWorkflowPaneStatus.presentations(runs: archive.runs, hostID: hostID, attentionRunIDs: Set(archive.notifications?.values.filter(\.needsAttention).map { $0.target.runID } ?? []))
+            if remoteHost {
+                workflowPane.workflow = statuses[identity]
+                remote.handleStateUpdate(.init(pairId: "remote", paneStates: Dictionary(uniqueKeysWithValues: ([workflowPane] + extra).map { ($0.paneId, $0) })))
+            } else {
+                #expect(fixture.manager.applyWorkflowPresentation(statuses))
+            }
+            try await expectLabel(hosting, pending: remaining, lowQuota: 0)
+            #expect(badges.value.last == remaining)
+            #expect(try await store.snapshot().runs.first == run)
+        }
+    }
+
     @Test("Attention, manual overrides and quotas update without rebuilding the parent", arguments: [false, true])
     func liveStatus(hasRemoteStore: Bool) async throws {
         let badges = LockIsolated<[Int]>([])

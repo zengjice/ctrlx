@@ -1,7 +1,9 @@
 #if os(macOS)
     import AppKit
+    import Clocks
     import CryptoKit
     import CtrlxNetworking
+    import Dependencies
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
@@ -9,6 +11,198 @@
     @MainActor
     @Suite(.serialized)
     struct AgentWorkflowHistoryUITests {
+        @Test(arguments: [false, true], [false, true])
+        func refreshHistoryKeepsNewerResults(newerFirst: Bool, addsRecord: Bool) async throws {
+            let clock = TestClock()
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let node = AgentWorkflowNode(name: "Task", content: .init(text: "Fixture task"))
+            let definition = AgentWorkflowDefinition(name: "History fixture", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id)
+            var older = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let invocationID = UUID()
+            let delivery = AgentWorkflowDelivery(runID: older.id, round: 1, invocationID: invocationID, toAgentID: nil, sources: [], input: .init(text: "Fixture task"))
+            var call = AgentWorkflowInvocation(id: invocationID, nodeID: node.id, round: 1, delivery: delivery, createdAt: Date())
+            call.status = .running
+            older.invocations = addsRecord ? [] : [call]
+            var newer = older
+            newer.revision += 1
+            call.status = .succeeded
+            call.result = .init(invocationID: call.id, nativeTurnID: "fixture", text: "Succeeded", completedAt: Date())
+            newer.invocations = [call]
+            let oldHistory = older.invocations.map(AgentWorkflowInvocationSummary.init)
+            let newHistory = newer.invocations.map(AgentWorkflowInvocationSummary.init)
+            var servedRun = older
+            var holdHistory = false
+            var waiting: [CheckedContinuation<[AgentWorkflowInvocationSummary], Never>?] = []
+            var returned: Set<Int> = []
+            defer {
+                for continuation in waiting {
+                    continuation?.resume(returning: [])
+                }
+            }
+            let endpoint = AgentWorkflowEndpoint(id: "history-order-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: definition.hostID)
+                switch request.operation {
+                case .run: response.run = .init(servedRun, currentInstances: [])
+                case .runDefinition: response.definition = definition
+                case .invocations:
+                    var history = oldHistory
+                    if holdHistory {
+                        let index = waiting.count
+                        history = await withCheckedContinuation { waiting.append($0) }
+                        returned.insert(index)
+                    }
+                    response.invocations = .init(items: history, nextOffset: nil)
+                default: Issue.record("Refreshing history must not control the workflow")
+                }
+                return response
+            }
+            let hosting = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: definition.hostID, runID: older.id, openAgent: { _ in })
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            let oldIdentifier = "workflow-history-\(call.id)-running"
+            let newIdentifier = "workflow-history-\(call.id)-succeeded"
+            try await waitUntil("Initial history") {
+                addsRecord
+                    ? element("No tasks have been sent yet.", in: window, attributeName: "accessibilityValue") != nil
+                    : element(oldIdentifier, in: window) != nil
+            }
+            holdHistory = true
+            await #expect(throws: (any Error).self) { try await clock.checkSuspension() }
+            await clock.advance(by: .seconds(3))
+            try await waitUntil("Older history request") { waiting.count == 1 }
+            func release(_ index: Int, history: [AgentWorkflowInvocationSummary]) {
+                let continuation = waiting[index]
+                waiting[index] = nil
+                continuation?.resume(returning: history)
+            }
+            if !newerFirst {
+                release(0, history: oldHistory)
+                try await waitUntil("Older history returned") { returned.contains(0) }
+            }
+            servedRun = newer
+            _ = try press(#require(element("workflow-run-refresh", in: window)))
+            try await waitUntil("Newer history request") { waiting.count == 2 }
+            release(1, history: newHistory)
+            try await waitUntil("Newer history displayed") { element(newIdentifier, in: window) != nil }
+            if newerFirst {
+                release(0, history: oldHistory)
+                try await waitUntil("Late history returned") { returned.contains(0) }
+                await Task.yield()
+                hosting.layoutSubtreeIfNeeded()
+            }
+            #expect(element(newIdentifier, in: window) != nil)
+            #expect(element(oldIdentifier, in: window) == nil)
+        }
+
+        @Test(arguments: ["paused", "completed", "history-pending", "retry", "new-event", "unsupported", "approval"])
+        func visibleRunAcknowledgesItsNotificationWithoutClearingTheFailure(scenario: String) async throws {
+            let clock = TestClock()
+            try await withDependencies {
+                $0.continuousClock = clock
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let node = AgentWorkflowNode(name: "Task", content: .init(text: "Task"))
+                let definition = AgentWorkflowDefinition(name: "Read fixture", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id)
+                var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+                run.status = scenario == "completed" ? .completed : .paused
+                run.issue = "Fixture failure"
+                var event = AgentWorkflowNotification(run: run, hostID: definition.hostID, kind: scenario == "completed" ? .completed : .attention)
+                if scenario == "approval" {
+                    event.approvalRequestID = "approval"
+                }
+                var acknowledgements: [UUID] = [], runReads = 0
+                var allowRead = false
+                var waitingReads: [CheckedContinuation<Void, Never>] = []
+                let history = AsyncStream<Void>.makeStream()
+                defer {
+                    history.continuation.finish()
+                    for continuation in waitingReads {
+                        continuation.resume()
+                    }
+                }
+                let endpoint = AgentWorkflowEndpoint(id: "read-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                    #expect(request.expectedHostID == definition.hostID)
+                    var response = AgentWorkflowResponse(hostID: definition.hostID)
+                    response.supportsNotificationRead = scenario == "unsupported" ? nil : true
+                    switch request.operation {
+                    case .run:
+                        runReads += 1
+                        response.run = .init(run, currentInstances: [])
+                        response.run?.notification = event
+                    case .runDefinition: response.definition = definition
+                    case .invocations:
+                        if scenario == "history-pending" {
+                            for await _ in history.stream {
+                                break
+                            }
+                        }
+                        response.invocations = .init(items: [], nextOffset: nil)
+                    case let .acknowledgeNotification(runID, eventID):
+                        #expect(scenario != "unsupported" && scenario != "approval")
+                        #expect(runID == run.id && eventID == event.id)
+                        if scenario == "retry", !allowRead {
+                            await withCheckedContinuation { waitingReads.append($0) }
+                        }
+                        try Task.checkCancellation()
+                        acknowledgements.append(eventID)
+                        if scenario == "retry", acknowledgements.count == 1 {
+                            throw AgentWorkflowError("Temporary connection failure")
+                        }
+                        event.viewedAt = Date()
+                        response.run = .init(run, currentInstances: [])
+                        response.run?.notification = event
+                    default: Issue.record("Viewing must not control the workflow")
+                    }
+                    return response
+                }
+                let preferencesName = "ctrlx-workflow-read-ui-\(UUID())"
+                let preferences = try #require(UserDefaults(suiteName: preferencesName))
+                defer { preferences.removePersistentDomain(forName: preferencesName) }
+                let hosting = NSHostingView(rootView: NavigationStack {
+                    AgentWorkflowRunView(endpoint: endpoint, hostID: definition.hostID, runID: run.id, openAgent: { _ in })
+                }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock).defaultAppStorage(preferences))
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer { window.close() }
+                try await waitUntil("Notification title") { runReads > 0 && element(event.title, in: window, attributeName: "accessibilityValue") != nil }
+                if scenario == "unsupported" || scenario == "approval" {
+                    #expect(acknowledgements.isEmpty && event.viewedAt == nil)
+                    return
+                }
+                if scenario == "retry" {
+                    allowRead = true
+                    for continuation in waitingReads {
+                        continuation.resume()
+                    }
+                    waitingReads.removeAll()
+                    try await waitUntil("Read retry feedback") { element("workflow-notification-read-error", in: window) != nil }
+                    await #expect(throws: (any Error).self) { try await clock.checkSuspension() }
+                    await clock.advance(by: .seconds(3))
+                }
+                try await waitUntil("Read acknowledgement") { event.viewedAt != nil && element("workflow-notification-viewed", in: window) != nil }
+                #expect(acknowledgements.count == (scenario == "retry" ? 2 : 1))
+                #expect(run.status == (scenario == "completed" ? .completed : .paused) && run.issue == "Fixture failure")
+                if scenario == "new-event" {
+                    let first = event.id
+                    run.issue = "New failure"
+                    run.revision += 1
+                    event = .init(run: run, hostID: definition.hostID, kind: .attention)
+                    #expect(event.id != first && event.needsAttention)
+                    _ = try press(#require(element("workflow-run-refresh", in: window)))
+                    try await waitUntil { event.viewedAt != nil && acknowledgements == [first, event.id] }
+                }
+            }
+        }
+
         private func element(_ identifier: String, in root: Any, attributeName: String = "accessibilityIdentifier") -> NSObject? {
             guard let node = root as? NSObject else { return nil }
             if attribute(attributeName, from: node) as? String == identifier {
@@ -91,7 +285,7 @@
             let originalPath: [AgentWorkflowNavigation.Destination] = destination == "host" ? [] : [.host(endpoint.id)]
             navigation.path = originalPath
             let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, navigation: navigation)
-                .environment(\.scenePhase, .active))
+                .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 700), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -132,14 +326,14 @@
             }
         }
 
-        private func waitUntil(_ condition: () -> Bool) async throws {
+        private func waitUntil(_ description: String = "Workflow state", _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {
                     return
                 }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            throw UIError.missing("Workflow state")
+            throw UIError.missing(description)
         }
 
         @Test(arguments: ["text", "images-only", "empty", "task-error", "attachment-error"])
@@ -188,7 +382,7 @@
             }
             let hosting = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: run.id, openAgent: { _ in })
-            }.environment(\.scenePhase, .active))
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 1_000), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -272,7 +466,7 @@
             let navigation = AgentWorkflowNavigation()
             navigation.path = [.host(endpoint.id)]
             let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, navigation: navigation)
-                .environment(\.scenePhase, .active))
+                .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -334,7 +528,7 @@
                 : AnyView(NavigationStack { AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: run.id, openAgent: { _ in }) })
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active))
+            window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
             let identifier = fromTerminal ? "workflow-terminal-control" : "workflow-run-control"
@@ -386,7 +580,7 @@
             let path = navigation.path
             var closes = 0
             let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, close: { closes += 1 }, navigation: navigation)
-                .environment(\.scenePhase, .active))
+                .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -433,7 +627,7 @@
                 response.run = .init(run, currentInstances: [])
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowControlButton(endpoint: endpoint, pane: pane).padding().environment(\.scenePhase, .active))
+            let hosting = NSHostingView(rootView: AgentWorkflowControlButton(endpoint: endpoint, pane: pane).padding().environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 180, height: 80), styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -656,7 +850,7 @@
                 }
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(\.scenePhase, .active))
+            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 640, height: 820), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -866,6 +1060,7 @@
             navigation.path = [.host(endpoint.id)]
             let view = AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, navigation: navigation)
                 .environment(\.scenePhase, .active)
+                .dependency(\.continuousClock, TestClock())
             let window = NSWindow(contentRect: CGRect(x: 100, y: 100, width: 640, height: 520), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: view)

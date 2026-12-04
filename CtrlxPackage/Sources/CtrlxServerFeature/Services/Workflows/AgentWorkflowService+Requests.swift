@@ -16,6 +16,7 @@ extension AgentWorkflowService {
             throw AgentWorkflowError("The Host identity changed. Reload workflows before making changes.")
         }
         var response = AgentWorkflowResponse(hostID: archive.hostID)
+        response.supportsNotificationRead = true
         switch request.operation {
         case let .models(instanceID, refresh):
             guard let instance = archive.instances.first(where: { $0.id == instanceID }) else {
@@ -56,6 +57,10 @@ extension AgentWorkflowService {
             response.runs = try Self.page(archive.runs.reversed().map(AgentWorkflowRunSummary.init), offset: offset)
         case let .run(id):
             response.run = try AgentWorkflowRunState(Self.run(id, in: archive), currentInstances: archive.instances)
+        case let .acknowledgeNotification(runID, eventID):
+            try await acknowledgeNotification(runID: runID, eventID: eventID)
+            let current = try await snapshot()
+            response.run = try AgentWorkflowRunState(Self.run(runID, in: current), currentInstances: current.instances)
         case let .runDefinition(id):
             response.definition = try Self.run(id, in: archive).definition
         case let .invocations(runID, offset):
@@ -99,11 +104,11 @@ extension AgentWorkflowService {
         case let .linkConversion(sourceID, outputs):
             response.attachments = try await linkConversion(sourceID: sourceID, outputs: outputs)
         }
-        guard try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes else {
-            throw AgentWorkflowError("The workflow response is too large. Read its input or result separately.")
-        }
         if let runID = response.run?.summary.id {
             response.run?.notification = try await snapshot().notifications?[runID]
+        }
+        guard try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes else {
+            throw AgentWorkflowError("The workflow response is too large. Read its input or result separately.")
         }
         return response
     }
