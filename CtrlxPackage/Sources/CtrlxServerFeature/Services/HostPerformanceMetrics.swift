@@ -6,9 +6,11 @@ import OSLog
 final class HostPerformanceMetrics: Sendable {
     enum Kind: String, CaseIterable, Sendable {
         case controlIngressWait
-        case outputMainActorWait
+        case outputRuntimeWait
+        case localDisplayMainActorWait
+        case localDisplayCallback
         case outputCallback
-        case responseMainActorWait
+        case responseRuntimeWait
         case windowGrouping
         case sessionGrouping
     }

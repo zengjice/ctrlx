@@ -9,7 +9,7 @@
     /// Exercise the real control protocol, not two independently mocked streams.
     /// Every test owns a private tmux server and a raw echo pane (no user shell rc).
     @Suite("Pane stream consistency", .serialized)
-    @MainActor
+    @TerminalIOActor
     struct PaneStreamConsistencyTests {
         @Test("Opening an already-fullscreen pane restores its buffer and later returns to the saved normal screen", arguments: [47, 1_047, 1_049])
         func lateSubscriptionRestoresAlternateScreen(mode: Int) async throws {
@@ -264,7 +264,7 @@
         func longOutputHasNoGapsAcrossSnapshotBoundaries() async throws {
             try await withPane { fixture in
                 await fixture.streams.startMonitoring(panes: [fixture.pane])
-                let writer = Task { @MainActor in
+                let writer = Task { @TerminalIOActor in
                     for revision in 1...80 {
                         try Task.checkCancellation()
                         try await fixture.tmux.sendRawBytes(
@@ -297,6 +297,63 @@
                     _ = try? await writer.value
                     throw error
                 }
+            }
+        }
+
+        @Test("A delayed UI snapshot cannot undo committed runtime geometry")
+        func staleDiscoveryAfterFit() async throws {
+            try await withPane(width: 80, height: 24) { fixture in
+                var resets = 0
+                let subscription = try await fixture.streams.subscribe(
+                    paneId: fixture.pane.paneId, target: fixture.pane.paneId,
+                    expectedWorkspacePane: fixture.pane.workspaceIdentity,
+                    onData: { _ in }, onResync: {
+                        if case .success = $0 {
+                            resets += 1
+                        }
+                    }
+                )
+                fixture.clients.setOnDimensionChange { _, _, _, _ in }
+                try await fixture.tmux.fitWindow(fixture.pane.paneId, width: 100, height: 30)
+                #expect(fixture.streams.dimensions(for: fixture.pane.paneId)?.width == 80)
+                await fixture.streams.refreshDimensions(paneId: fixture.pane.paneId)
+                try await waitUntil { resets > 0 && fixture.streams.dimensions(for: fixture.pane.paneId)?.width == 100 }
+                let settledResets = resets
+                await fixture.streams.updateMonitoring(panes: [fixture.pane])
+                await fixture.streams.refreshDimensions(paneId: fixture.pane.paneId)
+                #expect(fixture.streams.dimensions(for: fixture.pane.paneId)?.width == 100)
+                #expect(fixture.streams.dimensions(for: fixture.pane.paneId)?.height == 30)
+                #expect(resets == settledResets)
+                await fixture.streams.unsubscribe(subscription.subscriptionId)
+            }
+        }
+
+        @Test("A shared reset supersedes an in-flight private local recovery")
+        func sharedResetDuringLocalRecovery() async throws {
+            let gate = DimensionQueryGate()
+            try await withPane(dimensionGate: gate) { fixture in
+                let rendered = CapturedTerminal(cols: fixture.pane.width, rows: fixture.pane.height)
+                var resets = 0
+                let subscription = try await fixture.streams.subscribe(
+                    paneId: fixture.pane.paneId, target: fixture.pane.paneId,
+                    onData: { rendered.feed($0) }, onResync: {
+                        if case let .success(snapshot) = $0 {
+                            rendered.replace(with: snapshot)
+                            resets += 1
+                        }
+                    }
+                )
+                rendered.feed(subscription.initialContent)
+                await gate.arm()
+                fixture.streams.requestLocalResync(subscriptionId: subscription.subscriptionId)
+                try await waitUntil { await gate.isPaused }
+                fixture.streams.requestResync(subscriptionId: subscription.subscriptionId)
+                try await waitUntil { resets > 0 }
+                await gate.release()
+                try await fixture.write("\r\nAFTER_SHARED_RECOVERY\r\n")
+                try await waitUntil { rendered.text.contains("AFTER_SHARED_RECOVERY") }
+                #expect(try rendered.text == (await fixture.visibleText()))
+                await fixture.streams.unsubscribe(subscription.subscriptionId)
             }
         }
 
@@ -422,7 +479,7 @@
             case backpressure
             case resize
 
-            @MainActor
+            @TerminalIOActor
             fileprivate func request(_ fixture: Fixture, subscriptionId: UUID) {
                 switch self {
                 case .backpressure:
@@ -449,7 +506,7 @@
                     }
                 )
                 firstTerminal.feed(first.initialContent)
-                let writer = Task { @MainActor in
+                let writer = Task { @TerminalIOActor in
                     for revision in 1...80 {
                         try Task.checkCancellation()
                         try await fixture.tmux.sendRawBytes(
@@ -532,7 +589,7 @@
             }
         }
 
-        private func waitUntil(_ predicate: @MainActor () async throws -> Bool) async throws {
+        private func waitUntil(_ predicate: @TerminalIOActor () async throws -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             repeat {
                 if try await predicate() {
@@ -550,7 +607,7 @@
                     fixture.pane.paneId, data: Data("\u{1b}[2J\u{1b}[2;1HFRAME".utf8)
                 )
                 try await fixture.waitForText("FRAME")
-                let writer = Task { @MainActor in
+                let writer = Task { @TerminalIOActor in
                     for revision in 0..<80 {
                         try Task.checkCancellation()
                         let row = 2 + revision % 8
@@ -584,7 +641,7 @@
             width: Int = 40,
             height: Int = 12,
             dimensionGate: DimensionQueryGate? = nil,
-            _ operation: @MainActor (Fixture) async throws -> Void
+            _ operation: @TerminalIOActor (Fixture) async throws -> Void
         ) async throws {
             let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())
             let socketPath = "/tmp/ctrlx-consistency-\(UUID().uuidString.prefix(8)).sock"
@@ -615,7 +672,7 @@
                     "new-session", "-d", "-s", "fixture", "-x", String(width), "-y", String(height),
                     "/bin/sh -c 'stty raw -echo; printf CTRLX_READY; exec /bin/cat'",
                 ])
-                let tmux = TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
+                let tmux = await TmuxService(tmuxPath: tmuxPath, socketPath: socketPath)
                 let clients = TmuxControlClientManager(tmuxPath: tmuxPath, socketPath: socketPath)
                 let streams = PaneStreamManager(
                     tmuxService: tmux, controlClientManager: clients, fifoDirectory: fifoDirectory
@@ -646,7 +703,7 @@
             }
         }
 
-        @MainActor
+        @TerminalIOActor
         fileprivate struct Fixture {
             let tmux: TmuxService
             let clients: TmuxControlClientManager
@@ -686,7 +743,7 @@
 
         private enum FixtureError: Error { case outputTimeout, dimensionQueryFailed }
 
-        @MainActor
+        @TerminalIOActor
         final private class CapturedTerminal: TerminalDelegate {
             private lazy var terminal = Terminal(delegate: self)
 

@@ -45,7 +45,7 @@ Important owners:
 - `PaneStreamManager`: ordered terminal output and scan-only OSC side effects.
 - `MirrorWindowManager`: local pane/session state and attention.
 - `TerminalStreamService`: per-Viewer terminal subscriptions and batching.
-- `ConnectedViewerManager` / `ConnectedViewer`: Host-side paired connections.
+- `ConnectedViewerManager` / `ConnectedViewer`: Host-side observable connection lifecycle; `HostTerminalConnection` owns established terminal transport off MainActor.
 - `ViewerConnectionManager` / `ViewerConnection` and `RoomStore` in
   `CtrlxCommon`: Viewer-side connection/state reused by Mac and iOS.
 - `PluginRegistry`, `IngressSocketServer`, `PluginEventDispatcher`:
@@ -57,8 +57,8 @@ Important owners:
 ```text
 tmux → TmuxControlClient (%output + ordered capture boundary)
      → PaneStreamManager
-       ├─ local SwiftTerm display
-       └─ TerminalStreamService → ConnectedViewer → E2EE Relay
+       ├─ bounded local UI delivery → SwiftTerm display
+       └─ TerminalStreamService → HostTerminalConnections → HostTerminalConnection → E2EE Relay
           → ViewerConnection → Mac/iOS SwiftTerm display
 
 tmux pipe-pane → PipePaneReader → OSC side effects only
@@ -70,6 +70,13 @@ reader never feeds ordinary terminal bytes; doing so would duplicate output.
 Joining Viewers receive a private bootstrap and only subsequent bytes.
 `TerminalStreamService` batches on a 16 ms cadence with an 8 KiB limit and
 tracks Viewer ownership, not an unqualified subscriber count.
+
+`TerminalIOActor` owns shared tmux subscription/control state and terminal batching.
+Established Host socket I/O, ACKs and terminal commands run independently of AppKit.
+Local drawing has a bounded queue and private snapshot recovery; it cannot block
+other subscribers. Fit commits authoritative dimensions and a stream reset boundary
+before acknowledging, while Host UI refresh is a later projection. Initial handshake,
+reconnect initiation and non-terminal UI operations still depend on MainActor.
 
 Geometry belongs to the Host. Entering a session or explicitly selecting a terminal
 tab fits that window once to the current client's viewport on Mac (local and remote)

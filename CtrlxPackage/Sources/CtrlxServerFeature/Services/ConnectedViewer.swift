@@ -146,7 +146,7 @@ final public class ConnectedViewer: Identifiable {
     private var reconnectionDelayTask: Task<Void, Never>?
 
     /// Task for receiving messages
-    private let peerTransport = RelayPeerTransport()
+    private var peerTransport = RelayPeerTransport()
     private let messageInbox = RelayMessageInbox()
     private var relaySupportsTransport = false
     private var peerSupportsTransport = false
@@ -157,6 +157,18 @@ final public class ConnectedViewer: Identifiable {
     private var pendingStateSnapshot: SessionStateMessage?
 
     private var receiveTask: Task<Void, Never>?
+    private var connectionCleanup: Task<Void, Never>?
+    private var terminalMessageEpoch: UUID?
+    private var terminalConnection: HostTerminalConnection?
+    private var terminalRuntime: TerminalStreamService?
+    private var terminalExecutor: TmuxCommandExecutor?
+    private var terminalConnections: HostTerminalConnections?
+
+    func configureTerminalRuntime(_ runtime: TerminalStreamService, executor: TmuxCommandExecutor, connections: HostTerminalConnections) {
+        terminalRuntime = runtime
+        terminalExecutor = executor
+        terminalConnections = connections
+    }
 
     /// Task for ping/pong keep-alive
     private var pingTask: Task<Void, Never>?
@@ -179,6 +191,7 @@ final public class ConnectedViewer: Identifiable {
     /// pushes, which would otherwise race and leave `claudeSession` wiped on the
     /// viewer.
     private var pendingSend: Task<Void, Never>?
+    private var transportAdmission: Task<Task<Bool, Never>, Never>?
     private var pendingSendBytes = 0
     private var pendingSendEnqueuedAt: [UUID: ContinuousClock.Instant] = [:]
     private var connectionGeneration = ConnectionGeneration()
@@ -195,6 +208,7 @@ final public class ConnectedViewer: Identifiable {
     // MARK: - Callbacks
 
     /// Called when a command is received from viewer
+    var onTerminalLayoutChanged: (@MainActor @Sendable () async -> Void)?
     public var onCommand: (@MainActor @Sendable (CommandMessage) async -> CommandResponseMessage?)?
 
     /// Called when session state is requested by viewer
@@ -593,6 +607,7 @@ final public class ConnectedViewer: Identifiable {
         await sendEncrypted(.peerHello(hello))
         if connectionGeneration.isCurrent(generation), state.isConnected {
             localTransportHelloSent = true
+            await updateTerminalConnectionCapabilities()
             quickPhraseSync?.didSendHello()
         }
     }
@@ -652,6 +667,9 @@ final public class ConnectedViewer: Identifiable {
     // MARK: - Private Connection Methods
 
     private func performConnect() async {
+        if let connectionCleanup {
+            await connectionCleanup.value
+        }
         guard state != .connecting, !state.isConnected else {
             return
         }
@@ -707,12 +725,40 @@ final public class ConnectedViewer: Identifiable {
             return
         }
         guard connectionGeneration.isCurrent(credentialGeneration) else { return }
+        // Retired socket actors can finish cleanup after a reconnect. Their
+        // credits, decoder and failure callback must never belong to this socket.
+        peerTransport = RelayPeerTransport()
         let task = session.webSocketTask(with: request)
         webSocketTask = task
         task.resume()
 
-        receiveTask = Task { [weak self] in
-            await self?.receiveMessages(using: task)
+        if let terminalRuntime, let terminalExecutor {
+            let connection = HostTerminalConnection(
+                socket: task,
+                crypto: e2eeService,
+                transport: peerTransport,
+                viewerID: id,
+                streams: terminalRuntime,
+                executor: terminalExecutor,
+                pingInterval: pingIntervalSeconds,
+                pongTimeout: pongTimeoutSeconds,
+                deliver: { [weak self, weak task] message, epoch, deadline in
+                    guard let self, let task, self.webSocketTask === task else { return }
+                    self.awaitingPong = false
+                    self.terminalMessageEpoch = epoch
+                    await self.handleWebSocketMessage(message, admittedReadDeadline: deadline)
+                },
+                failed: { [weak self, weak task] in
+                    guard let self, let task else { return }
+                    await self.handleDisconnection(failedTask: task)
+                },
+                fitCommitted: { [weak self] in await self?.onTerminalLayoutChanged?() }
+            )
+            terminalConnection = connection
+            await terminalConnections?.register(connection, viewerID: id)
+            receiveTask = Task { await connection.receive() }
+        } else {
+            receiveTask = Task { [weak self] in await self?.receiveMessages(using: task) }
         }
 
         // Send registration message
@@ -746,6 +792,15 @@ final public class ConnectedViewer: Identifiable {
                 guard await self.send(registerMessage, generation: generation) else { return }
             }
         }
+    }
+
+    private func updateTerminalConnectionCapabilities() async {
+        await terminalConnection?.configure(
+            ready: isViewerConnected,
+            transport: relaySupportsTransport && peerSupportsTransport && localTransportHelloSent,
+            peer: peerConnection,
+            expectedEpoch: terminalMessageEpoch
+        )
     }
 
     private func receiveMessages(using task: URLSessionWebSocketTask) async {
@@ -786,14 +841,14 @@ final public class ConnectedViewer: Identifiable {
             if RelayTransportFrame.recognizes(data) {
                 let frame = try RelayTransportFrame(decoding: data)
                 if frame.isAcknowledgement {
-                    _ = try peerTransport.receive(data)
+                    _ = try await peerTransport.receive(data)
                 } else {
                     guard
                         messageInbox.enqueue(bytes: data.count, handle: { [weak self] in
                             guard let self else { return }
                             do {
                                 guard self.relaySupportsTransport else { throw RelayTransportError.invalidFrame }
-                                if let assembled = try self.peerTransport.receive(data) {
+                                if let assembled = try await self.peerTransport.receive(data) {
                                     await self.handleWebSocketMessage(assembled)
                                 }
                             } catch {
@@ -832,7 +887,7 @@ final public class ConnectedViewer: Identifiable {
         }
     }
 
-    private func handleWebSocketMessage(_ message: WebSocketMessage) async {
+    private func handleWebSocketMessage(_ message: WebSocketMessage, admittedReadDeadline: ContinuousClock.Instant? = nil) async {
         let generation = connectionGeneration.current
         // Decrypt encrypted messages first
         let decryptedMessage: WebSocketMessage
@@ -865,7 +920,7 @@ final public class ConnectedViewer: Identifiable {
                 // Starting earlier while state is `.connecting` makes pingLoop
                 // exit immediately and leaves half-open sockets undetected.
                 pingTask?.cancel()
-                if state.isConnected, let task = webSocketTask {
+                if state.isConnected, terminalConnection == nil, let task = webSocketTask {
                     pingTask = Task { [weak self] in
                         await self?.pingLoop(using: task)
                     }
@@ -897,7 +952,7 @@ final public class ConnectedViewer: Identifiable {
             }
 
         case let .command(command):
-            let readDeadline = command.readDeadline
+            let readDeadline = admittedReadDeadline ?? command.readDeadline
             let replyIsCurrent: @MainActor () -> Bool = { readDeadline.map { ContinuousClock.now < $0 } ?? true }
             let isPreviewFrame: Bool? = switch command.command {
             case let .browseBrowser(request): request.operation == .frame || request.operation == .extensions(.frame)
@@ -910,7 +965,12 @@ final public class ConnectedViewer: Identifiable {
             }
             if let isPreviewFrame, let onCommand {
                 // Frames are disposable; terminal output and ordered input are not.
-                if isPreviewFrame, !Self.canCaptureBrowserFrame(terminalSendQueueSnapshot) {
+                let queue = if let terminalConnection {
+                    await terminalConnection.queueSnapshot()
+                } else {
+                    terminalSendQueueSnapshot
+                }
+                if isPreviewFrame, !Self.canCaptureBrowserFrame(queue) {
                     await sendEncrypted(.commandResponse(.failure(for: command.id, error: "Preview paused while the connection catches up.")))
                     return
                 }
@@ -1056,6 +1116,7 @@ final public class ConnectedViewer: Identifiable {
                 }
                 // Push the current plugin presentations now that the viewer is
                 // ready to receive (the session-state push is still pull-based).
+                await updateTerminalConnectionCapabilities()
                 await onViewerConnected?()
             }
 
@@ -1076,7 +1137,7 @@ final public class ConnectedViewer: Identifiable {
             await onUnpaired?()
 
         case .requestSessionState:
-            peerTransport.forceFullState()
+            await peerTransport.forceFullState()
             logger.info("Viewer requested session state")
             _ = enqueueSessionState()
 
@@ -1280,34 +1341,65 @@ final public class ConnectedViewer: Identifiable {
         pendingSendEnqueuedAt[sendId] = queuedAt
         recordSendQueue()
 
+        if let terminalConnection {
+            let previousAdmission = transportAdmission
+            let admission = Task { @MainActor [weak self] () -> Task<Bool, Never> in
+                _ = await previousAdmission?.value
+                guard let self, self.connectionGeneration.isCurrent(generation), isValid() else { return Task { false } }
+                return await terminalConnection.enqueueEncrypted(message)
+            }
+            transportAdmission = admission
+            return Task { [weak self] in
+                let sent = await (await admission.value).value
+                onSent(sent)
+                guard let self, self.connectionGeneration.isCurrent(generation) else { return }
+                self.pendingSendEnqueuedAt.removeValue(forKey: sendId)
+                self.recordSendQueue()
+            }
+        }
+
         if
             relaySupportsTransport, peerSupportsTransport, localTransportHelloSent, message.shouldEncrypt,
             message.messageType != "peerHello", let socket = webSocketTask {
-            peerTransport.onFailure = { [weak self, weak socket] in
-                guard let self, let socket else { return }
-                await self.handleDisconnection(failedTask: socket)
+            let previousAdmission = transportAdmission
+            let transfer = Task { @MainActor [weak self] () -> Task<Bool, Never> in
+                _ = await previousAdmission?.value
+                guard let self, self.connectionGeneration.isCurrent(generation) else { return Task { false } }
+                let transport = peerTransport
+                await transport.setOnFailure { [weak self, weak socket] in
+                    guard let self, let socket else { return }
+                    await self.handleDisconnection(failedTask: socket)
+                }
+                guard self.connectionGeneration.isCurrent(generation), self.webSocketTask === socket else { return Task { false } }
+                let legacyTail = pendingSend
+                // Serial stream producers advance on socket writes, not one Relay
+                // round trip per batch. ACKs still hold the four forwarding credits.
+                let waitForForwarding = switch message {
+                case .terminalStream,
+                     .browserAudio:
+                    false
+                default:
+                    true
+                }
+                return await transport.enqueue(message, isValid: { @MainActor [weak self, weak socket] in
+                    guard let self, let socket, self.connectionGeneration.isCurrent(generation), self.webSocketTask === socket else { return false }
+                    return isValid()
+                }, waitForForwarding: waitForForwarding, encode: { [e2eeService] data in
+                    try await e2eeService.encrypt(data)
+                }, send: { @MainActor [weak self, weak socket] data in
+                    // Drain pre-negotiation messages before the first v2 fragment,
+                    // outside the encryption measurement.
+                    await legacyTail?.value
+                    guard let self, let socket, self.connectionGeneration.isCurrent(generation), self.webSocketTask === socket else { return false }
+                    do { try await socket.send(.data(data))
+                        return true
+                    } catch { return false }
+                })
             }
-            let legacyTail = pendingSend
-            // Audio must keep up with capture across Relay round trips. Written
-            // batches still occupy forwarding credits until their ACK arrives.
-            let waitForForwarding = if case .browserAudio = message {
-                false
-            } else {
-                true
-            }
-            let transfer = peerTransport.enqueue(message, isValid: isValid, waitForForwarding: waitForForwarding, encode: { [e2eeService] data in
-                try await e2eeService.encrypt(data)
-            }, send: { [weak self, weak socket] data in
-                // Drain pre-negotiation messages before the first v2 fragment,
-                // outside the encryption measurement.
-                await legacyTail?.value
-                guard let self, let socket, self.connectionGeneration.isCurrent(generation), self.webSocketTask === socket else { return false }
-                do { try await socket.send(.data(data))
-                    return true
-                } catch { return false }
-            })
+            transportAdmission = transfer
             return Task { [weak self] in
-                let sent = await transfer.value
+                let admitted = await transfer.value
+                let sent = await admitted.value
                 onSent(sent)
                 guard let self, self.connectionGeneration.isCurrent(generation) else { return }
                 self.pendingSendEnqueuedAt.removeValue(forKey: sendId)
@@ -1357,11 +1449,12 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func recordSendQueue() {
+        guard terminalConnection == nil else { return }
         TerminalTransportMetrics.shared.recordQueue(
             .webSocketSend,
             id: "host:\(id)",
             depth: pendingSendEnqueuedAt.count,
-            bytes: pendingSendBytes + peerTransport.pendingBytes
+            bytes: pendingSendBytes
         )
     }
 
@@ -1417,31 +1510,44 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func cleanupConnection() async {
+        if let connectionCleanup {
+            await connectionCleanup.value
+            return
+        }
+        let cleanup = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performConnectionCleanup()
+            self.connectionCleanup = nil
+        }
+        connectionCleanup = cleanup
+        await cleanup.value
+    }
+
+    private func performConnectionCleanup() async {
+        let viewerWasConnected = isViewerConnected
+        isViewerConnected = false
         messageInbox.reset()
         relaySupportsTransport = false
         awaitingPong = false
-
         invalidateConnectionWork()
-        let viewerWasConnected = isViewerConnected
-        isViewerConnected = false
-        // Offline APNs still uses this peer's authenticated capabilities.
         connectedViewerDeviceName = nil
-
         receiveTask?.cancel()
         receiveTask = nil
-
         pingTask?.cancel()
         pingTask = nil
-
         registrationRetryTask?.cancel()
         registrationRetryTask = nil
-
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
-
         urlSession?.invalidateAndCancel()
         urlSession = nil
 
+        if let terminalConnection {
+            await terminalConnection.close()
+            self.terminalConnection = nil
+            await terminalConnections?.remove(viewerID: id, connection: terminalConnection)
+        }
+        await peerTransport.reset()
         if viewerWasConnected {
             await onViewerUnavailable?()
         }
@@ -1452,19 +1558,20 @@ final public class ConnectedViewer: Identifiable {
         isViewerConnected = false
         connectedViewerDeviceName = nil
         invalidateConnectionWork()
+        await peerTransport.reset()
         if viewerWasConnected {
             await onViewerUnavailable?()
         }
     }
 
     private func invalidateConnectionWork() {
+        connectionGeneration.invalidate()
         peerConnection = nil
         statePush?.cancel()
         statePush = nil
         pendingStateSnapshot = nil
         statePushRequested = false
         localTransportHelloSent = false
-        peerTransport.reset()
         peerSupportsTransport = false
         fileRequests.cancelAll()
         let oldUploads = fileUploads
@@ -1472,7 +1579,6 @@ final public class ConnectedViewer: Identifiable {
         Task { await oldUploads.shutdown() }
         browserRequests.cancelAll()
         quickPhraseSync?.reset()
-        connectionGeneration.invalidate()
         pendingInputCommand?.cancel()
         pendingInputCommand = nil
         pendingSend?.cancel()

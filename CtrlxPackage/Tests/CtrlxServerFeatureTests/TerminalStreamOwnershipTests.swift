@@ -4,7 +4,7 @@
     import Testing
     @testable import CtrlxServerFeature
 
-    @MainActor
+    @TerminalIOActor
     final private class CapturingTerminalStreamSender: TerminalStreamSending {
         struct Delivery {
             let message: TerminalStreamMessage
@@ -44,7 +44,7 @@
         }
     }
 
-    @MainActor
+    @TerminalIOActor
     final private class SuspendingTerminalStreamSender: TerminalStreamSending {
         struct Delivery {
             let message: TerminalStreamMessage
@@ -170,7 +170,7 @@
     }
 
     @Suite("Terminal stream fixed-cadence batching")
-    @MainActor
+    @TerminalIOActor
     struct TerminalStreamBatchingTests {
         @Test("Service ignores an old lease after the viewer starts a replacement")
         func serviceIgnoresStaleLeaseStop() async {
@@ -430,7 +430,7 @@
             let initialContent = Data(repeating: 0x61, count: 70_000)
             let resetContent = Data("reset".utf8)
 
-            let initialTask = Task { @MainActor in
+            let initialTask = Task { @TerminalIOActor in
                 await service.sendSnapshot(
                     kind: .initial,
                     paneId: "%1",
@@ -443,7 +443,7 @@
             }
             await sender.waitUntilFirstDeliveryIsSuspended()
 
-            let resetTask = Task { @MainActor in
+            let resetTask = Task { @TerminalIOActor in
                 await service.sendSnapshot(
                     kind: .reset,
                     paneId: "%1",

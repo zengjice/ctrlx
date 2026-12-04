@@ -31,9 +31,9 @@ struct AgentWorkflowInputGateTests {
         var events: [String] = []
         let gate = AgentWorkflowInputGate()
         let prepared = gate.claim(paneID: "%1")
-        try await gate.human(paneID: "%1") { events.append("human") }
+        try await gate.human(paneID: "%1") { @MainActor in events.append("human") }
         await #expect(throws: (any Error).self) {
-            try await gate.workflow(prepared) { events.append("unexpected workflow") }
+            try await gate.workflow(prepared) { @MainActor in events.append("unexpected workflow") }
         }
         #expect(events == ["human"])
     }
@@ -45,14 +45,14 @@ struct AgentWorkflowInputGateTests {
         let gate = AgentWorkflowInputGate()
         let claim = gate.claim(paneID: "%1")
         let automatic = Task {
-            try await gate.workflow(claim) {
+            try await gate.workflow(claim) { @MainActor in
                 await barrier.wait()
                 try gate.validate(claim)
                 events.append("unexpected workflow")
             }
         }
         await barrier.waitUntilEntered()
-        let human = Task { try await gate.human(paneID: "%1") { events.append("human") } }
+        let human = Task { try await gate.human(paneID: "%1") { @MainActor in events.append("human") } }
         while (try? gate.validate(claim)) != nil {
             await Task.yield()
         }
@@ -69,14 +69,14 @@ struct AgentWorkflowInputGateTests {
         let gate = AgentWorkflowInputGate()
         let claim = gate.claim(paneID: "%1")
         let automatic = Task {
-            try await gate.workflow(claim) {
+            try await gate.workflow(claim) { @MainActor in
                 events.append("paste")
                 await barrier.wait()
                 events.append("submit")
             }
         }
         await barrier.waitUntilEntered()
-        let human = Task { try await gate.human(paneID: "%1") { events.append("human") } }
+        let human = Task { try await gate.human(paneID: "%1") { @MainActor in events.append("human") } }
         await Task.yield()
         #expect(events == ["paste"])
         barrier.release()
@@ -90,12 +90,12 @@ struct AgentWorkflowInputGateTests {
         let gate = AgentWorkflowInputGate()
         let barrier = Barrier()
         let claim = gate.claim(paneID: "%1")
-        let first = Task { try await gate.workflow(claim) { await barrier.wait() } }
+        let first = Task { try await gate.workflow(claim) { @MainActor in await barrier.wait() } }
         await barrier.waitUntilEntered()
-        try await gate.human(paneID: "%2", editsInput: false) { }
+        try await gate.human(paneID: "%2", editsInput: false) { @MainActor in }
         barrier.release()
         try await first.value
-        try await gate.human(paneID: "%1", editsInput: false) { }
+        try await gate.human(paneID: "%1", editsInput: false) { @MainActor in }
         try gate.validate(claim)
     }
 
@@ -103,16 +103,16 @@ struct AgentWorkflowInputGateTests {
     func cancelledQueuedWriteNeverExecutesOrBlocksLaterInput() async throws {
         let gate = AgentWorkflowInputGate()
         let barrier = Barrier()
-        let first = Task { try await gate.human(paneID: "%1") { await barrier.wait() } }
+        let first = Task { try await gate.human(paneID: "%1") { @MainActor in await barrier.wait() } }
         await barrier.waitUntilEntered()
         let claim = gate.claim(paneID: "%1")
-        let cancelled = Task { try await gate.workflow(claim) { Issue.record("Cancelled write executed") } }
+        let cancelled = Task { try await gate.workflow(claim) { @MainActor in Issue.record("Cancelled write executed") } }
         await Task.yield()
         cancelled.cancel()
         barrier.release()
         try await first.value
         await #expect(throws: CancellationError.self) { try await cancelled.value }
-        try await gate.human(paneID: "%1") { }
+        try await gate.human(paneID: "%1") { @MainActor in }
     }
 
     @Test(arguments: [

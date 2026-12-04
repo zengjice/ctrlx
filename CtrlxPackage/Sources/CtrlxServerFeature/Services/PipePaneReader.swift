@@ -25,8 +25,12 @@
         case terminate(PipePaneReaderTermination)
 
         static func classify(bytesRead: Int, errorCode: Int32) -> Self {
-            if bytesRead > 0 { return .data }
-            if bytesRead == 0 { return .terminate(.endOfFile) }
+            if bytesRead > 0 {
+                return .data
+            }
+            if bytesRead == 0 {
+                return .terminate(.endOfFile)
+            }
             if errorCode == EAGAIN || errorCode == EWOULDBLOCK || errorCode == EINTR {
                 return .retry
             }
@@ -36,9 +40,9 @@
 
     /// Receives events parsed by `PipePaneReader`.
     ///
-    /// All methods are called on the main actor. The reader coalesces pending
-    /// events into one MainActor delivery loop.
-    @MainActor
+    /// All methods are called on TerminalIOActor. The reader coalesces pending
+    /// events into one TerminalIOActor delivery loop.
+    @TerminalIOActor
     protocol PipePaneReaderDelegate: AnyObject, Sendable {
         func pipePaneReader(
             _ reader: PipePaneReader,
@@ -328,7 +332,8 @@
 
             // Most output has no OSC introducer. A buffered sequence disables
             // this fast path because this chunk may contain only its remainder.
-            guard notificationParser.hasBufferedSequence
+            guard
+                notificationParser.hasBufferedSequence
                 || data.contains(0x1B)
                 || data.contains(0x9D)
             else { return }
@@ -348,9 +353,15 @@
             else { return }
 
             var events = notifications.map(DelegateEvent.notification)
-            if let title { events.append(.title(title)) }
-            if let clipboard { events.append(.clipboard(clipboard)) }
-            if let progress { events.append(.progress(progress)) }
+            if let title {
+                events.append(.title(title))
+            }
+            if let clipboard {
+                events.append(.clipboard(clipboard))
+            }
+            if let progress {
+                events.append(.progress(progress))
+            }
             enqueueDelegateEvents(events)
         }
 
@@ -364,7 +375,7 @@
             guard !delegateDeliveryScheduled else { return }
 
             delegateDeliveryScheduled = true
-            Task { @MainActor [weak self] in
+            Task { @TerminalIOActor [weak self] in
                 while let delivery = await self?.takePendingDelegateDelivery() {
                     delivery.deliver()
                     await Task.yield()
@@ -407,7 +418,7 @@
             let delegate: WeakDelegate
             let events: [DelegateEvent]
 
-            @MainActor
+            @TerminalIOActor
             func deliver() {
                 for event in events {
                     switch event {
@@ -432,10 +443,11 @@
         private func drainIngressBuffer() async {
             var processedChunks = 0
             var processedBytes = 0
-            while !Task.isCancelled,
-                  processedChunks < Self.maximumDelegateEventsPerTurn,
-                  processedBytes < Self.maximumDelegateBytesPerTurn,
-                  let item = ingressBuffer.dequeue() {
+            while
+                !Task.isCancelled,
+                processedChunks < Self.maximumDelegateEventsPerTurn,
+                processedBytes < Self.maximumDelegateBytesPerTurn,
+                let item = ingressBuffer.dequeue() {
                 if item.requiresResyncBefore {
                     handleIngressOverflow()
                 }
@@ -463,8 +475,9 @@
             if pendingDelegateHeadIndex == pendingDelegateEvents.count {
                 pendingDelegateEvents.removeAll(keepingCapacity: true)
                 pendingDelegateHeadIndex = 0
-            } else if pendingDelegateHeadIndex >= 64,
-                      pendingDelegateHeadIndex * 2 >= pendingDelegateEvents.count {
+            } else if
+                pendingDelegateHeadIndex >= 64,
+                pendingDelegateHeadIndex * 2 >= pendingDelegateEvents.count {
                 pendingDelegateEvents.removeFirst(pendingDelegateHeadIndex)
                 pendingDelegateHeadIndex = 0
             }
@@ -488,14 +501,14 @@
         // MARK: - Test Helpers
 
         /// Exposes processIncomingData for testing. The data path itself is
-        /// synchronous, but delegate delivery is fire-and-forget on MainActor;
+        /// synchronous, but delegate delivery is fire-and-forget on TerminalIOActor;
         /// tests must call `testWaitForDelivery()` before asserting on the
         /// delegate so any dispatched Tasks have run.
         func testProcessIncomingData(_ data: Data) {
             processIncomingData(data)
         }
 
-        /// Drains any MainActor delivery work dispatched by prior
+        /// Drains any TerminalIOActor delivery work dispatched by prior
         /// `testProcessIncomingData` calls. Tests assert on
         /// delegate state only after this returns.
         func testWaitForDelivery() async {

@@ -1,10 +1,10 @@
 import CtrlxNetworking
 import Foundation
+import os.lock
 
 /// Serializes terminal mutations from local keys, Viewer input and workflow
 /// submissions. Human input remains available while workflows run.
-@MainActor
-final class AgentWorkflowInputGate {
+final class AgentWorkflowInputGate: Sendable {
     struct Claim: Sendable {
         let paneID: String
         let generation: UInt64
@@ -15,27 +15,28 @@ final class AgentWorkflowInputGate {
         let task: Task<Void, Never>
     }
 
-    private var generations: [String: UInt64] = [:]
-    private var tails: [String: Tail] = [:]
+    private struct State {
+        var generations: [String: UInt64] = [:]
+        var tails: [String: Tail] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     func claim(paneID: String) -> Claim {
-        .init(paneID: paneID, generation: generations[paneID, default: 0])
+        state.withLock { .init(paneID: paneID, generation: $0.generations[paneID, default: 0]) }
     }
 
     func human<Value: Sendable>(
         paneID: String,
         editsInput: Bool = true,
-        operation: @escaping @MainActor @Sendable () async throws -> Value
+        operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        if editsInput {
-            generations[paneID, default: 0] &+= 1
-        }
-        return try await enqueue(paneID: paneID, operation: operation)
+        return try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, operation: operation)
     }
 
     func workflow<Value: Sendable>(
         _ claim: Claim,
-        operation: @escaping @MainActor @Sendable () async throws -> Value
+        operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         try await enqueue(paneID: claim.paneID) {
             try self.validate(claim)
@@ -44,31 +45,46 @@ final class AgentWorkflowInputGate {
     }
 
     func validate(_ claim: Claim) throws {
-        guard generations[claim.paneID, default: 0] == claim.generation else {
+        guard state.withLock({ $0.generations[claim.paneID, default: 0] == claim.generation }) else {
             throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
         }
     }
 
     func perform(_ claim: Claim, write: () throws -> Void) throws {
-        try validate(claim)
-        try write()
+        // This nonescaping callback runs on its caller's executor while the
+        // lock keeps the generation check and actual write indivisible.
+        try state.withLockUnchecked { state in
+            guard state.generations[claim.paneID, default: 0] == claim.generation else {
+                throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
+            }
+            try write()
+        }
     }
 
     private func enqueue<Value: Sendable>(
         paneID: String,
-        operation: @escaping @MainActor @Sendable () async throws -> Value
+        invalidatesGeneration: Bool = false,
+        operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        let previous = tails[paneID]?.task
         let id = UUID()
-        let work = Task {
-            await previous?.value
-            try Task.checkCancellation()
-            return try await operation()
+        let work = state.withLock { state in
+            if invalidatesGeneration {
+                state.generations[paneID, default: 0] &+= 1
+            }
+            let previous = state.tails[paneID]?.task
+            let work = Task {
+                await previous?.value
+                try Task.checkCancellation()
+                return try await operation()
+            }
+            state.tails[paneID] = Tail(id: id, task: Task { _ = await work.result })
+            return work
         }
-        tails[paneID] = Tail(id: id, task: Task { _ = await work.result })
         defer {
-            if tails[paneID]?.id == id {
-                tails.removeValue(forKey: paneID)
+            state.withLock { state in
+                if state.tails[paneID]?.id == id {
+                    state.tails.removeValue(forKey: paneID)
+                }
             }
         }
         return try await withTaskCancellationHandler {

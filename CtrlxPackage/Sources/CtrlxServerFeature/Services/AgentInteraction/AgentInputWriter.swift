@@ -36,7 +36,7 @@ final class AgentInputWriter {
     ) async throws {
         var committed = false
         do {
-            try await gate.workflow(claim) {
+            try await gate.workflow(claim) { @MainActor in
                 let live = try await self.inspect(instance)
                 guard live.matchesBinding(instance), live.capabilityIssue == nil, live.readiness == .ready else {
                     throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")

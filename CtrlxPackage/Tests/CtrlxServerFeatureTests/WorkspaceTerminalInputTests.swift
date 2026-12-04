@@ -1014,13 +1014,13 @@ struct WorkspaceTerminalInputTests {
             let service = TerminalStreamService(streamSender: sender, paneStreamManager: panes)
             do {
                 try await service.startStreaming(paneId: "%0", target: "%0", viewerId: "viewer", leaseId: UUID(), expectedWorkspacePane: current)
-                #expect(service.isStreaming(paneId: "%0"))
+                #expect(await service.isStreaming(paneId: "%0"))
                 var stale = current
                 stale.serverID = "1:1"
                 await #expect(throws: (any Error).self) {
                     try await service.startStreaming(paneId: "%0", target: "%0", viewerId: "viewer", leaseId: UUID(), expectedWorkspacePane: stale)
                 }
-                #expect(service.isStreaming(paneId: "%0"))
+                #expect(await service.isStreaming(paneId: "%0"))
                 #expect(!sender.frames.contains { $0.updateType == .streamEnd })
             } catch {
                 await service.stopAllStreams()

@@ -8,7 +8,9 @@
         private var waiters: [CheckedContinuation<Void, Never>] = []
 
         func wait() async {
-            if isOpen { return }
+            if isOpen {
+                return
+            }
             await withCheckedContinuation { continuation in
                 waiters.append(continuation)
             }
@@ -28,6 +30,7 @@
     @Suite("Pane lifecycle race guards")
     struct PaneLifecycleRaceTests {
         @Test("concurrent requests share one pane reader start")
+        @TerminalIOActor
         func readerStartIsSingleFlight() async {
             let gate = PaneReaderStartGate()
             let latch = TestLatch()
@@ -40,7 +43,9 @@
                     return true
                 }
             }
-            while starts == 0 { await Task.yield() }
+            while starts == 0 {
+                await Task.yield()
+            }
 
             let second = Task {
                 await gate.run(paneId: "%8") {
@@ -59,6 +64,7 @@
         }
 
         @Test("failed pane reader start can be retried")
+        @TerminalIOActor
         func failedReaderStartIsRemoved() async {
             let gate = PaneReaderStartGate()
             var starts = 0
@@ -78,6 +84,7 @@
         }
 
         @Test("cancelling starts drains the flight table")
+        @TerminalIOActor
         func cancelAllAllowsCleanRetry() async {
             let gate = PaneReaderStartGate()
             var started = false
@@ -91,7 +98,9 @@
                     return false
                 }
             }
-            while !started { await Task.yield() }
+            while !started {
+                await Task.yield()
+            }
 
             await gate.cancelAll()
             #expect(!(await pending.value))

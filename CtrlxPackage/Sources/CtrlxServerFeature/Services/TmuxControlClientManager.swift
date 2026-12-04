@@ -3,6 +3,7 @@
     import CtrlxNetworking
     import Foundation
     import Logging
+    import os.lock
 
     /// Manages TmuxControlClient instances, one per tmux session.
     ///
@@ -12,8 +13,7 @@
     ///
     /// Commands and pane output share each session's control connection so
     /// snapshot boundaries and incremental terminal bytes have one ordering.
-    @Observable
-    @MainActor
+    @TerminalIOActor
     final public class TmuxControlClientManager {
         private let logger = Logger(label: "com.jicezeng.ctrlx.controlclientmanager")
 
@@ -24,7 +24,7 @@
         private var clients: [String: TmuxControlClient] = [:]
         private var clientServerIDs: [ObjectIdentifier: String] = [:]
 
-        /// MainActor reentrancy during actor setup must not create a second
+        /// TerminalIOActor reentrancy during actor setup must not create a second
         /// connection for the same session. The entire check/create operation
         /// has one in-flight task, registered before its first suspension.
         private struct ConnectionFlight {
@@ -35,45 +35,49 @@
         private var connectionFlights: [String: ConnectionFlight] = [:]
         private var isShuttingDown = false
 
-        @ObservationIgnored var workflowInputGate: AgentWorkflowInputGate?
+        private nonisolated let gateStorage = OSAllocatedUnfairLock<AgentWorkflowInputGate?>(initialState: nil)
+        nonisolated var workflowInputGate: AgentWorkflowInputGate? {
+            get { gateStorage.withLock { $0 } }
+            set { gateStorage.withLock { $0 = newValue } }
+        }
 
         /// Callback for dimension changes (forwarded to PaneStreamManager)
-        private var _onDimensionChange: (@MainActor (String, Int, Int, String) -> Void)?
+        private var _onDimensionChange: (@TerminalIOActor (String, Int, Int, String) -> Void)?
 
         /// Callback when panes may have changed (pane exited or session disconnected).
         /// Listeners should refresh their pane list and clean up stale sessions.
-        private var _onPanesChanged: (@MainActor () -> Void)?
+        private var _onPanesChanged: (@MainActor @Sendable () -> Void)?
 
         /// Decoded and sanitized live terminal bytes.
-        private var _onOutput: (@MainActor (String, Data, String, Bool) -> Void)?
-        private var onConnectionReady: (@MainActor (String, String) -> Void)?
+        private var _onOutput: (@TerminalIOActor (String, Data, String, Bool) -> Void)?
+        private var onConnectionReady: (@TerminalIOActor (String, String) -> Void)?
 
         /// Pane output remains disabled until at least one mirror subscribes.
         private var outputEnabledPaneIdsBySession: [String: Set<String>] = [:]
 
-        public init(tmuxPath: String = "/opt/homebrew/bin/tmux", socketPath: String? = nil) {
+        public nonisolated init(tmuxPath: String = "/opt/homebrew/bin/tmux", socketPath: String? = nil) {
             self.tmuxPath = tmuxPath
             self.socketPath = socketPath
         }
 
         /// Sets the callback for dimension changes.
         /// Called when any tracked pane's dimensions change.
-        public func setOnDimensionChange(_ handler: @escaping @MainActor (String, Int, Int, String) -> Void) {
+        public func setOnDimensionChange(_ handler: @escaping @TerminalIOActor (String, Int, Int, String) -> Void) {
             _onDimensionChange = handler
         }
 
         /// Sets the callback for when panes may have changed.
         /// Called when a pane exits or a session disconnects.
         /// Listeners should refresh their pane list and clean up stale sessions.
-        public func setOnPanesChanged(_ handler: @escaping @MainActor () -> Void) {
+        public func setOnPanesChanged(_ handler: @escaping @MainActor @Sendable () -> Void) {
             _onPanesChanged = handler
         }
 
-        public func setOnOutput(_ handler: @escaping @MainActor (String, Data, String, Bool) -> Void) {
+        public func setOnOutput(_ handler: @escaping @TerminalIOActor (String, Data, String, Bool) -> Void) {
             _onOutput = handler
         }
 
-        func setOnConnectionReady(_ handler: @escaping @MainActor (String, String) -> Void) {
+        func setOnConnectionReady(_ handler: @escaping @TerminalIOActor (String, String) -> Void) {
             onConnectionReady = handler
         }
 
@@ -119,17 +123,13 @@
 
             // Set up dimension change handler
             await client.setOnDimensionChange { [weak self, weak client] paneId, width, height in
-                Task { @MainActor [weak self, weak client] in
-                    guard
-                        let self, let client,
-                        let serverID = self.clientServerIDs[ObjectIdentifier(client)] else { return }
-                    self._onDimensionChange?(paneId, width, height, serverID)
-                }
+                guard let self, let client, let serverID = self.clientServerIDs[ObjectIdentifier(client)] else { return }
+                self._onDimensionChange?(paneId, width, height, serverID)
             }
 
             // Set up pane exit handler (pane closed but session still running)
             await client.setOnPaneExited { [weak self, weak client] paneId in
-                Task { @MainActor [weak self, weak client] in
+                Task { @TerminalIOActor [weak self, weak client] in
                     guard let self, let client, self.clientServerIDs[ObjectIdentifier(client)] != nil else { return }
                     self.handlePanesChanged(reason: "pane \(paneId) exited")
                 }
@@ -137,7 +137,7 @@
 
             // Set up layout change handler (pane added/removed/resized)
             await client.setOnLayoutChange { [weak self, weak client] in
-                Task { @MainActor [weak self, weak client] in
+                Task { @TerminalIOActor [weak self, weak client] in
                     guard let self, let client, self.clientServerIDs[ObjectIdentifier(client)] != nil else { return }
                     self.handlePanesChanged(reason: "layout changed")
                 }
@@ -146,7 +146,7 @@
             // Set up exit handler (entire session ended)
             await client.setOnExit { [weak self, weak client] reason in
                 guard let client else { return }
-                Task { @MainActor [weak self] in
+                Task { @TerminalIOActor [weak self] in
                     self?.handleClientExit(
                         client,
                         sessionName: sessionName,
@@ -226,7 +226,7 @@
             sessionName: String,
             timeout: TimeInterval = 5,
             expectedServerID: String? = nil,
-            onResponse: (@MainActor @Sendable (CommandResponse) -> Void)? = nil
+            onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)? = nil
         ) async throws -> CommandResponse {
             let client = try await getClient(for: sessionName)
             try checkServer(client, expected: expectedServerID)
@@ -241,7 +241,7 @@
             _ commands: [String],
             sessionName: String,
             expectedServerID: String? = nil,
-            onResponse: (@MainActor @Sendable (CommandResponse) -> Void)? = nil
+            onResponse: (@TerminalIOActor @Sendable (CommandResponse) -> Void)? = nil
         ) async throws -> [CommandResponse] {
             let client = try await getClient(for: sessionName)
             try checkServer(client, expected: expectedServerID)
@@ -339,7 +339,7 @@
             guard let workflowInputGate else {
                 return try await writeInputCommandsIfConnected(commands, sessionName: sessionName, onFirstCommandWritten: onFirstCommandWritten, checksWorkspaceIdentity: checksWorkspaceIdentity)
             }
-            return try await workflowInputGate.human(paneID: paneID, editsInput: editsInput) {
+            return try await workflowInputGate.human(paneID: paneID, editsInput: editsInput) { @TerminalIOActor in
                 try await self.writeInputCommandsIfConnected(commands, sessionName: sessionName, onFirstCommandWritten: onFirstCommandWritten, checksWorkspaceIdentity: checksWorkspaceIdentity)
             }
         }
@@ -430,7 +430,7 @@
 
             await client.setOnExit { [weak self, weak client] reason in
                 guard let client else { return }
-                Task { @MainActor [weak self] in
+                Task { @TerminalIOActor [weak self] in
                     self?.handleClientExit(
                         client,
                         sessionName: newName,
@@ -503,7 +503,9 @@
 
         private func handlePanesChanged(reason: String) {
             logger.info("Panes changed", metadata: ["reason": "\(reason)"])
-            _onPanesChanged?()
+            if let callback = _onPanesChanged {
+                Task { @MainActor in callback() }
+            }
         }
 
         private func handleClientExit(
@@ -521,7 +523,7 @@
             handlePanesChanged(reason: "session \(sessionName) disconnected")
 
             guard outputEnabledPaneIdsBySession[sessionName]?.isEmpty == false else { return }
-            Task { @MainActor [weak self] in
+            Task { @TerminalIOActor [weak self] in
                 do {
                     _ = try await self?.getClient(for: sessionName)
                 } catch {

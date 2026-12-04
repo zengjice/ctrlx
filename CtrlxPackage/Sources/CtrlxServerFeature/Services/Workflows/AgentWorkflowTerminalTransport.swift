@@ -77,7 +77,7 @@ final class AgentWorkflowTerminalTransport {
         var written = false
         var failure: (any Error)?
         do {
-            try await gate.workflow(claim) {
+            try await gate.workflow(claim) { @MainActor in
                 let live = try await self.inspect(instance)
                 guard live.matchesBinding(instance) else {
                     throw AgentWorkflowError("The Agent changed. No continuation was sent.")

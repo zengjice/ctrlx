@@ -137,7 +137,7 @@ struct AgentHookTrustNativeTests {
                 onToggle.setValue {
                     let generation = inputGate.claim(paneID: paneID).generation
                     humanTask.setValue(Task { @MainActor in
-                        try await inputGate.human(paneID: paneID) {
+                        try await inputGate.human(paneID: paneID) { @MainActor in
                             let screen = try await coordinator.tmuxService.captureAgentTerminal(paneID: paneID, identity: target.identity)
                             return AgentWorkflowComposerInspection.readiness(screen, composer: CodexPluginCore().hookTrustComposer) == .ready
                         }

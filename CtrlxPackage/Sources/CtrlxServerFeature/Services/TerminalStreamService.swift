@@ -51,24 +51,21 @@ enum TerminalStreamStopReason {
     }
 }
 
-@MainActor
-protocol TerminalStreamSending: AnyObject {
+protocol TerminalStreamSending: AnyObject, Sendable {
     func sendTerminalStream(
         _ streamMessage: TerminalStreamMessage,
         to viewerIds: Set<String>,
         leaseIDs: [String: UUID]
     ) async
 
-    func terminalSendQueueSnapshot(for viewerId: String) -> TerminalSendQueueSnapshot
+    func terminalSendQueueSnapshot(for viewerId: String) async -> TerminalSendQueueSnapshot
 }
 
 extension TerminalStreamSending {
-    func terminalSendQueueSnapshot(for viewerId: String) -> TerminalSendQueueSnapshot {
+    func terminalSendQueueSnapshot(for viewerId: String) async -> TerminalSendQueueSnapshot {
         .empty
     }
 }
-
-extension ConnectedViewerManager: TerminalStreamSending { }
 
 struct TerminalBootstrapTrace: Equatable, Sendable {
     static let warningThresholdMilliseconds = 1_000
@@ -113,8 +110,7 @@ struct TerminalBootstrapTrace: Equatable, Sendable {
 /// 1. Call `startStreaming(paneId:target:...)` when a viewer requests a stream
 /// 2. Data flows automatically from PaneStreamManager
 /// 3. Call `stopStreaming(paneId:)` when the stream should end
-@Observable
-@MainActor
+@TerminalIOActor
 final public class TerminalStreamService {
     enum SnapshotKind {
         case initial
@@ -142,7 +138,7 @@ final public class TerminalStreamService {
     private var dataConsumerTasks: [String: Task<Void, Never>] = [:]
 
     /// A snapshot is a multi-message transaction: metadata followed by one or
-    /// more data chunks. MainActor can run another task at every send `await`,
+    /// more data chunks. The runtime actor can run another task at every send `await`,
     /// so serialize complete snapshot transactions per pane rather than merely
     /// relying on the per-message WebSocket send chain.
     private var activeSnapshotTransactionPaneIds: Set<String> = []
@@ -170,9 +166,9 @@ final public class TerminalStreamService {
 
     // MARK: - Initialization
 
-    public init() { }
+    public nonisolated init() { }
 
-    init(
+    nonisolated init(
         streamSender: any TerminalStreamSending,
         activeStreams: [String: StreamContext] = [:],
         paneStreamManager: PaneStreamManager? = nil
@@ -193,7 +189,7 @@ final public class TerminalStreamService {
         connectionManager: ConnectedViewerManager,
         paneStreamManager: PaneStreamManager
     ) {
-        streamSender = connectionManager
+        streamSender = connectionManager.terminalConnections
         self.paneStreamManager = paneStreamManager
     }
 
@@ -295,7 +291,7 @@ final public class TerminalStreamService {
 
             var initialContent = current.content
             initialContent.append(await paneStreamManager.mouseModeSequences(for: paneId))
-            let queue = streamSender.terminalSendQueueSnapshot(for: viewerId)
+            let queue = await streamSender.terminalSendQueueSnapshot(for: viewerId)
             let initialSendStart = ContinuousClock.now
             let initialPayloadBytes = await sendSnapshot(
                 kind: .initial,
@@ -439,7 +435,7 @@ final public class TerminalStreamService {
         // consumer retains capture-time data in that viewer's bootstrap buffer.
         var initialContent = result.initialContent
         initialContent.append(await paneStreamManager.mouseModeSequences(for: paneId))
-        let queue = streamSender.terminalSendQueueSnapshot(for: viewerId)
+        let queue = await streamSender.terminalSendQueueSnapshot(for: viewerId)
         let initialSendStart = ContinuousClock.now
         let initialPayloadBytes = await sendSnapshot(
             kind: .initial,
@@ -1054,9 +1050,9 @@ final public class TerminalStreamService {
 
 // MARK: - Bounded Input Buffer
 
-/// MainActor-owned queue with a byte high-water mark. Control barriers survive
+/// TerminalIOActor-owned queue with a byte high-water mark. Control barriers survive
 /// overload; terminal data is replaced by one authoritative snapshot request.
-@MainActor
+@TerminalIOActor
 final class TerminalStreamInputBuffer {
     enum EnqueueResult: Equatable {
         case enqueued
@@ -1212,7 +1208,7 @@ final class TerminalStreamInputBuffer {
 // MARK: - Stream Context
 
 /// Context for an active terminal stream, handles data batching.
-@MainActor
+@TerminalIOActor
 final class StreamContext {
     struct PendingBatch: Equatable, Sendable {
         let data: Data

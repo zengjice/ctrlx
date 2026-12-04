@@ -4,18 +4,16 @@ import Foundation
 
 /// Socket-scoped, bounded sender. Four chunks at most may wait inside the Relay.
 /// Enqueue is synchronous so task scheduling cannot reorder a terminal stream.
-@MainActor
-final public class RelayPeerTransport {
-    @MainActor
+public actor RelayPeerTransport {
     final private class Job {
         let id = UUID()
         let message: WebSocketMessage
         let plaintext: Data
         let queuedAt = ContinuousClock.now
         let completion: AsyncStream<Bool>.Continuation
-        let encode: @MainActor (Data) async throws -> EncryptedPayload
-        let send: @MainActor (Data) async -> Bool
-        let isValid: @MainActor () -> Bool
+        let encode: @Sendable (Data) async throws -> EncryptedPayload
+        let send: @Sendable (Data) async -> Bool
+        let isValid: @Sendable () async -> Bool
         let waitForForwarding: Bool
         var body: Data?
         var preparing = false
@@ -26,9 +24,9 @@ final public class RelayPeerTransport {
             message: WebSocketMessage,
             plaintext: Data,
             completion: AsyncStream<Bool>.Continuation,
-            encode: @escaping @MainActor (Data) async throws -> EncryptedPayload,
-            send: @escaping @MainActor (Data) async -> Bool,
-            isValid: @escaping @MainActor () -> Bool,
+            encode: @escaping @Sendable (Data) async throws -> EncryptedPayload,
+            send: @escaping @Sendable (Data) async -> Bool,
+            isValid: @escaping @Sendable () async -> Bool,
             waitForForwarding: Bool
         ) {
             self.message = message
@@ -67,9 +65,25 @@ final public class RelayPeerTransport {
 
     private var incomingDecoder = Decoder()
     private var requestedStateRecovery = false
-    public var onFailure: (@MainActor () async -> Void)?
+    private var onFailure: (@Sendable () async -> Void)?
     public var pendingBytes: Int {
         jobs.reduce(0) { $0 + $1.plaintext.count }
+    }
+
+    private var queueIdentifier: String?
+    public func setQueueIdentifier(_ identifier: String) {
+        queueIdentifier = identifier
+        recordQueue()
+    }
+
+    public var queueInfo: (depth: Int, oldestWaitMilliseconds: Int, bytes: Int) {
+        let age = jobs.first.map { $0.queuedAt.duration(to: .now).components } ?? (seconds: 0, attoseconds: 0)
+        return (jobs.count, max(0, Int(age.seconds * 1_000 + age.attoseconds / 1_000_000_000_000_000)), pendingBytes)
+    }
+
+    private func recordQueue() {
+        guard let queueIdentifier else { return }
+        TerminalTransportMetrics.shared.recordQueue(.webSocketSend, id: queueIdentifier, depth: jobs.count, bytes: pendingBytes)
     }
 
     public var inFlightChunks: Int {
@@ -78,12 +92,16 @@ final public class RelayPeerTransport {
 
     public init() { }
 
+    public func setOnFailure(_ handler: (@Sendable () async -> Void)?) {
+        onFailure = handler
+    }
+
     public func enqueue(
         _ message: WebSocketMessage,
-        isValid: @escaping @MainActor () -> Bool = { true },
+        isValid: @escaping @Sendable () async -> Bool = { true },
         waitForForwarding: Bool = true,
-        encode: @escaping @MainActor (Data) async throws -> EncryptedPayload,
-        send: @escaping @MainActor (Data) async -> Bool
+        encode: @escaping @Sendable (Data) async throws -> EncryptedPayload,
+        send: @escaping @Sendable (Data) async -> Bool
     ) -> Task<Bool, Never> {
         let plaintext: Data
         let started = ContinuousClock.now
@@ -114,6 +132,7 @@ final public class RelayPeerTransport {
         let (stream, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let job = Job(message: message, plaintext: plaintext, completion: continuation, encode: encode, send: send, isValid: isValid, waitForForwarding: waitForForwarding)
         jobs.append(job)
+        recordQueue()
         kick()
         let jobID = job.id
         return Task { [weak self] in
@@ -123,7 +142,7 @@ final public class RelayPeerTransport {
                 }
                 return false
             } onCancel: {
-                Task { @MainActor [weak self] in self?.cancelUnstarted(jobID) }
+                Task { [weak self] in await self?.cancelUnstarted(jobID) }
             }
         }
     }
@@ -149,7 +168,7 @@ final public class RelayPeerTransport {
         return .encrypted(.init(payload: payload))
     }
 
-    public static func encryptLegacy(_ message: WebSocketMessage, using service: E2EEService) async throws -> WebSocketMessage {
+    public nonisolated static func encryptLegacy(_ message: WebSocketMessage, using service: E2EEService) async throws -> WebSocketMessage {
         guard message.shouldEncrypt else { return message }
         let encodingStart = ContinuousClock.now
         let plaintext = try RelayPayloadLimits.encodeFrame(message)
@@ -206,6 +225,7 @@ final public class RelayPeerTransport {
         outgoingState.reset()
         incomingDecoder = Decoder()
         requestedStateRecovery = false
+        recordQueue()
     }
 
     private func cancelUnstarted(_ id: UUID) {
@@ -216,6 +236,7 @@ final public class RelayPeerTransport {
 
     private func finish(_ job: Job, sent: Bool) {
         jobs.removeAll { $0 === job }
+        recordQueue()
         job.completion.yield(sent)
         job.completion.finish()
     }
@@ -223,12 +244,13 @@ final public class RelayPeerTransport {
     private func kick() {
         guard worker == nil else { return }
         let epoch = generation
-        worker = Task { [weak self] in
-            guard let self else { return }
-            await pump(epoch: epoch)
-            if generation == epoch {
-                worker = nil
-            }
+        worker = Task { [weak self] in await self?.runPump(epoch: epoch) }
+    }
+
+    private func runPump(epoch: UUID) async {
+        await pump(epoch: epoch)
+        if generation == epoch {
+            worker = nil
         }
     }
 
@@ -268,7 +290,13 @@ final public class RelayPeerTransport {
             generation == epoch, !Task.isCancelled, flights.count < RelayTransportFrame.maximumInFlightChunks,
             let job = nextJob() {
             do {
-                if job.offset == 0, !job.isValid() {
+                let valid = if job.offset > 0 {
+                    true
+                } else {
+                    await job.isValid()
+                }
+                guard generation == epoch, !Task.isCancelled else { return }
+                if !valid {
                     finish(job, sent: false)
                     continue
                 }
@@ -288,7 +316,9 @@ final public class RelayPeerTransport {
                     TerminalTransportMetrics.shared.recordDuration(.encryption, since: started)
                     RelayTrafficMetrics.shared.recordWait(.encryption, since: started)
                     guard generation == epoch, !Task.isCancelled else { return }
-                    guard !job.cancelled, job.isValid() else {
+                    let valid = await job.isValid()
+                    guard generation == epoch, !Task.isCancelled else { return }
+                    guard !job.cancelled, valid else {
                         // A state base cannot advance without delivering its snapshot.
                         if case .sessionState = job.message {
                             outgoingState.reset()

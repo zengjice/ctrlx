@@ -246,7 +246,7 @@ final public class ViewerRelayClient {
     private var commandSendTasks: [UUID: Task<Void, Never>] = [:]
     private let readCache = RelayReadCache()
     private let sharedReads = RelayReadCoalescer()
-    private let peerTransport = RelayPeerTransport()
+    private var peerTransport = RelayPeerTransport()
     private let messageInbox = RelayMessageInbox()
     private var relaySupportsTransport = false
     private var peerSupportsTransport = false
@@ -1355,14 +1355,14 @@ final public class ViewerRelayClient {
             if RelayTransportFrame.recognizes(data) {
                 let frame = try RelayTransportFrame(decoding: data)
                 if frame.isAcknowledgement {
-                    _ = try peerTransport.receive(data)
+                    _ = try await peerTransport.receive(data)
                 } else {
                     guard
                         messageInbox.enqueue(bytes: data.count, handle: { [weak self] in
                             guard let self else { return }
                             do {
                                 guard self.relaySupportsTransport else { throw RelayTransportError.invalidFrame }
-                                if let assembled = try self.peerTransport.receive(data) {
+                                if let assembled = try await self.peerTransport.receive(data) {
                                     await self.handleWebSocketMessage(assembled, using: task, generation: generation)
                                 }
                             } catch {
@@ -1412,7 +1412,7 @@ final public class ViewerRelayClient {
             do {
                 decryptedMessage = try await peerTransport.decrypt(message, using: e2eeService)
             } catch RelayTransportError.missingBase {
-                if peerTransport.requestStateRecovery() {
+                if await peerTransport.requestStateRecovery() {
                     await requestSessionState()
                 }
                 return
@@ -1903,11 +1903,11 @@ final public class ViewerRelayClient {
             } else {
                 waitForForwarding = true
             }
-            peerTransport.onFailure = { [weak self, weak task] in
+            await peerTransport.setOnFailure { [weak self, weak task] in
                 guard let self, let task else { return }
                 await self.handleDisconnection(failedTask: task, generation: generation)
             }
-            let transfer = peerTransport.enqueue(message, isValid: { [weak self, weak task] in
+            let transfer = await peerTransport.enqueue(message, isValid: { @MainActor [weak self, weak task] in
                 guard
                     let self, let task, self.connectionGeneration.isCurrent(generation), self.webSocketTask === task,
                     self.matchesHostConnection(expectedHostConnectionEpoch) else { return false }
@@ -1924,7 +1924,7 @@ final public class ViewerRelayClient {
                 return true
             }, waitForForwarding: waitForForwarding, encode: { data in
                 try await e2eeService.encrypt(data)
-            }, send: { [weak self, weak task] data in
+            }, send: { @MainActor [weak self, weak task] data in
                 guard
                     let self, let task, self.connectionGeneration.isCurrent(generation), self.webSocketTask === task,
                     self.matchesHostConnection(expectedHostConnectionEpoch) else { return false }
@@ -2146,7 +2146,9 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = false
             sharedReads.reset()
             readCache.reset()
-            peerTransport.reset()
+            let retiredTransport = peerTransport
+            peerTransport = RelayPeerTransport()
+            Task { await retiredTransport.reset() }
             peerConnection = nil
             hostConnectionEpoch = UUID()
         }

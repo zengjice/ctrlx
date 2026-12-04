@@ -175,6 +175,16 @@ version-2 scheduler; command RTT and forwarding ACK remain separate measures.
 Only fixed categories, counts, bytes and durations are logged, never payloads or
 device/session identifiers.
 
+Host Debug Mode also enables `host-performance` scheduling aggregates and
+`terminal-request` stage logs. The latter correlate a command UUID with `queue`,
+`execution`, `replyForwarded`, and (Fit only) `uiProjection` elapsed milliseconds.
+They contain no terminal text. `replyForwarded` includes the configured forwarding
+completion policy; it is not proof that the Viewer has drawn the result.
+`uiProjection` measures the delayed Host refresh after the Fit reply. Compare
+`outputRuntimeWait`/`responseRuntimeWait` against `localDisplayMainActorWait` and
+`localDisplayCallback` to distinguish terminal runtime pressure from Host drawing.
+See [Host scheduling diagnostics](streaming-architecture.md#host-scheduling-diagnostics).
+
 Compare idle, terminal bursts, static/dynamic previews, audio and file transfers,
 then repeat with multiple Viewers and both directions active. Cross-check Relay
 bytes against account usage and NIC egress; proxy/TLS/TCP/heartbeat/APNs traffic

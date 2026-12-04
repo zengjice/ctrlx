@@ -12,7 +12,7 @@ graph TB
         PPR[PipePaneReader<br/>one per pane]
         PSM[PaneStreamManager<br/>delegate + multiplexer]
         TSS[TerminalStreamService]
-        DCM[ConnectedViewerManager]
+        DCM[HostTerminalConnections]
         MV[Mac Mirror View<br/>SwiftTerm]
     end
 
@@ -71,10 +71,15 @@ ACK means a socket write completed, not that the peer decrypted, rendered or
 executed the operation. Pings remain liveness probes, not forwarding progress.
 RPC deadlines and socket liveness remain separate: a deliberately low account rate
 can legitimately delay ACKs, so there is no fixed per-fragment disconnect timer.
-Fire-and-forget terminal keys and browser audio return after the socket write,
-without waiting for one Relay round trip per batch. Fully written messages can
-pipeline in socket order while their ACKs still occupy the four forwarding credits.
-Terminal output and file replies continue waiting for forwarding feedback.
+Fire-and-forget terminal keys, terminal output (including bootstrap/reset chunks)
+and browser audio return after the socket write, without waiting for one Relay
+round trip per batch. Fully written messages can pipeline in socket order while
+their ACKs still occupy the four forwarding credits. Snapshot metadata, content
+chunks and following live bytes retain their order; a bootstrap-ready response
+is enqueued only after those bytes have been written. File and command replies
+continue waiting for forwarding feedback. This avoids serial ACK waits delaying
+later subscription/resize commands in the Host inbox; it does not cancel a
+bootstrap already in progress or change RPC deadlines.
 
 The sender admits at most 256 jobs / 4 MiB plaintext, reserving 32 jobs / 1 MiB
 for interactive, terminal and audio traffic. Scheduling preserves each terminal,
@@ -214,7 +219,7 @@ in the system temporary directory for normal temporary-file cleanup.
 
 Already-queued control reads are combined into batches of at most 64 chunks /
 64 KiB, without a timer or waiting for more data. A single oversized read is
-consumed intact. The parser delivers consecutive live output in one MainActor
+consumed intact. The parser delivers consecutive live output in one `TerminalIOActor`
 hop, up to 64 notifications / 64 KiB (one oversized framed notification remains
 intact). Per-pane bytes and cross-pane notification order are preserved.
 Command/snapshot responses, control events and alternate-screen exits flush
@@ -239,21 +244,22 @@ session names are recorded.
   incomplete protocol bytes in the parser. Collection starts when Debug Mode is
   enabled; already-queued chunks are not counted retroactively.
 - `controlIngressWait`: time from enqueue to the single consumer taking a chunk.
-- `outputMainActorWait` and `responseMainActorWait`: time from the parser requesting
-  its main-actor callback to entry into that callback, separated for live bytes
-  and command/snapshot boundaries. Live-output counts represent batches, not
-  individual notifications.
+- `outputRuntimeWait` and `responseRuntimeWait`: scheduling wait before the ordered
+  `TerminalIOActor` callback, separated for live bytes and command/snapshot boundaries.
+  Live-output counts represent batches, not individual notifications.
+- `localDisplayMainActorWait` and `localDisplayCallback`: wait and execution time
+  of local AppKit display delivery. These no longer delay the shared terminal source.
 - `outputCallback`: synchronous output batch execution time, including local
   subscriber dispatch, separately from actor scheduling wait.
 - `windowGrouping` and `sessionGrouping`: cache-miss grouping calls, total and maximum grouping
   durations. Session timing excludes its preceding window grouping to avoid
   counting the same work twice. All timing fields use `count/total us/max us`.
 
-These measurements preserve the existing ordered delivery and snapshot barriers.
-Batch delivery does not move forwarding off MainActor, bound the total upstream
-backlog, or change the downstream 16ms batching and 512KiB resync threshold. High actor
-wait with low grouping totals calls for investigating other main-thread work;
-high grouping totals identify repeated view computation worth reducing.
+These measurements preserve the ordered delivery and snapshot barriers. Upstream
+control ingress retains its existing capacity; remote 16ms batching and its
+512KiB resync threshold remain. High local-display wait with low runtime wait
+identifies UI pressure without attributing it to Relay pacing. High grouping
+totals identify repeated view computation worth reducing.
 
 The same Debug Mode switch also enables system-log `relay-traffic` reports;
 see [transport observations](monitoring.md#transport-observations) for category
@@ -261,7 +267,7 @@ bytes, send-queue waits, pending sends and command round trips.
 
 ### 2. Local Stream Management (Mac)
 
-**PaneStreamManager** owns one scan-only `PipePaneReader` per known pane and multiplexes control-mode terminal output to subscribers. It conforms to `PipePaneReaderDelegate` only for OSC side effects.
+**PaneStreamManager** owns one scan-only `PipePaneReader` per known pane and multiplexes control-mode terminal output to subscribers. It and `TmuxControlClientManager` and `TerminalStreamService` run on `TerminalIOActor`; their ordered I/O callbacks never wait for AppKit. It conforms to `PipePaneReaderDelegate` only for OSC side effects. UI metadata callbacks are asynchronous MainActor projections.
 
 ```mermaid
 stateDiagram-v2
@@ -319,7 +325,20 @@ Subscribers share a single reader. PaneStreamManager uses `TmuxControlClientMana
 
 ### 3. Mac Mirror View
 
-The local Mac mirror receives data through a PaneStreamManager subscription:
+The local Mac mirror receives data through `subscribeLocal` and a per-subscription
+`LocalPaneStreamDelivery`. It applies initial content before activating delivery.
+One worker delivers bytes/geometry/reset events to MainActor, bounded to 128 queued
+events and 512KiB of queued bytes (plus the single event being delivered). If local
+drawing falls behind, only that subscription pauses and obtains an authoritative
+snapshot on the same control connection. Other local/remote subscribers keep
+receiving. A global geometry reset supersedes a pending local recovery.
+The worker retains delivery through a recovery-failure callback even after its
+subscription is removed, then releases it. Explicit stop cancels pending delivery.
+The UI bridge checks its subscription lifetime before applying callbacks. Delayed
+UI/discovery geometry is verified on the ordered control connection; it cannot
+write an old grid back into the runtime or the connected local terminal.
+
+The subscription remains the same ordered terminal stream:
 
 ```mermaid
 flowchart LR
@@ -333,13 +352,43 @@ flowchart LR
 ### 4. Remote Streaming (Mac → Server)
 
 **TerminalStreamService** bridges local streams to the viewers that subscribed
-to each pane via **ConnectedViewerManager**:
+to each pane via **HostTerminalConnections**. `ConnectedViewerManager` remains the
+observable connection/lifecycle UI projection. For configured production Host
+connections, `HostTerminalConnection` owns socket receive, ping/pong, E2EE,
+forwarding ACKs and ordered terminal-command dispatch off MainActor.
+`RelayPeerTransport` is a socket-scoped actor; admission chains preserve sender
+order before crossing its actor boundary. Terminal/audio producers advance on
+socket writes while ACKs retain the four in-flight credits.
+
+Established terminal start/stop, raw/key/paste input, Questions expansion, cancel
+and explicit Fit share the ordered terminal inbox rather than the UI command
+dispatcher. Questions expansion retains its MainActor state checks, but waits
+for preceding input to finish and completes before later input starts.
+Other commands use a bounded UI inbox
+(1,024 queued events / 4MiB including the current payload); the ordered terminal
+inbox is bounded separately (256 queued requests / 4MiB including the current payload). Overflow closes the connection rather
+than silently dropping input. Epoch validation rejects queued work from a replaced
+peer; disconnect, limits and transport failure stop its subscriptions before UI
+callbacks. Existing input gates and workspace/server identity guards still apply.
+
+Fit reads all resulting split dimensions in its guarded tmux command queue and
+installs the runtime geometry/resync boundary before replying. UI pane refresh
+and session-state broadcast run afterward without delaying the reply. This does
+not promise display completion or blindly retry a timed-out mutation.
+
+Connection establishment, version handshake, reconnect initiation, session discovery
+and non-terminal operations still require MainActor. The isolation covers an
+established terminal path during Host UI stalls, not an unresponsive OS or stalled
+Viewer renderer. There is no wire-format change or Relay deployment requirement.
+The unconfigured connection adapter remains for existing standalone callers/tests.
+
+The original stream sequence remains:
 
 ```mermaid
 sequenceDiagram
     participant PSM as PaneStreamManager
     participant TSS as TerminalStreamService
-    participant CVM as ConnectedViewerManager
+    participant CVM as HostTerminalConnections
     participant V1 as Subscribed Viewer A
     participant V2 as Unsubscribed Viewer B
 
@@ -359,12 +408,13 @@ sequenceDiagram
 - Maximum batch size: 8KB
 - Prevents network saturation without starving a continuously updating TUI
 
-**Outbound Ordering:** `ConnectedViewerManager` synchronously admits each terminal
-message to every eligible viewer's existing encrypted FIFO before suspending.
-Fan-out child tasks only await the admitted sends; they must not enqueue bytes,
-because their scheduling order can differ from the stream's call order. Encryption
-and WebSocket I/O remain asynchronous and independent per viewer. Connection
-generation checks still discard work from a disconnected/replaced connection.
+**Outbound Ordering:** `HostTerminalConnections` installs a per-Viewer admission
+tail for every recipient before suspending. Child tasks enqueue after that Viewer's
+previous admission, then await the admitted send; scheduling cannot reorder a
+second recipient while the first actor is being entered. Encryption and socket
+I/O remain asynchronous and independent per Viewer. Epoch checks discard work
+from a disconnected/replaced peer. The standalone MainActor adapter retains the
+same order through its own admission chain.
 
 **Multi-Viewer Ownership:**
 - `TerminalStreamService` tracks an idempotent set of Viewer IDs per pane
@@ -389,7 +439,7 @@ enum StreamUpdateType {
 **Key Files:**
 - `CtrlxServerFeature/Services/TerminalStreamService.swift`
 - `CtrlxServerFeature/Services/ConnectedViewerManager.swift`
-- `CtrlxServerFeature/Services/DeviceConnection.swift`
+- `CtrlxServerFeature/Services/HostTerminalConnection.swift`
 
 ### 5. External Relay Server
 
@@ -436,8 +486,8 @@ graph TB
 
 **Message Routing:**
 
-1. Mac's `ConnectedViewerManager` sends encrypted terminal data per subscribed Viewer
-2. Each `DeviceConnection` sends via its own WebSocket (unique pairId)
+1. Mac's `HostTerminalConnections` admits encrypted terminal data per subscribed Viewer
+2. Each `HostTerminalConnection` sends via its own WebSocket (unique pairId)
 3. Synchronous WebSocket handlers append text and binary to one bounded `RelayInboundQueue` per connection
 4. After pair/entitlement validation, one worker awaits each full `RelayService` forward in FIFO order
 5. `ConnectionHub` rechecks source ownership and forwards original ciphertext to the paired Mac/iOS Viewer
@@ -557,7 +607,7 @@ sequenceDiagram
     participant PSM as PaneStreamManager
     participant MV as Mac Mirror
     participant TSS as TerminalStreamService
-    participant DCM as ConnectedViewerManager
+    participant DCM as HostTerminalConnection
     participant SRV as Relay Server
     participant RC as RelayClient
     participant SC as StreamCoordinator
@@ -644,7 +694,7 @@ sequenceDiagram
 | **Data batching (8KB/16ms)** | Bounds latency without saturating the relay |
 | **Subscription model** | Multiple consumers (UI + remote) share one stream efficiently |
 | **Multi-device ref counting** | Multiple iOS devices watch the same pane without interfering; iOS ignores duplicate `initialState` when already streaming |
-| **Per-device E2EE** | Each DeviceConnection has its own E2EE session; server cannot decrypt |
+| **Per-device E2EE** | Each HostTerminalConnection has its own E2EE session; server cannot decrypt |
 | **Session ID validation** | Prevents stale callbacks from old sessions affecting new ones |
 | **Fail-closed E2EE** | Refuses to send sensitive data if encryption session not established |
 | **Ping/pong liveness watchdog** | Verifies keep-alive pongs so a half-open socket after a network switch is detected and reconnected within one ping cycle instead of staying `.connected` forever (§8) |
@@ -655,12 +705,14 @@ sequenceDiagram
 | Type | Location | Purpose |
 |------|----------|---------|
 | `PipePaneReader` | ServerFeature | Persistent per-pane FIFO scanner for OSC side effects only |
-| `PipePaneReaderDelegate` | ServerFeature | `@MainActor` protocol for receiving OSC side effects from a reader |
+| `PipePaneReaderDelegate` | ServerFeature | `@TerminalIOActor` protocol for receiving OSC side effects from a reader |
 | `TmuxControlClient` | ServerFeature | Ordered control connection for commands, snapshots, live output, and events |
 | `PaneStreamManager` | ServerFeature | Owns one reader per pane, conforms to `PipePaneReaderDelegate`, multiplexes events to subscribers |
 | `TerminalStreamService` | ServerFeature | Batches and sends to remote, ref-counted per device |
-| `ConnectedViewerManager` | ServerFeature | Multi-Viewer WebSocket coordinator |
-| `DeviceConnection` | ServerFeature | Single iOS device WebSocket + E2EE |
+| `ConnectedViewerManager` | ServerFeature | Observable multi-Viewer lifecycle/UI coordinator |
+| `HostTerminalConnection` | ServerFeature | Background socket/ACK, bounded terminal/UI inboxes and terminal dispatch |
+| `LocalPaneStreamDelivery` | ServerFeature | Bounded per-subscriber AppKit projection and local-only recovery |
+| `ConnectedViewer` | ServerFeature | Single Viewer handshake, observable state and UI command adapter |
 | `ConnectionHub` | ExternalServer | Server-side routing |
 | `RelayService` | ExternalServer | Message handling |
 | `RelayClient` | Feature (iOS) | iOS WebSocket client |

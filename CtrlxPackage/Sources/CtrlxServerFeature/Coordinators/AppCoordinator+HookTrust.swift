@@ -23,7 +23,7 @@ extension AppCoordinator {
             throw AgentHookTrustError("No supported Agent is ready in this pane.")
         }
         let identity = request.workspacePane
-        return try await gate.human(paneID: paneID) { [self] in
+        return try await gate.human(paneID: paneID) { @MainActor [self] in
             let claim = gate.claim(paneID: paneID)
             let terminal = AgentHookTrustTerminal(read: { [self] in
                 try await MainActor.run {

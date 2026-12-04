@@ -1338,7 +1338,7 @@ struct AgentWorkflowNativeEventsTests {
                 }
             case "human":
                 let before = gate.claim(paneID: f.instance.paneID)
-                human = Task { try await gate.human(paneID: f.instance.paneID) { } }
+                human = Task { try await gate.human(paneID: f.instance.paneID) { @MainActor in } }
                 while (try? gate.validate(before)) != nil {
                     await Task.yield()
                 }

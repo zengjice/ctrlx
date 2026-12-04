@@ -34,3 +34,13 @@
 - 新增 `BrowserAudioTransportTests`：实际 `BrowserAudioStream` → `ConnectedViewer` → 本机 WebSocket，使用真实 E2EE，独立每 40 ms 产出一批、共 75 批，Relay ACK 延迟固定为 100 ms。修复前仅收到 38 批、丢失 37 批；修复后 75 批全部按序收到、丢失为零，在途不超过四个。另一个参数化子例覆盖旧协议回退。
 - `.build-local/relay-audio-repair-before.log` 记录失败对照；`.build-local/relay-audio-repair-tests.log` 的 17 项定向测试定义通过（含参数化子例），覆盖上述持续音频场景、捕获积压/停止、共享发送器 ACK 上限与取消、Host 连接恢复，以及实际 Host/Viewer 混合负载。该测试入口重新编译了修改后的 Mac Host 产品。
 - 两个修复涉及的 Swift 文件通过 SwiftFormat；两项边界检查及差异检查通过。该轮源码 SHA-256 记录在 `.build-local/relay-audio-repair-source-hashes.json`。未重新构建 App 工作区；没有修改 iOS 或 CEF 实现，Mac/iOS Viewer 均使用修复后的 Host 音频路径。未进行真实公网音频播放验收。
+
+### 后续修复：终端快照逐条等待 ACK
+
+- [x] Host 的 `terminalStream` 复用音频的 `waitForForwarding: false`。串行生产者在 socket 写入后继续发送，已写消息仍持有 ACK 流控额度，最多四块在途。快照元数据、内容、后续实时字节和就绪响应保序；文件/命令响应、队列上限、旧协议、RPC 超时和账号限速保持原行为。Mac/iOS Viewer 均受益，不涉及 Relay 或客户端协议升级。
+- [x] 新增 `TerminalStreamPipelineTests`，复用音频测试的真实 E2EE WebSocket 对端。实际 `TerminalStreamService.sendSnapshot` 经 `ConnectedViewer` 发送五份各 327,690 B 的合成历史及后续实时字节；入站依次排入 start/stop 和最后一次 resize，不操作用户 tmux 会话。先暂扣全部 ACK，要求恰好四条写出、第五条被背压阻止，再以 100 ms 延迟释放 ACK。验证全部内容、pane/lease、就绪响应及 resize 响应顺序，并覆盖旧协议回退。
+- [x] `.build-local/relay-terminal-repair-before.log`：修改 Host 策略前，新协议未通过四块在途断言，旧协议对照无失败；`.build-local/relay-terminal-repair-tests.log`：修复后 65 个定向测试定义通过（含参数化子例），覆盖新回归、终端批处理/快照/租约/多 Viewer 保序、Fit 请求、共享发送器取消和流控、连接恢复、音频，以及实际 Host/Viewer 与 Relay 的组合测试。
+- [x] 测试入口重新编译了修改后的 Mac Host 产品；四个涉及的 Swift 文件通过 SwiftFormat，品牌/技术边界及差异检查通过。源码校验记录在 `.build-local/relay-terminal-repair-source-hashes.json`。
+- 未重建 App 工作区或安装客户端，未部署 Relay。此前的真实公网卡顿及偶发 resize 错误仍需新版运行验收；本次修复不保证消除主线程排队或其他网络延迟，也不取消已开始的历史快照。
+
+主线程排队由后续的 [Host terminal runtime isolation](../../v3.1.14/terminal-runtime/IMPLEMENTATION_PLAN.md) 独立落地；上面的 ACK 修复与验收记录保留其原始范围。

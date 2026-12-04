@@ -69,7 +69,7 @@ struct AgentWorkflowModelControlsTests {
                     authorization.revoke()
                 }
                 if mode == "human", shouldInterrupt {
-                    human.setValue(Task { try await gate.human(paneID: "%1") { } })
+                    human.setValue(Task { try await gate.human(paneID: "%1") { @MainActor in } })
                     while (try? await gate.validate(claim)) != nil {
                         await Task.yield()
                     }
@@ -103,7 +103,7 @@ struct AgentWorkflowModelControlsTests {
             let request = AgentModelControls(workspacePane: identity, runtimeID: "runtime", selection: .init(model: "test-model", effort: "high"))
             do {
                 if mode == "success" {
-                    let snapshot = try await gate.workflow(claim) {
+                    let snapshot = try await gate.workflow(claim) { @MainActor in
                         try await coordinator.handleAgentModels(request, paneID: "%1", workflowInput: .init(claim: claim, authorization: authorization))
                     }
                     #expect(snapshot.selection == request.selection)
@@ -111,7 +111,7 @@ struct AgentWorkflowModelControlsTests {
                     #expect(writes.value == (isClaude ? 6 : 1))
                 } else {
                     await #expect(throws: (any Error).self) {
-                        try await gate.workflow(claim) {
+                        try await gate.workflow(claim) { @MainActor in
                             try await coordinator.handleAgentModels(request, paneID: "%1", workflowInput: .init(claim: claim, authorization: authorization))
                         }
                     }

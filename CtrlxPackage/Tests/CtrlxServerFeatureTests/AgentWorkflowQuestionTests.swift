@@ -121,14 +121,14 @@ struct AgentWorkflowQuestionTests {
             })
             let gate = AgentWorkflowInputGate()
             var inputs = 0
-            try await gate.human(paneID: "%0") { inputs += 1 }
+            try await gate.human(paneID: "%0") { @MainActor in inputs += 1 }
             let event = try await question(variant)
             await dispatcher.dispatch(event, ingressPeer: f.peer)
             #expect(try notifications.value == [#require(event.notification)])
             #expect(try await f.store.snapshot().runs[0].status == .running)
             #expect(try await f.store.snapshot().runs[0].invocations.first { $0.id == f.invocation.id }?.hasAskedQuestion == true)
-            try await gate.human(paneID: "%0") { inputs += 1 }
-            try await gate.human(paneID: "%1") { inputs += 1 }
+            try await gate.human(paneID: "%0") { @MainActor in inputs += 1 }
+            try await gate.human(paneID: "%1") { @MainActor in inputs += 1 }
 
             // Working does not mean an asynchronous question has been answered.
             await dispatcher.dispatch(.init(pluginID: event.pluginID, sessionID: event.sessionID, state: .working, tmuxPane: "%0"))
@@ -156,7 +156,7 @@ struct AgentWorkflowQuestionTests {
             try await f.store.update(runID: f.run.id) {
                 try $0.succeed(.init(invocationID: f.invocation.id, nativeTurnID: "turn", text: "Done", completedAt: Date()), instance: f.instances[0], now: Date())
             }
-            try await gate.human(paneID: "%0") { inputs += 1 }
+            try await gate.human(paneID: "%0") { @MainActor in inputs += 1 }
             #expect(inputs == 4)
             let next = try await f.store.update(runID: f.run.id) {
                 let call = try $0.prepareInvocation(nodeID: f.next.id, now: Date())

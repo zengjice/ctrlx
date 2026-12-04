@@ -3,6 +3,7 @@
     import CtrlxNetworking
     import Foundation
     import Logging
+    import os.lock
 
     /// Orders a new subscriber's bootstrap as one terminal byte stream:
     /// authoritative snapshot first, then every increment observed while that
@@ -43,6 +44,12 @@
             guard state == .beforeSnapshotBoundary else { return }
             bufferedData.removeAll(keepingCapacity: true)
             state = .afterSnapshotBoundary
+        }
+
+        /// A pane-wide recovery replaces this private gate with its own boundary.
+        mutating func discardForSharedResync() {
+            bufferedData.removeAll(keepingCapacity: false)
+            state = .live
         }
 
         /// Completes the bootstrap as snapshot followed only by bytes emitted
@@ -120,9 +127,9 @@
     /// Pane discovery and a newly-created terminal view can observe an unknown
     /// pane at the same time. Starting two readers would make both instances
     /// replace the same tmux `pipe-pane` and FIFO, leaving one retained reader
-    /// permanently disconnected. MainActor isolation makes a task table enough;
+    /// permanently disconnected. TerminalIOActor isolation makes a task table enough;
     /// no lock or second actor is needed.
-    @MainActor
+    @TerminalIOActor
     final class PaneReaderStartGate {
         private struct Flight {
             let token: UUID
@@ -133,7 +140,7 @@
 
         func run(
             paneId: String,
-            operation: @escaping @MainActor () async -> Bool
+            operation: @escaping @TerminalIOActor () async -> Bool
         ) async -> Bool {
             if let flight = flights[paneId] {
                 return await flight.task.value
@@ -174,7 +181,7 @@
     /// 3. Call `unsubscribe(_:)` when done.
     /// 4. Control output is disabled when the last subscriber leaves.
     @Observable
-    @MainActor
+    @TerminalIOActor
     final public class PaneStreamManager: PipePaneReaderDelegate {
         // MARK: - Types
 
@@ -184,12 +191,12 @@
             let paneId: String
             let maximumSnapshotScrollbackLineLimit: Int?
             let expectedWorkspacePane: WorkspacePaneIdentity?
-            let onData: @MainActor (Data) -> Void
-            let onDimensionChange: (@MainActor (Int, Int) -> Void)?
-            let onTitleChange: (@MainActor (String) -> Void)?
-            let onNotification: (@MainActor (TerminalStreamMessage.TerminalNotification) -> Void)?
-            let onClipboard: (@MainActor (String) -> Void)?
-            let onResync: (@MainActor (Result<SubscriptionResult, Error>) -> Void)?
+            let onData: @TerminalIOActor (Data) -> Void
+            let onDimensionChange: (@TerminalIOActor (Int, Int) -> Void)?
+            let onTitleChange: (@TerminalIOActor (String) -> Void)?
+            let onNotification: (@TerminalIOActor (TerminalStreamMessage.TerminalNotification) -> Void)?
+            let onClipboard: (@TerminalIOActor (String) -> Void)?
+            let onResync: (@TerminalIOActor (Result<SubscriptionResult, Error>) -> Void)?
             var bootstrap = PaneSubscriptionBootstrap()
         }
 
@@ -222,11 +229,11 @@
         private let logger = Logger(label: "com.jicezeng.ctrlx.panestreammanager")
         private let tmuxService: TmuxService
         private let controlClientManager: TmuxControlClientManager
-        private let scrollbackLineLimitProvider: @MainActor () -> Int
+        @ObservationIgnored private nonisolated let scrollbackLineLimit: OSAllocatedUnfairLock<Int>
         private let fifoDirectory: URL
 
         private var configuredScrollbackLineLimit: Int {
-            TerminalScrollbackPolicy.normalizedLineLimit(scrollbackLineLimitProvider())
+            TerminalScrollbackPolicy.normalizedLineLimit(scrollbackLineLimit.withLock { $0 })
         }
 
         private func resolvedSnapshotScrollbackLineLimit(maximum: Int?) -> Int {
@@ -240,6 +247,14 @@
         private var readers: [String: ReaderContext] = [:]
 
         /// All subscriptions keyed by subscription ID
+        private struct LocalRecovery {
+            let token: UUID
+            let task: Task<Void, Never>
+        }
+
+        private var localRecoveries: [UUID: LocalRecovery] = [:]
+        var localDeliveries: [UUID: LocalPaneStreamDelivery] = [:]
+
         private var subscriptions: [UUID: Subscription] = [:]
 
         /// Task for periodic pane discovery (needed to detect new tmux sessions)
@@ -269,15 +284,27 @@
 
         /// Global notification handler — called for any notification on any pane,
         /// regardless of which subscribers are active. Used by macOS to show desktop notifications.
-        public var onNotification: (@MainActor (String, TerminalStreamMessage.TerminalNotification) -> Void)?
+        private var onNotification: (@MainActor @Sendable (String, TerminalStreamMessage.TerminalNotification) -> Void)?
 
         /// Global title change handler — called whenever a title is detected on
         /// any pane. Parameters: (paneId, target, title).
-        public var onTitleChange: (@MainActor (String, String, String) -> Void)?
+        private var onTitleChange: (@MainActor @Sendable (String, String, String) -> Void)?
 
         /// Global progress handler — called for any `OSC 9;4` progress update on any pane.
         /// `.removed` means progress is cleared. Used to drive the sidebar progress bar.
-        public var onProgress: (@MainActor (String, TerminalProgressState) -> Void)?
+        private var onProgress: (@MainActor @Sendable (String, TerminalProgressState) -> Void)?
+
+        public func setOnNotification(_ callback: @escaping @MainActor @Sendable (String, TerminalStreamMessage.TerminalNotification) -> Void) {
+            onNotification = callback
+        }
+
+        public func setOnTitleChange(_ callback: @escaping @MainActor @Sendable (String, String, String) -> Void) {
+            onTitleChange = callback
+        }
+
+        public func setOnProgress(_ callback: @escaping @MainActor @Sendable (String, TerminalProgressState) -> Void) {
+            onProgress = callback
+        }
 
         // MARK: - Public State
 
@@ -366,19 +393,22 @@
 
         // MARK: - Initialization
 
-        public init(
+        public nonisolated init(
             tmuxService: TmuxService,
             controlClientManager: TmuxControlClientManager,
-            scrollbackLineLimitProvider: @escaping @MainActor () -> Int = {
-                TerminalScrollbackPolicy.defaultLineLimit
-            },
+            scrollbackLineLimit: Int = TerminalScrollbackPolicy.defaultLineLimit,
             fifoDirectory: URL = FileManager.default.temporaryDirectory
         ) {
             self.tmuxService = tmuxService
             self.controlClientManager = controlClientManager
-            self.scrollbackLineLimitProvider = scrollbackLineLimitProvider
+            self.scrollbackLineLimit = OSAllocatedUnfairLock(initialState: scrollbackLineLimit)
             self.fifoDirectory = fifoDirectory
+        }
 
+        private var callbacksWired = false
+        private func wireCallbacksIfNeeded() {
+            guard !callbacksWired else { return }
+            callbacksWired = true
             // Wire up dimension changes from control client
             controlClientManager.setOnDimensionChange { [weak self] paneId, width, height, serverID in
                 guard let self, self.readers[paneId]?.serverID == serverID else { return }
@@ -404,6 +434,23 @@
             }
         }
 
+        @MainActor
+        func bindScrollbackPolicy(_ settings: AppSettings) {
+            withObservationTracking {
+                let value = settings.scrollbackLines
+                self.setScrollbackLineLimit(value)
+            } onChange: { [weak self, weak settings] in
+                Task { @MainActor in
+                    guard let self, let settings else { return }
+                    self.bindScrollbackPolicy(settings)
+                }
+            }
+        }
+
+        public nonisolated func setScrollbackLineLimit(_ limit: Int) {
+            scrollbackLineLimit.withLock { $0 = limit }
+        }
+
         /// Whether a pane title from tmux is a custom title (not a default hostname variant).
         private func isCustomPaneTitle(_ title: String) -> Bool {
             !title.isEmpty && !defaultPaneTitles.contains(title)
@@ -412,7 +459,7 @@
         // MARK: - Public API
 
         /// Result of subscribing to a pane stream
-        public struct SubscriptionResult {
+        public struct SubscriptionResult: Sendable {
             /// Subscription ID to use when unsubscribing
             public let subscriptionId: UUID
             /// Initial terminal content (scrollback + visible area)
@@ -425,7 +472,7 @@
             /// The initial snapshot may contain fewer historical lines.
             public let scrollbackLineLimit: Int
 
-            public init(
+            public nonisolated init(
                 subscriptionId: UUID,
                 initialContent: Data,
                 width: Int,
@@ -472,12 +519,12 @@
             target: String,
             expectedWorkspacePane: WorkspacePaneIdentity? = nil,
             maximumSnapshotScrollbackLineLimit: Int? = nil,
-            onData: @escaping @MainActor (Data) -> Void,
-            onDimensionChange: (@MainActor (Int, Int) -> Void)? = nil,
-            onTitleChange: (@MainActor (String) -> Void)? = nil,
-            onNotification: (@MainActor (TerminalStreamMessage.TerminalNotification) -> Void)? = nil,
-            onClipboard: (@MainActor (String) -> Void)? = nil,
-            onResync: (@MainActor (Result<SubscriptionResult, Error>) -> Void)? = nil
+            onData: @escaping @TerminalIOActor (Data) -> Void,
+            onDimensionChange: (@TerminalIOActor (Int, Int) -> Void)? = nil,
+            onTitleChange: (@TerminalIOActor (String) -> Void)? = nil,
+            onNotification: (@TerminalIOActor (TerminalStreamMessage.TerminalNotification) -> Void)? = nil,
+            onClipboard: (@TerminalIOActor (String) -> Void)? = nil,
+            onResync: (@TerminalIOActor (Result<SubscriptionResult, Error>) -> Void)? = nil
         ) async throws -> SubscriptionResult {
             let subscriptionId = UUID()
             let viewerScrollbackLineLimit = configuredScrollbackLineLimit
@@ -608,7 +655,7 @@
                 throw error
             }
 
-            // No await after this transition: MainActor cannot deliver another
+            // No await after this transition: the runtime actor cannot deliver another
             // pipe event between making the subscription live and returning its
             // complete initial byte stream to the caller.
             guard
@@ -655,6 +702,8 @@
         ///
         /// - Parameter subscriptionId: The subscription ID returned from subscribe()
         public func unsubscribe(_ subscriptionId: UUID) async {
+            localDeliveries.removeValue(forKey: subscriptionId)?.stop()
+            localRecoveries.removeValue(forKey: subscriptionId)?.task.cancel()
             guard let subscription = subscriptions.removeValue(forKey: subscriptionId) else {
                 logger.debug("Subscription not found: \(subscriptionId)")
                 return
@@ -687,6 +736,39 @@
                     "subscriptionId": "\(subscriptionId)",
                     "remainingSubscribers": "\(context.subscriberIds.count)",
                 ])
+            }
+        }
+
+        func applyFittedDimensions(_ panes: [FittedTerminalPane]) {
+            for pane in panes where readers[pane.paneID]?.serverID == pane.serverID {
+                updateDimensions(paneId: pane.paneID, width: pane.width, height: pane.height)
+            }
+        }
+
+        /// UI/discovery snapshots can predate a background Fit. Re-read geometry
+        /// on the ordered control connection instead of publishing their cache.
+        func refreshDimensions(paneId: String) async {
+            guard let context = readers[paneId] else { return }
+            let reader = context.reader
+            let serverID = context.serverID
+            do {
+                _ = try await controlClientManager.sendCommand(
+                    "display-message -p -t \(paneId.posixSingleQuoted) '#{pid}:#{start_time}\t#{pane_width}\t#{pane_height}'",
+                    sessionName: context.sessionName, expectedServerID: serverID,
+                    onResponse: { [weak self] response in
+                        guard let self, self.readers[paneId]?.reader === reader else { return }
+                        let fields = response.output.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+                        guard
+                            !response.isError, fields.count == 3, fields[0] == serverID,
+                            let width = Int(fields[1]), width > 0, let height = Int(fields[2]), height > 0 else {
+                            self.logger.debug("Could not verify live pane geometry", metadata: ["paneId": "\(paneId)"])
+                            return
+                        }
+                        self.updateDimensions(paneId: paneId, width: width, height: height)
+                    }
+                )
+            } catch {
+                logger.debug("Could not refresh live pane geometry", metadata: ["paneId": "\(paneId)", "error": "\(error)"])
             }
         }
 
@@ -734,7 +816,9 @@
 
             // Notify global handler so MirrorWindowManager stays in sync
             // even when the pane is streamed without a local mirror window
-            onTitleChange?(paneId, context.target, title)
+            if let callback = onTitleChange {
+                Task { @MainActor in callback(paneId, context.target, title) }
+            }
 
             forwardTitleChange(paneId: paneId, title: title, excludingSubscription: fromSubscription)
         }
@@ -752,7 +836,7 @@
             for paneId: String,
             expectedWorkspacePane: WorkspacePaneIdentity? = nil,
             maximumSnapshotScrollbackLineLimit: Int? = nil,
-            onSnapshotBoundary: (@MainActor @Sendable () -> Void)? = nil
+            onSnapshotBoundary: (@TerminalIOActor @Sendable () -> Void)? = nil
         ) async -> (content: Data, width: Int, height: Int, scrollbackLineLimit: Int)? {
             guard var context = readers[paneId], !context.subscriberIds.isEmpty else { return nil }
             if let dimensions = try? await tmuxService.getPaneDimensions(context.target) {
@@ -787,6 +871,66 @@
             return (content, context.width, context.height, viewerScrollbackLineLimit)
         }
 
+        /// A slow local renderer rebuilds only its own subscription. Other
+        /// subscribers remain live while this ordered capture is in progress.
+        func requestLocalResync(subscriptionId: UUID) {
+            guard
+                localRecoveries[subscriptionId] == nil,
+                let subscription = subscriptions[subscriptionId],
+                !resyncingPaneIds.contains(subscription.paneId) else { return }
+            let token = UUID()
+            let task = Task<Void, Never> { [weak self] in
+                await self?.recoverLocal(subscriptionId: subscriptionId, token: token)
+            }
+            localRecoveries[subscriptionId] = LocalRecovery(token: token, task: task)
+        }
+
+        private func recoverLocal(subscriptionId: UUID, token: UUID) async {
+            defer {
+                if localRecoveries[subscriptionId]?.token == token {
+                    localRecoveries.removeValue(forKey: subscriptionId)
+                }
+            }
+            guard var subscription = subscriptions[subscriptionId], let context = readers[subscription.paneId] else { return }
+            subscription.bootstrap = PaneSubscriptionBootstrap()
+            subscriptions[subscriptionId] = subscription
+            guard
+                let snapshot = await currentContent(
+                    for: subscription.paneId,
+                    expectedWorkspacePane: subscription.expectedWorkspacePane,
+                    maximumSnapshotScrollbackLineLimit: subscription.maximumSnapshotScrollbackLineLimit,
+                    onSnapshotBoundary: { [weak self] in
+                        guard
+                            let self, self.localRecoveries[subscriptionId]?.token == token,
+                            var pending = self.subscriptions[subscriptionId] else { return }
+                        pending.bootstrap.markSnapshotBoundary()
+                        self.subscriptions[subscriptionId] = pending
+                    }
+                ) else {
+                if !Task.isCancelled, localRecoveries[subscriptionId]?.token == token {
+                    let callback = subscriptions[subscriptionId]?.onResync
+                    // The failure event must outlive removal of the subscription.
+                    _ = localDeliveries.removeValue(forKey: subscriptionId)
+                    await unsubscribe(subscriptionId)
+                    callback?(.failure(TmuxError.invalidPane(target: subscription.paneId)))
+                }
+                return
+            }
+            guard
+                !Task.isCancelled, localRecoveries[subscriptionId]?.token == token,
+                readers[subscription.paneId]?.reader === context.reader,
+                var current = subscriptions[subscriptionId], current.bootstrap.hasSnapshotBoundary else { return }
+            let content = current.bootstrap.finish(with: snapshot.content)
+            subscriptions[subscriptionId] = current
+            current.onResync?(.success(.init(
+                subscriptionId: subscriptionId,
+                initialContent: content,
+                width: snapshot.width,
+                height: snapshot.height,
+                scrollbackLineLimit: snapshot.scrollbackLineLimit
+            )))
+        }
+
         /// Requests an authoritative snapshot for one subscription. Concurrent
         /// requests for the same pane share one capture and are notified before
         /// buffered live bytes are flushed.
@@ -813,7 +957,7 @@
 
         private func startResyncTaskIfNeeded(paneId: String) {
             guard resyncTasks[paneId] == nil else { return }
-            resyncTasks[paneId] = Task { @MainActor [weak self] in
+            resyncTasks[paneId] = Task { @TerminalIOActor [weak self] in
                 await self?.runResyncLoop(paneId: paneId)
             }
         }
@@ -859,6 +1003,14 @@
         /// Disconnect all readers (called on app shutdown).
         public func disconnectAll() async {
             isShuttingDown = true
+            for delivery in localDeliveries.values {
+                delivery.stop()
+            }
+            localDeliveries.removeAll()
+            for recovery in localRecoveries.values {
+                recovery.task.cancel()
+            }
+            localRecoveries.removeAll()
             await readerStartGate.cancelAll()
 
             let paneIds = Array(readers.keys)
@@ -952,12 +1104,12 @@
                 }
             }
 
-            // `%layout-change` is the low-latency path, but control-mode events
-            // can be missed during reconnect. The periodic tmux snapshot is the
-            // authority, so reconcile every existing reader as well as newly
-            // created ones and forward any correction to live subscribers.
+            // Reconcile missed events without letting a delayed UI snapshot
+            // undo geometry already committed by the background runtime.
             for pane in panes where acceptedPaneIDs.contains(pane.paneId) {
-                updateDimensions(paneId: pane.paneId, width: pane.width, height: pane.height)
+                if let context = readers[pane.paneId], context.width != pane.width || context.height != pane.height {
+                    await refreshDimensions(paneId: pane.paneId)
+                }
             }
 
             // Seed/update custom titles missed by the OSC reader (e.g. titles
@@ -967,7 +1119,9 @@
                 guard context.terminalTitle != pane.paneTitle else { continue }
                 context.terminalTitle = pane.paneTitle
                 readers[pane.paneId] = context
-                onTitleChange?(pane.paneId, pane.target, pane.paneTitle)
+                if let callback = onTitleChange {
+                    Task { @MainActor in callback(pane.paneId, pane.target, pane.paneTitle) }
+                }
             }
 
             for paneId in acceptedPaneIDs {
@@ -1004,6 +1158,7 @@
             expectedServerID: String? = nil,
             workspaceIdentity: WorkspacePaneIdentity? = nil
         ) async -> Bool {
+            wireCallbacksIfNeeded()
             guard !isShuttingDown else { return false }
             return await readerStartGate.run(paneId: paneId) { [weak self] in
                 guard let self, !self.isShuttingDown else { return false }
@@ -1083,7 +1238,9 @@
                     hasRegisteredDimensions: false
                 )
                 if let seedTitle {
-                    onTitleChange?(paneId, target, seedTitle)
+                    if let callback = onTitleChange {
+                        Task { @MainActor in callback(paneId, target, seedTitle) }
+                    }
                 }
                 logger.debug("Started reader", metadata: ["paneId": "\(paneId)"])
                 return true
@@ -1121,6 +1278,8 @@
             // Drop subscriptions belonging to this pane (caller likely already
             // unsubscribed, but this guards against shutdown ordering bugs).
             for subId in context.subscriberIds {
+                localDeliveries.removeValue(forKey: subId)?.stop()
+                localRecoveries.removeValue(forKey: subId)?.task.cancel()
                 subscriptions.removeValue(forKey: subId)
             }
 
@@ -1163,7 +1322,9 @@
 
         func pipePaneReader(_ reader: PipePaneReader, paneId: String, didReceiveProgress progress: TerminalProgressState) {
             guard readers[paneId]?.reader === reader else { return }
-            onProgress?(paneId, progress)
+            if let callback = onProgress {
+                Task { @MainActor in callback(paneId, progress) }
+            }
         }
 
         func pipePaneReader(
@@ -1207,7 +1368,7 @@
                 "paneId": "\(paneId)",
                 "reason": "\(reason)",
             ])
-            readerRecoveryTasks[paneId] = Task { @MainActor [weak self] in
+            readerRecoveryTasks[paneId] = Task { @TerminalIOActor [weak self] in
                 await self?.recoverReader(paneId: paneId, reader: reader)
             }
         }
@@ -1327,10 +1488,19 @@
                 // Consume this round before suspending. A new request from the
                 // same subscriber must remain visible for a following capture.
                 let targets = pendingResyncRequests.take(paneId: paneId)
+                for id in targets {
+                    if let recovery = localRecoveries.removeValue(forKey: id) {
+                        recovery.task.cancel()
+                        if var subscription = subscriptions[id] {
+                            subscription.bootstrap.discardForSharedResync()
+                            subscriptions[id] = subscription
+                        }
+                    }
+                }
 
                 resyncBootstraps[paneId] = PaneSubscriptionBootstrap()
                 let dimensions = try? await tmuxService.getPaneDimensions(originalContext.target)
-                // MainActor is reentrant across the query. Never write back the
+                // The runtime actor is reentrant across the query. Never write back the
                 // pre-await context: subscribers may have joined/left, or the
                 // title/session metadata may have changed while it was pending.
                 // Revalidate even on query failure and do not revive a reader
@@ -1419,7 +1589,7 @@
                     )))
                 }
 
-                // Reset callbacks are synchronous MainActor work. Only bytes
+                // Reset callbacks install downstream barriers synchronously on the runtime actor. Only bytes
                 // emitted after the visible capture's `%end` are replayed.
                 let postSnapshotData = bootstrap.finish(with: Data())
                 resyncBootstraps.removeValue(forKey: paneId)
@@ -1474,7 +1644,9 @@
             readers[paneId] = context
 
             // Notify global handler (MirrorWindowManager)
-            onTitleChange?(paneId, context.target, title)
+            if let callback = onTitleChange {
+                Task { @MainActor in callback(paneId, context.target, title) }
+            }
 
             // Forward to all subscribers
             forwardTitleChange(paneId: paneId, title: title, excludingSubscription: nil)
@@ -1497,7 +1669,9 @@
         ) {
             // Call global handler unconditionally — desktop notifications fire
             // even for panes that aren't being mirrored.
-            onNotification?(paneId, notification)
+            if let callback = onNotification {
+                Task { @MainActor in callback(paneId, notification) }
+            }
 
             // Forward to per-subscriber handlers (only if a stream has subscribers)
             guard let context = readers[paneId] else { return }

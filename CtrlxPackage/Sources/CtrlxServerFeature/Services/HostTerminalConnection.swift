@@ -1,0 +1,450 @@
+import CtrlxCommon
+import CtrlxEncryption
+import CtrlxNetworking
+import Foundation
+
+/// Socket ownership stays alive even while its observable UI projection is busy.
+actor HostTerminalConnection {
+    private let socket: URLSessionWebSocketTask
+    private let crypto: E2EEService
+    private let transport: RelayPeerTransport
+    private let viewerID: String
+    private let streams: TerminalStreamService?
+    private let executor: TmuxCommandExecutor?
+    private let deliver: @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?) async -> Void
+    private let failed: @MainActor @Sendable () async -> Void
+    private var active = true
+    private var suspension: Task<Void, Never>?
+    private var ready = false
+    private var epoch = UUID()
+    private var commandToken = UUID()
+    private var admission: Task<Task<Bool, Never>, Never>?
+    private var supportsTransport = false
+    private var relayAdvertisedTransport = false
+    private var peer: ViewerConnectedMessage?
+    private enum UIEvent {
+        case message(WebSocketMessage, Int, UUID, Bool, ContinuousClock.Instant?)
+        case fit(CommandMessage, ContinuousClock.Instant)
+    }
+
+    private var uiMessages: [UIEvent] = []
+    private let fitCommitted: @MainActor @Sendable () async -> Void
+    private var uiBytes = 0
+    private var uiWorker: Task<Void, Never>?
+    private var commands: [(CommandMessage, ContinuousClock.Instant, Int)] = []
+    private var commandBytes = 0
+    private var commandWorker: Task<Void, Never>?
+    private var writes: Task<Bool, Never>?
+    private var pingWorker: Task<Void, Never>?
+    private var lastReceived = ContinuousClock.now
+    private let pingInterval: Int
+    private let pongTimeout: Int
+
+    init(
+        socket: URLSessionWebSocketTask,
+        crypto: E2EEService,
+        transport: RelayPeerTransport,
+        viewerID: String,
+        streams: TerminalStreamService?,
+        executor: TmuxCommandExecutor?,
+        pingInterval: Int,
+        pongTimeout: Int,
+        deliver: @escaping @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?) async -> Void,
+        failed: @escaping @MainActor @Sendable () async -> Void,
+        fitCommitted: @escaping @MainActor @Sendable () async -> Void
+    ) {
+        self.pingInterval = pingInterval
+        self.pongTimeout = pongTimeout
+        self.socket = socket
+        self.crypto = crypto
+        self.transport = transport
+        self.viewerID = viewerID
+        self.streams = streams
+        self.executor = executor
+        self.deliver = deliver
+        self.failed = failed
+        self.fitCommitted = fitCommitted
+    }
+
+    func configure(ready: Bool, transport: Bool, peer: ViewerConnectedMessage?, expectedEpoch: UUID?) {
+        guard expectedEpoch == epoch else { return }
+        self.ready = ready
+        supportsTransport = transport
+        self.peer = peer
+    }
+
+    func receive() async {
+        await transport.setQueueIdentifier("host:\(viewerID)")
+        await transport.setOnFailure { [weak self] in await self?.transportFailed() }
+        pingWorker = Task { [weak self] in await self?.keepAlive() }
+        do {
+            while active, !Task.isCancelled {
+                let incoming = try await socket.receive()
+                lastReceived = .now
+                let bytes: Data
+                switch incoming {
+                case let .data(data): bytes = data
+                case let .string(text): bytes = Data(text.utf8)
+                @unknown default: continue
+                }
+                let message: WebSocketMessage
+                if RelayTransportFrame.recognizes(bytes) {
+                    let frame = try RelayTransportFrame(decoding: bytes)
+                    if frame.isAcknowledgement {
+                        _ = try await transport.receive(bytes)
+                        continue
+                    }
+                    guard relayAdvertisedTransport else { throw RelayTransportError.invalidFrame }
+                    guard let assembled = try await transport.receive(bytes) else { continue }
+                    message = assembled
+                } else {
+                    let decoder = JSONDecoder()
+                    decoder.dateDecodingStrategy = .iso8601
+                    message = try decoder.decode(WebSocketMessage.self, from: bytes)
+                }
+                let decrypted = try await transport.decrypt(message, using: crypto)
+                guard active, !Task.isCancelled else { break }
+                switch decrypted {
+                case let .hostRegistered(registration):
+                    relayAdvertisedTransport = registration.relayTransportVersion == RelayTransportFrame.version
+                case .ping:
+                    _ = await sendPlain(.pong)
+                    continue
+                case .pong:
+                    break
+                case .viewerDisconnected,
+                     .unpaired,
+                     .hostSubscriptionInactive:
+                    await suspendTerminal()
+                case let .error(error) where error.relayAccess != nil:
+                    await suspendTerminal()
+                case let .viewerConnected(next):
+                    let replaced = peer?.connectionID != nil && !next.isSameConnection(as: peer)
+                    let changedKey = peer.map { $0.publicKey != next.publicKey || $0.publicKeyId != next.publicKeyId } ?? false
+                    if replaced || changedKey {
+                        await suspendTerminal()
+                    }
+                default:
+                    break
+                }
+                let authenticated: Bool
+                if case .encrypted = message {
+                    authenticated = true
+                } else {
+                    authenticated = false
+                }
+                guard authenticated || !decrypted.shouldEncrypt else { throw RelayTransportError.invalidFrame }
+                if
+                    authenticated, ready, streams != nil, executor != nil, case let .command(command) = decrypted,
+                    Self.isTerminal(command.command) {
+                    let size = try RelayPayloadLimits.encodeFrame(.command(command)).count
+                    guard commands.count < 256, commandBytes + size <= 4 * 1_024 * 1_024 else { throw RelayTransportError.disconnected }
+                    commandBytes += size
+                    commands.append((command, .now, size))
+                    startCommands()
+                } else {
+                    let size = try RelayPayloadLimits.encodeFrame(message).count
+                    guard uiMessages.count < 1_024, uiBytes + size <= 4 * 1_024 * 1_024 else {
+                        throw RelayTransportError.disconnected
+                    }
+                    let deadline: ContinuousClock.Instant?
+                    if case let .command(command) = decrypted {
+                        deadline = command.readDeadline
+                    } else {
+                        deadline = nil
+                    }
+                    uiMessages.append(.message(message, size, epoch, decrypted.shouldEncrypt, deadline))
+                    uiBytes += size
+                    startUI()
+                }
+            }
+        } catch {
+            if active {
+                await close()
+                await failed()
+            }
+        }
+    }
+
+    private static func isTerminal(_ command: CommandType) -> Bool {
+        switch command {
+        case .startTerminalStream,
+             .stopTerminalStream,
+             .sendRawInput,
+             .sendKeystroke,
+             .pasteTerminalText,
+             .expandCodexQuestions,
+             .resizeTmuxPane,
+             .cancelOperation: true
+        default: false
+        }
+    }
+
+    private func startCommands() {
+        guard commandWorker == nil else { return }
+        let token = UUID()
+        commandToken = token
+        commandWorker = Task { [weak self] in await self?.drainCommands(token: token) }
+    }
+
+    private func drainCommands(token: UUID) async {
+        while active, ready, !commands.isEmpty, !Task.isCancelled {
+            let (command, queuedAt, size) = commands.removeFirst()
+            HostTerminalRequestMetrics.record(command, stage: "queue", since: queuedAt)
+            let requestEpoch = epoch
+            let started = ContinuousClock.now
+            let response: CommandResponseMessage
+            do {
+                switch command.command {
+                case let .startTerminalStream(spec):
+                    try await streams?.startStreaming(
+                        paneId: command.paneId,
+                        target: command.paneId,
+                        viewerId: viewerID,
+                        leaseId: spec.leaseId,
+                        expectedWorkspacePane: command.expectedWorkspacePane
+                    )
+                    response = .success(for: command.id)
+                case let .stopTerminalStream(spec):
+                    await streams?.stopStreaming(paneId: command.paneId, viewerId: viewerID, leaseId: spec.leaseId)
+                    response = .success(for: command.id)
+                default:
+                    response = await executor?.executeTerminal(command) ?? .failure(for: command.id, error: "Host unavailable.")
+                }
+            } catch {
+                response = .failure(for: command.id, error: error.localizedDescription)
+            }
+            HostTerminalRequestMetrics.record(command, stage: "execution", since: started)
+            if active, ready, requestEpoch == epoch, command.command.requiresResponse {
+                let replying = ContinuousClock.now
+                _ = await sendEncrypted(.commandResponse(response))
+                HostTerminalRequestMetrics.record(command, stage: "replyForwarded", since: replying)
+                if response.success, case .resizeTmuxPane = command.command {
+                    uiMessages.removeAll {
+                        if case .fit = $0 {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if uiMessages.count < 1_024 {
+                        uiMessages.append(.fit(command, .now))
+                        startUI()
+                    }
+                }
+            }
+            if requestEpoch == epoch {
+                commandBytes -= size
+            }
+        }
+        if commandToken == token {
+            commandWorker = nil
+        }
+    }
+
+    private func startUI() {
+        guard uiWorker == nil else { return }
+        uiWorker = Task { [weak self] in await self?.drainUI() }
+    }
+
+    private func drainUI() async {
+        while active, !uiMessages.isEmpty, !Task.isCancelled {
+            switch uiMessages.removeFirst() {
+            case let .message(message, size, admittedEpoch, business, deadline):
+                if !business || admittedEpoch == epoch {
+                    await deliver(message, admittedEpoch, deadline)
+                }
+                if active {
+                    uiBytes -= size
+                }
+            case let .fit(command, admittedAt):
+                await fitCommitted()
+                HostTerminalRequestMetrics.record(command, stage: "uiProjection", since: admittedAt)
+            }
+        }
+        uiWorker = nil
+    }
+
+    func sendEncrypted(_ message: WebSocketMessage) async -> Bool {
+        await enqueueEncrypted(message).value
+    }
+
+    func enqueueEncrypted(_ message: WebSocketMessage) -> Task<Bool, Never> {
+        let previous = admission
+        let requestEpoch = epoch
+        let next = Task { [weak self] () -> Task<Bool, Never> in
+            _ = await previous?.value
+            guard let self else { return Task { false } }
+            return await self.admit(message, epoch: requestEpoch)
+        }
+        admission = next
+        return Task { await (await next.value).value }
+    }
+
+    private func admit(_ message: WebSocketMessage, epoch requestEpoch: UUID) async -> Task<Bool, Never> {
+        guard active, requestEpoch == epoch else { return Task { false } }
+        if !ready, message.messageType != "peerHello" {
+            return Task { false }
+        }
+        if supportsTransport, message.shouldEncrypt, message.messageType != "peerHello" {
+            let waitForForwarding = switch message {
+            case .terminalStream,
+                 .browserAudio: false
+            default: true
+            }
+            return await transport.enqueue(
+                message,
+                isValid: { [weak self] in await self?.isActive(epoch: requestEpoch) == true },
+                waitForForwarding: waitForForwarding,
+                encode: { [crypto] in try await crypto.encrypt($0) },
+                send: { [weak self] in await self?.write($0, epoch: requestEpoch) == true }
+            )
+        }
+        let previous = writes
+        let write = Task { [weak self, crypto] in
+            _ = await previous?.value
+            guard let self, await self.isActive(epoch: requestEpoch) else { return false }
+            do {
+                let encrypted = try await RelayPeerTransport.encryptLegacy(message, using: crypto)
+                return try await self.write(RelayPayloadLimits.encodeFrame(encrypted), epoch: requestEpoch)
+            } catch { return false }
+        }
+        writes = write
+        return write
+    }
+
+    func queueSnapshot() async -> TerminalSendQueueSnapshot {
+        let info = await transport.queueInfo
+        return .init(depth: info.depth, oldestWaitMilliseconds: info.oldestWaitMilliseconds)
+    }
+
+    private func isActive() -> Bool {
+        active
+    }
+
+    private func isActive(epoch requestEpoch: UUID) -> Bool {
+        active && epoch == requestEpoch
+    }
+
+    private func sendPlain(_ message: WebSocketMessage) async -> Bool {
+        do { return try await write(RelayPayloadLimits.encodeFrame(message)) }
+        catch { return false }
+    }
+
+    private func write(_ data: Data, epoch requestEpoch: UUID? = nil) async -> Bool {
+        guard requestEpoch.map({ $0 == epoch }) ?? true else { return false }
+        guard active else { return false }
+        do { try await socket.send(.data(data))
+            return active && (requestEpoch.map { $0 == epoch } ?? true)
+        } catch { return false }
+    }
+
+    private func transportFailed() async {
+        guard active else { return }
+        await close()
+        socket.cancel(with: .goingAway, reason: nil)
+        Task { @MainActor [failed] in await failed() }
+    }
+
+    private func keepAlive() async {
+        while active, !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(pingInterval)) } catch { return }
+            guard active else { return }
+            let sentAt = ContinuousClock.now
+            guard await sendPlain(.ping) else { break }
+            do { try await Task.sleep(for: .seconds(pongTimeout)) } catch { return }
+            if lastReceived < sentAt {
+                break
+            }
+        }
+        if active {
+            await close()
+            socket.cancel(with: .goingAway, reason: nil)
+            await failed()
+        }
+    }
+
+    private func suspendTerminal() async {
+        if let suspension {
+            await suspension.value
+            return
+        }
+        ready = false
+        epoch = UUID()
+        commandToken = UUID()
+        commands.removeAll()
+        commandBytes = 0
+        commandWorker?.cancel()
+        commandWorker = nil
+        let cleanup = Task {
+            await transport.reset()
+            await streams?.stopStreams(for: viewerID)
+            suspension = nil
+        }
+        suspension = cleanup
+        await cleanup.value
+    }
+
+    func close() async {
+        if !active {
+            await suspension?.value
+            return
+        }
+        active = false
+        await suspendTerminal()
+        uiWorker?.cancel()
+        uiMessages.removeAll()
+        uiBytes = 0
+        writes?.cancel()
+        pingWorker?.cancel()
+        await transport.reset()
+    }
+}
+
+@TerminalIOActor
+final class HostTerminalConnections: TerminalStreamSending {
+    private struct Entry {
+        let connection: HostTerminalConnection
+        var admission: Task<Task<Bool, Never>, Never>?
+    }
+
+    private var connections: [String: Entry] = [:]
+    nonisolated init() { }
+    func register(_ connection: HostTerminalConnection, viewerID: String) {
+        connections[viewerID] = Entry(connection: connection)
+    }
+
+    func remove(viewerID: String, connection: HostTerminalConnection) {
+        if connections[viewerID]?.connection === connection {
+            connections.removeValue(forKey: viewerID)
+        }
+    }
+
+    func terminalSendQueueSnapshot(for viewerId: String) async -> TerminalSendQueueSnapshot {
+        await connections[viewerId]?.connection.queueSnapshot() ?? .empty
+    }
+
+    func sendTerminalStream(_ message: TerminalStreamMessage, to viewerIds: Set<String>, leaseIDs: [String: UUID]) async {
+        // Install all per-viewer admissions before suspension; concurrent fan-out
+        // cannot reorder the second viewer while the first actor is being entered.
+        var sends: [Task<Bool, Never>] = []
+        for viewerID in viewerIds {
+            guard var entry = connections[viewerID] else { continue }
+            let previous = entry.admission
+            let connection = entry.connection
+            let frame = WebSocketMessage.terminalStream(message.withLeaseId(leaseIDs[viewerID]))
+            let next = Task {
+                _ = await previous?.value
+                return await connection.enqueueEncrypted(frame)
+            }
+            entry.admission = next
+            connections[viewerID] = entry
+            sends.append(Task { await (await next.value).value })
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for send in sends {
+                group.addTask { _ = await send.value }
+            }
+        }
+    }
+}
