@@ -4359,7 +4359,8 @@
                     roomNotesRevision: await self?.agentNotes.revision,
                     supportsRoomNoteImages: true,
                     supportsRoomNoteCompletion: true,
-                    supportsRoomNoteStatus: true
+                    supportsRoomNoteStatus: true,
+                    supportsRoomNoteSync: true
                 )
             }
 

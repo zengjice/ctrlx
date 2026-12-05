@@ -2,6 +2,7 @@ import AppKit
 import ConcurrencyExtras
 import CtrlxNetworking
 import Dependencies
+import Observation
 import SwiftUI
 import Testing
 @testable import CtrlxCommon
@@ -248,6 +249,61 @@ struct RoomNoteCompletionTests {
         case .setStatus,
              .setCompleted: true
         default: false
+        }
+    }
+
+    @MainActor @Observable
+    final fileprivate class RevisionProbe {
+        var value = UUID()
+    }
+
+    @Test("A status receipt avoids duplicate refreshes, including its delayed revision broadcast")
+    func refreshReceipts() async throws {
+        try await withMainSerialExecutor {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+                let id = try #require(try store.save("Update status", for: scope))
+                let observed = RevisionProbe()
+                observed.value = store.revision
+                var reads = 0
+                let access = RoomNotesAccess.remote(roomID: scope.roomID, revision: { observed.value }, supportsStatus: { true }, supportsSync: { true }) { request in
+                    if case .synchronize = request.operation {
+                        reads += 1
+                    }
+                    return try store.handle(request, senderID: "viewer")
+                }
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = NSHostingView(rootView: RoomNotesView(access: access, title: "Receipt Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
+                window.orderBack(nil)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                _ = try await waitFor("agent-note-done-\(id)", in: window)
+                #expect(reads == 1)
+                try await press("agent-note-done-\(id)", in: window)
+                for _ in 0..<100 {
+                    let button = element("agent-note-done-\(id)", in: window)
+                    if button?.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Pending Acceptance" {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(reads == 2)
+                observed.value = store.revision
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(reads == 2)
+                let external = try #require(try store.save("Another device", for: scope))
+                observed.value = store.revision
+                _ = try await waitFor("agent-note-open-\(external)", in: window)
+                #expect(reads == 3)
+            }
         }
     }
 

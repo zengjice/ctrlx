@@ -16,6 +16,8 @@ public struct RoomNotesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
     @State private var notes: [RoomNote] = []
+    @State private var snapshotRevision: UUID?
+    @State private var refreshBaseRevision: UUID?
     private struct RefreshID: Equatable {
         let revision: UUID?
         let busy: Bool
@@ -113,7 +115,7 @@ public struct RoomNotesView: View {
             if let issue = error ?? loadError {
                 VStack(spacing: 8) {
                     Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-                    Button("Refresh Notes") { Task { await reload() } }
+                    Button("Refresh Notes") { Task { await reload(force: true) } }
                     if editing, hasContent, error != nil {
                         Button("Save as New Note") {
                             noteID = nil
@@ -345,11 +347,14 @@ public struct RoomNotesView: View {
         }
     }
 
-    private func reload() async {
+    private func reload(force: Bool = false) async {
+        if
+            !force, didLoad, snapshotRevision != nil, error == nil, loadError == nil,
+            access.revision() == snapshotRevision || access.revision() == refreshBaseRevision {
+            return
+        }
         do {
-            let loaded = try await access.perform(.list)
-            guard !Task.isCancelled else { return }
-            notes = loaded
+            try await updateNotes(.list)
             didLoad = true
             loadError = nil
         } catch {
@@ -370,6 +375,15 @@ public struct RoomNotesView: View {
         catch { self.error = error.localizedDescription }
     }
 
+    private func updateNotes(_ operation: ManageRoomNotes.Operation) async throws {
+        let observedRevision = access.revision()
+        let loaded = try await access.update(operation, notes)
+        try Task.checkCancellation()
+        notes = loaded.notes
+        snapshotRevision = loaded.revision
+        refreshBaseRevision = observedRevision
+    }
+
     private func saveDraft() async -> Bool {
         guard access.isAvailable() else { close()
             return false
@@ -385,7 +399,7 @@ public struct RoomNotesView: View {
                 guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
                 operation = .saveContent(id: id, content: content, expectedContent: originalContent)
             }
-            notes = try await access.perform(operation)
+            try await updateNotes(operation)
             noteID = id
             originalContent = content
             error = nil
@@ -458,7 +472,7 @@ public struct RoomNotesView: View {
             let operation: ManageRoomNotes.Operation = access.supportsStatus()
                 ? .setStatus(id: note.id, status: nextStatus(for: note))
                 : .setCompleted(id: note.id, completed: !note.isCompleted)
-            notes = try await access.perform(operation)
+            try await updateNotes(operation)
             noteID = nil
             originalContent = nil
             pendingID = UUID()

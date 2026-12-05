@@ -70,6 +70,13 @@ struct ViewerRelayClientLivenessTests {
             Issue.record("New status writes must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeStatus)
+        let syncRequest = ManageRoomNotes(roomID: request.roomID, operation: .synchronize(knownContentIDs: [:]))
+        #expect(!client.hostSupportsRoomNoteSync)
+        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(syncRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Incremental reads must not reach an old Host")
+        }
+        #expect(upgrades.inboundFrames == beforeStatus)
         try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true)))
         try #require(await waitUntil { client.hostSupportsRoomNoteStatus })
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
@@ -81,10 +88,17 @@ struct ViewerRelayClientLivenessTests {
             Issue.record("Capable Host should receive notes commands")
         }
         #expect(await waitUntil { upgrades.inboundFrames > before })
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteSync: true)))
+        try #require(await waitUntil { client.hostSupportsRoomNoteSync })
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(syncRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Capable Hosts should receive incremental reads")
+        }
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsRoomNotes)
         #expect(!client.hostSupportsRoomNoteStatus)
+        #expect(!client.hostSupportsRoomNoteSync)
     }
 
     @Test("Conditional chat reads never downgrade to legacy acknowledgements")
