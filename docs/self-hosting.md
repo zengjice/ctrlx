@@ -76,11 +76,29 @@ the same version and commit, starts the container, then validates `/health` and
 | `POST /api/pairing/complete` | Complete pairing from a viewer |
 | `GET /api/access/status` | Authenticated account allowance in metered mode; mode discovery in open mode |
 | `WS /api/ws` | Encrypted relay stream |
+| `GET /api/speed-test` | Speed-test protocol discovery; no-cache, using the current Relay credential |
+| `WS /api/speed-test` | Independent, bounded latency/upload/download test |
 
 WebSocket frames and complete messages are limited to 1 MiB, with at most 1024
 fragments per message. The Relay pings every 30 seconds to detect unresponsive
 peers. Reconnecting closes the previous socket; a peer that does not acknowledge
 a close frame is forcibly disconnected after 5 seconds.
+
+### Connection speed test
+
+Mac Settings → Relay and iOS Settings → Hosts & Connection offer a manual speed
+test. It measures this device's connection to the Relay, not the remote Host:
+connection setup, five round-trip samples, jitter, upload and download in Mbps.
+Each direction transfers at most 4 MiB; a test is cancelled after 90 seconds.
+Leaving the page, changing the Relay or backgrounding the app cancels an active
+test so suspended time cannot be reported as network latency or throughput.
+Starts are limited to six per minute per credential (or IP in open mode), and
+twelve per minute across the Relay, independently of business connections.
+Metered Relays require an existing account or paired-device credential, apply
+the account's speed limit and charge the transferred test payload to its allowance.
+Upgrade the Relay as well as the client to enable this feature. Older Relays
+return an unsupported message; the test never reconnects a paired peer.
+Reverse proxies must pass WebSocket upgrades for `/api/speed-test` as well as `/api/ws`.
 
 ## Optional account authentication and traffic quotas
 

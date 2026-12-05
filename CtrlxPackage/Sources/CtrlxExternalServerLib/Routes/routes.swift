@@ -23,6 +23,7 @@ func routes(_ app: Application) throws {
     // API routes group
     let api = app.grouped("api")
     try api.register(collection: RelayAccessController())
+    try api.register(collection: RelaySpeedTestController())
 
     // Register controllers
     try api.register(collection: PairingController())
@@ -46,13 +47,13 @@ struct VersionResponse: Content {
     let license: String
 
     init(info: RelayBuildInfo) {
-        name = RelayBuildInfo.productName
-        version = info.version
-        commit = info.commit
-        protocolVersion = info.protocolVersion
-        source = info.sourceURL
-        sourceIsExact = info.hasExactSource
-        license = "AGPL-3.0-only"
+        self.name = RelayBuildInfo.productName
+        self.version = info.version
+        self.commit = info.commit
+        self.protocolVersion = info.protocolVersion
+        self.source = info.sourceURL
+        self.sourceIsExact = info.hasExactSource
+        self.license = "AGPL-3.0-only"
     }
 }
 
@@ -63,9 +64,9 @@ struct SourceResponse: Content {
     let license: String
 
     init(info: RelayBuildInfo) {
-        source = info.sourceURL
-        commit = info.commit
-        exact = info.hasExactSource
-        license = "AGPL-3.0-only"
+        self.source = info.sourceURL
+        self.commit = info.commit
+        self.exact = info.hasExactSource
+        self.license = "AGPL-3.0-only"
     }
 }

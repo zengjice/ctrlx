@@ -23,6 +23,8 @@ struct RelaySettingsView: View {
             }
             .settingsAnchor(.relay)
 
+            RelaySpeedTestSection(server: settings.externalServerURL, pairedHostIDs: settings.pairedHosts.map(\.id))
+
             RemoteReconnectSettingsSection()
 
             RelayAccessSettingsSection(

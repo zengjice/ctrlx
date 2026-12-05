@@ -102,6 +102,8 @@
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                 }
+
+                RelaySpeedTestSection(server: settings.externalServerURL, pairedHostIDs: settings.pairedHosts.map(\.id))
             }
             .navigationTitle("Hosts & Connection")
             .navigationBarTitleDisplayMode(.inline)
