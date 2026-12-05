@@ -101,6 +101,7 @@ final public class ViewerRelayClient {
     public private(set) var roomNotesRevision: UUID?
     public private(set) var hostSupportsRoomNoteImages = false
     public private(set) var hostSupportsRoomNoteCompletion = false
+    public private(set) var hostSupportsRoomNoteStatus = false
     public var hostSupportsRoomNotes: Bool {
         roomNotesRevision != nil
     }
@@ -424,6 +425,7 @@ final public class ViewerRelayClient {
             roomNotesRevision = nil
             hostSupportsRoomNoteImages = false
             hostSupportsRoomNoteCompletion = false
+            hostSupportsRoomNoteStatus = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -647,6 +649,8 @@ final public class ViewerRelayClient {
                 guard hostSupportsRoomNoteImages else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in Room notes.")) }
             case .setCompleted:
                 guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete Room notes.")) }
+            case .setStatus:
+                guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for Room notes.")) }
             default: break
             }
         case .resourceTab where !hostSupportsIndependentResources:
@@ -1504,6 +1508,7 @@ final public class ViewerRelayClient {
             roomNotesRevision = sessionState.roomNotesRevision
             hostSupportsRoomNoteImages = sessionState.supportsRoomNoteImages == true
             hostSupportsRoomNoteCompletion = sessionState.supportsRoomNoteCompletion == true
+            hostSupportsRoomNoteStatus = sessionState.supportsRoomNoteStatus == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2144,6 +2149,7 @@ final public class ViewerRelayClient {
             roomNotesRevision = nil
             hostSupportsRoomNoteImages = false
             hostSupportsRoomNoteCompletion = false
+            hostSupportsRoomNoteStatus = false
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

@@ -8,14 +8,16 @@ public struct RoomNotesAccess {
     public let revision: () -> UUID?
     public let supportsImages: () -> Bool
     public let supportsCompletion: () -> Bool
+    public let supportsStatus: () -> Bool
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
         self.perform = perform
         self.supportsImages = supportsImages
         self.supportsCompletion = supportsCompletion
+        self.supportsStatus = supportsStatus
     }
 }
 
@@ -25,6 +27,7 @@ public extension RoomNotesAccess {
         revision: @escaping () -> UUID?,
         supportsImages: @escaping () -> Bool = { true },
         supportsCompletion: @escaping () -> Bool = { true },
+        supportsStatus: @escaping () -> Bool = { false },
         request: @escaping (ManageRoomNotes) async throws -> RoomNotesReply
     ) -> Self {
         let send: (ManageRoomNotes.Operation) async throws -> RoomNotesReply = { operation in
@@ -57,7 +60,10 @@ public extension RoomNotesAccess {
             }
             throw RoomNotesWire.Failure("The Host did not return Room notes.")
         }
-        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion) { operation in
+        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus) { operation in
+            if case .setStatus = operation, !supportsStatus() {
+                throw RoomNotesWire.Failure("Update the Host Mac to use pending acceptance for Room notes.")
+            }
             if case .setCompleted = operation, !supportsCompletion() {
                 throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
             }
@@ -78,6 +84,9 @@ public extension RoomNotesAccess {
                     offset = end
                 }
             case let .importLegacy(notes):
+                guard supportsStatus() || notes.allSatisfy({ $0.pendingAcceptanceAt == nil }) else {
+                    throw RoomNotesWire.Failure("Update the Host Mac to import notes pending acceptance. Local notes have been kept.")
+                }
                 let data = try RoomNotesWire.encode(notes)
                 let transferID = UUID()
                 var offset = 0
@@ -90,6 +99,7 @@ public extension RoomNotesAccess {
                 }
             case .save,
                  .setCompleted,
+                 .setStatus,
                  .delete:
                 guard case .acknowledged = try await send(operation) else {
                     throw RoomNotesWire.Failure("The Host did not confirm the note change.")
@@ -106,7 +116,7 @@ public extension RoomNotesAccess {
 
 public extension ViewerRelayClient {
     func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
-        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }) { request in
+        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }) { request in
             let response = try await self.sendCommand(request, paneId: "").get()
             guard response.success, let reply = response.roomNotes else {
                 throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return Room notes.")

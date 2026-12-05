@@ -74,6 +74,14 @@ public struct RoomNotesView: View {
         notes.count(where: \.isCompleted)
     }
 
+    private func nextStatus(for note: RoomNote) -> RoomNoteStatus {
+        access.supportsStatus() ? note.status.next : note.isCompleted ? .active : .done
+    }
+
+    private var canChangeStatus: Bool {
+        access.supportsStatus() || access.supportsCompletion()
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -179,9 +187,11 @@ public struct RoomNotesView: View {
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
             HStack {
                 if let note = notes.first(where: { $0.id == noteID }) {
-                    Button { Task { await toggleCompleted(note) } } label: { Label(note.isCompleted ? "Restore" : "Done", symbol: .checkmarkCircle) }
-                        .buttonStyle(.bordered).tint(.green)
-                        .disabled(!access.supportsCompletion())
+                    Button { Task { await advanceStatus(note) } } label: { Label(note.status.title, symbol: note.status.symbol) }
+                        .buttonStyle(.bordered).tint(.secondary)
+                        .disabled(!canChangeStatus)
+                        .help(nextStatus(for: note).actionTitle)
+                        .accessibilityHint(nextStatus(for: note).actionTitle)
                         .accessibilityIdentifier("agent-note-editor-done")
                     Button { copy(draft) } label: { Label("Copy", symbol: .docOnDoc) }.disabled(!hasContent)
                 }
@@ -205,68 +215,76 @@ public struct RoomNotesView: View {
             let start = currentPage * pageSize
             let visible = Array(visibleNotes.dropFirst(start).prefix(pageSize))
             VStack(spacing: 0) {
-                ZStack {
-                    if visibleNotes.isEmpty {
-                        VStack(spacing: 14) {
-                            (showingDone ? Symbols.checkmarkCircle : Symbols.noteText).image.font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
-                            Text(showingDone ? "No done notes yet" : "No active notes for this Room").font(.headline)
-                            Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this Room.").foregroundStyle(.secondary)
-                            if !showingDone {
-                                Button("New Note") { Task { await beginNew() } }.buttonStyle(.borderedProminent)
+                GeometryReader { fan in
+                    ZStack {
+                        if visibleNotes.isEmpty {
+                            VStack(spacing: 14) {
+                                (showingDone ? Symbols.checkmarkCircle : Symbols.noteText).image.font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
+                                Text(showingDone ? "No done notes yet" : "No active notes for this Room").font(.headline)
+                                Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this Room.").foregroundStyle(.secondary)
+                                if !showingDone {
+                                    Button("New Note") { Task { await beginNew() } }.buttonStyle(.borderedProminent)
+                                }
                             }
+                            .padding(20)
                         }
-                        .padding(20)
-                    }
-                    ForEach(Array(visible.enumerated()), id: \.element.id) { index, note in
-                        let position = AgentNoteFanPosition(index: index, count: visible.count, width: geometry.size.width)
-                        let positioned = (expanded && !closing) || reduceMotion
-                        Button { open(note) } label: {
-                            AgentNoteCard(note: note, colorIndex: start + index, selected: selectedIndex == start + index)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Note \(start + index + 1): \(String(note.text.prefix(100)))")
-                        .accessibilityHint("Open and select all text")
-                        .accessibilityIdentifier("agent-note-open-\(note.id)")
-                        .overlay(alignment: .bottomTrailing) {
-                            Button { Task { await toggleCompleted(note) } } label: {
-                                (note.isCompleted ? Symbols.checkmarkCircleFill : Symbols.checkmarkCircle).image
-                                    .font(.system(size: 25, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .background(.background.opacity(0.85), in: Circle())
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, note in
+                            let position = AgentNoteFanPosition(index: index, count: visible.count, width: geometry.size.width)
+                            let positioned = (expanded && !closing) || reduceMotion
+                            Button { open(note) } label: {
+                                AgentNoteCard(note: note, colorIndex: start + index, selected: selectedIndex == start + index)
                             }
                             .buttonStyle(.plain)
-                            .disabled(!access.supportsCompletion())
-                            .help(access.supportsCompletion() ? (note.isCompleted ? "Restore note" : "Mark as done") : "Update the Host Mac to complete Room notes.")
-                            .accessibilityLabel(note.isCompleted ? "Restore Note" : "Done")
-                            .accessibilityIdentifier("agent-note-done-\(note.id)")
-                            .padding(7)
-                        }
-                        .rotationEffect(.degrees(positioned ? position.angle : 0), anchor: .bottom)
-                        .scaleEffect(positioned ? 1 : 0.15, anchor: .bottom)
-                        .offset(
-                            x: positioned ? position.x : 0,
-                            y: positioned ? position.y : 220
-                        )
-                        .opacity(expanded && !closing ? 1 : 0)
-                        .zIndex(selectedIndex == start + index ? 100 : Double(index))
-                        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.4, bounce: 0.18).delay(Double(index) * 0.018), value: expanded && !closing)
-                        .onHover {
-                            if $0 {
-                                selectedIndex = start + index
+                            .accessibilityLabel("Note \(start + index + 1): \(String(note.text.prefix(100)))")
+                            .accessibilityHint("Open and select all text")
+                            .accessibilityValue(note.status.title + (selectedIndex == start + index ? ", Selected" : ""))
+                            .accessibilityIdentifier("agent-note-open-\(note.id)")
+                            .overlay(alignment: .bottomTrailing) {
+                                Button { Task { await advanceStatus(note) } } label: {
+                                    note.status.symbol.image
+                                        .font(.system(size: 25, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .background(.background.opacity(0.85), in: Circle())
+                                        .frame(width: AgentNoteFanPosition.statusButtonSize, height: AgentNoteFanPosition.statusButtonSize)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canChangeStatus)
+                                .help(canChangeStatus ? nextStatus(for: note).actionTitle : "Update the Host Mac to change Room note status.")
+                                .accessibilityLabel("Note Status")
+                                .accessibilityValue(note.status.title)
+                                .accessibilityHint(nextStatus(for: note).actionTitle)
+                                .accessibilityIdentifier("agent-note-done-\(note.id)")
+                                .padding(AgentNoteFanPosition.statusButtonInset)
+                            }
+                            .rotationEffect(.degrees(positioned ? position.angle : 0), anchor: .bottom)
+                            .scaleEffect(positioned ? 1 : 0.15, anchor: .bottom)
+                            .offset(
+                                x: positioned ? position.x : 0,
+                                y: positioned ? position.y : 220
+                            )
+                            .opacity(expanded && !closing ? 1 : 0)
+                            .zIndex(selectedIndex == start + index ? 100 : Double(index))
+                            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.4, bounce: 0.18).delay(Double(index) * 0.018), value: expanded && !closing)
+                            .contextMenu {
+                                Button("Open") { open(note) }
+                                Button("Copy") { copy(note.content) }
+                                Divider()
+                                Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
+                                    .disabled(!canChangeStatus)
                             }
                         }
-                        .contextMenu {
-                            Button("Open") { open(note) }
-                            Button("Copy") { copy(note.content) }
-                            Divider()
-                            Button(note.isCompleted ? "Restore" : "Done") { Task { await toggleCompleted(note) } }
-                                .disabled(!access.supportsCompletion())
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onContinuousHover { phase in
+                        if
+                            case let .active(location) = phase,
+                            let index = AgentNoteFanPosition.index(at: location, count: visible.count, size: fan.size),
+                            selectedIndex != start + index {
+                            selectedIndex = start + index
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 HStack {
                     Text(showingDone ? "\(visibleNotes.count) done notes" : "\(visibleNotes.count) notes · Select a card to copy or edit")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -429,7 +447,7 @@ public struct RoomNotesView: View {
         editing = true
     }
 
-    private func toggleCompleted(_ note: RoomNote) async {
+    private func advanceStatus(_ note: RoomNote) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
@@ -437,7 +455,10 @@ public struct RoomNotesView: View {
             guard await saveDraft() else { return }
         }
         do {
-            notes = try await access.perform(.setCompleted(id: note.id, completed: !note.isCompleted))
+            let operation: ManageRoomNotes.Operation = access.supportsStatus()
+                ? .setStatus(id: note.id, status: nextStatus(for: note))
+                : .setCompleted(id: note.id, completed: !note.isCompleted)
+            notes = try await access.perform(operation)
             noteID = nil
             originalContent = nil
             pendingID = UUID()
@@ -459,7 +480,13 @@ struct AgentNoteCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.65)).frame(width: 32, height: 4)
+            HStack {
+                RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.65)).frame(width: 32, height: 4)
+                Spacer()
+                if note.status == .pendingAcceptance {
+                    Text(note.status.title).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
+                }
+            }
             if let image = note.content.images.first {
                 RoomNoteThumbnail(image: image).frame(maxWidth: .infinity, maxHeight: 90)
             }
@@ -470,11 +497,37 @@ struct AgentNoteCard: View {
                 .padding(.trailing, 34)
         }
         .padding(18)
-        .frame(width: 184, height: 244)
+        .frame(width: AgentNoteFanPosition.cardSize.width, height: AgentNoteFanPosition.cardSize.height)
         .background(AgentNotePaper(color: color))
         .clipShape(RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(selected ? color.opacity(0.7) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5))
         .shadow(color: .black.opacity(selected ? 0.2 : 0.1), radius: selected ? 16 : 8, x: 0, y: 6)
+    }
+}
+
+private extension RoomNoteStatus {
+    var title: String {
+        switch self {
+        case .active: "Active"
+        case .pendingAcceptance: "Pending Acceptance"
+        case .done: "Done"
+        }
+    }
+
+    var symbol: Symbols {
+        switch self {
+        case .active: .circle
+        case .pendingAcceptance: .clockCircle
+        case .done: .checkmarkCircleFill
+        }
+    }
+
+    var actionTitle: String {
+        switch self {
+        case .active: "Restore Note"
+        case .pendingAcceptance: "Mark as Pending Acceptance"
+        case .done: "Mark as Done"
+        }
     }
 }
 

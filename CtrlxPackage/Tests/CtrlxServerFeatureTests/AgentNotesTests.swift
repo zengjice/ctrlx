@@ -150,7 +150,7 @@ struct AgentNotesTests {
         }
     }
 
-    @Test("Unreadable or future notes are retained rather than overwritten", arguments: ["{", #"{"version":5,"collections":[]}"#])
+    @Test("Unreadable or future notes are retained rather than overwritten", arguments: ["{", #"{"version":6,"collections":[]}"#])
     func invalidArchive(text: String) throws {
         let preferences = PreferencesService.inMemory()
         let original = Data(text.utf8)

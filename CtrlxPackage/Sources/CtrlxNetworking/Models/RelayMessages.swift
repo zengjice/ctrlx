@@ -70,6 +70,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let roomNotesRevision: UUID?
     public let supportsRoomNoteImages: Bool?
     public let supportsRoomNoteCompletion: Bool?
+    public let supportsRoomNoteStatus: Bool?
     /// nil on older Hosts; published once per repository, rather than per pane.
     public let worktreeRepositories: [RepositoryWorktreeStatus]?
     /// Absent on older hosts: viewers retain manual entry and send no lookup.
@@ -167,6 +168,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case roomNotesRevision
         case supportsRoomNoteImages
         case supportsRoomNoteCompletion
+        case supportsRoomNoteStatus
         case worktreeRepositories
         case supportsDirectoryBrowsing
         case supportsDirectoryCreation
@@ -279,7 +281,8 @@ public struct SessionStateMessage: Codable, Sendable {
         sessionTabLayouts: [UUID: RoomTabLayout]? = nil,
         roomNotesRevision: UUID? = nil,
         supportsRoomNoteImages: Bool? = nil,
-        supportsRoomNoteCompletion: Bool? = nil
+        supportsRoomNoteCompletion: Bool? = nil,
+        supportsRoomNoteStatus: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -299,6 +302,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.roomNotesRevision = roomNotesRevision
         self.supportsRoomNoteImages = supportsRoomNoteImages
         self.supportsRoomNoteCompletion = supportsRoomNoteCompletion
+        self.supportsRoomNoteStatus = supportsRoomNoteStatus
         self.sessionTabLayouts = sessionTabLayouts
         self.worktreeRepositories = worktreeRepositories
         self.supportsDirectoryBrowsing = supportsDirectoryBrowsing
@@ -417,7 +421,8 @@ public struct SessionStateMessage: Codable, Sendable {
             sessionTabLayouts: sessionTabLayouts,
             roomNotesRevision: roomNotesRevision,
             supportsRoomNoteImages: supportsRoomNoteImages,
-            supportsRoomNoteCompletion: supportsRoomNoteCompletion
+            supportsRoomNoteCompletion: supportsRoomNoteCompletion,
+            supportsRoomNoteStatus: supportsRoomNoteStatus
         )
     }
 }
