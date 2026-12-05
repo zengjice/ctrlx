@@ -217,6 +217,22 @@ struct TmuxKeyCsiParsingTests {
         #expect(TmuxKey.from(bytes: end) == [.end])
     }
 
+    @Test("Application-cursor arrows, Home and End remain named navigation keys")
+    func parsesApplicationCursorKeys() throws {
+        for (suffix, expected) in [("A", TmuxKey.up), ("B", .down), ("C", .right), ("D", .left), ("H", .home), ("F", .end)] {
+            let keys = TmuxKey.from(bytes: Data("\u{1B}O\(suffix)".utf8))
+            #expect(keys == [expected])
+            #expect(try JSONDecoder().decode([TmuxKey].self, from: JSONEncoder().encode(keys)) == [expected])
+        }
+    }
+
+    @Test("SS3 navigation preserves adjacent text, CSI keys and ordinary Alt+O")
+    func applicationCursorBoundaries() {
+        #expect(TmuxKey.from(bytes: Data("前\u{1B}OA\u{1B}OB后\u{1B}[C".utf8)) == [.text("前"), .up, .down, .text("后"), .right])
+        #expect(TmuxKey.from(bytes: Data("\u{1B}O".utf8)) == [.alt("O")])
+        #expect(TmuxKey.from(bytes: Data("\u{1B}Ox".utf8)) == [.alt("O"), .text("x")])
+    }
+
     @Test("Parses backtab")
     func parsesBacktab() {
         let backtab = Data([0x1B, 0x5B, 0x5A]) // ESC [ Z

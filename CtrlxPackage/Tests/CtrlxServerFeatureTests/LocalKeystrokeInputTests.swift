@@ -1,7 +1,7 @@
 #if os(macOS)
+    import ConcurrencyExtras
     import CtrlxCommon
     import CtrlxNetworking
-    import ConcurrencyExtras
     import Dependencies
     import Foundation
     import Testing
@@ -25,8 +25,11 @@
             #expect(commands == ["send-keys -t %7 -H 61 3b 0a e4 b8 ad"])
         }
 
-        @Test("Modified arrows survive parsing, wire transport and both tmux input paths",
-              arguments: ["A", "B", "C", "D"], 2 ... 8)
+        @Test(
+            "Modified arrows survive parsing, wire transport and both tmux input paths",
+            arguments: ["A", "B", "C", "D"],
+            2...8
+        )
         func modifiedArrowsReachTmux(direction: String, modifier: Int) async throws {
             let sequence = "\u{1B}[1;\(modifier)\(direction)"
             let wire = try JSONEncoder().encode(TmuxKey.from(bytes: Data(sequence.utf8)))
@@ -142,7 +145,9 @@
                 var content = ""
                 repeat {
                     content = try await tmux.capturePaneText(created.paneId, scrollback: true)
-                    if content.contains("CTRLX_STAGE18_OK") { break }
+                    if content.contains("CTRLX_STAGE18_OK") {
+                        break
+                    }
                     await Task.yield()
                 } while ContinuousClock.now < deadline
                 #expect(content.contains("CTRLX_STAGE18_OK"))
@@ -321,7 +326,9 @@
                 var content = ""
                 repeat {
                     content = try await tmux.capturePaneText(created.paneId, scrollback: true)
-                    if content.contains(input) { break }
+                    if content.contains(input) {
+                        break
+                    }
                     await Task.yield()
                 } while ContinuousClock.now < deadline
                 #expect(content.contains(input))
@@ -330,8 +337,8 @@
             }
         }
 
-        @Test("An isolated tmux PTY receives modified arrows verbatim", arguments: ["process", "control", "named"])
-        func modifiedArrowsReachRealPTY(transport: String) async throws {
+        @Test("An isolated tmux PTY receives modified and application-cursor arrows", arguments: ["process", "control", "named"], [false, true])
+        func modifiedArrowsReachRealPTY(transport: String, applicationCursor: Bool) async throws {
             let tmuxPath = try #require(TmuxBinaryLocator.liveValue.find())
             let socketPath = "/tmp/ctrlx-arrows-\(UUID().uuidString.prefix(8)).sock"
             defer { killTmuxServer(tmuxPath: tmuxPath, socketPath: socketPath) }
@@ -344,13 +351,31 @@
                 // Start the byte reader directly, without a login shell or
                 // the user's tmux config/history. Readiness is real PTY output,
                 // never an echoed command line containing the marker.
-                let probe = "stty raw -echo; printf 'ARROW_READY\\r\\n'; "
-                    + "dd bs=1 count=24 2>/dev/null | od -An -tx1; "
+                let probe = "stty raw -echo; " + (applicationCursor ? "printf '\\033[?1h'; " : "") + "printf 'ARROW_READY\\r\\n'; "
+                    + "dd bs=1 count=\(applicationCursor ? 12 : 24) 2>/dev/null | od -An -tx1; "
                     + "printf '\\r\\nARROW_DONE\\r\\n'; cat"
                 let created = try await ProcessRunner.liveValue.run(
                     tmuxPath,
-                    ["-f", "/dev/null", "-S", socketPath, "new-session", "-d", "-s", "arrows",
-                     "-x", "100", "-y", "24", "-P", "-F", "#{pane_id}", "/bin/sh", "-c", probe],
+                    [
+                        "-f",
+                        "/dev/null",
+                        "-S",
+                        socketPath,
+                        "new-session",
+                        "-d",
+                        "-s",
+                        "arrows",
+                        "-x",
+                        "100",
+                        "-y",
+                        "24",
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                        "/bin/sh",
+                        "-c",
+                        probe,
+                    ],
                     nil, 5
                 )
                 try #require(created.exitCode == 0)
@@ -372,12 +397,15 @@
                 var content = ""
                 repeat {
                     content = try await tmux.capturePaneText(paneId, scrollback: true)
-                    if content.contains("ARROW_READY") { break }
+                    if content.contains("ARROW_READY") {
+                        break
+                    }
                     await Task.yield()
-                } while ContinuousClock.now < readyDeadline
+                } while
+                    ContinuousClock.now < readyDeadline
                 try #require(content.contains("ARROW_READY"))
 
-                let sequence = ["D", "C", "A", "B"].map { "\u{1B}[1;2\($0)" }.joined()
+                let sequence = ["D", "C", "A", "B"].map { "\u{1B}\(applicationCursor ? "O" : "[1;2")\($0)" }.joined()
                 let keys = TmuxKey.from(bytes: Data(sequence.utf8))
                 if transport == "control" {
                     let sent = try await manager.sendKeystrokesIfConnected(
@@ -387,7 +415,7 @@
                 } else if transport == "named" {
                     // The guarded question opener uses tmux's named S-Left,
                     // which must produce the same bytes as the keyboard path.
-                    try await tmux.sendBatchKeys(paneId, keys: ["S-Left", "S-Right", "S-Up", "S-Down"])
+                    try await tmux.sendBatchKeys(paneId, keys: applicationCursor ? ["Left", "Right", "Up", "Down"] : ["S-Left", "S-Right", "S-Up", "S-Down"])
                 } else {
                     try await tmux.sendKeystrokes(paneId, keys: keys)
                 }
@@ -395,9 +423,12 @@
                 let outputDeadline = ContinuousClock.now.advanced(by: .seconds(5))
                 repeat {
                     content = try await tmux.capturePaneText(paneId, scrollback: true)
-                    if content.contains("ARROW_DONE") { break }
+                    if content.contains("ARROW_DONE") {
+                        break
+                    }
                     await Task.yield()
-                } while ContinuousClock.now < outputDeadline
+                } while
+                    ContinuousClock.now < outputDeadline
                 let hex = sequence.utf8.map { String(format: "%02x", $0) }.joined(separator: " ")
                 #expect(content.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(hex))
                 #expect(content.contains("ARROW_DONE"))
