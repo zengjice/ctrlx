@@ -1951,6 +1951,11 @@ expired authorization) create one **Workflow needs attention** alert per new
 blocking issue. A new error in a still-running task also alerts while the run is
 already paused; repeated checks of the same issue stay quiet. Manual Pause and
 End are silent; End is not successful completion.
+After writing a task, the Host waits up to five minutes for its authenticated
+submission receipt. Codex may compact its context before emitting that receipt;
+terminal input being written alone does not confirm acceptance. Missing receipts
+still pause the run without resending. A late receipt/result does not resume a
+paused run; the operator uses Continue after verification.
 Both Workflow alerts and actionable questions/approvals can display in foreground
 iOS. Question attention uses a question mark on session/tab rows, the iOS attention
 entry and Mac menu rows. Tool questions have their own pending IDs alongside

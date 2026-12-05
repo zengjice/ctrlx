@@ -1,3 +1,4 @@
+import Clocks
 import ConcurrencyExtras
 import CtrlxNetworking
 import Foundation
@@ -72,6 +73,81 @@ struct AgentWorkflowRunnerTests {
             try await Task.sleep(for: .milliseconds(1))
         }
         throw AgentWorkflowError("Timed out waiting for the test's workflow transition.")
+    }
+
+    private func waitForAcceptanceTimer(_ clock: TestClock<Duration>) async throws {
+        try await waitUntil {
+            do {
+                try await clock.checkSuspension()
+                return false
+            } catch is Clocks.SuspensionError {
+                return true
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func compactionCanDelayAcceptanceWithoutPausingOrResending(operatorPaused: Bool) async throws {
+        let fixture = try await fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = TestClock()
+        let probe = WorkflowDeliveryProbe()
+        let runner = AgentWorkflowRunner(store: fixture.store, transport: .init(inspect: { $0 }, prepare: { _, _ in }, write: { invocation, _ in
+            await probe.written(invocation, persistedStatus: .writing)
+        }), clock: AnyClock(clock), now: { now }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await runner.schedule(runID: fixture.run.id)
+        try await waitForAcceptanceTimer(clock)
+        let invocation = try #require(await probe.writes.first)
+        let instance = try #require(invocation.instance)
+        if operatorPaused {
+            try await fixture.store.update(runID: fixture.run.id) { $0.pause(reason: "Operator paused", operatorInitiated: true) }
+        }
+        // The reported Codex turn spent 75 seconds compacting before its input
+        // and UserPromptSubmit receipt became available.
+        await clock.advance(by: .seconds(75))
+        let waiting = try await fixture.store.snapshot().runs[0]
+        #expect(waiting.status == (operatorPaused ? .paused : .running))
+        #expect(waiting.invocations[0].status == .awaitingAcceptance)
+        #expect(waiting.issue == (operatorPaused ? "Operator paused" : nil))
+        try await runner.accepted(runID: fixture.run.id, invocationID: invocation.id, instance: instance, nativeTurnID: "delayed")
+        await clock.advance(by: .seconds(225))
+        let accepted = try await fixture.store.snapshot().runs[0]
+        #expect(accepted.invocations[0].status == .running)
+        #expect(accepted.issue == (operatorPaused ? "Operator paused" : nil))
+        #expect(await probe.writes.count == 1)
+        try await runner.succeeded(runID: fixture.run.id, result: .init(invocationID: invocation.id, nativeTurnID: "delayed", text: "Verified answer", completedAt: now), instance: instance)
+        if operatorPaused {
+            let paused = try await fixture.store.snapshot().runs[0]
+            #expect(paused.status == .paused && paused.issue == "Operator paused")
+            #expect(await probe.writes.count == 1)
+        } else {
+            try await waitUntil { await probe.writes.count == 3 }
+            #expect(try await fixture.store.snapshot().runs[0].status == .running)
+        }
+        await runner.shutdown()
+    }
+
+    @Test
+    func missingAcceptanceStillPausesAfterItsBoundedWaitWithoutResending() async throws {
+        let fixture = try await fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = TestClock()
+        let probe = WorkflowDeliveryProbe()
+        let runner = AgentWorkflowRunner(store: fixture.store, transport: .init(inspect: { $0 }, prepare: { _, _ in }, write: { invocation, _ in
+            await probe.written(invocation, persistedStatus: .writing)
+        }), clock: AnyClock(clock), now: { now }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await runner.schedule(runID: fixture.run.id)
+        try await waitForAcceptanceTimer(clock)
+        await clock.advance(by: .seconds(299))
+        #expect(try await fixture.store.snapshot().runs[0].status == .running)
+        await clock.advance(by: .seconds(1))
+        try await waitUntil { try await fixture.store.snapshot().runs[0].status == .paused }
+        let paused = try await fixture.store.snapshot().runs[0]
+        #expect(paused.invocations[0].status == .uncertain)
+        #expect(paused.issue?.contains("did not confirm task acceptance") == true)
+        await runner.schedule(runID: fixture.run.id)
+        #expect(await probe.writes.count == 1)
+        await runner.shutdown()
     }
 
     @Test
