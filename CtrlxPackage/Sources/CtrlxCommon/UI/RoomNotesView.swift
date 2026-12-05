@@ -15,7 +15,7 @@ public struct RoomNotesView: View {
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
-    @State private var notes: [RoomNote] = []
+    @State private var notes: [RoomNoteSummary] = []
     @State private var snapshotRevision: UUID?
     @State private var refreshBaseRevision: UUID?
     private struct RefreshID: Equatable {
@@ -30,6 +30,14 @@ public struct RoomNotesView: View {
 
     @State private var loading = true
     @State private var didLoad = false
+    private struct ContentRequest: Identifiable {
+        let id = UUID()
+        let note: RoomNoteSummary
+        var copy = false
+    }
+
+    @State private var contentRequest: ContentRequest?
+    @State private var deleting: RoomNoteSummary?
     @State private var loadError: String?
     @State private var busy = false
     @State private var originalContent: RoomNoteContent?
@@ -65,10 +73,13 @@ public struct RoomNotesView: View {
     }
 
     private var noteColor: Color {
-        AgentNotePalette.color(at: noteID.flatMap { id in notes.firstIndex { $0.id == id } } ?? 0)
+        if notes.first(where: { $0.id == noteID })?.status == .pendingAcceptance {
+            return .gray
+        }
+        return AgentNotePalette.color(at: noteID.flatMap { id in notes.firstIndex { $0.id == id } } ?? 0)
     }
 
-    private var visibleNotes: [RoomNote] {
+    private var visibleNotes: [RoomNoteSummary] {
         notes.filter { $0.isCompleted == showingDone }
     }
 
@@ -76,7 +87,7 @@ public struct RoomNotesView: View {
         notes.count(where: \.isCompleted)
     }
 
-    private func nextStatus(for note: RoomNote) -> RoomNoteStatus {
+    private func nextStatus(for note: RoomNoteSummary) -> RoomNoteStatus {
         access.supportsStatus() ? note.status.next : note.isCompleted ? .active : .done
     }
 
@@ -127,14 +138,14 @@ public struct RoomNotesView: View {
                 }
                 .padding(.horizontal, 20).padding(.bottom, 10)
             }
-            if loading {
+            if editing {
+                editor
+            } else if loading {
                 ProgressView("Loading Room notes…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !didLoad {
                 ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load this Room's notes.")
-            } else if editing {
-                editor
             } else {
-                cards
+                cards.disabled(contentRequest != nil)
             }
         }
         .background {
@@ -146,6 +157,20 @@ public struct RoomNotesView: View {
                 }
         }
         .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.1)))
+        .overlay {
+            if contentRequest != nil {
+                VStack(spacing: 12) {
+                    ProgressView("Opening note…")
+                    Button("Cancel") { contentRequest = nil }
+                }
+                .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .alert(item: $deleting) { note in
+            Alert(title: Text("Delete Note?"), message: Text("This permanently deletes the note and its images from this Room on all devices."), primaryButton: .destructive(Text("Delete")) {
+                Task { await deleteNote(note) }
+            }, secondaryButton: .cancel())
+        }
         .opacity(closing ? 0 : 1)
         .scaleEffect(closing && !reduceMotion ? 0.96 : 1, anchor: .bottom)
         .disabled(busy || closing)
@@ -157,6 +182,24 @@ public struct RoomNotesView: View {
             .task(id: RefreshID(revision: access.revision(), busy: busy)) {
                 guard !busy else { return }
                 await reload()
+            }
+            .task(id: contentRequest?.id) {
+                guard let request = contentRequest else { return }
+                do {
+                    let note = try await access.content(request.note)
+                    try Task.checkCancellation()
+                    guard contentRequest?.id == request.id, !closing else { return }
+                    if request.copy {
+                        copy(note.content)
+                    } else {
+                        openContent(note)
+                    }
+                    contentRequest = nil
+                } catch {
+                    guard !Task.isCancelled, contentRequest?.id == request.id else { return }
+                    self.error = error.localizedDescription
+                    contentRequest = nil
+                }
             }
             .task(id: closing) {
                 guard closing else { return }
@@ -196,6 +239,9 @@ public struct RoomNotesView: View {
                         .accessibilityHint(nextStatus(for: note).actionTitle)
                         .accessibilityIdentifier("agent-note-editor-done")
                     Button { copy(draft) } label: { Label("Copy", symbol: .docOnDoc) }.disabled(!hasContent)
+                    Button(role: .destructive) { deleting = note } label: { Symbols.trash.image }
+                        .help("Delete Note").accessibilityLabel("Delete Note")
+                        .accessibilityIdentifier("agent-note-editor-delete")
                 }
                 Spacer()
                 #if os(macOS)
@@ -234,10 +280,10 @@ public struct RoomNotesView: View {
                             let position = AgentNoteFanPosition(index: index, count: visible.count, width: geometry.size.width)
                             let positioned = (expanded && !closing) || reduceMotion
                             Button { open(note) } label: {
-                                AgentNoteCard(note: note, colorIndex: start + index, selected: selectedIndex == start + index)
+                                AgentNoteCard(note: note, colorIndex: notes.firstIndex(where: { $0.id == note.id }) ?? 0, selected: selectedIndex == start + index, thumbnail: access.thumbnail)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Note \(start + index + 1): \(String(note.text.prefix(100)))")
+                            .accessibilityLabel("Note \(start + index + 1): \(String(note.preview.prefix(100)))")
                             .accessibilityHint("Open and select all text")
                             .accessibilityValue(note.status.title + (selectedIndex == start + index ? ", Selected" : ""))
                             .accessibilityIdentifier("agent-note-open-\(note.id)")
@@ -270,10 +316,11 @@ public struct RoomNotesView: View {
                             .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.4, bounce: 0.18).delay(Double(index) * 0.018), value: expanded && !closing)
                             .contextMenu {
                                 Button("Open") { open(note) }
-                                Button("Copy") { copy(note.content) }
+                                Button("Copy") { contentRequest = .init(note: note, copy: true) }
                                 Divider()
                                 Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
                                     .disabled(!canChangeStatus)
+                                Button("Delete", role: .destructive) { deleting = note }
                             }
                         }
                     }
@@ -377,7 +424,7 @@ public struct RoomNotesView: View {
 
     private func updateNotes(_ operation: ManageRoomNotes.Operation) async throws {
         let observedRevision = access.revision()
-        let loaded = try await access.update(operation, notes)
+        let loaded = try await access.load(operation)
         try Task.checkCancellation()
         notes = loaded.notes
         snapshotRevision = loaded.revision
@@ -411,6 +458,7 @@ public struct RoomNotesView: View {
 
     private func finish(animated: Bool) async -> Bool {
         guard !busy else { return false }
+        contentRequest = nil
         busy = true
         defer { busy = false }
         if closing {
@@ -430,6 +478,7 @@ public struct RoomNotesView: View {
 
     private func beginNew() async {
         guard !busy else { return }
+        contentRequest = nil
         busy = true
         defer { busy = false }
         guard await saveDraft() else { return }
@@ -453,7 +502,11 @@ public struct RoomNotesView: View {
         selectedIndex = 0
     }
 
-    private func open(_ note: RoomNote) {
+    private func open(_ note: RoomNoteSummary) {
+        contentRequest = .init(note: note)
+    }
+
+    private func openContent(_ note: RoomNote) {
         originalContent = note.content
         noteID = note.id
         draft = note.content
@@ -461,7 +514,24 @@ public struct RoomNotesView: View {
         editing = true
     }
 
-    private func advanceStatus(_ note: RoomNote) async {
+    private func deleteNote(_ note: RoomNoteSummary) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await updateNotes(.delete(id: note.id))
+            if noteID == note.id {
+                noteID = nil
+                originalContent = nil
+                draft = .init()
+                pendingID = UUID()
+                editing = false
+            }
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func advanceStatus(_ note: RoomNoteSummary) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
@@ -484,12 +554,13 @@ public struct RoomNotesView: View {
 }
 
 struct AgentNoteCard: View {
-    let note: RoomNote
+    let note: RoomNoteSummary
     let colorIndex: Int
     var selected = false
+    let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
 
     private var color: Color {
-        AgentNotePalette.color(at: colorIndex)
+        note.status == .pendingAcceptance ? .gray : AgentNotePalette.color(at: colorIndex)
     }
 
     var body: some View {
@@ -501,12 +572,12 @@ struct AgentNoteCard: View {
                     Text(note.status.title).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
                 }
             }
-            if let image = note.content.images.first {
-                RoomNoteThumbnail(image: image).frame(maxWidth: .infinity, maxHeight: 90)
+            if note.imageID != nil {
+                AgentNotePreview(note: note, thumbnail: thumbnail).frame(maxWidth: .infinity, maxHeight: 90)
             }
             Text(note.preview).font(.system(size: 14)).foregroundStyle(.primary)
                 .strikethrough(note.isCompleted)
-                .lineLimit(note.richContent == nil ? 9 : 4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .lineLimit(note.imageID == nil ? 9 : 4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary)
                 .padding(.trailing, 34)
         }
@@ -516,6 +587,35 @@ struct AgentNoteCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(selected ? color.opacity(0.7) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5))
         .shadow(color: .black.opacity(selected ? 0.2 : 0.1), radius: selected ? 16 : 8, x: 0, y: 6)
+    }
+}
+
+private struct AgentNotePreview: View {
+    let note: RoomNoteSummary
+    let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
+    @State private var image: RoomNoteImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image {
+                RoomNoteThumbnail(image: image)
+            } else {
+                Symbols.photo.image.foregroundStyle(.secondary).accessibilityLabel(failed ? "Image preview unavailable" : "Image note")
+            }
+        }
+        .task(id: note.imageID) {
+            image = nil
+            failed = false
+            do {
+                let preview = try await thumbnail(note)
+                try Task.checkCancellation()
+                image = preview
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
+        }
     }
 }
 

@@ -3767,7 +3767,7 @@
                 if case let .manageRoomNotes(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
-                        return try CommandResponseMessage(commandId: command.id, success: true, roomNotes: self.handleRoomNotes(spec, senderID: viewerId))
+                        return try CommandResponseMessage(commandId: command.id, success: true, roomNotes: await self.handleRoomNotes(spec, senderID: viewerId))
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .resourceTab(spec) = command.command {
@@ -4397,7 +4397,8 @@
                     supportsRoomNoteImages: true,
                     supportsRoomNoteCompletion: true,
                     supportsRoomNoteStatus: true,
-                    supportsRoomNoteSync: true
+                    supportsRoomNoteSync: true,
+                    supportsRoomNoteCatalog: true
                 )
             }
 

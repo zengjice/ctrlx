@@ -307,6 +307,125 @@ struct RoomNoteCompletionTests {
         }
     }
 
+    @Test("Permanent deletion requires confirmation and retains editor drafts on failure", arguments: ["cancel", "confirm", "failure"])
+    func nativeDelete(action: String) async throws {
+        try await withMainSerialExecutor {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+                let id = try #require(try store.save("Keep original", for: scope))
+                var deletes = 0
+                let access = RoomNotesAccess(revision: { store.revision }) { operation in
+                    if case .delete = operation {
+                        deletes += 1
+                        if action == "failure" {
+                            throw RoomNotesWire.Failure("Host disconnected")
+                        }
+                    }
+                    return try store.apply(operation, for: scope)
+                }
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: RoomNotesView(access: access, title: "Delete Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    if let sheet = window.attachedSheet {
+                        window.endSheet(sheet)
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+                try await press("agent-note-open-\(id)", in: window)
+                _ = try await waitFor("agent-note-editor", in: window)
+                @MainActor
+                func editor(_ view: NSView) -> AgentNoteNativeTextView? {
+                    (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor($0) }.first
+                }
+                let text = try #require(editor(host))
+                text.insertText("Unsaved draft", replacementRange: .init(location: 0, length: (text.string as NSString).length))
+                await Task.megaYield()
+                try await press("agent-note-editor-delete", in: window)
+                for _ in 0..<100 where window.attachedSheet == nil {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let sheet = try #require(window.attachedSheet)
+                #expect(deletes == 0 && store.notes(for: scope).first?.text == "Keep original")
+                @MainActor
+                func button(_ view: NSView, title: String) -> NSButton? {
+                    if let button = view as? NSButton, button.title == title {
+                        return button
+                    }
+                    return view.subviews.lazy.compactMap { button($0, title: title) }.first
+                }
+                let root = try #require(sheet.contentView)
+                let control = try #require(button(root, title: action == "cancel" ? "Cancel" : "Delete"))
+                control.performClick(nil)
+                if action == "cancel" {
+                    await Task.megaYield()
+                    #expect(deletes == 0 && text.string == "Unsaved draft")
+                } else {
+                    for _ in 0..<100 where deletes == 0 {
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    #expect(deletes == 1)
+                    if action == "failure" {
+                        _ = try await waitFor("agent-note-editor", in: window)
+                        #expect(text.string == "Unsaved draft" && store.notes(for: scope).first?.text == "Keep original")
+                    } else {
+                        for _ in 0..<100 where !store.notes(for: scope).isEmpty {
+                            try await Task.sleep(for: .milliseconds(20))
+                        }
+                        #expect(store.notes(for: scope).isEmpty && AgentNotesStore().notes(for: scope).isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Slow image previews do not block list display or opening the selected note")
+    func nativeLazyOpening() async throws {
+        try await withMainSerialExecutor {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let note = RoomNote(
+                id: UUID(),
+                text: "Open without previews",
+                createdAt: .distantPast,
+                updatedAt: .distantPast,
+                richContent: .init(blocks: [.text("Open without previews"), .image(.init(data: Data([1]), format: .png))])
+            )
+            let summary = RoomNoteSummary(note), revision = UUID()
+            var reads = 0
+            let access = RoomNotesAccess(revision: { revision }, load: { _ in ([summary], revision) }, content: { _ in
+                reads += 1
+                return note
+            }, thumbnail: { _ in
+                try await Task.sleep(for: .seconds(30))
+                return nil
+            }) { _ in
+                Issue.record("The list must not load all note bodies")
+                return []
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: RoomNotesView(access: access, title: "Lazy Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
+            window.orderBack(nil)
+            defer { window.contentView = nil
+                window.close()
+            }
+            _ = try await waitFor("agent-note-open-\(note.id)", in: window)
+            #expect(reads == 0)
+            try await press("agent-note-open-\(note.id)", in: window)
+            _ = try await waitFor("agent-note-editor", in: window)
+            #expect(reads == 1)
+        }
+    }
+
     private func element(_ id: String, in root: Any) -> NSObject? {
         guard let object = root as? NSObject else { return nil }
         let selector = NSSelectorFromString("accessibilityIdentifier")

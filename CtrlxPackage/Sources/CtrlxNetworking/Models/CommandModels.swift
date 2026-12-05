@@ -1492,6 +1492,7 @@ public extension CommandType {
              .checkCtrlXAppUpdate,
              .installCtrlXAppUpdate,
              .manageAgentWorkflows,
+             .manageRoomNotes,
              .manageOrbieChat,
              .browseFiles,
              .createSessionDirectory,

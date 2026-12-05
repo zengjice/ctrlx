@@ -1,0 +1,112 @@
+import CtrlxNetworking
+import Dependencies
+import Foundation
+
+/// A bounded, connection-local cache, never a second persistent notes archive.
+@MainActor
+final public class RoomNotesMemoryCache {
+    private static let maximumBodies = 32
+    private static let maximumPreviews = 64
+    private struct Body {
+        let roomID: UUID
+        let note: RoomNote
+        let contentID: String
+        var bytes: Int {
+            note.text.utf8.count + note.content.images.reduce(0) { $0 + $1.data.count }
+        }
+    }
+
+    private struct Preview {
+        let roomID: UUID
+        let id: UUID
+        let imageID: String
+        let image: RoomNoteImage?
+    }
+
+    private var bodies: [Body] = []
+    private var previews: [Preview] = []
+    private(set) var epoch = UUID()
+    @Dependency(RoomNoteThumbnailClient.self) private var thumbnails
+
+    public init() { }
+
+    func note(_ summary: RoomNoteSummary, roomID: UUID) -> RoomNote? {
+        guard let index = bodies.firstIndex(where: { $0.roomID == roomID && $0.note.id == summary.id && $0.contentID == summary.contentID }) else { return nil }
+        let body = bodies.remove(at: index)
+        bodies.append(body)
+        return summary.restoring(body.note.content)
+    }
+
+    func known(roomID: UUID) -> [RoomNote] {
+        bodies.filter { $0.roomID == roomID }.map(\.note)
+    }
+
+    func remember(_ notes: [RoomNote], roomID: UUID, epoch: UUID) async throws {
+        let changed = notes.filter { note in !bodies.contains { $0.roomID == roomID && $0.note.id == note.id && $0.note.content == note.content } }
+        let prepared = await RoomNotesCoding.summaries(changed)
+        try check(epoch)
+        // Host lists start with the newest notes. Admit them last so batch
+        // eviction favors the front of the list.
+        for (note, summary) in zip(changed, prepared).reversed() {
+            bodies.removeAll { $0.roomID == roomID && $0.note.id == note.id }
+            let entry = Body(roomID: roomID, note: note, contentID: summary.contentID)
+            let budget = 64 * 1_024 * 1_024
+            guard entry.bytes <= budget else { continue }
+            while !bodies.isEmpty, bodies.count >= Self.maximumBodies || bodies.reduce(0, { $0 + $1.bytes }) + entry.bytes > budget {
+                bodies.removeFirst()
+            }
+            bodies.append(entry)
+        }
+    }
+
+    func preview(_ summary: RoomNoteSummary, roomID: UUID) -> (image: RoomNoteImage?, cached: Bool) {
+        guard let index = previews.firstIndex(where: { $0.roomID == roomID && $0.id == summary.id && $0.imageID == summary.imageID }) else { return (nil, false) }
+        let entry = previews.remove(at: index)
+        previews.append(entry)
+        return (entry.image, true)
+    }
+
+    /// Preserve small previews before releasing legacy bodies. Interleave the
+    /// Active and Done list fronts so either filter can use the bounded cache.
+    func preparePreviews(_ notes: [RoomNote], summaries: [RoomNoteSummary], roomID: UUID, epoch: UUID) async throws {
+        var active = zip(notes, summaries).lazy.filter { !$0.0.isCompleted && $0.1.imageID != nil }.makeIterator()
+        var done = zip(notes, summaries).lazy.filter { $0.0.isCompleted && $0.1.imageID != nil }.makeIterator()
+        for index in 0..<Self.maximumPreviews {
+            let next = index.isMultiple(of: 2) ? (active.next() ?? done.next()) : (done.next() ?? active.next())
+            guard let (note, summary) = next, let image = note.content.images.first else { break }
+            guard
+                !bodies.contains(where: { $0.roomID == roomID && $0.note.id == note.id && $0.contentID == summary.contentID }),
+                !preview(summary, roomID: roomID).cached else { continue }
+            let rendered = await thumbnails.preview(image)
+            try check(epoch)
+            rememberPreview(rendered, summary: summary, roomID: roomID)
+        }
+    }
+
+    func rememberPreview(_ image: RoomNoteImage?, summary: RoomNoteSummary, roomID: UUID) {
+        guard let imageID = summary.imageID else { return }
+        previews.removeAll { $0.roomID == roomID && $0.id == summary.id }
+        guard (image?.data.count ?? 0) <= 8 * 1_024 * 1_024 else { return }
+        while !previews.isEmpty, previews.count >= Self.maximumPreviews || previews.reduce(0, { $0 + ($1.image?.data.count ?? 0) }) + (image?.data.count ?? 0) > 8 * 1_024 * 1_024 {
+            previews.removeFirst()
+        }
+        previews.append(.init(roomID: roomID, id: summary.id, imageID: imageID, image: image))
+    }
+
+    func reconcile(_ summaries: [RoomNoteSummary], roomID: UUID) {
+        let versions = Dictionary(summaries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        bodies.removeAll { $0.roomID == roomID && versions[$0.note.id]?.contentID != $0.contentID }
+        previews.removeAll { $0.roomID == roomID && versions[$0.id]?.imageID != $0.imageID }
+    }
+
+    func check(_ epoch: UUID) throws {
+        try Task.checkCancellation()
+        guard self.epoch == epoch else { throw ViewerRelayClientError.notConnected }
+    }
+
+    func reset() {
+        epoch = UUID()
+        bodies.removeAll()
+        previews.removeAll()
+    }
+}

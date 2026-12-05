@@ -238,6 +238,18 @@ path without requiring an archive migration. Serialization and image thumbnail
 generation run outside the UI actor; card thumbnails are reused until their image
 changes. Write receipts also suppress duplicate refreshes from delayed broadcasts.
 
+Hosts also advertise on-demand note reads. The list first downloads only text
+previews, timestamps, status and content identifiers; visible cards fetch bounded
+JPEG previews independently. Opening or copying a note downloads only that note's
+original content, with up to four version-checked pages in flight. A bounded,
+connection-local memory cache reuses original bodies and previews across panel
+opens. Status-only edits keep the body cache; changed content invalidates it, and
+disconnecting or changing Hosts clears it. Original PNG/JPEG data is never replaced
+by a thumbnail. Old Hosts retain the existing full-collection read protocol.
+Their downloaded responses also seed bounded small previews for the first pages
+of both Active (including Pending Acceptance) and Done, so filtering the card list
+can reuse images whose original bodies no longer fit in the cache.
+
 A new note opens with the editor focused. Paste text or an image at the caret,
 including between existing text, and use **Save & Close**. Mac and iOS share the
 same inline content. Image-only notes also save; selecting an image allows normal
@@ -271,10 +283,14 @@ keeps that card selected even when the paper overlaps another card.
 Notes advance from **Active** to **Pending Acceptance** to **Done**. The gray
 lower-right button shows a hollow circle, clock, or filled checkmark for the
 current state. The first click keeps the note in the active list with a
-**Pending Acceptance** label; the second moves it to Done. The editor and card
+**Pending Acceptance** label and gray paper; the second moves it to Done. The editor and card
 context menu offer the same next-state action alongside Copy.
 Changing status saves any editor changes first. Done moves the note out of the active list;
-it never deletes text or images. The trash-style **Done Notes** button at the lower-right
+it never deletes text or images. **Delete Note** in the editor and **Delete** in
+the card context menu permanently remove a saved note, including its images,
+from every device after confirmation. Cancel keeps the note; a failed deletion
+keeps the editor draft. Permanent deletion is available in every status and is
+separate from the status button. The trash-style **Done Notes** button at the lower-right
 of the list shows the completed count and opens the retained notes, even when no
 active notes remain. Open a completed note to read/edit it, or choose **Restore**
 to return it to Active. Status is stored on the Host and shared across Mac and

@@ -103,6 +103,8 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsRoomNoteCompletion = false
     public private(set) var hostSupportsRoomNoteStatus = false
     public private(set) var hostSupportsRoomNoteSync = false
+    public private(set) var hostSupportsRoomNoteCatalog = false
+    let roomNotesCache = RoomNotesMemoryCache()
     public var hostSupportsRoomNotes: Bool {
         roomNotesRevision != nil
     }
@@ -428,6 +430,8 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = false
             hostSupportsRoomNoteStatus = false
             hostSupportsRoomNoteSync = false
+            hostSupportsRoomNoteCatalog = false
+            roomNotesCache.reset()
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -646,6 +650,10 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
         case let .manageRoomNotes(request):
             switch request.operation {
+            case .catalog,
+                 .content,
+                 .thumbnail:
+                guard hostSupportsRoomNoteCatalog else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to load notes on demand.")) }
             case .synchronize,
                  .readChanges,
                  .savePatch:
@@ -1516,6 +1524,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = sessionState.supportsRoomNoteCompletion == true
             hostSupportsRoomNoteStatus = sessionState.supportsRoomNoteStatus == true
             hostSupportsRoomNoteSync = sessionState.supportsRoomNoteSync == true
+            hostSupportsRoomNoteCatalog = sessionState.supportsRoomNoteCatalog == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2158,6 +2167,8 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = false
             hostSupportsRoomNoteStatus = false
             hostSupportsRoomNoteSync = false
+            hostSupportsRoomNoteCatalog = false
+            roomNotesCache.reset()
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

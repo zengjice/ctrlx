@@ -17,9 +17,10 @@ struct RoomNotesProtocolTests {
     func roundTrip() throws {
         let room = UUID()
         let note = RoomNote(id: UUID(), text: "  A thought 👩🏽‍💻\n", createdAt: .distantPast, updatedAt: .distantFuture)
-        let operations: [ManageRoomNotes.Operation] = [.list, .synchronize(knownContentIDs: [note.id: note.content.contentID]), .readChanges(offset: 10, revision: UUID(), snapshotID: UUID()), .savePatch(id: note.id, patch: .init(content: note.content, original: nil), expectedContentID: nil), .save(id: note.id, text: note.text, expectedText: nil), .setCompleted(id: note.id, completed: true), .setCompleted(id: note.id, completed: false), .setStatus(id: note.id, status: .pendingAcceptance), .setStatus(id: note.id, status: .done), .setStatus(id: note.id, status: .active), .delete(id: note.id), .importLegacy([note])]
+        let operations: [ManageRoomNotes.Operation] = [.list, .catalog(offset: 0, revision: nil), .content(id: note.id, contentID: note.content.contentID, offset: 0), .thumbnail(id: note.id, imageID: "image-hash"), .synchronize(knownContentIDs: [note.id: note.content.contentID]), .readChanges(offset: 10, revision: UUID(), snapshotID: UUID()), .savePatch(id: note.id, patch: .init(content: note.content, original: nil), expectedContentID: nil), .save(id: note.id, text: note.text, expectedText: nil), .setCompleted(id: note.id, completed: true), .setCompleted(id: note.id, completed: false), .setStatus(id: note.id, status: .pendingAcceptance), .setStatus(id: note.id, status: .done), .setStatus(id: note.id, status: .active), .delete(id: note.id), .importLegacy([note])]
         for operation in operations {
             let command = ManageRoomNotes(roomID: room, operation: operation).commandType
+            #expect(command.usesFileRequestQueue)
             #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command)) == command)
         }
         let reply = RoomNotesReply.chunk(.init(revision: UUID(), offset: 0, total: 2, data: Data("[]".utf8)))
@@ -37,6 +38,7 @@ struct RoomNotesProtocolTests {
         let note = RoomNote(id: UUID(), text: "SECRET_IMPORT", createdAt: .distantPast, updatedAt: .distantPast)
         let operations: [ManageRoomNotes.Operation] = [
             .list, .read(offset: 10, revision: UUID()),
+            .catalog(offset: 0, revision: nil), .content(id: note.id, contentID: "SECRET_HASH", offset: 0), .thumbnail(id: note.id, imageID: "SECRET_HASH"),
             .save(id: UUID(), text: "SECRET_NEW", expectedText: "SECRET_OLD"),
             .delete(id: UUID()), .importLegacy([note]),
             .setStatus(id: note.id, status: .pendingAcceptance),
@@ -45,7 +47,7 @@ struct RoomNotesProtocolTests {
             .readChanges(offset: 10, revision: UUID(), snapshotID: UUID()),
             .savePatch(id: note.id, patch: .init(content: .init(text: "SECRET_NEW"), original: nil), expectedContentID: "SECRET_HASH"),
         ]
-        let names = ["list", "read", "save", "delete", "importLegacy", "setStatus", "importChunk", "synchronize", "readChanges", "savePatch"]
+        let names = ["list", "read", "catalog", "content", "thumbnail", "save", "delete", "importLegacy", "setStatus", "importChunk", "synchronize", "readChanges", "savePatch"]
         for (operation, name) in zip(operations, names) {
             let summary = ManageRoomNotes(roomID: room, operation: operation).commandType.diagnosticDescription
             #expect(summary == "manageRoomNotes.\(name) roomID=\(room.uuidString)")
@@ -70,7 +72,8 @@ struct RoomNotesProtocolTests {
         #expect(old.supportsRoomNoteCompletion == nil)
         #expect(old.supportsRoomNoteStatus == nil)
         #expect(old.supportsRoomNoteSync == nil)
-        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision, supportsRoomNoteImages: true, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true, supportsRoomNoteSync: true)
+        #expect(old.supportsRoomNoteCatalog == nil)
+        let state = SessionStateMessage(pairId: "host", paneStates: [:], roomNotesRevision: revision, supportsRoomNoteImages: true, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true, supportsRoomNoteSync: true, supportsRoomNoteCatalog: true)
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).roomNotesRevision == revision)
         #expect(state.withPairId("viewer").roomNotesRevision == revision)
         #expect(state.withPairId("viewer").supportsRoomNoteImages == true)
@@ -78,6 +81,10 @@ struct RoomNotesProtocolTests {
         #expect(state.withPairId("viewer").supportsRoomNoteStatus == true)
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).supportsRoomNoteStatus == true)
         #expect(state.withPairId("viewer").supportsRoomNoteSync == true)
+        #expect(state.withPairId("viewer").supportsRoomNoteCatalog == true)
+        #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).supportsRoomNoteCatalog == true)
+        let thumbnail = RoomNotesReply.thumbnail(imageID: "image-hash", image: .init(data: Data([1, 2, 3]), format: .jpeg))
+        #expect(try JSONDecoder().decode(RoomNotesReply.self, from: JSONEncoder().encode(thumbnail)) == thumbnail)
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).supportsRoomNoteSync == true)
     }
 }
