@@ -179,6 +179,8 @@ Git directory, then the home directory, without taking the other side's Files pa
 Tab shortcuts include terminals, Git, Files and Browser tabs, follow drag-reordered
 positions, and wrap within the focused split. Command-Shift-[ / ] is no longer
 bound. Extended actions use the same Command-Option modifiers as navigation.
+Terminal arrows remain navigation keys in both normal and application-cursor
+mode, including after Exit and Resume; they do not become literal A/B/C/D text.
 Command-T inherits the focused terminal's directory and focuses the new bottom
 pane. It requires a visible terminal; remote Hosts must advertise split sizing.
 Rich-text and control-sequence copy remain menu actions without default shortcuts.

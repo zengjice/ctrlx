@@ -123,7 +123,7 @@ public extension TmuxKey {
     /// This is the inverse of what tmux send-keys does - we take what SwiftTerm gives us
     /// and convert it back to logical keystrokes.
     ///
-    /// Supports both legacy CSI sequences (e.g., `ESC [ C` for Right) and the kitty
+    /// Supports CSI and application-cursor SS3 navigation sequences, and the kitty
     /// keyboard protocol's CSI u encoding (e.g., `ESC [ 97 ; 5 u` for Ctrl+A).
     ///
     /// - Parameter data: Raw bytes from the terminal (e.g., from TerminalViewDelegate.send)
@@ -147,6 +147,20 @@ public extension TmuxKey {
             // Check for escape sequence
             if byte == 0x1B, index + 1 < data.endIndex {
                 let nextByte = data[index + 1]
+
+                // Application cursor mode uses ESC O instead of ESC [.
+                // Decode navigation before the Alt/Meta fallback can split it.
+                if nextByte == 0x4F, index + 2 < data.endIndex {
+                    let finalByte = data[index + 2]
+                    if
+                        [0x41, 0x42, 0x43, 0x44, 0x48, 0x46].contains(finalByte),
+                        let parsed = mapCsiFinalByte(params: [], finalByte: finalByte, nextIndex: index + 3) {
+                        flushText()
+                        result.append(contentsOf: parsed.keys)
+                        index = parsed.nextIndex
+                        continue
+                    }
+                }
 
                 // CSI sequence: ESC [
                 if nextByte == 0x5B, index + 2 < data.endIndex {

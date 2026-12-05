@@ -133,8 +133,11 @@
             #expect(input == [.shiftEnter])
         }
 
-        @Test("Shift+arrows reach the shared Host/Viewer input callback with modifiers",
-              arguments: ["A", "B", "C", "D"], [false, true])
+        @Test(
+            "Shift+arrows reach the shared Host/Viewer input callback with modifiers",
+            arguments: ["A", "B", "C", "D"],
+            [false, true]
+        )
         func shiftedArrowsReachPaneInput(direction: String, afterIMECommit: Bool) throws {
             let (window, view) = makeTerminalWindow()
             var input: [TmuxKey] = []
@@ -161,7 +164,7 @@
             case "C": (scalar, code) = (NSRightArrowFunctionKey, 124)
             default: (scalar, code) = (NSLeftArrowFunctionKey, 123)
             }
-            let characters = String(try #require(UnicodeScalar(scalar)))
+            let characters = try String(#require(UnicodeScalar(scalar)))
             let event = try #require(makeKeyEvent(
                 window: window,
                 characters: characters,
@@ -175,6 +178,29 @@
             #expect(!view.interceptTerminalKeyDown(event))
             view.terminalView.keyDown(with: event)
             #expect(input == [.text("\u{1B}[1;2\(direction)")])
+        }
+
+        @Test("Mac Host/Viewer arrows remain navigation after application-cursor mode changes", arguments: ["A", "B", "C", "D"])
+        func arrowsSurviveCursorModeChanges(direction: String) throws {
+            let (window, view) = makeTerminalWindow()
+            var input: [TmuxKey] = []
+            view.onInput = { input.append(contentsOf: $0) }
+            #expect(view.focusTerminal())
+            let (scalar, code, key): (Int, UInt16, TmuxKey) = switch direction {
+            case "A": (NSUpArrowFunctionKey, 126, .up)
+            case "B": (NSDownArrowFunctionKey, 125, .down)
+            case "C": (NSRightArrowFunctionKey, 124, .right)
+            default: (NSLeftArrowFunctionKey, 123, .left)
+            }
+            let characters = try String(#require(UnicodeScalar(scalar)))
+            let event = try #require(makeKeyEvent(window: window, characters: characters, charactersIgnoringModifiers: characters, modifierFlags: [.function, .numericPad], keyCode: code))
+            for mode in ["l", "h", "l"] {
+                view.terminalView.feed(text: "\u{1b}[?1\(mode)")
+                input.removeAll()
+                #expect(!view.interceptTerminalKeyDown(event))
+                view.terminalView.keyDown(with: event)
+                #expect(input == [key])
+            }
         }
 
         private func makeTerminalWindow() -> (NSWindow, InteractiveTerminalView) {
