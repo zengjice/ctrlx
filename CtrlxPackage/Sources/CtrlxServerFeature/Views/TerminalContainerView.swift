@@ -1,6 +1,7 @@
 import AppKit
 import CtrlxCommon
 import CtrlxNetworking
+import Dependencies
 import Logging
 import SwiftTerm
 import SwiftUI
@@ -395,6 +396,29 @@ struct TerminalContainerView: NSViewRepresentable {
                 }
             }
 
+            terminalView.onNotePaste = { [weak self] content in
+                guard let self, let pane = self.paneState else { return }
+                self.quickActionEndpoint?.recordInput()
+                self.keyCoalescer.flushPending()
+                let generation = self.inputGeneration
+                let previous = self.pendingKeyTask
+                self.pendingKeyTask = Task { @MainActor [weak self] in
+                    await previous?.value
+                    guard let self, !Task.isCancelled, self.inputGeneration == generation, let tmux = self.tmuxService else { return }
+                    do {
+                        @Dependency(RoomNotePasteClient.self) var paste
+                        let parts = try await paste.localPastes(content)
+                        for part in parts {
+                            try Task.checkCancellation()
+                            guard self.inputGeneration == generation else { return }
+                            try await tmux.loadAndPasteBuffer(target: pane.paneId, content: part, bufferName: "ctrlx-note-\(UUID())", preserveLineFeeds: true, expectedWorkspacePane: pane.workspaceIdentity)
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch { self.terminalView.presentError(error) }
+                }
+            }
+
             // Wire up title change handling
             terminalView.onTitleChange = { [weak self] title in
                 self?.handleTitleChange(title)
@@ -556,6 +580,7 @@ struct TerminalContainerView: NSViewRepresentable {
             terminalView.onInput = nil
             terminalView.onRawInput = nil
             terminalView.onFileDrop = nil
+            terminalView.onNotePaste = nil
             terminalView.onOpenPath = nil
             terminalView.onContentClick = nil
             terminalView.onContextMenu = nil

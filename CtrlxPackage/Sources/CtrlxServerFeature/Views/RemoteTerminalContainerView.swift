@@ -669,6 +669,10 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             onImagePaste(image)
             return true
         }
+        coordinator.terminalView.onNotePaste = { [weak coordinator] content in
+            coordinator?.quickActionEndpoint?.recordInput()
+            coordinator?.enqueueNotePaste(content)
+        }
         // Same shape as image paste: let the SwiftUI parent run the upload
         // overlay; the host will save the files and dispatch the paste once
         // the bytes have arrived.
@@ -709,6 +713,10 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             coordinator?.quickActionEndpoint?.recordInput()
             onImagePaste(image)
             return true
+        }
+        nsView.onNotePaste = { [weak coordinator] content in
+            coordinator?.quickActionEndpoint?.recordInput()
+            coordinator?.enqueueNotePaste(content)
         }
         nsView.onFileDrop = { [weak coordinator] urls in
             coordinator?.quickActionEndpoint?.recordInput()
@@ -841,7 +849,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 // rather than apply a Shift+Left to an unchecked/stale screen.
                 self.keyCoalescer.flushPending()
                 if self.keystrokeDebouncer == nil {
-                    self.keystrokeDebouncer = KeystrokeDebouncer(paneId: paneID, relayClient: connection.relayClient)
+                    self.keystrokeDebouncer = self.makeInputQueue(paneID: paneID, connection: connection)
                 }
                 guard let queue = self.keystrokeDebouncer else { return false }
                 return await withCheckedContinuation { continuation in
@@ -918,6 +926,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             terminalView.onRawInput = nil
             terminalView.onInput = nil
             terminalView.onImagePaste = nil
+            terminalView.onNotePaste = nil
             terminalView.onFileDrop = nil
             terminalView.onOpenURL = nil
             terminalView.onOpenPath = nil
@@ -1083,6 +1092,21 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             updateState(.connecting)
         }
 
+        private func makeInputQueue(paneID: String, connection: ViewerConnection) -> KeystrokeDebouncer {
+            KeystrokeDebouncer(paneId: paneID, relayClient: connection.relayClient) { [weak self] message in
+                self?.terminalView.presentError(RoomNotesWire.Failure(message))
+            }
+        }
+
+        func enqueueNotePaste(_ content: RoomNoteContent) {
+            guard streamState == .streaming, let paneId, let connection, connection.isHostConnected else { return }
+            keyCoalescer.flushPending()
+            if keystrokeDebouncer == nil {
+                keystrokeDebouncer = makeInputQueue(paneID: paneId, connection: connection)
+            }
+            keystrokeDebouncer?.enqueueRoomNote(content)
+        }
+
         // MARK: - Key Sends
 
         /// SwiftTerm's synchronous Meta/Option callbacks have already been
@@ -1096,7 +1120,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 connection.isHostConnected
             else { return }
             if keystrokeDebouncer == nil {
-                keystrokeDebouncer = KeystrokeDebouncer(paneId: paneId, relayClient: connection.relayClient)
+                keystrokeDebouncer = makeInputQueue(paneID: paneId, connection: connection)
             }
             keystrokeDebouncer?.enqueueImmediately(keys)
         }
@@ -1105,7 +1129,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         private func enqueueRawInput(data: Data, connection: ViewerConnection) {
             guard let paneId else { return }
             if keystrokeDebouncer == nil {
-                keystrokeDebouncer = KeystrokeDebouncer(paneId: paneId, relayClient: connection.relayClient)
+                keystrokeDebouncer = makeInputQueue(paneID: paneId, connection: connection)
             }
             keystrokeDebouncer?.enqueueRawInput(data)
         }

@@ -158,6 +158,7 @@ public extension CommandType {
             }
             return "manageRoomNotes.\(operation) roomID=\(request.roomID.uuidString)"
         case .pasteTerminalText: return "pasteTerminalText"
+        case let .sendDroppedFiles(request): return "sendDroppedFiles count=\(request.files.count)"
         default: return String(describing: self)
         }
     }

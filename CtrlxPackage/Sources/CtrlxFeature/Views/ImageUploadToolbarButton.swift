@@ -207,7 +207,18 @@
 
         private func pasteImage() {
             guard captureTargetPane() else { return }
-            prepareClipboardImage(clipboard.getImage())
+            do {
+                if let note = try clipboard.imageNoteContent() {
+                    startPreparation(note.images.enumerated().map { index, image in
+                        ImageUploadSource(displayName: "Note Image \(index + 1)", data: image.data)
+                    })
+                } else {
+                    prepareClipboardImage(clipboard.getImage())
+                }
+            } catch {
+                targetPaneId = nil
+                setSourceErrorMessage(error.localizedDescription)
+            }
         }
 
         private func prepareClipboardImage(_ image: ClipboardImage?) {

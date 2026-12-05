@@ -143,10 +143,19 @@
         @State private var linkPresentation = TerminalLinkPresentation()
         private var isLinkOrAlertPresented: Bool {
             linkPresentation.suspendsTerminalInput || fileLinkActions != nil
-                || showsEmptySnapshotAlert || coordinator.pasteError != nil
+                || showsEmptySnapshotAlert || coordinator.pasteError != nil || notePasteConfirmation != nil
         }
 
         @State private var clipboardImagePaste: TerminalImagePasteRequest?
+        @State private var notePasteConfirmation: NotePasteRequest?
+
+        private struct NotePasteRequest: Identifiable {
+            let id = UUID()
+            let paneID: String
+            let content: RoomNoteContent
+            let binding: ViewerWorkspaceInputBinding
+            let epoch: UUID
+        }
 
         /// Restores toolbar-controlled terminal input after the copy sheet closes.
         /// Parent-controlled multi-pane input is restored by its existing binding.
@@ -328,6 +337,7 @@
             .sheet(item: $textSnapshot, onDismiss: restoreTerminalInputAfterCopy) { snapshot in
                 TerminalTextCopyView(snapshot: snapshot)
             }
+            .sheet(item: $notePasteConfirmation, content: notePasteSheet)
             .sheet(item: $linkPresentation.item, onDismiss: linkDidDismiss) { item in
                 TerminalLinkSheet(url: item.url, isHostConnected: isConnected, openHostURL: openHostURLAction)
             }
@@ -411,9 +421,13 @@
             .onChange(of: coordinator.pasteError != nil) {
                 publishLinkOrAlertPresentation()
             }
+            .onChange(of: notePasteConfirmation != nil) {
+                publishLinkOrAlertPresentation()
+            }
             .onChange(of: isActive) { _, active in
                 if !active {
                     linkPresentation.item = nil
+                    notePasteConfirmation = nil
                 }
             }
             .onChange(of: currentInputPresentation) {
@@ -657,6 +671,8 @@
                             coordinator.enqueuePasteText(text, relayClient: relayClient)
                         },
                         onPasteImage: terminalImagePasteAction,
+                        onPasteNote: requestNotePaste,
+                        onPasteFailure: { setPasteError($0) },
                         onViewportGridChange: onViewportGridChange,
                         onKeyboardDismissed: onKeyboardDismissed,
                         onInitialPresentation: {
@@ -717,6 +733,32 @@
                     clipboardImagePaste = TerminalImagePasteRequest(paneId: paneId, image: image)
                 }
             }
+        }
+
+        private func notePasteSheet(_ request: NotePasteRequest) -> RoomNotePasteConfirmation {
+            RoomNotePasteConfirmation(content: request.content, send: {
+                notePasteConfirmation = nil
+                guard isActive, canSendTerminalInput, paneId == request.paneID, relayClient.hostConnectionEpoch == request.epoch, relayClient.workspaceInputState.binding(paneID: paneId) == request.binding else {
+                    setPasteError("The source terminal changed. Paste the note again.")
+                    return
+                }
+                enqueueNotePaste(request.content)
+            }, cancel: { notePasteConfirmation = nil })
+        }
+
+        private func requestNotePaste(_ content: RoomNoteContent) {
+            guard canSendTerminalInput, coordinator.isReadyForToolbarInput else { return }
+            if settings.confirmImageUploads {
+                notePasteConfirmation = .init(paneID: paneId, content: content, binding: relayClient.workspaceInputState.binding(paneID: paneId), epoch: relayClient.hostConnectionEpoch)
+            } else {
+                enqueueNotePaste(content)
+            }
+        }
+
+        private func enqueueNotePaste(_ content: RoomNoteContent) {
+            phraseInputRevision &+= 1
+            onTerminalInputQueued()
+            coordinator.enqueueNotePaste(content, relayClient: relayClient)
         }
 
         private func setKeyboardRequested(_ requested: Bool) {
@@ -1157,6 +1199,15 @@
             keystrokeDebouncer?.enqueuePasteText(text)
         }
 
+        func enqueueNotePaste(_ content: RoomNoteContent, relayClient: ViewerRelayClient) {
+            terminalState?.cancelCursorNavigation?()
+            terminalState?.cancelQuestionCheck?()
+            if keystrokeDebouncer == nil {
+                keystrokeDebouncer = makeInputQueue(relayClient: relayClient)
+            }
+            keystrokeDebouncer?.enqueueRoomNote(content)
+        }
+
         private func makeInputQueue(relayClient: ViewerRelayClient) -> KeystrokeDebouncer {
             KeystrokeDebouncer(paneId: paneId, relayClient: relayClient) { [weak self] error in
                 self?.pasteError = error
@@ -1579,6 +1630,8 @@
         let onCompositionStart: @MainActor () -> Void
         let onPasteText: @MainActor (String) -> Void
         let onPasteImage: (@MainActor (ClipboardImage?) -> Void)?
+        var onPasteNote: (@MainActor (RoomNoteContent) -> Void)?
+        var onPasteFailure: (@MainActor (String) -> Void)?
         let onViewportGridChange: @MainActor (TerminalViewportSizing.Grid?) -> Void
         var onKeyboardDismissed: @MainActor () -> Void = { }
         let onInitialPresentation: @MainActor () -> Void
@@ -1627,6 +1680,8 @@
             terminalView.onCompositionStart = onCompositionStart
             terminalView.onPasteText = onPasteText
             terminalView.onPasteImage = onPasteImage
+            terminalView.onPasteNote = onPasteNote
+            terminalView.onPasteFailure = onPasteFailure
             terminalView.onOpenPath = onOpenPath
             terminalView.onFileLinkActions = onFileLinkActions
             terminalView.onOpenURL = onOpenURL
@@ -1826,6 +1881,8 @@
             terminalView.onCompositionStart = onCompositionStart
             terminalView.onPasteText = onPasteText
             terminalView.onPasteImage = onPasteImage
+            terminalView.onPasteNote = onPasteNote
+            terminalView.onPasteFailure = onPasteFailure
             terminalView.onOpenPath = onOpenPath
             terminalView.onFileLinkActions = onFileLinkActions
             terminalView.onOpenURL = onOpenURL

@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import Dependencies
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,11 +17,13 @@ struct AgentWorkflowTaskInput: View {
     let progress: (name: String, value: Double)?
     let error: String?
     var thumbnails: [UUID: Data] = [:]
+    var pasteError: (String) -> Void = { _ in }
+    @Dependency(ClipboardClient.self) private var clipboard
     @State private var targeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AgentWorkflowTextInput(title: title, text: $text, receive: receive)
+            AgentWorkflowTextInput(title: title, text: $text, receive: receive, pasteError: pasteError)
                 .overlay(alignment: .topLeading) {
                     if text.isEmpty {
                         Text(title).foregroundStyle(.tertiary).padding(.top, 8).allowsHitTesting(false)
@@ -33,8 +36,15 @@ struct AgentWorkflowTaskInput: View {
                     Button("Choose image files…", action: add)
                 } label: { Label("Add images", symbol: .photoBadgePlus) }
                 #if os(macOS)
-                    PasteButton(supportedContentTypes: AgentWorkflowImageSource.contentTypes) {
-                        receiveProviders($0)
+                    PasteButton(supportedContentTypes: AgentWorkflowImageSource.contentTypes + [UTType(exportedAs: RoomNoteClipboardClient.contentType), .flatRTFD]) { providers in
+                        do {
+                            if let note = try clipboard.imageNoteContent() {
+                                text += note.plainText
+                                receive(note.images.map { .image(.init(data: $0.data, format: $0.format == .png ? .png : .jpeg)) })
+                            } else {
+                                receiveProviders(providers)
+                            }
+                        } catch { pasteError(error.localizedDescription) }
                     }
                     .labelStyle(.titleOnly)
                 #endif

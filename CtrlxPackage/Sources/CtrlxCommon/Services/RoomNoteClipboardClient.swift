@@ -16,6 +16,20 @@ struct RoomNoteClipboardClient: Sendable {
     var write: @MainActor @Sendable (_ content: RoomNoteContent) throws -> Void
 }
 
+public extension ClipboardClient {
+    /// Rich note copies deliberately retain their text fallback. Read attachments
+    /// before that fallback when pasting into a task or terminal composer.
+    @MainActor
+    func imageNoteContent() throws -> RoomNoteContent? {
+        guard
+            let content = try RoomNoteClipboardClient.decode(
+                custom: getData(RoomNoteClipboardClient.contentType),
+                rtfd: getData(UTType.flatRTFD.identifier), image: { nil }
+            ), !content.images.isEmpty else { return nil }
+        return content
+    }
+}
+
 extension RoomNoteClipboardClient: DependencyKey {
     static let testValue = RoomNoteClipboardClient()
     static let contentType = "com.gravtice.ctrlx.room-note-content"

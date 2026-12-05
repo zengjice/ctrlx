@@ -9,6 +9,33 @@ import Testing
 @Suite("KeystrokeDebouncer")
 @MainActor
 struct KeystrokeDebouncerTests {
+    @Test("A rich note paste stays between surrounding typing, including while its images upload")
+    func notePasteFIFO() async {
+        await withMainSerialExecutor {
+            let clock = TestClock()
+            let content = RoomNoteContent(blocks: [.text("note"), .image(.init(data: Data([1]), format: .png))])
+            let sent = LockIsolated<[KeystrokeDebouncer.SendOp]>([])
+            await withDependencies { $0.continuousClock = clock } operation: {
+                let queue = KeystrokeDebouncer(paneId: "%7") { operation in
+                    sent.withValue { $0.append(operation) }
+                    if case .pasteNote = operation {
+                        try? await clock.sleep(for: .seconds(1))
+                    }
+                    return true
+                }
+                defer { queue.cancelAll() }
+                queue.enqueue([.text("before")])
+                queue.enqueueRoomNote(content)
+                queue.enqueueImmediately([.enter])
+                await Task.megaYield()
+                #expect(sent.value == [.keys([.text("before")]), .pasteNote(content)])
+                await clock.advance(by: .seconds(1))
+                await Task.megaYield()
+                #expect(sent.value == [.keys([.text("before")]), .pasteNote(content), .keys([.enter])])
+            }
+        }
+    }
+
     @Test("Multiline paste follows typing and precedes navigation and Send")
     func pasteFIFO() async {
         await withMainSerialExecutor {
