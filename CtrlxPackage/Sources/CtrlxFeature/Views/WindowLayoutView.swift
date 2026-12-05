@@ -1382,7 +1382,13 @@
                     pane.agentSession != nil, let identity = pane.workspaceIdentity,
                     let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
                     ToolbarItem(placement: .topBarTrailing) {
-                        AgentWorkflowControlButton(endpoint: .remote(host, manager: connectionManager), pane: identity)
+                        let openWorkflows: (() -> Void)? = workflowNavigation.map { navigation in
+                            {
+                                navigation.open(for: identity, route: host.id)
+                                isKeyboardActive = false
+                            }
+                        }
+                        AgentWorkflowControlButton(endpoint: .remote(host, manager: connectionManager), pane: identity, openWorkflows: openWorkflows)
                             .id("\(hostId):\(identity.paneID)")
                     }
                 }
@@ -1409,7 +1415,6 @@
             var state = actions.menuState(hostID: hostId)
             state.showsHookTrust = relayClient.hostSupportsAgentHookTrust && pane?.agentSession?.pluginID == "codex"
             state.canTrustHooks = !isApprovingHooks && relayClient.isHostConnected && pane.map(AgentHookTrustMenu.isReady) == true
-            state.showsWorkflow = workflowNavigation != nil && relayClient.hostAgentWorkflowVersion == AgentWorkflowWire.version && pane?.agentSession != nil
             state.canCopy = pane.map { terminalCopyActions[$0.paneId] != nil } == true
             state.sendsMouseEvents = activePaneId.map(mouseReportingPaneIDs.contains) == true
             state.hasActiveSession = service?.session != nil
@@ -1420,11 +1425,6 @@
                 trustHooks: {
                     if let pane {
                         trustAgentHooks(pane)
-                    }
-                },
-                openWorkflow: {
-                    if let pane {
-                        openWorkflow(for: pane)
                     }
                 },
                 copyText: {
@@ -1577,19 +1577,6 @@
         private func showRoomNotes(newNote: Bool) {
             guard let id = sharedTabSessionID, relayClient.isHostConnected else { return }
             notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
-        }
-
-        private func openWorkflow(for pane: PaneState) {
-            guard let workflowNavigation, let host = settings.pairedHosts.first(where: { $0.id == hostId }) else { return }
-            let endpoint = AgentWorkflowEndpoint.remote(host, manager: connectionManager)
-            Task {
-                do {
-                    try await workflowNavigation.open(for: pane, endpoint: endpoint)
-                    isKeyboardActive = false
-                } catch is CancellationError {
-                    // A newer navigation replaced this request.
-                } catch { commandError = error.localizedDescription }
-            }
         }
 
         private func openWindowTabs() {

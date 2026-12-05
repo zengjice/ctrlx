@@ -2897,7 +2897,10 @@ public struct MainView: View {
                 settings.pairedHosts.first { $0.id == id }.map { AgentWorkflowEndpoint.remote($0, manager: coordinator.viewerConnectionManager) }
             }
             if let endpoint {
-                AgentWorkflowControlButton(endpoint: endpoint, pane: identity) { destination in
+                AgentWorkflowControlButton(endpoint: endpoint, pane: identity, openWorkflows: {
+                    coordinator.workflowNavigation.open(for: identity, route: hostID ?? "local")
+                    openWindow(id: "workflows")
+                }) { destination in
                     coordinator.workflowNavigation.open(destination, route: hostID ?? "local")
                     openWindow(id: "workflows")
                 }
@@ -3926,24 +3929,6 @@ public struct MainView: View {
         showSourcePane(request.pane, hostID: request.hostID)
     }
 
-    private func openWorkflow(for pane: PaneState, hostID: String?) {
-        let endpoint: AgentWorkflowEndpoint
-        if let hostID {
-            guard let host = settings.pairedHosts.first(where: { $0.id == hostID }) else { return }
-            endpoint = .remote(host, manager: coordinator.viewerConnectionManager)
-        } else {
-            endpoint = coordinator.localWorkflowEndpoint()
-        }
-        Task {
-            do {
-                try await coordinator.workflowNavigation.open(for: pane, endpoint: endpoint)
-                openWindow(id: "workflows")
-            } catch is CancellationError {
-                // A newer navigation replaced this request.
-            } catch { attachError = error.localizedDescription }
-        }
-    }
-
     private func showSourcePane(_ pane: PaneState, hostID: String?) {
         let live = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: pane.paneId, hostId: $0) }
             ?? (hostID == nil ? windowManager.paneStates[pane.paneId] : nil)
@@ -4293,9 +4278,6 @@ public struct MainView: View {
                 performOnAgent(pane) { trustAgentHooks(pane, hostID: hostID) }
             } : nil
         )
-        let workflow = AgentWorkflowMenu.items(panes: panes, isEnabled: available && hasCurrentHostState) { pane in
-            performOnAgent(pane) { openWorkflow(for: pane, hostID: hostID) }
-        }
         var sessionItems: [ContextMenuItem] = []
         if pane.agentSession != nil {
             let enabled = hostID.map { store?.isYoloModeEnabled(paneId: pane.paneId, hostId: $0) == true }
@@ -4313,7 +4295,7 @@ public struct MainView: View {
                 performOnAgent(pane) { roomInfoSheet = RoomInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
             })
         }
-        return hooks + restart.contextMenuItems + logout.contextMenuItems + workflow + sessionItems + [.divider] + items
+        return hooks + restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + items
     }
 
     private struct TerminalPhotoDestination: Identifiable {

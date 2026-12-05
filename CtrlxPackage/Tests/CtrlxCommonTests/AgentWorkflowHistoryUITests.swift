@@ -11,6 +11,157 @@
     @MainActor
     @Suite(.serialized)
     struct AgentWorkflowHistoryUITests {
+        @Test(arguments: ["available", "running", "paused", "finishing", "shared-agent", "rebound", "legacy"])
+        func agentWorkflowListFiltersMembershipAndKeepsRunReservations(mode: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), clock = TestClock(), navigation = AgentWorkflowNavigation()
+            func instance(_ pid: Int32) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: pid,
+                    processRuntimeID: "runtime-\(pid)",
+                    workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "native-\(pid)",
+                    displayName: "Agent \(pid)",
+                    workingDirectory: "/work",
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            let a = instance(1), b = instance(2), instances = [a, b]
+            func definition(_ name: String, agents: [AgentWorkflowInstance]) -> AgentWorkflowDefinition {
+                let nodes = agents.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
+                return AgentWorkflowDefinition(
+                    name: name,
+                    hostID: hostID,
+                    nodes: nodes,
+                    edges: zip(nodes, nodes.dropFirst()).map { .init(source: $0.0.id, target: $0.1.id) },
+                    entryNodeID: nodes[0].id
+                )
+                .resolvingAgents(in: agents)
+            }
+            let primary = definition("Primary workflow", agents: [a])
+            let secondary = definition("Second workflow", agents: mode == "shared-agent" ? [a, b] : [a])
+            let unrelated = definition("Other Agent workflow", agents: [b])
+            var foreign = definition("Other Host workflow", agents: [a])
+            foreign.agentTargets = [a.id: .init(hostID: UUID(), windowID: a.workspacePane.windowID, paneID: a.workspacePane.paneID)]
+            let definitions = [primary, secondary, unrelated, foreign]
+            var active = AgentWorkflowRun(
+                definition: mode == "shared-agent" ? unrelated : primary,
+                instances: mode == "shared-agent" || mode == "rebound" ? [b] : [a],
+                createdAt: Date(),
+                authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            )
+            active.status = mode == "paused" ? .paused : mode == "finishing" ? .finishing : mode == "available" || mode == "legacy" ? .completed : .running
+            var reads = 0, starts = 0
+            let endpoint = AgentWorkflowEndpoint(id: "agent-list", name: "Private Host", connected: { true }, supported: { true }) { request in
+                #expect(request.expectedHostID == nil || request.expectedHostID == hostID)
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions:
+                    reads += 1
+                    response.definitions = .init(items: definitions.map { .init($0, includingAgents: mode != "legacy") }, nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(active, includingAgents: mode != "legacy")], nextOffset: nil)
+                case .definition: response.definition = primary
+                case .catalog: response.instances = .init(items: instances, nextOffset: nil)
+                case let .start(id, _, _, _, _, _):
+                    #expect(id == primary.id)
+                    starts += 1
+                    active = .init(definition: primary, instances: [a], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+                    response.run = .init(active, currentInstances: instances)
+                default: Issue.record("Listing workflows must not read full configurations or start work without a click")
+                }
+                return response
+            }
+            navigation.open(for: a.workspacePane, route: endpoint.id)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 900), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: a.workspacePane, navigation: navigation, openAgent: { _ in })
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            if mode == "legacy" {
+                try await waitUntil { element("Update the Host to list this Agent's participating workflows.", in: window, attributeName: "accessibilityValue") != nil }
+                #expect(element("workflow-agent-start-\(primary.id)", in: window) == nil && starts == 0)
+                return
+            }
+            let primaryID = "workflow-agent-start-\(primary.id)", secondaryID = "workflow-agent-start-\(secondary.id)"
+            try await waitUntil { element(primaryID, in: window) != nil && element(secondaryID, in: window) != nil }
+            let occupied = ["running", "paused", "finishing"].contains(mode)
+            #expect(try isEnabled(#require(element(primaryID, in: window))) == (!occupied && mode != "rebound"))
+            #expect(try isEnabled(#require(element(secondaryID, in: window))) == (!occupied && mode != "shared-agent"))
+            #expect(element("workflow-agent-start-\(unrelated.id)", in: window) == nil)
+            #expect(element("workflow-agent-start-\(foreign.id)", in: window) == nil)
+            #expect(starts == 0)
+            if mode == "paused", let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
+                hosting.layoutSubtreeIfNeeded()
+                let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("agent-workflows.png"))
+            }
+            if occupied {
+                let current = try #require(element("workflow-agent-run-\(active.id)", in: window))
+                #expect(isEnabled(current))
+                _ = press(current)
+                #expect(navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: active.id))
+            } else {
+                #expect(element("workflow-agent-run-\(active.id)", in: window) == nil)
+            }
+            if mode == "available" {
+                _ = try press(#require(element(primaryID, in: window)))
+                let confirm = try await waitForElement("workflow-start-confirm")
+                #expect(starts == 0)
+                _ = press(confirm)
+                try await waitUntil { starts == 1 && window.sheets.isEmpty }
+                #expect(navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: active.id))
+            } else {
+                active.status = .ended
+                let previous = reads
+                await #expect(throws: (any Error).self) { try await clock.checkSuspension() }
+                await clock.advance(by: .seconds(5))
+                try await waitUntil {
+                    reads > previous && element(primaryID, in: window).map(isEnabled) == true && element(secondaryID, in: window).map(isEnabled) == true
+                }
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func terminalToolbarOpensWorkflowListEvenWithoutAnActiveRun(customAction: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let navigation = AgentWorkflowNavigation()
+            var opened = false
+            let endpoint = AgentWorkflowEndpoint(id: "toolbar", name: "Host", connected: { true }, supported: { true }) { request in
+                #expect(request.operation == .terminal(pane))
+                return .init(hostID: hostID)
+            }
+            let callback: (() -> Void)? = customAction ? { opened = true } : nil
+            let view = AgentWorkflowControlButton(endpoint: endpoint, pane: pane, openWorkflows: callback)
+                .environment(\.agentWorkflowNavigation, customAction ? nil : navigation).environment(\.scenePhase, .active)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 480, height: 200), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view)
+            window.orderBack(nil)
+            defer { window.close() }
+            try await waitUntil { element("workflow-terminal-list", in: window) != nil }
+            let button = try #require(element("workflow-terminal-list", in: window))
+            #expect(isEnabled(button))
+            _ = press(button)
+            #expect(customAction ? opened : navigation.path == [.host(endpoint.id), .agent(route: endpoint.id, pane: pane)])
+        }
+
+        private func isEnabled(_ node: NSObject) -> Bool {
+            let selector = NSSelectorFromString("isAccessibilityEnabled")
+            guard let implementation = node.method(for: selector) else { return false }
+            return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(node, selector)
+        }
+
         @Test(arguments: ["agents", "content", "legacy"], [false, true])
         func runListShowsAgentsWithoutFetchingEachRun(mode: String, completed: Bool) async throws {
             _ = NSApplication.shared
