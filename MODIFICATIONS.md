@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.19 — On-demand Room Notes and Agent workspace controls
+
+- Load Room Note previews and content on demand and reuse previews across
+  filters with older Hosts. Permanently delete notes after confirmation.
+- Browse Workflows from Agent tab toolbars and synchronize Agent tab titles
+  with native conversation titles where the runtime supports it.
+- Fit the Mac terminal to the local viewport on a content click after a
+  remote resize, including in detached windows.
+
 ## 3.1.18 — Workflow output, faster Room Notes and CLI controls
 
 - View the latest output in Workflow run details. Start from a Quick start
