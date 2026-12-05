@@ -4,8 +4,7 @@ import Testing
 import VaporTesting
 @testable import CtrlxExternalServerLib
 
-/// Tests for the PAIRING_PAUSED_MESSAGE maintenance switch (spec:
-/// docs/superpowers/specs/2026-07-31-pairing-pause-design.md).
+/// Tests for the PAIRING_PAUSED_MESSAGE maintenance switch.
 ///
 /// Nested under `EnvSerializedSuites` to bound how many full Vapor apps boot
 /// concurrently. Config is injected via `configure(_:env:)` — never `setenv`

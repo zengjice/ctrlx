@@ -1,6 +1,5 @@
 # Stop-Finality Eval (hill-climbing the false-stop judge)
 
-Spec: `docs/superpowers/specs/2026-07-30-stop-finality-evaluations-design.md`.
 Improves the stop-finality rubric (issue #644) with the methodology from
 WWDC26 session 335: baseline vs candidate prompt over one dataset, one
 variable per round, per-class gates.

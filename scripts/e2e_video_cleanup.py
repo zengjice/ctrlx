@@ -56,7 +56,7 @@ def rewrite_comment(body, deleted_urls):
     """Strike deleted links (and any watch-hint sub-bullet under them) and
     append the deletion note.
 
-    e2e-attach-video.sh (see docs/superpowers/specs/2026-07-05-e2e-watch-video-design.md)
+    e2e-attach-video.sh (see docs/e2e-testing.md)
     appends a "  - watch: `./scripts/e2e-watch-video.sh <asset>`" sub-bullet
     directly under each video link; when the link above it is struck, that
     command would otherwise still read as copy-pasteable for an asset that no
@@ -259,8 +259,7 @@ def main(argv=None):
             )
 
         if deleted_urls and not mark_pr_comments(args.repo, number, deleted_urls, args.dry_run):
-            # Accepted trade-off (see the design spec under docs/superpowers/
-            # specs/2026-07-02-e2e-video-cleanup-design.md): the assets are
+            # Accepted trade-off (see docs/e2e-testing.md): the assets are
             # already gone, so the next sweep can't rebuild deleted_urls for
             # this PR — the orphaned comment stays unmarked. Don't "fix" this by
             # retrying the delete; just make the run red for manual follow-up.

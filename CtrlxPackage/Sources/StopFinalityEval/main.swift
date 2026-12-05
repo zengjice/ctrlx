@@ -4,8 +4,7 @@ import Foundation
 import StopFinalityDataset
 
 // macOS-26 cross-check, hill-climb driver, and labeling helper for the
-// stop-finality judge (spec docs/superpowers/specs/
-// 2026-07-30-stop-finality-evaluations-design.md). The Evaluations-framework
+// stop-finality judge (docs/stop-finality-eval.md). The Evaluations-framework
 // eval (StopFinalityEvaluations test target) only runs on a macOS 27 beta Mac
 // and therefore only ever tunes the 27-generation rubric; this executable
 // drives the SAME dataset through the SAME classifier seam on this machine's

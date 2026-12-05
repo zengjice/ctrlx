@@ -354,9 +354,8 @@ Read the relevant contract before changing these areas:
   [push notifications](docs/push-notifications-plan.md): consult current source
   alongside historical design sections. Actionable replies must validate the
   current request ID before injecting input.
-- Hosted-relay licensing design:
-  [base](docs/superpowers/specs/2026-07-13-hosted-relay-monetization-design.md) and
-  [trial-start follow-up](docs/superpowers/specs/2026-07-15-trial-status-badge-and-pairing-trial-start-design.md).
+- Hosted-relay access and traffic quotas:
+  [current design](docs/relay-access-quota-design.md).
   Trial starts on completed pairing, not registration; keep self-hosting free
   of implicit hosted-service configuration. These are design records, not
   deployment authorization.

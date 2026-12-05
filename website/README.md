@@ -55,7 +55,6 @@ origin so canonical and sitemap URLs are correct.
 
 ## History
 
-Ported 2026-07 from four self-contained artifact-export bundles (see
-`docs/superpowers/specs/2026-07-20-website-structure-design.md`). The original
+Ported 2026-07 from four self-contained artifact-export bundles. The original
 bundles live in git history under `deploy/` (removed after the port);
 `scripts/extract-website-originals.py` (also removed, in history) decodes them.

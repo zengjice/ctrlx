@@ -392,8 +392,6 @@ attach script. The attach script's PR comments include a copy-pasteable
 `watch:` hint per video with the upload's repository and release tag, so the
 command does not depend on the viewer's `RESULTS_REPO` environment variable.
 
-Design: `docs/superpowers/specs/2026-07-05-e2e-watch-video-design.md`.
-
 ### Automatic cleanup (`e2e_video_cleanup.py`)
 
 The `.github/workflows/e2e-video-cleanup.yml` workflow sweeps daily: assets
@@ -410,7 +408,6 @@ token. Also runs locally:
 ./scripts/e2e_video_cleanup.py --repo OWNER/ctrlx --results-repo OWNER/results --dry-run
 ```
 
-Design: `docs/superpowers/specs/2026-07-02-e2e-video-cleanup-design.md`.
 Unit tests: `python3 scripts/tests/test_e2e_video_cleanup.py`.
 
 ## Writing scenarios

@@ -250,8 +250,7 @@ extension StopFinalityClassifier: DependencyKey {
 
     /// The rubric for THIS machine's model generation — what production
     /// ships and what the eval suite A/Bs candidates against via
-    /// `classify(message:instructions:)` (spec docs/superpowers/specs/
-    /// 2026-07-30-stop-finality-evaluations-design.md). A winning candidate
+    /// `classify(message:instructions:)` (docs/stop-finality-eval.md). A winning candidate
     /// is promoted into the matching per-generation constant, after
     /// cross-checking the OTHER generation (docs/stop-finality-eval.md).
     public static var productionInstructions: String {

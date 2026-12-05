@@ -200,7 +200,6 @@ CtrlxExternalServer relay-admin key rotate --account alice
 - [ConnectedViewer](../CtrlxPackage/Sources/CtrlxServerFeature/Services/ConnectedViewer.swift)、[ViewerRelayClient](../CtrlxPackage/Sources/CtrlxCommon/Services/ViewerRelayClient.swift)、[PairingAPIClient](../CtrlxPackage/Sources/CtrlxServerFeature/Services/PairingAPIClient.swift)：Host/Viewer 凭证传输与错误恢复；另需覆盖 Mac/iOS 配对和删除入口。
 - [WebSocketMessage](../CtrlxPackage/Sources/CtrlxNetworking/Models/WebSocketMessage.swift)、[PairingModels](../CtrlxPackage/Sources/CtrlxNetworking/Models/PairingModels.swift)：共享状态与兼容字段。
 - [Streaming](streaming-architecture.md)、[Self-hosting](self-hosting.md)、[Monitoring](monitoring.md)：顺序、运维和可观测性约束。
-- [原订阅设计](superpowers/specs/2026-07-13-hosted-relay-monetization-design.md)、[试用期触发修订](superpowers/specs/2026-07-15-trial-status-badge-and-pairing-trial-start-design.md)：历史机制参考，不作为本次账户认证或流量计量的既有实现。
 
 
 ## 10. 实施进度（2026-11-01）

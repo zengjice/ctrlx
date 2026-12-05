@@ -1638,7 +1638,7 @@ exposed to the Mac app, Viewer, and iOS clients.
 ### PluginUpdateManager (`CtrlxServerFeature/Distribution/PluginUpdateManager.swift`)
 
 `@Observable @MainActor` orchestrating auto-update for URL-installed sidecar
-plugins (spec `docs/superpowers/specs/2026-07-25-plugin-auto-update-design.md`).
+plugins.
 Init-injected `Callbacks` struct wired by `AppCoordinator` at plugin boot;
 exposed as `coordinator.pluginUpdateManager`.
 

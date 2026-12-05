@@ -35,8 +35,7 @@ The data is baked into Swift source (a `"""` string literal parsed at load),
 `CtrlX.app/Contents/MacOS/` carries no `Bundle.module` alongside it.
 (Xcode still links the shared `CtrlxEmoji` target as a dynamic framework the
 CLI reaches via an rpath added in the copy phase; don't swap the string literal
-for `.embedInCode` or a bundle — both are dead ends, see
-`docs/superpowers/specs/2026-07-03-emoji-data-shipping-design.md`.)
+for `.embedInCode` or a bundle — both are dead ends for this CLI packaging.)
 
 ## Search semantics
 

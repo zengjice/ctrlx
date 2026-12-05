@@ -195,7 +195,7 @@ extension Target.Dependency {
     /// into the app bundle). NOTE: because this target is shared by the app
     /// and the CLI executable, Xcode links it as a dynamic framework; the
     /// copy phase adds an rpath so the bundled CLI finds it — see
-    /// docs/superpowers/specs/2026-07-03-emoji-data-shipping-design.md
+    /// docs/emoji-search.md
     /// before restructuring.
     static var ctrlxEmoji: Self {
         "CtrlxEmoji"
@@ -517,8 +517,7 @@ var targets: [Target] = [
         dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .logging],
         path: "Sources/EchoPluginSidecar"
     ),
-    // Shared dataset for the stop-finality eval (spec
-    // docs/superpowers/specs/2026-07-30-stop-finality-evaluations-design.md):
+    // Shared dataset for the stop-finality eval (docs/stop-finality-eval.md):
     // committed seed cases (past field failures — the regression suite) ride
     // as a bundled resource; mined cases load from ~/.ctrlx/eval and are
     // never committed (verbatim excerpts from real sessions).
@@ -527,8 +526,7 @@ var targets: [Target] = [
         resources: [.copy("Resources/seed-cases.json")]
     ),
     // macOS-26 cross-check + labeling helper for the stop-finality judge
-    // (spec docs/superpowers/specs/2026-07-30-stop-finality-evaluations-
-    // design.md). Scores the SAME dataset as the StopFinalityEvaluations
+    // (docs/stop-finality-eval.md). Scores the SAME dataset as the StopFinalityEvaluations
     // suite against THIS machine's model — run on the daily (macOS 26) Mac
     // before promoting a prompt tuned on the 27-beta model. Run manually on
     // a Mac with Apple Intelligence (`swift run StopFinalityEval`); CI only
@@ -566,8 +564,7 @@ var targets: [Target] = [
         dependencies: [.stopFinalityDataset]
     ),
     // Hill-climbing eval for the stop-finality judge on Apple's Evaluations
-    // framework (WWDC26 session 335; spec docs/superpowers/specs/
-    // 2026-07-30-stop-finality-evaluations-design.md). Compiles to an empty
+    // framework (WWDC26 session 335; docs/stop-finality-eval.md). Compiles to an empty
     // suite on pre-macOS-27 SDKs and CI (#if canImport(Evaluations)); RUNS
     // only on a macOS 27 beta Mac with Apple Intelligence enabled.
     .testTarget(

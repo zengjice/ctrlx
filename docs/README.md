@@ -199,9 +199,8 @@ cross-physical-Host and iPhone acceptance.
   retain dated investigations or acceptance records; those apply only to their
   recorded revision and scope. A recent Git modification date does not validate
   every section of a document.
-- **Historical designs:** [distributed architecture plan](distributed-architecture-plan.md),
-  [original Codex integration](codex-cli-integration-plan.md), and
-  `superpowers/specs/` / `superpowers/plans/` explain decisions and migrations.
+- **Historical designs:** [distributed architecture plan](distributed-architecture-plan.md)
+  and [original Codex integration](codex-cli-integration-plan.md) explain decisions and migrations.
   They are not current API, deployment or file-location references. Use the
   current topic and source before implementing their old checklists.
 - **Versioned work:** `v*/` holds plans, TODOs and review records, not a release
