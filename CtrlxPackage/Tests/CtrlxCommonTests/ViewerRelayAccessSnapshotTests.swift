@@ -5,6 +5,27 @@ import Testing
 
 @Suite("Viewer Relay account grouping")
 struct ViewerRelayAccessSnapshotTests {
+    @Test("This Mac and its paired Hosts share one allowance, using the latest quota", arguments: [false, true])
+    func primaryAndPairedAccount(primaryIsNewer: Bool) throws {
+        var state = snapshot(["a": response(used: 70, revision: 2), "b": response(used: 20), "c": response(account: "other")])
+        state.primaryQuota = quota(used: 90, revision: primaryIsNewer ? 3 : 1)
+        #expect(state.accounts.count == 2)
+        let shared = try #require(state.accounts.first)
+        #expect(shared.id.accountID == "shared")
+        #expect(shared.hosts.map(\.id) == ["a", "b"])
+        #expect(shared.quota.usedBytes == (primaryIsNewer ? 90 : 70))
+        #expect(state.accounts.last?.id.accountID == "other")
+    }
+
+    @Test("The account allowance remains visible without any paired Hosts")
+    func primaryAccountWithoutHosts() {
+        var state = snapshot([:], hosts: [])
+        state.primaryQuota = quota()
+        #expect(state.accounts.count == 1)
+        #expect(state.accounts.first?.quota == state.primaryQuota)
+        #expect(state.accounts.first?.hosts.isEmpty == true)
+    }
+
     @Test("Hosts sharing an account show one allowance and retain Host order")
     func sharedAccount() throws {
         let state = snapshot(["a": response(), "b": response(used: 70, revision: 2), "c": response(account: "other")])

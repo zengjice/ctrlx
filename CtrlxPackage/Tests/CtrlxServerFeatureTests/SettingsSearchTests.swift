@@ -17,7 +17,7 @@ struct SettingsSearchTests {
         ("Server URL", .relay, .relay),
         ("Relay Authorization", .relay, .relayAuthorization),
         ("access key", .relay, .relayAccess),
-        ("Remote Hosts Relay Traffic", .relay, .relayTraffic),
+        ("Remote Hosts Relay Traffic", .relay, .relayAccess),
         ("CLI update", .agents, .agentCLI),
         ("CtrlX Plugin", .agents, .agentStatus),
         ("Plugin Updates", .agents, .agentUpdates),

@@ -35,9 +35,10 @@ struct ViewerRelayAccessSnapshot: Sendable {
     let server: String
     let hosts: [PairedHost]
     let responses: [String: Response]
+    var primaryQuota: RelayQuotaStatus? = nil
 
     var accounts: [Account] {
-        var result: [Account] = []
+        var result = primaryQuota.map { [Account(id: .init(server: server, accountID: $0.accountID), quota: $0, hosts: [])] } ?? []
         for host in hosts {
             guard let quota = responses[host.id]?.quota else { continue }
             let id = Account.ID(server: server, accountID: quota.accountID)

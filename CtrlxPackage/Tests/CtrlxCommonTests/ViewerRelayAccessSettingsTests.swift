@@ -9,6 +9,66 @@
     @MainActor
     @Suite(.serialized)
     struct ViewerRelayAccessSettingsTests {
+        @Test("One traffic section combines this Mac and paired Hosts, including Viewer-only access", arguments: [false, true])
+        func unifiedAccountAndRetry(primaryUnavailable: Bool) async throws {
+            let probe = QuotaProbe()
+            try await withDependencies {
+                $0[RelayCredentials.self] = .inMemory()
+                $0[RelayAccessClient.self].status = { _, pair, role in
+                    #expect(role == (pair == nil ? nil : "viewer"))
+                    let status = await probe.status(pair ?? "")
+                    if pair == nil, primaryUnavailable {
+                        return .init(metered: true, failure: .init(code: .authenticationRequired, message: "Account key required"))
+                    }
+                    return status
+                }
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let hosts = ["a", "b"].map {
+                    PairedHost(id: $0, hostName: "Host \($0.uppercased())", username: "fixture", partnerPublicKey: "", partnerPublicKeyId: "")
+                }
+                var hostRetries: [String] = [], primaryRetries = 0
+                var metered = false
+                let hosting = NSHostingView(rootView: Form {
+                    RelayAccessSettingsSection(
+                        server: "wss://relay.example.com", hosts: hosts,
+                        reconnectHost: { hostRetries.append($0) }, onMeteredChange: { metered = $0 }
+                    ) { primaryRetries += 1 }
+                }.formStyle(.grouped))
+                let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 1_000), styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer { window.close() }
+                @MainActor
+                func labels() -> [String] {
+                    nodes(in: hosting).flatMap { node in
+                        ["accessibilityLabel", "accessibilityValue"].compactMap { attribute($0, from: node) as? String }
+                    }
+                }
+                for _ in 0..<100 where !labels().contains("Host A, Host B") {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(labels().contains("Host A, Host B"))
+                #expect(labels().filter { $0 == "Shared account" }.count == 1)
+                #expect(labels().filter { $0 == "Relay Traffic" }.count == 1)
+                #expect(metered)
+                await probe.revokeB()
+                let retry = try await waitFor("relay-quota-retry", in: hosting)
+                let selector = NSSelectorFromString("accessibilityPerformPress")
+                let implementation = try #require(retry.method(for: selector))
+                #expect(unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(retry, selector))
+                for _ in 0..<100 where hostRetries.isEmpty {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(primaryRetries == (primaryUnavailable ? 0 : 1))
+                #expect(hostRetries == ["a"])
+                #expect(labels().contains("Credential revoked for Host B"))
+                #expect(await probe.readCounts() == ["": 2, "a": 2, "b": 2])
+            }
+        }
+
         @Test("Shared cards preserve failed Host rows and retry only verified members")
         func groupedCardsAndRetry() async throws {
             let probe = QuotaProbe()

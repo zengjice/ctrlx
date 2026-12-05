@@ -99,8 +99,8 @@ public struct SettingsView: View {
     }
 
     private static let tabs: [SettingsTab] = [
-        .general, .appearance, .keyboardShortcuts, .browser, .cache, .sidebarLayout, .editors,
-        .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .about,
+        .general, .appearance, .agents, .voiceInput, .relay, .remoteAccess, .remoteHosts,
+        .keyboardShortcuts, .browser, .sidebarLayout, .editors, .quickPhraseSync, .cache, .about,
     ]
 
     @ViewBuilder private var selectedPage: some View {

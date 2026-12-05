@@ -402,8 +402,8 @@
             #expect(ids.contains("claude-code"))
             #expect(ids.contains("codex"))
 
-            // IDs must be sorted (registeredIDs is sorted; filter preserves order).
-            #expect(ids == ids.sorted())
+            #expect(Array(ids.prefix(6)) == ["codex", "claude-code", "antigravity", "opencode", "pi", "traex"])
+            #expect(Array(ids.dropFirst(6)) == ids.dropFirst(6).sorted())
 
             // Names come from the manifest's displayName field.
             let claudeRow = list.first { $0.id == "claude-code" }

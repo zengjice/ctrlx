@@ -1658,7 +1658,7 @@
             private static let echoPluginID = "echo"
         #endif
 
-        /// Display rows for the segmented agent picker, sorted by id. Excludes
+        /// Display rows in the preferred Agent settings order. Excludes
         /// `echo`, the test-only reference plugin (DEBUG/E2E builds only).
         public func agentPluginList() -> [AgentPluginEntry] {
             // Register an observation dependency so a view body that calls this
@@ -1666,9 +1666,15 @@
             // is derived from is @ObservationIgnored — see pluginCatalogRevision).
             _ = pluginCatalogRevision
             guard let registry = pluginRegistry else { return [] }
+            let preferred = ["codex", "claude-code", "antigravity", "opencode", "pi", "traex"]
             return registry.registeredIDs
                 .filter { $0 != Self.echoPluginID }
                 .map { AgentPluginEntry(id: $0, name: registry.manifest($0)?.displayName ?? $0) }
+                .sorted {
+                    let lhs = preferred.firstIndex(of: $0.id) ?? preferred.count
+                    let rhs = preferred.firstIndex(of: $1.id) ?? preferred.count
+                    return lhs == rhs ? $0.id < $1.id : lhs < rhs
+                }
         }
 
         /// Launch choices for this Mac. Provider metadata comes from the same

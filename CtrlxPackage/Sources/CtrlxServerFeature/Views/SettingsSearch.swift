@@ -29,7 +29,6 @@ enum SettingsSection: String {
     case relay
     case relayAccess
     case relayAuthorization
-    case relayTraffic
     case agentStatus
     case agentCLI
     case agentCommand
@@ -97,9 +96,8 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Paired Hosts", tab: .remoteHosts, section: .pairing, keywords: "pair Mac connect 配对"),
         .init(title: "Reconnection", tab: .relay, section: .reconnection, keywords: "auto reconnect delay 重连"),
         .init(title: "Server URL", tab: .relay, section: .relay, keywords: "relay auto-connect 中继"),
-        .init(title: "Relay Access Key & Traffic", tab: .relay, section: .relayAccess, keywords: "account quota allowance 流量 配额"),
+        .init(title: "Relay Access Key & Traffic", tab: .relay, section: .relayAccess, keywords: "account quota allowance Remote Hosts Relay Traffic 流量 配额"),
         .init(title: "Relay Authorization", tab: .relay, section: .relayAuthorization, keywords: "license activation key 授权 激活"),
-        .init(title: "Remote Hosts Relay Traffic", tab: .relay, section: .relayTraffic, keywords: "account quota allowance 流量 配额"),
         .init(title: "Quick Phrase Sync", tab: .quickPhraseSync, section: nil, keywords: "devices sharing 快捷短语 同步"),
         .init(title: "Voice Input", tab: .voiceInput, section: nil, keywords: "microphone dictation language correction provider API key model 语音 语言"),
         .init(title: "CtrlX Plugin Status", tab: .agents, section: .agentStatus, keywords: "install setup Agent 状态 安装"),

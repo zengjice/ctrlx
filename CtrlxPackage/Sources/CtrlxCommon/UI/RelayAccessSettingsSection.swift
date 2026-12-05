@@ -9,6 +9,9 @@ public struct RelayAccessSettingsSection: View {
     let role: String?
     let title: String
     let restriction: RelayAccessFailure?
+    let hosts: [PairedHost]
+    let hostRestriction: (String) -> RelayAccessFailure?
+    let reconnectHost: @MainActor (String) async -> Void
     let onMeteredChange: (Bool) -> Void
     let reconnect: @MainActor () async -> Void
 
@@ -20,6 +23,7 @@ public struct RelayAccessSettingsSection: View {
     @State private var error: String?
     @State private var working = false
     @State private var requestID = UUID()
+    @State private var responses: [String: ViewerRelayAccessSnapshot.Response] = [:]
 
     public init(
         server: String,
@@ -27,6 +31,9 @@ public struct RelayAccessSettingsSection: View {
         role: String? = nil,
         title: String = "Relay Traffic",
         restriction: RelayAccessFailure? = nil,
+        hosts: [PairedHost] = [],
+        hostRestriction: @escaping (String) -> RelayAccessFailure? = { _ in nil },
+        reconnectHost: @escaping @MainActor (String) async -> Void = { _ in },
         onMeteredChange: @escaping (Bool) -> Void = { _ in },
         reconnect: @escaping @MainActor () async -> Void
     ) {
@@ -35,13 +42,16 @@ public struct RelayAccessSettingsSection: View {
         self.role = role
         self.title = title
         self.restriction = restriction
+        self.hosts = hosts
+        self.hostRestriction = hostRestriction
+        self.reconnectHost = reconnectHost
         self.onMeteredChange = onMeteredChange
         self.reconnect = reconnect
     }
 
     public var body: some View {
         Group {
-            if access?.metered != false {
+            if access?.metered != false || !snapshot.accounts.isEmpty || !snapshot.unresolvedHosts.isEmpty {
                 Section {
                     if pairID == nil {
                         SecureField("Access Key", text: $keyDraft)
@@ -54,8 +64,18 @@ public struct RelayAccessSettingsSection: View {
                         .disabled(working || keyServer != server || keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("relay-access-save")
                     }
-                    if let quota = access?.quota {
-                        RelayQuotaRows(quota: quota)
+                    ForEach(snapshot.accounts) { account in
+                        RelayQuotaRows(quota: account.quota)
+                        if !account.hosts.isEmpty {
+                            LabeledContent("Hosts", value: account.hosts.map(\.displayName).joined(separator: ", "))
+                        }
+                    }
+                    ForEach(hosts) { host in
+                        if let message = responses[host.id]?.error ?? responses[host.id]?.status?.failure?.message ?? hostRestriction(host.id)?.message {
+                            LabeledContent(host.displayName) {
+                                Text(message).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                            }
+                        }
                     }
                     if let message = error ?? access?.failure?.message ?? restriction?.message {
                         Text(message)
@@ -78,11 +98,12 @@ public struct RelayAccessSettingsSection: View {
                 }
             }
         }
-        .task(id: [server, pairID ?? "", role ?? ""]) {
+        .task(id: [server, pairID ?? "", role ?? ""] + hosts.map(\.id)) {
             let id = UUID()
             requestID = id
             working = false
             access = nil
+            responses = [:]
             error = nil
             onMeteredChange(false)
             if pairID == nil {
@@ -108,6 +129,10 @@ public struct RelayAccessSettingsSection: View {
             }
         }
         .onDisappear { requestID = UUID() }
+    }
+
+    private var snapshot: ViewerRelayAccessSnapshot {
+        .init(server: server, hosts: hosts, responses: responses, primaryQuota: access?.quota ?? access?.failure?.quota)
     }
 
     private func saveKey() async {
@@ -150,15 +175,25 @@ public struct RelayAccessSettingsSection: View {
             access = result
             error = nil
             onMeteredChange(result.metered)
+        } catch {
+            guard !Task.isCancelled, requestID == id else { return }
+            self.error = error.localizedDescription
+        }
+        let updated = await ViewerRelayAccessSnapshot.fetch(server: server, hosts: hosts, client: client)
+        guard !Task.isCancelled, requestID == id else { return }
+        responses = updated
+        onMeteredChange(access?.metered == true || responses.values.contains { $0.status?.metered == true })
+        if retry {
             if
-                retry, result.failure == nil,
+                let result = access, error == nil, result.failure == nil,
                 restriction.map({ RelayAccessRecovery.canResume($0, status: result) }) ?? true,
                 !result.metered || (result.quota?.enabled == true && (result.quota?.remainingBytes ?? 0) > 0) {
                 await reconnect()
             }
-        } catch {
-            guard !Task.isCancelled, requestID == id else { return }
-            self.error = error.localizedDescription
+            for hostID in snapshot.reconnectableHostIDs(in: nil, candidates: hosts, restriction: hostRestriction) {
+                guard !Task.isCancelled, requestID == id else { return }
+                await reconnectHost(hostID)
+            }
         }
     }
 }

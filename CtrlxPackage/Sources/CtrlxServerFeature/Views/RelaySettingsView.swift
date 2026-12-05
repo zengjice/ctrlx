@@ -28,7 +28,12 @@ struct RelaySettingsView: View {
             RemoteReconnectSettingsSection()
 
             RelayAccessSettingsSection(
-                server: settings.externalServerURL, title: "This Mac · Relay Traffic",
+                server: settings.externalServerURL,
+                hosts: settings.pairedHosts,
+                hostRestriction: { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.relayAccessRestriction },
+                reconnectHost: { id in
+                    await coordinator.viewerConnectionManager?.connection(for: id)?.enableReconnectAndRetry()
+                },
                 onMeteredChange: { meteredRelay = $0 }
             ) {
                 await coordinator.connectedViewerManager?.enableReconnectAndRetryAll()
@@ -47,15 +52,6 @@ struct RelaySettingsView: View {
                 }
                 .settingsAnchor(.relayAuthorization)
             }
-
-            ViewerRelayAccessSettingsSections(
-                server: settings.externalServerURL,
-                hosts: settings.pairedHosts,
-                restriction: { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.relayAccessRestriction }
-            ) { id in
-                await coordinator.viewerConnectionManager?.connection(for: id)?.enableReconnectAndRetry()
-            }
-            .settingsAnchor(.relayTraffic)
         }
         .formStyle(.grouped)
         .frame(minWidth: 400, minHeight: 300)

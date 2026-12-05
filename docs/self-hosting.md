@@ -117,10 +117,16 @@ docker exec <relay-container> ./CtrlxExternalServer relay-admin account create \
 
 The command returns the account ID and a newly generated key. Deliver the key
 privately; it cannot be read back from the database. In Mac Host settings, open
-Remote Access → Relay Traffic and save the key. Pair each Viewer normally.
+Relay → Relay Traffic and save the key. Pair each Viewer normally.
 Pair-specific Host/Viewer credentials are then saved separately in Keychain.
 Authenticated network access requires HTTPS/WSS; loopback HTTP is permitted
 for local development and SSH tunnels.
+
+The Mac's Relay Traffic section combines its account and paired Hosts. The same
+account's allowance is shown once, using the latest quota revision. Viewer-only
+Macs can read the allowance through their pairing credentials. Check and Reconnect
+rechecks each credential independently; a healthy account cannot restore a revoked
+pairing's access.
 
 For a prepared review Host, Remote Access → Review Invitation creates a 256-bit
 hex token. It can be redeemed once in the iOS or Mac Viewer pairing page within
