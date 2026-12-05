@@ -50,6 +50,7 @@ final class AgentNotesStore {
     }
 
     private struct Snapshot {
+        let scope: RoomNoteScope
         let revision: UUID
         let data: Data
         var lastRead: Date
@@ -69,6 +70,7 @@ final class AgentNotesStore {
     }
 
     @ObservationIgnored private var snapshots: [RoomNoteScope: Snapshot] = [:]
+    @ObservationIgnored private var changeSnapshots: [ImportKey: Snapshot] = [:]
     @ObservationIgnored private var pendingImports: [ImportKey: PendingImport] = [:]
 
     static let storageKey = "agentNotes.v1"
@@ -211,10 +213,13 @@ final class AgentNotesStore {
 
     func access(for scope: RoomNoteScope) -> RoomNotesAccess {
         let available = availability(for: scope)
-        return .init(revision: { self.revision }, isAvailable: available) { operation in
+        let apply: (ManageRoomNotes.Operation) throws -> [RoomNote] = { operation in
             guard available() else { throw NoteError("This Room was closed.") }
             return try self.apply(operation, for: scope)
         }
+        return .init(revision: { self.revision }, isAvailable: available, update: { operation, _ in
+            try (apply(operation), self.revision)
+        }) { try apply($0) }
     }
 
     /// Validate the wire request before changing storage. Writes return a small
@@ -229,6 +234,19 @@ final class AgentNotesStore {
         switch request.operation {
         case .list:
             return try snapshot(for: scope, offset: 0, expectedRevision: nil)
+        case let .synchronize(knownContentIDs):
+            guard
+                knownContentIDs.count <= RoomNotesWire.maximumKnownContentIDs,
+                changeSnapshots.keys.filter({ $0.senderID == senderID }).count < 8 else { throw NoteError("Too many notes readers. Refresh Notes to try again.") }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(notes(for: scope).map { RoomNoteChange(note: $0, knownContentID: knownContentIDs[$0.id]) })
+            let id = UUID()
+            let key = ImportKey(senderID: senderID, transferID: id)
+            changeSnapshots[key] = Snapshot(scope: scope, revision: revision, data: data, lastRead: now)
+            return try changePage(for: scope, senderID: senderID, snapshotID: id, offset: 0, expectedRevision: revision)
+        case let .readChanges(offset, expectedRevision, snapshotID):
+            return try changePage(for: scope, senderID: senderID, snapshotID: snapshotID, offset: offset, expectedRevision: expectedRevision)
         case let .read(offset, revision):
             return try snapshot(for: scope, offset: offset, expectedRevision: revision)
         case let .importChunk(transferID, offset, total, data),
@@ -262,7 +280,11 @@ final class AgentNotesStore {
                 pendingImports.removeValue(forKey: key)
                 if contentWrite {
                     let operation = try JSONDecoder().decode(ManageRoomNotes.Operation.self, from: transfer.data)
-                    guard case .saveContent = operation else { throw NoteError("Invalid note write.") }
+                    switch operation {
+                    case .saveContent,
+                         .savePatch: break
+                    default: throw NoteError("Invalid note write.")
+                    }
                     _ = try apply(operation, for: scope)
                 } else {
                     _ = try apply(.importLegacy(RoomNotesWire.decode(transfer.data)), for: scope)
@@ -273,6 +295,7 @@ final class AgentNotesStore {
             return .acknowledged
         case .save,
              .saveContent,
+             .savePatch,
              .setCompleted,
              .setStatus,
              .delete,
@@ -286,7 +309,7 @@ final class AgentNotesStore {
         guard expectedRevision == nil || expectedRevision == revision else {
             throw NoteError("Notes changed during loading. Refresh Notes to load the current list.")
         }
-        var snapshot = try snapshots[scope] ?? Snapshot(revision: revision, data: RoomNotesWire.encode(notes(for: scope)), lastRead: now)
+        var snapshot = try snapshots[scope] ?? Snapshot(scope: scope, revision: revision, data: RoomNotesWire.encode(notes(for: scope)), lastRead: now)
         guard snapshot.revision == revision, offset >= 0, offset < snapshot.data.count else {
             throw NoteError("Invalid notes page. Refresh Notes to load the current list.")
         }
@@ -303,7 +326,25 @@ final class AgentNotesStore {
 
     private func pruneTransfers() {
         snapshots = snapshots.filter { now.timeIntervalSince($0.value.lastRead) < 60 }
+        changeSnapshots = changeSnapshots.filter { now.timeIntervalSince($0.value.lastRead) < 60 }
         pendingImports = pendingImports.filter { now.timeIntervalSince($0.value.lastWrite) < 60 }
+    }
+
+    private func changePage(for scope: RoomNoteScope, senderID: String, snapshotID: UUID, offset: Int, expectedRevision: UUID) throws -> RoomNotesReply {
+        let key = ImportKey(senderID: senderID, transferID: snapshotID)
+        guard
+            var snapshot = changeSnapshots[key], snapshot.scope == scope,
+            snapshot.revision == expectedRevision, expectedRevision == revision,
+            offset >= 0, offset < snapshot.data.count else { throw NoteError("Notes changed during loading. Refresh Notes to load the current list.") }
+        let end = min(snapshot.data.count, offset + RoomNotesWire.chunkBytes)
+        let chunk = RoomNotesChunk(revision: revision, offset: offset, total: snapshot.data.count, data: snapshot.data.subdata(in: offset..<end), snapshotID: snapshotID)
+        if end == snapshot.data.count {
+            changeSnapshots.removeValue(forKey: key)
+        } else {
+            snapshot.lastRead = now
+            changeSnapshots[key] = snapshot
+        }
+        return .chunk(chunk)
     }
 
     func apply(_ operation: ManageRoomNotes.Operation, for scope: RoomNoteScope) throws -> [RoomNote] {
@@ -313,6 +354,8 @@ final class AgentNotesStore {
         switch operation {
         case .list: break
         case .read,
+             .synchronize,
+             .readChanges,
              .writeChunk,
              .importChunk: throw NoteError("Use the Host notes transfer API to transfer chunks.")
         case let .save(id, text, expectedText):
@@ -335,6 +378,14 @@ final class AgentNotesStore {
             var updated = collections
             updated[scope] = notes
             try commit(updated)
+        case let .savePatch(id, patch, expectedContentID):
+            let existing = notes(for: scope).first { $0.id == id }
+            let content = try patch.materialize(from: existing?.content)
+            guard existing?.content == content || existing?.content.contentID == expectedContentID else {
+                throw NoteError("This note changed on another device. Reopen it from the notes list before editing.")
+            }
+            guard existing != nil || expectedContentID == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
+            return try apply(.saveContent(id: id, content: content, expectedContent: existing?.content), for: scope)
         case let .saveContent(id, content, expectedContent):
             try content.validate()
             var notes = notes(for: scope)
@@ -426,6 +477,7 @@ final class AgentNotesStore {
         importedIDs = imports
         revision = UUID()
         snapshots.removeAll()
+        changeSnapshots.removeAll()
         onChange?()
     }
 

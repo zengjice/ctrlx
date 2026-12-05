@@ -58,10 +58,13 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
 
     public enum Operation: Codable, Sendable, Equatable {
         case list
+        case synchronize(knownContentIDs: [UUID: String])
+        case readChanges(offset: Int, revision: UUID, snapshotID: UUID)
         case read(offset: Int, revision: UUID)
         case importChunk(transferID: UUID, offset: Int, total: Int, data: Data)
         case save(id: UUID, text: String, expectedText: String?)
         case saveContent(id: UUID, content: RoomNoteContent, expectedContent: RoomNoteContent?)
+        case savePatch(id: UUID, patch: RoomNoteContentPatch, expectedContentID: String?)
         case writeChunk(transferID: UUID, offset: Int, total: Int, data: Data)
         case setCompleted(id: UUID, completed: Bool)
         case setStatus(id: UUID, status: RoomNoteStatus)
@@ -86,12 +89,14 @@ public struct RoomNotesChunk: Codable, Sendable, Equatable {
     public let offset: Int
     public let total: Int
     public let data: Data
+    public let snapshotID: UUID?
 
-    public init(revision: UUID, offset: Int, total: Int, data: Data) {
+    public init(revision: UUID, offset: Int, total: Int, data: Data, snapshotID: UUID? = nil) {
         self.revision = revision
         self.offset = offset
         self.total = total
         self.data = data
+        self.snapshotID = snapshotID
     }
 }
 
@@ -105,6 +110,7 @@ public enum RoomNotesWire {
     /// Leaves room for encryption and the legacy JSON/Base64 envelope.
     public static let maximumMessageBytes = 512 * 1_024
     public static let maximumContentWriteBytes = 40 * 1_024 * 1_024
+    public static let maximumKnownContentIDs = 2_048
 
     public static func validate(_ request: ManageRoomNotes) throws {
         let message = WebSocketMessage.command(.init(paneId: "", command: request.commandType))
@@ -146,9 +152,12 @@ public extension CommandType {
         case let .manageRoomNotes(request):
             let operation = switch request.operation {
             case .list: "list"
+            case .synchronize: "synchronize"
+            case .readChanges: "readChanges"
             case .read: "read"
             case .save: "save"
             case .saveContent: "saveContent"
+            case .savePatch: "savePatch"
             case .writeChunk: "writeChunk"
             case .setCompleted: "setCompleted"
             case .setStatus: "setStatus"

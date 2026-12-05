@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import Dependencies
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
@@ -145,17 +146,27 @@ enum RoomNoteRichText {
     }
 }
 
+@MainActor
 struct RoomNoteThumbnail: View {
     let image: RoomNoteImage
+    @Dependency(RoomNoteThumbnailClient.self) private var renderer
+    @State private var preview: RoomNoteNativeImage?
     var body: some View {
-        if let image = RoomNoteRichText.thumbnail(image, pixels: 400) {
-            #if os(macOS)
-                Image(nsImage: image).resizable().scaledToFit()
-            #else
-                Image(uiImage: image).resizable().scaledToFit()
-            #endif
-        } else {
-            Symbols.photo.image.foregroundStyle(.secondary)
+        Group {
+            if let preview {
+                #if os(macOS)
+                    Image(nsImage: preview).resizable().scaledToFit()
+                #else
+                    Image(uiImage: preview).resizable().scaledToFit()
+                #endif
+            } else {
+                Symbols.photo.image.foregroundStyle(.secondary)
+            }
+        }
+        .task(id: image) {
+            let data = await renderer.render(image)
+            guard !Task.isCancelled else { return }
+            preview = data.flatMap { RoomNoteNativeImage(data: $0) }
         }
     }
 }

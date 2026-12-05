@@ -226,6 +226,17 @@ request budget is rejected before sending or saving; its draft stays open for
 shortening or editing on the Host. Existing large notes remain readable and can
 migrate in chunks without truncation.
 
+Updated Hosts advertise incremental notes synchronization. The Viewer sends hashes
+of its cached note bodies and receives a complete ordered catalog with only changed
+bodies included; status changes do not transfer image data again. Image edits use
+content-checked patches that reference unchanged images within the same note, while
+new images still use bounded chunks. Concurrent text edits are rejected and retries
+remain idempotent. Read tokens are scoped to the requesting Viewer and Room, and
+any mutation invalidates unfinished reads. Older Hosts retain the full-read/write
+path without requiring an archive migration. Serialization and image thumbnail
+generation run outside the UI actor; card thumbnails are reused until their image
+changes. Write receipts also suppress duplicate refreshes from delayed broadcasts.
+
 A new note opens with the editor focused. Paste text or an image at the caret,
 including between existing text, and use **Save & Close**. Mac and iOS share the
 same inline content. Image-only notes also save; selecting an image allows normal

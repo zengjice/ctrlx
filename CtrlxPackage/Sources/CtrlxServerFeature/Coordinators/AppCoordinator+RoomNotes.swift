@@ -10,15 +10,7 @@ extension AppCoordinator {
 
     func roomNotesAccess(for scope: RoomNoteScope) -> RoomNotesAccess {
         guard let hostID = scope.hostID else { return agentNotes.access(for: scope) }
-        return .init(revision: { [weak self] in
-            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.roomNotesRevision
-        }, supportsImages: { [weak self] in
-            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteImages == true
-        }, supportsCompletion: { [weak self] in
-            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteCompletion == true
-        }, supportsStatus: { [weak self] in
-            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus == true
-        }) { [weak self] operation in
+        let update: (ManageRoomNotes.Operation, [RoomNote]) async throws -> RoomNotesAccess.LoadedNotes = { [weak self] operation, known in
             guard let self, let client = self.viewerConnectionManager?.connection(for: hostID)?.relayClient else {
                 throw ViewerRelayClientError.notConnected
             }
@@ -29,12 +21,23 @@ extension AppCoordinator {
                 }
                 let legacy = self.agentNotes.notes(for: scope)
                 if !legacy.isEmpty {
-                    let notes = try await access.perform(.importLegacy(legacy))
+                    let loaded = try await access.update(.importLegacy(legacy), known)
                     try self.agentNotes.removeImported(legacy, for: scope)
-                    return notes
+                    return loaded
                 }
             }
-            return try await access.perform(operation)
+            return try await access.update(operation, known)
+        }
+        return .init(revision: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.roomNotesRevision
+        }, supportsImages: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteImages == true
+        }, supportsCompletion: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteCompletion == true
+        }, supportsStatus: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus == true
+        }, update: update) { operation in
+            try await update(operation, []).notes
         }
     }
 }
