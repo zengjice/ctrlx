@@ -1,6 +1,6 @@
 ---
 name: ctrlx-cli
-description: Inspect or control CtrlX rooms, windows and panes with the ctrlx CLI; send input and notifications, manage layouts and plugins, or manage Agents, Orbiters and Workflow runs as Orbie.
+description: Manage CtrlX rooms, windows, panes, notes, caches, Relay diagnostics and plugins with the CLI; send input/notifications, or manage Agents, Orbiters and Workflow runs as Orbie.
 ---
 
 # CtrlX CLI
@@ -47,9 +47,8 @@ app is installed elsewhere, use its `Contents/MacOS/CtrlXCLI`. The installed App
 automatically configures the current user's `~/.local/bin/ctrlx`; open a new
 terminal after its first launch. **CtrlX → Install Command Line Tool…** or
 **Reinstall Command Line Tool…** retries setup if needed. A socket connection
-failure means check the app/socket; `wait-ready --timeout 30` waits for an expected
-startup. On `not_found`, re-list once and resolve a fresh target; do not retry
-stale IDs.
+failure means check the app/socket; use `wait-ready --timeout 30` during startup.
+On `not_found`, re-list once and resolve a fresh target; do not retry stale IDs.
 
 ## Orbie management
 When acting as Orbie and managing Agents, Orbiters or Workflow runs, read
@@ -82,10 +81,10 @@ For scripting, most `--json` results are `{id, ok, result}`; check exit status a
 ## Task-specific references
 
 - [Room labels, progress, notifications, prompt editor and projects](references/workflows.md).
+- [Room notes, cache management and Relay speed tests](references/notes-and-maintenance.md).
 - [Reusable layouts, idempotent creation and raw tmux fallback](references/layouts.md).
 - [Installed plugin inspection, trust, updates and removal](references/plugins.md).
 - [Reading collaboration attachments and requesting completion](references/workflows.md#agent-collaboration).
 - [Direct socket requests and response fields](references/api-reference.md).
 
-Do not read all references for a simple command. Creating a new sidecar is a
-different task from managing installed plugins; use `create-agent-plugin` if available.
+Do not read all references for a simple command. For a new sidecar, use `create-agent-plugin` if available.

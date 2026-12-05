@@ -163,7 +163,7 @@ final class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: p["revision"]?.intValue)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -171,7 +171,18 @@ final class OrbieManagementService {
         case "orbie.workflows.start":
             let requestID = try OrbieAPIParameters.uuid(p, "requestID")
             guard let expires = p["expiresAt"]?.stringValue.flatMap({ ISO8601DateFormatter().date(from: $0) }) else { throw AgentWorkflowError("Provide an explicit ISO-8601 authorization expiry.") }
-            run = try await service.start(definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires)
+            let input = try p["initialInput"].map { try JSONDecoder().decode(AgentWorkflowInput.self, from: JSONEncoder().encode($0)) }
+            var bindings: [UUID: AgentWorkflowTarget]?
+            if let value = p["roleBindings"] {
+                guard case let .object(roles) = value, !roles.isEmpty else { throw AgentWorkflowError("Expected a nonempty role-to-target object.") }
+                var parsed: [UUID: AgentWorkflowTarget] = [:]
+                for (key, value) in roles {
+                    guard let roleID = UUID(uuidString: key), parsed[roleID] == nil else { throw AgentWorkflowError("Choose distinct role UUIDs.") }
+                    parsed[roleID] = try JSONDecoder().decode(AgentWorkflowTarget.self, from: JSONEncoder().encode(value))
+                }
+                bindings = parsed
+            }
+            run = try await service.start(definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires, initialInput: input, roleBindings: bindings)
         case "orbie.workflows.pause": run = try await service.pause(runID: id, expectedRevision: revision)
         case "orbie.workflows.resume":
             let expires = p["expiresAt"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }

@@ -164,6 +164,8 @@
         @ObservationIgnored let agentModelSwitches = AgentModelSwitches()
         let agentModelPreferences: AgentModelPreferences
         let agentNotes = AgentNotesStore()
+        @ObservationIgnored private lazy var notesCLI = RoomNotesCLIService(store: agentNotes, rooms: { [weak self] in self?.resourceRooms.availableSessions ?? [] }, roomForPane: { [weak self] pane in self?.windowManager.paneStates[pane]?.workspaceIdentity?.sessionID })
+        @ObservationIgnored private let utilityCLI = HostUtilityCLIService()
 
         @ObservationIgnored var agentRuntimeCatalog: AgentRuntimeCatalog?
         @ObservationIgnored var agentRoleRecovery: AgentRoleRecovery?
@@ -3441,6 +3443,15 @@
                         }
                     }
                 #endif
+                if RoomNotesCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await self.notesCLI.handle(request)
+                }
+                if HostUtilityCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    let configuration = await MainActor.run { (self.settings.externalServerURL, self.settings.pairedHosts.map(\.id)) }
+                    return await self.utilityCLI.handle(request, server: configuration.0, hostIDs: configuration.1)
+                }
                 if OrbieQueryService.methods.contains(request.method) {
                     guard let service = await self?.orbieQueries, let ingress = await self?.ingressSocketServer else { return .internalError(id: request.id, "Orbie is still starting on this Mac.") }
                     do { try await ingress.waitForPendingFrames() }

@@ -4,6 +4,11 @@ Read for direct socket clients or JSON response fields. Ordinary CLI usage shoul
 use command `--help`; layout and plugin workflows have separate references.
 This API is **not** the sidecar stdio RPC or the hook-ingress socket.
 
+For `notes.*`, `cache.*` and `relay.speedTest`, read
+[notes and maintenance](notes-and-maintenance.md). Their errors use `notes_failed`
+or `operation_failed`; body-bearing note requests use explicit Host file paths
+to keep the socket request small. Note contents are never included in diagnostics.
+
 ## Wire protocol
 
 AF_UNIX/SOCK_STREAM; each request/response is one JSON object followed by `\n`.

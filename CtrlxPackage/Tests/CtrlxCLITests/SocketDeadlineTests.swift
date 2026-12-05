@@ -4,7 +4,8 @@ import Foundation
 import Testing
 @testable import CtrlxCLI
 
-@Suite("CLI socket deadlines", .timeLimit(.minutes(1)))
+/// Blocking CLI calls and listener tasks must not exhaust the cooperative executor.
+@Suite("CLI socket deadlines", .serialized, .timeLimit(.minutes(1)))
 struct SocketDeadlineTests {
     private struct Listener: Sendable {
         let path = "/tmp/ctrlx-cli-deadline-\(UUID()).sock"

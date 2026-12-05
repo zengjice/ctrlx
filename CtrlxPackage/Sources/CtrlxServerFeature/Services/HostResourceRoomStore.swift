@@ -11,6 +11,10 @@ final class HostResourceRoomStore {
     @ObservationIgnored private var reservations: [UUID: Int] = [:]
     @ObservationIgnored private var closedIDs: Set<UUID> = []
 
+    var availableSessions: [ResourceRoom] {
+        sessions.filter { !closedIDs.contains($0.id) }
+    }
+
     func update(_ panes: [PaneInfo]) {
         var live: [UUID: ResourceRoom] = [:]
         for pane in panes {

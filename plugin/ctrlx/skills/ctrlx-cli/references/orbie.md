@@ -154,6 +154,14 @@ report that evidence rather than bypassing the input gate.
   starts exactly that revision. Set a finite expiry consistent with the user's
   authorized scope; ask when that scope cannot be inferred. A retry uses the same
   UUID; query `workflows run UUID` after a lost response.
+  Add `--task 'initial task'` or `--task-file /absolute/task.txt` to override
+  this run's initial text (without attachments), and `--bindings /absolute/roles.json`
+  to rebind roles for this run without changing the saved definition. Bindings
+  are a JSON object keyed by role UUID; each value contains `hostID`, `windowID`
+  and `paneID` UUIDs from a current Host snapshot. Task files are UTF-8, at most
+  128 KiB; bindings files are at most 64 KiB. Refresh role/Agent identities before
+  starting. These options do not bypass occupancy or native acceptance checks.
+  A retry must keep the same task and bindings as well as the request UUID.
 - `workflows pause RUN_UUID --revision N` stops new handoffs; current work may finish.
 - `workflows resume RUN_UUID --revision N [--expires-at ISO8601]` rechecks uncertain
   submissions and results before scheduling. Refresh after a version conflict;

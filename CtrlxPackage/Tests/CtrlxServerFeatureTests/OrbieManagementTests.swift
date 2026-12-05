@@ -395,4 +395,27 @@ struct OrbieManagementTests {
         #expect(await x.call("workflows.runs", ["id": .string(definition.id.uuidString)]).ok)
         try await x.f.cleanup()
     }
+
+    @Test
+    func workflowRunOverridesBindRolesWithoutChangingTheSavedTemplate() async throws {
+        let x = try await Fixture()
+        let pane = try x.f.create(UUID(), pluginID: "codex", title: "Developer", directory: x.f.root.path)
+        let observed = try #require(x.f.observations.last)
+        let service = AgentWorkflowService(store: x.workflowStore, scan: { _ in [observed] }, schedule: { _ in })
+        let role = UUID(), node = AgentWorkflowNode(name: "Develop", agentInstanceID: role)
+        var definition = AgentWorkflowDefinition(name: "Roles", hostID: x.f.hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Template"), participants: [.init(agentInstanceID: role, name: "Developer")])
+        definition.usesRoles = true
+        let saved = try await service.save(definition, expectedRevision: nil)
+        let target = AgentWorkflowTarget(hostID: x.f.hostID, windowID: pane.windowID, paneID: pane.paneID)
+        let manager = OrbieManagementService(orbiters: x.orbiters, interaction: x.f.interaction, workflows: { service })
+        let params: [String: JSONValue] = try ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "This run only")), "roleBindings": .object([role.uuidString: OrbieAPIParameters.encode(target)])]
+        let caller = try #require(x.main.instance)
+        _ = try await manager.handle(.init(id: "start", method: "orbie.workflows.start", params: params), caller: caller)
+        let archive = try await x.workflowStore.snapshot()
+        let run = try #require(archive.runs.first)
+        #expect(run.definition.initialInput.text == "This run only" && run.definition.agentTargets?[role] == target)
+        #expect(archive.definitions.first?.initialInput.text == "Template" && archive.definitions.first?.agentTargets == nil)
+        #expect(try await manager.handle(.init(id: "retry", method: "orbie.workflows.start", params: params), caller: caller)["run"] != nil)
+        try await x.f.cleanup()
+    }
 }

@@ -1,4 +1,5 @@
 import ArgumentParser
+import Darwin
 import Foundation
 
 struct OrbieCommand: ParsableCommand {
@@ -411,6 +412,9 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @OptionGroup var target: OrbieWorkflowControlOptions
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var expiresAt: String
+    @Option(help: "Initial task text for this run only") var task: String?
+    @Option(help: "UTF-8 initial task file, at most 128 KiB") var taskFile: String?
+    @Option(help: "JSON object mapping role UUIDs to Host/window/pane targets, at most 64 KiB") var bindings: String?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.start"
@@ -421,8 +425,48 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("Use an ISO-8601 --expires-at date.") }
         p["requestID"] = .string(requestID.uuidString)
         p["expiresAt"] = .string(expiresAt)
+        guard task == nil || taskFile == nil else { throw ValidationError("Choose --task or --task-file.") }
+        let text: String?
+        if let taskFile {
+            let data = try readWorkflowCLIFile(taskFile, maximumBytes: 128 * 1_024)
+            guard let value = String(data: data, encoding: .utf8) else { throw ValidationError("The initial task file must be UTF-8.") }
+            text = value
+        } else {
+            text = task
+        }
+        if let text {
+            guard text.utf8.count <= 128 * 1_024 else { throw ValidationError("The initial task exceeds 128 KiB.") }
+            p["initialInput"] = .object(["text": .string(text), "attachmentIDs": .array([])])
+        }
+        if let bindings {
+            let value = try JSONDecoder().decode(JSONValue.self, from: readWorkflowCLIFile(bindings, maximumBytes: 64 * 1_024))
+            guard case let .object(roles) = value, !roles.isEmpty else { throw ValidationError("Expected a nonempty role-to-target JSON object.") }
+            var ids = Set<UUID>()
+            for (key, target) in roles {
+                guard
+                    let roleID = UUID(uuidString: key), ids.insert(roleID).inserted,
+                    case let .object(fields) = target, Set(fields.keys) == ["hostID", "windowID", "paneID"],
+                    fields.values.allSatisfy({ $0.stringValue.flatMap(UUID.init(uuidString:)) != nil }) else { throw ValidationError("Each role UUID needs a target containing hostID, windowID and paneID UUIDs.") }
+            }
+            p["roleBindings"] = value
+        }
         return p
     }
+}
+
+private func readWorkflowCLIFile(_ path: String, maximumBytes: Int) throws -> Data {
+    let descriptor = Darwin.open(localCLIPath(path), O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    defer { try? file.close() }
+    var info = stat()
+    guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw ValidationError("Choose a regular workflow input file.") }
+    var data = Data()
+    while let part = try file.read(upToCount: min(64 * 1_024, maximumBytes + 1 - data.count)), !part.isEmpty {
+        data.append(part)
+        guard data.count <= maximumBytes else { throw ValidationError("The workflow input file exceeds its size limit.") }
+    }
+    return data
 }
 
 struct OrbieWorkflowsPauseCommand: OrbieRPCCommand {

@@ -44,6 +44,9 @@ struct CtrlxCLI: AsyncParsableCommand {
             PluginCommand.self,
             WorkflowCommand.self,
             OrbieCommand.self,
+            NotesCommand.self,
+            CacheCommand.self,
+            RelayCommand.self,
             // Layouts
             ApplyCommand.self,
             // Utility

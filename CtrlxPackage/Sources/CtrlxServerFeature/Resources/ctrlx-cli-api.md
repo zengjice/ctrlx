@@ -1092,3 +1092,89 @@ preserve the existing revision, expiry, occupancy and native-verification rules.
 Use `[CtrlX Agent: HOST_UUID/PANE_UUID]` or `[CtrlX Workflow: WORKFLOW_UUID]` in
 verified replies for navigation. Targets are revalidated when clicked.
 Legacy `orbie tasks` commands remain removed. No Relay wire change is required.
+
+
+## Room Notes (`notes`, alias `note`)
+
+Notes are Host-backed records scoped to a persistent Room UUID. These methods
+use the existing note archive and normal revision broadcasts; they do not paste
+or send content to an Agent. New CLI commands check the socket Host's advertised
+methods before sending an operation. They require the updated Mac Host, not a
+new Relay protocol or iOS client.
+
+| CLI | Socket method | Parameters / response |
+|---|---|---|
+| `notes rooms` | `notes.rooms` | Returns `rooms: [{id, name}]`, including resource-only Rooms. |
+| `notes list` | `notes.list` | `room` or `pane_id`; optional `status`, `limit` (1–100, default 50), `offset`. Returns `revision`, previews, status, image counts, `total`, `next_offset`. |
+| `notes show ID` (`get`) | `notes.get` | `id`, target. Returns `revision`, full `note.text` and ordered `note.content`. Plain CLI output prints text; `--json` includes content and image data. |
+| `notes export ID --output FILE` | `notes.get` | Writes only ordered content JSON locally, suitable for `--content-file`. |
+| `notes add` (`create`) | `notes.create` | `id`, target and a content source. Same ID and content may be retried. |
+| `notes update ID --revision UUID` | `notes.update` | `id`, target, current archive `revision` and replacement content. |
+| `notes status ID active\|pending\|done --revision UUID` | `notes.setStatus` | `id`, target, `revision`, canonical `status`: `active`, `pendingAcceptance`, `done`. |
+| `notes delete ID --revision UUID` | `notes.delete` | `id`, target, `revision`. Deletes only that note. |
+
+Targets use `--room NAME_OR_UUID` or `--pane`; the calling `$TMUX_PANE` is used
+only when no Room or explicit pane was supplied. There is no active-room fallback
+outside a terminal. Room identity is pinned before file I/O and rechecked before
+saving; a closed Room cannot be recreated by a delayed write. Prefer the UUID
+returned by `notes rooms` to a mutable display name.
+
+Content options are `--text`, `--text-file`, `--image` (repeatable), or
+`--content-file`. Text may accompany images; content JSON is exclusive with other
+sources. CLI file paths are expanded to absolute paths and read on the socket
+Host. Only regular files are accepted. Inline text is capped at 64 KiB; UTF-8 text
+and content JSON files at 16 MiB; PNG/JPEG images at 8 MiB each; complete encoded
+note content at 16 MiB. Export preserves text/image ordering. Text-only edits of
+image notes fail rather than losing pictures; use export and `--content-file`.
+
+Lists use a 512 KiB receive budget and omit image bodies; one full-note response
+has a 48 MiB receive budget. All requests have a 30-second command deadline.
+Writes acknowledge `room_id`, note `id` and the new `revision`, not the note body.
+Updates/deletion/status changes reject stale revisions; refresh before retrying.
+No note contents or clipboard data are logged.
+
+```sh
+ctrlx notes rooms --json
+ctrlx notes list --room ROOM_UUID --status pending --json
+ctrlx notes add --room ROOM_UUID --id NOTE_UUID --text 'Check the result' --json
+ctrlx notes add --room ROOM_UUID --image /absolute/screenshot.png --json
+ctrlx notes show NOTE_UUID --room ROOM_UUID
+ctrlx notes export NOTE_UUID --room ROOM_UUID --output note.json
+ctrlx notes update NOTE_UUID --room ROOM_UUID --revision REVISION_UUID --content-file /absolute/note.json --json
+```
+
+## Host cache and Relay diagnostics
+
+`ctrlx cache info --json` (`cache.info`) returns `files` (path, existence, disk,
+reclaimable and maximum bytes) and `network` (disk/memory usage and capacities).
+`ctrlx cache clean --kind files|network|all --json` (`cache.clean`, parameter
+`kind`, default `files`) returns remaining information for the selected cache.
+File cleanup reuses Settings' expiry/active-lease policy; it does not delete source
+files or build caches. Network cleanup removes cached responses. Neither command
+accepts Room/window/pane targeting; the app owning `--socket` is the target.
+
+`ctrlx relay speed-test [--server URL] --json` (`relay.speedTest`) defaults to
+Settings' Relay URL and existing server-scoped credentials. It exposes no tokens.
+The measurement transfers up to 8 MiB counted toward metered quota, is bounded to
+90 seconds and has a 110-second CLI deadline. Concurrent CLI tests are rejected.
+Results: `connection_ms`, average `latency_ms`, `latency_samples_ms`, `jitter_ms`,
+`upload_mbps`, `download_mbps`, `measured_at`. Self-hosted transport behavior and
+TLS credential checks are inherited from the existing Settings implementation.
+
+## Workflow start overrides
+
+Verified Orbie may extend `orbie workflows start` with `--task TEXT` or
+`--task-file FILE`, and `--bindings FILE`. Initial task text is bounded to 128 KiB;
+bindings JSON to 64 KiB. These add `initialInput` and `roleBindings` to
+`orbie.workflows.start`; all existing revision, request-ID, expiry and peer checks
+remain. Overrides affect the run snapshot only. A changed override with a reused
+request ID is rejected. Initial text overrides have no attachments; otherwise
+the saved initial input is retained. Stored attachment IDs remain managed by
+existing Workflow validation.
+
+Bindings are keyed by role UUID and contain `hostID`, `windowID` and `paneID`
+UUIDs. The Host verifies known roles and same-Host targets, then reuses ordinary
+Workflow launch/occupancy/native verification. Other control methods reject these
+start-only parameters. Step ordering, per-step initial-task switches and loop
+configuration remain supported through `workflows show`, `validate` and `save`
+with the complete definition JSON; they do not require duplicate CLI toggles.

@@ -5,6 +5,25 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func workflowStartOverridesAreExplicitAndKeepTheRetryID() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let role = UUID(), host = UUID(), window = UUID(), pane = UUID(), request = UUID()
+        let binding = directory.appendingPathComponent("roles.json"), task = directory.appendingPathComponent("task.txt")
+        try JSONEncoder().encode([role.uuidString: ["hostID": host.uuidString, "windowID": window.uuidString, "paneID": pane.uuidString]]).write(to: binding)
+        try Data("New initial task".utf8).write(to: task)
+        let args = [UUID().uuidString, "--revision", "2", "--request-id", request.uuidString, "--expires-at", "2026-12-06T00:00:00Z"]
+        let command = try OrbieWorkflowsStartCommand.parse(args + ["--task-file", task.path, "--bindings", binding.path])
+        let values = try command.parameters()
+        #expect(values["requestID"] == .string(request.uuidString))
+        #expect(values["initialInput"] == .object(["text": .string("New initial task"), "attachmentIDs": .array([])]))
+        #expect(values["roleBindings"] == .object([role.uuidString: .object(["hostID": .string(host.uuidString), "windowID": .string(window.uuidString), "paneID": .string(pane.uuidString)])]))
+        let invalid = try OrbieWorkflowsStartCommand.parse(args + ["--task", "inline", "--task-file", task.path])
+        #expect(throws: ValidationError.self) { try invalid.parameters() }
+    }
+
+    @Test
     func builtInVocabularyCommandsKeepBothStableIDsAndRejectTargetOverrides() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

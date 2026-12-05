@@ -28,7 +28,7 @@
     }
 
     /// All supported API methods.
-    private let allMethods: [String] = OrbieQueryService.methods + [
+    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + [
         "system.ping",
         "system.capabilities",
         "system.identify",
