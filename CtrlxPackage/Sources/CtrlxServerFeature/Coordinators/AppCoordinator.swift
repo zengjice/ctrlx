@@ -3710,11 +3710,13 @@
             commandExecutor = executor
             connectionManager.configureTerminalRuntime(terminalStreamService, executor: executor)
             connectionManager.onTerminalLayoutChanged = { [weak self, weak connectionManager] in
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 let panes = await self.tmuxService.refreshPanes()
+                guard !Task.isCancelled else { return }
                 self.windowManager.updatePaneStates(from: panes)
                 await self.paneStreamManager.updateMonitoring(panes: panes)
-                await connectionManager?.pushSessionStateToAll()
+                guard !Task.isCancelled else { return }
+                connectionManager?.enqueueSessionStateBroadcast()
             }
 
             // Set up command handler - called when any viewer sends a command
@@ -4810,9 +4812,14 @@
                 return .failure(for: command.id, error: "Right-side windows are invalid")
             }
 
-            if await windowManager.setViewerTerminalLayout(spec) {
-                await connectionManager?.pushSessionStateToAll()
+            let previous = windowManager.sharedTerminalLayoutForViewer(sessionName: spec.sessionName)
+            let committed = await windowManager.setViewerTerminalLayout(spec)
+            let broadcast = committed == nil ? nil : connectionManager?.enqueueSessionStateBroadcast()
+            if spec.includeCommittedLayout == true {
+                return CommandResponseMessage(commandId: command.id, success: true, sharedTerminalLayout: committed ?? previous)
             }
+            // Older Viewers compare later edits with their last full snapshot.
+            await broadcast?.value
             return .success(for: command.id)
         }
 

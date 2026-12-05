@@ -415,8 +415,9 @@ final public class MirrorWindowManager {
         return true
     }
 
+    /// Returns the changed layout captured before persistence can yield to another edit.
     /// Viewer edits can arrive before the Host has opened this session's workbench.
-    func setViewerTerminalLayout(_ request: SetSharedTerminalLayout) async -> Bool {
+    func setViewerTerminalLayout(_ request: SetSharedTerminalLayout) async -> SharedTerminalLayout? {
         let sessionName = request.sessionName
         let previous = sharedTerminalLayouts[sessionName]
         let windows = layoutWindows(forSession: sessionName)
@@ -438,16 +439,17 @@ final public class MirrorWindowManager {
                 rightWindowIds: right,
                 selectedRightWindowId: selected,
                 splitRatio: request.splitRatio
-            ), let layout = sharedTerminalLayouts[sessionName] else { return false }
+            ), let layout = sharedTerminalLayouts[sessionName],
+            let committed = sharedTerminalLayoutForViewer(sessionName: sessionName) else { return nil }
         let edit = viewerTerminalEdit(layout, previousLeftWindowID: previous?.leftWindowId, windows: windows)
         guard let folder = sharedTerminalLayoutFolders[sessionName] else {
             viewerLayoutsAwaitingFolder[sessionName] = edit
-            return true
+            return committed
         }
         viewerLayoutsAwaitingFolder[sessionName] = nil
         viewerTerminalLayoutEdits[sessionName, default: [:]][folder] = edit
         await persistViewerTerminalLayout(edit, sessionName: sessionName, folder: folder)
-        return true
+        return committed
     }
 
     private func viewerTerminalEdit(_ layout: SharedTerminalLayout, previousLeftWindowID: String?, windows: [LocalTmuxWindow]) -> ViewerTerminalLayoutEdit {
@@ -572,15 +574,20 @@ final public class MirrorWindowManager {
     }
 
     func sharedTerminalLayoutsForViewers() -> [String: SharedTerminalLayout] {
-        Dictionary(uniqueKeysWithValues: sharedTerminalLayouts.map { session, layout in
-            var seen: Set<String> = []
-            let members = layoutWindows(forSession: session).map(\.stableId).filter { seen.insert($0).inserted }
-            return (session, SharedTerminalLayout(
-                leftWindowId: layout.leftWindowId, rightWindowIds: layout.rightWindowIds,
-                selectedRightWindowId: layout.selectedRightWindowId, splitRatio: layout.splitRatio,
-                revision: layout.revision, sessionWindowIds: members
-            ))
+        Dictionary(uniqueKeysWithValues: sharedTerminalLayouts.keys.compactMap { session in
+            sharedTerminalLayoutForViewer(sessionName: session).map { (session, $0) }
         })
+    }
+
+    func sharedTerminalLayoutForViewer(sessionName: String) -> SharedTerminalLayout? {
+        guard let layout = sharedTerminalLayouts[sessionName] else { return nil }
+        var seen: Set<String> = []
+        let members = layoutWindows(forSession: sessionName).map(\.stableId).filter { seen.insert($0).inserted }
+        return SharedTerminalLayout(
+            leftWindowId: layout.leftWindowId, rightWindowIds: layout.rightWindowIds,
+            selectedRightWindowId: layout.selectedRightWindowId, splitRatio: layout.splitRatio,
+            revision: layout.revision, sessionWindowIds: members
+        )
     }
 
     func layoutFolder(forSession sessionName: String) -> String? {

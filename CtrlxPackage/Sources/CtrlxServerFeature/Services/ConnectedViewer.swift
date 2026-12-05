@@ -1018,8 +1018,17 @@ final public class ConnectedViewer: Identifiable {
                 default: !command.command.requiresResponse
                 }
                 if !isTerminalInput {
-                    if let response = await onCommand(command) {
+                    let started = ContinuousClock.now
+                    let response = await onCommand(command)
+                    if case .setSharedTerminalLayout = command.command {
+                        HostTerminalRequestMetrics.record(command, stage: "execution", since: started)
+                    }
+                    if let response {
+                        let replying = ContinuousClock.now
                         await sendEncrypted(.commandResponse(response))
+                        if case .setSharedTerminalLayout = command.command {
+                            HostTerminalRequestMetrics.record(command, stage: "replyForwarded", since: replying)
+                        }
                     }
                 } else {
                     // Ordered input: chain on the previous task so commands

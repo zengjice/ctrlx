@@ -62,4 +62,19 @@ struct SharedTerminalLayoutTests {
         let decoded = try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(request.commandType))
         #expect(decoded == .setSharedTerminalLayout(request))
     }
+
+    @Test("Early layout acknowledgements are opt-in and carry a Host revision")
+    func commitAcknowledgementRoundTrip() throws {
+        let legacy = Data(#"{"sessionName":"coding","leftWindowId":"@1","rightWindowIds":[],"splitRatio":0.5}"#.utf8)
+        #expect(try JSONDecoder().decode(SetSharedTerminalLayout.self, from: legacy).includeCommittedLayout == nil)
+        let request = SetSharedTerminalLayout(sessionName: "coding", leftWindowId: "@1", includeCommittedLayout: true)
+        #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(request.commandType)) == request.commandType)
+
+        let committed = SharedTerminalLayout(leftWindowId: "@1", splitRatio: 0.6, revision: 2, sessionWindowIds: ["@1", "@2"])
+        let response = CommandResponseMessage(commandId: UUID(), success: true, sharedTerminalLayout: committed)
+        let decoded = try JSONDecoder().decode(CommandResponseMessage.self, from: JSONEncoder().encode(response))
+        #expect(decoded.sharedTerminalLayout == committed)
+        let oldReply = CommandResponseMessage.success(for: response.commandId)
+        #expect(try JSONDecoder().decode(CommandResponseMessage.self, from: JSONEncoder().encode(oldReply)).sharedTerminalLayout == nil)
+    }
 }

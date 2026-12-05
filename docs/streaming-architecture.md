@@ -373,8 +373,18 @@ callbacks. Existing input gates and workspace/server identity guards still apply
 
 Fit reads all resulting split dimensions in its guarded tmux command queue and
 installs the runtime geometry/resync boundary before replying. UI pane refresh
-and session-state broadcast run afterward without delaying the reply. This does
-not promise display completion or blindly retry a timed-out mutation.
+and session-state broadcast run afterward without delaying the reply. Fit refresh
+has a separate worker with one running refresh and one latest pending request;
+it never occupies the UI request inbox. Peer suspension clears the pending request
+and cancels the worker; a replacement refresh waits for the old worker to finish.
+Shared-layout requests retain their ordered UI dispatch, workspace validation and
+layout persistence. A Viewer opting into `includeCommittedLayout` receives the
+Host-assigned layout/revision in the reply without waiting for the coalesced
+full-state broadcast. It adopts that commit before releasing its in-flight edit;
+later edits cannot be discarded against a stale snapshot. Requests without this
+opt-in and explicit broadcast waiters retain their previous completion semantics.
+These acknowledgements do not promise display completion or blindly retry a
+timed-out mutation.
 
 Connection establishment, version handshake, reconnect initiation, session discovery
 and non-terminal operations still require MainActor. The isolation covers an

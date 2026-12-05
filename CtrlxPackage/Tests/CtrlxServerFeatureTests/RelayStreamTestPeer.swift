@@ -75,6 +75,17 @@
             try await send(RelayPeerTransport.encryptLegacy(.command(command), using: crypto), to: #require(socket))
         }
 
+        func setViewerConnected(_ connected: Bool) async throws {
+            let socket = try #require(socket)
+            if connected {
+                await transport.reset()
+                try await send(.viewerConnected(.init(publicKey: crypto.publicKey.base64EncodedString(), publicKeyId: crypto.keyId, connectionID: UUID())), to: socket)
+            } else {
+                helloExchanged = false
+                try await send(.viewerDisconnected, to: socket)
+            }
+        }
+
         func releaseAcknowledgements(after delay: Duration) throws {
             let socket = try #require(socket)
             acknowledgementDelay = delay

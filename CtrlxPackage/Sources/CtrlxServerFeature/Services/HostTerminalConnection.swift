@@ -22,13 +22,26 @@ actor HostTerminalConnection {
     private var supportsTransport = false
     private var relayAdvertisedTransport = false
     private var peer: ViewerConnectedMessage?
-    private enum UIEvent {
-        case message(WebSocketMessage, Int, UUID, Bool, ContinuousClock.Instant?)
-        case fit(CommandMessage, ContinuousClock.Instant)
+    private struct UIMessage: Sendable {
+        let message: WebSocketMessage
+        let size: Int
+        let epoch: UUID
+        let business: Bool
+        let deadline: ContinuousClock.Instant?
+        let sharedLayoutCommand: CommandMessage?
+        let admittedAt: ContinuousClock.Instant
     }
 
-    private var uiMessages: [UIEvent] = []
+    private struct FitProjection: Sendable {
+        let command: CommandMessage
+        let admittedAt: ContinuousClock.Instant
+        let epoch: UUID
+    }
+
+    private var uiMessages: [UIMessage] = []
     private let fitCommitted: @MainActor @Sendable () async -> Void
+    private var pendingFit: FitProjection?
+    private var fitWorker: Task<Void, Never>?
     private var uiBytes = 0
     private var uiWorker: Task<Void, Never>?
     private var commands: [(CommandMessage, ContinuousClock.Instant, Int)] = []
@@ -148,12 +161,22 @@ actor HostTerminalConnection {
                         throw RelayTransportError.disconnected
                     }
                     let deadline: ContinuousClock.Instant?
+                    let sharedLayoutCommand: CommandMessage?
                     if case let .command(command) = decrypted {
                         deadline = command.readDeadline
+                        sharedLayoutCommand = if case .setSharedTerminalLayout = command.command {
+                            command
+                        } else {
+                            nil
+                        }
                     } else {
                         deadline = nil
+                        sharedLayoutCommand = nil
                     }
-                    uiMessages.append(.message(message, size, epoch, decrypted.shouldEncrypt, deadline))
+                    uiMessages.append(.init(
+                        message: message, size: size, epoch: epoch, business: decrypted.shouldEncrypt,
+                        deadline: deadline, sharedLayoutCommand: sharedLayoutCommand, admittedAt: .now
+                    ))
                     uiBytes += size
                     startUI()
                 }
@@ -219,18 +242,9 @@ actor HostTerminalConnection {
                 let replying = ContinuousClock.now
                 _ = await sendEncrypted(.commandResponse(response))
                 HostTerminalRequestMetrics.record(command, stage: "replyForwarded", since: replying)
-                if response.success, case .resizeTmuxPane = command.command {
-                    uiMessages.removeAll {
-                        if case .fit = $0 {
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if uiMessages.count < 1_024 {
-                        uiMessages.append(.fit(command, .now))
-                        startUI()
-                    }
+                if active, ready, requestEpoch == epoch, response.success, case .resizeTmuxPane = command.command {
+                    pendingFit = .init(command: command, admittedAt: .now, epoch: requestEpoch)
+                    startFitProjection()
                 }
             }
             if requestEpoch == epoch {
@@ -249,20 +263,51 @@ actor HostTerminalConnection {
 
     private func drainUI() async {
         while active, !uiMessages.isEmpty, !Task.isCancelled {
-            switch uiMessages.removeFirst() {
-            case let .message(message, size, admittedEpoch, business, deadline):
-                if !business || admittedEpoch == epoch {
-                    await deliver(message, admittedEpoch, deadline)
-                }
-                if active {
-                    uiBytes -= size
-                }
-            case let .fit(command, admittedAt):
-                await fitCommitted()
-                HostTerminalRequestMetrics.record(command, stage: "uiProjection", since: admittedAt)
+            let event = uiMessages.removeFirst()
+            if !event.business || event.epoch == epoch {
+                await deliverUI(event)
+            }
+            if active {
+                uiBytes -= event.size
             }
         }
         uiWorker = nil
+    }
+
+    @MainActor
+    private func deliverUI(_ event: UIMessage) async {
+        guard !Task.isCancelled else { return }
+        if let command = event.sharedLayoutCommand {
+            HostTerminalRequestMetrics.record(command, stage: "queue", since: event.admittedAt)
+        }
+        await deliver(event.message, event.epoch, event.deadline)
+    }
+
+    private func startFitProjection() {
+        guard active, ready, pendingFit != nil, fitWorker == nil else { return }
+        fitWorker = Task { [weak self] in await self?.drainFitProjections() }
+    }
+
+    private func drainFitProjections() async {
+        // A slow refresh must not hold the request inbox. Keep one running
+        // refresh and only the latest pending Fit, including across peer changes.
+        while active, ready, !Task.isCancelled, let pending = pendingFit {
+            pendingFit = nil
+            if pending.epoch == epoch {
+                await projectFit(pending)
+            }
+        }
+        fitWorker = nil
+        startFitProjection()
+    }
+
+    @MainActor
+    private func projectFit(_ pending: FitProjection) async {
+        guard !Task.isCancelled else { return }
+        HostTerminalRequestMetrics.record(pending.command, stage: "uiProjectionQueue", since: pending.admittedAt)
+        await fitCommitted()
+        guard !Task.isCancelled else { return }
+        HostTerminalRequestMetrics.record(pending.command, stage: "uiProjection", since: pending.admittedAt)
     }
 
     func sendEncrypted(_ message: WebSocketMessage) async -> Bool {
@@ -376,6 +421,8 @@ actor HostTerminalConnection {
         commandBytes = 0
         commandWorker?.cancel()
         commandWorker = nil
+        pendingFit = nil
+        fitWorker?.cancel()
         let cleanup = Task {
             await transport.reset()
             await streams?.stopStreams(for: viewerID)
