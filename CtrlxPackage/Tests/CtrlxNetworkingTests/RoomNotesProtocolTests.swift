@@ -50,6 +50,8 @@ struct RoomNotesProtocolTests {
         }
         let paste = CommandType.pasteTerminalText(.init(text: "SECRET_PASTE"))
         #expect(paste.diagnosticDescription == "pasteTerminalText")
+        let images = CommandType.sendDroppedFiles(.init(files: [.init(name: "SECRET_NOTE_IMAGE", data: Data("SECRET_NOTE_BYTES".utf8))]))
+        #expect(images.diagnosticDescription == "sendDroppedFiles count=1")
         let ordinary = CommandType.markHandled(.init())
         #expect(ordinary.diagnosticDescription == String(describing: ordinary))
     }

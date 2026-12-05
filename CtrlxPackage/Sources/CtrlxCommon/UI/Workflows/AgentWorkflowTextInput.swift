@@ -1,5 +1,6 @@
 import Dependencies
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if os(macOS)
     import AppKit
@@ -9,6 +10,7 @@ import SwiftUI
         let title: String
         @Binding var text: String
         let receive: ([AgentWorkflowImageSource]) -> Void
+        var pasteError: (String) -> Void = { _ in }
         @Environment(\.isEnabled) private var isEnabled
 
         func makeNSView(context: Context) -> NSScrollView {
@@ -41,6 +43,7 @@ import SwiftUI
             }
             view.isEditable = isEnabled
             view.receive = receive
+            view.pasteError = pasteError
             view.setAccessibilityLabel(title)
         }
 
@@ -76,10 +79,21 @@ import SwiftUI
 
         final class TextView: NSTextView {
             var receive: (([AgentWorkflowImageSource]) -> Void)?
+            var pasteError: ((String) -> Void)?
             @Dependency(ClipboardClient.self) private var clipboard
 
             override func paste(_ sender: Any?) {
                 guard isEditable else { return }
+                do {
+                    if let note = try clipboard.imageNoteContent() {
+                        insertText(note.plainText, replacementRange: selectedRange())
+                        receive?(note.images.map { .image(.init(data: $0.data, format: $0.format == .png ? .png : .jpeg)) })
+                        return
+                    }
+                } catch {
+                    pasteError?(error.localizedDescription)
+                    return
+                }
                 let files = NSPasteboard.general.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
                 if !files.isEmpty {
                     receive?(files.map(AgentWorkflowImageSource.file))
@@ -93,7 +107,7 @@ import SwiftUI
             override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
                 if
                     item.action == #selector(paste(_:)), isEditable,
-                    clipboard.hasImage() || NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+                    clipboard.hasImage() || clipboard.hasDataTypes([RoomNoteClipboardClient.contentType, UTType.flatRTFD.identifier]) || NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
                     return true
                 }
                 return super.validateUserInterfaceItem(item)
@@ -110,6 +124,7 @@ import SwiftUI
         let title: String
         @Binding var text: String
         let receive: ([AgentWorkflowImageSource]) -> Void
+        var pasteError: (String) -> Void = { _ in }
         @Environment(\.isEnabled) private var isEnabled
 
         func makeUIView(context: Context) -> TextView {
@@ -132,6 +147,7 @@ import SwiftUI
             view.accessibilityLabel = title
             view.isEditable = isEnabled
             view.receive = receive
+            view.pasteError = pasteError
         }
 
         func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextView, context: Context) -> CGSize? {
@@ -159,9 +175,21 @@ import SwiftUI
 
         final class TextView: UITextView {
             var receive: (([AgentWorkflowImageSource]) -> Void)?
+            var pasteError: ((String) -> Void)?
+            @Dependency(ClipboardClient.self) private var clipboard
 
             override func paste(_ sender: Any?) {
                 guard isEditable else { return }
+                do {
+                    if let note = try clipboard.imageNoteContent() {
+                        insertText(note.plainText)
+                        receive?(note.images.map { .image(.init(data: $0.data, format: $0.format == .png ? .png : .jpeg)) })
+                        return
+                    }
+                } catch {
+                    pasteError?(error.localizedDescription)
+                    return
+                }
                 let images = AgentWorkflowImageSource.providers(UIPasteboard.general.itemProviders)
                 if !images.isEmpty {
                     receive?(images)
@@ -171,7 +199,7 @@ import SwiftUI
             }
 
             override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-                if action == #selector(paste(_:)), isEditable, UIPasteboard.general.hasImages || UIPasteboard.general.hasURLs {
+                if action == #selector(paste(_:)), isEditable, UIPasteboard.general.hasImages || UIPasteboard.general.hasURLs || clipboard.hasDataTypes([RoomNoteClipboardClient.contentType, UTType.flatRTFD.identifier]) {
                     return true
                 }
                 return super.canPerformAction(action, withSender: sender)

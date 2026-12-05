@@ -51,6 +51,7 @@ final public class KeystrokeDebouncer {
     enum SendOp: Equatable {
         case keys([TmuxKey])
         case pasteText(String)
+        case pasteNote(RoomNoteContent)
         case rawInput(Data)
         case expandCodexQuestions(Int, questionID: String? = nil)
     }
@@ -64,6 +65,16 @@ final public class KeystrokeDebouncer {
         self.init(paneId: paneId) { op in
             let result: Result<CommandResponseMessage, Error>
             switch op {
+            case let .pasteNote(content):
+                do {
+                    try await relayClient.pasteRoomNote(content, paneID: paneId, binding: binding)
+                    return true
+                } catch {
+                    if !Task.isCancelled {
+                        onPasteFailure(error.localizedDescription)
+                    }
+                    return false
+                }
             case let .keys(keys):
                 result = await relayClient.sendCommand(SendKeystroke(keys), paneId: paneId, inputBinding: binding)
             case let .pasteText(text):
@@ -163,6 +174,14 @@ final public class KeystrokeDebouncer {
         flushTask = nil
         flushBuffer()
         enqueueSendOp(.pasteText(text))
+    }
+
+    public func enqueueRoomNote(_ content: RoomNoteContent) {
+        guard !content.isEmpty else { return }
+        flushTask?.cancel()
+        flushTask = nil
+        flushBuffer()
+        enqueueSendOp(.pasteNote(content))
     }
 
     /// The guarded opener must follow already typed keys, not race them via a

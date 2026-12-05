@@ -200,7 +200,7 @@ toolbars and offers **New Note** and **Show Notes**. It opens the same colored
 editor/card list as the Mac note shortcuts, including split and detached workbenches.
 The Host stores one collection per persistent Room ID. Mac Host, Mac Viewer and
 iOS share that collection over the existing encrypted command connection; note
-contents are never sent to the Agent. Renaming the Room or switching tabs keeps
+contents are not automatically sent to the Agent. Renaming the Room or switching tabs keeps
 the same collection. Older Hosts show an update-required message without receiving
 unsupported commands. Open lists refresh when the Host announces a note revision.
 Closing a terminal tab keeps the Room's notes while another terminal or Host resource remains.
@@ -229,8 +229,15 @@ migrate in chunks without truncation.
 A new note opens with the editor focused. Paste text or an image at the caret,
 including between existing text, and use **Save & Close**. Mac and iOS share the
 same inline content. Image-only notes also save; selecting an image allows normal
-Copy, Cut and Delete, and undo restores removed content. The card list previews
-the first image. PNG/JPEG bytes are retained; other clipboard image formats are
+Copy, Cut and Delete, and undo restores removed content. Copying a whole note or
+an editor selection preserves its inline image data, not just its text summary.
+Pasting into a Workflow task imports every copied image as a real attachment and
+inserts the readable note text at the caret. Pasting into an Agent terminal writes
+images on that terminal's Host and inserts their paths with the surrounding text
+in order; Viewer uploads use the existing bounded image transport. The paste
+shares the keyboard FIFO so later typing or Send cannot overtake its images.
+iOS keeps the existing image-upload confirmation preference for rich note paste.
+The card list previews the first image. PNG/JPEG bytes are retained; other clipboard image formats are
 converted to PNG. Each image is limited to 8 MiB and the encoded note to 16 MiB;
 size or connection errors retain the draft. Image writes use the same bounded
 chunk transport as reads, with one atomic save after the final chunk. Older Hosts

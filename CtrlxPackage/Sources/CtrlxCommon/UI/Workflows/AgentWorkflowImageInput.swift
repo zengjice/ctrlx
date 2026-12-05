@@ -45,7 +45,7 @@ struct AgentWorkflowImageInput: View {
                 canAddPhotos: remainingPhotoSlots > 0,
                 receive: receive, remove: { id in ids.removeAll { $0 == id } },
                 progress: request == nil ? nil : (name, progress), error: error,
-                thumbnails: thumbnails
+                thumbnails: thumbnails, pasteError: { error = $0 }
             )
             if let preview {
                 AgentWorkflowImageThumbnail(data: preview).frame(height: 80)

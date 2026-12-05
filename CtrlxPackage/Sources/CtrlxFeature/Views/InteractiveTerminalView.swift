@@ -154,6 +154,8 @@ enum TerminalCursorTapNavigation {
         var onCompositionStart: (@MainActor () -> Void)?
         var onPasteText: (@MainActor (String) -> Void)?
         var onPasteImage: (@MainActor (ClipboardImage?) -> Void)?
+        var onPasteNote: (@MainActor (RoomNoteContent) -> Void)?
+        var onPasteFailure: (@MainActor (String) -> Void)?
         var onOpenPath: (@MainActor (String) -> Void)?
         var onFileLinkActions: (@MainActor (String) -> Void)?
         var onOpenURL: (@MainActor (URL) -> Void)?
@@ -553,6 +555,8 @@ enum TerminalCursorTapNavigation {
             onExpandCodexQuestions = nil
             onPasteText = nil
             onPasteImage = nil
+            onPasteNote = nil
+            onPasteFailure = nil
             inputEnabled = false
             inputProxy.inputEnabled = false
             inputFocusUpdates.invalidate()
@@ -1121,6 +1125,17 @@ enum TerminalCursorTapNavigation {
 
         override func paste(_ sender: Any?) {
             guard inputEnabled else { return }
+            do {
+                if let note = try clipboard.imageNoteContent(), let onPasteNote {
+                    prepareForExternalInput()
+                    clearSelection()
+                    onPasteNote(note)
+                    return
+                }
+            } catch {
+                onPasteFailure?(error.localizedDescription)
+                return
+            }
             if let onPasteImage, clipboard.hasImage() {
                 let image = clipboard.getImage()
                 prepareForExternalInput()

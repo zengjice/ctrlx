@@ -735,6 +735,7 @@
         ///   should be surfaced by the handler itself; always return `true` once
         ///   the handler has taken responsibility for the paste.
         var onImagePaste: (@MainActor (ClipboardImage) -> Bool)?
+        var onNotePaste: (@MainActor (RoomNoteContent) -> Void)?
 
         /// Callback invoked when the user drops files from Finder onto the
         /// terminal. The wrapper view extracts file URLs from the dragging
@@ -894,9 +895,21 @@
         private nonisolated(unsafe) var windowObservers: [any NSObjectProtocol] = []
         private nonisolated(unsafe) var keyEventMonitor: Any?
 
+        final private class PasteTerminalView: TerminalView {
+            var pasteAction: (() -> Bool)?
+
+            override func paste(_ sender: Any) {
+                if pasteAction?() != true {
+                    super.paste(sender)
+                }
+            }
+        }
+
         override init(frame: NSRect) {
-            self.terminalView = TerminalView(frame: NSRect(origin: .zero, size: frame.size))
+            let view = PasteTerminalView(frame: NSRect(origin: .zero, size: frame.size))
+            self.terminalView = view
             super.init(frame: frame)
+            view.pasteAction = { [weak self] in self?.pasteImageNote() ?? false }
 
             wantsLayer = true
             layer?.masksToBounds = true
@@ -1594,28 +1607,7 @@
 
             switch event.charactersIgnoringModifiers {
             case "v":
-                // Handle Cmd+V paste
-                @Dependency(ClipboardClient.self) var clipboard
-
-                // If clipboard has text, send it directly to tmux
-                if let clipboardString = clipboard.getString(), !clipboardString.isEmpty {
-                    sendUserInput([.text(clipboardString)])
-                    return true
-                }
-
-                // If clipboard has an image, hand it off to the remote-paste
-                // path when set (viewer of a remote host) — otherwise fall back
-                // to the local Ctrl+V flow that lets the in-pane terminal app
-                // read the host's pasteboard directly.
-                if let image = clipboard.getImage() {
-                    if let onImagePaste, onImagePaste(image) {
-                        return true
-                    }
-                    sendUserInput([.ctrl("v")])
-                    return true
-                }
-
-                return false
+                return pasteClipboard()
 
             case "c":
                 // Copy selected text to clipboard
@@ -1636,6 +1628,51 @@
             default:
                 return false
             }
+        }
+
+        private func pasteImageNote() -> Bool {
+            guard !isEditorActive else { return false }
+            @Dependency(ClipboardClient.self) var clipboard
+            do {
+                if let note = try clipboard.imageNoteContent(), let onNotePaste {
+                    terminalView.selectNone()
+                    onNotePaste(note)
+                    return true
+                }
+            } catch {
+                presentError(error)
+                return true
+            }
+
+            return false
+        }
+
+        private func pasteClipboard() -> Bool {
+            guard !isEditorActive else { return false }
+            if pasteImageNote() {
+                return true
+            }
+            @Dependency(ClipboardClient.self) var clipboard
+
+            // If clipboard has text, send it directly to tmux
+            if let clipboardString = clipboard.getString(), !clipboardString.isEmpty {
+                sendUserInput([.text(clipboardString)])
+                return true
+            }
+
+            // If clipboard has an image, hand it off to the remote-paste
+            // path when set (viewer of a remote host) — otherwise fall back
+            // to the local Ctrl+V flow that lets the in-pane terminal app
+            // read the host's pasteboard directly.
+            if let image = clipboard.getImage() {
+                if let onImagePaste, onImagePaste(image) {
+                    return true
+                }
+                sendUserInput([.ctrl("v")])
+                return true
+            }
+
+            return false
         }
 
         // MARK: - File Drop (Drag from Finder)
