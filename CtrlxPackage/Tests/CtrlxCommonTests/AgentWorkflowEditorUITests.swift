@@ -1171,11 +1171,12 @@
             try await click("Start Codex", in: window, attributeName: "accessibilityLabel")
             try await wait("The Start button must reach the launch operation") { launched }
             let selector = NSSelectorFromString("isAccessibilityEnabled")
-            try await wait("Close must be disabled during launch") {
-                guard let close = element("workflow-new-agent-close", in: window), let method = close.method(for: selector) else { return false }
+            func closeIsEnabled() -> Bool? {
+                guard let close = element("workflow-new-agent-close", in: window), let method = close.method(for: selector) else { return nil }
                 let enabled = unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)
-                return !enabled(close, selector)
+                return enabled(close, selector)
             }
+            try await wait("Close must be disabled during launch") { closeIsEnabled() == false }
             finish = true
             if success {
                 try await wait("Successful creation must dismiss the outer sheet") { window.sheets.isEmpty }
@@ -1193,10 +1194,7 @@
                 #expect(value.creationSession == AgentWorkflowSessionReference(instance.workspacePane))
                 #expect(launchCount == 1)
             } else {
-                try await wait("Close must become enabled after the launch fails") {
-                    guard let current = element("workflow-new-agent-close", in: window) else { return false }
-                    return enabled(current, selector)
-                }
+                try await wait("Close must become enabled after the launch fails") { closeIsEnabled() == true }
                 try await click("workflow-new-agent-close", in: window)
                 try await wait("The toolbar X must dismiss after a failed launch") { window.sheets.isEmpty }
                 #expect(launchCount == 1)
