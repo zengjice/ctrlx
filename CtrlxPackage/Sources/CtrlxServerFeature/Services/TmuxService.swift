@@ -253,6 +253,7 @@ final public class TmuxService {
     /// keystrokes into an existing pane or override the user's dotfiles.
     @ObservationIgnored var terminalCodexArguments: @MainActor () async -> [String] = { [] }
     @ObservationIgnored var terminalTraexArguments: @MainActor () async -> [String] = { [] }
+    @ObservationIgnored var terminalAntigravityArguments: @MainActor () async -> [String] = { [] }
 
     @ObservationIgnored
     @Dependency(TerminalAgentShellFiles.self) private var terminalAgentShellFiles
@@ -261,9 +262,10 @@ final public class TmuxService {
         guard TerminalAgentShellIntegration.supports(shell: Self.userShellPath) else { return nil }
         let arguments = await terminalCodexArguments()
         let traexArguments = await terminalTraexArguments()
-        guard !arguments.isEmpty || !traexArguments.isEmpty else { return nil }
+        let antigravityArguments = await terminalAntigravityArguments()
+        guard !arguments.isEmpty || !traexArguments.isEmpty || !antigravityArguments.isEmpty else { return nil }
         do {
-            let directory = try await terminalAgentShellFiles.prepare(arguments, traexArguments)
+            let directory = try await terminalAgentShellFiles.prepare(arguments, traexArguments, antigravityArguments)
             return TerminalAgentShellIntegration.launchPrefix(directory: directory) + defaultCommandWrapper
         } catch {
             // Integration is optional; a disk-full or unwritable temp directory

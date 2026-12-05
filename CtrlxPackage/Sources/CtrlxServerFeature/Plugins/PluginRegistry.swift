@@ -269,6 +269,11 @@
             return await traex.terminalLaunchArguments()
         }
 
+        func terminalAntigravityLaunchArguments() -> [String] {
+            guard active[AntigravityPluginCore.pluginID] is AntigravityPluginCore else { return [] }
+            return AntigravityPluginCore.terminalLaunchArguments
+        }
+
         /// The core for `id`, if enabled (used by the ingress router).
         public func core(_ id: String) -> (any PluginCore)? {
             active[id]

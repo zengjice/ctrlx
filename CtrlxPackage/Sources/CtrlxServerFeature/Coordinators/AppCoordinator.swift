@@ -926,6 +926,9 @@
             tmuxService.terminalTraexArguments = { [weak registry] in
                 await registry?.terminalTraexLaunchArguments() ?? []
             }
+            tmuxService.terminalAntigravityArguments = { [weak registry] in
+                registry?.terminalAntigravityLaunchArguments() ?? []
+            }
 
             // Provide paths to the registry before enabling any sidecar (needed to
             // build PluginRootLayout for SidecarPluginCore construction).

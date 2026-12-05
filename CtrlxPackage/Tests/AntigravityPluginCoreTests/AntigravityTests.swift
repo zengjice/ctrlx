@@ -97,8 +97,22 @@ struct AntigravityTests {
             }
         } operation: {
             let launch = try await core.commandForResume(descriptor)
-            #expect(launch.command.args == ["--model", "gemini-high", "--mode", "plan", "--conversation", id])
+            #expect(launch.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--model", "gemini-high", "--mode", "plan", "--conversation", id])
         }
         #expect(throws: AgentResumeConfigurationError.self) { try AntigravityPluginCore.capture(["--settings", "{\"secret\":1}"]) }
+    }
+
+    @Test("Recovery keeps display-only settings without persisting arbitrary configuration")
+    func resumeDisplaySettings() throws {
+        let defaults = AntigravityPluginCore.terminalLaunchArguments
+        #expect(try AntigravityPluginCore.capture(defaults + ["--continue"]) == defaults)
+        let inline = ["--settings", #"{"altScreenMode":"never"}"#]
+        #expect(try AntigravityPluginCore.capture(inline) == inline)
+        #expect(try AntigravityPluginCore.capture([#"--settings={"altScreenMode":"default"}"#]) == ["--settings", #"{"altScreenMode":"default"}"#])
+        for value in ["/private/settings.json", #"{"altScreenMode":"always","apiKey":"secret"}"#, #"{"altScreenMode":"unknown"}"#] {
+            #expect(throws: AgentResumeConfigurationError.self) {
+                try AntigravityPluginCore.capture(["--settings", value])
+            }
+        }
     }
 }

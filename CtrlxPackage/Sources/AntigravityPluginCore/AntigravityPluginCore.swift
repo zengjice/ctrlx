@@ -8,6 +8,7 @@ import Foundation
 /// Installation, supervision, state and telemetry keep their existing owner.
 public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, PluginDeferredIngress {
     public static let pluginID = "antigravity"
+    public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
     var command = "agy"
     private struct PendingStop {

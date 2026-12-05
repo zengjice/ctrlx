@@ -286,7 +286,7 @@ def handle_apply_settings(req_id, params):
 
 
 def handle_command_for_launch(req_id, params):
-    respond(req_id, dict(command=SETTINGS.get('command_path') or 'agy', args=[], env={}) if SETTINGS.get('auto_run', True) else None)
+    respond(req_id, dict(command=SETTINGS.get('command_path') or 'agy', args=['--settings', '{"altScreenMode":"always"}'], env={}) if SETTINGS.get('auto_run', True) else None)
 
 
 def handle_uninstall(req_id, params):

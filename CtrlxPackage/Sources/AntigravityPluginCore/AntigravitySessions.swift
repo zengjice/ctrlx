@@ -23,7 +23,28 @@ extension AntigravitySessionClient: DependencyKey {
 
 extension AntigravityPluginCore: AgentSessionResuming {
     static func capture(_ arguments: [String]) throws -> [String] {
-        try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project"], flags: ["--sandbox", "--dangerously-skip-permissions"], ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt"], ignoredFlags: ["--continue"], aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"])
+        let flags: Set = ["--sandbox", "--dangerously-skip-permissions"]
+        let captured = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: flags, ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt"], ignoredFlags: ["--continue"], aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"])
+        var options = captured[...]
+        var hasDisplayOverride = false
+        while let key = options.popFirst() {
+            if flags.contains(key) {
+                continue
+            }
+            guard let value = options.popFirst() else { break }
+            if key == "--settings" {
+                // Only a display-only override is safe to persist. Arbitrary
+                // inline settings or a settings file may contain credentials.
+                guard
+                    let settings = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: String],
+                    settings.count == 1, let mode = settings["altScreenMode"],
+                    ["always", "default", "never"].contains(mode) else {
+                    throw AgentResumeConfigurationError("Custom Antigravity startup settings must be resumed in the terminal.")
+                }
+                hasDisplayOverride = true
+            }
+        }
+        return (hasDisplayOverride ? [] : terminalLaunchArguments) + captured
     }
 
     public func recoveryDescriptor(sessionID: String, projectPath: String, invocation: AgentResumeInvocation?) async throws -> AgentResumeDescriptor {
@@ -51,6 +72,7 @@ extension AntigravityPluginCore: AgentSessionResuming {
         guard check.isSuccess, supportsWorkflowCLI(check.stdoutString) else {
             throw AgentResumeConfigurationError("Resume requires a verified agy 1.5.x executable.")
         }
-        return try .init(command: .init(command: executable, args: Self.capture(descriptor.arguments) + ["--conversation", descriptor.sessionID], env: environment))
+        let arguments = try Self.capture(descriptor.arguments)
+        return try .init(command: .init(command: executable, args: arguments + ["--conversation", descriptor.sessionID], env: environment))
     }
 }

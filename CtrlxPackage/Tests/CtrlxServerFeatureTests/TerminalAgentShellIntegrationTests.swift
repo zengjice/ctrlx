@@ -125,6 +125,80 @@ struct TerminalAgentShellIntegrationTests {
         #expect(!result.stdoutString.contains("<--dangerously-bypass-hook-trust>"))
     }
 
+    @Test("Manual agy interactive launches use a process-local full-screen buffer", arguments: [
+        "", "-c", "--continue", "--conversation exact-session", "-r exact-session",
+        "--model models --effort high", "--prompt-interactive 'models'", "-- 'models'",
+        "--new-project --sandbox",
+    ])
+    func antigravityInteractive(arguments: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy \(arguments)")
+        #expect(result.isSuccess)
+        #expect(result.stdoutString.components(separatedBy: "<--settings>").count == 2)
+        #expect(result.stdoutString.contains(#"<{"altScreenMode":"always"}>"#))
+    }
+
+    @Test("agy maintenance and print commands pass through unchanged", arguments: [
+        "--version", "--help", "models", "plugin list", "conversations list", "acp",
+        "update", "usage", "help", "remote-control status", "--model models usage",
+        "-p 'Task'", "--print 'Task'", "--print='Task'", "--prompt 'Task'",
+        "--input-format stream-json --output-format stream-json",
+        "--new-project --print 'Task'",
+    ])
+    func antigravityMaintenance(arguments: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy \(arguments)")
+        #expect(result.isSuccess)
+        #expect(!result.stdoutString.contains("altScreenMode"))
+    }
+
+    @Test("agy respects explicit inline or file settings without adding a second override", arguments: [
+        #"--settings '{"altScreenMode":"never"}'"#,
+        #"--settings='{"altScreenMode":"always"}'"#,
+        "--settings '/a settings file.json'",
+        #"--new-project --settings '{"altScreenMode":"never"}'"#,
+    ])
+    func antigravityExplicitSettings(arguments: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy \(arguments)")
+        #expect(result.isSuccess)
+        #expect(result.stdoutString.components(separatedBy: "--settings").count == 2)
+    }
+
+    @Test("agy preserves user aliases, functions and explicit command bypass", arguments: [
+        "alias agy='print -r -- USER_AGY'",
+        "function agy() { print -r -- USER_AGY; }",
+    ])
+    func antigravityUserOverride(rc: String) async throws {
+        let fixture = try Fixture(extraRC: rc)
+        defer { fixture.cleanup() }
+        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy")
+        #expect(result.isSuccess)
+        #expect(result.stdoutString.contains("USER_AGY"))
+        #expect(!result.stdoutString.contains("altScreenMode"))
+    }
+
+    @Test("agy keeps argv, exit status and the user's rc; command bypass stays native")
+    func antigravityShellBehavior() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: #"""
+        __ctrlx_install_agy
+        CODEX_FIXTURE_EXIT=37 agy --conversation 'session with spaces' -- 'literal $(touch SHOULD_NOT_EXIST)'
+        print -r -- "EXIT=$?;RC=$RC_ORDER;HOOKS=${precmd_functions[*]}"
+        command agy --version
+        """#)
+        #expect(result.isSuccess)
+        #expect(result.stdoutString.contains("<session with spaces>"))
+        #expect(result.stdoutString.contains(#"<literal $(touch SHOULD_NOT_EXIST)>"#))
+        #expect(result.stdoutString.contains("EXIT=37;RC=env,profile,rc,login,;HOOKS=user_prompt_hook"))
+        #expect(result.stdoutString.components(separatedBy: "<--settings>").count == 2)
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("SHOULD_NOT_EXIST").path))
+    }
+
     @Test("Only supported shells receive the zsh integration")
     func supportedShells() {
         #expect(TerminalAgentShellIntegration.supports(shell: "/bin/zsh"))
@@ -404,7 +478,7 @@ struct TerminalAgentShellIntegrationTests {
         do {
             try await withDependencies {
                 $0[ProcessRunner.self] = runner
-                $0[TerminalAgentShellFiles.self].prepare = { try await store.prepare($0, traexArguments: $1) }
+                $0[TerminalAgentShellFiles.self].prepare = { try await store.prepare($0, traexArguments: $1, antigravityArguments: $2) }
                 $0.continuousClock = ContinuousClock()
             } operation: {
                 let tmux = TmuxService(tmuxPath: binary, socketPath: socket)
@@ -486,7 +560,7 @@ struct TerminalAgentShellIntegrationTests {
             try await withDependencies {
                 $0[ProcessRunner.self] = runner
                 $0[WorkspaceRecoverySystem.self] = .liveValue
-                $0[TerminalAgentShellFiles.self].prepare = { try await store.prepare($0, traexArguments: $1) }
+                $0[TerminalAgentShellFiles.self].prepare = { try await store.prepare($0, traexArguments: $1, antigravityArguments: $2) }
                 $0.continuousClock = ContinuousClock()
             } operation: {
                 let tmux = TmuxService(tmuxPath: binary, socketPath: socket)
@@ -547,7 +621,7 @@ struct TerminalAgentShellIntegrationTests {
         let calls = LockIsolated<[[String]]>([])
         let prepared = LockIsolated<[[String]]>([])
         try await withDependencies {
-            $0[TerminalAgentShellFiles.self].prepare = { args, _ in
+            $0[TerminalAgentShellFiles.self].prepare = { args, _, _ in
                 prepared.withValue { $0.append(args) }
                 return "/temporary/init dir"
             }
@@ -571,12 +645,34 @@ struct TerminalAgentShellIntegrationTests {
         #expect(!calls.value.contains { $0.contains { $0 == "send-keys" || $0.hasPrefix("'send-keys' ") } })
     }
 
+    @Test("New terminals also install the wrapper when only Antigravity is enabled")
+    @MainActor
+    func antigravityTmuxWiring() async throws {
+        let prepared = LockIsolated<[[String]]>([])
+        let defaults = ["--settings", #"{"altScreenMode":"always"}"#]
+        try await withDependencies {
+            $0[TerminalAgentShellFiles.self].prepare = { codex, traex, agy in
+                #expect(codex.isEmpty && traex.isEmpty)
+                prepared.withValue { $0.append(agy) }
+                return "/temporary/init dir"
+            }
+            $0[ProcessRunner.self].run = { _, args, _, _ in Self.tmuxResult(for: args) }
+        } operation: {
+            let tmux = TmuxService(tmuxPath: "/fixture/tmux")
+            tmux.terminalAntigravityArguments = { defaults }
+            _ = try await tmux.newWindow(sessionName: "fixture", windowName: "terminal")
+            tmux.terminalAntigravityArguments = { [] }
+            _ = try await tmux.newWindow(sessionName: "fixture", windowName: "disabled")
+        }
+        #expect(prepared.value == [defaults])
+    }
+
     @Test("Failed startup-file preparation does not block New Terminal")
     @MainActor
     func preparationFailure() async throws {
         let calls = LockIsolated<[[String]]>([])
         try await withDependencies {
-            $0[TerminalAgentShellFiles.self].prepare = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+            $0[TerminalAgentShellFiles.self].prepare = { _, _, _ in throw CocoaError(.fileWriteOutOfSpace) }
             $0[ProcessRunner.self].run = { _, args, _, _ in
                 calls.withValue { $0.append(args) }
                 return Self.tmuxResult(for: args)
@@ -599,7 +695,7 @@ struct TerminalAgentShellIntegrationTests {
         let calls = LockIsolated<[[String]]>([])
         let inputs = LockIsolated<[String]>([])
         try await withDependencies {
-            $0[TerminalAgentShellFiles.self].prepare = { _, _ in
+            $0[TerminalAgentShellFiles.self].prepare = { _, _, _ in
                 if telemetry == "unavailable" {
                     throw CocoaError(.fileWriteOutOfSpace)
                 }
@@ -707,6 +803,7 @@ struct TerminalAgentShellIntegrationTests {
             exit "${CODEX_FIXTURE_EXIT:-0}"
             """.utf8).write(to: executable)
             try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            try files.copyItem(at: executable, to: bin.appendingPathComponent("agy"))
         }
 
         func cleanup() {
@@ -716,13 +813,14 @@ struct TerminalAgentShellIntegrationTests {
         func run(
             defaults: [String]?,
             traexDefaults: [String] = [],
+            antigravityDefaults: [String] = [],
             command: String,
             interactive: Bool = true,
             environment: [String: String] = [:]
         ) async throws -> ProcessResult {
             let prefix: String
             if let defaults {
-                let directory = try await TerminalAgentShellFileStore(root: root.appendingPathComponent("generated")).prepare(defaults, traexArguments: traexDefaults)
+                let directory = try await TerminalAgentShellFileStore(root: root.appendingPathComponent("generated")).prepare(defaults, traexArguments: traexDefaults, antigravityArguments: antigravityDefaults)
                 prefix = TerminalAgentShellIntegration.launchPrefix(directory: directory)
             } else {
                 prefix = ""

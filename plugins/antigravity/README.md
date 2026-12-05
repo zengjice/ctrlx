@@ -49,6 +49,26 @@ rewrite the user's hooks/settings JSON or change permission policy. Additional
 configuration directories are **Gemini roots** (the value of
 `ANTIGRAVITY_GEMINI_DIR`), not workspace directories.
 
+### Terminal display and manual launch
+
+CtrlX New Agent and Resume pass `--settings '{"altScreenMode":"always"}'` so each
+interactive session opens a fresh full-screen buffer and restores the shell on
+exit. This is a process-local override; CtrlX does not edit the native settings
+file or clear terminal history. See the native
+[rendering modes](https://antigravity.google/docs/settings?tab=cli#visual-rendering-modes).
+
+With the Antigravity plugin enabled, newly created **zsh** terminals also install
+a shell-local `agy` function after user startup files, like the Codex integration.
+Plain `agy`, `agy -c` and `agy --conversation …` receive the same display override.
+Explicit `--settings` arguments, help/version, maintenance commands and print
+mode pass through unchanged. User aliases/functions take precedence;
+`command agy` and absolute executable paths bypass the function.
+
+Update the target **Host Mac** and open a new terminal to use this integration.
+Existing shells are not rewritten; other shells and custom split commands keep
+their original behavior. Recovery accepts the display-only inline settings but
+still refuses arbitrary inline settings or settings files that may hold secrets.
+
 ## Deliberate capability boundaries
 
 - Workflow input is text-only. Image paste/attachment handling is not advertised.
