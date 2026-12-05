@@ -104,14 +104,14 @@ public struct NotificationContent: Codable, Sendable, Equatable {
 
     /// Measure both Base64 layers and JSON escaping after encryption. Reserve
     /// 256 bytes for the Relay's placeholder `aps`, including its aggregated badge.
-    /// Only Workflow display copy may shrink; action and navigation evidence stay intact.
+    /// Structured display copy may shrink; action and navigation evidence stay intact.
     public func encryptedForPush(
         encrypt: @Sendable (Self) async throws -> EncryptedPayload
     ) async throws -> (content: Self, encryptedContent: EncryptedPayload) {
         var content = self
         while true {
             let encrypted = try await encrypt(content)
-            guard workflow != nil else { return (content, encrypted) }
+            guard workflow != nil || eventType.hasPrefix("agent.") else { return (content, encrypted) }
             let fields = try APNsFields(
                 encrypted: JSONEncoder().encode(encrypted).base64EncodedString(),
                 pairId: pairId
@@ -119,17 +119,18 @@ public struct NotificationContent: Codable, Sendable, Equatable {
             if try JSONEncoder().encode(fields).count <= 4_096 - 256 {
                 return (content, encrypted)
             }
+            // Remove secondary context before shortening the actual question or error.
+            let shortenSubtitle = content.subtitle?.isEmpty == false
+            let shortenTitle = !shortenSubtitle && (content.title.utf8.count > Self.maximumContextTitleBytes || content.body.isEmpty)
             let shortened = Self(
-                title: Self.truncatedContext(content.title, maximumUTF8Bytes: content.title.utf8.count / 2),
-                subtitle: content.title.isEmpty && content.body.isEmpty
-                    ? content.subtitle.map { Self.truncatedContext($0, maximumUTF8Bytes: $0.utf8.count / 2) }
-                    : content.subtitle,
-                body: Self.truncatedContext(content.body, maximumUTF8Bytes: content.body.utf8.count / 2),
+                title: shortenTitle ? Self.truncatedContext(content.title, maximumUTF8Bytes: content.title.utf8.count / 2) : content.title,
+                subtitle: shortenSubtitle ? content.subtitle.map { Self.truncatedContext($0, maximumUTF8Bytes: $0.utf8.count / 2) } : content.subtitle,
+                body: shortenSubtitle || shortenTitle ? content.body : Self.truncatedContext(content.body, maximumUTF8Bytes: content.body.utf8.count / 2),
                 eventType: eventType, pairId: pairId, paneId: paneId, agentID: agentID,
                 workflow: workflow, timestamp: timestamp, action: action
             )
             guard shortened != content else {
-                throw AgentWorkflowError("Workflow notification metadata exceeds the APNs payload budget.")
+                throw AgentWorkflowError("Notification metadata exceeds the APNs payload budget.")
             }
             content = shortened
         }

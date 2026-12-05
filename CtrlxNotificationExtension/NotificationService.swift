@@ -192,10 +192,9 @@ class NotificationService: UNNotificationServiceExtension {
         content.categoryIdentifier = categoryId
         content.userInfo[NotificationUserInfoKey.actionContext] = contextJSON
 
-        // Multi-question forms: the Mac-baked body only says "Claude has N
-        // questions", so the expanded notification would show option buttons
-        // with no visible question. Append the first question, numbered.
-        if let questionLine = action.numberedQuestionBody(at: 0) {
+        // Older Hosts sent only a question count. Preserve the first question
+        // when already included by the Host; otherwise append it for the buttons.
+        if let questionLine = action.numberedQuestionBody(at: 0), !content.body.hasPrefix("(1/") {
             content.body += "\n\(questionLine)"
         }
     }

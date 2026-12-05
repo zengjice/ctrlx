@@ -186,6 +186,7 @@ class TranslateEventTests(unittest.TestCase):
         r = self.evt("session.error", {"sessionID": "s1", "error": {"name": "ApiError", "data": {"message": "boom"}}})
         self.assertEqual(r["state"], {"doneWorking": {"summary": "boom"}})
         self.assertEqual(r["notification"]["body"], "boom")
+        self.assertEqual(r["notification"]["kind"], "failed")
 
     # --- Turn summaries ----------------------------------------------------------
     # At turn end the bridge fetches the session's last assistant text via
@@ -200,6 +201,7 @@ class TranslateEventTests(unittest.TestCase):
         )
         self.assertEqual(r["state"], {"doneWorking": {"summary": "Renamed the helper."}})
         self.assertEqual(r["notification"]["body"], "Renamed the helper.")
+        self.assertEqual(r["notification"]["kind"], "replyEnded")
 
     def test_session_idle_alias_with_summary(self):
         self.evt("session.status", {"sessionID": "s1", "status": {"type": "busy"}})

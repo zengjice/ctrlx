@@ -97,16 +97,43 @@ public struct PluginEvent: Codable, Sendable, Equatable {
 /// A pre-formatted notification. The core owns the copy; the app surfaces a Mac
 /// notification AND pushes it to iOS.
 public struct NotificationSpec: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable {
+        case replyEnded
+        case failed
+        case interrupted
+        case question
+        case approval
+        case progress
+
+        public var title: String {
+            switch self {
+            case .replyEnded: "Turn ended"
+            case .failed: "Turn failed"
+            case .interrupted: "Turn interrupted"
+            case .question: "Needs your answer"
+            case .approval: "Needs approval"
+            case .progress: "Progress update"
+            }
+        }
+
+        public var eventType: String {
+            "agent.\(rawValue)"
+        }
+    }
+
     public let title: String
     public let body: String
+    /// Optional so older sidecars and saved events retain their original copy.
+    public let kind: Kind?
     /// Questions also alert a foreground Viewer; absent on older plugin events.
     public let isQuestion: Bool?
     /// Stable question identity supplied by the plugin, independent of queue size.
     public let questionID: String?
 
-    public init(title: String, body: String, isQuestion: Bool? = nil, questionID: String? = nil) {
+    public init(title: String, body: String, isQuestion: Bool? = nil, questionID: String? = nil, kind: Kind? = nil) {
         self.title = title
         self.body = body
+        self.kind = kind
         self.isQuestion = isQuestion
         self.questionID = questionID
     }

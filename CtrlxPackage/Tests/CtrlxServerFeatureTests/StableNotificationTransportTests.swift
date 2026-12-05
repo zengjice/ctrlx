@@ -88,7 +88,7 @@ struct StableNotificationTransportTests {
             let workflowPayload = try #require(await relay.pushes.last)
             let workflowContent = try await viewerEncryption.decrypt(workflowPayload.encryptedContent, as: NotificationContent.self)
             #expect(workflowContent.workflow == notification.target && workflowContent.agentID == nil)
-            #expect(workflowContent.subtitle == "bugfix review")
+            #expect(workflowContent.subtitle == "1 round")
             let native = TerminalNotificationService.content(
                 paneId: "system", notification: .init(title: notification.title, subtitle: notification.subtitle, body: notification.body, paneState: nil, workflow: notification.target), hostId: nil
             )

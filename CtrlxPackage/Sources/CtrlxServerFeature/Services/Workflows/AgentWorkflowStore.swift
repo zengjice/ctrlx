@@ -273,6 +273,7 @@ actor AgentWorkflowStore {
 
     let fileURL: URL
     private let hostID: UUID
+    let notificationHostName: String?
     private let migrateRolesOnLoad: Bool
     private let onCompleted: @Sendable (AgentWorkflowRun) -> Void
     private let onNotificationPending: @Sendable () -> Void
@@ -287,9 +288,10 @@ actor AgentWorkflowStore {
     var attachmentExpiry: Task<Void, Never>?
     var attachmentUploadsClosed = false
 
-    init(fileURL: URL, hostID: UUID, migrateRolesOnLoad: Bool = true, onNotificationPending: @escaping @Sendable () -> Void = { }, onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }) {
+    init(fileURL: URL, hostID: UUID, notificationHostName: String? = nil, migrateRolesOnLoad: Bool = true, onNotificationPending: @escaping @Sendable () -> Void = { }, onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }) {
         self.fileURL = fileURL
         self.hostID = hostID
+        self.notificationHostName = notificationHostName
         self.migrateRolesOnLoad = migrateRolesOnLoad
         self.onCompleted = onCompleted
         self.onNotificationPending = onNotificationPending
@@ -1296,7 +1298,7 @@ actor AgentWorkflowStore {
                     if updated.notifications == nil {
                         updated.notifications = [:]
                     }
-                    let notification = override.flatMap { $0.target.runID == run.id ? $0 : nil } ?? AgentWorkflowNotification(run: run, hostID: updated.hostID, kind: kind)
+                    let notification = override.flatMap { $0.target.runID == run.id ? $0 : nil } ?? AgentWorkflowNotification(run: run, hostID: updated.hostID, kind: kind, hostName: notificationHostName)
                     updated.notifications?[run.id] = notification
                     addedNotification = true
                 }

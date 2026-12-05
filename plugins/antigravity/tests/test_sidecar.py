@@ -55,6 +55,7 @@ class AntigravityTests(unittest.TestCase):
             success = self.translate('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Final')
         self.assertEqual(success['workflow']['kind'], 'stopCandidate')
         self.assertEqual(success['workflow']['text'], 'Final')
+        self.assertEqual(success['notification']['kind'], 'replyEnded')
 
     def test_failure_also_waits_for_the_final_hook_decision(self):
         for fully_idle in (False,True):
@@ -64,6 +65,7 @@ class AntigravityTests(unittest.TestCase):
             with patch.object(self.sidecar,'settled_stop',return_value=True):
                 failed=self.translate('Stop',fullyIdle=fully_idle,terminationReason='ERROR',error='Final error')
                 self.assertEqual(failed['workflow']['kind'],'failed')
+                self.assertEqual(failed['notification']['kind'],'failed')
                 self.assertFalse(failed['workflow']['hasPendingWork'])
                 self.assertIn('doneWorking',failed['state'])
 

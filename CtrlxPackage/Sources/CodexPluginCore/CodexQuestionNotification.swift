@@ -71,7 +71,7 @@ struct CodexQuestionNotification {
         let detail = questions.count == 1 ? questions[0] : "\(questions.count) questions: \(questions.joined(separator: " · "))"
         self.notification = NotificationSpec(
             title: "\(distribution.displayName) wants answers", body: String(detail.prefix(256)), isQuestion: true,
-            questionID: "\(hook.sessionID):\(hook.callID)"
+            questionID: "\(hook.sessionID):\(hook.callID)", kind: .question
         )
     }
 

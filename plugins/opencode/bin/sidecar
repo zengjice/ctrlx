@@ -307,7 +307,7 @@ def _build_permission(props, session_id, server_url):
         "allowsCustomInstructions": True,
     }
     state = state_awaiting_permission(request, request_id)
-    notification = {"title": "opencode", "body": "Permission required: %s" % title}
+    notification = {"title": "opencode", "body": "Permission required: %s" % title, "kind": "approval"}
     return state, notification
 
 
@@ -348,7 +348,7 @@ def _build_question(props, session_id, server_url):
 
     state = state_awaiting_replies({"questions": out_questions}, request_id)
     title = out_questions[0]["header"] or out_questions[0]["question"] or "opencode has a question"
-    notification = {"title": "opencode", "body": "Question: %s" % title}
+    notification = {"title": "opencode", "body": "Question: %s" % title, "kind": "question"}
     return state, notification
 
 
@@ -398,7 +398,7 @@ def handle_translate_event(req_id, params):
         result['workflow'] = dict(kind='submitted' if submitted else 'failed' if failed else 'stopCandidate',
                                  nativeTurnID=turn,transcriptPath=transcript,text=text,hasPendingWork=False)
         if not submitted:
-            result['notification'] = dict(title='OpenCode',body=text[:360] or 'Finished working')
+            result['notification'] = dict(title='OpenCode',body=text[:360] or 'Finished working',kind='failed' if failed else 'replyEnded')
             if not text and not failed:
                 result['emptyStopTurn'] = dict(nativeTurnID=turn,transcriptPath=transcript)
         respond(req_id,result)
@@ -454,7 +454,7 @@ def handle_translate_event(req_id, params):
                 WORKING.discard(session_id)
                 summary = _idle_summary(props)
                 state = state_done(summary)
-                notification = {"title": "opencode", "body": summary or _done_body(project_path)}
+                notification = {"title": "opencode", "body": summary or _done_body(project_path), "kind": "replyEnded"}
             elif session_id not in SEEN:
                 SEEN.add(session_id)
                 state = state_idle()
@@ -466,14 +466,14 @@ def handle_translate_event(req_id, params):
             WORKING.discard(session_id)
             summary = _idle_summary(props)
             state = state_done(summary)
-            notification = {"title": "opencode", "body": summary or _done_body(project_path)}
+            notification = {"title": "opencode", "body": summary or _done_body(project_path), "kind": "replyEnded"}
 
     elif etype == "session.error":
         WORKING.discard(session_id)
         SEEN.add(session_id)
         summary = _error_summary(props.get("error"))
         state = state_done(summary)
-        notification = {"title": "opencode", "body": summary}
+        notification = {"title": "opencode", "body": summary, "kind": "failed"}
 
     elif etype in ("permission.asked", "permission.updated", "permission.v2.asked"):
         # A permission means the agent is mid-turn (blocked). Mark it working so

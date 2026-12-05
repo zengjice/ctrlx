@@ -172,7 +172,7 @@ enum ClaudeCodeTranslator {
             ) else {
             return nil
         }
-        return NotificationSpec(title: title, body: body)
+        return NotificationSpec(title: title, body: body, kind: event.notificationKind)
     }
 
     // MARK: - State selection

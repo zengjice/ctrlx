@@ -224,8 +224,8 @@ def _done_state_and_notification(payload, project_path):
         body = "Interrupted"
     else:
         name = _project_name(project_path)
-        body = ("Finished — %s" % name) if name else "Finished working"
-    return state_done(summary), {"title": "omp", "body": body}
+        body = summary or (("Finished — %s" % name) if name else "Finished working")
+    return state_done(summary), {"title": "omp", "body": body, "kind": "failed" if stop_reason == "error" else "interrupted" if stop_reason == "aborted" else "replyEnded"}
 
 
 def _build_permission(payload):
@@ -323,7 +323,7 @@ def handle_translate_event(req_id, params):
         _record_pending(request_id, session_id)
         request = _build_permission(payload)
         state = state_awaiting_permission(request, request_id)
-        notification = {"title": "omp", "body": "Permission required: %s" % request["title"]}
+        notification = {"title": "omp", "body": "Permission required: %s" % request["title"], "kind": "approval"}
 
     elif etype == "ask_started":
         # The ask tool is blocking the turn on its question dialog. Raise an
@@ -340,7 +340,7 @@ def handle_translate_event(req_id, params):
         body = ("Question: %s" % first) if first else "omp has a question"
         if len(body) > 120:
             body = body[:119] + "…"
-        notification = {"title": "omp", "body": body}
+        notification = {"title": "omp", "body": body, "kind": "question"}
 
     elif etype == "ask_ended":
         # Dialog resolved — locally in the TUI, remotely via keystrokes, or by

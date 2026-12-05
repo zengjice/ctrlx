@@ -197,7 +197,8 @@ class TranslateEventTests(unittest.TestCase):
         r = self.evt("agent_end", {"summary": "Fixed the bug.", "stopReason": "stop"})
         self.assertEqual(r["state"], {"doneWorking": {"summary": "Fixed the bug."}})
         self.assertEqual(r["notification"]["title"], "omp")
-        self.assertIn("AcmeApp", r["notification"]["body"])
+        self.assertEqual(r["notification"]["kind"], "replyEnded")
+        self.assertEqual(r["notification"]["body"], "Fixed the bug.")
 
     def test_agent_end_without_summary(self):
         r = self.evt("agent_end", {"stopReason": "stop"})
@@ -212,6 +213,7 @@ class TranslateEventTests(unittest.TestCase):
         r = self.evt("agent_end", {"stopReason": "error", "errorMessage": "rate limited"})
         self.assertEqual(r["state"], {"doneWorking": {"summary": "rate limited"}})
         self.assertEqual(r["notification"]["body"], "rate limited")
+        self.assertEqual(r["notification"]["kind"], "failed")
 
     def test_agent_end_error_without_message_falls_back(self):
         r = self.evt("agent_end", {"stopReason": "error"})
@@ -221,6 +223,7 @@ class TranslateEventTests(unittest.TestCase):
         r = self.evt("agent_end", {"stopReason": "aborted"})
         self.assertEqual(r["state"], {"doneWorking": {"summary": "Interrupted"}})
         self.assertEqual(r["notification"]["body"], "Interrupted")
+        self.assertEqual(r["notification"]["kind"], "interrupted")
 
     def test_shutdown_ends_session_keyed_by_pane(self):
         # omp's session_shutdown fires on process exit only (session replacement

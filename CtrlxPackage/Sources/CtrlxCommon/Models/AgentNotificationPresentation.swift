@@ -26,7 +26,7 @@ public struct AgentNotificationPresentation: Equatable, Sendable {
         self.agentID = agentID
         self.eventType = eventType
         self.workflow = workflow
-        guard let paneState, workflow == nil else {
+        guard let paneState, workflow == nil, eventType?.hasPrefix("agent.") != true else {
             self.title = title
             self.subtitle = subtitle
             self.body = body
@@ -54,6 +54,48 @@ public struct AgentNotificationPresentation: Equatable, Sendable {
             )
         }
         self.body = Self.removingRedundantContext(from: body, paneState: paneState)
+    }
+
+    public init(
+        notification: NotificationSpec,
+        state: AgentState?,
+        paneState: PaneState?,
+        hostName: String,
+        agentName: String,
+        agentID: AgentID?,
+        workflowName: String? = nil,
+        nodeName: String? = nil,
+        workflow: AgentWorkflowNotificationTarget? = nil
+    ) {
+        let kind: NotificationSpec.Kind?
+        let detail: String
+        switch state {
+        case let .awaitingReplies(request, _):
+            kind = .question
+            detail = request.questions.count > 1
+                ? "(1/\(request.questions.count)) \(request.questions.first?.question ?? notification.body)"
+                : request.questions.first?.question ?? notification.body
+        case let .awaitingPermission(request, _):
+            kind = .approval
+            detail = "\(request.title): \(request.description)"
+        case let .awaitingPlanApproval(request, _):
+            kind = .approval
+            detail = "\(request.title): \(request.plan)"
+        default:
+            kind = notification.isQuestion == true ? .question : notification.kind
+            detail = paneState.map { Self.removingRedundantContext(from: notification.body, paneState: $0) } ?? notification.body
+        }
+        guard let kind else {
+            self.init(title: notification.title, body: detail, paneState: paneState, agentID: agentID)
+            return
+        }
+        let tab = paneState?.windowName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subject = workflowName ?? (tab.flatMap { $0.isEmpty ? nil : $0 } ?? agentName)
+        let title = NotificationContent.truncatedContext("\(kind.title) · \(subject)", maximumUTF8Bytes: NotificationContent.maximumContextTitleBytes)
+        let subtitle = workflowName == nil
+            ? NotificationCopy.context([hostName, paneState?.sessionName, agentName])
+            : NotificationCopy.context([hostName, nodeName, tab?.isEmpty == false ? tab : agentName])
+        self.init(title: title, subtitle: subtitle, body: NotificationCopy.preview(detail), paneState: nil, agentID: agentID, eventType: kind.eventType, workflow: workflow)
     }
 
     private static func statusTitle(for title: String) -> String? {

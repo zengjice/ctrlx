@@ -2073,6 +2073,20 @@
         ) async {
             guard currentPluginEventIsValid else { return }
             if
+                notification.kind == .progress, notification.isQuestion != true, formState?.openForm == nil, let paneId,
+                let pane = windowManager.paneStates[paneId], let agentID = agentID(forPane: paneId),
+                let runtimeID = pane.agentSession?.processRuntimeID, let conversationID = pane.claudeSessionID,
+                let store = agentWorkflowStore {
+                do {
+                    if try await store.suppressesProgressNotifications(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID) {
+                        return
+                    }
+                } catch {
+                    logger.error("Could not check workflow progress notifications: \(error)")
+                }
+            }
+            guard currentPluginEventIsValid else { return }
+            if
                 notification.isQuestion == true, let questionID = notification.questionID, let paneId,
                 windowManager.paneStates[paneId]?.agentSession?.pendingQuestionIDs?.contains(questionID) != true {
                 return
@@ -2088,7 +2102,7 @@
             let isQuestion: Bool = if case .awaitingReplies = formState {
                 true
             } else {
-                notification.isQuestion == true
+                notification.isQuestion == true || notification.kind == .question
             }
             var action: NotificationActionContext?
             if
@@ -2112,25 +2126,31 @@
                 do {
                     workflowContext = try await store.notificationContext(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID)
                     guard currentPluginEventIsValid else { return }
-                    if
-                        let workflowContext, let formState, let requestID = formState.openForm?.requestID, !isQuestion,
-                        try await store.pauseForApproval(context: workflowContext, requestID: requestID, body: notification.body, action: action) {
-                        return
-                    }
                 } catch {
                     logger.error("Could not associate workflow attention: \(error)")
                 }
             }
             guard currentPluginEventIsValid else { return }
+            let ownerPlugin = pluginID ?? paneState?.agentSession?.pluginID
             let presentation = AgentNotificationPresentation(
-                title: workflowContext.map { "\($0.run.definition.name) · \($0.nodeName)" } ?? notification.title,
-                subtitle: workflowContext == nil ? nil : (isQuestion ? "Needs your answer" : notification.title),
-                body: notification.body,
-                paneState: workflowContext == nil ? paneState : nil,
-                agentID: agentID,
-                eventType: isQuestion ? "agent.question" : nil,
+                notification: notification, state: formState, paneState: paneState,
+                hostName: deviceNameClient.current(),
+                agentName: ownerPlugin.flatMap { pluginRegistry?.manifest($0)?.displayName } ?? "Agent",
+                agentID: agentID, workflowName: workflowContext?.run.definition.name, nodeName: workflowContext?.nodeName,
                 workflow: workflowContext?.target
             )
+            if
+                let workflowContext, let formState, let requestID = formState.openForm?.requestID, !isQuestion,
+                let store = agentWorkflowStore {
+                do {
+                    if try await store.pauseForApproval(context: workflowContext, requestID: requestID, body: presentation.body, action: action) {
+                        return
+                    }
+                } catch {
+                    logger.error("Could not associate workflow approval: \(error)")
+                }
+            }
+            guard currentPluginEventIsValid else { return }
             await deliverNotification(presentation, paneID: paneId, action: action, isQuestion: isQuestion)
         }
 
@@ -2297,13 +2317,13 @@
                 let body = milestone.count > 1
                     ? "\(agent) made \(milestone.count) commits in \(project)"
                     : "\(agent) committed in \(project)"
-                return NotificationSpec(title: title, body: body)
+                return NotificationSpec(title: title, body: body, kind: .progress)
             case .pullRequest:
                 let title = "Pull Request"
                 let body = milestone.count > 1
                     ? "\(agent) opened \(milestone.count) pull requests in \(project)"
                     : "\(agent) opened a pull request in \(project)"
-                return NotificationSpec(title: title, body: body)
+                return NotificationSpec(title: title, body: body, kind: .progress)
             }
         }
 
@@ -2312,7 +2332,7 @@
         /// to the recap card.
         private static func recapNotification(_ recap: SessionRecap) -> NotificationSpec {
             let title = recap.projectName.map { "Done — \($0)" } ?? "Session complete"
-            return NotificationSpec(title: title, body: recapDetailLine(recap))
+            return NotificationSpec(title: title, body: recapDetailLine(recap), kind: .progress)
         }
 
         /// The current durable usage rollup, or `nil` when nothing has accrued yet

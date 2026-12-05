@@ -22,6 +22,17 @@ the JSON-RPC vocabulary, wire keys, or plugin storage paths.
 
 ---
 
+## Notification copy
+
+`PluginEvent.notification` retains its required `title` and `body`, and may add
+`kind`: `replyEnded`, `failed`, `interrupted`, `question`, `approval`, or
+`progress`. This is display semantics, not native completion or identity evidence.
+Use `progress` for intermediate updates; the Host silences these while the
+verified Agent belongs to an active Workflow. The Host formats recognized kinds
+with event status, Agent/Workflow subject and Host context consistently across
+Mac and iOS. Older sidecars without `kind` retain their original copy; questions
+and approvals with structured state still get the shared presentation.
+
 ## Current event evidence
 
 Lifecycle/state translations should return from `handleIngress`, so the Host can

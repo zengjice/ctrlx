@@ -2007,14 +2007,35 @@ and approvals. Distinct runs and paired Hosts keep separate groups.
 
 The Host atomically saves the latest notification intent with each run transition
 (schema 12); migration does not notify for historical completions. Notification
-copy includes a subtitle listing the run's bound Agent names, matching the run
-list on Mac and iOS. The names are captured with the event and bounded to the
-notification subtitle's UTF-8 budget; older saved alerts without them remain
-readable. Local Mac, Mac Viewer and encrypted iOS APNs delivery use this same copy.
-Before sending a Workflow push, the Host measures the encrypted custom payload
-with both Base64 layers and JSON escaping, reserving 256 bytes for the Relay's
-placeholder alert and aggregated badge. Oversized pushes shorten only the title,
-subtitle and body; approval actions and Host/run/event identities remain intact.
+copy leads with the event and subject: `Turn ended · <Tab>`, `Turn failed`,
+`Turn interrupted`, `Needs your answer`, or `Needs approval`. Ordinary Agent
+subtitles identify Host, Room and harness; Workflow human-attention subtitles
+identify Host, step and executing Agent. Structured approvals show the actual
+operation and questions show the first question (numbered for multi-question
+forms). The Mac Viewer preserves the Host-baked copy instead of applying its
+own pane context a second time.
+
+Workflow completion is explicitly `Workflow completed · <Name>`, with Host and
+round count below it. Its body captures a bounded initial-task preview and the
+latest successfully archived answer at the transition. Attachments-only tasks
+show their attachment count; absent results are omitted. Faults use `Workflow
+paused · <Name>` and keep the reason in the body. All previews are deterministic,
+with whitespace and leading Markdown markers normalized and UTF-8 limits; no
+model generates a new summary. Optional snapshot fields keep old ledger notifications readable.
+Local Mac, Mac Viewer and encrypted iOS APNs use the same content.
+
+While an Agent belongs to a nonterminal Workflow, intermediate summaries,
+commit/PR milestones and session recaps do not send system alerts. This is
+independent of the existing opt-in per-Agent completion setting. Questions and
+approvals retain their delivery and current-request validation, and the run's
+completion or blocking alert remains authoritative. Standalone Agent progress
+notifications retain their ordinary delivery path.
+Before sending a structured Agent or Workflow push, the Host measures the
+encrypted custom payload with both Base64 layers and JSON escaping, reserving
+256 bytes for the Relay's placeholder alert and aggregated badge. Oversized pushes
+shorten secondary context before the actual question or error; only title,
+subtitle and body may change. Approval actions and Host/run/event identities
+remain intact.
 Short notifications and Mac desktop copy retain their original text.
 Submission results are recorded separately from run revisions. The Host retries unsuccessful
 destinations with bounded backoff, including after reconnect and restart. Mac

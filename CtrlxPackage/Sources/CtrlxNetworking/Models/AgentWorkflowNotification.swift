@@ -50,8 +50,11 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public let target: AgentWorkflowNotificationTarget
     public let kind: Kind
     public let name: String
-    /// Participant names captured with the event; absent in older saved alerts.
+    /// Event context captured with the transition; old alerts may contain participant names.
     public let subtitle: String?
+    public let taskSummary: String?
+    public let resultSummary: String?
+    public var attentionDetail: String?
     public let round: Int
     public let issue: String?
     public let createdAt: Date
@@ -72,9 +75,9 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
 
     public var title: String {
         if approvalRequestID != nil {
-            return "\(name) · Needs approval"
+            return "Needs approval · \(name)"
         }
-        return kind == .completed ? "\(name) · Workflow completed" : "\(name) · Needs attention"
+        return kind == .completed ? "Workflow completed · \(name)" : "Workflow paused · \(name)"
     }
 
     public var eventType: String {
@@ -85,22 +88,38 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     }
 
     public var body: String {
-        let context = (["Round \(round)"] + (nodeName.map { [$0] } ?? [])).joined(separator: " · ")
-        return issue.map { "\(context)\n\(String($0.prefix(200)))" } ?? context
+        if kind == .completed {
+            let lines = [taskSummary.map { "Task: \($0)" }, resultSummary.map { "Result: \($0)" }].compactMap { $0 }
+            return lines.isEmpty ? "Completed in \(round) \(round == 1 ? "round" : "rounds")." : lines.joined(separator: "\n")
+        }
+        var detail = attentionDetail ?? issue ?? "Open the run to check what needs attention."
+        if let nodeName, detail.hasPrefix("\(nodeName): ") {
+            detail = String(detail.dropFirst(nodeName.count + 2))
+        }
+        return NotificationCopy.preview(detail)
     }
 
-    public init(run: AgentWorkflowRun, hostID: UUID, kind: Kind, createdAt: Date = Date()) {
+    public init(run: AgentWorkflowRun, hostID: UUID, kind: Kind, hostName: String? = nil, invocationID: UUID? = nil, createdAt: Date = Date()) {
         self.target = .init(hostID: hostID, runID: run.id, eventID: UUID())
         self.kind = kind
         self.name = run.definition.name
-        let names = run.instances.map { $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        self.subtitle = names.isEmpty ? nil : NotificationContent.truncatedContext(
-            names.joined(separator: " · "), maximumUTF8Bytes: NotificationContent.maximumContextSubtitleBytes
-        )
         self.round = run.round
         self.issue = kind == .attention ? run.issue : nil
         self.createdAt = createdAt
-        let call = run.invocations.last { $0.round == run.round && ($0.status == .failed || $0.status == .uncertain || $0.status == .running) }
+        let calls = run.invocations.filter { $0.round == run.round }
+        let call = calls.first { $0.id == invocationID } ?? calls.last { $0.status == .failed } ?? calls.last { $0.status == .uncertain } ?? calls.last { $0.status == .running || $0.status == .awaitingAcceptance || $0.status == .writing }
         self.nodeName = call.flatMap { call in run.definition.nodes.first { $0.id == call.nodeID }?.name }
+        self.subtitle = kind == .completed
+            ? NotificationCopy.context([hostName, "\(run.round) \(run.round == 1 ? "round" : "rounds")"])
+            : NotificationCopy.context([hostName, nodeName, call.flatMap { run.instance(for: $0)?.displayName }])
+        let task = NotificationCopy.preview(run.definition.initialInput.text, maximumUTF8Bytes: 240)
+        let attachmentCount = run.definition.initialInput.attachmentIDs.count
+        self.taskSummary = task.isEmpty ? (attachmentCount == 0 ? nil : "\(attachmentCount) \(attachmentCount == 1 ? "attachment" : "attachments")") : task
+        let successful = calls.filter { $0.status == .succeeded && $0.result != nil }
+        let agentCalls = successful.filter { call in run.definition.nodes.contains { $0.id == call.nodeID && $0.kind == .agent } }
+        let result = successful.first { $0.id == run.finishRequest?.invocationID }?.result
+            ?? (agentCalls.isEmpty ? successful : agentCalls).compactMap(\.result).max { $0.completedAt < $1.completedAt }
+        let summary = result.map { NotificationCopy.preview($0.text, maximumUTF8Bytes: 480) }
+        self.resultSummary = summary?.isEmpty == false ? summary : nil
     }
 }

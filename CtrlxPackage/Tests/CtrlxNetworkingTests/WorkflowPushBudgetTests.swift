@@ -14,7 +14,7 @@ struct WorkflowPushBudgetTests: Sendable {
         }
         let original = try approval(name: name, contextBytes: contextBytes)
         let unbounded = try encrypt(original)
-        if contextBytes == 491, nameKind == "中文" {
+        if contextBytes == NotificationActionContext.Limits.maxEncodedBytes {
             #expect(try envelopeSize(unbounded, pairID: original.pairId) > 4_096)
         }
         let prepared = try await original.encryptedForPush(encrypt: encrypt)
@@ -28,6 +28,20 @@ struct WorkflowPushBudgetTests: Sendable {
         #expect(decoded.eventType == original.eventType && decoded.timestamp == original.timestamp)
         #expect(decoded.subtitle == original.subtitle)
         #expect(!decoded.title.isEmpty && !decoded.body.isEmpty)
+    }
+
+    @Test
+    func standaloneApprovalShortensContextBeforeTheOperation() async throws {
+        let base = try approval(name: "Review", contextBytes: NotificationActionContext.Limits.maxEncodedBytes)
+        let original = NotificationContent(
+            title: "Needs approval · Developer", subtitle: String(repeating: "Long Host · Room · Codex ", count: 100), body: "Run command: git status",
+            eventType: "agent.approval", pairId: base.pairId, paneId: base.paneId, agentID: base.agentID, action: base.action
+        )
+        let prepared = try await original.encryptedForPush(encrypt: encrypt)
+        #expect(try envelopeSize(prepared.encryptedContent, pairID: original.pairId) <= 4_096)
+        #expect(prepared.content.title == original.title && prepared.content.body == original.body)
+        #expect(prepared.content.subtitle != original.subtitle)
+        #expect(prepared.content.agentID == original.agentID && prepared.content.action == original.action)
     }
 
     @Test(arguments: [false, true])

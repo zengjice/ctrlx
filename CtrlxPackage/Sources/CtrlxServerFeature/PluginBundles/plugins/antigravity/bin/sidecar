@@ -171,7 +171,7 @@ def handle_translate_event(req_id, params):
         text = payload.get('error') or ('Antigravity stopped: ' + str(payload.get('terminationReason'))) if failed else answer
         result['state'] = {'working':{}} if pending else {'doneWorking':{'summary':text or None}}
         if not pending:
-            result['notification'] = dict(title='Antigravity CLI', body=text[:360] or 'Finished working')
+            result['notification'] = dict(title='Antigravity CLI', body=text[:360] or 'Finished working', kind='failed' if failed else 'replyEnded')
         if bridge and (failed or answer or pending):
             result['workflow'] = dict(kind='failed' if failed else 'stopCandidate', nativeTurnID=turn,
                                       transcriptPath=path, text=text, hasPendingWork=pending)

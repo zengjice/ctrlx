@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Foundation
 
 // Notification-copy derivation for parsed Claude/Codex hook events. Migrated out
@@ -9,6 +10,19 @@ import Foundation
 // copy is agent-flavored without a shared `CodingAgent` enum.
 
 public extension HookEvent {
+    var notificationKind: NotificationSpec.Kind? {
+        switch action {
+        case let .permissionRequest(body):
+            if case .askUserQuestion = body.toolInput {
+                return .question
+            }
+            return .approval
+        case .stop: return .replyEnded
+        case .stopFailure: return .failed
+        default: return nil
+        }
+    }
+
     /// Derives a notification title and body from this event, or `nil` if the
     /// event should not surface a notification.
     func buildNotification(

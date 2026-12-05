@@ -203,7 +203,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
             state: .working,
             notification: NotificationSpec(
                 title: "Still Working",
-                body: "\(projectName): \(truncated)"
+                body: "\(projectName): \(truncated)", kind: .progress
             ),
             appActions: [],
             tmuxPane: frame.tmuxPane,

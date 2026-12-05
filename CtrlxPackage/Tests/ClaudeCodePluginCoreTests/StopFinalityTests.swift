@@ -1,7 +1,7 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Dependencies
 import Foundation
-import CtrlxPluginProtocol
 import Testing
 @testable import ClaudeCodePluginCore
 
@@ -284,7 +284,7 @@ struct StopFinalityTests {
         #expect(downgraded.state == .working)
         #expect(downgraded.notification == NotificationSpec(
             title: "Still Working",
-            body: "MyProject: The build is running; I'll report back when it finishes."
+            body: "MyProject: The build is running; I'll report back when it finishes.", kind: .progress
         ))
         #expect(downgraded.appActions.isEmpty)
         #expect(downgraded.tmuxPane == "%1")
@@ -510,9 +510,9 @@ struct StopFinalityTests {
         #expect(verdict == .stillWaiting)
     }
 
-    // The evals hill-climb candidate prompts against these exact constants —
-    // pin the rubric anchors so a refactor can't silently swap in an
-    // empty/placeholder string.
+    /// The evals hill-climb candidate prompts against these exact constants —
+    /// pin the rubric anchors so a refactor can't silently swap in an
+    /// empty/placeholder string.
     @Test
     func productionInstructionsCarryTunedRubric() {
         for instructions in [
@@ -547,13 +547,13 @@ struct StopFinalityTests {
     }
 
     #if canImport(FoundationModels)
-        // A guide-text hill-climb round swaps the @Guide description at
-        // runtime (`classify(message:instructions:guide:)`) instead of
-        // recompiling the @Generable struct. That only measures the changed
-        // words if the runtime-built schema is otherwise identical to the
-        // shipped one — same type name, same property, same bool — so pin the
-        // equivalence here rather than discovering it as unexplained tally
-        // drift mid-climb.
+        /// A guide-text hill-climb round swaps the @Guide description at
+        /// runtime (`classify(message:instructions:guide:)`) instead of
+        /// recompiling the @Generable struct. That only measures the changed
+        /// words if the runtime-built schema is otherwise identical to the
+        /// shipped one — same type name, same property, same bool — so pin the
+        /// equivalence here rather than discovering it as unexplained tally
+        /// drift mid-climb.
         @Test
         func candidateSchemaMatchesShippedSchema() throws {
             guard #available(macOS 26, iOS 26, *) else { return }

@@ -60,6 +60,14 @@ actor AgentWorkflowNotificationDelivery {
 }
 
 extension AgentWorkflowStore {
+    func suppressesProgressNotifications(agentID: AgentID, runtimeID: String, conversationID: String) throws -> Bool {
+        try load().runs.contains { run in
+            !run.status.isTerminal && run.instances.contains {
+                $0.agentID == agentID && $0.processRuntimeID == runtimeID && $0.conversationID == conversationID
+            }
+        }
+    }
+
     func acknowledgeNotification(runID: UUID, eventID: UUID, now: Date = Date()) throws {
         var archive = try snapshot()
         guard
@@ -117,12 +125,13 @@ extension AgentWorkflowStore {
         var execution = try AgentWorkflowExecution(validating: archive.runs[index])
         execution.pause(reason: "\(context.nodeName): approval required. \(String(body.prefix(200)))")
         archive.runs[index] = execution.run
-        var event = AgentWorkflowNotification(run: execution.run, hostID: archive.hostID, kind: .attention)
+        var event = AgentWorkflowNotification(run: execution.run, hostID: archive.hostID, kind: .attention, hostName: notificationHostName, invocationID: context.invocation.id)
         event.nodeName = context.nodeName
         event.agentID = context.instance.agentID
         event.paneID = context.instance.paneID
         event.action = action
         event.approvalRequestID = requestID
+        event.attentionDetail = NotificationCopy.preview(body)
         try commit(archive, notification: event)
         return true
     }

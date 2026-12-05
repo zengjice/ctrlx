@@ -3,16 +3,51 @@ import Testing
 @testable import CtrlxNetworking
 
 struct AgentWorkflowNotificationCopyTests {
-    @Test(arguments: [AgentWorkflowNotification.Kind.completed, .attention])
-    func subtitleCapturesRunParticipants(kind: AgentWorkflowNotification.Kind) throws {
-        var run = run(names: ["bugfix dev", "bugfix review"])
-        let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: kind)
-        run.instances[0].displayName = "Renamed after notification"
-
-        #expect(event.subtitle == "bugfix dev · bugfix review")
-        #expect(event.title == "Bugfix · \(kind == .completed ? "Workflow completed" : "Needs attention")")
-        #expect(event.body == "Round 1")
+    @Test
+    func completionCapturesTaskAndLatestVerifiedResult() throws {
+        var run = run(names: ["Developer", "Reviewer"])
+        run.definition.initialInput = .init(text: "# Optimize previews\nLoad images faster")
+        run.round = 3
+        let invocationID = UUID()
+        var call = AgentWorkflowInvocation(
+            id: invocationID, nodeID: run.definition.entryNodeID, round: 3,
+            delivery: .init(runID: run.id, round: 3, invocationID: invocationID, toAgentID: nil, sources: [], input: .init()), createdAt: .now
+        )
+        call.status = .succeeded
+        call.result = .init(invocationID: call.id, nativeTurnID: "turn", text: "## Done\n- Fixed congestion\n- Tests passed", completedAt: .now)
+        run.invocations = [call]
+        let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .completed, hostName: "Office Mac")
+        run.definition.initialInput.text = "Changed later"
+        run.invocations[0].result = nil
+        #expect(event.title == "Workflow completed · Bugfix")
+        #expect(event.subtitle == "Office Mac · 3 rounds")
+        #expect(event.body == "Task: Optimize previews Load images faster\nResult: Done Fixed congestion Tests passed")
         #expect(try JSONDecoder().decode(AgentWorkflowNotification.self, from: JSONEncoder().encode(event)) == event)
+    }
+
+    @Test
+    func failureContextPrefersFailedBranchAndPreservesTheReason() {
+        var run = run(names: ["Developer", "Reviewer"])
+        let failure = AgentWorkflowNode(name: "Review", agentInstanceID: run.instances[1].id)
+        let pending = AgentWorkflowNode(name: "Develop", agentInstanceID: run.instances[0].id)
+        run.definition.nodes += [failure, pending]
+        for (node, status) in [(failure, AgentWorkflowInvocationStatus.failed), (pending, .running)] {
+            let id = UUID()
+            var call = AgentWorkflowInvocation(id: id, nodeID: node.id, round: 1, delivery: .init(runID: run.id, round: 1, invocationID: id, toAgentID: node.agentInstanceID, sources: [], input: .init()), createdAt: .now)
+            call.status = status
+            run.invocations.append(call)
+        }
+        run.issue = "The native turn was interrupted."
+        var event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .attention, hostName: "Office Mac")
+        #expect(event.title == "Workflow paused · Bugfix")
+        #expect(event.subtitle == "Office Mac · Review · Reviewer")
+        #expect(event.body == run.issue)
+        let approval = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .attention, hostName: "Office Mac", invocationID: run.invocations.last?.id)
+        #expect(approval.subtitle == "Office Mac · Develop · Developer")
+        event.approvalRequestID = "request"
+        event.attentionDetail = "Allow editing /work/main.swift?"
+        #expect(event.title == "Needs approval · Bugfix")
+        #expect(event.body == "Allow editing /work/main.swift?")
     }
 
     @Test
@@ -20,28 +55,34 @@ struct AgentWorkflowNotificationCopyTests {
         let run = run(names: ["Developer"])
         let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .completed)
         var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any])
-        json.removeValue(forKey: "subtitle")
+        for key in ["subtitle", "taskSummary", "resultSummary", "attentionDetail"] {
+            json.removeValue(forKey: key)
+        }
         let oldEvent = try JSONDecoder().decode(AgentWorkflowNotification.self, from: JSONSerialization.data(withJSONObject: json))
-
         #expect(oldEvent.subtitle == nil)
         #expect(oldEvent.target == event.target)
-        #expect(oldEvent.title == event.title && oldEvent.body == event.body)
-    }
-
-    @Test(arguments: [[], [" \n"]] as [[String]])
-    func noParticipantNamesOmitsSubtitle(names: [String]) {
-        let run = run(names: names)
-        #expect(AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .completed).subtitle == nil)
+        #expect(oldEvent.body == "Completed in 1 round.")
     }
 
     @Test
-    func longParticipantNamesStayWithinPushBudget() throws {
-        let run = run(names: [" 开发者 ", String(repeating: "👩🏽‍💻审查", count: 100)])
-        let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .attention)
-        let subtitle = try #require(event.subtitle)
-        #expect(subtitle.hasPrefix("开发者 · 👩🏽‍💻审查"))
-        #expect(subtitle.hasSuffix("…"))
-        #expect(subtitle.utf8.count <= NotificationContent.maximumContextSubtitleBytes)
+    func longTextAndAttachmentOnlyTasksHaveBoundedPreviews() {
+        var run = run(names: ["Developer"])
+        run.definition.initialInput.text = String(repeating: "👩🏽‍💻修复", count: 200)
+        let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .completed)
+        #expect(event.taskSummary?.utf8.count ?? 0 <= 240)
+        #expect(event.taskSummary?.hasSuffix("…") == true)
+        run.definition.initialInput = .init(attachmentIDs: [UUID()])
+        #expect(AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .completed).body == "Task: 1 attachment")
+    }
+
+    @Test
+    func notificationKindsAreAdditiveAndDoNotInferFailureFromReplyText() throws {
+        let legacy = try JSONDecoder().decode(NotificationSpec.self, from: Data(#"{"title":"Session Idle","body":"Done"}"#.utf8))
+        #expect(legacy.kind == nil)
+        let notice = NotificationSpec(title: "Session Idle", body: "Discussed an error", kind: .replyEnded)
+        #expect(try JSONDecoder().decode(NotificationSpec.self, from: JSONEncoder().encode(notice)) == notice)
+        #expect(notice.kind?.title == "Turn ended")
+        #expect(NotificationCopy.preview("# Result\n- --flag stays\n```swift\nprint(1)\n```", maximumUTF8Bytes: 100) == "Result --flag stays print(1)")
     }
 
     private func run(names: [String]) -> AgentWorkflowRun {

@@ -5,6 +5,54 @@ import Testing
 
 @Suite("Agent notification presentation")
 struct AgentNotificationPresentationTests {
+    @Test(arguments: [NotificationSpec.Kind.replyEnded, .failed, .interrupted, .question, .approval, .progress])
+    func unifiedCopySurvivesViewerFormatting(kind: NotificationSpec.Kind) throws {
+        let pane = PaneState(paneId: "%1", sessionName: "ctrlx", windowName: "bugfix-dev")
+        let notice = AgentNotificationPresentation(
+            notification: .init(title: "Plugin title", body: "ctrlx: Actual details", kind: kind),
+            state: nil, paneState: pane, hostName: "Office Mac", agentName: "Codex", agentID: nil
+        )
+        #expect(notice.title == "\(kind.title) · bugfix-dev")
+        #expect(notice.subtitle == "Office Mac · ctrlx · Codex")
+        #expect(notice.body == "Actual details")
+        let wire = try NotificationContent(title: notice.title, subtitle: notice.subtitle, body: notice.body, eventType: #require(notice.eventType), pairId: "office")
+        let decoded = try JSONDecoder().decode(NotificationContent.self, from: JSONEncoder().encode(wire))
+        let viewer = AgentNotificationPresentation(title: decoded.title, subtitle: decoded.subtitle, body: decoded.body, paneState: pane, eventType: decoded.eventType)
+        #expect(viewer == notice)
+    }
+
+    @Test
+    func workflowQuestionsKeepTheActualQuestionAndCurrentTarget() {
+        let target = AgentWorkflowNotificationTarget(hostID: UUID(), runID: UUID(), eventID: UUID())
+        let request = AskUserQuestionRequest(questions: [
+            .init(id: "first", question: "Which branch?", header: "Branch", options: [], multiSelect: false),
+            .init(id: "second", question: "Which tests?", header: "Tests", options: [], multiSelect: false),
+        ])
+        let notice = AgentNotificationPresentation(
+            notification: .init(title: "Claude wants answers", body: "Claude has 2 questions"),
+            state: .awaitingReplies(request, requestID: "current"),
+            paneState: .init(paneId: "%1", sessionName: "ctrlx", windowName: "reviewer"),
+            hostName: "Office Mac", agentName: "Claude Code", agentID: nil,
+            workflowName: "Main dev", nodeName: "Review", workflow: target
+        )
+        #expect(notice.title == "Needs your answer · Main dev")
+        #expect(notice.subtitle == "Office Mac · Review · reviewer")
+        #expect(notice.body == "(1/2) Which branch?")
+        #expect(notice.workflow == target && notice.eventType == "agent.question")
+    }
+
+    @Test
+    func approvalsShowTheOperationRatherThanGenericPluginCopy() {
+        let notice = AgentNotificationPresentation(
+            notification: .init(title: "Permission: Bash", body: "Claude needs your approval"),
+            state: .awaitingPermission(.init(title: "Bash", description: "git status"), requestID: "current"),
+            paneState: nil, hostName: "Office Mac", agentName: "Claude Code", agentID: nil
+        )
+        #expect(notice.title == "Needs approval · Claude Code")
+        #expect(notice.body == "Bash: git status")
+        #expect(notice.eventType == "agent.approval")
+    }
+
     @Test(arguments: ["Session Idle", "Permission: Bash", "Codex wants answers", "Claude wants answers"])
     func hostAndViewerDeliveryKeepTheSamePresentation(title: String) throws {
         let pane = PaneState(

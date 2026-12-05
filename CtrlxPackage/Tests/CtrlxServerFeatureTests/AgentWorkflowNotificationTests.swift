@@ -241,6 +241,10 @@ struct AgentWorkflowNotificationTests {
         let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
         let definition = try await fixture.store.saveDefinition(.init(name: "Agent work", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
         let run = try await fixture.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        #expect(try await fixture.store.suppressesProgressNotifications(agentID: instance.agentID, runtimeID: instance.processRuntimeID, conversationID: instance.conversationID))
+        #expect(try await fixture.store.suppressesProgressNotifications(agentID: instance.agentID, runtimeID: "different-process", conversationID: instance.conversationID) == false)
+        let restored = AgentWorkflowStore(fileURL: await fixture.store.fileURL, hostID: hostID)
+        #expect(try await restored.suppressesProgressNotifications(agentID: instance.agentID, runtimeID: instance.processRuntimeID, conversationID: instance.conversationID))
         _ = try await fixture.store.update(runID: run.id) { execution in
             let invocation = try execution.prepareInvocation(nodeID: node.id, now: Date())
             try execution.beginWriting(invocationID: invocation.id, instance: instance, now: Date())
@@ -253,8 +257,10 @@ struct AgentWorkflowNotificationTests {
         #expect(response.run?.summary.id == run.id)
         #expect(response.run?.summary.status == .completed)
         #expect(response.run?.notification?.kind == .completed)
-        #expect(response.run?.notification?.subtitle == "Developer")
+        #expect(response.run?.notification?.subtitle == "1 round")
+        #expect(response.run?.notification?.body == "Result: Done")
         let reopened = AgentWorkflowStore(fileURL: await fixture.store.fileURL, hostID: hostID)
-        #expect(try await reopened.snapshot().notifications?[run.id]?.subtitle == "Developer")
+        #expect(try await reopened.snapshot().notifications?[run.id]?.subtitle == "1 round")
+        #expect(try await reopened.suppressesProgressNotifications(agentID: instance.agentID, runtimeID: instance.processRuntimeID, conversationID: instance.conversationID) == false)
     }
 }

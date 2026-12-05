@@ -30,12 +30,13 @@ extension AppCoordinator {
         guard let paths = ctrlxPaths else { return }
         do {
             @Dependency(HostIdentityClient.self) var identity
+            @Dependency(DeviceNameClient.self) var deviceName
             let hostID = try await identity.load()
             let gate = AgentWorkflowInputGate()
             try await setupAgentInteraction(hostID: hostID, paths: paths, gate: gate)
             // Legacy Orbie records must retain their original revision until imported.
             let store = AgentWorkflowStore(
-                fileURL: paths.stateRoot.appendingPathComponent("Workflows/ledger.json"), hostID: hostID,
+                fileURL: paths.stateRoot.appendingPathComponent("Workflows/ledger.json"), hostID: hostID, notificationHostName: deviceName.current(),
                 migrateRolesOnLoad: false,
                 onNotificationPending: { [weak self] in
                     Task { @MainActor [weak self] in await self?.flushWorkflowNotifications() }

@@ -153,8 +153,8 @@ def _done_state_and_notification(payload, project_path):
         body = "Interrupted"
     else:
         name = _project_name(project_path)
-        body = ("Finished — %s" % name) if name else "Finished working"
-    return state_done(summary), {"title": "pi", "body": body}
+        body = summary or (("Finished — %s" % name) if name else "Finished working")
+    return state_done(summary), {"title": "pi", "body": body, "kind": "failed" if stop_reason == "error" else "interrupted" if stop_reason == "aborted" else "replyEnded"}
 
 
 def handle_translate_event(req_id, params):

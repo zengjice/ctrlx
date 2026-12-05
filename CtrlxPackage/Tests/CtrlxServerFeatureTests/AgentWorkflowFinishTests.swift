@@ -304,7 +304,7 @@ struct AgentWorkflowFinishTests {
         #expect(first.eventType == "agent.approval")
         #expect(first.agentID == f.instance.agentID && first.action == action)
         #expect(first.title.contains(f.run.definition.name))
-        #expect(first.body.contains(context.nodeName) && first.body.contains("Allow Bash?"))
+        #expect(first.subtitle?.contains(context.nodeName) == true && first.body == "Allow Bash?")
         #expect(try await f.store.snapshot().runs.first?.status == .paused)
         #expect(try await f.store.pauseForApproval(context: context, requestID: "approve", body: "Allow Bash?", action: action))
         #expect(try await f.store.snapshot().notifications?[f.run.id]?.id == first.id)
