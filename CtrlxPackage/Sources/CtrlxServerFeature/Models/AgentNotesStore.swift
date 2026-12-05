@@ -72,6 +72,7 @@ final class AgentNotesStore {
     @ObservationIgnored private var snapshots: [RoomNoteScope: Snapshot] = [:]
     @ObservationIgnored private var changeSnapshots: [ImportKey: Snapshot] = [:]
     @ObservationIgnored private var pendingImports: [ImportKey: PendingImport] = [:]
+    @ObservationIgnored private let readCache = RoomNotesReadCache()
 
     static let storageKey = "agentNotes.v1"
     private(set) var revision = UUID()
@@ -222,6 +223,47 @@ final class AgentNotesStore {
         }) { try apply($0) }
     }
 
+    func handleRequest(_ request: ManageRoomNotes, senderID: String) async throws -> RoomNotesReply {
+        try RoomNotesWire.validate(request)
+        if let issue {
+            throw NoteError(issue)
+        }
+        let scope = RoomNoteScope(hostID: nil, roomID: request.roomID)
+        let data: Data
+        let offset: Int
+        switch request.operation {
+        case let .catalog(pageOffset, expectedRevision):
+            let version = revision
+            guard expectedRevision == nil || expectedRevision == version else {
+                throw NoteError("Notes changed during loading. Refresh Notes to load the current list.")
+            }
+            data = try await readCache.catalog(notes(for: scope), roomID: scope.roomID, revision: version)
+            guard revision == version else { throw NoteError("Notes changed during loading. Refresh Notes to load the current list.") }
+            offset = pageOffset
+        case let .content(id, contentID, pageOffset):
+            guard let note = notes(for: scope).first(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
+            data = try await readCache.content(note.content, id: contentID)
+            guard notes(for: scope).first(where: { $0.id == id })?.content == note.content else {
+                throw NoteError("This note changed. Reopen it from the notes list.")
+            }
+            offset = pageOffset
+        case let .thumbnail(id, imageID):
+            guard let image = notes(for: scope).first(where: { $0.id == id })?.content.images.first else {
+                throw NoteError("This note image changed. Refresh Notes to try again.")
+            }
+            let thumbnail = try await readCache.thumbnail(image, id: imageID)
+            guard notes(for: scope).first(where: { $0.id == id })?.content.images.first == image else {
+                throw NoteError("This note image changed. Refresh Notes to try again.")
+            }
+            return .thumbnail(imageID: imageID, image: thumbnail)
+        default:
+            return try handle(request, senderID: senderID)
+        }
+        guard offset >= 0, offset < data.count else { throw NoteError("Invalid notes page. Refresh Notes to try again.") }
+        let end = min(data.count, offset + RoomNotesWire.chunkBytes)
+        return .chunk(.init(revision: revision, offset: offset, total: data.count, data: data.subdata(in: offset..<end)))
+    }
+
     /// Validate the wire request before changing storage. Writes return a small
     /// acknowledgement; collection bodies travel only through snapshot chunks.
     func handle(_ request: ManageRoomNotes, senderID: String) throws -> RoomNotesReply {
@@ -232,6 +274,10 @@ final class AgentNotesStore {
         pruneTransfers()
         let scope = RoomNoteScope(hostID: nil, roomID: request.roomID)
         switch request.operation {
+        case .catalog,
+             .content,
+             .thumbnail:
+            throw NoteError("Use the asynchronous notes reader to read note summaries and content.")
         case .list:
             return try snapshot(for: scope, offset: 0, expectedRevision: nil)
         case let .synchronize(knownContentIDs):
@@ -353,7 +399,10 @@ final class AgentNotesStore {
         }
         switch operation {
         case .list: break
-        case .read,
+        case .catalog,
+             .content,
+             .thumbnail,
+             .read,
              .synchronize,
              .readChanges,
              .writeChunk,

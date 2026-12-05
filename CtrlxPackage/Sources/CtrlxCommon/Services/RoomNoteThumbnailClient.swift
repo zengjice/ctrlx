@@ -8,10 +8,11 @@ import UniformTypeIdentifiers
 @DependencyClient
 struct RoomNoteThumbnailClient: Sendable {
     var render: @Sendable (RoomNoteImage) async -> Data? = { _ in nil }
+    var preview: @Sendable (RoomNoteImage) async -> RoomNoteImage? = { _ in nil }
 }
 
 extension RoomNoteThumbnailClient: DependencyKey {
-    static let liveValue = Self(render: renderThumbnail)
+    static let liveValue = Self(render: renderThumbnail, preview: { await $0.makePreview() })
     static let testValue = liveValue
 
     @concurrent
@@ -29,5 +30,28 @@ extension RoomNoteThumbnailClient: DependencyKey {
         CGImageDestinationAddImage(destination, preview, nil)
         guard CGImageDestinationFinalize(destination), !Task.isCancelled else { return nil }
         return data as Data
+    }
+}
+
+public extension RoomNoteImage {
+    /// The same bounded preview is used for Host reads and legacy Viewer caches.
+    @concurrent
+    func makePreview() async -> RoomNoteImage? {
+        guard !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        for size in [400, 200] {
+            guard
+                let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: size,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                ] as CFDictionary) else { return nil }
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(destination, preview, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+            if CGImageDestinationFinalize(destination), data.length <= 96 * 1_024, !Task.isCancelled {
+                return .init(data: data as Data, format: .jpeg)
+            }
+        }
+        return nil
     }
 }

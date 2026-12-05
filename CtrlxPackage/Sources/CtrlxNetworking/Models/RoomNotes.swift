@@ -58,6 +58,9 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
 
     public enum Operation: Codable, Sendable, Equatable {
         case list
+        case catalog(offset: Int, revision: UUID?)
+        case content(id: UUID, contentID: String, offset: Int)
+        case thumbnail(id: UUID, imageID: String)
         case synchronize(knownContentIDs: [UUID: String])
         case readChanges(offset: Int, revision: UUID, snapshotID: UUID)
         case read(offset: Int, revision: UUID)
@@ -103,6 +106,7 @@ public struct RoomNotesChunk: Codable, Sendable, Equatable {
 public enum RoomNotesReply: Codable, Sendable, Equatable {
     case chunk(RoomNotesChunk)
     case acknowledged
+    case thumbnail(imageID: String, image: RoomNoteImage?)
 }
 
 public enum RoomNotesWire {
@@ -152,6 +156,9 @@ public extension CommandType {
         case let .manageRoomNotes(request):
             let operation = switch request.operation {
             case .list: "list"
+            case .catalog: "catalog"
+            case .content: "content"
+            case .thumbnail: "thumbnail"
             case .synchronize: "synchronize"
             case .readChanges: "readChanges"
             case .read: "read"

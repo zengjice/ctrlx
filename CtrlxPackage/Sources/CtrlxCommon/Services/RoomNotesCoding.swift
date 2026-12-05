@@ -4,6 +4,27 @@ import Foundation
 /// Large image bodies stay off the UI actor during hashing and serialization.
 enum RoomNotesCoding {
     @concurrent
+    static func summaries(_ notes: [RoomNote]) async -> [RoomNoteSummary] {
+        notes.map(RoomNoteSummary.init)
+    }
+
+    @concurrent
+    static func catalog(_ data: Data) async throws -> [RoomNoteSummary] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let summaries = try decoder.decode([RoomNoteSummary].self, from: data)
+        guard Set(summaries.map(\.id)).count == summaries.count else { throw RoomNotesWire.Failure("The Host returned duplicate notes.") }
+        return summaries
+    }
+
+    @concurrent
+    static func content(_ data: Data, summary: RoomNoteSummary) async throws -> RoomNote {
+        let content = try JSONDecoder().decode(RoomNoteContent.self, from: data)
+        guard content.contentID == summary.contentID else { throw RoomNotesWire.Failure("This note changed. Reopen it from the notes list.") }
+        return summary.restoring(content)
+    }
+
+    @concurrent
     static func synchronize(_ known: [RoomNote]) async -> ManageRoomNotes.Operation {
         .synchronize(knownContentIDs: Dictionary(known.prefix(RoomNotesWire.maximumKnownContentIDs).map { ($0.id, $0.content.contentID) }, uniquingKeysWith: { first, _ in first }))
     }

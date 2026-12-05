@@ -1,0 +1,45 @@
+import Foundation
+
+/// Read-only list metadata. Full image bodies are fetched only when editing or copying.
+public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let preview: String
+    public let createdAt: Date
+    public let updatedAt: Date
+    public let completedAt: Date?
+    public let pendingAcceptanceAt: Date?
+    public let contentID: String
+    public let imageID: String?
+
+    public init(_ note: RoomNote) {
+        self.id = note.id
+        self.preview = note.preview
+        self.createdAt = note.createdAt
+        self.updatedAt = note.updatedAt
+        self.completedAt = note.completedAt
+        self.pendingAcceptanceAt = note.pendingAcceptanceAt
+        self.contentID = note.content.contentID
+        self.imageID = note.content.images.first?.contentID
+    }
+
+    public var isCompleted: Bool {
+        completedAt != nil
+    }
+
+    public var status: RoomNoteStatus {
+        isCompleted ? .done : pendingAcceptanceAt == nil ? .active : .pendingAcceptance
+    }
+
+    public func restoring(_ content: RoomNoteContent) -> RoomNote {
+        let text = content.plainText
+        return .init(
+            id: id,
+            text: text,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            richContent: content == RoomNoteContent(text: text) ? nil : content,
+            completedAt: completedAt,
+            pendingAcceptanceAt: pendingAcceptanceAt
+        )
+    }
+}

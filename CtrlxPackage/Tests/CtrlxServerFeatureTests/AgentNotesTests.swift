@@ -439,7 +439,7 @@ struct AgentNotesTests {
             ZStack {
                 ForEach(Array(texts.enumerated()), id: \.offset) { index, text in
                     let position = AgentNoteFanPosition(index: index, count: texts.count, width: 840)
-                    AgentNoteCard(note: .init(id: UUID(), text: text, createdAt: .now, updatedAt: .now), colorIndex: index, selected: index == 2)
+                    AgentNoteCard(note: .init(.init(id: UUID(), text: text, createdAt: .now, updatedAt: .now)), colorIndex: index, selected: index == 2, thumbnail: { _ in nil })
                         .rotationEffect(.degrees(position.angle), anchor: .bottom)
                         .offset(x: position.x, y: position.y)
                         .zIndex(index == 2 ? 100 : Double(index))

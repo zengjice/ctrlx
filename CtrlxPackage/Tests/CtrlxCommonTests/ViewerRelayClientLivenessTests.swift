@@ -77,6 +77,13 @@ struct ViewerRelayClientLivenessTests {
             Issue.record("Incremental reads must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeStatus)
+        #expect(!client.hostSupportsRoomNoteCatalog)
+        let catalogRequest = ManageRoomNotes(roomID: request.roomID, operation: .catalog(offset: 0, revision: nil))
+        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(catalogRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Lazy reads must not reach an old Host")
+        }
+        #expect(upgrades.inboundFrames == beforeStatus)
         try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true)))
         try #require(await waitUntil { client.hostSupportsRoomNoteStatus })
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
@@ -88,17 +95,23 @@ struct ViewerRelayClientLivenessTests {
             Issue.record("Capable Host should receive notes commands")
         }
         #expect(await waitUntil { upgrades.inboundFrames > before })
-        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteSync: true)))
-        try #require(await waitUntil { client.hostSupportsRoomNoteSync })
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteSync: true, supportsRoomNoteCatalog: true)))
+        try #require(await waitUntil { client.hostSupportsRoomNoteSync && client.hostSupportsRoomNoteCatalog })
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(syncRequest, paneId: "", timeout: 0.2) { }
         else {
             Issue.record("Capable Hosts should receive incremental reads")
         }
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(catalogRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Capable Hosts should receive lazy reads")
+        }
+        let cacheEpoch = client.roomNotesCache.epoch
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsRoomNotes)
         #expect(!client.hostSupportsRoomNoteStatus)
         #expect(!client.hostSupportsRoomNoteSync)
+        #expect(!client.hostSupportsRoomNoteCatalog && client.roomNotesCache.epoch != cacheEpoch)
     }
 
     @Test("Conditional chat reads never downgrade to legacy acknowledgements")
