@@ -204,6 +204,16 @@ class AntigravityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'not managed'):
                 self.sidecar.handle_uninstall(1,{})
 
+    def test_launch_uses_process_local_fullscreen_settings(self):
+        self.sidecar.handle_command_for_launch(1, {})
+        self.assertEqual(self.results[-1], dict(command='agy', args=['--settings', '{"altScreenMode":"always"}'], env={}))
+        self.sidecar.SETTINGS['command_path']='/custom/agy'
+        self.sidecar.handle_command_for_launch(1, {})
+        self.assertEqual(self.results[-1]['command'], '/custom/agy')
+        self.sidecar.SETTINGS['auto_run']=False
+        self.sidecar.handle_command_for_launch(1, {})
+        self.assertIsNone(self.results[-1])
+
     def test_stdio_initialize_translate_unknown_and_eof(self):
         requests = [dict(id=1,method='initialize',params={'settings':{}}),dict(id=2,method='translate_event',params={'context':{},'payload':{}}),dict(id=3,method='missing',params={})]
         body = b''
