@@ -51,6 +51,7 @@ public enum Symbols: String {
     case chevronUp = "chevron.up"
     case circle
     case circleLefthalfFilled = "circle.lefthalf.filled"
+    case clockCircle = "clock.circle"
     case docBadgeGearshapeFill = "doc.badge.gearshape.fill"
     case docOnClipboard = "doc.on.clipboard"
     case docOnDoc = "doc.on.doc"

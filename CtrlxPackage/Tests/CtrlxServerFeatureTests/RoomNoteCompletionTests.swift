@@ -73,7 +73,7 @@ struct RoomNoteCompletionTests {
         #expect(summary.hasPrefix("manageRoomNotes.setCompleted roomID="))
     }
 
-    @Test("Card/editor Done retains the note, updates the bucket and restores without opening accidentally", arguments: ["card", "editor", "failure"])
+    @Test("Card/editor status advances through pending acceptance and Done; old Hosts keep Done/Restore", arguments: ["card", "editor", "failure", "legacy"])
     func nativeControls(entry: String) async throws {
         try await withMainSerialExecutor {
             try await withDependencies {
@@ -85,9 +85,9 @@ struct RoomNoteCompletionTests {
                 let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
                 let id = try #require(try store.save("A note to finish", for: scope))
                 var operations: [ManageRoomNotes.Operation] = []
-                let access = RoomNotesAccess(revision: { store.revision }) { operation in
+                let access = RoomNotesAccess(revision: { store.revision }, supportsStatus: { entry != "legacy" }) { operation in
                     operations.append(operation)
-                    if entry == "failure", case .setCompleted = operation {
+                    if entry == "failure", case .setStatus = operation {
                         throw RoomNotesWire.Failure("Host disconnected")
                     }
                     return try store.apply(operation, for: scope)
@@ -122,12 +122,7 @@ struct RoomNoteCompletionTests {
                 } else {
                     try await press("agent-note-done-\(id)", in: window)
                 }
-                for _ in 0..<100 where !operations.contains(where: {
-                    if case .setCompleted = $0 {
-                        return true
-                    }
-                    return false
-                }) {
+                for _ in 0..<100 where !operations.contains(where: isStatusChange) {
                     try await Task.sleep(for: .milliseconds(20))
                 }
                 #expect(!operations.contains(where: {
@@ -140,6 +135,26 @@ struct RoomNoteCompletionTests {
                     #expect(store.notes(for: scope).count == 1 && !store.notes(for: scope)[0].isCompleted)
                     _ = try await waitFor("agent-note-open-\(id)", in: window)
                     return
+                }
+                if entry != "legacy" {
+                    for _ in 0..<100 where store.notes(for: scope).first?.status != .pendingAcceptance {
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    #expect(store.notes(for: scope).first?.status == .pendingAcceptance)
+                    let button = try await waitFor("agent-note-done-\(id)", in: window)
+                    #expect(button.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Pending Acceptance")
+                    let bucket = try await waitFor("agent-notes-done-list", in: window)
+                    #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "0 done notes")
+                    if entry == "card", let path = ProcessInfo.processInfo.environment["CTRLX_ROOM_NOTES_STATUS_PREVIEW"] {
+                        host.layoutSubtreeIfNeeded()
+                        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                        host.cacheDisplay(in: host.bounds, to: bitmap)
+                        try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+                    }
+                    try await press("agent-note-done-\(id)", in: window)
+                }
+                for _ in 0..<100 where store.notes(for: scope).first?.isCompleted != true {
+                    try await Task.sleep(for: .milliseconds(20))
                 }
                 let done = try #require(store.notes(for: scope).first)
                 #expect(store.notes(for: scope).count == 1 && done.isCompleted)
@@ -158,6 +173,81 @@ struct RoomNoteCompletionTests {
                 _ = try await waitFor("agent-note-open-\(id)", in: window)
                 #expect(AgentNotesStore().notes(for: scope) == store.notes(for: scope))
             }
+        }
+    }
+
+    @Test("Mouse movement reaches the middle card from either side of the raised fan")
+    func nativeHoverReachesMiddleCard() async throws {
+        try await withMainSerialExecutor {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+                for index in 0..<7 {
+                    try store.save("Note \(index)", for: scope)
+                }
+                let notes = store.notes(for: scope)
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 780, height: 520), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.acceptsMouseMovedEvents = true
+                let host = NSHostingView(rootView: RoomNotesView(access: store.access(for: scope), title: "Hover Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                _ = try await waitFor("agent-note-open-\(notes[0].id)", in: window)
+                @MainActor
+                func hover(_ point: NSPoint, selecting index: Int) async throws {
+                    let event = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+                    let card = try await waitFor("agent-note-open-\(notes[index].id)", in: window)
+                    func selected() -> Bool {
+                        card.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Active, Selected"
+                    }
+                    NSApp.sendEvent(event)
+                    try await Task.sleep(for: .milliseconds(20))
+                    for _ in 0..<50 where !selected() {
+                        NSApp.sendEvent(event)
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    #expect(selected(), "Hover should select card \(index) and keep its status button reachable")
+                }
+                for index in [6, 3, 0, 3, 2, 3, 4, 3] {
+                    let position = AgentNoteFanPosition(index: index, count: notes.count, width: 780)
+                    try await hover(.init(x: 390 + position.x, y: 180), selecting: index)
+                }
+                for index in [0, 6, 2, 4, 3] {
+                    let position = AgentNoteFanPosition(index: index, count: notes.count, width: 780)
+                    try await hover(.init(x: 390 + position.x, y: 180), selecting: index)
+                    let button = try await waitFor("agent-note-done-\(notes[index].id)", in: window)
+                    let selector = NSSelectorFromString("accessibilityFrame")
+                    let method = try #require(button.method(for: selector))
+                    let frame = unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(button, selector)
+                    #expect(!frame.isEmpty)
+                    let point = window.convertPoint(fromScreen: .init(x: frame.midX, y: frame.midY))
+                    #expect(host.bounds.contains(host.convert(point, from: nil)))
+                    try await hover(point, selecting: index)
+                }
+                try await press("agent-note-done-\(notes[3].id)", in: window)
+                for _ in 0..<50 where store.notes(for: scope).first(where: { $0.id == notes[3].id })?.status != .pendingAcceptance {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(store.notes(for: scope).first { $0.id == notes[3].id }?.status == .pendingAcceptance)
+                #expect(store.notes(for: scope).filter { $0.status != .active }.map(\.id) == [notes[3].id])
+                try await press("agent-note-open-\(notes[3].id)", in: window)
+                _ = try await waitFor("agent-note-editor", in: window)
+            }
+        }
+    }
+
+    private func isStatusChange(_ operation: ManageRoomNotes.Operation) -> Bool {
+        switch operation {
+        case .setStatus,
+             .setCompleted: true
+        default: false
         }
     }
 

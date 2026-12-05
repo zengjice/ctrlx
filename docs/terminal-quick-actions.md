@@ -245,14 +245,26 @@ cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
 start with the leading card's pink. Both surfaces adapt to light and dark mode.
 Use Left/Right to choose a card and Return to open it, or click it. Existing text
-starts selected for Command-C. The editor and card context menu offer Copy and
-**Done**. Done saves any editor changes and moves the note out of the active list;
-it never deletes text or images. Each card also has a gray completion button in
-its lower-right corner. The trash-style **Done Notes** button at the lower-right
+starts selected for Command-C. On Mac, hover selection follows the fan's stable
+card centers, so a raised neighboring card cannot block the center card.
+Status-button hit areas keep priority, so moving onto a card's corner control
+keeps that card selected even when the paper overlaps another card.
+Notes advance from **Active** to **Pending Acceptance** to **Done**. The gray
+lower-right button shows a hollow circle, clock, or filled checkmark for the
+current state. The first click keeps the note in the active list with a
+**Pending Acceptance** label; the second moves it to Done. The editor and card
+context menu offer the same next-state action alongside Copy.
+Changing status saves any editor changes first. Done moves the note out of the active list;
+it never deletes text or images. The trash-style **Done Notes** button at the lower-right
 of the list shows the completed count and opens the retained notes, even when no
 active notes remain. Open a completed note to read/edit it, or choose **Restore**
-to return it to the active list. Completion is stored on the Host and shared
-across Mac and iOS. Older Hosts require an update before completion is enabled.
+to return it to Active. Status is stored on the Host and shared across Mac and
+iOS, including image notes. Existing active/done notes keep their state. An
+archive containing pending-acceptance notes uses version 5 so older Hosts cannot
+rewrite and lose the new state. Older Hosts retain their supported Done/Restore
+buttons; pending acceptance requires an updated Host and is never sent without
+its advertised capability. Pending local notes are retained if an older Host
+cannot import them.
 Large collections use pages to keep every card reachable. Command-W closes the
 notes panel before closing the underlying tab.
 

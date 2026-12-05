@@ -4353,7 +4353,8 @@
                     sessionTabLayouts: await self?.sharedSessionTabLayouts,
                     roomNotesRevision: await self?.agentNotes.revision,
                     supportsRoomNoteImages: true,
-                    supportsRoomNoteCompletion: true
+                    supportsRoomNoteCompletion: true,
+                    supportsRoomNoteStatus: true
                 )
             }
 

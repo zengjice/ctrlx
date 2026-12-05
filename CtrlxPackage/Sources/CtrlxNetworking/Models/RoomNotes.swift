@@ -1,5 +1,19 @@
 import Foundation
 
+public enum RoomNoteStatus: String, Codable, CaseIterable, Sendable {
+    case active
+    case pendingAcceptance
+    case done
+
+    public var next: Self {
+        switch self {
+        case .active: .pendingAcceptance
+        case .pendingAcceptance: .done
+        case .done: .active
+        }
+    }
+}
+
 public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public var text: String
@@ -7,18 +21,24 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
     public var updatedAt: Date
     public var richContent: RoomNoteContent?
     public var completedAt: Date?
+    public var pendingAcceptanceAt: Date?
 
-    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil) {
+    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil, pendingAcceptanceAt: Date? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.richContent = richContent
         self.completedAt = completedAt
+        self.pendingAcceptanceAt = pendingAcceptanceAt
     }
 
     public var isCompleted: Bool {
         completedAt != nil
+    }
+
+    public var status: RoomNoteStatus {
+        isCompleted ? .done : pendingAcceptanceAt == nil ? .active : .pendingAcceptance
     }
 
     public var content: RoomNoteContent {
@@ -44,6 +64,7 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case saveContent(id: UUID, content: RoomNoteContent, expectedContent: RoomNoteContent?)
         case writeChunk(transferID: UUID, offset: Int, total: Int, data: Data)
         case setCompleted(id: UUID, completed: Bool)
+        case setStatus(id: UUID, status: RoomNoteStatus)
         case delete(id: UUID)
         case importLegacy([RoomNote])
     }
@@ -130,6 +151,7 @@ public extension CommandType {
             case .saveContent: "saveContent"
             case .writeChunk: "writeChunk"
             case .setCompleted: "setCompleted"
+            case .setStatus: "setStatus"
             case .delete: "delete"
             case .importLegacy: "importLegacy"
             case .importChunk: "importChunk"

@@ -59,9 +59,23 @@ struct ViewerRelayClientLivenessTests {
         }
         #expect(upgrades.inboundFrames == before)
         let revision = UUID()
-        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision)))
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true)))
         try #require(await waitUntil { client.hostSupportsRoomNotes })
         #expect(client.roomNotesAccess(roomID: request.roomID).revision() == revision)
+        #expect(!client.hostSupportsRoomNoteStatus)
+        let statusRequest = ManageRoomNotes(roomID: request.roomID, operation: .setStatus(id: UUID(), status: .pendingAcceptance))
+        let beforeStatus = upgrades.inboundFrames
+        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("New status writes must not reach an old Host")
+        }
+        #expect(upgrades.inboundFrames == beforeStatus)
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true)))
+        try #require(await waitUntil { client.hostSupportsRoomNoteStatus })
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Capable Hosts should receive status commands")
+        }
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(request, paneId: "", timeout: 0.2) { }
         else {
             Issue.record("Capable Host should receive notes commands")
@@ -70,6 +84,7 @@ struct ViewerRelayClientLivenessTests {
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsRoomNotes)
+        #expect(!client.hostSupportsRoomNoteStatus)
     }
 
     @Test("Conditional chat reads never downgrade to legacy acknowledgements")
