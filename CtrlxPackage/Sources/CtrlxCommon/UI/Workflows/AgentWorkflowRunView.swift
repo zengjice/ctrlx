@@ -39,6 +39,13 @@ struct AgentWorkflowRunView: View {
             AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh, definition: runDefinition)
                 .id("\(endpoint.id):\(hostID):\(runID)")
             if let state {
+                if let output = latestOutput {
+                    AgentWorkflowRunOutputView(
+                        endpoint: endpoint, hostID: hostID, runID: runID, invocation: output,
+                        nodeName: state.nodes.first(where: { $0.id == output.nodeID })?.name ?? "Node", refresh: taskRefresh
+                    )
+                    .id("\(endpoint.id):\(hostID):\(runID):\(output.id)")
+                }
                 Section {
                     LabeledContent("Status", value: state.summary.status.title)
                     LabeledContent("Round", value: "\(state.summary.round) / \(state.summary.roundLimit)")
@@ -239,6 +246,12 @@ struct AgentWorkflowRunView: View {
         Binding(get: { loadedDefinition?.runID == runID ? loadedDefinition?.value : nil }, set: { value in
             loadedDefinition = value.map { (runID, $0) }
         })
+    }
+
+    private var latestOutput: AgentWorkflowInvocationSummary? {
+        history.filter { $0.status == .succeeded }.max {
+            ($0.completedAt ?? $0.createdAt) < ($1.completedAt ?? $1.createdAt)
+        }
     }
 
     private func refresh() async {

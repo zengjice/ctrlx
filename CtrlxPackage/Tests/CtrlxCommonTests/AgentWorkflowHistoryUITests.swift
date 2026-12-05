@@ -108,6 +108,9 @@
                 switch request.operation {
                 case .run: response.run = .init(servedRun, currentInstances: [])
                 case .runDefinition: response.definition = definition
+                case let .text(_, _, part, _):
+                    #expect(part == .result)
+                    response.text = .init(text: "Succeeded", nextOffset: nil, totalBytes: 9)
                 case .invocations:
                     var history = oldHistory
                     if holdHistory {
@@ -161,6 +164,99 @@
             }
             #expect(element(newIdentifier, in: window) != nil)
             #expect(element(oldIdentifier, in: window) == nil)
+        }
+
+        @Test(arguments: ["completed", "paused", "text-error", "attachment-error", "empty"])
+        func runShowsTheLatestArchivedOutputWithPagingAndRetry(mode: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let clock = TestClock(), hostID = UUID()
+            let review = AgentWorkflowNode(name: "Review", content: .init(text: "Review task"))
+            let merge = AgentWorkflowNode(name: "Merge", content: .init(text: "Merge task"))
+            let definition = AgentWorkflowDefinition(name: "Latest output fixture", hostID: hostID, nodes: [merge, review], edges: [.init(source: review.id, target: merge.id)], entryNodeID: review.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let attachment = AgentWorkflowAttachment(name: "result.md", mediaType: "text/markdown", byteCount: 120, sha256: String(repeating: "a", count: 64))
+            let hasAttachment = mode == "attachment-error" || mode == "empty"
+            let first = mode == "empty" ? "" : String(repeating: "完整答复🙂\n", count: 40)
+            let last = mode == "empty" ? "" : "Final node output, not the loop approval reason."
+            let output = first + last
+            func invocation(_ node: AgentWorkflowNode, result: String, completed: Double) -> AgentWorkflowInvocation {
+                let id = UUID()
+                let delivery = AgentWorkflowDelivery(runID: run.id, round: 1, invocationID: id, toAgentID: nil, sources: [], input: .init(text: node.input.text))
+                var value = AgentWorkflowInvocation(id: id, nodeID: node.id, round: 1, delivery: delivery, createdAt: Date(timeIntervalSince1970: completed - 100))
+                value.status = .succeeded
+                value.result = .init(invocationID: id, nativeTurnID: nil, text: result, attachmentIDs: node.id == merge.id && hasAttachment ? [attachment.id] : [], completedAt: Date(timeIntervalSince1970: completed))
+                return value
+            }
+            let old = invocation(review, result: "Earlier review output", completed: 1_000)
+            let latest = invocation(merge, result: output, completed: 2_000)
+            // Results can complete in a different order from the recorded submissions.
+            run.invocations = [latest, old]
+            run.status = mode == "paused" ? .paused : .completed
+            run.loopExitRequest = .init(invocationID: old.id, reason: "Review approved", requestedAt: Date())
+            var textReads = 0, attachmentReads = 0, historyReads = 0
+            let endpoint = AgentWorkflowEndpoint(id: "latest-output", name: "Private Host", connected: { true }, supported: { true }) { request in
+                #expect(request.expectedHostID == hostID)
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .run: response.run = .init(run, currentInstances: [])
+                case .runDefinition: response.definition = definition
+                case .invocations:
+                    historyReads += 1
+                    response.invocations = .init(items: run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
+                case let .text(id, call, part, offset):
+                    #expect(id == run.id && call == latest.id && part == .result)
+                    textReads += 1
+                    if mode == "text-error", textReads == 1 {
+                        throw AgentWorkflowError("Output temporarily unavailable")
+                    }
+                    #expect(offset == 0 || offset == first.utf8.count)
+                    response.text = .init(text: offset == 0 ? first : last, nextOffset: offset == 0 && !last.isEmpty ? first.utf8.count : nil, totalBytes: output.utf8.count)
+                case let .attachments(ids):
+                    #expect(ids == [attachment.id])
+                    attachmentReads += 1
+                    if mode == "attachment-error", attachmentReads == 1 {
+                        throw AgentWorkflowError("Output attachment temporarily unavailable")
+                    }
+                    response.attachments = [attachment]
+                default: Issue.record("Showing output must only read archived results")
+                }
+                return response
+            }
+            let hosting = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: run.id, openAgent: { _ in })
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 1_300), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            if mode.hasSuffix("error") {
+                try await waitUntil("Output retry") { element("workflow-run-retry-output", in: window) != nil }
+                if mode == "attachment-error" {
+                    #expect(element(output, in: window, attributeName: "accessibilityValue") != nil)
+                }
+                _ = try press(#require(element("workflow-run-retry-output", in: window)))
+            }
+            try await waitUntil("Latest output displayed") {
+                element(mode == "empty" ? "This step returned no text." : output, in: window, attributeName: "accessibilityValue") != nil
+            }
+            #expect(element("Merge · Round 1", in: window, attributeName: "accessibilityValue") != nil)
+            #expect(element("Earlier review output", in: window, attributeName: "accessibilityValue") == nil)
+            if hasAttachment {
+                try await waitUntil("Output attachment displayed") { element(attachment.name, in: window, attributeName: "accessibilityValue") != nil }
+            }
+            let reads = textReads, previousHistory = historyReads
+            _ = try press(#require(element("workflow-run-refresh", in: window)))
+            try await waitUntil("History refreshed") { historyReads > previousHistory }
+            #expect(textReads == reads)
+            #expect(element("workflow-run-retry-output", in: window) == nil)
+            if mode == "completed", let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
+                hosting.layoutSubtreeIfNeeded()
+                let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("run-latest-output.png"))
+            }
         }
 
         @Test(arguments: ["paused", "completed", "history-pending", "retry", "new-event", "unsupported", "approval"])
