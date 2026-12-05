@@ -1170,11 +1170,12 @@
             try await wait("Reopening must load the Agent form") { element("workflow-new-agent-close", in: window) != nil }
             try await click("Start Codex", in: window, attributeName: "accessibilityLabel")
             try await wait("The Start button must reach the launch operation") { launched }
-            let close = try #require(element("workflow-new-agent-close", in: window))
             let selector = NSSelectorFromString("isAccessibilityEnabled")
-            let method = try #require(close.method(for: selector))
-            let enabled = unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)
-            #expect(!enabled(close, selector))
+            try await wait("Close must be disabled during launch") {
+                guard let close = element("workflow-new-agent-close", in: window), let method = close.method(for: selector) else { return false }
+                let enabled = unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)
+                return !enabled(close, selector)
+            }
             finish = true
             if success {
                 try await wait("Successful creation must dismiss the outer sheet") { window.sheets.isEmpty }
