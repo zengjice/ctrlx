@@ -6,6 +6,80 @@ import Testing
 
 @MainActor
 struct SharedTerminalLayoutSyncTests {
+    @Test("A committed reply preserves a later reversal before its full snapshot", arguments: [false, true], [false, true])
+    func reversalAfterCommit(resizes: Bool, editBeforeReply: Bool) throws {
+        let store = RoomStore()
+        let tabs = RoomFileTabsState()
+        let ids = ["@1", "@2", "@3"]
+        let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let scope = WorkspaceIdentityScope(hostID: UUID(), serverID: identity.serverID)
+        let binding = ViewerWorkspaceInputBinding.session(pairID: "host", hostID: scope.hostID, identity: identity)
+        func snapshot(_ layout: SharedTerminalLayout) -> SessionStateMessage {
+            .init(
+                pairId: "host", paneStates: ["%1": .init(paneId: "%1", sessionName: "work", tmuxWindowId: "@1", workspaceIdentity: identity)],
+                sharedTerminalLayouts: ["work": layout], workspaceIdentity: scope
+            )
+        }
+        func shared() throws -> SharedTerminalLayout {
+            try #require(store.sharedTerminalLayout(for: "host", sessionName: "work"))
+        }
+        func request() throws -> SetSharedTerminalLayout {
+            try #require(tabs.remoteTerminalLayoutRequest(
+                sessionName: "work", sessionWindowIDs: ids, visibleWindowIDs: ids, selectedLeftWindowID: "@1", shared: shared()
+            ))
+        }
+        func edit(reverts: Bool) {
+            if resizes {
+                tabs.splitRatio = reverts ? 0.5 : 0.6
+                tabs.recordRemoteSplitRatio(tabs.splitRatio)
+            } else {
+                tabs.selectRemoteRightTerminal(reverts ? "@2" : "@3")
+            }
+        }
+        func acknowledge(_ layout: SharedTerminalLayout) throws {
+            store.acceptSharedTerminalLayout(layout, sessionName: "work", binding: binding)
+            // Keep the original submission while projecting its committed revision,
+            // so an edit made during the request remains protected.
+            try tabs.applySharedTerminalLayout(shared(), liveWindowIds: Set(ids))
+            tabs.remoteTerminalLayoutInFlight = nil
+        }
+        let original = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", revision: 1, sessionWindowIds: ids)
+        store.handleStateUpdate(snapshot(original))
+        tabs.applySharedTerminalLayout(original, liveWindowIds: Set(ids))
+        edit(reverts: false)
+        let first = try request()
+        tabs.remoteTerminalLayoutInFlight = .init(baseline: original, request: first)
+        let committed = SharedTerminalLayout(
+            leftWindowId: first.leftWindowId, rightWindowIds: first.rightWindowIds, selectedRightWindowId: first.selectedRightWindowId,
+            splitRatio: first.splitRatio, revision: 2, sessionWindowIds: ids
+        )
+        if editBeforeReply {
+            edit(reverts: true)
+        }
+        try acknowledge(committed)
+        if !editBeforeReply {
+            edit(reverts: true)
+        }
+        let reversal = try request()
+        #expect(reversal.splitRatio == 0.5 && reversal.selectedRightWindowId == "@2")
+        #expect(reversal != first)
+        #expect(try shared() == committed)
+
+        // An older full snapshot cannot restore the pre-commit comparison base.
+        store.handleStateUpdate(snapshot(original))
+        #expect(try shared() == committed)
+        #expect(try request() == reversal)
+        tabs.remoteTerminalLayoutInFlight = .init(baseline: committed, request: reversal)
+        let reverted = SharedTerminalLayout(leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@2", revision: 3, sessionWindowIds: ids)
+        try acknowledge(reverted)
+        store.handleStateUpdate(snapshot(committed))
+        try tabs.applySharedTerminalLayout(shared(), liveWindowIds: Set(ids))
+        #expect(try shared() == reverted)
+        #expect(tabs.splitRatio == 0.5 && tabs.selectedRight == .window("@2"))
+        tabs.clearMatchingRemoteTerminalEdits(reverted)
+        #expect(tabs.pendingRemoteSplitRatio == nil && tabs.explicitRemoteRightTerminalID == nil)
+    }
+
     @Test("A successful layout update has no error")
     func success() {
         #expect(MainView.sharedTerminalLayoutSyncError(.success(.success(for: UUID()))) == nil)
@@ -17,8 +91,10 @@ struct SharedTerminalLayoutSyncTests {
         #expect(MainView.sharedTerminalLayoutSyncError(.failure(CancellationError())) == nil)
     }
 
-    @Test("Current requests still report disconnects, timeouts and Host rejection",
-          arguments: [ViewerRelayClientError.notConnected, .timeout, .commandFailed("Left window no longer exists")])
+    @Test(
+        "Current requests still report disconnects, timeouts and Host rejection",
+        arguments: [ViewerRelayClientError.notConnected, .timeout, .commandFailed("Left window no longer exists")]
+    )
     func genuineFailure(error: ViewerRelayClientError) {
         #expect(MainView.sharedTerminalLayoutSyncError(.failure(error)) == "Failed to update shared layout: \(error.localizedDescription)")
     }
@@ -82,7 +158,7 @@ struct SharedTerminalLayoutSyncTests {
     }
 
     @MainActor
-    private final class PendingReply {
+    final private class PendingReply {
         private var continuation: CheckedContinuation<Result<CommandResponseMessage, Error>, Never>?
 
         func receive() async -> Result<CommandResponseMessage, Error> {
@@ -90,7 +166,9 @@ struct SharedTerminalLayoutSyncTests {
         }
 
         func waitUntilPending() async throws {
-            for _ in 0..<1_000 where continuation == nil { await Task.yield() }
+            for _ in 0..<1_000 where continuation == nil {
+                await Task.yield()
+            }
             try #require(continuation != nil)
         }
 

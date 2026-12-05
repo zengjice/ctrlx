@@ -387,10 +387,15 @@ final public class ConnectedViewerManager {
     }
 
     public func pushSessionStateToAll() async {
+        await enqueueSessionStateBroadcast().value
+    }
+
+    /// Mutations can acknowledge their commit without waiting for a full snapshot.
+    @discardableResult
+    func enqueueSessionStateBroadcast() -> Task<Void, Never> {
         stateBroadcastRequested = true
         if let stateBroadcast {
-            await stateBroadcast.value
-            return
+            return stateBroadcast
         }
         let broadcast = Task {
             repeat {
@@ -405,7 +410,7 @@ final public class ConnectedViewerManager {
             stateBroadcast = nil
         }
         stateBroadcast = broadcast
-        await broadcast.value
+        return broadcast
     }
 
     /// Send a silent badge-update push to all connected viewers. Used after

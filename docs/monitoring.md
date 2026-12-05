@@ -176,11 +176,19 @@ Only fixed categories, counts, bytes and durations are logged, never payloads or
 device/session identifiers.
 
 Host Debug Mode also enables `host-performance` scheduling aggregates and
-`terminal-request` stage logs. The latter correlate a command UUID with `queue`,
-`execution`, `replyForwarded`, and (Fit only) `uiProjection` elapsed milliseconds.
-They contain no terminal text. `replyForwarded` includes the configured forwarding
+`terminal-request` stage logs. The latter correlate a command UUID and a fixed
+`kind` (`terminal` or `sharedLayout`) with `queue`, `execution`, `replyForwarded`,
+and (Fit only) `uiProjectionQueue` and `uiProjection` elapsed milliseconds.
+For shared layouts, `queue` includes waiting for MainActor delivery; `execution`
+covers validation and persistence. Requests opting into a committed-layout reply
+exclude the asynchronous full-state broadcast; legacy requests also wait for it.
+They contain no terminal text, session names or layout payloads.
+`replyForwarded` includes the configured forwarding
 completion policy; it is not proof that the Viewer has drawn the result.
-`uiProjection` measures the delayed Host refresh after the Fit reply. Compare
+`uiProjectionQueue` ends when the separate Fit worker enters MainActor;
+`uiProjection` includes that wait and the subsequent Host refresh after the Fit reply.
+Coalesced-away pending refreshes and cancelled refreshes have no completion sample.
+Compare
 `outputRuntimeWait`/`responseRuntimeWait` against `localDisplayMainActorWait` and
 `localDisplayCallback` to distinguish terminal runtime pressure from Host drawing.
 See [Host scheduling diagnostics](streaming-architecture.md#host-scheduling-diagnostics).

@@ -252,6 +252,19 @@ final public class RoomStore {
         sharedTerminalLayoutsByHost[hostId]?[sessionName]
     }
 
+    /// Adopt a commit before its full snapshot without crossing a replaced session or Host.
+    public func acceptSharedTerminalLayout(_ layout: SharedTerminalLayout, sessionName: String, binding: ViewerWorkspaceInputBinding) {
+        guard
+            case let .session(pair, host, identity) = binding,
+            let catalog = workspaceCatalogsByHost[pair], catalog.scope.hostID == host,
+            let reference = catalog.reference(sessionName: sessionName), let route = catalog.resolve(reference),
+            identity.isSameSession(as: route.identity),
+            let current = sharedTerminalLayoutsByHost[pair]?[sessionName],
+            layout.revision >= current.revision, layout != current
+        else { return }
+        sharedTerminalLayoutsByHost[pair]?[sessionName] = layout
+    }
+
     public func supportsSharedTerminalLayouts(for hostId: String) -> Bool {
         hostsSupportingSharedTerminalLayouts.contains(hostId)
     }

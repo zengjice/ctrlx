@@ -15,6 +15,11 @@ enum HostTerminalRequestMetrics {
         guard enabled.withLock({ $0 }) else { return }
         let duration = start.duration(to: .now).components
         let milliseconds = duration.seconds * 1_000 + duration.attoseconds / 1_000_000_000_000_000
-        logger.notice("Terminal request id=\(command.id.uuidString, privacy: .public) stage=\(stage, privacy: .public) durationMs=\(milliseconds)")
+        let kind = if case .setSharedTerminalLayout = command.command {
+            "sharedLayout"
+        } else {
+            "terminal"
+        }
+        logger.notice("Terminal request id=\(command.id.uuidString, privacy: .public) kind=\(kind, privacy: .public) stage=\(stage, privacy: .public) durationMs=\(milliseconds)")
     }
 }

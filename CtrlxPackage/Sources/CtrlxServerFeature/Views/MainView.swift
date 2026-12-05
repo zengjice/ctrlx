@@ -8300,10 +8300,17 @@ public struct MainView: View {
             remoteRoomTabsStates[key] === tabs, tabs.remoteTerminalLayoutInFlight == nil,
             let baseline = coordinator.remoteRoomStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName) {
             tabs.remoteTerminalLayoutInFlight = .init(baseline: baseline, request: request)
-            let result = await manager.sendCommand(request, paneId: "", hostId: remote.hostId, inputBinding: inputBinding)
+            var submission = request
+            if case .session = inputBinding {
+                submission.includeCommittedLayout = true
+            }
+            let result = await manager.sendCommand(submission, paneId: "", hostId: remote.hostId, inputBinding: inputBinding)
             guard remoteRoomTabsStates[key] === tabs else {
                 tabs.remoteTerminalLayoutInFlight = nil
                 return
+            }
+            if case let .success(response) = result, response.success, let layout = response.sharedTerminalLayout {
+                coordinator.remoteRoomStore?.acceptSharedTerminalLayout(layout, sessionName: remote.sessionName, binding: inputBinding)
             }
             let current = coordinator.remoteRoomStore?.sharedTerminalLayout(for: remote.hostId, sessionName: remote.sessionName)
             if let current, current != tabs.appliedSharedTerminalLayout {

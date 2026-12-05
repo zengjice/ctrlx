@@ -602,6 +602,8 @@ public struct SetSharedTerminalLayout: CommandSpec, Equatable {
     public let splitRatio: Double
     /// Explicit removals also apply to terminals hidden from this Viewer's tab strip.
     public let removedRightWindowIds: [String]?
+    /// Opts into acknowledgement before the full snapshot, with the committed layout in the reply.
+    public var includeCommittedLayout: Bool?
 
     public init(
         sessionName: String,
@@ -609,7 +611,8 @@ public struct SetSharedTerminalLayout: CommandSpec, Equatable {
         rightWindowIds: [String] = [],
         selectedRightWindowId: String? = nil,
         splitRatio: Double = 0.5,
-        removedRightWindowIds: [String]? = nil
+        removedRightWindowIds: [String]? = nil,
+        includeCommittedLayout: Bool? = nil
     ) {
         self.sessionName = sessionName
         self.leftWindowId = leftWindowId
@@ -617,6 +620,7 @@ public struct SetSharedTerminalLayout: CommandSpec, Equatable {
         self.selectedRightWindowId = selectedRightWindowId
         self.splitRatio = splitRatio
         self.removedRightWindowIds = removedRightWindowIds
+        self.includeCommittedLayout = includeCommittedLayout
     }
 
     public var commandType: CommandType {
@@ -1574,6 +1578,8 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let paneId: String?
     /// Incarnation captured by session creation, before any delayed response.
     public let createdPaneScope: WorkspaceIdentityScope?
+    /// Host-assigned layout and revision, captured by a shared-layout commit.
+    public let sharedTerminalLayout: SharedTerminalLayout?
     /// Running processes returned by `checkRunningProcesses` command
     public let runningProcesses: [RunningProcessInfo]?
     public let directoryListing: RoomDirectoryListing?
@@ -1609,6 +1615,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         error: String? = nil,
         paneId: String? = nil,
         createdPaneScope: WorkspaceIdentityScope? = nil,
+        sharedTerminalLayout: SharedTerminalLayout? = nil,
         runningProcesses: [RunningProcessInfo]? = nil,
         directoryListing: RoomDirectoryListing? = nil,
         createdDirectory: String? = nil,
@@ -1641,6 +1648,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.error = error
         self.paneId = paneId
         self.createdPaneScope = createdPaneScope
+        self.sharedTerminalLayout = sharedTerminalLayout
         self.runningProcesses = runningProcesses
         self.directoryListing = directoryListing
         self.createdDirectory = createdDirectory

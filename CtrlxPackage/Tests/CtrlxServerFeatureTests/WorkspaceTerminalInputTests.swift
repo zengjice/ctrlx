@@ -1,5 +1,6 @@
 import ConcurrencyExtras
 import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -668,6 +669,103 @@ struct WorkspaceTerminalInputTests {
         }
     }
 
+    @Test("Shared layout commit replies opt into bypassing a held full-state broadcast", arguments: [false, true])
+    func sharedLayoutDoesNotWaitForBroadcast(includeCommittedLayout: Bool) async throws {
+        try await withTmux { tmux, control, run in
+            let identity = try await setup(run, paneID: UUID())
+            _ = try await run(["new-window", "-t", "input:", "/bin/cat"])
+            let panes = await tmux.refreshPanes()
+            let store = LayoutStore.inMemory()
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[LoginItemService.self] = .previewValue
+                $0[LayoutStore.self] = store
+                $0[SecretsService.self] = .inMemory()
+            } operation: {
+                let settings = AppSettings()
+                let manager = MirrorWindowManager(
+                    settings: settings, tmuxService: tmux,
+                    paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: control),
+                    editorSessionManager: EditorSessionManager()
+                )
+                manager.updatePaneStates(from: panes)
+                manager.initializeSharedTerminalLayoutsIfNeeded()
+                @MainActor
+                func wait(_ condition: () -> Bool) async throws {
+                    let deadline = ContinuousClock.now + .seconds(3)
+                    while !condition(), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    try #require(condition())
+                }
+                try await wait { manager.sharedTerminalLayouts["input"] != nil }
+                let keyPair = StoredKeyPair.generateNew()
+                let connections = ConnectedViewerManager(settings: settings, e2eeService: E2EEService(keyPair: keyPair), keyPair: keyPair)
+                let snapshots = HeldLayoutSnapshot()
+                connections.onSessionStateRequest = { await snapshots.make(from: manager) }
+                let broadcast = connections.enqueueSessionStateBroadcast()
+                defer { snapshots.release() }
+                try await wait { snapshots.captured.count == 1 }
+
+                var responses: [CommandResponseMessage] = []
+                let update = Task {
+                    for ratio in [0.6, 0.7] {
+                        let spec = SetSharedTerminalLayout(
+                            sessionName: "input", leftWindowId: "@0", rightWindowIds: ["@1"], selectedRightWindowId: "@1", splitRatio: ratio,
+                            includeCommittedLayout: includeCommittedLayout ? true : nil
+                        )
+                        responses.append(await AppCoordinator.handleSharedTerminalLayout(
+                            command: .init(paneId: "", command: spec.commandType, expectedWorkspacePane: identity), spec: spec,
+                            tmuxService: tmux, windowManager: manager, connectionManager: connections
+                        ))
+                    }
+                }
+                defer { update.cancel() }
+                if !includeCommittedLayout {
+                    try await wait { manager.sharedTerminalLayouts["input"]?.splitRatio == 0.6 }
+                    #expect(responses.isEmpty)
+                    snapshots.release()
+                    await update.value
+                    #expect(responses.count == 2 && responses.allSatisfy { $0.success && $0.sharedTerminalLayout == nil })
+                    #expect(snapshots.captured.last?["input"]?.splitRatio == 0.7)
+                    return
+                }
+                try await wait { responses.count == 2 }
+                #expect(responses.allSatisfy { $0.success })
+                #expect(responses.compactMap { $0.sharedTerminalLayout?.splitRatio } == [0.6, 0.7])
+                let firstCommit = try #require(responses.first?.sharedTerminalLayout)
+                let lastCommit = try #require(responses.last?.sharedTerminalLayout)
+                #expect(lastCommit.revision > firstCommit.revision)
+                #expect(lastCommit.sessionWindowIds == ["@0", "@1"])
+                #expect(snapshots.captured.count == 1)
+                let current = try #require(manager.sharedTerminalLayouts["input"])
+                #expect(current.rightWindowIds == ["@1"] && current.splitRatio == 0.7)
+                let key = try SavedFolderRecord.Key(host: SavedFolderRecord.localHost, folder: #require(LayoutFolderKey.canonicalize(#require(panes.first?.currentPath))))
+                let saved = try #require(await store.record(key)?.layout)
+                #expect(saved.rightSide.contains(.window(index: 1)) && saved.splitRatio == 0.7)
+
+                // Callers that explicitly await a push still wait for the
+                // broadcast; queued mutations must publish the latest state.
+                var pushStarted = false
+                var pushFinished = false
+                let push = Task {
+                    pushStarted = true
+                    await connections.pushSessionStateToAll()
+                    pushFinished = true
+                }
+                try await wait { pushStarted }
+                #expect(!pushFinished)
+                snapshots.release()
+                await broadcast.value
+                await push.value
+                await update.value
+                #expect(pushFinished)
+                #expect(snapshots.captured.count == 2)
+                #expect(snapshots.captured.last?["input"] == current)
+            }
+        }
+    }
+
     @Test("Session rename checks again after listing names when tmux restarts")
     func sessionRenameReadRace() async throws {
         try await withTmux { tmux, _, run in
@@ -1030,5 +1128,26 @@ struct WorkspaceTerminalInputTests {
             await service.stopAllStreams()
             await panes.disconnectAll()
         }
+    }
+}
+
+@MainActor
+final private class HeldLayoutSnapshot {
+    var captured: [[String: SharedTerminalLayout]] = []
+    private var waiting: CheckedContinuation<Void, Never>?
+
+    func make(from manager: MirrorWindowManager) async -> SessionStateMessage {
+        let layouts = manager.sharedTerminalLayouts
+        captured.append(layouts)
+        if captured.count == 1 {
+            await withCheckedContinuation { waiting = $0 }
+        }
+        return .init(pairId: "", paneStates: [:], sharedTerminalLayouts: layouts)
+    }
+
+    func release() {
+        let pending = waiting
+        waiting = nil
+        pending?.resume()
     }
 }

@@ -74,7 +74,7 @@
             ])
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@1", rightWindowIds: ["@2", "@3"], selectedRightWindowId: "@3", splitRatio: 0.56
-            )))
+            )) != nil)
 
             let saved = try #require(await store.record(key)?.layout)
             #expect(saved.browserTabs == [browser])
@@ -111,7 +111,7 @@
             let request = try #require(tabs.remoteTerminalLayoutRequest(
                 sessionName: "coding", sessionWindowIDs: visible, visibleWindowIDs: visible, selectedLeftWindowID: "@1", shared: layout
             ))
-            #expect(await manager.setViewerTerminalLayout(request))
+            #expect(await manager.setViewerTerminalLayout(request) != nil)
             #expect(manager.sharedTerminalLayouts["coding"]?.leftWindowId == "@2")
             #expect(Set(await store.record(key)?.layout.rightSide ?? []) == [.window(index: 0), .window(index: 2)])
         }
@@ -134,7 +134,7 @@
                 sessionName: "coding", leftWindowId: movesTerminal ? "@1" : "@0",
                 rightWindowIds: movesTerminal ? ["@2"] : ["@1", "@2"],
                 selectedRightWindowId: movesTerminal ? "@2" : "@1"
-            )))
+            )) != nil)
             let saved = try #require(await store.record(key)?.layout)
             #expect(Set(saved.rightSide) == Set(movesTerminal ? [positions[0], positions[2]] : positions))
             #expect(saved.selectedLeft == .file(id: editor.id))
@@ -157,7 +157,7 @@
                 #expect(tabs.rightSideWindowIds == ["@0", "@2"])
                 #expect(await manager.setViewerTerminalLayout(.init(
                     sessionName: "coding", leftWindowId: "@1", rightWindowIds: ["@2"], selectedRightWindowId: "@2", splitRatio: 0.58
-                )))
+                )) != nil)
                 let resized = try #require(await store.record(key)?.layout)
                 #expect(Set(resized.rightSide) == [positions[0], positions[2]])
                 #expect(resized.localRightTerminalIndex == 0 && resized.splitRatio == 0.58)
@@ -181,7 +181,7 @@
             let right = localOnly ? [] : ["@2"]
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@1", rightWindowIds: right, selectedRightWindowId: right.first, splitRatio: 0.56
-            )))
+            )) != nil)
             let saved = try #require(await store.record(key)?.layout)
             #expect(saved.rightSide == [savedRight])
             #expect(saved.localRightTerminalIndex == original.localRightTerminalIndex)
@@ -226,7 +226,7 @@
             manager.updatePaneStates(from: panes(session: UUID(), folder: "", serverID: "server"))
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@0", rightWindowIds: ["@1"], selectedRightWindowId: "@1", splitRatio: 0.56
-            )))
+            )) != nil)
             manager.defersWorkspaceLayoutInitialization = true
             manager.updatePaneStates(from: panes(
                 session: restartsServer ? nil : UUID(), folder: saved.folder, serverID: restartsServer ? "new-server" : "server"
@@ -297,14 +297,14 @@
             #expect(manager.sharedTerminalLayouts["coding"]?.rightWindowIds == ["@2", "@3"])
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@1", rightWindowIds: ["@2"], selectedRightWindowId: "@2", splitRatio: 0.64
-            )))
+            )) != nil)
             let saved = try #require(await store.record(key)?.layout)
             #expect(Set(saved.rightSide) == [.window(index: 1), .window(index: 2)])
             #expect(saved.splitRatio == 0.64)
             #expect(await store.record(.init(host: key.host, folder: "/visible")) == nil)
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@1", splitRatio: 0.64, removedRightWindowIds: ["@2", "@3"]
-            )))
+            )) != nil)
             #expect(manager.sharedTerminalLayouts["coding"]?.rightWindowIds.isEmpty == true)
             #expect(await store.record(key)?.layout.rightSide.isEmpty == true)
         }
@@ -320,11 +320,11 @@
             selectFolder("/a")
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@0", rightWindowIds: ["@1", "@2"], selectedRightWindowId: "@1", splitRatio: 0.56
-            )))
+            )) != nil)
             selectFolder("/b")
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@0", rightWindowIds: ["@1", "@2"], selectedRightWindowId: "@2", splitRatio: 0.63
-            )))
+            )) != nil)
             let edit = try #require(manager.viewerTerminalLayout(after: nil, sessionName: "coding", folder: "/a"))
             let applied = edit.applying(to: .init(splitRatio: 0.70))
             #expect(applied.splitRatio == 0.56)
@@ -345,7 +345,7 @@
             manager.initializeSharedTerminalLayoutsIfNeeded()
             #expect(await manager.setViewerTerminalLayout(.init(
                 sessionName: "coding", leftWindowId: "@0", rightWindowIds: ["@1", "@2"], selectedRightWindowId: "@2", splitRatio: 0.56
-            )))
+            )) != nil)
             #expect(await store.record(key) == old)
             manager.updatePaneStates(from: panes(key.folder))
             for _ in 0..<1_000 {

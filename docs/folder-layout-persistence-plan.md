@@ -42,6 +42,18 @@ with scene reconciliation so it can restore a returning left terminal. Legacy
 Files reuse repairs the source scene through the same callback as drag transfers.
 Ordinary terminal selection and returning a terminal to its existing side
 preserve the shared right-side order.
+An identity-bound Viewer requests the committed shared layout in its reply. The
+Host captures that layout and revision before persistence yields, then replies
+after workspace/window validation and canonical layout persistence. The Viewer
+adopts it before clearing the in-flight submission, so a later reversal is compared
+with the committed state rather than an older full snapshot. Existing Host revision
+checks reject delayed snapshots; replies cannot cross Host/session identities.
+Full session-state publication is coalesced asynchronously; a slow snapshot build
+must not delay this acknowledgement. Requests without the opt-in keep the previous
+broadcast-waiting behavior, and older Hosts may omit the committed-layout field.
+Fit's later UI refresh has its own bounded worker and does not block the ordered
+shared-layout request inbox. MainActor execution and persistence themselves can
+still delay a layout edit; acknowledgement is not a rendering guarantee.
 
 Historical status (2026-06-19): **Implemented + E2E-proven** on branch
 `feat/folder-layout-persistence`; flush-on-quit and file-tree expansion still

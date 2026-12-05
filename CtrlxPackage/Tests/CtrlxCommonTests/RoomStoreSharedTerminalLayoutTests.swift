@@ -6,6 +6,33 @@ import Testing
 @MainActor
 @Suite("RoomStore shared terminal layouts")
 struct RoomStoreSharedTerminalLayoutTests {
+    @Test("A layout commit reply cannot cross Host, tmux or session replacement", arguments: ["same", "pair", "host", "server", "session", "missing", "legacy", "stale"])
+    func commitReplyIdentity(change: String) {
+        let store = RoomStore()
+        let host = UUID()
+        let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        var current = identity
+        if change == "session" {
+            current.sessionID = UUID()
+        }
+        if change == "server" {
+            current.serverID = "2:2"
+        }
+        let original = SharedTerminalLayout(leftWindowId: "@1", splitRatio: 0.5, revision: 3)
+        store.handleStateUpdate(.init(
+            pairId: "host", paneStates: ["%1": .init(paneId: "%1", sessionName: "work", tmuxWindowId: "@1", workspaceIdentity: current)],
+            sharedTerminalLayouts: change == "missing" ? [:] : ["work": original],
+            workspaceIdentity: .init(hostID: change == "host" ? UUID() : host, serverID: current.serverID)
+        ))
+        let reply = SharedTerminalLayout(leftWindowId: "@1", splitRatio: 0.6, revision: change == "stale" ? 2 : 4)
+        let binding: ViewerWorkspaceInputBinding = change == "legacy" ? .legacy(pairID: "host") : .session(
+            pairID: change == "pair" ? "other" : "host", hostID: host, identity: identity
+        )
+        store.acceptSharedTerminalLayout(reply, sessionName: "work", binding: binding)
+        #expect(store.sharedTerminalLayout(for: "host", sessionName: "work") == (change == "same" ? reply : change == "missing" ? nil : original))
+        #expect(store.sharedTerminalLayout(for: "other", sessionName: "work") == nil)
+    }
+
     @Test
     func tabGroupsRejectAnOlderSnapshotAndStayScopedToTheHost() {
         let store = RoomStore()
