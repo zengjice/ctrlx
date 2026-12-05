@@ -50,6 +50,8 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public let target: AgentWorkflowNotificationTarget
     public let kind: Kind
     public let name: String
+    /// Participant names captured with the event; absent in older saved alerts.
+    public let subtitle: String?
     public let round: Int
     public let issue: String?
     public let createdAt: Date
@@ -91,6 +93,10 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         self.target = .init(hostID: hostID, runID: run.id, eventID: UUID())
         self.kind = kind
         self.name = run.definition.name
+        let names = run.instances.map { $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        self.subtitle = names.isEmpty ? nil : NotificationContent.truncatedContext(
+            names.joined(separator: " · "), maximumUTF8Bytes: NotificationContent.maximumContextSubtitleBytes
+        )
         self.round = run.round
         self.issue = kind == .attention ? run.issue : nil
         self.createdAt = createdAt

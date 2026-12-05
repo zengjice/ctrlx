@@ -8,16 +8,32 @@ import Foundation
 /// This struct contains the actual notification text that will be displayed to the user.
 /// It travels encrypted through the server and APNs infrastructure.
 public struct NotificationContent: Codable, Sendable, Equatable {
-    /// Copy limits used by contextual Agent notifications. Together with the
-    /// existing action-context cap, these keep the encrypted APNs envelope
-    /// below Apple's 4 KB payload limit.
+    /// Copy limits used by contextual Agent notifications. Workflow pushes also
+    /// check the complete encrypted payload in `encryptedForPush`.
     public static let maximumContextTitleBytes = 120
     public static let maximumContextSubtitleBytes = 120
+
+    public static func truncatedContext(_ value: String, maximumUTF8Bytes: Int) -> String {
+        guard value.utf8.count > maximumUTF8Bytes else { return value }
+
+        let ellipsis = "…"
+        let ellipsisBytes = ellipsis.utf8.count
+        guard maximumUTF8Bytes >= ellipsisBytes else { return "" }
+        var result = ""
+        var usedBytes = 0
+        for character in value {
+            let characterBytes = String(character).utf8.count
+            guard usedBytes + characterBytes + ellipsisBytes <= maximumUTF8Bytes else { break }
+            result.append(character)
+            usedBytes += characterBytes
+        }
+        return result + ellipsis
+    }
 
     /// The notification title (e.g., "Ctrlx" or project name)
     public let title: String
 
-    /// Optional secondary status shown below the tmux session/window title.
+    /// Optional event status or Workflow participant names shown below the title.
     public let subtitle: String?
 
     /// The notification body text describing the event
@@ -84,6 +100,44 @@ public struct NotificationContent: Codable, Sendable, Equatable {
             timestamp: timestamp,
             action: target != nil && action?.agent?.agentID == target ? action : nil
         )
+    }
+
+    /// Measure both Base64 layers and JSON escaping after encryption. Reserve
+    /// 256 bytes for the Relay's placeholder `aps`, including its aggregated badge.
+    /// Only Workflow display copy may shrink; action and navigation evidence stay intact.
+    public func encryptedForPush(
+        encrypt: @Sendable (Self) async throws -> EncryptedPayload
+    ) async throws -> (content: Self, encryptedContent: EncryptedPayload) {
+        var content = self
+        while true {
+            let encrypted = try await encrypt(content)
+            guard workflow != nil else { return (content, encrypted) }
+            let fields = try APNsFields(
+                encrypted: JSONEncoder().encode(encrypted).base64EncodedString(),
+                pairId: pairId
+            )
+            if try JSONEncoder().encode(fields).count <= 4_096 - 256 {
+                return (content, encrypted)
+            }
+            let shortened = Self(
+                title: Self.truncatedContext(content.title, maximumUTF8Bytes: content.title.utf8.count / 2),
+                subtitle: content.title.isEmpty && content.body.isEmpty
+                    ? content.subtitle.map { Self.truncatedContext($0, maximumUTF8Bytes: $0.utf8.count / 2) }
+                    : content.subtitle,
+                body: Self.truncatedContext(content.body, maximumUTF8Bytes: content.body.utf8.count / 2),
+                eventType: eventType, pairId: pairId, paneId: paneId, agentID: agentID,
+                workflow: workflow, timestamp: timestamp, action: action
+            )
+            guard shortened != content else {
+                throw AgentWorkflowError("Workflow notification metadata exceeds the APNs payload budget.")
+            }
+            content = shortened
+        }
+    }
+
+    private struct APNsFields: Encodable {
+        let encrypted: String
+        let pairId: String
     }
 
     private enum CodingKeys: String, CodingKey {

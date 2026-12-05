@@ -253,5 +253,8 @@ struct AgentWorkflowNotificationTests {
         #expect(response.run?.summary.id == run.id)
         #expect(response.run?.summary.status == .completed)
         #expect(response.run?.notification?.kind == .completed)
+        #expect(response.run?.notification?.subtitle == "Developer")
+        let reopened = AgentWorkflowStore(fileURL: await fixture.store.fileURL, hostID: hostID)
+        #expect(try await reopened.snapshot().notifications?[run.id]?.subtitle == "Developer")
     }
 }

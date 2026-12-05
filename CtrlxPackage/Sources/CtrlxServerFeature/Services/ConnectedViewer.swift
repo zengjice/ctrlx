@@ -461,10 +461,11 @@ final public class ConnectedViewer: Identifiable {
             action: action
         ).forPeer(supportsStableAgentNotifications: supportsStableAgentNotifications)
         do {
-            let encryptedContent = try await e2eeService.encrypt(content)
+            let prepared = try await content.encryptedForPush { [e2eeService] in try await e2eeService.encrypt($0) }
+            let content = prepared.content
             let badge = await onPendingSessionCount?()
             let payload = EncryptedPushPayload(
-                encryptedContent: encryptedContent,
+                encryptedContent: prepared.encryptedContent,
                 pairId: id,
                 badge: badge,
                 silent: false
@@ -515,7 +516,7 @@ final public class ConnectedViewer: Identifiable {
 
     func sendWorkflowLiveNotification(_ event: AgentWorkflowNotification) async -> Bool {
         await sendAgentNotification(.init(
-            title: event.title, body: event.body, eventType: event.eventType,
+            title: event.title, subtitle: event.subtitle, body: event.body, eventType: event.eventType,
             pairId: id, paneId: event.paneID, agentID: event.agentID, workflow: event.target, action: event.action
         ).forPeer(supportsStableAgentNotifications: supportsStableAgentNotifications), isQuestion: nil)
     }
