@@ -23,8 +23,14 @@ processes after updating the app.
   Hook-requested continuation cannot prematurely finish or fail a workflow.
 - Text Agent messages and workflows, including explicit completion and loop
   approval, with exact input and final Stop/native transcript corroboration.
-- Native model discovery (`agy models`) and `/model` switching. Model IDs and
-  labels come from the CLI; no provider IDs or effort levels are invented.
+- Native model discovery (`agy models`) groups its declared effort variants into
+  separate Model and Effort controls. The native status line identifies both
+  active choices. Switching sends `/model` with the exact native variant ID and
+  waits for both fields to match; no prompt or `/effort` command is injected.
+  Fixed-effort models have no Effort buttons. Model IDs, names and available
+  efforts come from the native catalog.
+  Existing workflow variant IDs remain valid: an omitted effort preserves the
+  ID's native variant, while an explicit effort takes precedence.
 - Exit and Resume / workspace recovery using `agy --conversation`, preserving
   verified model, effort, mode, agent and safety options. A custom
   `ANTIGRAVITY_GEMINI_DIR` is retained. Recovery verifies the native SQLite file
@@ -77,7 +83,7 @@ still refuses arbitrary inline settings or settings files that may hold secrets.
   or expose an unverified automatic Fork command.
 - Questions and permission dialogs remain in the native terminal. They are not
   converted into remote response forms without verified delivery keystrokes.
-- Provider login/logout, effort selection and custom app-data directories remain
+- Provider login/logout and custom app-data directories remain
   native CLI operations. Inline `--settings` overrides cannot be captured for
   automatic recovery because they may contain credentials.
 - This plugin is not an Orbie/Orbiter chat engine.
@@ -101,8 +107,16 @@ checks the native failure path, recovery from an API error through a Stop-hook
 continuation, two continuations with identical answers, and native `userMessage`
 injection. It does not use a personal account, a live tmux
 pane or the installed CtrlX application's socket. Interactive TUI onboarding,
-model switching, device UI and a signed full-App handoff are separate acceptance
+device UI and a signed full-App handoff are separate acceptance
 checks; compilation is not evidence that those UI flows ran.
+
+Model controls are additionally verified on **agy 1.5.24** with a private,
+no-network tmux fixture: native Model/Effort changes, footer confirmation and
+captured empty/draft input checks. `AntigravityNativeModelTests` accepts a fixture
+descriptor via `CTRLX_AGY_MODEL_PROBE` (`root`, `socket`, `executable`, `tmux`);
+it requires the private `cx-agy-model-*` root and its fixture marker before input.
+`CTRLX_AGY_UI_EVIDENCE` enables the raw composer capture replay. These checks do
+not use a personal account or establish a signed full-App/Viewer acceptance.
 
 Official contracts:
 [CLI](https://antigravity.google/docs/cli/reference),

@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import CodexPluginCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -9,6 +10,27 @@ import Testing
 struct AgentWorkflowComposerTests {
     private let codex = AgentWorkflowComposer(prompt: "› ", dimPlaceholder: "Ask Codex to do anything", pendingInputHints: ["Queued follow-up inputs"])
     private let claude = AgentWorkflowComposer(prompt: "❯ ", enclosedByRules: true, drawsInverseCursor: true)
+
+    @Test("Antigravity's two-column empty prompt is ready without treating a draft as a placeholder")
+    func antigravityInput() {
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let rule = String(repeating: "─", count: 80)
+        #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> ", rule], cursor: 1, x: 2), composer: composer) == .ready)
+        #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> unsent draft", rule], cursor: 1, x: 2), composer: composer) == .draft)
+        #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> first line", "second line", rule], cursor: 1, x: 2), composer: composer) == .draft)
+        #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> ", rule], cursor: 1, x: 2, visible: false), composer: composer) == .unavailable)
+    }
+
+    @Test("Native Antigravity idle and draft captures", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_AGY_UI_EVIDENCE"] != nil))
+    func nativeAntigravityInput() throws {
+        let root = try URL(fileURLWithPath: #require(ProcessInfo.processInfo.environment["CTRLX_AGY_UI_EVIDENCE"]))
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        for (file, expected) in [("empty", AgentWorkflowReadiness.ready), ("changed", .ready), ("effort", .ready), ("draft-home", .draft)] {
+            let output = try String(contentsOf: root.appendingPathComponent(file + ".txt"), encoding: .utf8)
+            let capture = try AgentWorkflowTerminalCapture.parse(output)
+            #expect(AgentWorkflowComposerInspection.readiness(capture, composer: composer) == expected)
+        }
+    }
 
     @Test("Native Traex TUI capture admits the empty composer", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_TRAEX_INPUT_PROBE"] != nil))
     func nativeTraexCapture() throws {

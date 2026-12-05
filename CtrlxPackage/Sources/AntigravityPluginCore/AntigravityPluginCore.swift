@@ -132,7 +132,7 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, PluginDe
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
-        .init(prompt: ">", allowsAnyDimPlaceholder: true, enclosedByRules: true)
+        .init(prompt: "> ", enclosedByRules: true)
     }
 
     public nonisolated var workflowCLIVersionSupport: String? {
