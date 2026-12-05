@@ -47,6 +47,13 @@
             return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
         }
 
+        private func showsAgent(_ agent: AgentWorkflowInstance, in window: NSWindow) -> Bool {
+            let text = "\(agent.displayName) · \(agent.readiness.title)"
+            return ["accessibilityLabel", "accessibilityValue"].contains {
+                element(text, in: window, attributeName: $0) != nil
+            }
+        }
+
         private func wait(_ message: String = "Workflow editor did not reach the expected UI state", _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {
@@ -288,11 +295,9 @@
             }
             if catalogTimesOut {
                 try await wait("Returning to the detail must recover the Agent after a directory timeout") {
-                    if catalogReads > 1, let button = element("workflow-open-agent-\(node.id)", in: detailWindow) {
-                        _ = press(button)
-                    }
-                    return openedAgent == instance
+                    catalogReads > 1 && showsAgent(instance, in: detailWindow)
                 }
+                #expect(openedAgent == nil)
                 #expect(!shows(catalogError, in: detailWindow))
             }
             #expect(!shows(timeout, in: detailWindow))
@@ -386,17 +391,14 @@
                 #expect(catalogOffsets == [0])
                 firstPage.continuation.finish()
             }
-            try await wait("The new Agent must open after the configuration reloads") {
-                if let button = element("workflow-open-agent-\(node.id)", in: window) {
-                    _ = press(button)
-                }
-                return openedAgent == agents[1]
-            }
+            try await wait("The new Agent must be displayed after the configuration reloads") { showsAgent(agents[1], in: window) }
+            #expect(element("workflow-open-agent-\(node.id)", in: window) == nil)
+            #expect(openedAgent == nil)
             #expect(catalogOffsets == (firstPageHasReplacement ? [0] : [0, 0]))
         }
 
         @Test(arguments: [false, true], [false, true])
-        func returningToConfigurationOpensRecoveredAgent(missing: Bool, save: Bool) async throws {
+        func returningToConfigurationDisplaysRecoveredAgentWithoutOpeningIt(missing: Bool, save: Bool) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
@@ -440,10 +442,7 @@
             window.orderBack(nil)
             defer { window.close() }
             try await wait { catalogReads == 1 }
-            let openButton = "workflow-open-agent-\(node.id)"
-            if let button = element(openButton, in: window) {
-                _ = press(button)
-            }
+            #expect(element("workflow-open-agent-\(node.id)", in: window) == nil)
             #expect(openedAgent == nil)
             try await click("workflow-edit-configuration", in: window)
             try await wait { element("workflow-editor-save", in: window) != nil }
@@ -456,13 +455,18 @@
                 try await click("Cancel", in: editor, attributeName: "accessibilityLabel")
             }
             try await wait { window.sheets.isEmpty }
-            try await wait("Returning to the detail must open the recovered Agent") {
-                if let button = element(openButton, in: window) {
-                    _ = press(button)
-                }
-                return openedAgent == agent
-            }
+            try await wait("Returning to the detail must show the recovered Agent") { showsAgent(agent, in: window) }
+            let step = try #require(element("workflow-configuration-step-\(node.id)", in: window))
+            #expect(!press(step))
+            #expect(element("workflow-configuration-preview-\(node.id)", in: window) != nil)
+            #expect(openedAgent == nil)
             #expect(catalogReads == 2)
+            try await click("workflow-configuration-preview-\(node.id)", in: window)
+            try await wait("Step input preview must remain available without opening an Agent") {
+                element("No initial or preset attachments for this task.", in: window, attributeName: "accessibilityLabel") != nil
+                    || element("No initial or preset attachments for this task.", in: window, attributeName: "accessibilityValue") != nil
+            }
+            #expect(openedAgent == nil)
         }
 
         private struct ConfigurationPresentation: View {
@@ -680,6 +684,12 @@
             try await wait("First step should expose one instruction editor") { inputs(in: hosting).count == 1 }
             let input = try #require(inputs(in: hosting).first)
             #expect(input.string == first.input.text)
+            #expect(element("workflow-step-options-\(first.id)", in: window) == nil)
+            let orderedControls = ["workflow-step-upstream-", "workflow-step-preview-", "workflow-model-", "workflow-step-completion-", "workflow-step-allows-finish-"].map { $0 + first.id.uuidString }
+            let bounds = try orderedControls.map { try frame(#require(element($0, in: window))) }
+            for (upper, lower) in zip(bounds, bounds.dropFirst()) {
+                #expect(upper.midY > lower.midY)
+            }
             if mode == "import" {
                 let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
                 input.receive?([.image(.init(data: png, format: .png))])
@@ -704,7 +714,7 @@
             }
             try await click("workflow-step-toggle-\(second.id)", in: window)
             try await wait("Switching steps should show only the second step's instructions") { inputs(in: hosting).count == 1 && inputs(in: hosting).first?.string == second.input.text }
-            try await click("workflow-step-options-\(second.id)", in: window)
+            #expect(element("workflow-step-options-\(second.id)", in: window) == nil)
             #expect(element("workflow-model-\(second.id)", in: window) != nil)
             #expect(element("Original task", in: window, attributeName: "accessibilityLabel") == nil)
             #expect(element("Run as", in: window, attributeName: "accessibilityLabel") == nil)
@@ -811,7 +821,8 @@
                 try await wait { element("workflow-step-initial-task-\(step.id)", in: window) != nil }
                 let preview = try #require(element("workflow-step-preview-\(step.id)", in: window))
                 #expect(attribute("accessibilityLabel", from: preview) as? String == (kind == .content ? "Preview output" : "Preview task input"))
-                #expect(element("workflow-step-upstream-\(step.id)", in: window) == nil)
+                #expect(element("workflow-step-upstream-\(step.id)", in: window) != nil)
+                #expect(element("workflow-step-options-\(step.id)", in: window) == nil)
                 if index > 0 {
                     try await click("workflow-step-initial-task-\(step.id)", in: window)
                 }

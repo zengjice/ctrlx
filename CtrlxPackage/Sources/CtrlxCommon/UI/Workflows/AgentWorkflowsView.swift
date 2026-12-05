@@ -403,25 +403,15 @@ struct AgentWorkflowConfigurationView: View {
                 }
                 Section("Steps") {
                     ForEach(definition.nodes) { node in
-                        if node.kind == .content {
-                            NavigationLink {
+                        VStack(alignment: .leading, spacing: 6) {
+                            nodeLabel(node, definition: definition)
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("workflow-configuration-step-\(node.id)")
+                            NavigationLink(node.kind == .content ? "Preview output" : "Preview task input") {
                                 AgentWorkflowInputPreview(definition: definition, node: node, attachments: attachments ?? [:])
-                            } label: { nodeLabel(node, definition: definition) }
-                                .disabled(loadingAttachments)
-                        } else {
-                            VStack(alignment: .leading, spacing: 6) {
-                                let instance = openableInstance(for: node.agentInstanceID, in: definition)
-                                Button {
-                                    if let instance {
-                                        openAgent(instance)
-                                    }
-                                } label: { nodeLabel(node, definition: definition) }
-                                    .buttonStyle(.plain)
-                                    .disabled(!endpoint.isConnected || instance == nil)
-                                    .accessibilityIdentifier("workflow-open-agent-\(node.id)")
-                                NavigationLink("Preview task input") { AgentWorkflowInputPreview(definition: definition, node: node, attachments: attachments ?? [:]) }
-                                    .disabled(loadingAttachments)
                             }
+                            .disabled(loadingAttachments)
+                            .accessibilityIdentifier("workflow-configuration-preview-\(node.id)")
                         }
                     }
                 }

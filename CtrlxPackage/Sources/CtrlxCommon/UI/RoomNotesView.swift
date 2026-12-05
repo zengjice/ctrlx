@@ -231,7 +231,7 @@ public struct RoomNotesView: View {
                             Button { Task { await toggleCompleted(note) } } label: {
                                 (note.isCompleted ? Symbols.checkmarkCircleFill : Symbols.checkmarkCircle).image
                                     .font(.system(size: 25, weight: .medium))
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(.secondary)
                                     .background(.background.opacity(0.85), in: Circle())
                                     .frame(width: 44, height: 44)
                                     .contentShape(Rectangle())

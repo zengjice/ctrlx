@@ -187,80 +187,78 @@ struct AgentWorkflowEditor: View {
                                 ? "Currently includes text only. Turn off and on to also include attachments."
                                 : "When enabled, includes all task text and attachments.")
                                 .font(.caption).foregroundStyle(.secondary)
+                            DisclosureGroup("Wait for upstream steps") {
+                                if draft.loopExit?.target == node.id, let source = draft.upstream(of: node.id).first {
+                                    LabeledContent(stepTitle(source), value: "Output on loop approval")
+                                }
+                                ForEach(draft.upstreamCandidates(for: node.id)) { source in
+                                    Picker(stepTitle(source), selection: connection(from: source.id, to: node.id)) {
+                                        ForEach(AgentWorkflowConnectionMode.allCases, id: \.self) { mode in
+                                            Text(mode.rawValue).tag(mode)
+                                        }
+                                    }
+                                }
+                                Text("Always waits for all selected steps. Completion only sends no upstream text or attachments.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-step-upstream-\(node.id)", disabled: importing))
                             NavigationLink(node.kind == .content ? "Preview output" : "Preview task input") {
                                 AgentWorkflowInputPreview(definition: draft, node: node, attachments: attachments)
                             }
                             .accessibilityIdentifier("workflow-step-preview-\(node.id)")
-                            DisclosureGroup("More options") {
-                                if node.kind == .agent {
-                                    if let instance = draft.instance(for: node.agentInstanceID, in: instances) {
-                                        Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
-                                        Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                                    }
-                                    AgentWorkflowModelSettings(endpoint: endpoint, hostID: draft.hostID, instance: draft.instance(for: node.agentInstanceID, in: instances), selection: $node.modelSelection)
-                                        .accessibilityIdentifier("workflow-model-\(node.id)")
+                            if node.kind == .agent {
+                                if let instance = draft.instance(for: node.agentInstanceID, in: instances) {
+                                    Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+                                    Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                                 }
-                                if node.kind == .agent {
-                                    Picker("Complete step", selection: $node.completion) {
-                                        ForEach(AgentWorkflowNode.Completion.allCases, id: \.self) { Text($0.title).tag($0) }
-                                    }
-                                    if node.completion == .explicit {
-                                        Text("Discussion can continue across replies. Downstream steps wait until the Agent explicitly completes this task.")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    if
-                                        let exit = draft.loopExit, exit.source == node.id,
-                                        let target = draft.nodes.first(where: { $0.id == exit.target }) {
-                                        LabeledContent("On approval", value: "Exit loop → \(stepTitle(target))")
-                                        Text("Put the approval condition in this step's instructions. The Agent's final result is sent to the after-loop step.")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                        Button("Remove loop exit") { draft.removeLoopExit() }
-                                            .disabled(!draft.canRemoveLoopExit)
-                                        if !draft.canRemoveLoopExit {
-                                            Text("Join the after-loop branches into one final step before removing this exit.")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    } else {
-                                        Toggle("Allow this step to end the workflow", isOn: $node.allowsFinish)
-                                        if node.allowsFinish {
-                                            Text("Define when to finish in this step's instructions. This switch grants permission; it does not define the completion condition.")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        if draft.loop != nil, draft.loop?.exitNodeID == nil, draft.activeNodeIDs(round: 2).contains(node.id) {
-                                            Menu("Add step on loop approval") {
-                                                Button("Agent step…") {
-                                                    addingAfterLoopFrom = node.id
-                                                    showingAgentPicker = true
-                                                }
-                                                Button("Content step") {
-                                                    addNode(.init(name: "After loop", content: .init(), initialTask: .omit), afterLoopFrom: node.id)
-                                                }
-                                            }
-                                            .accessibilityIdentifier("workflow-add-loop-exit-\(node.id)")
-                                        }
-                                    }
+                                AgentWorkflowModelSettings(endpoint: endpoint, hostID: draft.hostID, instance: draft.instance(for: node.agentInstanceID, in: instances), selection: $node.modelSelection)
+                                    .accessibilityIdentifier("workflow-model-\(node.id)")
+                                Picker("Complete step", selection: $node.completion) {
+                                    ForEach(AgentWorkflowNode.Completion.allCases, id: \.self) { Text($0.title).tag($0) }
                                 }
-                                DisclosureGroup("Wait for upstream steps") {
-                                    if draft.loopExit?.target == node.id, let source = draft.upstream(of: node.id).first {
-                                        LabeledContent(stepTitle(source), value: "Output on loop approval")
-                                    }
-                                    ForEach(draft.upstreamCandidates(for: node.id)) { source in
-                                        Picker(stepTitle(source), selection: connection(from: source.id, to: node.id)) {
-                                            ForEach(AgentWorkflowConnectionMode.allCases, id: \.self) { mode in
-                                                Text(mode.rawValue).tag(mode)
-                                            }
-                                        }
-                                    }
-                                    Text("Always waits for all selected steps. Completion only sends no upstream text or attachments.")
+                                .accessibilityIdentifier("workflow-step-completion-\(node.id)")
+                                if node.completion == .explicit {
+                                    Text("Discussion can continue across replies. Downstream steps wait until the Agent explicitly completes this task.")
                                         .font(.caption).foregroundStyle(.secondary)
-                                }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-step-upstream-\(node.id)", disabled: importing))
-                                let targets = draft.nodes.filter { target in
-                                    draft.edges.contains { $0.source == node.id && $0.target == target.id }
                                 }
-                                let regular = targets.filter { draft.loopExit?.target != $0.id }
-                                Text(regular.isEmpty ? "No downstream steps in this phase." : "Then: " + regular.map { stepTitle($0) }.joined(separator: ", "))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-step-options-\(node.id)", disabled: importing))
+                                if
+                                    let exit = draft.loopExit, exit.source == node.id,
+                                    let target = draft.nodes.first(where: { $0.id == exit.target }) {
+                                    LabeledContent("On approval", value: "Exit loop → \(stepTitle(target))")
+                                    Text("Put the approval condition in this step's instructions. The Agent's final result is sent to the after-loop step.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Button("Remove loop exit") { draft.removeLoopExit() }
+                                        .disabled(!draft.canRemoveLoopExit)
+                                    if !draft.canRemoveLoopExit {
+                                        Text("Join the after-loop branches into one final step before removing this exit.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Toggle("Allow this step to end the workflow", isOn: $node.allowsFinish)
+                                        .accessibilityIdentifier("workflow-step-allows-finish-\(node.id)")
+                                    if node.allowsFinish {
+                                        Text("Define when to finish in this step's instructions. This switch grants permission; it does not define the completion condition.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    if draft.loop != nil, draft.loop?.exitNodeID == nil, draft.activeNodeIDs(round: 2).contains(node.id) {
+                                        Menu("Add step on loop approval") {
+                                            Button("Agent step…") {
+                                                addingAfterLoopFrom = node.id
+                                                showingAgentPicker = true
+                                            }
+                                            Button("Content step") {
+                                                addNode(.init(name: "After loop", content: .init(), initialTask: .omit), afterLoopFrom: node.id)
+                                            }
+                                        }
+                                        .accessibilityIdentifier("workflow-add-loop-exit-\(node.id)")
+                                    }
+                                }
+                            }
+                            let targets = draft.nodes.filter { target in
+                                draft.edges.contains { $0.source == node.id && $0.target == target.id }
+                            }
+                            let regular = targets.filter { draft.loopExit?.target != $0.id }
+                            Text(regular.isEmpty ? "No downstream steps in this phase." : "Then: " + regular.map { stepTitle($0) }.joined(separator: ", "))
+                                .font(.caption).foregroundStyle(.secondary)
                         } label: {
                             stepSummary(node)
                         }

@@ -239,7 +239,7 @@ start with the leading card's pink. Both surfaces adapt to light and dark mode.
 Use Left/Right to choose a card and Return to open it, or click it. Existing text
 starts selected for Command-C. The editor and card context menu offer Copy and
 **Done**. Done saves any editor changes and moves the note out of the active list;
-it never deletes text or images. Each card also has a green completion button in
+it never deletes text or images. Each card also has a gray completion button in
 its lower-right corner. The trash-style **Done Notes** button at the lower-right
 of the list shows the completed count and opens the retained notes, even when no
 active notes remain. Open a completed note to read/edit it, or choose **Restore**
