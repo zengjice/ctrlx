@@ -111,11 +111,11 @@
             var definition = AgentWorkflowDefinition(name: "Develop and review", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
             AgentWorkflowReviewTemplate.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
             var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
-            for (index, node) in definition.nodes.prefix(2).enumerated() {
+            for (index, node) in definition.nodes.prefix(3).enumerated() {
                 let id = UUID()
                 let delivery = AgentWorkflowDelivery(runID: run.id, round: 1, invocationID: id, toAgentID: node.agentInstanceID, sources: [], input: .init())
                 var invocation = AgentWorkflowInvocation(id: id, nodeID: node.id, round: 1, delivery: delivery, createdAt: Date())
-                invocation.status = index == 0 ? .succeeded : .running
+                invocation.status = index < 2 ? .succeeded : .running
                 run.invocations.append(invocation)
             }
             let state = AgentWorkflowRunState(run, currentInstances: [])
@@ -550,7 +550,7 @@
             }
             var original = AgentWorkflowDefinition(name: "Review loop", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "Old task", attachmentIDs: [UUID()]))
             AgentWorkflowReviewTemplate.apply(to: &original, developerID: UUID(), reviewerID: UUID())
-            original.nodes[1].input.attachmentIDs = [UUID()]
+            original.nodes[2].input.attachmentIDs = [UUID()]
             let copy = original.duplicated()
             var saved: AgentWorkflowDefinition?
             let endpoint = AgentWorkflowEndpoint(id: "copy-editor-fixture", name: "Host", connected: { true }, supported: { true }) { request in
@@ -587,8 +587,8 @@
             #expect(Set(value.agents.compactMap { value.instance(for: $0.id, in: instances)?.id }) == Set(instances.map(\.id)))
             #expect(value.agentInstanceIDs.isDisjoint(with: instances.map(\.id)))
             #expect(value.instance(for: value.nodes[0].agentInstanceID, in: instances)?.id == instances[1].id)
-            #expect(value.instance(for: value.nodes[1].agentInstanceID, in: instances)?.id == instances[0].id)
-            #expect(value.nodes.enumerated().filter { $0.element.kind == .agent && $0.offset != 1 }.allSatisfy { $0.element.agentInstanceID == value.nodes[0].agentInstanceID })
+            #expect(value.instance(for: value.nodes[2].agentInstanceID, in: instances)?.id == instances[0].id)
+            #expect(value.nodes.enumerated().filter { $0.offset != 2 }.allSatisfy { $0.element.agentInstanceID == value.nodes[0].agentInstanceID })
             #expect(value.initialInput == .init() && value.attachmentIDs.isEmpty)
             #expect(value.nodes.map(\.input.text) == original.nodes.map(\.input.text))
             #expect(value.edges == original.edges && value.loop == original.loop)

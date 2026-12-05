@@ -135,10 +135,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     reply = "DEVELOPMENT_DONE: implemented safe_divide in sample.py."
             elif invocation and "Only judge the findings" in prompt:
                 assert codex and "P2 REVIEW_FINDING" in prompt
-                if phase == 0:
-                    call = ("exec_command", {"cmd": f"ctrlx workflow complete-step --invocation {invocation} --json", "login": False})
-                else:
-                    reply = "Accepted: REVIEW_FINDING — add an explicit zero-denominator guard. Rejected: none. No repair performed yet."
+                reply = "Accepted: REVIEW_FINDING — add an explicit zero-denominator guard. Rejected: none. No repair performed yet."
             elif invocation and "Fix the Accepted findings" in prompt:
                 assert codex and "Accepted: REVIEW_FINDING" in "\n".join(text_values(messages)), "Developer lost its judgment context"
                 assert "Accepted: REVIEW_FINDING" not in prompt, "Completion-only edge forwarded a judgment"
@@ -177,8 +174,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert codex and "Answer from Review (round 2)" in prompt
                 reply = "COMMIT_DONE: fixture commit verified."
             elif invocation and "If you are in the primary working tree" in prompt:
-                assert codex and "COMMIT_DONE" in prompt
-                reply = "MERGE_DONE: fixture branches verified."
+                assert codex and "Initial task:" not in prompt and "USER_IMAGE_TASK" not in prompt
+                if phase == 0:
+                    call = ("exec_command", {"cmd": f"ctrlx workflow complete-step --invocation {invocation} --json", "login": False})
+                else:
+                    reply = "PREPARE_DONE: fixture branches verified."
             if state:
                 state["phase"] += 1
         except Exception as error:
@@ -313,7 +313,7 @@ def run():
         assert any(state.get("exitConfirmed") for state in models[1].states.values())
         evidence["modelEvidence"] = states
         (OUTPUT / "native-evidence.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
-        print("PASS: two native Agent instances, image read, review, judgment, repair, repeated review, approval and simulated commit/merge")
+        print("PASS: two native Agent instances, simulated preparation, image read, review, judgment, repair, repeated review, approval and simulated commit")
     finally:
         if socket.exists():
             for index in range(len(manifest["agents"])):

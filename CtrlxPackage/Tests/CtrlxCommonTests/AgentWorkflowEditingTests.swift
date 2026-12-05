@@ -54,9 +54,9 @@ struct AgentWorkflowEditingTests {
         var original = AgentWorkflowDefinition(revision: 8, name: name, hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
         AgentWorkflowReviewTemplate.apply(to: &original, developerID: developer, reviewerID: reviewer)
         original.initialInput = .init(text: "Initial task", attachmentIDs: [UUID()])
-        original.nodes[1].input = .init(text: "$review-changes", attachmentIDs: [UUID()])
+        original.nodes[2].input = .init(text: "$review-changes", attachmentIDs: [UUID()])
         original.nodes[3].input.attachmentIDs = [UUID()]
-        original.nodes[1].modelSelection = .init(model: "review-model", effort: "high")
+        original.nodes[2].modelSelection = .init(model: "review-model", effort: "high")
         original.creationSession = .init(.init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()))
         original.agentTargets = [
             developer: .init(hostID: hostID, windowID: UUID(), paneID: UUID()),

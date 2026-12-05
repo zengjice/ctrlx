@@ -123,7 +123,7 @@ struct AgentWorkflowReorderingTests {
         try AgentWorkflowWire.validate(definition)
     }
 
-    @Test(arguments: Array(0...7))
+    @Test(arguments: Array(0...6))
     func aNewStepCanBeInsertedAcrossLoopPhases(destination: Int) throws {
         var definition = reviewLoop()
         let original = definition
@@ -161,10 +161,10 @@ struct AgentWorkflowReorderingTests {
     func movingTheReviewerKeepsItsApprovalAuthorityInsideTheLoop() throws {
         var definition = reviewLoop()
         let original = definition
-        let reviewer = original.nodes[1]
-        try definition.moveStep(reviewer.id, to: 2)
-        #expect(definition.nodes[2] == reviewer)
-        #expect(definition.loop?.entryNodeID == original.nodes[2].id)
+        let reviewer = original.nodes[2]
+        try definition.moveStep(reviewer.id, to: 3)
+        #expect(definition.nodes[3] == reviewer)
+        #expect(definition.loop?.entryNodeID == original.nodes[3].id)
         #expect(definition.loopExit == original.loopExit)
         try AgentWorkflowWire.validate(definition)
     }
@@ -173,7 +173,7 @@ struct AgentWorkflowReorderingTests {
     func invalidMovesAreAtomicAndDoNotRemoveApprovalOrBranches() throws {
         var definition = reviewLoop()
         let original = definition
-        #expect(throws: AgentWorkflowError.self) { try definition.moveStep(original.nodes[1].id, to: 0) }
+        #expect(throws: AgentWorkflowError.self) { try definition.moveStep(original.nodes[2].id, to: 0) }
         #expect(definition == original)
         let nodes = ["Start", "Left", "Right"].map { AgentWorkflowNode(name: $0, content: .init()) }
         definition = .init(name: "Branches", hostID: UUID(), nodes: nodes, edges: [
