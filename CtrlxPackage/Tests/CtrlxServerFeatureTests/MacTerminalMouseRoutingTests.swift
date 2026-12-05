@@ -214,32 +214,46 @@
             #expect(restorations == 1)
         }
 
-        @Test("An enlarged terminal fits only after a completed plain click", arguments: [false, true])
-        func resizedContentClick(fromOtherPane: Bool) async throws {
+        @Test("Content clicks recheck live size after a Mac resize or an iOS resize", arguments: [false, true], [false, true])
+        func resizedContentClick(fromOtherPane: Bool, resizedViewport: Bool) async throws {
             let (window, panes) = makeTerminalWindow(key: true)
             defer { withExtendedLifetime(window) { } }
             let view = panes[0]
             let target = TerminalTabFit.Target(hostID: nil, sessionName: "dev", windowID: "@1")
             var fit = TerminalTabFit()
             var requests: [ResizeTmuxPane] = []
+            @MainActor
             func grid() -> ResizeTmuxPane {
                 .init(width: Int(view.bounds.width / view.cellSize.width), height: Int(view.bounds.height / view.cellSize.height), userInitiated: true)
             }
+            var liveGrid = grid()
+            var resizes = 0
             fit.recordFit(for: target, request: grid())
-            view.onContentClick = {
+            @MainActor
+            func interact(_ interaction: TerminalViewportInteraction) {
                 let request = grid()
-                fit.requestAfterViewportChange(target, measuredRequest: request)
+                interaction.requestFit(&fit, target: target, measuredRequest: request)
                 if let request = fit.takeRequest(for: target, isAvailable: true, isPresentationReady: true, measuredRequest: request) {
                     requests.append(request)
+                    if liveGrid.width != request.width || liveGrid.height != request.height {
+                        resizes += 1
+                        liveGrid = request
+                    }
                     fit.recordFit(for: target, request: request)
                 }
             }
-            view.onFocusRestored = view.onContentClick
+            view.onContentClick = { interact(.contentClick) }
+            view.onFocusRestored = { interact(.focus) }
             view.focusTerminal()
             #expect(window.isKeyWindow)
-            window.setContentSize(NSSize(width: 1_800, height: 800))
-            view.frame.size = NSSize(width: 1_000, height: 800)
-            view.layoutSubtreeIfNeeded()
+            if resizedViewport {
+                window.setContentSize(NSSize(width: 1_800, height: 800))
+                view.frame.size = NSSize(width: 1_000, height: 800)
+                view.layoutSubtreeIfNeeded()
+            } else {
+                // Another Viewer changes tmux while this Mac retains its viewport and selected tab.
+                liveGrid = .init(width: 40, height: 16, userInitiated: true)
+            }
             #expect(requests.isEmpty)
             for index in 0..<2 {
                 if fromOtherPane {
@@ -250,19 +264,21 @@
                     #expect(window.firstResponder === view.terminalView)
                 })
                 try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
-                #expect(requests == [grid()])
+                #expect(requests == Array(repeating: grid(), count: index + 1))
+                #expect(resizes == 1)
                 #expect(window.firstResponder === view.terminalView)
             }
         }
 
-        @Test("Only a plain content click can activate and fit a detached terminal", arguments: ["detached", "main", "link", "mouse", "shift"])
+        @Test("Main and detached windows accept only bound plain content activation clicks", arguments: ["detached", "main", "link", "mouse", "shift", "unbound"])
         func activationContentClick(action: String) async throws {
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[0]
-            view.fitsOnWindowActivationClick = action != "main"
             var clicks = 0
-            view.onContentClick = { clicks += 1 }
+            if action != "unbound" {
+                view.onContentClick = { clicks += 1 }
+            }
             if action == "link" {
                 view.feed(byteArray: Array("\u{1b}[Hhttps://example.com".utf8)[...])
             }
@@ -281,7 +297,7 @@
             let recipient = try mouseRecipient(in: view)
             #expect(!window.isKeyWindow)
             let acceptsActivationClick = recipient.acceptsFirstMouse(for: event)
-            #expect(acceptsActivationClick == (action == "detached"))
+            #expect(acceptsActivationClick == (action == "detached" || action == "main"))
             if acceptsActivationClick {
                 let testWindow = try #require(window as? TerminalMouseTestWindow)
                 testWindow.keyForTesting = true

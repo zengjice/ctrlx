@@ -381,11 +381,14 @@ Entering a terminal tab requests one automatic Fit after its viewport is ready,
 including in a detached workspace. Closing Files or a browser back to a terminal
 also fits once; returning to another file/browser tab does not. Passive geometry
 changes, moving, enlarging or entering fullscreen do not schedule another Fit.
-After resizing, programmatic terminal focus or the next ordinary single click in terminal
-content fits that terminal's owned tmux window once, using the current scene/split
-viewport. Repeated focus changes or clicks with the same successfully fitted target
-grid do not fit again.
-A plain content click can activate an independent window and request the same Fit.
+After resizing, programmatic terminal focus fits a changed Mac viewport once.
+A completed ordinary single click in terminal content always checks the owned
+tmux window against the current scene/split viewport, even if the Mac previously
+fitted that same grid: iOS or another Viewer may have resized tmux meanwhile.
+Repeated focus changes at the same fitted viewport remain deduplicated. Repeated
+clicks check the Host but do not resize when live dimensions already match.
+A plain content click can activate either the main or an independent window and
+request this Fit.
 Moving a terminal right or back left reuses this focus path for both Local and Viewer,
 including when the mounted view changes but its tmux window ID stays the same.
 Only a programmatic first-responder transition requests focus Fit. Mouse-down only
@@ -409,8 +412,9 @@ The click waits for the system double-click interval and excludes drag/word/row
 selection, links, modifiers, mouse-reporting terminal apps, voice holds and IME
 composition. Typing, scrolling, hiding/removing the terminal or losing focus cancels
 the delayed action. Clicking Files or browser content does not fit a terminal.
-Activating the owning window requests one Fit for its displayed terminal,
-preferring the focused terminal when split; inactive windows wait. The Host skips
+Activating the owning window alone does not request a new Fit; it can finish one
+already pending from a tab selection. A content click targets the focused terminal
+when split; inactive windows wait. The Host skips
 resizing when live tmux dimensions match the request; a cached client layout
 cannot suppress it.
 The **Fit** button uses the independent scene's terminal area, excluding its tab
