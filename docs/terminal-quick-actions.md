@@ -195,9 +195,10 @@ plus Return/Escape inside dialogs, retain their normal behavior.
 
 ### Room notes
 
-The **Notes** menu sits immediately before **Files** in the Mac and iOS Agent
-toolbars and offers **New Note** and **Show Notes**. It opens the same colored
-editor/card list as the Mac note shortcuts, including split and detached workbenches.
+The **Notes** button sits immediately before **Files** in the Mac and iOS Agent
+toolbars and opens the Room's card list directly. Choose **New Note** from the
+toolbar's **+** menu to open the editor. Both reuse the Mac note shortcuts'
+editor/card list, including split and detached workbenches.
 The Host stores one collection per persistent Room ID. Mac Host, Mac Viewer and
 iOS share that collection over the existing encrypted command connection; note
 contents are not automatically sent to the Agent. Renaming the Room or switching tabs keeps

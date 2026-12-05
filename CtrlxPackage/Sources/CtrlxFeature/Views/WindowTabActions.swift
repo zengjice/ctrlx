@@ -18,6 +18,7 @@
         let canCreateIndependentResources: Bool
         let isCreatingWindow: Bool
         let forkUnavailableReason: String?
+        var onNewNote: (() -> Void)?
         var includesWindowManagement = false
         var includesFork = true
         var restartUnavailableReason: String?
@@ -87,6 +88,11 @@
                 Group {
                     newAgentButton(window)
                     newTerminalButton(window)
+                    Button { onNewNote?() } label: {
+                        Label("New Note", symbol: .noteText)
+                    }
+                    .disabled(onNewNote == nil)
+                    .accessibilityIdentifier("window-new-note-\(window?.stableId ?? "independent")")
                     Button {
                         if canCreateIndependentResources {
                             choose(.newResource(.browser))

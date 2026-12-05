@@ -79,12 +79,14 @@
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             var closes = 0
             var selected: [TabDragPayload] = []
+            var notes: [Bool] = []
             let file = UUID(), browser = UUID()
             let view = WorkbenchTabToolbar(
                 files: [.init(id: file, path: "/repo")], browsers: [.init(id: browser, url: URL(staticString: "about:blank"))],
                 creationItems: NewTabMenuItem.creationItems(onNewAgent: { }, onNewTerminal: { }),
                 fork: .init(sources: [], unavailableReason: nil, open: { }),
                 isConnected: connected, showsTerminal: false,
+                showNotes: { notes.append($0) },
                 select: { selected.append($0) }, fit: { }, close: { closes += 1 }
             )
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: 0, width: 800, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
@@ -103,6 +105,8 @@
             }
             try press(await element("workbench-open-files", in: window))
             try press(await element("workbench-open-browser", in: window))
+            try press(await element("agent-notes-open", in: window))
+            #expect(notes == (connected ? [false] : []))
             let expected: [TabDragPayload] = connected ? [.file(file), .browser(browser)] : []
             #expect(selected == expected)
             let close = try await element("workbench-close-tab", in: window)
