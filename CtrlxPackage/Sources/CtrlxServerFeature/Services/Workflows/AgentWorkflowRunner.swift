@@ -1,3 +1,4 @@
+import Clocks
 import CtrlxNetworking
 import Foundation
 
@@ -25,6 +26,7 @@ actor AgentWorkflowRunner {
     private let transport: AgentWorkflowTransport
     private let now: @Sendable () -> Date
     private let acceptanceTimeout: Duration
+    private let clock: AnyClock<Duration>
     private let onFailure: @Sendable (String) -> Void
     private var pumps: [UUID: Task<Void, Never>] = [:]
     private var deliveries: [UUID: Task<Void, Never>] = [:]
@@ -35,13 +37,16 @@ actor AgentWorkflowRunner {
     init(
         store: AgentWorkflowStore,
         transport: AgentWorkflowTransport,
-        acceptanceTimeout: Duration = .seconds(30),
+        // Native context compaction can precede the submission receipt.
+        acceptanceTimeout: Duration = .seconds(5 * 60),
+        clock: AnyClock<Duration> = AnyClock(ContinuousClock()),
         now: @escaping @Sendable () -> Date = { Date() },
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.store = store
         self.transport = transport
         self.acceptanceTimeout = acceptanceTimeout
+        self.clock = clock
         self.now = now
         self.onFailure = onFailure
     }
@@ -220,7 +225,7 @@ actor AgentWorkflowRunner {
             if !halted, afterWrite.invocations.first(where: { $0.id == invocationID })?.status == .awaitingAcceptance {
                 acknowledgements[invocationID] = Task {
                     do {
-                        try await Task.sleep(for: acceptanceTimeout)
+                        try await clock.sleep(for: acceptanceTimeout)
                         try await store.update(runID: runID) {
                             try $0.writeUncertain(invocationID: invocationID, reason: "The Agent did not confirm task acceptance. Verify it before continuing; do not resend.")
                         }
