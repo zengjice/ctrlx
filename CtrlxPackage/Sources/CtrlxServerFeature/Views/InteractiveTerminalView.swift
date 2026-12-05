@@ -219,9 +219,9 @@
         }
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-            // A plain click should fit the terminal even when it also activates its detached window.
+            // A plain click can also activate its main or detached window.
             guard
-                let interactive = interactiveView, interactive.fitsOnWindowActivationClick,
+                let interactive = interactiveView,
                 interactive.onContentClick != nil,
                 let event, event.type == .leftMouseDown, canRequestContentFit(for: event) else { return false }
             let point = interactive.convert(event.locationInWindow, from: nil)
@@ -777,7 +777,6 @@
         private var pendingFocusRestoration = false
         /// A completed plain content click, separate from programmatic focus and selections.
         var onContentClick: (@MainActor () -> Void)?
-        var fitsOnWindowActivationClick = false
         var onContextMenu: (@MainActor () -> [ContextMenuItem])?
 
         func contentMenuItems(for event: NSEvent) -> [ContextMenuItem]? {

@@ -585,7 +585,7 @@ public struct MainView: View {
             ))
             .environment(\.workbenchWindowID, detachedWorkspace?.id)
             .environment(\.terminalQuickActions, terminalQuickActions)
-            .environment(\.terminalViewportInteraction, fitTerminalIfViewportChanged)
+            .environment(\.terminalViewportInteraction, fitTerminalOnInteraction)
             .environment(\.terminalContentMenu, terminalContentMenuItems)
             .environment(\.openTerminalFileLink) { request in pendingFileLink = request }
             .terminalFileLinkTask($pendingFileLink) { request in
@@ -614,9 +614,6 @@ public struct MainView: View {
             .onChange(of: appearsActive) {
                 guard appearsActive else { return }
                 launchInstalledAgentIfNeeded()
-                if automaticTabFit.target == nil {
-                    requestAutomaticTabFit(windowID: focusedTerminalWindowID)
-                }
                 fitSelectedTerminalIfReady()
             }
             .onDisappear { automaticTabFit.cancel() }
@@ -3157,7 +3154,7 @@ public struct MainView: View {
         }
     }
 
-    private func fitTerminalIfViewportChanged(hostID: String?, paneID: String) {
+    private func fitTerminalOnInteraction(hostID: String?, paneID: String, interaction: TerminalViewportInteraction) {
         guard
             appearsActive,
             let focused = terminalQuickActions.active, focused.isAvailable,
@@ -3172,7 +3169,7 @@ public struct MainView: View {
         guard
             input.current == target, input.isAvailable, input.isReady, input.isVisible,
             let request = input.request else { return }
-        automaticTabFit.requestAfterViewportChange(target, measuredRequest: request)
+        interaction.requestFit(&automaticTabFit, target: target, measuredRequest: request)
         fitSelectedTerminalIfReady()
     }
 

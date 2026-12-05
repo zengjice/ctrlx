@@ -65,7 +65,6 @@ struct TerminalContainerView: NSViewRepresentable {
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
     @Environment(\.terminalContentMenu) private var contextMenu
-    @Environment(\.workbenchWindowID) private var workbenchWindowID
 
     private var openPathAction: (@MainActor (String, NSEvent.ModifierFlags) -> Void)? {
         guard let openFileLink else { return nil }
@@ -104,12 +103,11 @@ struct TerminalContainerView: NSViewRepresentable {
         // state captured by parent closures (window/session selection).
         coordinator.terminalView.onOpenURL = { url, behavior in onOpenURL?(url, paneState.paneId, behavior) ?? false }
         coordinator.terminalView.onOpenPath = openPathAction
-        coordinator.terminalView.onContentClick = { viewportInteraction?(nil, paneState.paneId) }
-        coordinator.terminalView.fitsOnWindowActivationClick = workbenchWindowID != nil
+        coordinator.terminalView.onContentClick = { viewportInteraction?(nil, paneState.paneId, .contentClick) }
         if let contextMenu {
             coordinator.terminalView.onContextMenu = { contextMenu(nil, paneState.paneId) }
         }
-        coordinator.terminalView.onFocusRestored = { viewportInteraction?(nil, paneState.paneId) }
+        coordinator.terminalView.onFocusRestored = { viewportInteraction?(nil, paneState.paneId, .focus) }
         coordinator.bindQuickActions(quickActions, onFocus: onFocus)
 
         quickActions?.applyRequestedFocus(to: coordinator.terminalView, hostID: nil, paneID: paneState.paneId, autoFocus: autoFocus)
@@ -143,13 +141,13 @@ struct TerminalContainerView: NSViewRepresentable {
         // current parent state on every layout pass.
         nsView.onOpenURL = { url, behavior in onOpenURL?(url, paneState.paneId, behavior) ?? false }
         nsView.onOpenPath = openPathAction
-        nsView.onContentClick = { viewportInteraction?(nil, paneState.paneId) }
+        nsView.onContentClick = { viewportInteraction?(nil, paneState.paneId, .contentClick) }
         if let contextMenu {
             nsView.onContextMenu = { contextMenu(nil, paneState.paneId) }
         } else {
             nsView.onContextMenu = nil
         }
-        coordinator.terminalView.onFocusRestored = { viewportInteraction?(nil, paneState.paneId) }
+        coordinator.terminalView.onFocusRestored = { viewportInteraction?(nil, paneState.paneId, .focus) }
         coordinator.bindQuickActions(quickActions, onFocus: onFocus)
 
         // Update container size on layout changes

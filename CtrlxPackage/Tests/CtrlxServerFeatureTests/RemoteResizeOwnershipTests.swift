@@ -94,8 +94,9 @@
             }
         }
 
-        @Test("Foreground Fit checks live Host dimensions even when the cached grid matches", arguments: [80, 160], [false, true])
-        func foregroundFitUsesHostDimensions(hostWidth: Int, local: Bool) async throws {
+        @Test("Tab entry and content clicks check live Host dimensions even when the fitted viewport matches", arguments: [(80, false), (80, true), (160, false), (160, true)], [false, true])
+        func foregroundFitUsesHostDimensions(host: (width: Int, local: Bool), contentClick: Bool) async throws {
+            let hostWidth = host.width, local = host.local
             let commands = LockIsolated<[[String]]>([])
             try await withDependencies {
                 $0[ProcessRunner.self].run = { @Sendable _, arguments, _, _ in
@@ -114,7 +115,14 @@
                 let target = TerminalTabFit.Target(hostID: local ? nil : "host", sessionName: "dev", windowID: "@1")
                 let viewport = ResizeTmuxPane(width: 80, height: 24, userInitiated: true)
                 var fit = TerminalTabFit()
-                fit.request(target)
+                fit.recordFit(for: target, request: viewport)
+                if contentClick {
+                    TerminalViewportInteraction.focus.requestFit(&fit, target: target, measuredRequest: viewport)
+                    #expect(fit.target == nil)
+                    TerminalViewportInteraction.contentClick.requestFit(&fit, target: target, measuredRequest: viewport)
+                } else {
+                    fit.request(target)
+                }
                 // The last Viewer snapshot matched this viewport, but another
                 // client may have resized tmux before the Viewer resumes.
                 let pendingRequest = fit.takeRequest(

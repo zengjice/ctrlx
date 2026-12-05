@@ -602,7 +602,6 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
     @Environment(\.terminalContentMenu) private var contextMenu
-    @Environment(\.workbenchWindowID) private var workbenchWindowID
 
     private var openPathAction: (@MainActor (String, NSEvent.ModifierFlags) -> Void)? {
         guard let openFileLink else { return nil }
@@ -651,12 +650,11 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             onTitleChange: onTitleChange
         )
         coordinator.terminalView.isEditorActive = isEditorActive
-        coordinator.terminalView.onFocusRestored = { viewportInteraction?(connection.id, paneId) }
+        coordinator.terminalView.onFocusRestored = { viewportInteraction?(connection.id, paneId, .focus) }
         coordinator.bindQuickActions(quickActions, onFocus: onFocus)
         coordinator.terminalView.onOpenURL = { url, behavior in onOpenURL?(url, paneId, behavior) ?? false }
         coordinator.terminalView.onOpenPath = openPathAction
-        coordinator.terminalView.onContentClick = { viewportInteraction?(connection.id, paneId) }
-        coordinator.terminalView.fitsOnWindowActivationClick = workbenchWindowID != nil
+        coordinator.terminalView.onContentClick = { viewportInteraction?(connection.id, paneId, .contentClick) }
         if let contextMenu {
             coordinator.terminalView.onContextMenu = { contextMenu(connection.id, paneId) }
         }
@@ -699,11 +697,11 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
 
         // Re-bind focus, paste and URL-click callbacks so closures captured
         // here reflect the current parent state on every layout pass.
-        context.coordinator.terminalView.onFocusRestored = { viewportInteraction?(connection.id, paneId) }
+        context.coordinator.terminalView.onFocusRestored = { viewportInteraction?(connection.id, paneId, .focus) }
         context.coordinator.bindQuickActions(quickActions, onFocus: onFocus)
         nsView.onOpenURL = { url, behavior in onOpenURL?(url, paneId, behavior) ?? false }
         nsView.onOpenPath = openPathAction
-        nsView.onContentClick = { viewportInteraction?(connection.id, paneId) }
+        nsView.onContentClick = { viewportInteraction?(connection.id, paneId, .contentClick) }
         if let contextMenu {
             nsView.onContextMenu = { contextMenu(connection.id, paneId) }
         } else {
