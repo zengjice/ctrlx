@@ -205,7 +205,8 @@ class AntigravityTests(unittest.TestCase):
                 self.sidecar.handle_uninstall(1,{})
 
     def test_launch_uses_process_local_fullscreen_settings(self):
-        self.sidecar.handle_command_for_launch(1, {})
+        with patch.object(self.sidecar.shutil, 'which', return_value=None), patch.object(Path, 'home', return_value=Path('/missing-home')):
+            self.sidecar.handle_command_for_launch(1, {})
         self.assertEqual(self.results[-1], dict(command='agy', args=['--settings', '{"altScreenMode":"always"}'], env={}))
         self.sidecar.SETTINGS['command_path']='/custom/agy'
         self.sidecar.handle_command_for_launch(1, {})
@@ -213,6 +214,59 @@ class AntigravityTests(unittest.TestCase):
         self.sidecar.SETTINGS['auto_run']=False
         self.sidecar.handle_command_for_launch(1, {})
         self.assertIsNone(self.results[-1])
+
+    def test_settings_and_launch_find_the_default_home_install_without_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            executable = home/'.local/bin/agy'
+            executable.parent.mkdir(parents=True)
+            executable.write_text("#!/bin/sh\nprintf '[]\\n'\n")
+            executable.chmod(0o755)
+            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, PATH='/usr/bin:/bin'):
+                for configured in ('', 'agy'):
+                    self.sidecar.SETTINGS['command_path'] = configured
+                    self.sidecar.handle_install_status(1, {})
+                    self.assertEqual(self.results[-1], {'notInstalled': {}})
+                    self.sidecar.handle_command_for_launch(1, {})
+                    self.assertEqual(self.results[-1]['command'], str(executable))
+
+    def test_path_install_takes_precedence_over_the_default_home_install(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            for relative in ('.local/bin/agy', 'path-bin/agy'):
+                executable = home/relative
+                executable.parent.mkdir(parents=True)
+                executable.write_text('#!/bin/sh\n')
+                executable.chmod(0o755)
+            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, PATH=str(home/'path-bin')):
+                self.sidecar.handle_command_for_launch(1, {})
+                self.assertEqual(self.results[-1]['command'], str(home/'path-bin/agy'))
+
+    def test_explicit_command_does_not_fall_back_to_another_install(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            executable = home/'.local/bin/agy'
+            executable.parent.mkdir(parents=True)
+            executable.write_text("#!/bin/sh\nprintf '[]\\n'\n")
+            executable.chmod(0o755)
+            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, PATH='/usr/bin:/bin'):
+                for configured in ('/missing/agy', 'custom-agy'):
+                    self.sidecar.SETTINGS['command_path'] = configured
+                    self.sidecar.handle_install_status(1, {})
+                    self.assertEqual(self.results[-1], {'agentUnavailable': {}})
+                    self.sidecar.handle_command_for_launch(1, {})
+                    self.assertEqual(self.results[-1]['command'], configured)
+
+    def test_non_executable_home_install_is_not_available(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            executable = home/'.local/bin/agy'
+            executable.parent.mkdir(parents=True)
+            executable.write_text('#!/bin/sh\n')
+            executable.chmod(0o644)
+            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, PATH='/usr/bin:/bin'):
+                self.sidecar.handle_install_status(1, {})
+                self.assertEqual(self.results[-1], {'agentUnavailable': {}})
 
     def test_stdio_initialize_translate_unknown_and_eof(self):
         requests = [dict(id=1,method='initialize',params={'settings':{}}),dict(id=2,method='translate_event',params={'context':{},'payload':{}}),dict(id=3,method='missing',params={})]

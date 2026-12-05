@@ -70,11 +70,12 @@ struct AntigravityTests {
     @Test
     func modelsUseNativeIDsAndRejectUnrecognizedCatalogs() throws {
         let models = try AntigravityPluginCore.parseModels("gemini-high\tGemini (High)\ngemini-low\tGemini (Low)\ngemini-high\tDuplicate\n")
-        #expect(models.map(\.id) == ["gemini-high", "gemini-low"])
-        #expect(models.allSatisfy { $0.efforts.isEmpty })
+        #expect(models.map(\.id) == ["gemini-low"])
+        #expect(models.first?.name == "Gemini")
+        #expect(models.first?.efforts == ["low", "high"])
         #expect(throws: AgentModelError.self) { try AntigravityPluginCore.parseModels("Log in first") }
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        #expect(core.modelSelection(lines: ["                 Gemini (High)"], models: models)?.model == "gemini-high")
+        #expect(core.modelSelection(lines: ["                 Gemini (High)"], models: models) == .init(model: "gemini-low", effort: "high"))
         #expect(core.modelSelection(lines: ["Switch to Gemini (High)"], models: models) == nil)
         #expect(core.supportsWorkflowCLI("1.5.18\n"))
         #expect(!core.supportsWorkflowCLI("1.6.0"))

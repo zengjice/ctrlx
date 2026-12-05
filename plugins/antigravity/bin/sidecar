@@ -183,6 +183,18 @@ def handle_translate_event(req_id, params):
     respond(req_id, result)
 
 
+def agent_command():
+    command = SETTINGS.get('command_path') or 'agy'
+    if command != 'agy':
+        return command
+    found = shutil.which(command)
+    if found:
+        return found
+    # Finder-launched apps may not inherit the user's local-bin PATH entry.
+    installed = Path.home()/'.local/bin/agy'
+    return str(installed) if installed.is_file() and os.access(installed, os.X_OK) else command
+
+
 def cli(params, arguments):
     env = dict(os.environ)
     root = (params or {}).get('configRoot')
@@ -190,7 +202,7 @@ def cli(params, arguments):
         if not os.path.isabs(root):
             raise ValueError('Choose an absolute Antigravity Gemini configuration directory.')
         env['ANTIGRAVITY_GEMINI_DIR'] = root
-    result = subprocess.run([SETTINGS.get('command_path') or 'agy', *arguments], env=env,
+    result = subprocess.run([agent_command(), *arguments], env=env,
                             input='', capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise ValueError((result.stderr or result.stdout or 'Antigravity CLI failed.')[-2000:])
@@ -286,7 +298,7 @@ def handle_apply_settings(req_id, params):
 
 
 def handle_command_for_launch(req_id, params):
-    respond(req_id, dict(command=SETTINGS.get('command_path') or 'agy', args=['--settings', '{"altScreenMode":"always"}'], env={}) if SETTINGS.get('auto_run', True) else None)
+    respond(req_id, dict(command=agent_command(), args=['--settings', '{"altScreenMode":"always"}'], env={}) if SETTINGS.get('auto_run', True) else None)
 
 
 def handle_uninstall(req_id, params):
