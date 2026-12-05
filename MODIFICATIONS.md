@@ -7,6 +7,20 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.18 — Workflow output, faster Room Notes and CLI controls
+
+- View the latest output in Workflow run details. Start from a Quick start
+  template aligned with the main development flow, or override tasks and roles
+  when starting a run from the CLI.
+- Open Room Notes directly from the toolbar and create notes from the New menu.
+  Preserve images when pasting note content into Workflow steps or terminals.
+- Reduce transfer and refresh work when editing remote Room Notes. Compatible
+  Hosts send incremental note updates and image changes.
+- Use the CLI to manage Room Notes and their status, import or export note
+  images, manage Host caches, and run a Relay speed test.
+- Use consistent Agent and Workflow notifications and view unified Relay
+  traffic in the reorganized Mac settings.
+
 ## 3.1.17 — Room Note acceptance, Antigravity controls and Relay speed tests
 
 - Move Room Notes between Active, Pending Acceptance and Done, with easier
