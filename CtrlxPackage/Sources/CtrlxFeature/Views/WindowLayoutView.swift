@@ -1505,12 +1505,9 @@
                         }
                         .disabled(!resourceNavigationEnabled)
                     }
-                    RoomNotesButton { newNote in
-                        guard let id = sharedTabSessionID else { return }
-                        notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
-                    }
-                    .disabled(sharedTabSessionID == nil || !relayClient.isHostConnected)
-                    .accessibilityIdentifier("agent-notes-open")
+                    RoomNotesButton { showRoomNotes(newNote: false) }
+                        .disabled(sharedTabSessionID == nil || !relayClient.isHostConnected)
+                        .accessibilityIdentifier("agent-notes-open")
                     if window != nil || relayClient.hostSupportsIndependentResources {
                         windowActions(window, scope: scope)
                     }
@@ -1561,6 +1558,7 @@
                 canCreateIndependentResources: relayClient.hostSupportsIndependentResources,
                 isCreatingWindow: isCreatingWindow,
                 forkUnavailableReason: agentForkUnavailableReason(),
+                onNewNote: sharedTabSessionID == nil ? nil : { showRoomNotes(newNote: true) },
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
                 restartUnavailableReason: roomStore.agentRestartUnavailableReason(hostID: hostId, isConnected: relayClient.isHostConnected),
@@ -1574,6 +1572,11 @@
                     performWindowTabAction(action, preferredPaneID: scope.sourcePaneID, returnPane: returnPane)
                 }
             )
+        }
+
+        private func showRoomNotes(newNote: Bool) {
+            guard let id = sharedTabSessionID, relayClient.isHostConnected else { return }
+            notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
         }
 
         private func openWorkflow(for pane: PaneState) {

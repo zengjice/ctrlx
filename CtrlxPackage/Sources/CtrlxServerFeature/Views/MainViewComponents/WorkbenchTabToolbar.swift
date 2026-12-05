@@ -26,9 +26,9 @@ struct WorkbenchTabToolbar: View {
                 }
                 .help("Return to this tab's source terminal")
             }
-            RoomNotesButton { showNotes?($0) }
+            RoomNotesButton { showNotes?(false) }
                 .disabled(showNotes == nil)
-                .help("Create a note or view this Room's notes")
+                .help("Show this Room's notes")
                 .accessibilityIdentifier("agent-notes-open")
             Group {
                 if files.count > 1 {
@@ -59,8 +59,11 @@ struct WorkbenchTabToolbar: View {
                     }
                     .disabled(!item.isEnabled)
                 }
+                Button { showNotes?(true) } label: { Label("New Note", symbol: .noteText) }
+                    .disabled(showNotes == nil)
+                    .accessibilityIdentifier("workbench-new-note")
             } label: { Label("New Tab", symbol: .plus) }
-                .help("New Agent, Terminal, Files or Browser tab")
+                .help("Create an Agent, Terminal, resource tab or note")
                 .accessibilityIdentifier("workbench-new-tab")
 
             fork.disabled(!showsTerminal)

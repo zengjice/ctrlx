@@ -1,19 +1,16 @@
 import SwiftUI
 
 public struct RoomNotesButton: View {
-    private let show: (Bool) -> Void
+    private let action: () -> Void
 
-    public init(show: @escaping (Bool) -> Void) {
-        self.show = show
+    public init(action: @escaping () -> Void) {
+        self.action = action
     }
 
     public var body: some View {
-        Menu {
-            Button { show(true) } label: { Label("New Note", symbol: .plus) }
-            Button { show(false) } label: { Label("Show Notes", symbol: .rectangleStack) }
-        } label: {
-            Label("Notes", symbol: .noteText)
+        Button(action: action) {
+            Label("Show Notes", symbol: .noteText)
         }
-        .accessibilityIdentifier("room-notes-menu")
+        .accessibilityIdentifier("room-notes-open")
     }
 }
