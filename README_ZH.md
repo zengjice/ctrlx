@@ -123,7 +123,7 @@ CtrlX 以 [GNU AGPL-3.0](LICENSE) 发布。已发布二进制和托管中继服�
 | | 远程剪贴板 | 复制 Host 文件里的文字或图片到当前设备，也可把剪贴板图片粘贴到 Host 目录。 |
 | | 截图标注 | 在文件预览、网页或模拟器里圈出问题，把标注图放进所选 Agent 的输入框。 |
 | | Room 便签 | 由 Host 为各 Room 保存要点、命令和待办，在 Mac 和 iOS 上随时查看或补充。 |
-| **Agent 协作** | 全局 Agent · Orbie | 在本机启用 Orbie，到 **Settings → General → Orbie** 设好快捷键，就能从任意 Mac App 唤起同一段对话。 |
+| **Agent 协作** | 全局 Agent · Orbie | 从 Mac 工具栏打开 **Orbie** 面板，选择 **Set Up Orbie…** 或 **Enable Orbie**。然后到 **Settings → Keyboard Shortcuts → Orbie** 设置全局快捷键，即可在任意 Mac App 中唤起同一段对话。 |
 | | 任务分身 · Orbiter | 从 Orbie 的对话分出一个 Orbiter，让它带着已有上下文独立处理支线。 |
 | | 快速 Fork | 在 Mac 的 Codex 或 Claude Code 标签按 ⌘F 分出新对话，可在 **Target Provider** 选择同一 CLI 已配置的另一家服务。要隔离代码改动，可从 Fork 菜单新建 Git worktree。 |
 | | 模型与推理强度 | 在支持模型切换的 Agent 标签里，把常用模型和推理强度放到状态栏，等 Agent 空闲时点选切换。 |

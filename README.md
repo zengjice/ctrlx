@@ -126,7 +126,7 @@ version and source information through `/version` and `/source`. See
 | | Remote clipboard | Copy text or images from Host files to your device, or paste an image from your clipboard into a Host folder. |
 | | Screenshot annotations | Mark a problem in a file preview, web page or simulator and add the image to the agent draft you choose. |
 | | Room notes | Save useful details, commands and to-dos per Room on the Host; revisit or add to them from Mac and iOS. |
-| **Working with agents** | Orbie, your global agent | Enable Orbie on your Mac and set a shortcut in **Settings → General → Orbie** to open the same conversation from any Mac app. |
+| **Working with agents** | Orbie, your global agent | Open **Orbie** from the Mac toolbar and choose **Set Up Orbie…** or **Enable Orbie**. Set a global shortcut in **Settings → Keyboard Shortcuts → Orbie** to open the same conversation from any Mac app. |
 | | Orbiters | Fork an Orbiter from your conversation with Orbie so it can handle a side task independently with the context you’ve already shared. |
 | | Quick Fork | Press ⌘F in a Codex or Claude Code tab on Mac to fork a conversation. **Target Provider** lets you choose another provider configured for the same CLI. For separate code changes, create a Git worktree from the Fork menu. |
 | | Model and reasoning effort | On supported agent tabs, put your preferred models and effort levels in the status bar and switch between them when the agent is idle. |
