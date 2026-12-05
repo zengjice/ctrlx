@@ -297,6 +297,56 @@ struct AgentWorkflowRequestTests {
         #expect(ended.summary.id == run.summary.id && ended.summary.status == .ended)
     }
 
+    @Test
+    func listMembershipKeepsSavedRoleBindingsSeparateFromAnActiveRun() async throws {
+        let f = try await fixture(count: 2)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let active = try await start(f)
+        var rebound = f.definition
+        let role = try #require(rebound.nodes.first?.agentInstanceID)
+        rebound.agentTargets = [role: f.instances[1].target]
+        let saved = try await f.service.save(rebound, expectedRevision: rebound.revision)
+        let definitions = try #require(await f.service.handle(.init(.definitions(offset: 0))).definitions)
+        #expect(definitions.items.first { $0.id == saved.id }?.agentIDs == [f.instances[1].agentID])
+        let runs = try #require(await f.service.handle(.init(.runs(offset: 0))).runs)
+        #expect(runs.items.first { $0.id == active.summary.id }?.agentIDs == [f.instances[0].agentID])
+        let paused = try await f.service.pause(runID: active.summary.id, expectedRevision: active.summary.revision)
+        let duplicate = try await f.service.handle(.init(.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(),
+            authorizationExpiresAt: now.addingTimeInterval(3_600), roleBindings: [role: f.instances[0].target]
+        ), expectedHostID: f.hostID))
+        #expect(paused.status == .paused && duplicate.run == nil)
+        #expect(duplicate.startRejection?.conflicts.map(\.id) == [active.summary.id])
+    }
+
+    @Test
+    func participatingDefinitionPagesKeepTheResponseWithinItsByteBudget() async throws {
+        let f = try await fixture(count: 32)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let nodes = f.instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
+        for _ in 0..<41 {
+            let definition = AgentWorkflowDefinition(
+                name: String(repeating: "\"", count: 256),
+                hostID: f.hostID,
+                nodes: nodes,
+                edges: zip(nodes, nodes.dropFirst()).map { .init(source: $0.0.id, target: $0.1.id) },
+                entryNodeID: nodes[0].id
+            )
+            _ = try await f.service.save(definition, expectedRevision: nil)
+        }
+        var offset: Int? = 0, received = 0, pages = 0
+        while let current = offset {
+            let response = try await f.service.handle(.init(.definitions(offset: current)))
+            let page = try #require(response.definitions)
+            #expect(try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes)
+            #expect(page.items.allSatisfy { $0.agentIDs != nil })
+            received += page.items.count
+            pages += 1
+            offset = page.nextOffset
+        }
+        #expect(received == 42 && pages > 1)
+    }
+
     @Test(arguments: [false, true])
     func terminalControlKeepsTheTargetReservationUntilTheOldRunEnds(reusesPID: Bool) async throws {
         let f = try await fixture()
@@ -530,7 +580,14 @@ struct AgentWorkflowRequestTests {
             try $0.succeed(.init(invocationID: invocationID, nativeTurnID: "turn", text: body, completedAt: now), instance: f.instances[0], now: now)
         }
         for operation in [ManageAgentWorkflows.Operation.runs(offset: 0), .run(runID), .invocations(runID: runID, offset: 0)] {
-            let response = try await f.service.handle(.init(operation))
+            var response = try await f.service.handle(.init(operation))
+            #expect(try JSONEncoder().encode(response).count < 32 * 1_024)
+            if let preview = response.run?.notification?.resultSummary {
+                #expect(preview == NotificationCopy.preview(body, maximumUTF8Bytes: 480))
+                #expect(preview.utf8.count <= 480)
+            }
+            // Notifications deliberately include a bounded result preview.
+            response.run?.notification = nil
             let json = try String(decoding: JSONEncoder().encode(response), as: UTF8.self)
             #expect(!json.contains("secret-output-marker"))
             #expect(!json.contains("native-log"))

@@ -59,7 +59,6 @@ struct WindowTabMenuState: Equatable, Sendable {
     var restartingAgentPaneIDs: Set<String> = []
     var showsHookTrust = false
     var canTrustHooks = false
-    var showsWorkflow = false
     var canCopy = false
     var sendsMouseEvents = false
     var hasActiveSession = false

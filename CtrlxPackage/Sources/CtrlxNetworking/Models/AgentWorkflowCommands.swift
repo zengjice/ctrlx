@@ -132,13 +132,20 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let revision: Int
     public let nodeCount: Int
     public let tags: [String]?
+    /// Stable role bindings supplied by Host list requests; older Hosts omit them.
+    public let agentIDs: [AgentID]?
 
     public init(_ definition: AgentWorkflowDefinition) {
+        self.init(definition, includingAgents: false)
+    }
+
+    public init(_ definition: AgentWorkflowDefinition, includingAgents: Bool) {
         self.id = definition.id
         self.name = definition.name
         self.revision = definition.revision
         self.nodeCount = definition.nodes.count
         self.tags = definition.tags
+        self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
     }
 }
 
@@ -154,10 +161,15 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let issue: String?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
+    public let agentIDs: [AgentID]?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
 
     public init(_ run: AgentWorkflowRun) {
+        self.init(run, includingAgents: false)
+    }
+
+    public init(_ run: AgentWorkflowRun, includingAgents: Bool) {
         self.id = run.id
         self.definitionID = run.definition.id
         self.name = run.definition.name
@@ -168,6 +180,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.status = run.status
         self.issue = run.issue
         self.agentNames = run.instances.map(\.displayName)
+        self.agentIDs = includingAgents ? run.instances.map(\.agentID) : nil
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
     }

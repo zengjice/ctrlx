@@ -32,6 +32,7 @@ public struct WorkflowPaneStatusLabel: View {
 public struct AgentWorkflowControlButton: View {
     let endpoint: AgentWorkflowEndpoint
     let pane: WorkspacePaneIdentity
+    private let openWorkflows: (() -> Void)?
     private let openRun: ((AgentWorkflowNotificationTarget) -> Void)?
     @Environment(\.agentWorkflowNavigation) private var navigation
     @Environment(\.scenePhase) private var scenePhase
@@ -43,14 +44,27 @@ public struct AgentWorkflowControlButton: View {
     @State private var error: String?
     @State private var authorizationRun: AgentWorkflowRunState?
 
-    public init(endpoint: AgentWorkflowEndpoint, pane: WorkspacePaneIdentity, openRun: ((AgentWorkflowNotificationTarget) -> Void)? = nil) {
+    public init(endpoint: AgentWorkflowEndpoint, pane: WorkspacePaneIdentity, openWorkflows: (() -> Void)? = nil, openRun: ((AgentWorkflowNotificationTarget) -> Void)? = nil) {
         self.endpoint = endpoint
         self.pane = pane
+        self.openWorkflows = openWorkflows
         self.openRun = openRun
     }
 
     public var body: some View {
         Group {
+            Button {
+                if let openWorkflows {
+                    openWorkflows()
+                } else {
+                    navigation?.open(for: pane, route: endpoint.id)
+                }
+            } label: {
+                Label("View Workflows", symbol: .flowchart).labelStyle(.iconOnly)
+            }
+            .disabled(!endpoint.isConnected || !endpoint.isSupported || (navigation == nil && openWorkflows == nil))
+            .help("View this Agent's workflows")
+            .accessibilityIdentifier("workflow-terminal-list")
             if let run, let hostID {
                 WorkflowTerminalStatus(run: run, hostID: hostID, offline: !endpoint.isConnected) {
                     let target = AgentWorkflowNotificationTarget(hostID: hostID, runID: run.summary.id, eventID: run.notification?.id ?? run.summary.id)

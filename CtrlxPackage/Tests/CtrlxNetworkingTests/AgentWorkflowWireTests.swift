@@ -5,6 +5,26 @@ import Foundation
 import Testing
 
 struct AgentWorkflowWireTests {
+    @Test
+    func listParticipationIsOptionalAndDoesNotExpandOrdinarySummaries() throws {
+        let hostID = UUID(), roleID = UUID(), unusedID = UUID()
+        let target = AgentWorkflowTarget(hostID: hostID, windowID: UUID(), paneID: UUID())
+        let node = AgentWorkflowNode(name: "Developer", agentInstanceID: roleID)
+        var definition = AgentWorkflowDefinition(name: "Role workflow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+        definition.participants = [.init(agentInstanceID: roleID, name: "Developer"), .init(agentInstanceID: unusedID, name: "Unused")]
+        definition.agentTargets = [roleID: target, unusedID: .init(hostID: hostID, windowID: UUID(), paneID: UUID())]
+        let ordinary = AgentWorkflowDefinitionSummary(definition)
+        let listed = AgentWorkflowDefinitionSummary(definition, includingAgents: true)
+        #expect(ordinary.agentIDs == nil && listed.agentIDs == [target.agentID])
+        #expect(try JSONDecoder().decode(AgentWorkflowDefinitionSummary.self, from: JSONEncoder().encode(ordinary)).agentIDs == nil)
+        #expect(try JSONDecoder().decode(AgentWorkflowDefinitionSummary.self, from: JSONEncoder().encode(listed)) == listed)
+        let run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        #expect(AgentWorkflowRunSummary(run).agentIDs == nil)
+        let summary = AgentWorkflowRunSummary(run, includingAgents: true)
+        #expect(summary.agentIDs == [])
+        #expect(try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONEncoder().encode(summary)) == summary)
+    }
+
     @Test(arguments: [false, true])
     func runSummariesIncludeAgentsAndDecodeOlderHosts(contentOnly: Bool) throws {
         let hostID = UUID()

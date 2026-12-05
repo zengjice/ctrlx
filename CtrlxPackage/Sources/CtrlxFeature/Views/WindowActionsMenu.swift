@@ -7,7 +7,6 @@
         let state: WindowTabMenuState
         let windowActions: WindowTabActions
         let trustHooks: @MainActor () -> Void
-        let openWorkflow: @MainActor () -> Void
         let copyText: @MainActor () -> Void
         let setMouseReporting: @MainActor (Bool) -> Void
         let setYoloMode: @MainActor (Bool) -> Void
@@ -40,13 +39,6 @@
                                 .accessibilityIdentifier("trust-all-pending-hooks")
                             }
                             windowActions.agentSessionActions
-                        }
-                    }
-                    if state.showsWorkflow {
-                        Section {
-                            Button { choose(openWorkflow) } label: {
-                                Label("View Workflow", symbol: .flowchart)
-                            }.disabled(!state.isConnected)
                         }
                     }
                     Section {

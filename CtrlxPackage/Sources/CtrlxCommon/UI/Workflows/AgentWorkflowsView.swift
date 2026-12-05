@@ -52,7 +52,6 @@ public struct AgentWorkflowsView: View {
             .navigationDestination(for: AgentWorkflowNavigation.Destination.self) { destination in
                 if let endpoint = endpoints().first(where: { $0.id == destination.route }) {
                     let open: (AgentWorkflowInstance) -> Void = { instance in
-                        navigation.remember(instance, route: endpoint.id)
                         openAgent(endpoint.id, instance)
                     }
                     let create = createAgent.map { action in { hostID in try await action(endpoint.id, hostID) } }
@@ -63,6 +62,8 @@ public struct AgentWorkflowsView: View {
                         AgentWorkflowConfigurationView(endpoint: endpoint, hostID: hostID, definitionID: id, openAgent: open, createAgent: create, navigation: navigation)
                     case let .run(_, hostID, id):
                         AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: id, openAgent: open)
+                    case let .agent(_, pane):
+                        AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: navigation, openAgent: open)
                     }
                 } else {
                     ContentUnavailableView("Host unavailable", image: Symbols.exclamationmarkTriangle.rawValue)
@@ -83,7 +84,7 @@ public struct AgentWorkflowsView: View {
 }
 
 @MainActor
-private struct AgentWorkflowListLink<Content: View>: View {
+struct AgentWorkflowListLink<Content: View>: View {
     let destination: AgentWorkflowNavigation.Destination
     let navigation: AgentWorkflowNavigation
     @ViewBuilder let content: Content

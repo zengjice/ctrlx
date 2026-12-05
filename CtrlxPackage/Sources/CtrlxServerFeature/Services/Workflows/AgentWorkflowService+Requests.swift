@@ -34,7 +34,7 @@ extension AgentWorkflowService {
             let instances = offset == 0 ? try await refreshInstancesCatalog() : archive.instances
             response.instances = try Self.page(instances, offset: offset)
         case let .definitions(offset):
-            response.definitions = try Self.page(archive.definitions.map(AgentWorkflowDefinitionSummary.init), offset: offset)
+            response.definitions = try Self.page(archive.definitions.map { AgentWorkflowDefinitionSummary($0.resolvingAgents(in: archive.instances), includingAgents: true) }, offset: offset)
         case let .definition(id):
             guard let definition = archive.definitions.first(where: { $0.id == id }) else {
                 throw AgentWorkflowError("This workflow configuration no longer exists.")
@@ -54,7 +54,7 @@ extension AgentWorkflowService {
             }
             response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .runs(offset):
-            response.runs = try Self.page(archive.runs.reversed().map(AgentWorkflowRunSummary.init), offset: offset)
+            response.runs = try Self.page(archive.runs.reversed().map { AgentWorkflowRunSummary($0, includingAgents: true) }, offset: offset)
         case let .run(id):
             response.run = try AgentWorkflowRunState(Self.run(id, in: archive), currentInstances: archive.instances)
         case let .acknowledgeNotification(runID, eventID):
