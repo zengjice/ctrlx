@@ -45,8 +45,11 @@ and event translation. Mac and iOS use the existing shared Host protocols.
 
 1. Install `agy` using Google's installation instructions, then complete its
    initial terminal setup and login yourself.
-2. In CtrlX Settings → Agents → Antigravity CLI, select Install. Set Command Path
-   if `agy` is not on the Host's PATH.
+2. In CtrlX Settings → Agents → Antigravity CLI, select Install. CtrlX finds `agy`
+   on the Host's PATH, then checks `~/.local/bin/agy` when PATH has no match.
+   Availability checks, plugin installation and New Agent use the same executable.
+   Set Command Path for another installation; explicit custom commands take
+   precedence and are never silently replaced by the default installation.
 3. Restart `agy` to load the native plugin, and submit a normal prompt to confirm
    its conversation and hook before starting an automated workflow.
 
