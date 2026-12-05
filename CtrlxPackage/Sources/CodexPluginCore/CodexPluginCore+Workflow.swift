@@ -1,7 +1,11 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
 
-extension CodexPluginCore: AgentWorkflowProviding {
+extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
+    public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {
+        .inline("/rename")
+    }
+
     public nonisolated var workflowCLIVersionSupport: String? {
         distribution.automationVersionPolicy.supportedVersions
     }

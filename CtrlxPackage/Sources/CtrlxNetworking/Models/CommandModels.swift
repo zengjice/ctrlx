@@ -1608,6 +1608,8 @@ public struct CommandResponseMessage: Codable, Sendable {
     /// True only after the Host sent the opener or already handled this queue.
     /// Missing on older Hosts; a generic success is not an acknowledgement.
     public let codexQuestionsHandled: Bool?
+    /// The tab rename succeeded, but the native Agent title could not be synchronized.
+    public let agentSessionRenameWarning: String?
 
     public init(
         commandId: UUID,
@@ -1638,6 +1640,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         agentHookTrust: AgentHookTrustResult? = nil,
         agentHooksRefreshed: Bool? = nil,
         codexQuestionsHandled: Bool? = nil,
+        agentSessionRenameWarning: String? = nil,
         unchangedResponseID: String? = nil,
         responseGeneratedAt: Date? = nil
     ) {
@@ -1671,6 +1674,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.agentHookTrust = agentHookTrust
         self.agentHooksRefreshed = agentHooksRefreshed
         self.codexQuestionsHandled = codexQuestionsHandled
+        self.agentSessionRenameWarning = agentSessionRenameWarning
     }
 
     public static func success(for commandId: UUID, paneId: String? = nil) -> CommandResponseMessage {

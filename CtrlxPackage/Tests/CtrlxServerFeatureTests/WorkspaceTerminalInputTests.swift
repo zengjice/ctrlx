@@ -158,7 +158,7 @@ struct WorkspaceTerminalInputTests {
             try #require(split.isSuccess)
             let closed = try await run(["kill-pane", "-t", "%0"])
             try #require(closed.isSuccess)
-            let name = "rename 'quote' ; 中文"
+            let name = "-rename 'quote' ; 中文 #tag #{pane_id}"
             try await tmux.renameWindow(target: "@0", name: name, expectedWorkspacePane: current)
             #expect(try await run(["display-message", "-p", "-t", "@0", "#{window_name}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) == name)
             try await tmux.renameWindow(target: "input:0", name: "legacy")

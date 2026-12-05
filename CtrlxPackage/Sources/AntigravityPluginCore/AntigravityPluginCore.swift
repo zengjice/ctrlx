@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, PluginDeferredIngress {
+public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSessionRenaming, PluginDeferredIngress {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
@@ -133,6 +133,10 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, PluginDe
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
         .init(prompt: "> ", enclosedByRules: true)
+    }
+
+    public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {
+        .inline("/rename")
     }
 
     public nonisolated var workflowCLIVersionSupport: String? {

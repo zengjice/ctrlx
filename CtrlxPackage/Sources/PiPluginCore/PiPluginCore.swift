@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around the existing pi sidecar transport.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor PiPluginCore: PluginCore, AgentWorkflowProviding {
+public actor PiPluginCore: PluginCore, AgentWorkflowProviding, AgentSessionRenaming {
     public static let pluginID = "pi"
     public nonisolated let sidecar: any PluginCore
     var command = "pi"
@@ -77,6 +77,10 @@ public actor PiPluginCore: PluginCore, AgentWorkflowProviding {
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
         .init(prompt: "", enclosedByRules: true, drawsInverseCursor: true, pendingInputHints: ["Queued", "follow-up", "steering"])
+    }
+
+    public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {
+        .inline("/name")
     }
 
     public nonisolated var workflowCLIVersionSupport: String? {

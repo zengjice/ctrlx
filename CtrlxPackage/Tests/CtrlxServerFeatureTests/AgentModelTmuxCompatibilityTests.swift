@@ -103,6 +103,23 @@ struct AgentModelTmuxCompatibilityTests {
         #expect(throws: AgentWorkflowError.self) { try AgentWorkflowTerminalCapture.parse(output) }
     }
 
+    @Test("Only single-line Agent conversation titles can reach the terminal", arguments: ["", "first\nsecond", "first\u{2028}second", "title\u{1b}[201~"])
+    func rejectsInvalidRenameTitles(_ title: String) {
+        #expect(!AgentTabRenameInput.validTitle(title))
+    }
+
+    @Test("OpenCode confirms the rename entry before pressing Return", arguments: [true, false])
+    func openCodeRenameMenu(renameFirst: Bool) {
+        let rename = "  ┃ /rename       Rename session                 ┃"
+        let review = "  ┃ /review       review changes                 ┃"
+        let screen = AgentWorkflowTerminalCapture(
+            ansi: ["", renameFirst ? rename : review, renameFirst ? review : rename, "  ┃", "  ┃  /rename", "  ┃  Build · Test Model", ""].joined(separator: "\n"),
+            width: 80, height: 7, cursorX: 12, cursorY: 4, cursorVisible: true,
+            bracketedPaste: true, inCopyMode: false, foregroundCommand: "opencode"
+        )
+        #expect(AgentTabRenameInput.isFirstSlashOption(screen, command: "/rename", title: "Rename Session") == renameFirst)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CTRLX_TMUX_COMPAT_EXECUTABLE"] != nil), arguments: [true, false])
     func nativeServerCaptureAndInputGuard(pasteEnabled: Bool) async throws {
         try await withDependencies {
@@ -185,6 +202,27 @@ struct AgentModelTmuxCompatibilityTests {
                 #expect(buffers.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) == "kept-buffer")
                 let kept = try await run(["show-buffer", "-b", "kept-buffer"])
                 #expect(kept.stdoutString == "untouched")
+
+                // The title remains a single paste, even with characters that
+                // are significant to tmux's command and format parsers.
+                let title = "CtrlX 中文 'quotes' ; #[bold] #{pane_id}"
+                #expect(AgentTabRenameInput.validTitle(title))
+                let rename = "/rename \(title)"
+                let bytes = Data("\u{1b}[200~\(rename)\u{1b}[201~\r".utf8)
+                let wrongWindow = try AgentModelTmuxSubmission.pasteCommands(rename, bytes: bytes, paneID: pane.info.paneId, capture: screen, activeWindow: "@99")
+                let denied = try await service.runWorkspaceCommand(wrongWindow, target: pane.info.paneId, identity: pane.identity)
+                #expect(denied.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) == AgentModelTmuxSubmission.rejection)
+                #expect(try Data(contentsOf: received) == expected)
+                let renameCommands = try AgentModelTmuxSubmission.pasteCommands(rename, bytes: bytes, paneID: pane.info.paneId, capture: screen, activeWindow: pane.info.stableWindowId)
+                _ = try await service.runWorkspaceCommand(renameCommands, target: pane.info.paneId, identity: pane.identity)
+                let renamed = expected + (pasteEnabled ? bytes : Data((rename + "\r").utf8))
+                for _ in 0..<100 {
+                    if try Data(contentsOf: received).count >= renamed.count {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(try Data(contentsOf: received) == renamed)
             }
         } catch {
             _ = try? await run(["kill-server"])

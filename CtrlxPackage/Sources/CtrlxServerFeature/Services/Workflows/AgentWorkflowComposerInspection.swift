@@ -155,7 +155,23 @@ enum AgentWorkflowComposerInspection {
                 let value = text(index)
                 return value.count >= capture.width - 1 && value.allSatisfy { $0 == "─" }
             }
-            guard isRule(row - 1), isRule(row + 1) else { return (.draft, nil) }
+            func isTitledTopRule() -> Bool {
+                guard
+                    composer.allowsTitleInTopRule, row > 0,
+                    let top = terminal.getLine(row: row - 1), let bottom = terminal.getLine(row: row + 1) else { return false }
+                // Claude places the title inside the rule, with the same
+                // border styling at both edges as the solid lower rule.
+                guard
+                    [0, capture.width - 1].allSatisfy({ column in
+                        terminal.getCharacter(for: top[column]) == "─" && top[column].attribute == bottom[0].attribute
+                    }) else { return false }
+                let value = text(row - 1)
+                let leading = value.prefix(while: { $0 == "─" }).count
+                let trailing = value.reversed().prefix(while: { $0 == "─" }).count
+                let title = value.dropFirst(leading).dropLast(trailing)
+                return title.first == " " && title.last == " " && title.contains(where: { !$0.isWhitespace })
+            }
+            guard isRule(row + 1), isRule(row - 1) || isTitledTopRule() else { return (.draft, nil) }
         }
         if composer.enclosedByLeftBorder {
             // OpenCode's textarea has padding above/below it, followed by an

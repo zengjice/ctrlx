@@ -2,7 +2,11 @@ import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 
-extension ClaudeCodePluginCore: AgentWorkflowProviding {
+extension ClaudeCodePluginCore: AgentWorkflowProviding, AgentSessionRenaming {
+    public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {
+        .inline("/rename")
+    }
+
     public nonisolated var workflowCLIVersionSupport: String? {
         AgentCLIVersionPolicy.claudeCode.supportedVersions
     }
@@ -12,7 +16,7 @@ extension ClaudeCodePluginCore: AgentWorkflowProviding {
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
-        .init(prompt: "❯ ", enclosedByRules: true, drawsInverseCursor: true)
+        .init(prompt: "❯ ", enclosedByRules: true, drawsInverseCursor: true, allowsTitleInTopRule: true)
     }
 
     public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {

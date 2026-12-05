@@ -4139,16 +4139,10 @@
                 // Handle window rename — pushes updated state so connected
                 // viewers see the new tab name.
                 if case let .setWindowName(spec) = command.command {
-                    let trimmed = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else {
-                        return .failure(for: command.id, error: "Window name must not be empty")
-                    }
+                    guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
                     do {
-                        try await tmux.renameWindow(target: spec.windowId, name: trimmed, expectedWorkspacePane: command.expectedWorkspacePane)
-                        let allPanes = await tmux.refreshPanes()
-                        winManager.updatePaneStates(from: allPanes)
-                        await connectionManager?.pushSessionStateToAll()
-                        return .success(for: command.id)
+                        let warning = try await renameTerminalWindow(spec.windowId, name: spec.name, expectedWorkspacePane: command.expectedWorkspacePane)
+                        return CommandResponseMessage(commandId: command.id, success: true, agentSessionRenameWarning: warning)
                     } catch {
                         return .failure(for: command.id, error: error.localizedDescription)
                     }

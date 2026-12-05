@@ -7,6 +7,7 @@ public struct AgentWorkflowComposer: Sendable {
     public let dimPlaceholder: String?
     public let allowsAnyDimPlaceholder: Bool
     public let enclosedByRules: Bool
+    public let allowsTitleInTopRule: Bool
     public let enclosedByLeftBorder: Bool
     public let drawsInverseCursor: Bool
     public let pendingInputHints: [String]
@@ -14,11 +15,12 @@ public struct AgentWorkflowComposer: Sendable {
     public let placeholderPrefix: String?
     public let placeholderForeground: UInt8?
 
-    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil) {
+    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, allowsTitleInTopRule: Bool = false) {
         self.prompt = prompt
         self.dimPlaceholder = dimPlaceholder
         self.allowsAnyDimPlaceholder = allowsAnyDimPlaceholder
         self.enclosedByRules = enclosedByRules
+        self.allowsTitleInTopRule = allowsTitleInTopRule
         self.enclosedByLeftBorder = enclosedByLeftBorder
         self.drawsInverseCursor = drawsInverseCursor
         self.pendingInputHints = pendingInputHints

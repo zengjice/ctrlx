@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around the existing OpenCode sidecar transport.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding {
+public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding, AgentSessionRenaming {
     public static let pluginID = "opencode"
     public nonisolated let sidecar: any PluginCore
     var command = "opencode"
@@ -76,6 +76,10 @@ public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding {
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
         .init(prompt: "┃  ", enclosedByLeftBorder: true, pendingInputHints: ["esc interrupt", "queued"], allowsLeadingWhitespace: true, placeholderPrefix: "Ask anything...", placeholderForeground: 8)
+    }
+
+    public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {
+        .dialog(command: "/rename", title: "Rename Session")
     }
 
     public nonisolated var workflowCLIVersionSupport: String? {

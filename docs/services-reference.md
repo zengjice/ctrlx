@@ -422,6 +422,13 @@ and window UUID in the same queue as `rename-window`. A replaced pane inside the
 same window does not invalidate a window rename. Rejection is shown to the user;
 older Hosts retain the optional-identity path.
 
+Saving an Agent tab title also asks the Host to rename the conversation in the
+window's active pane. The Host supports the native rename controls for Codex,
+Claude Code, Antigravity CLI, OpenCode, Pi and Traex on supported CLI versions.
+It verifies the conversation and checks for an idle, empty composer before
+sending input. If the session cannot be renamed, the tab title is saved and
+current Viewers show the reason.
+
 Session-name editors capture the original session action on Mac and iOS, including
 the Viewer's binding before any queued task. The Host checks the actual tmux server
 and session UUID in the same queue as `rename-session`, after checking name

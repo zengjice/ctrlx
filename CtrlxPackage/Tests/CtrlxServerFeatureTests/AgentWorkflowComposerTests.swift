@@ -1,4 +1,5 @@
 import AntigravityPluginCore
+import ClaudeCodePluginCore
 import CodexPluginCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -9,7 +10,7 @@ import Testing
 @MainActor
 struct AgentWorkflowComposerTests {
     private let codex = AgentWorkflowComposer(prompt: "› ", dimPlaceholder: "Ask Codex to do anything", pendingInputHints: ["Queued follow-up inputs"])
-    private let claude = AgentWorkflowComposer(prompt: "❯ ", enclosedByRules: true, drawsInverseCursor: true)
+    private let claude = ClaudeCodePluginCore().workflowComposer
 
     @Test("Antigravity's two-column empty prompt is ready without treating a draft as a placeholder")
     func antigravityInput() {
@@ -203,6 +204,25 @@ struct AgentWorkflowComposerTests {
         #expect(AgentWorkflowComposerInspection.readiness(multiline, composer: claude) == .draft)
         let ordinary = AgentWorkflowComposer(prompt: "❯ ", enclosedByRules: true)
         #expect(AgentWorkflowComposerInspection.readiness(empty, composer: ordinary) == .unavailable)
+    }
+
+    @Test("A renamed Claude conversation still accepts automatic input when its composer is empty", arguments: [42, 115])
+    func nativeClaudeTitledComposer(width: Int) {
+        // Claude Code 2.1.330 puts its title against the right edge of the top rule.
+        let color = "\u{1b}[38;5;244m"
+        let title = String(repeating: "─", count: width - 21) + " CtrlX 中文会话 123 ─"
+        let upper = color + title
+        let lower = color + String(repeating: "─", count: width)
+        let caret = "\u{1b}[39m❯\u{a0}\u{1b}[7m \u{1b}[0m"
+        func readiness(_ rows: [String]) -> AgentWorkflowReadiness {
+            AgentWorkflowComposerInspection.readiness(capture(rows, cursor: 1, width: width, visible: false), composer: claude)
+        }
+
+        #expect(readiness([upper, caret, lower]) == .ready)
+        #expect(readiness([upper, caret + "unsent draft", lower]) == .draft)
+        #expect(readiness([upper, caret, "unsent second line", lower]) == .draft)
+        #expect(readiness([title, caret, lower]) == .draft)
+        #expect(readiness([upper, caret, upper]) == .draft)
     }
 
     @Test

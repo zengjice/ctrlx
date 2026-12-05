@@ -983,8 +983,12 @@
                                 if case let .failure(error) = result {
                                     commandError = error.localizedDescription
                                 }
-                                if case let .success(response) = result, !response.success {
-                                    commandError = response.error
+                                if case let .success(response) = result {
+                                    if !response.success {
+                                        commandError = response.error
+                                    } else if let warning = response.agentSessionRenameWarning {
+                                        commandError = warning
+                                    }
                                 }
                             }
                         }

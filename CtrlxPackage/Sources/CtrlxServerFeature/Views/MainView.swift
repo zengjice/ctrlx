@@ -4149,15 +4149,17 @@ public struct MainView: View {
                     ).get()
                     if !response.success {
                         attachError = response.error
+                    } else if let warning = response.agentSessionRenameWarning {
+                        attachError = warning
                     }
                 } catch { attachError = error.localizedDescription }
             }
         } else if let identity = target.workspacePane {
             Task {
                 do {
-                    try await tmuxService.renameWindow(target: target.windowID, name: name, expectedWorkspacePane: identity)
-                    _ = await tmuxService.refreshPanes()
-                    await coordinator.connectedViewerManager?.pushSessionStateToAll()
+                    if let warning = try await coordinator.renameTerminalWindow(target.windowID, name: name, expectedWorkspacePane: identity) {
+                        attachError = warning
+                    }
                 } catch { attachError = error.localizedDescription }
             }
         }

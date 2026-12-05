@@ -3031,10 +3031,12 @@ final public class TmuxService {
     ///   - target: The window target in the form `sessionName:windowIndex`.
     ///   - name: The new window name.
     public func renameWindow(target: String, name: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+        // tmux expands formats in rename-window; preserve the entered title.
+        let literalName = name.replacingOccurrences(of: "#", with: "##")
         _ = try await runWorkspaceCommand([[
             "rename-window",
             "-t", target,
-            name,
+            "--", literalName,
         ]], target: target, identity: expectedWorkspacePane, scope: .window)
     }
 
