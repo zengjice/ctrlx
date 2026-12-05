@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
@@ -14,10 +15,14 @@ struct StableNotificationTransportTests {
     @Test("Offline APNs retains authenticated targets with or without answer actions", arguments: [false, true])
     func offlinePushCapabilities(hasAnswerAction: Bool) async throws {
         let relay = PhraseTestRelay()
+        let liveFrames = LockIsolated<[Data]>([])
         let app = try await Application.make(.testing)
         app.webSocket("api", "ws") { _, ws in
             ws.onBinary { ws, bytes in
                 let data = Data(bytes.readableBytesView)
+                if let message = try? JSONDecoder().decode(WebSocketMessage.self, from: data), case .encrypted = message {
+                    liveFrames.withValue { $0.append(data) }
+                }
                 Task { await relay.receive(data, from: ws) }
             }
         }
@@ -69,20 +74,38 @@ struct StableNotificationTransportTests {
 
             try await connect()
             let node = AgentWorkflowNode(name: "Summary", content: .init(text: "Done"))
-            let run = AgentWorkflowRun(definition: .init(name: "Review", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id), instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(60))
+            let instance = try AgentWorkflowInstance(
+                hostID: id.hostID, pluginID: pluginID, processID: 100, processRuntimeID: "runtime",
+                workspacePane: #require(pane.workspaceIdentity), paneID: "%1", conversationID: "A", displayName: "bugfix review",
+                workingDirectory: "/work", capabilities: nil, readiness: .ready
+            )
+            let run = AgentWorkflowRun(definition: .init(name: "Review", hostID: id.hostID, nodes: [node], edges: [], entryNodeID: node.id), instances: [instance], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(60))
             let notification = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .completed)
             #expect(await !host.sendWorkflowLiveNotification(notification))
             let pushesBeforeWorkflow = await relay.pushes.count
-            #expect(await host.sendCustomPushNotification(title: notification.title, body: notification.body, paneId: nil, eventType: notification.eventType, workflow: notification.target, includeLiveNotification: false))
+            #expect(await host.sendCustomPushNotification(title: notification.title, subtitle: notification.subtitle, body: notification.body, paneId: nil, eventType: notification.eventType, workflow: notification.target, includeLiveNotification: false))
             try await waitUntil { await relay.pushes.count == pushesBeforeWorkflow + 1 }
             let workflowPayload = try #require(await relay.pushes.last)
             let workflowContent = try await viewerEncryption.decrypt(workflowPayload.encryptedContent, as: NotificationContent.self)
             #expect(workflowContent.workflow == notification.target && workflowContent.agentID == nil)
+            #expect(workflowContent.subtitle == "bugfix review")
+            let native = TerminalNotificationService.content(
+                paneId: "system", notification: .init(title: notification.title, subtitle: notification.subtitle, body: notification.body, paneState: nil, workflow: notification.target), hostId: nil
+            )
+            #expect(native.subtitle == workflowContent.subtitle)
             try await checkPush(using: viewerEncryption, actionable: false) // not yet advertised
             try await hello(true, using: viewerEncryption)
             let framesBeforeWorkflow = await relay.encryptedFrames
+            let liveCount = liveFrames.value.count
             #expect(await host.sendWorkflowLiveNotification(notification))
             try await waitUntil { await relay.encryptedFrames > framesBeforeWorkflow }
+            let frame = try #require(liveFrames.value.dropFirst(liveCount).first)
+            let live = try await JSONDecoder().decode(WebSocketMessage.self, from: frame).decrypt(using: viewerEncryption)
+            guard case let .agentNotification(message) = live else {
+                throw AgentWorkflowError("Expected a Workflow live notification")
+            }
+            #expect(message.subtitle == workflowContent.subtitle)
+            #expect(message.workflow == notification.target)
             try await offline()
             try await checkPush(using: viewerEncryption, actionable: true)
             await host.disconnect() // Relay connection cleanup also preserves capability.

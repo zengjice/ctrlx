@@ -2001,8 +2001,17 @@ while preserving Agent destinations and current-request checks for questions
 and approvals. Distinct runs and paired Hosts keep separate groups.
 
 The Host atomically saves the latest notification intent with each run transition
-(schema 12); migration does not notify for historical completions. Submission
-results are recorded separately from run revisions. The Host retries unsuccessful
+(schema 12); migration does not notify for historical completions. Notification
+copy includes a subtitle listing the run's bound Agent names, matching the run
+list on Mac and iOS. The names are captured with the event and bounded to the
+notification subtitle's UTF-8 budget; older saved alerts without them remain
+readable. Local Mac, Mac Viewer and encrypted iOS APNs delivery use this same copy.
+Before sending a Workflow push, the Host measures the encrypted custom payload
+with both Base64 layers and JSON escaping, reserving 256 bytes for the Relay's
+placeholder alert and aggregated badge. Oversized pushes shorten only the title,
+subtitle and body; approval actions and Host/run/event identities remain intact.
+Short notifications and Mac desktop copy retain their original text.
+Submission results are recorded separately from run revisions. The Host retries unsuccessful
 destinations with bounded backoff, including after reconnect and restart. Mac
 Viewer live alerts and iOS APNs submissions are tracked independently; an offline
 Viewer does not make a live send successful just because the Host has a Relay

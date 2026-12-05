@@ -419,7 +419,7 @@ extension AppCoordinator {
         }
         if destination == "local" {
             try await terminalNotificationService.submitWorkflowNotification(.init(
-                title: event.title, body: event.body, paneState: nil,
+                title: event.title, subtitle: event.subtitle, body: event.body, paneState: nil,
                 agentID: event.agentID, eventType: event.eventType, workflow: event.target
             ))
         } else {

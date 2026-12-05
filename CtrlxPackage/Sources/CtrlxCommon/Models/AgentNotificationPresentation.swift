@@ -43,12 +43,12 @@ public struct AgentNotificationPresentation: Equatable, Sendable {
 
         let windowName = paneState.windowName.trimmingCharacters(in: .whitespacesAndNewlines)
         let contextTitle = windowName.isEmpty ? sessionName : "\(sessionName) · \(windowName)"
-        self.title = Self.truncated(
+        self.title = NotificationContent.truncatedContext(
             contextTitle,
             maximumUTF8Bytes: NotificationContent.maximumContextTitleBytes
         )
         self.subtitle = (subtitle ?? Self.statusTitle(for: title)).map {
-            Self.truncated(
+            NotificationContent.truncatedContext(
                 $0,
                 maximumUTF8Bytes: NotificationContent.maximumContextSubtitleBytes
             )
@@ -59,22 +59,6 @@ public struct AgentNotificationPresentation: Equatable, Sendable {
     private static func statusTitle(for title: String) -> String? {
         guard !title.isEmpty else { return nil }
         return title == "Session Idle" ? "Finished" : title
-    }
-
-    private static func truncated(_ value: String, maximumUTF8Bytes: Int) -> String {
-        guard value.utf8.count > maximumUTF8Bytes else { return value }
-
-        let ellipsis = "…"
-        let ellipsisBytes = ellipsis.utf8.count
-        var result = ""
-        var usedBytes = 0
-        for character in value {
-            let characterBytes = String(character).utf8.count
-            guard usedBytes + characterBytes + ellipsisBytes <= maximumUTF8Bytes else { break }
-            result.append(character)
-            usedBytes += characterBytes
-        }
-        return result + ellipsis
     }
 
     private static func removingRedundantContext(
