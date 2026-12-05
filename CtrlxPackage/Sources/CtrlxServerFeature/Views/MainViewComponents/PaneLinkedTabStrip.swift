@@ -418,6 +418,12 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         let progress = expandedGroup == id ? nil : panes.lazy.filter { windowIDs.contains($0.stableWindowId) }.effectiveProgress
         return Button { onSelect(member ?? first) } label: {
             HStack(spacing: 5) {
+                Symbols.checkmarkCircleFill.image
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(width: 12)
+                    .opacity(isSelected ? 1 : 0)
+                    .accessibilityHidden(true)
                 Text(name).lineLimit(1).frame(maxWidth: 125)
                 Text(members.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                 Symbols.chevronDown.image.font(.caption2)
@@ -426,7 +432,11 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
             .foregroundStyle(color)
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(color.opacity(isSelected ? 0.18 : 0.07), in: .rect(cornerRadius: 6))
-            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(color.opacity(0.55)).allowsHitTesting(false) }
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(color.opacity(isSelected ? 1 : 0.55), lineWidth: isSelected ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
             .overlay(alignment: .bottom) {
                 if let progress {
                     TerminalProgressBar(state: progress)

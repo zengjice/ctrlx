@@ -35,20 +35,11 @@ private struct TabStripItemStyleModifier: ViewModifier {
             .background(isSelected ? settings.theme.activeTabBackgroundColor : Color.clear)
             .overlay(alignment: .bottom) {
                 if isSelected {
-                    if settings.theme.workspaceColorScheme == .light {
-                        Rectangle()
-                            .fill(settings.theme.workspaceAccentColor)
-                            .frame(height: 3)
-                            .allowsHitTesting(false)
-                    } else if settings.theme.usesSubtleTabBorder {
-                        Rectangle()
-                            .fill(settings.theme.workspaceBorderColor)
-                            .frame(height: 1)
-                    } else {
-                        Rectangle()
-                            .fill(settings.theme.workspaceForegroundColor.opacity(0.45))
-                            .frame(height: 2)
-                    }
+                    Rectangle()
+                        .fill(settings.theme.workspaceAccentColor)
+                        .frame(height: 3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .overlay(alignment: .leading) {

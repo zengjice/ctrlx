@@ -45,6 +45,12 @@ matching presets; legacy Default Dark uses the previous app appearance.
 
 ## Mac tab actions
 
+Selected tabs keep a 3-point accent underline in both light and dark appearances.
+The selected tab group adds a checkmark and a thicker full-color outline, while
+retaining its group color. Local, Viewer and detached workbenches share these
+indicators, including each side of a split; selection does not rely on background
+shading alone.
+
 Click a collapsed tab group to activate the member shown in its title: the
 currently selected member, otherwise the last selected member on that side of
 the workbench. A group without a valid selection history opens its first member.
