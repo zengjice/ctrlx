@@ -337,7 +337,7 @@ struct AgentWorkflowNativeReviewLoopTests {
             _ = try await store.uploadAttachment(.finish(id: imageID, sha256: SHA256.hash(data: image).map { String(format: "%02x", $0) }.joined()))
             var draft = AgentWorkflowDefinition(name: "Native development and review", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "Implement the attached fixture image. USER_IMAGE_TASK", attachmentIDs: [imageID]))
             try AgentWorkflowReviewTemplate.apply(to: &draft, developerID: #require(instances.first { $0.pluginID == "codex" }?.id), reviewerID: #require(instances.first { $0.pluginID == "claude-code" }?.id))
-            draft.nodes[1].input.attachmentIDs = [imageID]
+            draft.nodes[2].input.attachmentIDs = [imageID]
             let definition = try await store.saveDefinition(draft, expectedRevision: nil)
             let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(180))
             await runner.schedule(runID: run.id)
@@ -353,7 +353,7 @@ struct AgentWorkflowNativeReviewLoopTests {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(latest).write(to: root.appendingPathComponent("native-run.json"))
             try #require(latest.status == .completed, Comment(rawValue: latest.issue ?? "Native sample did not finish."))
-            #expect(latest.round == 2 && latest.invocations.count == 8)
+            #expect(latest.round == 2 && latest.invocations.count == 7)
             #expect(zip(latest.instances, run.instances).allSatisfy { pair in pair.0.matchesProcess(pair.1) })
             if clearsConversation || freshCodex {
                 #expect(latest.instances.first { $0.pluginID == "codex" }?.conversationID != run.instances.first { $0.pluginID == "codex" }?.conversationID)
@@ -362,11 +362,11 @@ struct AgentWorkflowNativeReviewLoopTests {
             }
             #expect(latest.hasExitedLoop && latest.finishRequest == nil)
             #expect(latest.invocations.first { $0.nodeID == definition.nodes[5].id }?.result?.text == "COMMIT_DONE: fixture commit verified.")
-            #expect(latest.invocations.first { $0.nodeID == definition.nodes[6].id }?.result?.text == "MERGE_DONE: fixture branches verified.")
+            #expect(latest.invocations.first { $0.nodeID == definition.nodes[0].id }?.result?.text == "PREPARE_DONE: fixture branches verified.")
             #expect(latest.invocations.allSatisfy { $0.result?.text.contains("FIXTURE_ERROR") == false })
             #expect(latest.invocations.filter { $0.nodeID == definition.entryNodeID }.count == 1)
             #expect(latest.invocations.filter { $0.delivery.input.attachmentIDs == [imageID] }.count == 3)
-            for invocation in latest.invocations where invocation.nodeID == definition.nodes[1].id {
+            for invocation in latest.invocations where invocation.nodeID == definition.nodes[2].id {
                 #expect(!invocation.delivery.input.text.contains("USER_IMAGE_TASK"))
                 #expect(!invocation.delivery.input.text.contains("Answer from") && invocation.delivery.input.attachmentIDs == [imageID])
             }

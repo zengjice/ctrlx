@@ -103,7 +103,7 @@ struct AgentWorkflowEditor: View {
                     Section("Quick start") {
                         Button("Develop, review and repair…") { AgentWorkflowReviewTemplate.apply(to: &draft) }
                             .accessibilityIdentifier("workflow-review-template")
-                        Text("Adds Developer and Reviewer roles. Assign their Agents below, then review, repair, commit and merge after approval.")
+                        Text("Adds Developer and Reviewer roles. Assign their Agents below, then prepare, develop, review and repair. Commit after approval.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
