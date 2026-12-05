@@ -7,6 +7,20 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.17 — Room Note acceptance, Antigravity controls and Relay speed tests
+
+- Move Room Notes between Active, Pending Acceptance and Done, with easier
+  access to status controls in the notes fan.
+- Run Antigravity in a full-screen terminal, discover its default CLI install,
+  and choose the model and reasoning effort independently.
+- Keep shared terminal layout changes ordered and responsive. Make selected Mac
+  tabs easier to see and preserve application-cursor input after resume.
+- Simplify Workflow step controls, allow acceptance after context compaction,
+  and show participating Agents in Workflow notification subtitles.
+- Measure latency, jitter, upload and download from Relay settings. Speed tests
+  require a Relay that supports the new endpoint. Older Relays show an
+  unsupported message. See [self-hosting](docs/self-hosting.md#connection-speed-test).
+
 ## 3.1.16 — Room Notes, appearance and remote terminal responsiveness
 
 - Paste images inline in Room Notes and mark finished notes as Done to archive
