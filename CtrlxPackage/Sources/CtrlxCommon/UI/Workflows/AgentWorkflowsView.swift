@@ -203,7 +203,19 @@ private struct AgentWorkflowHostView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(run.name)
                                     runStatusLabel(run)
-                                    runAgentsLabel(run)
+                                    HStack(alignment: .firstTextBaseline, spacing: 16) {
+                                        runAgentsLabel(run)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        if let task = run.initialTaskPreview, !task.isEmpty {
+                                            Text(task)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .help(task)
+                                        }
+                                    }
                                     if let issue = run.issue {
                                         Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                     }

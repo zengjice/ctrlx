@@ -162,6 +162,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
+    /// Bounded preview of the run's frozen initial task; absent on older Hosts.
+    public let initialTaskPreview: String?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
 
@@ -181,6 +183,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.issue = run.issue
         self.agentNames = run.instances.map(\.displayName)
         self.agentIDs = includingAgents ? run.instances.map(\.agentID) : nil
+        self.initialTaskPreview = NotificationCopy.preview(run.definition.initialInput.text, maximumUTF8Bytes: 600)
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
     }

@@ -49,8 +49,28 @@ struct AgentWorkflowWireTests {
         #expect(try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: data) == summary)
         var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         legacy.removeValue(forKey: "agentNames")
+        legacy.removeValue(forKey: "initialTaskPreview")
         let old = try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONSerialization.data(withJSONObject: legacy))
         #expect(old.agentNames == nil && old.id == summary.id && old.status == summary.status)
+        #expect(old.initialTaskPreview == nil)
+    }
+
+    @Test(arguments: ["", "First line\n\nSecond line", String(repeating: "修复工作流 🛠️ ", count: 500)])
+    func runTaskPreviewsAreSingleLineBoundedAndRoundTrip(text: String) throws {
+        let node = AgentWorkflowNode(name: "Brief", content: .init(text: "Step instructions"))
+        let definition = AgentWorkflowDefinition(name: "Task preview", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: text))
+        let run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+        let summary = AgentWorkflowRunSummary(run)
+        let preview = try #require(summary.initialTaskPreview)
+        #expect(preview.utf8.count <= 600 && !preview.contains("\n"))
+        if text.isEmpty {
+            #expect(preview.isEmpty)
+        } else if text.hasPrefix("First") {
+            #expect(preview == "First line Second line")
+        } else {
+            #expect(preview.hasPrefix("修复工作流 🛠️") && preview.hasSuffix("…"))
+        }
+        #expect(try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONEncoder().encode(summary)) == summary)
     }
 
     @Test

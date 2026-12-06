@@ -345,7 +345,8 @@
                 ? instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
                 : [AgentWorkflowNode(name: "Brief", content: .init(text: "Task"))]
             let edges = zip(nodes, nodes.dropFirst()).map { AgentWorkflowEdge(source: $0.0.id, target: $0.1.id) }
-            let definition = AgentWorkflowDefinition(name: "Run agents fixture", hostID: hostID, nodes: nodes, edges: edges, entryNodeID: nodes[0].id)
+            let task = mode == "content" ? "" : "Improve the Workflow Runs list.\nShow the initial task beside the participating Agents. " + String(repeating: "Keep the preview on one line with an ellipsis. ", count: 30)
+            let definition = AgentWorkflowDefinition(name: "Run agents fixture", hostID: hostID, nodes: nodes, edges: edges, entryNodeID: nodes[0].id, initialInput: .init(text: task))
             try definition.validate()
             var run = AgentWorkflowRun(definition: definition, instances: mode == "agents" ? instances : [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
             run.status = completed ? .completed : .running
@@ -353,6 +354,7 @@
             if mode == "legacy" {
                 var encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(summary)) as? [String: Any])
                 encoded.removeValue(forKey: "agentNames")
+                encoded.removeValue(forKey: "initialTaskPreview")
                 summary = try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONSerialization.data(withJSONObject: encoded))
             }
             let endpoint = AgentWorkflowEndpoint(id: "run-agents-fixture", name: "Host", connected: { true }, supported: { true }) { request in
@@ -378,6 +380,28 @@
             try await waitUntil("Run Agent names") {
                 guard let row = element(rowID, in: window) else { return false }
                 return containsText(expected, in: row)
+            }
+            if mode == "agents" {
+                let expectedTask = try #require(summary.initialTaskPreview)
+                for width in [CGFloat(700), 420] {
+                    window.setContentSize(.init(width: width, height: 900))
+                    await Task.megaYield()
+                    hosting.layoutSubtreeIfNeeded()
+                    let row = try #require(element(rowID, in: window))
+                    #expect(containsText(expectedTask, in: row))
+                    let selector = NSSelectorFromString("accessibilityFrame")
+                    let implementation = try #require(row.method(for: selector))
+                    let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(row, selector)
+                    #expect(frame.height > 0 && frame.height <= 110, "Long initial tasks must not expand the Run row")
+                    if completed, let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
+                        let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+                        try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("workflow-runs-task-\(Int(width)).png"))
+                    }
+                }
+            } else {
+                let row = try #require(element(rowID, in: window))
+                #expect(!containsText("Improve the Workflow Runs list.", in: row))
             }
             #expect(navigation.path == [.host(endpoint.id)])
         }

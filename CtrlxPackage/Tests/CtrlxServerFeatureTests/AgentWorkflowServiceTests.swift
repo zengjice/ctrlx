@@ -8,11 +8,17 @@ import Testing
 @MainActor
 struct AgentWorkflowServiceTests {
     @Test
-    func runListKeepsHistoricalAgentNamesAfterCatalogChanges() async throws {
+    func runListKeepsHistoricalTaskAndAgentNamesAfterConfigurationAndCatalogChanges() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let started = try await start(f)
+        let started = try await f.service.start(
+            definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(),
+            authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: "Run-specific task\nwith more context")
+        )
         _ = try await f.service.end(runID: started.id, expectedRevision: started.revision)
+        var changed = f.definition
+        changed.initialInput.text = "Task for a future run"
+        _ = try await f.service.save(changed, expectedRevision: changed.revision)
         for index in f.backend.observations.indices {
             f.backend.observations[index].displayName = "Renamed Agent \(index)"
         }
@@ -22,6 +28,7 @@ struct AgentWorkflowServiceTests {
         let summary = try #require(response.runs?.items.first)
         #expect(summary.id == started.id && summary.status == .ended)
         #expect(summary.agentNames == started.instances.map(\.displayName))
+        #expect(summary.initialTaskPreview == "Run-specific task with more context")
     }
 
     @Test
