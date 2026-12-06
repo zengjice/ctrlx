@@ -65,6 +65,9 @@
                     reads += 1
                     response.definitions = .init(items: definitions.map { .init($0, includingAgents: mode != "legacy") }, nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(active, includingAgents: mode != "legacy")], nextOffset: nil)
+                case let .run(id):
+                    #expect(id == active.id)
+                    response.run = .init(active, currentInstances: instances)
                 case let .definition(id):
                     #expect(id == primary.id)
                     response.definition = primary
@@ -114,11 +117,11 @@
                 try await waitUntil { saves == 1 && window.sheets.isEmpty }
                 #expect(starts == 0)
             }
-            if mode == "paused", let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
+            if ["available", "paused", "running"].contains(mode), let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
                 hosting.layoutSubtreeIfNeeded()
                 let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
                 hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("agent-workflows.png"))
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("agent-workflows-\(mode).png"))
             }
             if occupied {
                 let current = try #require(element("workflow-agent-run-\(active.id)", in: window))
@@ -127,6 +130,10 @@
                 #expect(navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: active.id))
             } else {
                 #expect(element("workflow-agent-run-\(active.id)", in: window) == nil)
+                if mode == "available" {
+                    #expect(element("workflow-agent-recent-\(active.id)", in: window) != nil)
+                    #expect(element("workflow-agent-control", in: window) == nil)
+                }
             }
             if mode == "available" {
                 _ = try press(#require(element(primaryID, in: window)))
@@ -146,20 +153,79 @@
             }
         }
 
-        @Test(arguments: [false, true])
-        func terminalToolbarOpensWorkflowListEvenWithoutAnActiveRun(customAction: Bool) async throws {
+        @Test
+        func agentPanelIgnoresARefreshThatArrivesAfterPause() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let instance = workflowInstance(hostID: hostID, pane: pane)
+            let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
+            let definition = AgentWorkflowDefinition(name: "Pause fixture", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [instance], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            var reads = 0
+            var pending: CheckedContinuation<Void, Never>?
+            let endpoint = AgentWorkflowEndpoint(id: "refresh-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions: response.definitions = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
+                case .run:
+                    reads += 1
+                    response.run = .init(run, currentInstances: [instance])
+                    if reads == 2 {
+                        await withCheckedContinuation { pending = $0 }
+                    }
+                case let .pause(id, revision):
+                    #expect(id == run.id && revision == run.revision)
+                    run.status = .paused
+                    run.revision += 1
+                    response.run = .init(run, currentInstances: [instance])
+                default: Issue.record("Unexpected panel request")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 600), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: .init(), openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { pending?.resume()
+                window.close()
+            }
+            try await waitUntil { element("workflow-agent-control", in: window) != nil }
+            _ = try press(#require(element("workflow-agent-refresh", in: window)))
+            try await waitUntil { pending != nil }
+            _ = try press(#require(element("workflow-agent-control", in: window)))
+            try await waitUntil { run.status == .paused }
+            pending?.resume()
+            pending = nil
+            try await waitUntil { element("workflow-agent-refresh", in: window).map(isEnabled) == true }
+            #expect(try attribute("accessibilityValue", from: #require(element("workflow-agent-control", in: window))) as? String == "Paused")
+            #expect(reads == 3)
+        }
+
+        @Test(arguments: [false, true], ["idle", "running", "paused", "completed", "ended"])
+        func terminalToolbarAlwaysOpensWorkflowList(customAction: Bool, status: String) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID(), pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
             let navigation = AgentWorkflowNavigation()
+            let node = AgentWorkflowNode(name: "Review", content: .init(text: "Task"))
+            let definition = AgentWorkflowDefinition(name: "Fixture", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            run.status = AgentWorkflowRunStatus(rawValue: status) ?? .running
             var opened = false
             let endpoint = AgentWorkflowEndpoint(id: "toolbar", name: "Host", connected: { true }, supported: { true }) { request in
                 #expect(request.operation == .terminal(pane))
-                return .init(hostID: hostID)
+                var response = AgentWorkflowResponse(hostID: hostID)
+                response.run = status == "idle" ? nil : .init(run, currentInstances: [])
+                return response
             }
             let callback: (() -> Void)? = customAction ? { opened = true } : nil
             let view = AgentWorkflowControlButton(endpoint: endpoint, pane: pane, openWorkflows: callback)
                 .environment(\.agentWorkflowNavigation, customAction ? nil : navigation).environment(\.scenePhase, .active)
+                .dependency(\.continuousClock, TestClock())
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 480, height: 200), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: view)
@@ -167,9 +233,83 @@
             defer { window.close() }
             try await waitUntil { element("workflow-terminal-list", in: window) != nil }
             let button = try #require(element("workflow-terminal-list", in: window))
+            #expect(element("workflow-terminal-status", in: window) == nil)
+            #expect(element("workflow-terminal-control", in: window) == nil)
             #expect(isEnabled(button))
             _ = press(button)
             #expect(customAction ? opened : navigation.path == [.host(endpoint.id), .agent(route: endpoint.id, pane: pane)])
+        }
+
+        private struct PopoverFixture: View {
+            let endpoint: AgentWorkflowEndpoint
+            let pane: WorkspacePaneIdentity
+            @State private var navigation = AgentWorkflowNavigation()
+            @State private var showing = false
+
+            var body: some View {
+                AgentWorkflowControlButton(endpoint: endpoint, pane: pane) {
+                    if !showing {
+                        navigation.open(for: pane, route: endpoint.id)
+                    }
+                    showing.toggle()
+                }
+                .popover(isPresented: $showing) {
+                    AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, close: { showing = false }, navigation: navigation)
+                        .frame(width: 560, height: 600)
+                }
+                .padding(30)
+            }
+        }
+
+        @Test
+        func workflowPopoverReopensAndKeepsEditingSeparateFromStarting() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let instance = workflowInstance(hostID: hostID, pane: pane)
+            let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
+            let definition = AgentWorkflowDefinition(name: "Popover workflow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id).resolvingAgents(in: [instance])
+            var saves = 0
+            let endpoint = AgentWorkflowEndpoint(id: "popover", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal: break
+                case .definitions: response.definitions = .init(items: [.init(definition, includingAgents: true)], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
+                case .definition: response.definition = definition
+                case .catalog: response.instances = .init(items: [instance], nextOffset: nil)
+                case let .save(value, _):
+                    saves += 1
+                    response.definition = value
+                default: Issue.record("Editing in the popover must not start a workflow")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 600, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: PopoverFixture(endpoint: endpoint, pane: pane).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+            for iteration in 1...2 {
+                _ = try press(#require(element("workflow-terminal-list", in: window)))
+                let edit = try await waitForElement("workflow-agent-edit-\(definition.id)")
+                if let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"], let source = NSApp.windows.first(where: { $0.isVisible && element("workflow-agent-edit-\(definition.id)", in: $0) != nil })?.contentView, let bitmap = source.bitmapImageRepForCachingDisplay(in: source.bounds) {
+                    source.cacheDisplay(in: source.bounds, to: bitmap)
+                    try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent("native-popover.png"))
+                }
+                _ = press(edit)
+                let save = try await waitForElement("workflow-editor-save")
+                _ = press(save)
+                try await waitUntil { saves == iteration }
+                _ = try press(#require(element("workflow-terminal-list", in: window)))
+                try await waitUntil {
+                    !NSApp.windows.contains { $0.isVisible && element("workflow-agent-edit-\(definition.id)", in: $0) != nil }
+                }
+            }
+        }
+
+        private func workflowInstance(hostID: UUID, pane: WorkspacePaneIdentity) -> AgentWorkflowInstance {
+            .init(hostID: hostID, pluginID: "codex", processID: 42, processRuntimeID: "42:start", workspacePane: pane, paneID: "%1", conversationID: "native", displayName: "Developer", workingDirectory: "/work", capabilities: .init(maximumInputBytes: 1_000), readiness: .ready)
         }
 
         private func isEnabled(_ node: NSObject) -> Bool {
@@ -826,16 +966,18 @@
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID(), pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
-            let node = AgentWorkflowNode(name: "Brief", content: .init(text: "Task"))
+            let instance = workflowInstance(hostID: hostID, pane: pane)
+            let node = AgentWorkflowNode(name: "Brief", agentInstanceID: instance.id)
             let definition = AgentWorkflowDefinition(name: "Expired", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
-            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date().addingTimeInterval(-120), authorizationExpiresAt: Date().addingTimeInterval(-60))
+            var run = AgentWorkflowRun(definition: definition, instances: [instance], createdAt: Date().addingTimeInterval(-120), authorizationExpiresAt: Date().addingTimeInterval(-60))
             run.status = .paused
             var renewals = 0
             let endpoint = AgentWorkflowEndpoint(id: "renewal-fixture", name: "Private Host", connected: { true }, supported: { true }) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
-                case .run,
-                     .terminal: response.run = .init(run, currentInstances: [])
+                case .definitions: response.definitions = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
+                case .run: response.run = .init(run, currentInstances: [])
                 case .runDefinition: response.definition = run.definition
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 case let .renewAndResume(id, revision, _, expiresAt):
@@ -850,14 +992,14 @@
                 return response
             }
             let view: AnyView = fromTerminal
-                ? AnyView(AgentWorkflowControlButton(endpoint: endpoint, pane: pane))
+                ? AnyView(NavigationStack { AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: .init(), openAgent: { _ in }, createAgent: nil) })
                 : AnyView(NavigationStack { AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: run.id, openAgent: { _ in }) })
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 700, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
-            let identifier = fromTerminal ? "workflow-terminal-control" : "workflow-run-control"
+            let identifier = fromTerminal ? "workflow-agent-control" : "workflow-run-control"
             try await waitUntil { element(identifier, in: window) != nil }
             _ = try press(#require(element(identifier, in: window)))
             let cancel = try await waitForElement("workflow-cancel-renewal")
@@ -925,18 +1067,22 @@
         }
 
         @Test
-        func terminalButtonPausesAndContinuesWithoutControlOwnership() async throws {
+        func agentPanelPausesAndContinuesWithoutControlOwnership() async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
             let pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
-            let node = AgentWorkflowNode(name: "Developer", agentInstanceID: UUID())
+            let instance = workflowInstance(hostID: hostID, pane: pane)
+            let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
             let definition = AgentWorkflowDefinition(name: "Control fixture", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
-            var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            var run = AgentWorkflowRun(definition: definition, instances: [instance], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
             var mutations: [ManageAgentWorkflows.Operation] = []
             let endpoint = AgentWorkflowEndpoint(id: "control-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
-                case let .terminal(identity): #expect(identity == pane)
+                case .definitions: response.definitions = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
+                case let .run(id): #expect(id == run.id)
                 case let .pause(id, revision):
                     #expect(id == run.id && revision == run.revision)
                     mutations.append(request.operation)
@@ -949,24 +1095,23 @@
                     run.revision += 1
                 default: Issue.record("Unexpected terminal workflow control request")
                 }
-                var response = AgentWorkflowResponse(hostID: hostID)
                 response.run = .init(run, currentInstances: [])
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowControlButton(endpoint: endpoint, pane: pane).padding().environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
-            let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 180, height: 80), styleMask: .borderless, backing: .buffered, defer: false)
+            let hosting = NSHostingView(rootView: NavigationStack { AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: .init(), openAgent: { _ in }, createAgent: nil) }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 560, height: 600), styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
             for _ in 0..<100 {
-                if element("workflow-terminal-control", in: window) != nil {
+                if element("workflow-agent-control", in: window) != nil {
                     break
                 }
                 try await Task.sleep(for: .milliseconds(20))
             }
             for (title, expected) in [("Pause workflow", AgentWorkflowRunStatus.paused), ("Continue workflow", .running)] {
-                let button = try #require(element("workflow-terminal-control", in: window))
+                let button = try #require(element("workflow-agent-control", in: window))
                 #expect(attribute("accessibilityLabel", from: button) as? String == title)
                 #expect(attribute("accessibilityValue", from: button) as? String == run.status.title)
                 #expect(press(button))

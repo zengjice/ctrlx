@@ -10,11 +10,16 @@
         @Environment(\.dismissWindow) private var dismissWindow
         @State private var error: String?
         @State private var opening = false
+        private let navigation: AgentWorkflowNavigation?
+        private let close: (() -> Void)?
 
-        public init() { }
+        public init(navigation: AgentWorkflowNavigation? = nil, close: (() -> Void)? = nil) {
+            self.navigation = navigation
+            self.close = close
+        }
 
         public var body: some View {
-            AgentWorkflowsView(endpoints: endpoints, openAgent: openAgent, createAgent: createAgent, close: { dismissWindow(id: "workflows") }, navigation: coordinator.workflowNavigation)
+            AgentWorkflowsView(endpoints: endpoints, openAgent: openAgent, createAgent: createAgent, close: close ?? { dismissWindow(id: "workflows") }, navigation: navigation ?? coordinator.workflowNavigation)
                 .frame(minWidth: 560, minHeight: 480)
                 .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
                     if !$0 {
@@ -70,6 +75,27 @@
                         }
                     }
                 } catch { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    @MainActor
+    struct MacAgentWorkflowsButton: View {
+        let endpoint: AgentWorkflowEndpoint
+        let pane: WorkspacePaneIdentity
+        @State private var showing = false
+        @State private var navigation = AgentWorkflowNavigation()
+
+        var body: some View {
+            AgentWorkflowControlButton(endpoint: endpoint, pane: pane) {
+                if !showing {
+                    navigation.open(for: pane, route: endpoint.id)
+                }
+                showing.toggle()
+            }
+            .popover(isPresented: $showing, arrowEdge: .bottom) {
+                MacWorkflowsView(navigation: navigation, close: { showing = false })
+                    .frame(width: 560, height: 600)
             }
         }
     }

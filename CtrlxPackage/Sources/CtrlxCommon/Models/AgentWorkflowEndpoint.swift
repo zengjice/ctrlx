@@ -65,3 +65,22 @@ public struct AgentWorkflowEndpoint: Identifiable {
         }
     }
 }
+
+extension AgentWorkflowEndpoint {
+    func setWorkflowPaused(_ paused: Bool, runID: UUID, hostID: UUID) async throws -> AgentWorkflowRunState {
+        let current = try await request(.run(runID), hostID: hostID)
+        guard let state = current.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
+        guard !state.summary.status.isTerminal else { return state }
+        // Keep the clicked intent and run identity when another operator changes state.
+        if (state.summary.status == .paused) == paused {
+            return state
+        }
+        let operation: ManageAgentWorkflows.Operation = paused
+            ? .pause(runID, expectedRevision: state.summary.revision)
+            : .resume(runID, expectedRevision: state.summary.revision, roundLimit: nil)
+        guard let updated = try await request(operation, hostID: hostID).run else {
+            throw AgentWorkflowError("The Host did not return this workflow.")
+        }
+        return updated
+    }
+}

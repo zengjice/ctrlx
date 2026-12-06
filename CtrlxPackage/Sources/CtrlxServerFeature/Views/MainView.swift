@@ -2894,14 +2894,8 @@ public struct MainView: View {
                 settings.pairedHosts.first { $0.id == id }.map { AgentWorkflowEndpoint.remote($0, manager: coordinator.viewerConnectionManager) }
             }
             if let endpoint {
-                AgentWorkflowControlButton(endpoint: endpoint, pane: identity, openWorkflows: {
-                    coordinator.workflowNavigation.open(for: identity, route: hostID ?? "local")
-                    openWindow(id: "workflows")
-                }) { destination in
-                    coordinator.workflowNavigation.open(destination, route: hostID ?? "local")
-                    openWindow(id: "workflows")
-                }
-                .id("\(hostID ?? "local"):\(identity.paneID)")
+                MacAgentWorkflowsButton(endpoint: endpoint, pane: identity)
+                    .id("\(hostID ?? "local"):\(identity.paneID)")
             }
         }
     }
