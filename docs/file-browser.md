@@ -557,9 +557,9 @@ The output convention has one canonical source:
 `plugin/ctrlx/skills/file-links/SKILL.md`, packaged for Claude Code and mirrored
 into Codex by `scripts/sync-codex-skills.sh`. The skill remains explicitly usable,
 but routine file references do not depend on the model selecting it implicitly.
-Each plugin's existing `SessionStart` hook reads that bundled skill, strips its
-frontmatter, and returns its body as `hookSpecificOutput.additionalContext`.
-Both plugins include the [default iOS Simulator entry point](agent-simulator-design.md#agent-工具选择入口)
+The Claude Code, Codex and Traex `SessionStart` hooks read that bundled skill, strip its
+frontmatter, and return its body as `hookSpecificOutput.additionalContext`.
+These plugins include the [default iOS Simulator entry point](agent-simulator-design.md#agent-工具选择入口)
 in the same context block.
 The existing registrations cover startup, resume, clear, compact and fork, following
 the [Codex](https://learn.chatgpt.com/docs/hooks#sessionstart) and
@@ -567,7 +567,22 @@ the [Codex](https://learn.chatgpt.com/docs/hooks#sessionstart) and
 Other events only forward lifecycle data: there is no per-turn reminder, Stop
 blocking, repository instruction-file edit, extra CLI call or path inference.
 
-Context is emitted only inside tmux after the existing ingress socket send succeeds.
+Antigravity native plugin 0.1.2 generates `rules/AGENTS.md` from that same skill
+body during installation. It resolves the shared skills through the Host's
+`session-skills-root` pointer beside the ingress socket, as the startup hooks do;
+`marketplaceSource` for a sidecar still points to that sidecar's own resources.
+Its native loader includes the rule whenever the
+plugin is enabled, independently of on-demand skill selection. Reinstall from
+the updated Host and restart `agy` to refresh the cached rule. This does not
+edit the user's global or workspace instruction files or add per-turn hooks.
+The shared guidance covers local-file output from other skills, including
+`file://` links and absolute-path image embeds. For an image or QR code generated
+outside the workspace, copy the specific preview file into the workspace's output
+directory and reference the copy; an external image symlink does not qualify.
+Keep the original file, expiry and any fallback web link.
+
+On the `SessionStart` hook path, context is emitted only inside tmux after the
+existing ingress socket send succeeds.
 An unavailable ingress omits all context. A missing, unreadable, invalid UTF-8,
 malformed or oversized skill omits only that skill's context without failing the
 hook; each skill read is bounded to 5000 bytes plus an overflow check. Lifecycle
@@ -576,9 +591,11 @@ applies to user-facing references, not paths in commands, code or configuration.
 Prior read/write/existence evidence can be reused rather than rechecking each link.
 
 Current bundle versions are recorded in `plugin/codex/ctrlx/.codex-plugin/plugin.json`
-and `plugin/ctrlx/.claude-plugin/plugin.json`.
-Changes to bundled skills or hook-delivered guidance must bump both plugin versions
-so cached installations become eligible for an update.
+and `plugin/traex/ctrlx/.codex-plugin/plugin.json`, and
+`plugin/ctrlx/.claude-plugin/plugin.json`.
+Changes to bundled skills or hook-delivered guidance must bump these plugin versions
+so cached installations become eligible for an update. Antigravity's installed
+rule updates with its native plugin version in `plugins/antigravity/plugin.json`.
 Update the Host and each Mac/iOS Viewer, update the installed agent plugin,
 then start a new agent session with plugin hooks enabled/trusted. Updating only
 the App does not refresh a cached agent plugin. Both TUIs should receive an

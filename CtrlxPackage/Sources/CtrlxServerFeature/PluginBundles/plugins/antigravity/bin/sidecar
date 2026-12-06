@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
@@ -238,12 +238,24 @@ def handle_install(req_id, params):
         command = shlex.quote(sys.executable) + ' ./scripts/hook.py'
         hooks = {name:[dict(type='command', command=command, timeout=10)] for name in ('SessionStart','PreInvocation','PostInvocation','Stop')}
         (stage/'hooks.json').write_text(json.dumps({'ctrlx':dict(enabled=True, **hooks)}))
-        skills = Path(ENV.get('marketplaceSource') or '')/'ctrlx/skills'
-        if skills.is_dir():
-            shutil.copytree(skills, stage/'skills')
+        # Sidecar marketplaceSource is its own plugin directory. The Host
+        # publishes the shared skills separately for all native integrations.
+        pointer = Path(os.environ['CTRLX_INGRESS_SOCK']).parent/'session-skills-root'
+        skills = Path(pointer.read_text(encoding='utf-8').strip())
+        if not skills.is_absolute():
+            raise ValueError('The Host shared skills path must be absolute. Restart the updated Host before installing.')
+        text = (skills/'file-links/SKILL.md').read_text(encoding='utf-8')
+        header, separator, body = text.partition('\n---\n')
+        if not header.startswith('---\n') or not separator or not body.strip():
+            raise ValueError('The bundled CtrlX file-links skill is invalid. Update the Host before installing.')
+        shutil.copytree(skills, stage/'skills')
+        # Native rules load without asking the model to select the skill.
+        # Generate from the same source as the other agents' startup context.
+        (stage/'rules').mkdir()
+        (stage/'rules/AGENTS.md').write_text(body.strip()+'\n', encoding='utf-8')
         cli(params, ['plugin','validate','--strict',str(stage)])
         cli(params, ['plugin','install',str(stage)])
-    respond(req_id, {'installed':{'message':'Antigravity CtrlX plugin installed. Restart agy to load its hooks and skills.'}})
+    respond(req_id, {'installed':{'message':'Antigravity CtrlX plugin installed. Restart agy to load its hooks, skills and rules.'}})
 
 
 def handle_install_status(req_id, params):

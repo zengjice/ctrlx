@@ -37,6 +37,12 @@ processes after updating the app.
   before allowing the original process to exit.
 - The installed native plugin includes CtrlX CLI, file-link, browser and iOS
   skills from the application's bundled skill source.
+  Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared
+  file-links skill body, using the Host's `session-skills-root` pointer beside
+  its ingress socket. The sidecar's own marketplace directory is not the shared
+  skill source. Local-file and image/QR output guidance therefore loads
+  without the model having to choose a skill. Temporary preview images must be
+  copied into the active workspace before emitting a `repo:` reference.
 
 The main Swift adapter is `AntigravityPluginCore`; the sidecar owns installation
 and event translation. Mac and iOS use the existing shared Host protocols.
@@ -52,6 +58,12 @@ and event translation. Mac and iOS use the existing shared Host protocols.
    precedence and are never silently replaced by the default installation.
 3. Restart `agy` to load the native plugin, and submit a normal prompt to confirm
    its conversation and hook before starting an automated workflow.
+
+For the always-on output guidance, reinstall the plugin from the updated Host,
+then restart `agy`. Updating only the App does not rewrite a cached native plugin
+or the instructions of a running conversation. This uses Antigravity's
+[native plugin rules](https://antigravity.google/docs/build-plugins/#rules);
+it does not modify workspace or global instruction files.
 
 Install/Uninstall use `agy plugin` and the native `ctrlx` plugin name. They do not
 rewrite the user's hooks/settings JSON or change permission policy. Additional
