@@ -230,7 +230,7 @@ public struct RoomNotesView: View {
             .background(AgentNotePaper(color: noteColor))
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
-            HStack {
+            HStack(spacing: 6) {
                 if let note = notes.first(where: { $0.id == noteID }) {
                     Button { Task { await advanceStatus(note) } } label: { Label(note.status.title, symbol: note.status.symbol) }
                         .buttonStyle(.bordered).tint(.secondary)
@@ -238,18 +238,32 @@ public struct RoomNotesView: View {
                         .help(nextStatus(for: note).actionTitle)
                         .accessibilityHint(nextStatus(for: note).actionTitle)
                         .accessibilityIdentifier("agent-note-editor-done")
-                    Button { copy(draft) } label: { Label("Copy", symbol: .docOnDoc) }.disabled(!hasContent)
-                    Button(role: .destructive) { deleting = note } label: { Symbols.trash.image }
-                        .help("Delete Note").accessibilityLabel("Delete Note")
-                        .accessibilityIdentifier("agent-note-editor-delete")
+                    Button { copy(draft) } label: {
+                        Label("Copy", symbol: .docOnDoc).labelStyle(.iconOnly)
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless).disabled(!hasContent)
+                    .help("Copy Note").accessibilityLabel("Copy Note")
+                    .accessibilityIdentifier("agent-note-editor-copy")
+                    Button(role: .destructive) { deleting = note } label: {
+                        Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Delete Note").accessibilityLabel("Delete Note")
+                    .accessibilityIdentifier("agent-note-editor-delete")
                 }
                 Spacer()
                 #if os(macOS)
                     Text("Esc saves and closes").font(.caption).foregroundStyle(.secondary)
                 #endif
-                Button("Save & Close") { Task { _ = await finish(animated: true) } }
-                    .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderedProminent)
-                    .disabled(!hasContent || loading)
+                Button { Task { _ = await finish(animated: true) } } label: {
+                    Label("Save & Close", symbol: .trayAndArrowDown).labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderless)
+                .help("Save & Close").accessibilityLabel("Save & Close")
+                .accessibilityIdentifier("agent-note-editor-save")
+                .disabled(!hasContent || loading)
             }
         }
         .padding(.horizontal, 20).padding(.bottom, 20)

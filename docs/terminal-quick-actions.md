@@ -269,6 +269,9 @@ require an update to accept images. Older Viewers can read text summaries but
 cannot overwrite image notes. Image archives use a version older Hosts refuse
 to rewrite, preserving their contents after a downgrade.
 
+The editor's Copy and **Save & Close** actions are matching icon-only buttons:
+two documents for Copy and a downward arrow into a tray for saving and closing.
+They retain accessible labels and Mac tooltips.
 Use **Save & Close** to finish;
 on Mac, **Escape** and **Command-Return** also save and close. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored

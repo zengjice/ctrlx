@@ -143,6 +143,7 @@ public enum Symbols: String {
     case terminal
     case textBubbleFill = "text.bubble.fill"
     case trash
+    case trayAndArrowDown = "tray.and.arrow.down"
     case wandAndStars = "wand.and.stars"
     case wifi
     case wifiSlash = "wifi.slash"
