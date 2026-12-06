@@ -1,21 +1,19 @@
 ---
 name: file-links
-description: Format verified workspace files and folders as clickable repo references in replies, including non-Git projects. Not for commands, code, web URLs, or files outside the current workspace.
+description: Use CtrlX repo references for local files and image/QR previews, including copying temporary images into the workspace. Replaces file:// and local Markdown links; not commands, code or web URLs.
 ---
 
 # Workspace file references
 
-CtrlX opens workspace files and folders from explicit references in agent replies.
-When reporting outputs, changes or source locations, format the files/folders you
-already need to mention as inline code: `<repo:outputs/report.pdf>`. Use this
-instead of a bare path or Markdown file link; do not add unrelated references.
+CtrlX opens local files from inline-code references: `<repo:outputs/report.pdf>`.
+Use this format for outputs and source locations, including when another skill
+suggests `file://`, a local Markdown link or an absolute-path image embed.
 
 Write each reference as one complete inline-code marker, for example
 `<repo:outputs/report.pdf>`. Never emit bare `repo:outputs/report.pdf`, put the
 reference in a Markdown link target, or append a duplicate link in parentheses.
-Markdown link renderers can hide the delimiters or shorten the
-target. Before sending, check that every workspace reference retains both `<`
-and `>` inside its code span; fix the reply itself, not the user's files.
+Before sending, check that every reference retains both `<` and `>` inside its
+code span; fix the reply itself, not the user's files.
 
 - Link existing items inside the **current agent session's workspace** using
   `repo:` even when the directory is not a Git repository. In Git, the root is
@@ -42,18 +40,21 @@ and `>` inside its code span; fix the reply itself, not the user's files.
   code and configuration unchanged. Keep web URLs as ordinary web links; do not
   mark slash commands, examples, deleted/unverified items or files outside this workspace.
 
-No CLI call or terminal escape is needed. The Host validates on click. This is an
-output convention, not a registered URI standard or a link pinned to a past workspace.
+No CLI call or terminal escape is needed. The Host validates on click.
 
 ## Images, Mermaid diagrams and Markdown
 
-When an image or diagram helps answer the user's request, save the deliverable
-inside the current workspace and include its explicit `repo:` reference in
-the reply. Reuse an existing image file when possible; prefer PNG or JPEG for
-new raster images. Save Mermaid as UTF-8
-`.mmd` or `.mermaid` source, without Markdown fences, then link that file.
-Use the project's existing output location; do not create an extra Markdown
-document solely to wrap an image or diagram.
+For images, QR codes, screenshots and diagrams the user needs to view, save the
+file inside the current workspace and reply with its `repo:` reference.
+If a tool writes it outside the workspace (for example `/tmp` or `$TMPDIR`),
+copy that specific file into the project's output directory, or `outputs/` if
+none exists. Keep the original; use a real copy, not a symlink to an external
+image. Verify the copy before linking it. Never relabel an external path as
+`repo:` or use `..`. For a login QR, preserve its expiry and any web fallback.
+
+Reuse existing image bytes; prefer PNG/JPEG for new raster images. Save Mermaid
+as UTF-8 `.mmd` or `.mermaid` without fences. Do not create a Markdown wrapper
+solely to display one image or diagram.
 
 Mac and iOS clients with artifact previews open images, including UTF-8 SVG up to
 512 KiB, and Mermaid references directly in a zoomable preview. The user chooses when to open it; do not open

@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -205,6 +206,84 @@ class AntigravityTests(unittest.TestCase):
                 self.sidecar.handle_install(1,{})
             with self.assertRaisesRegex(ValueError,'not managed'):
                 self.sidecar.handle_uninstall(1,{})
+
+    def test_install_generates_an_always_on_rule_from_the_shared_skill(self):
+        source = ROOT.parents[1]/'plugin'
+        skill = (source/'ctrlx/skills/file-links/SKILL.md').read_text()
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade), tempfile.TemporaryDirectory() as temporary:
+                state = Path(temporary)
+                (state/'session-skills-root').write_text(str(source/'ctrlx/skills'))
+                calls = []
+
+                def cli(params, arguments):
+                    calls.append(arguments[:2])
+                    if arguments[:2] == ['plugin', 'list']:
+                        return json.dumps([dict(name='ctrlx',path=str(ROOT),version='0.1.1')] if upgrade else [])
+                    stage = Path(arguments[-1])
+                    self.assertEqual((stage/'rules/AGENTS.md').read_text(), skill.split('\n---\n', 1)[1].strip()+'\n')
+                    self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), skill)
+                    self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
+                    self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
+                                     {'enabled','SessionStart','PreInvocation','PostInvocation','Stop'})
+                    return ''
+
+                # Match makePluginEnv's sidecar contract: no marketplace/ means
+                # marketplaceSource is the plugin root, not the app marketplace.
+                self.sidecar.ENV['marketplaceSource'] = str(ROOT)
+                with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(state/'ingress.sock')), patch.object(self.sidecar, 'cli', side_effect=cli):
+                    self.sidecar.handle_install(1, {})
+                self.assertEqual(calls, [['plugin','list'],['plugin','validate'],['plugin','install']])
+
+    @unittest.skipUnless(shutil.which('agy'), 'Native agy plugin validator is not installed.')
+    def test_native_loader_discovers_the_generated_rule_and_all_skills(self):
+        agy = shutil.which('agy')
+        with tempfile.TemporaryDirectory(prefix='cx-agy-rules-') as temporary:
+            root = Path(temporary)
+            (root/'session-skills-root').write_text(str(ROOT.parents[1]/'plugin/ctrlx/skills'))
+            env = dict(PATH=os.environ['PATH'], HOME=str(root/'home'), ANTIGRAVITY_GEMINI_DIR=str(root/'gemini'))
+            def cli(params, arguments):
+                if arguments[:2] == ['plugin','list']:
+                    return '[]'
+                if arguments[:2] == ['plugin','validate']:
+                    result = subprocess.run([agy, *arguments, '--json'], env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                    components = json.loads(result.stdout)['components']
+                    self.assertEqual(components['rules'], 1)
+                    self.assertEqual(components['skills'], 5)
+                    self.assertEqual(components['hooks'], 1)  # The ctrlx hook group.
+                return ''  # Never install into a user's native configuration.
+
+            self.sidecar.ENV['marketplaceSource'] = str(ROOT)
+            with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(root/'ingress.sock')), patch.object(self.sidecar, 'cli', side_effect=cli):
+                self.sidecar.handle_install(1, {})
+
+    def test_invalid_rule_source_does_not_install_an_incomplete_plugin(self):
+        for content in (None, 'missing frontmatter', '---\nname: file-links\n---\n\n'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary)
+                (source/'session-skills-root').write_text(str(source/'ctrlx/skills'))
+                if content is not None:
+                    skill = source/'ctrlx/skills/file-links/SKILL.md'
+                    skill.parent.mkdir(parents=True)
+                    skill.write_text(content)
+                self.sidecar.ENV['marketplaceSource'] = str(source)
+                with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(source/'ingress.sock')), patch.object(self.sidecar, 'cli', return_value='[]') as cli:
+                    with self.assertRaises((OSError, ValueError)):
+                        self.sidecar.handle_install(1, {})
+                    self.assertEqual(cli.call_count, 1)  # List only; no native install.
+
+    def test_missing_or_relative_host_pointer_does_not_fall_back_to_marketplace(self):
+        for content in (None, '', 'relative/skills'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as temporary:
+                state = Path(temporary)
+                if content is not None:
+                    (state/'session-skills-root').write_text(content)
+                self.sidecar.ENV['marketplaceSource'] = str(ROOT.parents[1]/'plugin')
+                with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(state/'ingress.sock')), patch.object(self.sidecar, 'cli', return_value='[]') as cli:
+                    with self.assertRaises((OSError, ValueError)):
+                        self.sidecar.handle_install(1, {})
+                    self.assertEqual(cli.call_count, 1)
 
     def test_launch_uses_process_local_fullscreen_settings(self):
         with patch.object(self.sidecar.shutil, 'which', return_value=None), patch.object(Path, 'home', return_value=Path('/missing-home')):

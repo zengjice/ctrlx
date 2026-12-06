@@ -29,6 +29,9 @@ class NativeAntigravityTests(unittest.TestCase):
     def test_native_install_execute_resume_and_failure(self):
         self.native_case()
 
+    def test_native_upgrade_uses_the_host_published_skills(self):
+        self.native_case(upgrade=True)
+
     def test_native_stop_hooks_can_continue_twice_without_an_early_completion(self):
         self.native_case(continue_count=2)
 
@@ -38,7 +41,7 @@ class NativeAntigravityTests(unittest.TestCase):
     def test_native_error_stop_can_continue_to_success_without_failing_the_workflow(self):
         self.native_case(recover_error=True)
 
-    def native_case(self, continue_count=0, inject=False, recover_error=False):
+    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False):
         with tempfile.TemporaryDirectory(prefix='cx-agy-',dir='/tmp') as directory:
             root = Path(directory)
             cert, key = root/'cert.pem', root/'key.pem'
@@ -46,6 +49,7 @@ class NativeAntigravityTests(unittest.TestCase):
             tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert,key)
             requests=[]
+            request_bodies=[]
             telemetry=[]
             mode={'failed':False}
             continuing=threading.Event()
@@ -72,6 +76,7 @@ class NativeAntigravityTests(unittest.TestCase):
                     if self.path == '/v1/logs':
                         telemetry.append(json.loads(body));self.send_response(200);self.end_headers();self.wfile.write(b'{}');return
                     requests.append(self.path)
+                    request_bodies.append(json.loads(body))
                     if mode['failed'] or (recover_error and len(requests)==1):
                         self.send_response(400);self.send_header('Content-Type','application/json');self.end_headers()
                         self.wfile.write(b'{"error":{"code":400,"message":"Private fixture error","status":"INVALID_ARGUMENT"}}')
@@ -143,13 +148,23 @@ class NativeAntigravityTests(unittest.TestCase):
                                 pending.clear()
             poller=threading.Thread(target=poll);poller.start()
             sidecar.SETTINGS['command_path']=AGY
-            sidecar.ENV['marketplaceSource']=str(ROOT.parents[1]/'plugin')
+            # Same resource contract as the Host: sidecar root in PluginEnv,
+            # shared app skills published beside the authenticated ingress.
+            sidecar.ENV['marketplaceSource']=str(ROOT)
+            (root/'session-skills-root').write_text(str(ROOT.parents[1]/'plugin/ctrlx/skills'))
             sidecar.ENV['otlpReceiverEndpoint']=f'http://127.0.0.1:{proxy.server_port}'
             try:
                 with patch.dict(os.environ,{**env,'CTRLX_PLUGIN_ROOT':str(ROOT),'CTRLX_INGRESS_SOCK':str(endpoint)},clear=True):
+                    if upgrade:
+                        legacy=root/'legacy-plugin'
+                        (legacy/'scripts').mkdir(parents=True)
+                        (legacy/'plugin.json').write_text(json.dumps(dict(name='ctrlx',version='0.1.1')))
+                        shutil.copyfile(ROOT/'scripts/hook.py',legacy/'scripts/hook.py')
+                        sidecar.cli({},['plugin','install',str(legacy)])
+                        self.assertEqual(sidecar.installed_entry({})['version'],'0.1.1')
                     sidecar.handle_install(1,{})
                     sidecar.handle_install_status(2,{})
-                    self.assertEqual(results[-1],{'installed':{'version':'0.1.1'}})
+                    self.assertEqual(results[-1],{'installed':{'version':sidecar.VERSION}})
                 if continue_count or inject or recover_error:
                     (root/'.agents').mkdir()
                     script=root/'fixture-hook.py'
@@ -178,6 +193,11 @@ class NativeAntigravityTests(unittest.TestCase):
                 else:
                     first,result=run('First private task')
                 self.assertEqual(first.returncode,0,first.stderr)
+                skill=ROOT.parents[1]/'plugin/ctrlx/skills/file-links/SKILL.md'
+                rule=skill.read_text().split('\n---\n',1)[1].strip()
+                # The real native loader must send the always-on rule to the
+                # model, without a skill invocation or a CtrlX prompt reminder.
+                self.assertIn(json.dumps(rule,ensure_ascii=False)[1:-1],json.dumps(request_bodies,ensure_ascii=False))
                 conversation=result['conversation_id']
                 first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error else 1)
                 self.assertIn(first_answer,result['response'])
