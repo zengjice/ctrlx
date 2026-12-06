@@ -1352,6 +1352,11 @@
                             .fontWeight(.semibold)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if let attention = visibleTerminalWindow?.attention {
+                            attention.symbol.image
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                        }
                         Symbols.chevronDown.image
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
@@ -1373,6 +1378,7 @@
                 })
                 .modifier(PaneLinkedTabTitleSwipe(selected: selectedLinkedTab, onSwitch: selectAdjacentLinkedTab))
                 .accessibilityLabel("Tabs: \(navigationTitle)")
+                .accessibilityValue(visibleTerminalWindow?.attention?.accessibilityLabel ?? "")
                 .accessibilityIdentifier("window-tabs-picker")
                 .accessibilityAction(named: Text("Rename Tab")) {
                     if terminalIsVisible, relayClient.isHostConnected, let visibleTerminalWindow {
