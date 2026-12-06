@@ -128,13 +128,15 @@ struct AgentWorkflowServiceTests {
         }
     }
 
-    @Test
-    func transientFailuresRetryWithBackoffAndKeepABoundedHistory() async throws {
+    @Test(arguments: [
+        "Error running remote compact task: Connection failed: error sending request",
+        "There was a network issue connecting to the server, please try\nagain.",
+    ])
+    func transientFailuresRetryWithBackoffAndKeepABoundedHistory(reason: String) async throws {
         let clock = LockIsolated(now)
         let f = try await fixture(clock: { clock.value })
         defer { try? FileManager.default.removeItem(at: f.root) }
         let run = try await start(f)
-        let reason = "Error running remote compact task: Connection failed: error sending request"
         for (index, delay) in AgentWorkflowRetryPolicy.delays.enumerated() {
             _ = try await failEntry(f, runID: run.id, reason: reason, at: clock.value)
             try await f.service.checkActiveRuns()

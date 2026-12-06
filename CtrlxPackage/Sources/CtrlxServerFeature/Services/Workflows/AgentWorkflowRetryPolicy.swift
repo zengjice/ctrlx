@@ -46,6 +46,7 @@ enum AgentWorkflowRetryPolicy {
         let transient = [
             "connection failed", "error sending request", "connection reset", "connection refused", "connection closed",
             "network is unreachable", "network error", "timed out", "timeout", "temporarily unavailable",
+            "there was a network issue connecting to the server",
             "service unavailable", "server overloaded", "rate limit", "rate_limit", "too many requests",
         ]
         return transient.contains(where: text.contains)
