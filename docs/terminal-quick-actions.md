@@ -85,6 +85,13 @@ pending entries. One connected, resolvable item opens directly; otherwise a list
 separates **Waiting for You** from unread **Completed** items. Workflow issues
 open their run; Agent entries use the existing identity-checked navigation.
 
+Agent Tab titles use the same orange question mark for pending questions and bell
+for other unread attention. Mac group headers aggregate their member terminals,
+so hidden tabs keep their badge; a question takes priority over a completion.
+The iOS current terminal title also shows its window's attention beside the name.
+Reading a completed terminal clears its bell through the existing acknowledgement
+flow; viewing a pending question does not dismiss the question.
+
 In the iOS swipe-up Tabs list, selected checkmarks align with group counts. A
 manual group's trailing **×** ungroups it, while a tab's **×** closes that tab
 through the existing close/confirmation flow. Automatic Agent resource groups

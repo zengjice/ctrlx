@@ -415,7 +415,9 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         let isSelected = selection.map(members.contains) ?? false
         let countLabel = members.count == 1 ? "1 tab" : "\(members.count.formatted()) tabs"
         let windowIDs = Set(members.compactMap(\.windowId))
-        let progress = expandedGroup == id ? nil : panes.lazy.filter { windowIDs.contains($0.stableWindowId) }.effectiveProgress
+        let memberPanes = panes.filter { windowIDs.contains($0.stableWindowId) }
+        let attention = AgentAttention(panes: memberPanes)
+        let progress = expandedGroup == id ? nil : memberPanes.effectiveProgress
         return Button { onSelect(member ?? first) } label: {
             HStack(spacing: 5) {
                 Symbols.checkmarkCircleFill.image
@@ -425,6 +427,11 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
                     .opacity(isSelected ? 1 : 0)
                     .accessibilityHidden(true)
                 Text(name).lineLimit(1).frame(maxWidth: 125)
+                if let attention {
+                    attention.symbol.image
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                }
                 Text(members.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                 Symbols.chevronDown.image.font(.caption2)
             }
@@ -456,7 +463,7 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         .accessibilityHint("Click to open the last selected tab; double-click to show tabs.")
         .accessibilityAction(named: Text("Show Tabs")) { expandedGroup = expandedGroup == id ? nil : id }
         .simultaneousGesture(TapGesture(count: 2).onEnded { expandedGroup = expandedGroup == id ? nil : id })
-        .accessibilityValue(progress.map { "Terminal progress \($0.accessibilityValueString)" } ?? "")
+        .accessibilityValue(windowTabAccessibilityValue(isSelected: isSelected, attention: attention, progress: progress))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if id.paneID == nil {

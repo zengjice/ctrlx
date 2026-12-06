@@ -10,6 +10,28 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct TabGroupActivationTests {
+    @Test("Group titles show member attention, prefer questions and ignore other tabs", arguments: [false, true])
+    func groupAttention(rightSide: Bool) async throws {
+        try await withMainSerialExecutor {
+            let fixture = Fixture(rightSide: rightSide, history: 1, terminalGroup: true)
+            func pane(_ id: String, window: String, state: AgentState) -> PaneState {
+                .init(paneId: id, sessionName: "work", tmuxWindowId: window, agentSession: .init(paneId: id, state: state))
+            }
+            let question = AgentState.awaitingReplies(.init(questions: []), requestID: "question")
+            let outside = pane("%3", window: "@outside", state: question)
+            fixture.state.panes = [pane("%1", window: "@1", state: .idle), pane("%2", window: "@2", state: .doneWorking(summary: "Done")), outside]
+            let window = host(fixture)
+            defer { window.contentView = nil
+                window.close()
+            }
+            _ = try await waitFor("tab-group-header", value: AgentAttention.other.accessibilityLabel, in: window)
+            fixture.state.panes[0] = pane("%1", window: "@1", state: question)
+            _ = try await waitFor("tab-group-header", value: AgentAttention.question.accessibilityLabel, in: window)
+            fixture.state.panes = [pane("%1", window: "@1", state: .idle), pane("%2", window: "@2", state: .idle), outside]
+            _ = try await waitFor("tab-group-header", value: "", in: window)
+        }
+    }
+
     @Test("A group click activates the title member without expanding its list", arguments: [false, true], [0, 1, 2, 3])
     func activateTitleMember(rightSide: Bool, history: Int) async throws {
         try await withMainSerialExecutor {
@@ -87,9 +109,11 @@ struct TabGroupActivationTests {
         try await Task.sleep(for: .milliseconds(60))
     }
 
-    private func waitFor(_ id: String, in window: NSWindow) async throws -> NSObject {
+    private func waitFor(_ id: String, value: String? = nil, in window: NSWindow) async throws -> NSObject {
         for _ in 0..<100 {
-            if let found = element(id, in: window.contentView) {
+            if
+                let found = element(id, in: window.contentView),
+                value == nil || found.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == value {
                 return found
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -140,11 +164,11 @@ struct TabGroupActivationTests {
             "group-member-\(probeID)-\(index)"
         }
 
-        init(rightSide: Bool, history: Int, manual: Bool = true) {
+        init(rightSide: Bool, history: Int, manual: Bool = true, terminalGroup: Bool = false) {
             self.rightSide = rightSide
             let first = FileBrowserTab(path: "/first", sourcePaneID: "%1")
             let second = FileBrowserTab(path: "/second", sourcePaneID: "%1")
-            self.members = [.file(first.id), .file(second.id)]
+            self.members = terminalGroup ? [.window("@1"), .window("@2")] : [.file(first.id), .file(second.id)]
             self.group = manual ? .manual(UUID()) : .pane("%1")
             tabs.directoryTabs = [first.id: first, second.id: second]
             if case let .manual(id) = group {
@@ -166,7 +190,7 @@ struct TabGroupActivationTests {
         var body: some View {
             HStack {
                 PaneLinkedTabStrip(
-                    order: fixture.members, sessionOrder: fixture.members, tabs: fixture.tabs, panes: [], paneOrder: ["%1"],
+                    order: fixture.members, sessionOrder: fixture.members, tabs: fixture.tabs, panes: fixture.state.panes, paneOrder: ["%1"],
                     selection: fixture.state.selection, rightSide: fixture.rightSide,
                     title: { $0 == fixture.members[0] ? "First" : "Second" },
                     onSelect: { fixture.state.activate($0) }, onDrop: { _, _ in false }, onEndDrop: { _, _ in false },
@@ -184,6 +208,7 @@ struct TabGroupActivationTests {
 @Observable
 final private class TabGroupProbeState {
     var selection: TabDragPayload?
+    var panes: [PaneState] = []
     var activated: [TabDragPayload] = []
     func activate(_ tab: TabDragPayload) {
         selection = tab
