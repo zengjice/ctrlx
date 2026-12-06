@@ -339,14 +339,22 @@ public struct RoomNotesView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onContinuousHover { phase in
-                        if
-                            case let .active(location) = phase,
-                            let index = AgentNoteFanPosition.index(at: location, count: visible.count, size: fan.size),
-                            selectedIndex != start + index {
-                            selectedIndex = start + index
+                    #if os(iOS)
+                        .contentShape(Rectangle())
+                        .gesture(RoomNoteCardSwipe(isEnabled: !busy && !closing && contentRequest == nil && visibleNotes.count > 1) { delta in
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                moveSelection(delta, pageSize: pageSize)
+                            }
+                        })
+                    #endif
+                        .onContinuousHover { phase in
+                            if
+                                case let .active(location) = phase,
+                                let index = AgentNoteFanPosition.index(at: location, count: visible.count, size: fan.size),
+                                selectedIndex != start + index {
+                                selectedIndex = start + index
+                            }
                         }
-                    }
                 }
                 HStack {
                     Text(showingDone ? "\(visibleNotes.count) done notes" : "\(visibleNotes.count) notes · Select a card to copy or edit")
@@ -398,6 +406,9 @@ public struct RoomNotesView: View {
                 open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
                 return .handled
             }
+            #if os(iOS)
+            .onChange(of: pageSize) { _, size in page = selectedIndex / size }
+            #endif
             .task(id: CardPageID(page: currentPage, showingDone: showingDone)) {
                 expanded = false
                 await Task.yield()
@@ -426,9 +437,9 @@ public struct RoomNotesView: View {
     }
 
     private func moveSelection(_ delta: Int, pageSize: Int) {
-        guard !visibleNotes.isEmpty else { return }
-        selectedIndex = min(max(0, selectedIndex + delta), visibleNotes.count - 1)
-        page = selectedIndex / pageSize
+        guard let selection = RoomNoteCardNavigation.move(from: selectedIndex, by: delta, count: visibleNotes.count, pageSize: pageSize) else { return }
+        selectedIndex = selection.index
+        page = selection.page
     }
 
     private func copy(_ content: RoomNoteContent) {
