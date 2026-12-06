@@ -462,6 +462,94 @@
         }
 
         @Test
+        func markdownRendersReadmeHTMLWithHostImagesAndIndependentLinks() async throws {
+            let renderer = ArtifactWebRenderer()
+            let window = mount(renderer)
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            let source = """
+            <div align="center">
+            <img src="images/logo.png" alt="CtrlX" width="88" />
+
+            # CtrlX
+
+            <sub>**工作台** · Mac 与 iPhone</sub>
+
+            </div>
+
+            <table><tr>
+            <td width="50%"><strong>Agent + Browser</strong><br />
+            <a href="docs/demo.mp4"><img src="images/screen%20one.png?x=1&amp;y=2" alt="Browser" width="100%" /></a></td>
+            <td width="50%"><strong>Agent + Simulator</strong><br />
+            <img src="images/simulator.png" alt="Simulator" width="100%" /></td>
+            </tr></table>
+
+            <details><summary>查看说明</summary>
+
+            - **原生**工具
+            - [说明](docs/guide.md)
+
+            </details>
+
+            ![Repeated](images/logo.png)
+
+            ```html
+            <table><tr><td>Example</td></tr></table>
+            ```
+            """
+            for dark in [false, true] {
+                for width in [800, 390] {
+                    window.setContentSize(NSSize(width: width, height: 1_000))
+                    var requested: [String] = []
+                    var opened: [String] = []
+                    renderer.load(content: source, kind: .markdown, dark: dark, imageLoader: { reference in
+                        requested.append(reference)
+                        return png
+                    }, openLink: { opened.append($0) })
+                    try await wait(renderer)
+                    try await waitUntil {
+                        try await renderer.webView.evaluateJavaScript("document.querySelectorAll('img[src]').length === 4 && !document.querySelector('.markdown-error')") as? Bool == true
+                    }
+                    #expect(Set(requested) == ["images/logo.png", "images/screen%20one.png?x=1&y=2", "images/simulator.png"])
+                    #expect(requested.count == 3)
+                    let state = try await renderer.webView.evaluateJavaScript("""
+                    (() => {
+                        const details = document.querySelector('details');
+                        const initiallyClosed = !details.open;
+                        details.querySelector('summary').click();
+                        const cells = [...document.querySelectorAll('td')];
+                        const centered = document.querySelector('div[align="center"]').getBoundingClientRect();
+                        const logo = document.querySelector('img[alt="CtrlX"]').getBoundingClientRect();
+                        return {
+                            heading: document.querySelector('div[align="center"] h1')?.textContent === 'CtrlX',
+                            aligned: Math.abs((logo.left + logo.right) - (centered.left + centered.right)) < 1,
+                            formatted: document.querySelector('sub strong')?.textContent === '工作台',
+                            table: cells.length === 2 && cells.every(cell => cell.getAttribute('width') === '50%'),
+                            logo: document.querySelector('img[alt="CtrlX"]').getBoundingClientRect().width === 88,
+                            boundedImages: cells.every(cell => cell.querySelector('img').getBoundingClientRect().width <= cell.clientWidth),
+                            fits: document.documentElement.scrollWidth <= window.innerWidth,
+                            expands: initiallyClosed && details.open && details.querySelectorAll('li').length === 2,
+                            literalCode: document.querySelector('pre code.language-html')?.textContent.includes('<table>'),
+                            noRawTags: !document.querySelector('#content').innerText.split('<table>')[0].includes('<td')
+                        };
+                    })()
+                    """) as? [String: Bool]
+                    for key in ["heading", "aligned", "formatted", "table", "logo", "boundedImages", "fits", "expands", "literalCode", "noRawTags"] {
+                        #expect(state?[key] == true, "\(key), dark=\(dark), width=\(width)")
+                    }
+                    _ = try await renderer.webView.evaluateJavaScript("document.querySelector('td a').click()")
+                    try await waitUntil { opened == ["docs/demo.mp4"] }
+                    let snapshot = try await renderer.webView.takeSnapshot(configuration: nil)
+                    let tiff = try #require(snapshot.tiffRepresentation)
+                    try saveEvidence(#require(NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])), name: "markdown-html-\(dark ? "dark" : "light")-\(width).png")
+                }
+            }
+        }
+
+        @Test
         func markdownSanitizesHTMLAndNeverFetchesImagesFromWebKit() async throws {
             let renderer = ArtifactWebRenderer()
             let window = mount(renderer)
@@ -478,15 +566,27 @@
             [File](../README.md)
             [Web](https://example.com)
             <style>body { display:none }</style>
+            <link rel="stylesheet" href="https://example.com/style.css">
+            <meta http-equiv="refresh" content="0;url=https://example.com">
+            <base href="https://example.com/">
+            <object data="https://example.com/file"></object>
+            <video poster="https://example.com/poster.png"><source src="https://example.com/video.mp4"></video>
+            <form action="https://example.com"><input autofocus value="Secret"><button>Submit</button></form>
+            <div id="content" class="markdown-error" style="display:none" onclick="window.injected=true">Visible</div>
+            <details open ontoggle="window.injected=true"><summary>Safe disclosure</summary>Content</details>
+            <svg><a href="javascript:alert(1)">SVG</a></svg>
             """, kind: .markdown, dark: false)
             try await wait(renderer)
             let state = try await renderer.webView.evaluateJavaScript("""
             ({ script: window.injected === true,
-               unsafe: !!document.querySelector('#content script, #content iframe, #content style, img[onerror], img[srcset]'),
+               unsafe: !!document.querySelector('#content script, #content iframe, #content style, #content link, #content meta, #content base, #content object, #content video, #content source, #content form, #content button, #content input, #content svg, #content [style], #content [onclick], [ontoggle], img[onerror], img[srcset]'),
                remote: !!document.querySelector('img[src^="https:"], a[href^="javascript:"]'),
+               clobbered: document.querySelectorAll('#content').length !== 1 || !!document.querySelector('div.markdown-error'),
+               network: performance.getEntriesByType('resource').some(entry => /^https?:/.test(entry.name)),
                links: Array.from(document.querySelectorAll('a[href]')).every(a => a.getAttribute('href').startsWith('ctrlx-preview://link?')) })
             """) as? [String: Bool]
             #expect(state?["script"] == false && state?["unsafe"] == false && state?["remote"] == false)
+            #expect(state?["clobbered"] == false && state?["network"] == false)
             #expect(state?["links"] == true)
         }
 
@@ -507,7 +607,9 @@
                 }
                 window.close()
             }
-            let source = "# Gallery\n" + (0..<8).map { "![Image \($0)](\($0).png)" }.joined(separator: "\n") + "\n![Repeated](1.png)"
+            let source = "# Gallery\n" + (0..<8).map {
+                $0.isMultiple(of: 2) ? "<img src=\"\($0).png\" alt=\"Image \($0)\">" : "![Image \($0)](\($0).png)"
+            }.joined(separator: "\n\n") + "\n\n<img src=\"1.png\" alt=\"Repeated\">"
             renderer.load(content: source, kind: .markdown, dark: false, imageLoader: { reference in
                 requested.append(reference)
                 active += 1
@@ -564,7 +666,9 @@
                 }
                 window.close()
             }
-            let source = "# Old document\n" + (0..<30).map { "![Image](\($0).png)" }.joined(separator: "\n")
+            let source = "# Old document\n" + (0..<30).map {
+                $0.isMultiple(of: 2) ? "<img src=\"\($0).png\" alt=\"Image\">" : "![Image](\($0).png)"
+            }.joined(separator: "\n\n")
             renderer.load(content: source, kind: .markdown, dark: false, imageLoader: { _ in
                 requested += 1
                 return await withCheckedContinuation { pending.append($0) }

@@ -421,8 +421,14 @@ Markdown uses bundled Marked and DOMPurify in the same isolated viewer. It suppo
 headings, lists, tables, task lists, code blocks, inline Mermaid and workspace
 images. UTF-8 source is limited to 512 KiB. Preview/Source, Copy Source, Share Markdown
 and Open in Files are available; sharing exports the original Markdown, not a
-self-contained archive. Raw HTML is shown as text. Up to 16 Mermaid blocks use the
-same per-diagram limits; a failed block retains its source. Up to 24 unique image
+self-contained archive. Common static HTML is sanitized and rendered, including
+image tables, aligned paragraphs, inline formatting and collapsible `details` /
+`summary` sections. Image widths and table column widths are preserved; HTML
+images use the same validated Host loader and shared image budget as Markdown
+images. Scripts, event handlers, custom styles, embedded frames, forms and media
+players are not rendered. Fenced or inline HTML code remains literal source.
+Up to 16 Mermaid blocks use the same per-diagram limits; a failed block retains
+its source. Up to 24 unique image
 references load after document rendering. Each image uses captured Host/pane context,
 bounded revision-checked reads and a static thumbnail of at most 1600 pixels;
 UTF-8 SVG up to 512 KiB is sanitized and displayed as an isolated image. Missing or

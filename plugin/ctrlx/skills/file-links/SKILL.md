@@ -67,7 +67,10 @@ For a document that combines prose, diagrams and images, save UTF-8 `.md` or
 `.markdown` and reference that file. Its preview renders Markdown, fenced
 `mermaid` blocks and workspace images together on Mac and iOS. Use image paths
 relative to the Markdown file, such as `images/overview.png`; `../` is supported
-only within the workspace root. Web image URLs and raw HTML are not rendered.
+only within the workspace root. Common static HTML (image tables, alignment,
+inline formatting and `details`/`summary`) is sanitized and rendered. HTML images
+share the same workspace-only loader and image limit. Web image URLs, scripts,
+custom styles, embedded frames and media players are not rendered.
 Keep the document within 512 KiB, with at most 16 diagrams and 24 unique images.
 PNG/JPEG and the existing image formats are supported; SVG must be UTF-8 and
 within 512 KiB. Each diagram retains the limits above. Do not create a separate

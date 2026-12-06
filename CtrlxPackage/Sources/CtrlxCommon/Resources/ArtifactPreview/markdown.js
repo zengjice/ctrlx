@@ -1,17 +1,7 @@
 "use strict";
 
 const markdownImages = new Map();
-function escapeHTML(text) {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-const markdownParser = new marked.Marked({
-  gfm: true,
-  renderer: {
-    html({ text }) { return escapeHTML(text); },
-    // No src is created until the Host has returned validated image bytes.
-    image({ href, text }) { return '<img data-markdown-image="' + escapeHTML(href) + '" alt="' + escapeHTML(text) + '">'; }
-  }
-});
+const markdownParser = new marked.Marked({ gfm: true });
 
 function headingID(text) {
   return "md-" + text.toLowerCase().replace(/[^\p{L}\p{N}_\-\s]/gu, "").replace(/\s/g, "-");
@@ -22,10 +12,27 @@ window.renderMarkdown = async function (source, dark) {
   const container = document.getElementById("content");
   const fragment = DOMPurify.sanitize(markdownParser.parse(source), {
     RETURN_DOM_FRAGMENT: true,
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ["style", "iframe", "object", "embed", "form", "video", "audio", "source", "button", "textarea", "select"],
-    FORBID_ATTR: ["style", "srcset", "sizes", "id", "name"]
+    ALLOWED_TAGS: [
+      "a", "abbr", "b", "blockquote", "br", "caption", "code", "col", "colgroup",
+      "dd", "del", "details", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+      "hr", "i", "img", "input", "kbd", "li", "mark", "ol", "p", "pre", "q", "rp", "rt", "ruby",
+      "s", "samp", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody",
+      "td", "th", "thead", "tfoot", "tr", "u", "ul", "var", "wbr"
+    ],
+    ALLOWED_ATTR: [
+      "href", "src", "alt", "title", "width", "height", "align", "valign", "colspan", "rowspan",
+      "open", "start", "reversed", "type", "checked", "disabled", "class"
+    ],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false
   });
+  // Only code-language classes belong to the source; preview styling is owned here.
+  for (const element of fragment.querySelectorAll("[class]")) {
+    const language = element.tagName === "CODE"
+      ? Array.from(element.classList).find(name => /^language-[\w-]+$/.test(name)) : null;
+    element.removeAttribute("class");
+    if (language) element.className = language;
+  }
   const headings = new Map();
   for (const heading of fragment.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
     const id = headingID(heading.textContent);
@@ -52,8 +59,9 @@ window.renderMarkdown = async function (source, dark) {
     }
   }
   for (const image of fragment.querySelectorAll("img")) {
-    const reference = image.getAttribute("data-markdown-image") || "";
-    image.removeAttribute("data-markdown-image");
+    const reference = image.getAttribute("src") || "";
+    // HTML and Markdown images both use validated Host reads, never WebKit URLs.
+    // Strip sources while the fragment is detached, before it enters the document.
     image.removeAttribute("src");
     const wrapper = document.createElement("span");
     wrapper.className = "markdown-image";
@@ -62,6 +70,10 @@ window.renderMarkdown = async function (source, dark) {
     status.textContent = "Loading image…";
     image.replaceWith(wrapper);
     wrapper.append(image, status);
+    if (!reference) {
+      status.textContent = "This image has no supported source.";
+      continue;
+    }
     if (!markdownImages.has(reference) && markdownImages.size >= 24) {
       status.textContent = "This preview displays at most 24 images.";
       continue;
