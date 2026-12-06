@@ -174,9 +174,16 @@ public struct RoomNotesView: View {
         .opacity(closing ? 0 : 1)
         .scaleEffect(closing && !reduceMotion ? 0.96 : 1, anchor: .bottom)
         .disabled(busy || closing)
-        .interactiveDismissDisabled(editing && hasContent || busy)
         #if os(macOS)
+            .interactiveDismissDisabled(editing && hasContent || busy)
             .onExitCommand { Task { _ = await finish(animated: true) } }
+        #else
+            .background {
+                RoomNotesSheetDismissal(saveBeforeDismiss: editing && hasContent || busy) {
+                    Task { _ = await finish(animated: false) }
+                }
+                .frame(width: 0, height: 0)
+            }
         #endif
             .onAppear { registerClose { animated in await finish(animated: animated) } }
             .task(id: RefreshID(revision: access.revision(), busy: busy)) {

@@ -284,7 +284,9 @@ The editor's Copy and **Save & Close** actions are matching icon-only buttons:
 two documents for Copy and a downward arrow into a tray for saving and closing.
 They retain accessible labels and Mac tooltips.
 Use **Save & Close** to finish;
-on Mac, **Escape** and **Command-Return** also save and close. An empty draft is skipped.
+on Mac, **Escape** and **Command-Return** also save and close. On iOS, pulling the
+sheet down uses the same save-and-close flow, including image notes. A failed save
+keeps the editor and its draft open for retry. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored
 cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
