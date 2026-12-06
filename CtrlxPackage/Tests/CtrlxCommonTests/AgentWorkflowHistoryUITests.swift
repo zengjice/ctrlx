@@ -56,7 +56,7 @@
                 authorizationExpiresAt: Date().addingTimeInterval(3_600)
             )
             active.status = mode == "paused" ? .paused : mode == "finishing" ? .finishing : mode == "available" || mode == "legacy" ? .completed : .running
-            var reads = 0, starts = 0
+            var reads = 0, starts = 0, saves = 0
             let endpoint = AgentWorkflowEndpoint(id: "agent-list", name: "Private Host", connected: { true }, supported: { true }) { request in
                 #expect(request.expectedHostID == nil || request.expectedHostID == hostID)
                 var response = AgentWorkflowResponse(hostID: hostID)
@@ -65,8 +65,14 @@
                     reads += 1
                     response.definitions = .init(items: definitions.map { .init($0, includingAgents: mode != "legacy") }, nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(active, includingAgents: mode != "legacy")], nextOffset: nil)
-                case .definition: response.definition = primary
+                case let .definition(id):
+                    #expect(id == primary.id)
+                    response.definition = primary
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
+                case let .save(definition, expectedRevision):
+                    #expect(definition.id == primary.id && expectedRevision == primary.revision)
+                    saves += 1
+                    response.definition = definition
                 case let .start(id, _, _, _, _, _):
                     #expect(id == primary.id)
                     starts += 1
@@ -80,7 +86,7 @@
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 900), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: NavigationStack {
-                AgentWorkflowAgentListView(endpoint: endpoint, pane: a.workspacePane, navigation: navigation, openAgent: { _ in })
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: a.workspacePane, navigation: navigation, openAgent: { _ in }, createAgent: nil)
             }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             window.contentView = hosting
             window.orderBack(nil)
@@ -98,6 +104,16 @@
             #expect(element("workflow-agent-start-\(unrelated.id)", in: window) == nil)
             #expect(element("workflow-agent-start-\(foreign.id)", in: window) == nil)
             #expect(starts == 0)
+            if mode == "available" || mode == "paused" {
+                let edit = try #require(element("workflow-agent-edit-\(primary.id)", in: window))
+                #expect(isEnabled(edit))
+                _ = press(edit)
+                let save = try await waitForElement("workflow-editor-save")
+                #expect(starts == 0)
+                _ = press(save)
+                try await waitUntil { saves == 1 && window.sheets.isEmpty }
+                #expect(starts == 0)
+            }
             if mode == "paused", let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
                 hosting.layoutSubtreeIfNeeded()
                 let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))

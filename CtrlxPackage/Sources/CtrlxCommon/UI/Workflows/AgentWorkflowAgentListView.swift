@@ -4,13 +4,23 @@ import SwiftUI
 
 @MainActor
 struct AgentWorkflowAgentListView: View {
+    private enum ConfigurationAction: Hashable, Identifiable {
+        case edit(UUID)
+        case start(UUID)
+
+        var id: Self {
+            self
+        }
+    }
+
     let endpoint: AgentWorkflowEndpoint
     let pane: WorkspacePaneIdentity
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
+    let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     @Environment(\.scenePhase) private var scenePhase
     @State private var overview: AgentWorkflowOverview?
-    @State private var starting: AgentWorkflowDefinitionSummary?
+    @State private var configurationAction: ConfigurationAction?
     @State private var loading = false
     @State private var error: String?
     @Dependency(\.continuousClock) private var clock
@@ -57,28 +67,36 @@ struct AgentWorkflowAgentListView: View {
                 Section {
                     ForEach(configurations) { definition in
                         let blocking = blockingRun(definition)
-                        Button { starting = definition } label: {
-                            HStack {
+                        HStack {
+                            Button { configurationAction = .edit(definition.id) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(definition.name)
-                                    Text(blocking.map { "Unavailable · \($0.name) · \($0.status.title)" } ?? "\(definition.nodeCount) steps · Start workflow")
+                                    Text(blocking.map { "Start unavailable · \($0.name) · \($0.status.title)" } ?? "\(definition.nodeCount) steps")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
-                                Spacer()
-                                Symbols.playFill.image
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .disabled(!endpoint.isConnected)
+                            .accessibilityHint("Edit workflow")
+                            .accessibilityIdentifier("workflow-agent-edit-\(definition.id)")
+                            Button { configurationAction = .start(definition.id) } label: {
+                                Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(blocking == nil ? Color.primary : Color.secondary)
+                            .disabled(blocking != nil || error != nil || !endpoint.isConnected)
+                            .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(blocking == nil ? Color.primary : Color.secondary)
-                        .disabled(blocking != nil || error != nil || !endpoint.isConnected)
-                        .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
                     }
                     if configurations.isEmpty {
                         Text("No saved workflows assign a role to this Agent.").foregroundStyle(.secondary)
                     }
                 } header: { Text("Participating workflows") } footer: {
-                    Text("An Agent can belong to only one active run. Paused runs still reserve their Agents. Select an available configuration to review its task and roles before starting.")
+                    Text("An Agent can belong to only one active run. Paused runs still reserve their Agents. Select a workflow to edit it or use its play button to start.")
                 }
             } else if !endpoint.isConnected {
                 Text("Connect to the Host to list this Agent's workflows.").foregroundStyle(.secondary)
@@ -101,9 +119,14 @@ struct AgentWorkflowAgentListView: View {
             }
         }
         .refreshable { await refresh() }
-        .sheet(item: $starting, onDismiss: { Task { await refresh() } }) { definition in
+        .sheet(item: $configurationAction, onDismiss: { Task { await refresh() } }) { action in
             if let overview {
-                AgentWorkflowStartView(endpoint: endpoint, hostID: overview.hostID, definitionID: definition.id, navigation: navigation, openAgent: openAgent)
+                switch action {
+                case let .edit(id):
+                    AgentWorkflowEditSheet(endpoint: endpoint, hostID: overview.hostID, definitionID: id, createAgent: createAgent)
+                case let .start(id):
+                    AgentWorkflowStartView(endpoint: endpoint, hostID: overview.hostID, definitionID: id, navigation: navigation, openAgent: openAgent)
+                }
             }
         }
         .task(id: "\(scenePhase):\(endpoint.isConnected)") {
@@ -116,7 +139,7 @@ struct AgentWorkflowAgentListView: View {
     }
 
     private func refresh() async {
-        guard !loading, starting == nil else { return }
+        guard !loading, configurationAction == nil else { return }
         loading = true
         defer { loading = false }
         do {
@@ -132,6 +155,55 @@ struct AgentWorkflowAgentListView: View {
         } catch {
             if !Task.isCancelled {
                 self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+@MainActor
+private struct AgentWorkflowEditSheet: View {
+    let endpoint: AgentWorkflowEndpoint
+    let hostID: UUID
+    let definitionID: UUID
+    let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
+    @Environment(\.dismiss) private var dismiss
+    @State private var definition: AgentWorkflowDefinition?
+    @State private var error: String?
+
+    var body: some View {
+        if let definition {
+            AgentWorkflowEditor(endpoint: endpoint, definition: definition, isNew: false, createAgent: createAgent)
+        } else {
+            NavigationStack {
+                Form {
+                    if let error {
+                        Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    } else {
+                        ProgressView("Loading configuration…")
+                    }
+                }
+                .formStyle(.grouped)
+                .navigationTitle("Edit workflow")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { dismiss() }
+                    }
+                }
+            }
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 500)
+            #endif
+            .task {
+                do {
+                    let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
+                    guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
+                    try Task.checkCancellation()
+                    definition = value
+                } catch {
+                    if !Task.isCancelled {
+                        self.error = error.localizedDescription
+                    }
+                }
             }
         }
     }

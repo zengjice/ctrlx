@@ -63,7 +63,7 @@ public struct AgentWorkflowsView: View {
                     case let .run(_, hostID, id):
                         AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: id, openAgent: open)
                     case let .agent(_, pane):
-                        AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: navigation, openAgent: open)
+                        AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: navigation, openAgent: open, createAgent: create)
                     }
                 } else {
                     ContentUnavailableView("Host unavailable", image: Symbols.exclamationmarkTriangle.rawValue)
