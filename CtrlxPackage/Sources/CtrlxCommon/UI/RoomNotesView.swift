@@ -230,7 +230,7 @@ public struct RoomNotesView: View {
             .background(AgentNotePaper(color: noteColor))
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
-            HStack {
+            HStack(spacing: 6) {
                 if let note = notes.first(where: { $0.id == noteID }) {
                     Button { Task { await advanceStatus(note) } } label: { Label(note.status.title, symbol: note.status.symbol) }
                         .buttonStyle(.bordered).tint(.secondary)
@@ -238,18 +238,32 @@ public struct RoomNotesView: View {
                         .help(nextStatus(for: note).actionTitle)
                         .accessibilityHint(nextStatus(for: note).actionTitle)
                         .accessibilityIdentifier("agent-note-editor-done")
-                    Button { copy(draft) } label: { Label("Copy", symbol: .docOnDoc) }.disabled(!hasContent)
-                    Button(role: .destructive) { deleting = note } label: { Symbols.trash.image }
-                        .help("Delete Note").accessibilityLabel("Delete Note")
-                        .accessibilityIdentifier("agent-note-editor-delete")
+                    Button { copy(draft) } label: {
+                        Label("Copy", symbol: .docOnDoc).labelStyle(.iconOnly)
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless).disabled(!hasContent)
+                    .help("Copy Note").accessibilityLabel("Copy Note")
+                    .accessibilityIdentifier("agent-note-editor-copy")
+                    Button(role: .destructive) { deleting = note } label: {
+                        Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Delete Note").accessibilityLabel("Delete Note")
+                    .accessibilityIdentifier("agent-note-editor-delete")
                 }
                 Spacer()
                 #if os(macOS)
                     Text("Esc saves and closes").font(.caption).foregroundStyle(.secondary)
                 #endif
-                Button("Save & Close") { Task { _ = await finish(animated: true) } }
-                    .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderedProminent)
-                    .disabled(!hasContent || loading)
+                Button { Task { _ = await finish(animated: true) } } label: {
+                    Label("Save & Close", symbol: .trayAndArrowDown).labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderless)
+                .help("Save & Close").accessibilityLabel("Save & Close")
+                .accessibilityIdentifier("agent-note-editor-save")
+                .disabled(!hasContent || loading)
             }
         }
         .padding(.horizontal, 20).padding(.bottom, 20)
@@ -325,14 +339,22 @@ public struct RoomNotesView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onContinuousHover { phase in
-                        if
-                            case let .active(location) = phase,
-                            let index = AgentNoteFanPosition.index(at: location, count: visible.count, size: fan.size),
-                            selectedIndex != start + index {
-                            selectedIndex = start + index
+                    #if os(iOS)
+                        .contentShape(Rectangle())
+                        .gesture(RoomNoteCardSwipe(isEnabled: !busy && !closing && contentRequest == nil && visibleNotes.count > 1) { delta in
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                moveSelection(delta, pageSize: pageSize)
+                            }
+                        })
+                    #endif
+                        .onContinuousHover { phase in
+                            if
+                                case let .active(location) = phase,
+                                let index = AgentNoteFanPosition.index(at: location, count: visible.count, size: fan.size),
+                                selectedIndex != start + index {
+                                selectedIndex = start + index
+                            }
                         }
-                    }
                 }
                 HStack {
                     Text(showingDone ? "\(visibleNotes.count) done notes" : "\(visibleNotes.count) notes · Select a card to copy or edit")
@@ -384,6 +406,9 @@ public struct RoomNotesView: View {
                 open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
                 return .handled
             }
+            #if os(iOS)
+            .onChange(of: pageSize) { _, size in page = selectedIndex / size }
+            #endif
             .task(id: CardPageID(page: currentPage, showingDone: showingDone)) {
                 expanded = false
                 await Task.yield()
@@ -412,9 +437,9 @@ public struct RoomNotesView: View {
     }
 
     private func moveSelection(_ delta: Int, pageSize: Int) {
-        guard !visibleNotes.isEmpty else { return }
-        selectedIndex = min(max(0, selectedIndex + delta), visibleNotes.count - 1)
-        page = selectedIndex / pageSize
+        guard let selection = RoomNoteCardNavigation.move(from: selectedIndex, by: delta, count: visibleNotes.count, pageSize: pageSize) else { return }
+        selectedIndex = selection.index
+        page = selection.page
     }
 
     private func copy(_ content: RoomNoteContent) {

@@ -269,6 +269,9 @@ require an update to accept images. Older Viewers can read text summaries but
 cannot overwrite image notes. Image archives use a version older Hosts refuse
 to rewrite, preserving their contents after a downgrade.
 
+The editor's Copy and **Save & Close** actions are matching icon-only buttons:
+two documents for Copy and a downward arrow into a tray for saving and closing.
+They retain accessible labels and Mac tooltips.
 Use **Save & Close** to finish;
 on Mac, **Escape** and **Command-Return** also save and close. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored
@@ -276,7 +279,12 @@ cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
 start with the leading card's pink. Both surfaces adapt to light and dark mode.
 Use Left/Right to choose a card and Return to open it, or click it. Existing text
-starts selected for Command-C. On Mac, hover selection follows the fan's stable
+starts selected for Command-C. On iOS, swipe left in the card area to select the
+next card or right for the previous card. Each swipe advances one card and crosses
+page boundaries automatically; the first and last cards stop at the list ends.
+Tapping still opens a note, and long presses keep their context menu. Vertical
+drags remain available for the sheet's dismissal gesture.
+On Mac, hover selection follows the fan's stable
 card centers, so a raised neighboring card cannot block the center card.
 Status-button hit areas keep priority, so moving onto a card's corner control
 keeps that card selected even when the paper overlaps another card.
