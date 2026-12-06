@@ -15,6 +15,18 @@ struct RoomNavigation: Hashable, Sendable {
     var paneSelection: PaneSelection? = nil
     var orbieConversationID: String? = nil
 
+    static func workflow(instance: AgentWorkflowInstance, hostID: String, catalog: ViewerWorkspaceCatalog?) -> Self? {
+        guard
+            let catalog, catalog.pairID == hostID, catalog.scope.hostID == instance.hostID,
+            let reference = catalog.reference(paneID: instance.paneID),
+            let route = catalog.resolve(reference), route.identity.isSamePane(as: instance.workspacePane) else { return nil }
+        // A fresh pane request also replaces a reused Room destination on repeated step taps.
+        return .init(
+            sessionName: route.sessionName, hostId: hostID, reference: reference.sessionReference,
+            paneSelection: .init(paneID: route.paneID)
+        )
+    }
+
     static func notification(agentID: AgentID?, hostID: String, catalog: ViewerWorkspaceCatalog?) -> Self? {
         guard let agentID, let catalog else { return nil }
         if let conversation = catalog.orbieConversation(agentID: agentID, pairID: hostID) {

@@ -43,20 +43,12 @@
                 do {
                     let current = try await endpoint.currentInstance(instance)
                     guard
-                        let catalog = workspaces.catalogs[host], catalog.scope.hostID == current.hostID,
-                        let reference = catalog.reference(paneID: current.paneID),
-                        let route = catalog.resolve(reference), route.identity.isSamePane(as: current.workspacePane),
-                        let window = roomStore.windows(for: host).first(where: { $0.panes.contains(where: { $0.paneId == route.paneID }) }),
-                        let workspace = workspaces.workspace(hostID: host, sessionName: route.sessionName) else {
+                        let destination = RoomNavigation.workflow(instance: current, hostID: host, catalog: workspaces.catalogs[host]),
+                        roomStore.windows(for: host).contains(where: { $0.panes.contains(where: { $0.paneId == current.paneID }) }),
+                        workspaces.workspace(hostID: host, sessionName: destination.sessionName) != nil else {
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }
-                    workspace.selectedID = nil
-                    workspace.restoredWindowID = window.id
-                    workspace.restoredPaneID = route.paneID
-                    workspace.hasPendingTerminalSelection = false
-                    workspaces.recordSelection(workspace: workspace, window: window, paneID: route.paneID)
-                    workspaces.selectSession(reference.sessionReference)
-                    openSession(.init(sessionName: route.sessionName, hostId: host, reference: reference.sessionReference))
+                    openSession(destination)
                     dismiss()
                 } catch { self.error = error.localizedDescription }
             }
