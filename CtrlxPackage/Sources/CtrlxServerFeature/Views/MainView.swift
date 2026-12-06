@@ -4355,6 +4355,18 @@ public struct MainView: View {
                 pendingTerminalPhotos = TerminalPhotoDestination(target: target, inputBinding: binding)
             }
         })
+        let canFit = hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsTerminalFit == true } ?? true
+        items.append(.button(title: "Fit Screen", symbol: .arrowUpLeftAndArrowDownRight, isEnabled: available && canFit) {
+            guard validateTerminalMenuWindow(target, binding: windowBinding) else { return }
+            let tabs = tabStore.tabs(hostID: hostID, session: target.sessionName)
+            let request = resizeRequest(
+                hostID: hostID, sessionName: target.sessionName, windowTarget: target.windowID,
+                width: effectiveTerminalWidth(tabs: tabs, windowId: target.windowID)
+            )
+            automaticTabFit.cancel()
+            attachError = nil
+            Task { await performResize([request]) }
+        })
         return items
     }
 

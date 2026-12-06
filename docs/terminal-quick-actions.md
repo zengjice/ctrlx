@@ -65,8 +65,12 @@ also work in detached workbenches. **Close Tab** uses the existing tab close
 confirmation, rather than closing the whole session.
 
 Terminal content right-click exposes Agent actions, workflow, copying terminal
-text and tab actions, following the iOS More menu. Creation choices live in the
-toolbar and tab strip's **+** picker. Individual tab titles have no context menu;
+text and tab actions, following the iOS More menu. **Fit Screen** resizes the
+right-clicked terminal window to its current Mac split/scene viewport, including
+in a detached workbench or Mac Viewer. It affects the Host and other Viewers, and
+is disabled when the remote Host does not support terminal Fit.
+Creation choices live in the toolbar and tab strip's **+** picker.
+Individual tab titles have no context menu;
 double-click rename, split buttons and dragging into another window remain.
 Opening Git from **+** places it at position 0, including an already open Git
 tab. Selecting its existing tab title preserves a later user drag. New human
