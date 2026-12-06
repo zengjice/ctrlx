@@ -51,11 +51,12 @@ retaining its group color. Local, Viewer and detached workbenches share these
 indicators, including each side of a split; selection does not rely on background
 shading alone.
 
-Click a collapsed tab group to activate the member shown in its title: the
+Click a collapsed tab group's title to activate the member shown there: the
 currently selected member, otherwise the last selected member on that side of
 the workbench. A group without a valid selection history opens its first member.
-Double-click the header to show its tab list. VoiceOver's **Show Tabs** action
-also opens the list. This applies to automatic and manual groups on Host, Mac
+Click the group's down arrow to show its tab list without changing the selected
+tab. Double-clicking the title no longer opens the list. VoiceOver's **Show Tabs**
+action also opens the list. This applies to automatic and manual groups on Host, Mac
 Viewer and detached workbenches; the iOS expansion gesture stays unchanged.
 
 The workbench toolbar follows the iOS tab toolbar: choose existing Files,

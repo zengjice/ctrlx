@@ -418,53 +418,62 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         let memberPanes = panes.filter { windowIDs.contains($0.stableWindowId) }
         let attention = AgentAttention(panes: memberPanes)
         let progress = expandedGroup == id ? nil : memberPanes.effectiveProgress
-        return Button { onSelect(member ?? first) } label: {
-            HStack(spacing: 5) {
-                Symbols.checkmarkCircleFill.image
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.primary)
-                    .frame(width: 12)
-                    .opacity(isSelected ? 1 : 0)
-                    .accessibilityHidden(true)
-                Text(name).lineLimit(1).frame(maxWidth: 125)
-                if let attention {
-                    attention.symbol.image
-                        .foregroundStyle(.orange)
+        return HStack(spacing: 0) {
+            Button { onSelect(member ?? first) } label: {
+                HStack(spacing: 5) {
+                    Symbols.checkmarkCircleFill.image
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                        .frame(width: 12)
+                        .opacity(isSelected ? 1 : 0)
                         .accessibilityHidden(true)
+                    Text(name).lineLimit(1).frame(maxWidth: 125)
+                    if let attention {
+                        attention.symbol.image
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                    }
+                    Text(members.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                 }
-                Text(members.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                .padding(.leading, 8).padding(.vertical, 4)
+                .contentShape(.rect)
+            }
+            .help("\(name) · \(countLabel)\nClick to open the last selected tab.")
+            .accessibilityLabel("\(name), \(countLabel)")
+            .accessibilityIdentifier("tab-group-header")
+            .accessibilityHint("Open the last selected tab in this group.")
+            .accessibilityAction(named: Text("Show Tabs")) { expandedGroup = expandedGroup == id ? nil : id }
+            .accessibilityValue(windowTabAccessibilityValue(isSelected: isSelected, attention: attention, progress: progress))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            Button { expandedGroup = expandedGroup == id ? nil : id } label: {
                 Symbols.chevronDown.image.font(.caption2)
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .contentShape(.rect)
             }
-            .font(.callout.weight(isSelected ? .semibold : .regular))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(color.opacity(isSelected ? 0.18 : 0.07), in: .rect(cornerRadius: 6))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(color.opacity(isSelected ? 1 : 0.55), lineWidth: isSelected ? 2 : 1)
-                    .allowsHitTesting(false)
-            }
-            .overlay(alignment: .bottom) {
-                if let progress {
-                    TerminalProgressBar(state: progress)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 1)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .contentShape(.rect)
+            .help("Show Tabs")
+            .accessibilityLabel("Show Tabs in \(name)")
+            .accessibilityIdentifier("tab-group-disclosure")
+            .accessibilityValue(expandedGroup == id ? "Expanded" : "Collapsed")
         }
         .buttonStyle(.plain)
+        .font(.callout.weight(isSelected ? .semibold : .regular))
+        .foregroundStyle(color)
+        .background(color.opacity(isSelected ? 0.18 : 0.07), in: .rect(cornerRadius: 6))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(color.opacity(isSelected ? 1 : 0.55), lineWidth: isSelected ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            if let progress {
+                TerminalProgressBar(state: progress)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .padding(.horizontal, 3).padding(.vertical, 3)
-        .help("\(name) · \(countLabel)\nClick to open the last selected tab; double-click to show tabs.")
-        .accessibilityLabel("\(name), \(countLabel)")
-        .accessibilityIdentifier("tab-group-header")
-        .accessibilityHint("Click to open the last selected tab; double-click to show tabs.")
-        .accessibilityAction(named: Text("Show Tabs")) { expandedGroup = expandedGroup == id ? nil : id }
-        .simultaneousGesture(TapGesture(count: 2).onEnded { expandedGroup = expandedGroup == id ? nil : id })
-        .accessibilityValue(windowTabAccessibilityValue(isSelected: isSelected, attention: attention, progress: progress))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if id.paneID == nil {
                 Button("Ungroup Tabs") { onUngroup(first) }
