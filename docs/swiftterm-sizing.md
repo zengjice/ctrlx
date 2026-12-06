@@ -409,8 +409,10 @@ when applying the resize. A restarted server or reused window ID rejects the old
 plan; selecting another pane in the same live window does not. Viewer automatic
 Fit waits for usable identity metadata before consuming its pending request.
 The click waits for the system double-click interval and excludes drag/word/row
-selection, links, modifiers, mouse-reporting terminal apps, voice holds and IME
-composition. Typing, scrolling, hiding/removing the terminal or losing focus cancels
+selection, links, modifiers, voice holds and IME composition. Mouse-reporting
+Agents such as Codex still receive their complete press/release before the delayed
+Fit; enabling mouse tracking does not exclude a completed ordinary click.
+Typing, scrolling, hiding/removing the terminal or losing focus cancels
 the delayed action. Clicking Files or browser content does not fit a terminal.
 Activating the owning window alone does not request a new Fit; it can finish one
 already pending from a tab selection. A content click targets the focused terminal

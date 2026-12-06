@@ -214,8 +214,8 @@
             #expect(restorations == 1)
         }
 
-        @Test("Content clicks recheck live size after a Mac resize or an iOS resize", arguments: [false, true], [false, true])
-        func resizedContentClick(fromOtherPane: Bool, resizedViewport: Bool) async throws {
+        @Test("Content clicks recheck live size after a Mac or iOS resize, including Agent mouse tracking", arguments: [(false, 0), (true, 0), (false, 1_000), (false, 1_002), (false, 1_003)], [false, true])
+        func resizedContentClick(configuration: (resizedViewport: Bool, mouseMode: Int), fromOtherPane: Bool) async throws {
             let (window, panes) = makeTerminalWindow(key: true)
             defer { withExtendedLifetime(window) { } }
             let view = panes[0]
@@ -244,15 +244,23 @@
             }
             view.onContentClick = { interact(.contentClick) }
             view.onFocusRestored = { interact(.focus) }
+            var rawInput: [Data] = []
+            view.onRawInput = { rawInput.append($0) }
+            if configuration.mouseMode != 0 {
+                enableMouseMode(configuration.mouseMode, in: view)
+            }
             view.focusTerminal()
             #expect(window.isKeyWindow)
-            if resizedViewport {
+            if configuration.resizedViewport {
                 window.setContentSize(NSSize(width: 1_800, height: 800))
                 view.frame.size = NSSize(width: 1_000, height: 800)
                 view.layoutSubtreeIfNeeded()
             } else {
                 // Another Viewer changes tmux while this Mac retains its viewport and selected tab.
                 liveGrid = .init(width: 40, height: 16, userInitiated: true)
+                view.lockedDimensions = (cols: 40, rows: 16)
+                view.getTerminal().resize(cols: 40, rows: 16)
+                view.setTerminalSize(view.getOptimalFrameSize().size)
             }
             #expect(requests.isEmpty)
             for index in 0..<2 {
@@ -263,10 +271,51 @@
                     #expect(requests.count == index)
                     #expect(window.firstResponder === view.terminalView)
                 })
+                if configuration.mouseMode != 0 {
+                    #expect(rawInput.count == (index + 1) * 2)
+                    #expect(rawInput.suffix(2).map { String(decoding: $0, as: UTF8.self).last } == ["M", "m"])
+                } else {
+                    #expect(rawInput.isEmpty)
+                }
                 try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
                 #expect(requests == Array(repeating: grid(), count: index + 1))
                 #expect(resizes == 1)
                 #expect(window.firstResponder === view.terminalView)
+            }
+        }
+
+        @Test("A Codex prompt tap fits after release; a voice hold never fits", arguments: [false, true])
+        func voiceCandidateContentClick(hold: Bool) async throws {
+            let (window, panes) = makeTerminalWindow(key: true)
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[0]
+            view.feed(byteArray: Array("\u{1b}[2J\u{1b}[H› ".utf8)[...])
+            enableMouseMode(1_003, in: view)
+            let router = TerminalQuickActionRouter()
+            let endpoint = TerminalQuickActionEndpoint(hostID: nil, paneID: "%1", isVisible: { true }, enqueue: { _ in })
+            endpoint.isReady = true
+            router.focus(endpoint)
+            view.voiceInputRouter = router
+            view.voiceInputEndpoint = endpoint
+            var clicks = 0
+            var rawInput: [Data] = []
+            view.onContentClick = { clicks += 1 }
+            view.onRawInput = { rawInput.append($0) }
+            try gesture(in: view, steps: [(.leftMouseDown, 20)], modifiers: [])
+            #expect(rawInput.isEmpty && clicks == 0)
+            if hold {
+                try await Task.sleep(for: .milliseconds(450))
+                #expect(router.voiceInputHold?.state == .pressed)
+            }
+            try gesture(in: view, steps: [(.leftMouseUp, 20)], modifiers: [])
+            #expect(rawInput.count == (hold ? 0 : 2))
+            #expect(clicks == 0)
+            try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
+            #expect(clicks == (hold ? 0 : 1))
+            if hold {
+                #expect(router.voiceInputHold?.state == .released)
+            } else {
+                #expect(router.voiceInputHold == nil)
             }
         }
 
@@ -297,7 +346,7 @@
             let recipient = try mouseRecipient(in: view)
             #expect(!window.isKeyWindow)
             let acceptsActivationClick = recipient.acceptsFirstMouse(for: event)
-            #expect(acceptsActivationClick == (action == "detached" || action == "main"))
+            #expect(acceptsActivationClick == (action == "detached" || action == "main" || action == "mouse"))
             if acceptsActivationClick {
                 let testWindow = try #require(window as? TerminalMouseTestWindow)
                 testWindow.keyForTesting = true
@@ -308,7 +357,7 @@
             }
         }
 
-        @Test("Selection, links and application mouse clicks never request content Fit", arguments: ["drag", "doubleClick", "tripleClick", "link", "mouse", "shift", "editor", "ime"], [false, true])
+        @Test("Selection and links never request Fit, including with Agent mouse tracking", arguments: ["drag", "doubleClick", "tripleClick", "link", "mouseDrag", "mouseDoubleClick", "mouseLink", "shift", "editor", "ime"], [false, true])
         func contentClickExclusions(action: String, fromOtherPane: Bool) async throws {
             let (window, panes) = makeTerminalWindow(key: true)
             defer { withExtendedLifetime(window) { } }
@@ -323,11 +372,11 @@
             view.onOpenURL = { _, _ in links += 1
                 return true
             }
-            if action == "link" {
+            if action == "link" || action == "mouseLink" {
                 view.feed(byteArray: Array("\u{1b}[Hhttps://example.com".utf8)[...])
             }
-            if action == "mouse" {
-                enableMouseMode(1_002, in: view)
+            if action.hasPrefix("mouse") {
+                enableMouseMode(1_003, in: view)
             }
             if action == "editor" {
                 view.isEditorActive = true
@@ -335,11 +384,11 @@
             if action == "ime" {
                 view.terminalView.setMarkedText("拼", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
             }
-            if action == "drag" {
+            if action == "drag" || action == "mouseDrag" {
                 try drag(in: view)
             } else {
                 try gesture(in: view, steps: [(.leftMouseDown, 2), (.leftMouseUp, 2)], modifiers: action == "shift" ? .shift : [])
-                if action == "doubleClick" || action == "tripleClick" {
+                if action == "doubleClick" || action == "tripleClick" || action == "mouseDoubleClick" {
                     try gesture(in: view, steps: [(.leftMouseDown, 2), (.leftMouseUp, 2)], modifiers: [], clickCount: 2)
                     if action == "tripleClick" {
                         try gesture(in: view, steps: [(.leftMouseDown, 2), (.leftMouseUp, 2)], modifiers: [], clickCount: 3)
@@ -348,14 +397,17 @@
             }
             try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
             #expect(clicks == 0)
-            #expect(links == (action == "link" ? 1 : 0))
+            #expect(links == (action == "link" || action == "mouseLink" ? 1 : 0))
         }
 
-        @Test("Delayed content clicks are cancelled by input or a stale presentation", arguments: ["key", "scroll", "focus", "hidden", "removed", "inactive", "stop"])
-        func pendingContentClickCancellation(action: String) async throws {
+        @Test("Delayed content clicks are cancelled by input or a stale presentation", arguments: ["key", "scroll", "focus", "hidden", "removed", "inactive", "stop"], [false, true])
+        func pendingContentClickCancellation(action: String, mouseTracking: Bool) async throws {
             let (window, panes) = makeTerminalWindow(key: true)
             defer { withExtendedLifetime(window) { } }
             let view = panes[0]
+            if mouseTracking {
+                enableMouseMode(1_003, in: view)
+            }
             var clicks = 0
             view.onContentClick = { clicks += 1 }
             let recipient = try mouseRecipient(in: view)

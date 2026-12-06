@@ -327,7 +327,6 @@
                 && event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
                 && interactiveView?.isEditorActive == false
                 && interactiveView?.terminalView.hasMarkedText() == false
-                && interactiveView?.shouldReportMouseEvent(event) == false
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -493,17 +492,14 @@
                 }
             }
 
-            // No matching URL at the click point. In mouse mode, the terminal
-            // app owns the click — forward to SwiftTerm and skip auto-copy.
-            if !linkOwnsMouseSequence, interactiveView?.shouldReportMouseEvent(event) == true {
-                forwardTerminalMouseEvent(event)
-                return
-            }
-
+            // Mouse tracking owns the complete press/release and skips auto-copy.
+            // A completed click can still reclaim the viewport after release.
+            let reportsMouse = !linkOwnsMouseSequence && interactiveView?.shouldReportMouseEvent(event) == true
             forwardTerminalMouseEvent(event)
 
             // Auto-copy selection to clipboard when mouse is released
             if
+                !reportsMouse,
                 let interactive = interactiveView,
                 interactive.autoCopyOnSelect,
                 interactive.getSelectedTextTrimmed() != nil {
@@ -535,7 +531,7 @@
                     interactive.window === window, window.isKeyWindow, !window.inLiveResize,
                     window.firstResponder === interactive.terminalView,
                     !interactive.isHiddenOrHasHiddenAncestor, !interactive.isEditorActive,
-                    !interactive.terminalView.hasMarkedText(), !interactive.isMouseModeActive,
+                    !interactive.terminalView.hasMarkedText(),
                     interactive.terminalView.getSelection()?.isEmpty != false,
                     interactive.bounds.size == size else { return }
                 interactive.onContentClick?()
