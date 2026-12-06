@@ -81,8 +81,8 @@ struct RoomNoteImageTests {
         }
     }
 
-    @Test("An image-only note saves through the editor, reloads and protects its archive from older Hosts")
-    func imageOnlyEditorSave() async throws {
+    @Test("An image-only note stays open on save failure, retries, reloads and protects its archive from older Hosts", arguments: [false, true])
+    func imageOnlyEditorSave(failFirst: Bool) async throws {
         let content = try RoomNoteContent(blocks: [.image(image())])
         let preferences = PreferencesService.inMemory()
         try await withDependencies {
@@ -92,11 +92,20 @@ struct RoomNoteImageTests {
         } operation: {
             _ = NSApplication.shared
             let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+            let source = store.access(for: scope)
+            var shouldFail = failFirst
+            let access = RoomNotesAccess(revision: source.revision) { operation in
+                if case .saveContent = operation, shouldFail {
+                    shouldFail = false
+                    throw AgentNotesStore.NoteError("Host disconnected")
+                }
+                return try await source.perform(operation)
+            }
             var finish: ((Bool) async -> Bool)?
             var closed = false
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let host = NSHostingView(rootView: RoomNotesView(access: store.access(for: scope), title: "Image Room", newNote: true, registerClose: { finish = $0 }, close: { closed = true }))
+            let host = NSHostingView(rootView: RoomNotesView(access: access, title: "Image Room", newNote: true, registerClose: { finish = $0 }, close: { closed = true }))
             window.contentView = host
             defer { window.contentView = nil
                 window.close()
@@ -111,6 +120,11 @@ struct RoomNoteImageTests {
             textView.paste(nil)
             await Task.megaYield()
             let save = try #require(finish)
+            if failFirst {
+                #expect(await save(false) == false)
+                #expect(!closed && store.notes(for: scope).isEmpty)
+                #expect(try RoomNoteRichText.content(textView.attributedString()) == content)
+            }
             #expect(await save(false))
             #expect(closed)
             let saved = try #require(store.notes(for: scope).first)
