@@ -51,10 +51,10 @@ struct TabGroupActivationTests {
         }
     }
 
-    @Test("Native single clicks select immediately; double clicks show the existing member list", arguments: [false, true])
-    func nativeDoubleClick(manual: Bool) async throws {
+    @Test("Title clicks only select; a single arrow click shows tabs without changing selection", arguments: [false, true], [false, true])
+    func nativeDisclosureClick(manual: Bool, rightSide: Bool) async throws {
         try await withMainSerialExecutor {
-            let fixture = Fixture(rightSide: false, history: 1, manual: manual)
+            let fixture = Fixture(rightSide: rightSide, history: 1, manual: manual)
             let window = host(fixture)
             defer { window.contentView = nil
                 window.close()
@@ -64,10 +64,19 @@ struct TabGroupActivationTests {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate()
             _ = try await waitFor("tab-group-header", in: window)
-            try await clickHeader(in: window, count: 1)
+            try await click("tab-group-header", in: window, count: 1)
             #expect(fixture.state.selection == fixture.members[1])
             #expect(!NSApp.windows.contains { element(fixture.memberIdentifier(0), in: $0.contentView) != nil })
-            try await clickHeader(in: window, count: 2)
+            try await click("tab-group-header", in: window, count: 2)
+            #expect(fixture.state.selection == fixture.members[1])
+            #expect(!NSApp.windows.contains { element(fixture.memberIdentifier(0), in: $0.contentView) != nil })
+            fixture.state.selection = .window("@outside")
+            await Task.megaYield()
+            let activated = fixture.state.activated
+            try await click("tab-group-disclosure", in: window, count: 1)
+            #expect(fixture.state.selection == .window("@outside"))
+            #expect(fixture.state.activated == activated)
+            #expect(fixture.tabs.lastSelectedGroupTabs[rightSide]?[fixture.group] == fixture.members[1])
             var row: NSObject?
             for _ in 0..<80 {
                 row = NSApp.windows.lazy.compactMap { element(fixture.memberIdentifier(0), in: $0.contentView) }.first
@@ -94,8 +103,8 @@ struct TabGroupActivationTests {
         return window
     }
 
-    private func clickHeader(in window: NSWindow, count: Int) async throws {
-        let header = try await waitFor("tab-group-header", in: window)
+    private func click(_ id: String, in window: NSWindow, count: Int) async throws {
+        let header = try await waitFor(id, in: window)
         let selector = NSSelectorFromString("accessibilityFrame")
         let implementation = try #require(header.method(for: selector))
         let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(header, selector)
