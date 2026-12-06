@@ -7,6 +7,13 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.20 — Workflow editing and Room Notes navigation
+
+- Edit available or paused Workflows directly from the Agent list.
+- Use the simplified Room Notes editor controls and swipe between note cards
+  on iOS.
+- Keep selected terminal text available to copy on iOS while new output arrives.
+
 ## 3.1.19 — On-demand Room Notes and Agent workspace controls
 
 - Load Room Note previews and content on demand and reuse previews across
