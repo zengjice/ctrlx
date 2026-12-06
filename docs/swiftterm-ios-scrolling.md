@@ -740,6 +740,9 @@ feedback split across feeds, cancellation and unchanged selection/IME routing.
 - Handle dragging, its magnifier/scroll exclusivity, single-tap selection exit,
   explicit copy actions and the separate copy page are unchanged. The hook does
   not modify terminal bytes, sizing or viewport synchronization.
+- Streaming output preserves local selection with Send Mouse Events enabled.
+  SwiftTerm still clears selection when the terminal switches buffers or the
+  selected rows are removed.
 
 Regression coverage: Ctrlx's `TerminalCursorTapNavigationTests` and iOS-only
 `TerminalSelectionRoutingTests` exercise real double/triple tap handlers,

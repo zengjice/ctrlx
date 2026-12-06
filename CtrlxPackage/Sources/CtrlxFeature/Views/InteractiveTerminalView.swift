@@ -115,12 +115,19 @@ enum TerminalCursorTapNavigation {
 
         private func refreshCursorStyle(ifChangedFrom previousStyle: CursorStyle) {
             guard !isFeedingTerminalData, previousStyle != getTerminal().options.cursorStyle else { return }
-            // An empty feed schedules SwiftTerm's cursor geometry refresh even
-            // on a quiet terminal. Keep local selection across this redraw.
+            // An empty feed schedules SwiftTerm's cursor geometry refresh.
+            feedPreservingSelection([])
+        }
+
+        private func feedPreservingSelection(_ bytes: ArraySlice<UInt8>) {
+            // SwiftTerm clears local selection on every iOS feed when mouse
+            // reporting is allowed, even for output outside the selected text.
             let reportsMouse = allowMouseReporting
-            allowMouseReporting = false
-            feed(byteArray: [])
-            allowMouseReporting = reportsMouse
+            if selectionActive {
+                allowMouseReporting = false
+            }
+            defer { allowMouseReporting = reportsMouse }
+            feed(byteArray: bytes)
         }
 
         override func tintColorDidChange() {
@@ -441,7 +448,7 @@ enum TerminalCursorTapNavigation {
                 scheduleQuestionCheck()
             }
             restoreTerminalCursor()
-            feed(byteArray: bytes)
+            feedPreservingSelection(bytes)
             updateInputCursor()
             if mouseScrollAnimator.isActive, !isCodexFullscreenScroll {
                 cancelMouseScroll()

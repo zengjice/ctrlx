@@ -63,6 +63,51 @@
             }
         }
 
+        @Test("Terminal output keeps a finished handle drag available to copy", arguments: [false, true])
+        func outputPreservesFinishedSelection(mouseReporting: Bool) async throws {
+            let (window, view) = await makeView()
+            defer { close(window, view) }
+            view.allowMouseReporting = mouseReporting
+            feed(view, "\u{1b}[5;1Hhello world\r\nstatus")
+            tap(view, count: 2, column: 1, row: 4)
+            let selectionPan = try #require(view.panSelectionGesture)
+            let drag = TerminalSelectionDrag()
+            drag.point = CGPoint(x: CGFloat(view.selection.end.col) * view.cellDimension.width, y: 4.5 * view.cellDimension.height)
+            drag.state = .began
+            view.panSelectionHandler(drag)
+            drag.point.x = 11.5 * view.cellDimension.width
+            drag.state = .changed
+            view.panSelectionHandler(drag)
+            drag.state = .ended
+            view.panSelectionHandler(drag)
+            #expect(view.getSelection() == "hello world")
+
+            for output in ["\u{1b}[?1000h\u{1b}[7;1H", "new output\r\n"] {
+                feed(view, output)
+                #expect(view.getSelection() == "hello world")
+                #expect(view.canPerformAction(#selector(view.copy(_:)), withSender: UIMenuController.shared))
+                #expect(selectionPan.isEnabled)
+                #expect(view.allowMouseReporting == mouseReporting)
+            }
+            feed(view, "\u{1b}[?1049h")
+            #expect(!view.selectionActive)
+            #expect(view.allowMouseReporting == mouseReporting)
+        }
+
+        final private class TerminalSelectionDrag: UIPanGestureRecognizer {
+            var point = CGPoint.zero
+            override var state: UIGestureRecognizer.State {
+                get { dragState }
+                set { dragState = newValue }
+            }
+
+            private var dragState = UIGestureRecognizer.State.possible
+
+            override func location(in view: UIView?) -> CGPoint {
+                point
+            }
+        }
+
         @Test("An explicitly assigned pan delegate is preserved")
         func preservesPanDelegate() async {
             let (window, view) = await makeView()
