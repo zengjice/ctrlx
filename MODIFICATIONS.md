@@ -7,6 +7,20 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.21 — Terminal sizing, Workflow controls and Markdown previews
+
+- Choose **Fit Screen** from the Mac terminal menu to resize the terminal
+  window to the Mac viewport. Click-to-fit now works with mouse-reporting
+  Agents such as Codex.
+- See pending questions and unread completions on terminal tabs and Mac tab
+  groups. Open the Agent's Workflow menu to pause or resume its current run,
+  or view its latest result. On iOS, opening a Workflow step selects its pane.
+- Preview static HTML tables, images and collapsible sections in Markdown.
+  Reinstall the updated Antigravity plugin and restart `agy` to load CtrlX's
+  shared file preview instructions.
+- Set the default Yolo Mode for each Agent type in Mac settings. The default
+  is off and applies when the Host first detects an Agent.
+
 ## 3.1.20 — Workflow editing and Room Notes navigation
 
 - Edit available or paused Workflows directly from the Agent list.
