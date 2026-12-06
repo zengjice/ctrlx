@@ -101,6 +101,16 @@
             }
             let primaryID = "workflow-agent-start-\(primary.id)", secondaryID = "workflow-agent-start-\(secondary.id)"
             try await waitUntil { element(primaryID, in: window) != nil && element(secondaryID, in: window) != nil }
+            hosting.layoutSubtreeIfNeeded()
+            func buttonFrame(_ identifier: String) throws -> CGRect {
+                let button = try #require(element(identifier, in: window))
+                let selector = NSSelectorFromString("accessibilityFrame")
+                let implementation = try #require(button.method(for: selector))
+                return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(button, selector)
+            }
+            let primaryFrame = try buttonFrame(primaryID), secondaryFrame = try buttonFrame(secondaryID)
+            #expect(primaryFrame.height >= 44 && secondaryFrame.height >= 44)
+            #expect(!primaryFrame.intersects(secondaryFrame), "Adjacent workflow rows must fully contain their start buttons")
             let occupied = ["running", "paused", "finishing"].contains(mode)
             #expect(try isEnabled(#require(element(primaryID, in: window))) == (!occupied && mode != "rebound"))
             #expect(try isEnabled(#require(element(secondaryID, in: window))) == (!occupied && mode != "shared-agent"))

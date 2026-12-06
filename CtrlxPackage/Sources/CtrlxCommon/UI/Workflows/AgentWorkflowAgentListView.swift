@@ -80,6 +80,10 @@ struct AgentWorkflowAgentListView: View {
                                 .accessibilityIdentifier("workflow-agent-control")
                             }
                         }
+                        #if os(macOS)
+                        .frame(minHeight: 56)
+                        .fixedSize(horizontal: false, vertical: true)
+                        #endif
                     } else {
                         Text("This Agent has no active workflow.").foregroundStyle(.secondary)
                     }
@@ -111,6 +115,10 @@ struct AgentWorkflowAgentListView: View {
                             .disabled(changing || blocking != nil || error != nil || !endpoint.isConnected)
                             .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
                         }
+                        #if os(macOS)
+                        .frame(minHeight: 56)
+                        .fixedSize(horizontal: false, vertical: true)
+                        #endif
                     }
                     if configurations.isEmpty {
                         Text("No saved workflows assign a role to this Agent.").foregroundStyle(.secondary)
