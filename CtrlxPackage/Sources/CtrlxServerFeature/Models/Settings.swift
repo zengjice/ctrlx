@@ -266,6 +266,15 @@ final public class AppSettings {
 
     // MARK: - Behavior Settings
 
+    /// Host-owned defaults for newly detected Agent sessions; live pane overrides stay independent.
+    var yoloModeDefaultPluginIDs: Set<String> = [] {
+        didSet {
+            if let data = try? JSONEncoder().encode(yoloModeDefaultPluginIDs.sorted()) {
+                preferences.setData(data, Keys.yoloModeDefaultPluginIDs)
+            }
+        }
+    }
+
     /// App-wide diagnostics, stored locally on this device.
     public var debugModeEnabled = false {
         didSet {
@@ -527,6 +536,7 @@ final public class AppSettings {
 
     public init() {
         self.orbieShortcutRaw = preferences.string(Keys.orbieShortcut)
+        self.yoloModeDefaultPluginIDs = Set(Self.loadCodable(from: preferences, key: Keys.yoloModeDefaultPluginIDs))
         self.debugModeEnabled = preferences.optionalBool(Keys.debugModeEnabled) ?? false
         self.fontName = preferences.string(Keys.fontName) ?? Defaults.fontName
         // Clamp on load so a persisted/synced value that predates these
@@ -655,6 +665,7 @@ final public class AppSettings {
     // MARK: - Keys
 
     public enum Keys: String {
+        case yoloModeDefaultPluginIDs
         case orbieShortcut
         case debugModeEnabled
         case workspaceRecoveryMode

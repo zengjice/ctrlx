@@ -103,7 +103,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "CtrlX Plugin Status", tab: .agents, section: .agentStatus, keywords: "install setup Agent 状态 安装"),
         .init(title: "Agent Command Path", tab: .agents, section: .agentCommand, keywords: "apply browse CLI executable 命令 路径"),
         .init(title: "Launch Default Provider", tab: .agents, section: .agentProviders, keywords: "subscription OpenAI Anthropic API key model shortcuts 订阅"),
-        .init(title: "Agent Startup Behavior", tab: .agents, section: .agentBehavior, keywords: "auto-run close session completion verify Apple Intelligence"),
+        .init(title: "Agent Startup Behavior", tab: .agents, section: .agentBehavior, keywords: "auto-run close session completion verify Apple Intelligence yolo default permissions 自动批准 默认"),
         .init(title: "Agent CLI", tab: .agents, section: .agentCLI, keywords: "update version check installed repair 更新 安装"),
         .init(title: "Agent Plugin Updates", tab: .agents, section: .agentUpdates, keywords: "version check 自动更新"),
         .init(title: "Agent Advanced", tab: .agents, section: .agentAdvanced, keywords: "log level telemetry config folders 日志 遥测 配置目录"),

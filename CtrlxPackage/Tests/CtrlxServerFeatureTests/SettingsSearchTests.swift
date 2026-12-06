@@ -11,6 +11,8 @@ struct SettingsSearchTests {
         ("休眠", .general, .behavior),
         ("tmux socket", .general, .tmux),
         ("provider", .agents, .agentProviders),
+        ("yolo", .agents, .agentBehavior),
+        ("自动批准", .agents, .agentBehavior),
         ("telemetry", .agents, .agentAdvanced),
         ("  LOG   level  ", .agents, .agentAdvanced),
         ("reconnect", .relay, .reconnection),

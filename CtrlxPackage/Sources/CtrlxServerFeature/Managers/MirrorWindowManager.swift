@@ -761,6 +761,8 @@ final public class MirrorWindowManager {
 
     private func replaceAgentConversation(_ sessionID: String, binding: AgentProcessBinding, projectPath: String? = nil) {
         let paneID = binding.paneID
+        // First native-ID discovery and /new keep this running Agent's manual choice.
+        let yoloMode = isYoloModeEnabled(for: paneID)
         _ = clearAgentSessionState(forPane: paneID)
         invalidateSavedConversation(forPane: paneID)
         updateSession(paneId: paneID) { session in
@@ -768,6 +770,7 @@ final public class MirrorWindowManager {
             session.processRuntimeID = binding.runtimeID
             session.detectedProjectPath = projectPath
         }
+        paneStates[paneID]?.yoloMode = yoloMode
         paneStates[paneID]?.claudeSessionID = sessionID
     }
 
@@ -1041,6 +1044,7 @@ final public class MirrorWindowManager {
     ///   - paneId: The tmux pane ID
     ///   - update: A closure that mutates the session
     private func updateSession(paneId: String, _ update: (inout AgentSession) -> Void) {
+        let previousPluginID = paneStates[paneId]?.agentSession?.pluginID
         var session = paneStates[paneId]?.agentSession ?? AgentSession(paneId: paneId)
         update(&session)
         if paneStates[paneId] != nil {
@@ -1048,6 +1052,9 @@ final public class MirrorWindowManager {
         } else {
             // Pane not yet known from tmux refresh — create minimal state
             paneStates[paneId] = PaneState(paneId: paneId, agentSession: session)
+        }
+        if previousPluginID != session.pluginID {
+            paneStates[paneId]?.yoloMode = settings.yoloModeDefaultPluginIDs.contains(session.pluginID)
         }
     }
 
@@ -1123,7 +1130,7 @@ final public class MirrorWindowManager {
                 else { continue }
                 session.pluginID = info.pluginID
                 session.detectedProjectPath = info.path
-                paneStates[paneId]?.agentSession = session
+                updateSession(paneId: paneId) { $0 = session }
                 changed = true
             } else if paneStates[paneId]?.agentSession == nil {
                 updateSession(paneId: paneId) { session in
@@ -1165,6 +1172,7 @@ final public class MirrorWindowManager {
         identityWrites[paneId]?.task?.cancel()
         rememberedAgentIdentities.removeValue(forKey: paneId)
         paneStates[paneId]?.agentSession = nil
+        paneStates[paneId]?.yoloMode = false
         // Drop the OTEL telemetry joined to this session (issue #597) so a fresh
         // session in the same pane doesn't inherit the prior meter / mode.
         paneStates[paneId]?.telemetry = nil

@@ -969,6 +969,16 @@ visibly rather than falling back to editing agent configuration files.
 registry entries, and `CtrlxPaths` defines the state layout. Per-agent settings
 are decoded by `ClaudeCodeSettings`, `CodexSettings`, or the sidecar's settings
 contract. The old `PluginService` / `CodexPluginInstaller` are not live services.
+**Agents → Behaviour → Enable Yolo Mode by default** is a Host-local preference
+for each plugin, off unless enabled. It initializes CtrlX's existing per-pane
+Yolo flag when an Agent is first detected, including manual launches, restored
+processes and launches from remote Viewers. Changing the default does not alter
+running Agents; their manual overrides survive hook updates and native
+conversation switches. Exiting or replacing the Agent clears its flag; the next
+Agent takes its own type's current default. The setting does not change native
+CLI permission flags. Only plugin-declared auto-approvable permissions use it;
+questions and plan approvals retain their existing response flow. Mac/iOS
+Viewers display the actual Host flag through the existing pane state protocol.
 Settings saves and plugin enable/disable operations share a per-plugin FIFO in
 the registry, covering file writes, live Core applies and Viewer publication.
 Startup and bundle installers build the environment inside that queue, after any

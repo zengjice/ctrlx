@@ -396,6 +396,21 @@
                         .onChange(of: closePaneOnSessionEnd) { _, _ in persist() }
                         .accessibilityIdentifier("agentClosePane-\(pluginID)")
 
+                    Toggle("Enable Yolo Mode by default", isOn: Binding(
+                        get: { coordinator.settings.yoloModeDefaultPluginIDs.contains(pluginID) },
+                        set: { enabled in
+                            if enabled {
+                                coordinator.settings.yoloModeDefaultPluginIDs.insert(pluginID)
+                            } else {
+                                coordinator.settings.yoloModeDefaultPluginIDs.remove(pluginID)
+                            }
+                        }
+                    ))
+                    .accessibilityIdentifier("agentDefaultYolo-\(pluginID)")
+                    Text("Automatically approve supported permission requests for new \(agentDisplayName) sessions on this Mac. Existing sessions keep their current Yolo Mode setting. Questions and plan approvals still require your response.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     // Claude-only: Claude can fire a Stop hook while a background
                     // task or cron is still pending. When on, on-device Apple
                     // Intelligence judges whether the last message really reads as
