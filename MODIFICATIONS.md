@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.23 — Antigravity status diagnostics
+
+- Diagnose delayed Antigravity status updates with timing records from the native
+  hook and Mac Host. To collect both sets of records, update the Host, reinstall
+  the CtrlX plugin for Antigravity and restart `agy` after the current task finishes.
+  [Diagnostic logs](plugins/antigravity/README.md#diagnosing-delayed-state-updates)
+- Antigravity workflows wait for the matching native error record before
+  reporting a failed task, including when the conversation already appears idle.
+
 ## 3.1.22 — Workflow task previews and Mac tab group navigation
 
 - See the initial task beside the Agent names in the Workflow run list when
