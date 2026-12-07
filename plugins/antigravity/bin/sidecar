@@ -100,18 +100,20 @@ def settled_stop(payload):
             saved = summary()
             if not saved or saved[0] != 'CASCADE_RUN_STATUS_IDLE' or saved[1]:
                 return False
-            if saved[2] != expected['step'] + 1:
-                # agy 1.5 persists an ERROR's terminal GENERIC/DONE step only
-                # after Stop hooks finish; that step is absent from JSONL.
+            if payload.get('terminationReason') == 'ERROR':
+                # The idle summary can still describe the input before the
+                # terminal error is committed. agy may omit that step from JSONL.
                 error = payload.get('error')
-                if (payload.get('terminationReason') != 'ERROR' or not isinstance(error,str) or not error
-                        or saved[2] != expected['step'] + 2):
+                if (not isinstance(error,str) or not error
+                        or saved[2] not in (expected['step'] + 1, expected['step'] + 2)):
                     return False
                 database = artifact.parent.parent/'conversations'/(payload['conversationId']+'.db')
                 connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=rw',))
                 final = connection.execute('SELECT step_type,status,step_payload FROM native.steps WHERE idx=?', (saved[2]-1,)).fetchone()
                 if not final or final[:2] != (17,3) or not isinstance(final[2],bytes) or error.encode() not in final[2]:
                     return False
+            elif saved[2] != expected['step'] + 1:
+                return False
             def revision():
                 value=path.stat()
                 return value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns

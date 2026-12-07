@@ -92,7 +92,10 @@ class AntigravityTests(unittest.TestCase):
                 self.sidecar.handle_translate_event(1,dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'},payload=payload))
                 return self.results[-1]
             self.assertIsNone(emit())
-            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=2")
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=1")
+            connection.commit()
+            self.assertIsNone(emit())
+            connection.execute("UPDATE conversation_summaries SET step_count=2")
             connection.commit()
             self.assertEqual(emit()['workflow']['text'],'Private fixture error')
             native.execute('UPDATE steps SET step_payload=?',(b'Different failure',))
