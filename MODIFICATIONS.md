@@ -7,6 +7,18 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.22 — Workflow task previews and Mac tab group navigation
+
+- See the initial task beside the Agent names in the Workflow run list when
+  connected to an updated Host. Mac Agent Workflow rows now expand to fit their
+  controls.
+- Browse a Mac tab group's members with its down arrow. Click the group title
+  to activate the tab it names.
+- Workflows can retry a confirmed Antigravity server connection failure once
+  the Agent is idle again.
+- On iOS, pulling down the Room Notes editor saves text and images. If saving
+  fails, the editor keeps the draft open for another attempt.
+
 ## 3.1.21 — Terminal sizing, Workflow controls and Markdown previews
 
 - Choose **Fit Screen** from the Mac terminal menu to resize the terminal
