@@ -87,8 +87,10 @@ struct AgentWorkflowReviewLoopTests {
                     #expect(input.text.contains("merge main") && !input.text.contains("Answer from"))
                 } else if index == 2 || index == 5 {
                     #expect(input.text.contains("Review the current implementation"))
-                    #expect(!input.text.contains("DEVELOPMENT_DONE") && !input.text.contains("REPAIR_DONE"))
-                    #expect(!input.text.contains("Answer from") && !input.text.contains("Content from"))
+                    let source = index == 2 ? "Initial development (round 1)" : "Repair (round 1)"
+                    #expect(input.text.contains("Answer from \(source)"))
+                    #expect(input.text.contains(index == 2 ? "DEVELOPMENT_DONE" : "REPAIR_DONE"))
+                    #expect(!input.text.contains("Content from"))
                 } else if index == 3 {
                     #expect(input.text.contains("P2 REVIEW_FINDING") && input.text.contains("Do not fix them yet"))
                 } else if index == 4 {

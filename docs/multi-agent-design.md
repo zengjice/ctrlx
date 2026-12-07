@@ -141,7 +141,7 @@ Mac 工具栏的 Agent workflows 弹层完整展示运行名称、状态、结�
 
 ### Developer / Reviewer：先开发，再评审、判断、修复
 
-Mac／iOS 新建配置，在 `Quick start` 点击 `Develop, review and repair…`，直接建立 Developer、Reviewer 两个角色和六步流程，与本机 `ctrlx main dev` 的编排一致。无需先准备 Agent；在 Roles 中为每个角色选择现有 Agent 或新建 Agent。两者使用同一工作目录，让 Reviewer 直接检查代码；它无需接收 Developer 的回答。
+Mac／iOS 新建配置，在 `Quick start` 点击 `Develop, review and repair…`，直接建立 Developer、Reviewer 两个角色和六步流程。无需先准备 Agent；在 Roles 中为每个角色选择现有 Agent 或新建 Agent。两者使用同一工作目录，让 Reviewer 直接检查代码，并接收 Developer 的交接结果作为参考。
 
 应用模板后，在 `Task` 填写初始需求并添加图片。模板只有 Developer、Reviewer 两名参与者，生成以下六个执行步骤；步骤名、预设和批准条件都可编辑：
 
@@ -149,16 +149,16 @@ Mac／iOS 新建配置，在 `Quick start` 点击 `Develop, review and repair…
 | --- | --- | --- | --- | --- |
 | Prepare | Developer | 不接收 | 首次入口，无上游 | 主工作区分别合入其它工作区的提交；关联工作区将 main 合入当前分支，保留未提交修改 |
 | Initial development | 同一个 Developer | 文字与附件 | 接收 Prepare 的完整文字结果 | 留空，执行原始任务 |
-| Review | Reviewer | 不接收 | 等开发完成，仅完成信号 | 检查实现与测试；默认没有 P2 及以上问题时批准退出循环，否则输出问题 |
-| Judge findings | 同一个 Developer | 不接收 | 接收 Review 的完整文字结果 | 判断 Accepted／Rejected，给出理由，本次不修复 |
+| Review | Reviewer | 不接收 | 等开发完成，接收输出和附件 | 检查实现与测试；默认没有 P2 及以上问题时批准退出循环，否则输出问题 |
+| Judge findings | 同一个 Developer | 不接收 | 接收 Review 的输出和附件 | 判断 Accepted／Rejected，给出理由，本次不修复 |
 | Repair | 同一个 Developer | 不接收 | 等判断完成，仅完成信号 | 修复同一对话中刚判断的 Accepted 项并验证 |
-| Commit | 同一个 Developer | 不接收 | 仅在 Review 批准后接收其完整结果 | 按 Conventional Commits 提交已评审修改并报告验证结果 |
+| Commit | 同一个 Developer | 不接收 | 仅在 Review 批准后接收其输出和附件 | 按 Conventional Commits 提交已评审修改并报告验证结果 |
 
 例如可以把 Review 的批准条件改为「没有 P3 及以上问题」，也可以在同一段里加上「评审报告保存为 review.md」。批准条件仍是可编辑的任务文字，不增加独立的业务条件字段。
 
 代码、报告及其它文件保存在约定的工作区，由后续 Agent 直接读取。普通文字结果由工作流按连接配置交接。人工添加的图片通过附件上传和领取，不提供 Agent 文件发布命令。
 
-`First step` 是 Prepare；循环的 `Final step` 是 Repair；`Repeat from` 选择 Review；`Include final output on repeat` 关闭，默认最多 100 轮。Review 的批准出口连接 Commit，通过时需实际调用任务中提供的 `ctrlx workflow exit-loop`；只在回答里写「通过」不会进入收尾。Review 不能用 `finish` 绕过收尾。P2 阈值仅为本模板的默认任务文字，执行器和 CLI 不解析问题等级或其他自然语言条件。
+`First step` 是 Prepare；循环的 `Final step` 是 Repair；`Repeat from` 选择 Review；`Include final output on repeat` 开启，下一轮 Review 接收 Repair 的输出和附件，默认最多 100 轮。Review 的批准出口连接 Commit，通过时需实际调用任务中提供的 `ctrlx workflow exit-loop`；只在回答里写「通过」不会进入收尾。Review 不能用 `finish` 绕过收尾。P2 阈值仅为本模板的默认任务文字，执行器和 CLI 不解析问题等级或其他自然语言条件。
 
 首轮从 Prepare 开始，准备完成后进入 Initial development，需要修复时执行 Review → Judge findings → Repair。后续轮次只重复这三步，不再次准备工作区或发送原始任务、图片；首次评审就通过时直接进入 Commit。Developer 的判断与修复是两次独立调用，保留同一个标签、实例和原生对话，因此修复时能使用刚才判断的 Accepted 项。修复指令直接保存在 Repair，不再经过额外的内容步骤。
 
@@ -178,7 +178,7 @@ Mac Host、Mac Viewer 和 iOS 的 Agent 步骤可以在 `Model and effort…` �
 
 模型选择保存在配置和运行快照中，编辑保存配置不会修改在途步骤。管理协议和账本当前为 7，Host／Viewer 均需更新，防止旧客户端忽略稳定标签关联或重试记录。账本 1–6 迁移保留原配置、结果和恢复规则；根据已存目录和运行快照补充目标 UUID，并为旧调用保存原实例快照。无法找回位置的旧配置要求重新选择标签，不能按名称猜测。缺少模型字段的步骤继续沿用当前 Agent 设置。
 
-Review、Judge findings、Repair 分别建议优先使用 `review-changes`、`triage-review-findings`、`fix-accepted-findings` skill，并保留直接执行的完整说明；没有安装这些 skill 时也能使用。skill 指令仍是可编辑的纯文本，不增加安装依赖。
+各步骤的任务预设使用简短、通用、可编辑的说明，不引用具体 skill 名称。跨角色交接使用携带输出和附件的连接，包括 Repair 到下一轮 Review；同一 Developer 的 Judge findings 到 Repair 只等待完成，沿用同一对话中的判断。
 
 ### 内容节点
 
