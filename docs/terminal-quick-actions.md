@@ -70,6 +70,16 @@ text and tab actions, following the iOS More menu. **Fit Screen** resizes the
 right-clicked terminal window to its current Mac split/scene viewport, including
 in a detached workbench or Mac Viewer. It affects the Host and other Viewers, and
 is disabled when the remote Host does not support terminal Fit.
+
+Fullscreen Codex owns transcript scrolling on Mac Host and Mac Viewer. Vertical
+wheel gestures send SGR wheel events even when the mirrored alternate buffer has
+no mouse-mode flags yet; they never fall back to composer-history arrow keys.
+Without mouse-mode flags, horizontal-dominant gestures still pan locally,
+including with Option.
+Shift bypass and disabled mouse reporting scroll only the local buffer without
+sending input. Inline Codex and other terminal applications keep their existing
+scroll routing. This behavior requires updating the Mac display client.
+
 Creation choices live in the toolbar and tab strip's **+** picker.
 Individual tab titles have no context menu;
 double-click rename, split buttons and dragging into another window remain.

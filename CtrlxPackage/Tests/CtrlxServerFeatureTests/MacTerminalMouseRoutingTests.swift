@@ -1123,6 +1123,88 @@
             #expect(keys.isEmpty)
         }
 
+        @Test("Fullscreen Codex wheel scrolling never becomes input-history arrows without mouse flags", arguments: [false, true], [false, true])
+        func codexWheelWithoutMouseFlags(precise: Bool, down: Bool) throws {
+            let (window, panes) = makeTerminalWindow()
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[1]
+            view.scrollingAgentID = "codex"
+            view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
+            var raw = Data(), keys: [TmuxKey] = []
+            view.onRawInput = { raw.append($0) }
+            view.onInput = { keys += $0 }
+            #expect(!view.isMouseModeActive)
+            try mouseRecipient(in: view).scrollWheel(with: TerminalTestScrollEvent(
+                window: window, location: view.terminalView.convert(NSPoint(x: 20, y: 500), to: nil), modifiers: [],
+                delta: (precise ? view.cellSize.height * 12 : 4) * (down ? -1 : 1), precise: precise
+            ))
+            #expect(keys.isEmpty, "Reading the transcript must not type Up/Down into the composer")
+            #expect(String(decoding: raw, as: UTF8.self).components(separatedBy: "\u{1b}[<\(down ? 65 : 64);").count - 1 == 4)
+        }
+
+        @Test("Fullscreen Codex without mouse flags preserves Option horizontal panning", arguments: [false, true], [0.0, -1.0, 1.0])
+        func codexHorizontalWheel(precise: Bool, verticalDrift: Double) throws {
+            let (window, panes) = makeTerminalWindow()
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[1]
+            view.scrollingAgentID = "codex"
+            view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
+            view.setTerminalSize(NSSize(width: view.bounds.width + 400, height: view.bounds.height))
+            #expect(!view.isMouseModeActive)
+            #expect(view.terminalView.frame.width > view.bounds.width)
+            let recipient = try mouseRecipient(in: view)
+            var raw = Data(), keys: [TmuxKey] = []
+            view.onRawInput = { raw.append($0) }
+            view.onInput = { keys += $0 }
+            for deltaX: CGFloat in [-80, 80] {
+                recipient.scrollWheel(with: TerminalTestScrollEvent(
+                    window: window, location: view.convert(NSPoint(x: 20, y: 500), to: nil), modifiers: .option,
+                    delta: CGFloat(verticalDrift), deltaX: deltaX, precise: precise
+                ))
+                #expect(view.terminalView.frame.minX == (deltaX < 0 ? -80 : 0))
+                #expect(raw.isEmpty && keys.isEmpty)
+            }
+        }
+
+        @Test("Local-only fullscreen Codex scrolling does not emit keys", arguments: ["disabled", "shift"], [false, true])
+        func codexLocalWheelCannotEditHistory(mode: String, down: Bool) throws {
+            let (window, panes) = makeTerminalWindow()
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[1]
+            view.scrollingAgentID = "codex"
+            view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
+            enableMouseMode(1_003, in: view)
+            view.terminalView.allowMouseReporting = mode != "disabled"
+            var raw = Data(), keys: [TmuxKey] = []
+            view.onRawInput = { raw.append($0) }
+            view.onInput = { keys += $0 }
+            try mouseRecipient(in: view).scrollWheel(with: TerminalTestScrollEvent(
+                window: window, location: view.terminalView.convert(NSPoint(x: 20, y: 500), to: nil), modifiers: mode == "shift" ? .shift : [], delta: down ? -4 : 4
+            ))
+            #expect(keys.isEmpty && raw.isEmpty)
+        }
+
+        @Test("Shell and inline Codex wheel gestures still scroll local history", arguments: [false, true])
+        func normalBufferWheel(codex: Bool) throws {
+            let (window, panes) = makeTerminalWindow()
+            defer { withExtendedLifetime(window) { } }
+            let view = panes[1]
+            view.scrollingAgentID = codex ? "codex" : nil
+            view.feed(byteArray: Array(String(repeating: "scrollback line\r\n", count: 100).utf8)[...])
+            view.terminalView.scroll(toPosition: 1)
+            let terminal = view.getTerminal()
+            let before = terminal.getTopVisibleRow()
+            #expect(before > 4)
+            var raw = Data(), keys: [TmuxKey] = []
+            view.onRawInput = { raw.append($0) }
+            view.onInput = { keys += $0 }
+            try mouseRecipient(in: view).scrollWheel(with: TerminalTestScrollEvent(
+                window: window, location: view.terminalView.convert(NSPoint(x: 20, y: 500), to: nil), modifiers: [], delta: 4
+            ))
+            #expect(terminal.getTopVisibleRow() == before - 4)
+            #expect(keys.isEmpty && raw.isEmpty)
+        }
+
         @Test("Inline Codex and other fullscreen TUIs keep their sensitivity", arguments: ["codex", "claude-code"])
         func uncompensatedModes(agent: String) throws {
             let (window, panes) = makeTerminalWindow()
@@ -1264,6 +1346,7 @@
         private let point: NSPoint
         private let flags: NSEvent.ModifierFlags
         private let delta: CGFloat
+        private let horizontalDelta: CGFloat
         private let precise: Bool
         private let eventPhase: NSEvent.Phase
         private let momentum: NSEvent.Phase
@@ -1271,7 +1354,7 @@
         @MainActor
         init(
             window: NSWindow, location: NSPoint, modifiers: NSEvent.ModifierFlags,
-            delta: CGFloat = 1, precise: Bool = false,
+            delta: CGFloat = 1, deltaX: CGFloat = 0, precise: Bool = false,
             phase: NSEvent.Phase = [], momentum: NSEvent.Phase = []
         ) {
             self.targetWindow = window
@@ -1279,6 +1362,7 @@
             self.point = location
             self.flags = modifiers
             self.delta = delta
+            self.horizontalDelta = deltaX
             self.precise = precise
             self.eventPhase = phase
             self.momentum = momentum
@@ -1314,7 +1398,7 @@
         }
 
         override var scrollingDeltaX: CGFloat {
-            0
+            horizontalDelta
         }
 
         override var hasPreciseScrollingDeltas: Bool {
