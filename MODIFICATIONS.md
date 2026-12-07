@@ -7,6 +7,21 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.24 — Workflow continuation and terminal input
+
+- Resume an interrupted Codex or Traex Workflow step from the terminal banner.
+  Continue keeps the original task and can reconnect a verified turn that you
+  already continued manually.
+- Read up to three lines of the original task in the Workflow run list. The
+  Mac Workflow popover now resizes its rows when run details finish loading.
+- New Develop, review and repair workflows use shorter prompts and pass the
+  Developer's output and attachments to the Reviewer after development and each repair.
+- Vertical scrolling in full-screen Codex on Mac now preserves the current
+  composer entry while scrolling the terminal.
+- Antigravity question notifications open the native terminal. Pending question
+  indicators clear when the question is resolved. Update the Host, reinstall the
+  CtrlX plugin for Antigravity and restart `agy` to load the new question hooks.
+
 ## 3.1.23 — Antigravity status diagnostics
 
 - Diagnose delayed Antigravity status updates with timing records from the native
