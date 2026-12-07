@@ -5,6 +5,8 @@ import Foundation
 /// Workflow policy around the shared native reply verifier.
 actor AgentWorkflowCompletionMonitor {
     private let monitor: AgentReplyMonitor
+    private let store: AgentWorkflowStore
+    private let onFailure: @Sendable (String) -> Void
 
     init(
         store: AgentWorkflowStore,
@@ -14,6 +16,8 @@ actor AgentWorkflowCompletionMonitor {
         synchronizeIngress: @escaping @Sendable () async throws -> Void = { },
         onFailure: @escaping @Sendable (String) -> Void
     ) {
+        self.store = store
+        self.onFailure = onFailure
         let readers = AgentWorkflowTranscriptReaders()
         self.monitor = AgentReplyMonitor(state: { context in
             let archive = try await store.snapshot()
@@ -21,6 +25,7 @@ actor AgentWorkflowCompletionMonitor {
             let pending = archive.runs.contains { run in
                 (!run.status.isTerminal || !submissionOnly) && run.invocations.contains {
                     $0.id == context.id && $0.resultTurnID == context.candidate.nativeTurnID
+                        && !(run.status == .paused && $0.interruptedTurnID != nil && $0.interruptionResumeRequested != true)
                         && ($0.status == .running || (!submissionOnly && $0.status == .uncertain))
                 }
             }
@@ -51,6 +56,8 @@ actor AgentWorkflowCompletionMonitor {
                     reason: reason,
                     nativeEnd: nativeEnd
                 )
+            case let .interrupted(reason):
+                try await runner.interrupted(runID: run.id, invocationID: context.id, instance: live, nativeTurnID: context.candidate.nativeTurnID, reason: reason, nativeEnd: nativeEnd)
             }
         }, waiting: { context, reason, temporary in
             guard let run = try await store.snapshot().runs.first(where: { $0.invocations.contains { $0.id == context.id } }) else { return }
@@ -82,17 +89,78 @@ actor AgentWorkflowCompletionMonitor {
         }, onFailure: onFailure)
     }
 
-    func verify(_ context: AgentWorkflowTurnContext, provider: any AgentWorkflowProviding) async {
+    func verify(_ context: AgentWorkflowTurnContext, provider: any AgentWorkflowProviding, restarting: Bool = false) async {
+        var context = context
+        var shouldRestart = restarting
+        if context.candidate.kind == .submitted, let start = context.submissionStart {
+            let archive: AgentWorkflowArchive
+            do { archive = try await store.snapshot() }
+            catch {
+                onFailure("Could not verify the workflow monitoring selection: \(error.localizedDescription)")
+                return
+            }
+            guard
+                let run = archive.runs.first(where: { $0.id == context.runID }), !run.status.isTerminal,
+                let call = run.invocations.first(where: { $0.id == context.invocation.id }), call.round == run.round,
+                call.status == .running, call.resultTurnID == context.candidate.nativeTurnID,
+                call.resultTranscriptPath == context.candidate.transcriptPath,
+                let writer = run.instance(for: call), writer.matchesBinding(context.instance),
+                let receipt = archive.pendingReceipts?[call.id], let selected = receipt.selectedSubmission,
+                selected.writer.matchesBinding(writer), selected.submission == context.candidate,
+                selected.nativeStart?.identifies(start) == true else { return }
+            let turn = PluginWorkflowTurn(nativeTurnID: context.candidate.nativeTurnID, transcriptPath: context.candidate.transcriptPath)
+            let completion = receipt.completion(for: turn)
+            context = .init(
+                runID: run.id, invocation: call, instance: writer, candidate: completion ?? context.candidate,
+                hookStartedAt: completion == nil ? nil : receipt.completionHookStartedAt,
+                previousStop: receipt.resumedHookStartedAt == nil ? nil : receipt.stopBoundary
+            )
+            shouldRestart = true
+        }
         await monitor.verify(.init(
             id: context.invocation.id,
             instance: context.instance,
             prompt: context.invocation.stepTurn?.prompt ?? context.invocation.submissionText(pluginID: context.instance.pluginID),
             candidate: context.candidate,
             hookStartedAt: context.hookStartedAt, previousStop: context.previousStop
-        ), provider: provider)
+        ), provider: provider, restarting: shouldRestart)
+    }
+
+    func resume(_ expected: AgentWorkflowRun, provider: @Sendable (String) async -> (any AgentWorkflowProviding)?) async throws {
+        let archive = try await store.snapshot()
+        guard
+            let run = archive.runs.first(where: { $0.id == expected.id }), [.running, .finishing].contains(run.status),
+            run.controlRevision == expected.controlRevision else { return }
+        for call in run.invocations where call.round == run.round && call.status == .running && call.interruptionContinued == true {
+            guard let instance = run.instance(for: call) else { continue }
+            guard let plugin = await provider(instance.pluginID) else {
+                throw AgentWorkflowError("The Agent's workflow plugin is no longer available.")
+            }
+            let latest = try await store.snapshot()
+            guard
+                let current = latest.runs.first(where: { $0.id == run.id }), [.running, .finishing].contains(current.status),
+                current.controlRevision == run.controlRevision,
+                let selected = current.invocations.first(where: { $0.id == call.id }),
+                selected.round == current.round, selected.status == .running, selected.interruptionContinued == true,
+                let turn = selected.stepTurn, let writer = current.instance(for: selected),
+                writer.pluginID == instance.pluginID else { continue }
+            let native = PluginWorkflowTurn(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath)
+            let receipt = latest.pendingReceipts?[call.id]
+            let completion = receipt?.completion(for: native)
+            await verify(.init(
+                runID: run.id, invocation: selected, instance: writer,
+                candidate: completion ?? .init(kind: .submitted, nativeTurnID: turn.id, transcriptPath: turn.transcriptPath, text: turn.prompt),
+                hookStartedAt: completion == nil ? nil : receipt?.completionHookStartedAt,
+                previousStop: receipt?.resumedHookStartedAt == nil ? nil : receipt?.stopBoundary
+            ), provider: plugin, restarting: true)
+        }
     }
 
     func shutdown() async {
         await monitor.shutdown()
+    }
+
+    var activeCount: Int {
+        get async { await monitor.activeCount }
     }
 }

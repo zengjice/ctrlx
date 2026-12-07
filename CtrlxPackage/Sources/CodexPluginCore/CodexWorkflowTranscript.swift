@@ -175,7 +175,7 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
             outcome = .succeeded(answer)
             return outcome
         case "turn_aborted":
-            outcome = .failed("The native \(agentName) turn was interrupted.")
+            outcome = .interrupted("The native \(agentName) turn was interrupted.")
             return outcome
         default:
             return nil

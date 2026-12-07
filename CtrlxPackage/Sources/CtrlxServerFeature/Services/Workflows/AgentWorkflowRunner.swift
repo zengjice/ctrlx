@@ -84,6 +84,14 @@ actor AgentWorkflowRunner {
         acknowledgements.removeValue(forKey: invocationID)?.cancel()
     }
 
+    func interrupted(runID: UUID, invocationID: UUID, instance: AgentWorkflowInstance, nativeTurnID: String, reason: String, nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?) async throws {
+        try await store.update(runID: runID) {
+            try nativeEnd?.validate()
+            try $0.interrupt(invocationID: invocationID, instance: instance, nativeTurnID: nativeTurnID, reason: reason)
+        }
+        acknowledgements.removeValue(forKey: invocationID)?.cancel()
+    }
+
     /// Only queued work is cancelled. Already-written inputs remain recorded
     /// and are reconciled, never automatically replayed, after Host restart.
     func shutdown() async {

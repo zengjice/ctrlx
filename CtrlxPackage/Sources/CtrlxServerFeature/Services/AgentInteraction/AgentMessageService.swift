@@ -71,7 +71,8 @@ actor AgentMessageService {
                 case let .succeeded(text): message.status = .succeeded
                     message.answer = text
                     message.issue = nil
-                case let .failed(reason): message.status = .failed
+                case let .failed(reason),
+                     let .interrupted(reason): message.status = .failed
                     message.issue = reason
                 }
                 message.mergeActivity(activity, finalizing: true)

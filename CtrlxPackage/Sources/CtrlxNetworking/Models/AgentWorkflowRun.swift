@@ -115,6 +115,10 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     public var nativeTurnID: String?
     public var nativeTranscriptPath: String?
     public var stepTurn: AgentWorkflowStepTurn?
+    /// Native interruption keeps this invocation open for verified follow-up turns.
+    public var interruptedTurnID: String?
+    public var interruptionResumeRequested: Bool?
+    public var interruptionContinued: Bool?
     /// A Continue reminder was attempted for this turn. Keep it across Host
     /// restarts so an unconfirmed terminal write is not automatically repeated.
     public var continuationTurnID: String?

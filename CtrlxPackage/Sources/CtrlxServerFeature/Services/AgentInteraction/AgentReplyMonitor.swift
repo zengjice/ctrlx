@@ -161,13 +161,13 @@ actor AgentReplyMonitor {
         self.onFailure = onFailure
     }
 
-    func verify(_ context: AgentReplyContext, provider: any AgentWorkflowProviding) {
+    func verify(_ context: AgentReplyContext, provider: any AgentWorkflowProviding, restarting: Bool = false) {
         let id = context.id
         if let previous = watches[id] {
             // A deferred receipt must not supersede a Stop. A changed native
             // binding cannot inherit the old reader's completion evidence.
-            guard context.candidate.kind != .submitted else { return }
-            if previous.context.matchesTurn(context) {
+            guard restarting || context.candidate.kind != .submitted else { return }
+            if !restarting, previous.context.matchesTurn(context) {
                 if let current = previous.context.hookStartedAt, let incoming = context.hookStartedAt, incoming < current {
                     return
                 }

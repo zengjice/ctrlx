@@ -1371,6 +1371,279 @@ struct AgentWorkflowNativeEventsTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: f.directory.appendingPathComponent("input").path).isEmpty)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], ["busy", "finished", "same-id", "abort-again", "same-id-abort-again", "requested-abort-again", "finish-abort-again", "stop-abort-again"])
+    func interruptedWorkflowReattachesManualContinuation(explicit: Bool, mode: String) async throws {
+        let f = try await fixture(completion: explicit ? .explicit : .replyEnded, allowsFinish: mode == "finish-abort-again")
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        await f.router.shutdown()
+        let monitor = AgentWorkflowCompletionMonitor(store: f.store, runner: f.runner, inspect: { $0 }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in f.nativeProvider }, onVerified: { await monitor.verify($0, provider: f.nativeProvider) })
+        try f.writeNativeTurns("turn")
+        let context = try await router.receive(f.event(.submitted, text: f.invocation.delivery.input.text), peer: f.hookPeer(startedAt: 101))
+        try await router.requireVerifiedSubmission(f.invocation.id)
+        try f.appendCodexAbort("turn")
+        let changes = await f.store.changes()
+        var updates = changes.makeAsyncIterator()
+        if let context {
+            await monitor.verify(context, provider: f.nativeProvider)
+        }
+        try await router.requireVerifiedSubmission(f.invocation.id)
+        while try await f.store.snapshot().runs[0].status != .paused {
+            try #require(await updates.next() != nil)
+        }
+        let interrupted = try await f.store.snapshot().runs[0]
+        #expect(interrupted.invocations[0].interruptedTurnID == "turn")
+        #expect(AgentWorkflowPaneStatus(run: interrupted, hostID: f.instance.hostID).canContinueInterruptedStep == true)
+        let next = mode.hasPrefix("same-id") ? "turn" : "next"
+        try f.appendNativeTurn(next)
+        try f.appendInput("Continue")
+        _ = try await router.receive(f.event(.submitted, text: "Continue", turn: next), peer: f.hookPeer(startedAt: 103))
+        try await router.requireVerifiedSubmission(f.invocation.id)
+        #expect(try await f.store.snapshot().runs[0].invocations[0].interruptionContinued == true)
+        _ = try await router.receive(f.event(.stopCandidate, text: "Old answer"), peer: f.hookPeer(startedAt: 102))
+        #expect(try await f.store.snapshot().runs[0].invocations[0].stepTurn?.id == next)
+        #expect(try await f.store.snapshot().runs[0].invocations[0].stepTurn?.stopped == false)
+        if (explicit && mode == "requested-abort-again") || mode == "finish-abort-again" {
+            var params: [String: JSONValue] = ["invocationId": .string(f.invocation.id.uuidString)]
+            if mode == "finish-abort-again" {
+                params["reason"] = .string("Completed")
+            }
+            let request = JSONRPCRequest(id: "complete", method: mode == "finish-abort-again" ? "workflow.finish" : "workflow.completeStep", params: params)
+            #expect(await AgentWorkflowAgentService(store: f.store, inspect: { $0 }, synchronizeEvents: { try await router.requireVerifiedSubmission($0) }).handle(request, peer: f.peer).ok)
+        }
+        if mode == "finished" {
+            if explicit {
+                let request = JSONRPCRequest(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
+                #expect(await AgentWorkflowAgentService(store: f.store, inspect: { $0 }, synchronizeEvents: { try await router.requireVerifiedSubmission($0) }).handle(request, peer: f.peer).ok)
+            }
+            try f.appendCodexAnswer("Continued result", turn: next)
+            if let stopped = try await router.receive(f.event(.stopCandidate, text: "Continued result", turn: next), peer: f.hookPeer(startedAt: 104)) {
+                await monitor.verify(stopped, provider: f.nativeProvider)
+            }
+        }
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(try await f.store.snapshot().runs[0].invocations[0].result == nil)
+        for _ in 0..<100 where await monitor.activeCount != 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await monitor.activeCount == 0)
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in f.nativeProvider })
+        let service = AgentWorkflowService(store: f.store, scan: { _ in [.init(f.instance)] }, schedule: { _ in }, synchronizeEvents: { try await router.requireVerifiedSubmission($0) }, resumeStep: { _, _ in Issue.record("The manual continuation must not receive another prompt.") }, resumeMonitoring: { run in
+            if mode == "stop-abort-again" {
+                try f.appendCodexAbort(next)
+                _ = try await router.receive(f.event(.stopCandidate, text: "An earlier partial answer", turn: next), peer: f.hookPeer(startedAt: 104))
+            }
+            try await monitor.resume(run, provider: { _ in f.nativeProvider })
+        }, recoverResults: { try await recovery.recover($0) })
+        let paused = try await f.store.snapshot().runs[0]
+        let resumed = try await service.resume(runID: paused.id, expectedRevision: paused.revision)
+        if mode == "stop-abort-again" {
+            #expect([.running, .paused].contains(resumed.status))
+        } else {
+            #expect(resumed.status == (mode == "finished" ? .completed : mode == "finish-abort-again" ? .finishing : .running))
+        }
+        if mode.hasSuffix("abort-again") {
+            if mode != "stop-abort-again" {
+                try f.appendCodexAbort(next)
+            }
+            for _ in 0..<100 {
+                if try await f.store.snapshot().runs[0].status == .paused {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let interruptedAgain = try await f.store.snapshot().runs[0]
+            #expect(interruptedAgain.status == .paused && interruptedAgain.finishRequest == nil)
+            #expect(interruptedAgain.invocations.count == 1 && interruptedAgain.invocations[0].id == f.invocation.id)
+            #expect(interruptedAgain.invocations[0].interruptedTurnID == next && interruptedAgain.invocations[0].result == nil)
+            #expect(AgentWorkflowPaneStatus(run: interruptedAgain, hostID: f.instance.hostID).canContinueInterruptedStep == true)
+            await monitor.shutdown()
+            await router.shutdown()
+            await f.runner.shutdown()
+            return
+        }
+        if mode != "finished" {
+            if explicit {
+                let request = JSONRPCRequest(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
+                #expect(await AgentWorkflowAgentService(store: f.store, inspect: { $0 }, synchronizeEvents: { try await router.requireVerifiedSubmission($0) }).handle(request, peer: f.peer).ok)
+            }
+            try f.appendCodexAnswer("Continued result", turn: next)
+            if let stopped = try await router.receive(f.event(.stopCandidate, text: "Continued result", turn: next), peer: f.hookPeer(startedAt: 104)) {
+                await monitor.verify(stopped, provider: f.nativeProvider)
+            }
+            try await router.requireVerifiedSubmission(f.invocation.id)
+        }
+        while try await f.store.snapshot().runs[0].invocations[0].result == nil {
+            try #require(await updates.next() != nil)
+        }
+        let completed = try await f.store.snapshot().runs[0]
+        #expect(completed.invocations.count == 1 && completed.invocations[0].id == f.invocation.id)
+        #expect(completed.invocations[0].result?.text == "Continued result")
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func verifiedManualTurnReplacesAProposalWatchBeforeItExits(sameID: Bool, aborted: Bool) async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        await f.router.shutdown()
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let exited = AsyncStream<Void>.makeStream()
+        let completing = AsyncStream<Void>.makeStream()
+        let finishCompletion = AsyncStream<Void>.makeStream()
+        let stopWasCancelled = LockIsolated(false)
+        let synchronizations = LockIsolated(0)
+        let submitted = LockIsolated<AgentWorkflowTurnContext?>(nil)
+        defer {
+            entered.continuation.finish()
+            release.continuation.finish()
+            exited.continuation.finish()
+            completing.continuation.finish()
+            finishCompletion.continuation.finish()
+        }
+        let inspections = LockIsolated(0)
+        let monitor = AgentWorkflowCompletionMonitor(store: f.store, runner: f.runner, inspect: { instance in
+            let first = inspections.withValue { value in
+                value += 1
+                return value == 1
+            }
+            if first {
+                entered.continuation.yield(())
+                var iterator = release.stream.makeAsyncIterator()
+                _ = await iterator.next()
+                exited.continuation.yield(())
+            }
+            return instance
+        }, synchronizeIngress: {
+            if
+                !aborted, synchronizations.withValue({ $0 += 1
+                    return $0 == 1 }) {
+                await withTaskCancellationHandler {
+                    completing.continuation.yield(())
+                    var iterator = finishCompletion.stream.makeAsyncIterator()
+                    _ = await iterator.next()
+                } onCancel: { stopWasCancelled.setValue(true) }
+            }
+        }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in f.nativeProvider }, onVerified: { context in
+            if context.submissionStart != nil {
+                submitted.setValue(context)
+            }
+            await monitor.verify(context, provider: f.nativeProvider)
+        })
+        try f.writeNativeTurns("turn")
+        if let context = try await router.receive(f.event(.submitted, text: f.invocation.delivery.input.text), peer: f.hookPeer(startedAt: 101)) {
+            await monitor.verify(context, provider: f.nativeProvider)
+        }
+        try await router.requireVerifiedSubmission(f.invocation.id)
+        var opening = entered.stream.makeAsyncIterator()
+        try #require(await opening.next() != nil)
+        let originalStart = try #require(await f.store.snapshot().pendingReceipts?[f.invocation.id]?.originalSubmissionStart)
+        try f.appendCodexAnswer("Proposal")
+        _ = try await router.receive(f.event(.stopCandidate, text: "Proposal"), peer: f.hookPeer(startedAt: 102))
+        let next = sameID ? "turn" : "B"
+        try f.appendNativeTurn(next)
+        try f.appendInput("Implement the proposal")
+        if let context = try await router.receive(f.event(.submitted, text: "Implement the proposal", turn: next), peer: f.hookPeer(startedAt: 103)) {
+            submitted.setValue(context)
+            await monitor.verify(context, provider: f.nativeProvider)
+        }
+        try await router.requireVerifiedSubmission(f.invocation.id)
+        for _ in 0..<100 where inspections.value < 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(inspections.value >= 2)
+        release.continuation.yield(())
+        var closing = exited.stream.makeAsyncIterator()
+        try #require(await closing.next() != nil)
+        _ = try await router.receive(f.event(.submitted, text: f.invocation.delivery.input.text), peer: f.hookPeer(startedAt: 101))
+        _ = try await router.receive(f.event(.stopCandidate, text: "Proposal"), peer: f.hookPeer(startedAt: 102))
+        if aborted {
+            try f.appendCodexAbort(next)
+        } else {
+            let request = JSONRPCRequest(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
+            #expect(await AgentWorkflowAgentService(store: f.store, inspect: { $0 }, synchronizeEvents: { try await router.requireVerifiedSubmission($0) }).handle(request, peer: f.peer).ok)
+            try f.appendCodexAnswer("Implementation done", turn: next)
+            if let context = try await router.receive(f.event(.stopCandidate, text: "Implementation done", turn: next), peer: f.hookPeer(startedAt: 104)) {
+                await monitor.verify(context, provider: f.nativeProvider)
+            }
+            var saving = completing.stream.makeAsyncIterator()
+            try #require(await saving.next() != nil)
+            let selected = try #require(submitted.value)
+            var stale = selected
+            stale.submissionStart = originalStart
+            await monitor.verify(stale, provider: f.nativeProvider)
+            #expect(!stopWasCancelled.value)
+            await monitor.verify(selected, provider: f.nativeProvider)
+            finishCompletion.continuation.yield(())
+        }
+        for _ in 0..<100 {
+            let current = try await f.store.snapshot().runs[0]
+            if aborted ? current.status == .paused : current.invocations[0].result != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let current = try await f.store.snapshot().runs[0]
+        #expect(current.invocations.count == 1 && current.invocations[0].id == f.invocation.id)
+        if aborted {
+            #expect(current.status == .paused && current.invocations[0].interruptedTurnID == next)
+            #expect(current.invocations[0].result == nil)
+            #expect(AgentWorkflowPaneStatus(run: current, hostID: f.instance.hostID).canContinueInterruptedStep == true)
+        } else {
+            #expect(current.status == .completed && current.invocations[0].result?.text == "Implementation done")
+        }
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func resumedMonitoringSurvivesTheOldPausedWatchExiting() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish()
+            release.continuation.finish()
+        }
+        let checks = LockIsolated(0)
+        let outcomes = LockIsolated<[AgentWorkflowTranscriptOutcome]>([])
+        let monitor = AgentReplyMonitor(state: { context in
+            let first = checks.withValue { count in
+                count += 1
+                return count == 1
+            }
+            if first {
+                entered.continuation.yield(())
+                var iterator = release.stream.makeAsyncIterator()
+                _ = await iterator.next()
+                return .init(isPending: false, instance: context.instance)
+            }
+            return .init(isPending: true, instance: context.instance)
+        }, completed: { _, _, outcome, _, _ in outcomes.withValue { $0.append(outcome) } }, waiting: { _, reason, _ in
+            Issue.record(Comment(rawValue: reason))
+        }, inspect: { $0 }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let context = AgentReplyContext(id: f.invocation.id, instance: f.instance, prompt: "Continue", candidate: .init(kind: .submitted, nativeTurnID: "B", transcriptPath: f.transcript.path, text: "Continue"))
+        let provider = NativeWorkflowTestProvider()
+        await monitor.verify(context, provider: provider)
+        var started = entered.stream.makeAsyncIterator()
+        try #require(await started.next() != nil)
+        await monitor.verify(context, provider: provider, restarting: true)
+        release.continuation.yield(())
+        try Data("{\"failure\":\"Second interruption\"}\n".utf8).write(to: f.transcript)
+        for _ in 0..<100 where outcomes.value.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(outcomes.value == [.failed("Second interruption")])
+        await monitor.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
     private struct Fixture: Sendable {
         let directory: URL
         let transcript: URL
@@ -2852,7 +3125,8 @@ struct AgentWorkflowNativeEventsTests {
         try f.appendCodexAnswer("New writer answer", turn: "C")
         _ = try await active.receive(f.event(.stopCandidate, text: "New writer answer", turn: "C"), peer: peer)
         let call = try await store.snapshot().runs[0].invocations[0]
-        #expect(call.status == .failed && call.result == nil && call.resultTurnID == "B")
+        #expect(call.status == (mode == "native-only" ? .running : .failed) && call.result == nil && call.resultTurnID == "B")
+        #expect(mode != "native-only" || call.interruptedTurnID == "B")
         await active.shutdown()
         await runner.shutdown()
         await f.router.shutdown()
@@ -3104,11 +3378,12 @@ struct AgentWorkflowNativeEventsTests {
         _ = try await router.receive(f.event(.submitted, text: "Replacement work", turn: "C"), peer: peer)
         let service = AgentWorkflowAgentService(store: store, inspect: { $0 }, synchronizeEvents: { try await router.requireVerifiedSubmission($0) })
         let request = JSONRPCRequest(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
-        #expect(await service.handle(request, peer: peer).error?.code == "workflow_denied")
+        #expect(await service.handle(request, peer: peer).ok)
         try f.appendCodexAnswer("Replacement answer", turn: "C")
         _ = try await router.receive(f.event(.stopCandidate, text: "Replacement answer", turn: "C"), peer: peer)
         let call = try await store.snapshot().runs[0].invocations[0]
-        #expect(call.status == .failed && call.resultTurnID == "B" && call.result == nil)
+        #expect(call.status == .running && call.interruptedTurnID == "B" && call.result == nil)
+        #expect(try await store.snapshot().runs[0].status == .paused)
         await router.shutdown()
         await runner.shutdown()
         await f.runner.shutdown()
@@ -3351,7 +3626,8 @@ struct AgentWorkflowNativeEventsTests {
         _ = try await router.receive(f.event(.submitted, text: "Replacement", turn: "C"), peer: peer)
         _ = try? await router.requireVerifiedSubmission(f.invocation.id)
         let call = try await f.store.snapshot().runs[0].invocations[0]
-        #expect(call.status == .failed && call.resultTurnID == failedTurn && call.issue != nil)
+        #expect(call.status == (mode == "background-abort" ? .running : .failed) && call.resultTurnID == failedTurn && call.issue != nil)
+        #expect(call.interruptedTurnID == (mode == "background-abort" ? failedTurn : nil))
         await router.shutdown()
         await f.runner.shutdown()
     }
@@ -3588,7 +3864,8 @@ struct AgentWorkflowNativeEventsTests {
         _ = try await router.receive(f.event(.submitted, text: "New task", turn: "next"), peer: f.hookPeer(startedAt: 103))
         _ = try? await router.requireVerifiedSubmission(f.invocation.id)
         let call = try await store.snapshot().runs[0].invocations[0]
-        #expect(rewrite ? call.status != .failed : call.status == .failed)
+        #expect(call.status == .running)
+        #expect(call.interruptedTurnID == (rewrite ? nil : "turn"))
         #expect(call.result == nil)
         await router.shutdown()
         await runner.shutdown()
@@ -3784,9 +4061,10 @@ struct AgentWorkflowNativeEventsTests {
             _ = try await f.router.receive(f.event(.submitted, text: "New B", turn: "B"), peer: f.hookPeer(startedAt: 4_001, source: peer))
             let service = AgentWorkflowAgentService(store: f.store, inspect: { $0 }, synchronizeEvents: { try await f.router.requireVerifiedSubmission($0) })
             let request = JSONRPCRequest(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
-            #expect(await service.handle(request, peer: peer).error?.code == "workflow_denied")
+            #expect(await service.handle(request, peer: peer).ok)
             let call = try await f.store.snapshot().runs[0].invocations[0]
-            #expect(call.status == .failed && call.result == nil)
+            #expect(call.status == .running && call.interruptedTurnID == "B" && call.result == nil)
+            #expect(try await f.store.snapshot().runs[0].status == .paused)
         }
         await f.router.shutdown()
         await f.runner.shutdown()
@@ -3838,7 +4116,7 @@ struct AgentWorkflowNativeEventsTests {
         #expect(await service.handle(request, peer: f.peer).error?.code == "workflow_denied")
         let saved = try await store.snapshot()
         #expect(saved.runs[0].invocations[0].stepTurn?.completionRequested == false)
-        #expect(saved.runs[0].invocations[0].status == .failed && saved.runs[0].invocations[0].issue == "The native Codex turn was interrupted.")
+        #expect(saved.runs[0].invocations[0].status == .running && saved.runs[0].invocations[0].interruptedTurnID != nil && saved.runs[0].invocations[0].issue == "The native Codex turn was interrupted.")
         #expect(saved.runs[0].invocations[0].result == nil)
         await active.shutdown()
         await router.shutdown()
@@ -4125,7 +4403,7 @@ struct AgentWorkflowNativeEventsTests {
         let proof = try #require(await metadata.verifySubmittedTurn(.init(nativeTurnID: "B", transcriptPath: f.transcript.path)))
         let reader = try AgentWorkflowTranscriptFile(path: f.transcript.path, parser: parser)
         let result = try #require(await reader.verifiedOutcome(for: proof, hasStop: false))
-        #expect(result.0 == .failed("The native Codex turn was interrupted."))
+        #expect(result.0 == .interrupted("The native Codex turn was interrupted."))
         #expect(await reader.bytesRead < 128 * 1_024)
         await f.router.shutdown()
         await f.runner.shutdown()
@@ -4287,7 +4565,7 @@ struct AgentWorkflowNativeEventsTests {
         let request = JSONRPCRequest(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
         try f.writeNativeTurns("turn")
         #expect(await service.handle(request, peer: f.peer).error != nil)
-        #expect(try await f.router.receive(f.event(.submitted, text: f.invocation.delivery.input.text, plugin: plugin), peer: f.peer) == nil)
+        #expect(try await f.router.receive(f.event(.submitted, text: f.invocation.delivery.input.text, plugin: plugin), peer: f.peer)?.candidate.kind == .submitted)
         try f.appendNativeAnswer("Please confirm the design")
         if logAheadOfStop {
             try f.appendNativeTurn("turn")
@@ -4452,7 +4730,7 @@ struct AgentWorkflowNativeEventsTests {
         try (header + Data([10]) + JSONSerialization.data(withJSONObject: user) + Data([10])).write(to: f.transcript)
         let receipt = PluginEvent(pluginID: "opencode", sessionID: current.conversationID, tmuxPane: "%1", workflow: .init(kind: .submitted, nativeTurnID: "msg_fixture", transcriptPath: f.transcript.path, text: f.invocation.delivery.input.text))
         let context = try await f.router.receive(receipt, peer: f.peer)
-        #expect(context == nil) // Explicit steps wait for a real final Stop.
+        #expect(context?.candidate.kind == .submitted) // Monitor interruptions; successful replies still require explicit completion.
         let archive = try await f.store.snapshot()
         let saved = archive.runs[0]
         #expect(saved.instances[0].conversationID == "ses_fixture")

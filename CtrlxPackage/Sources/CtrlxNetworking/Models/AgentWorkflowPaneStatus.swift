@@ -11,8 +11,9 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     public let issue: String?
     public let verifying: Bool
     public let needsAttention: Bool
+    public let canContinueInterruptedStep: Bool?
 
-    public init(run: AgentWorkflowRun, hostID: UUID, needsAttention: Bool = false) {
+    public init(run: AgentWorkflowRun, hostID: UUID, needsAttention: Bool = false, paneID: UUID? = nil) {
         self.hostID = hostID
         self.runID = run.id
         self.name = run.definition.name
@@ -21,6 +22,10 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         self.issue = run.issue
         self.needsAttention = needsAttention
         let current = run.invocations.filter { $0.round == run.round }
+        self.canContinueInterruptedStep = run.status == .paused && current.contains { call in
+            call.status == .running && call.interruptedTurnID != nil && call.interruptionResumeRequested != true
+                && (paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID)
+        } ? true : nil
         let active = current.filter { [.writing, .running, .awaitingAcceptance, .uncertain].contains($0.status) }
         let calls = active.isEmpty ? Array(current.suffix(1)) : active
         let names = calls.compactMap { call in run.definition.nodes.first { $0.id == call.nodeID }?.name }
@@ -47,7 +52,7 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         for run in runs.sorted(by: { $0.createdAt > $1.createdAt }) {
             for instance in run.instances {
                 guard !statuses.keys.contains(where: { $0.isSamePane(as: instance.workspacePane) }) else { continue }
-                statuses[instance.workspacePane] = .init(run: run, hostID: hostID, needsAttention: attentionRunIDs.contains(run.id))
+                statuses[instance.workspacePane] = .init(run: run, hostID: hostID, needsAttention: attentionRunIDs.contains(run.id), paneID: instance.workspacePane.paneID)
             }
         }
         return statuses

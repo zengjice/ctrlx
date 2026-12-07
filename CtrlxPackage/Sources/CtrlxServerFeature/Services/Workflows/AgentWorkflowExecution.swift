@@ -96,9 +96,9 @@ struct AgentWorkflowExecution: Sendable {
             slots["\(invocation.round):\(invocation.nodeID)"] = invocation.status
             if let turn = invocation.stepTurn {
                 guard
-                    node.completion == .explicit, invocation.nativeTurnID != nil,
+                    node.completion == .explicit || invocation.interruptedTurnID != nil, invocation.nativeTurnID != nil,
                     !turn.id.isEmpty, !turn.transcriptPath.isEmpty,
-                    invocation.result == nil || turn.completionRequested else {
+                    invocation.result == nil || node.completion != .explicit || turn.completionRequested else {
                     throw AgentWorkflowError("The saved step completion has no matching native turn.")
                 }
             }
@@ -455,9 +455,40 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    mutating func interrupt(invocationID: UUID, instance: AgentWorkflowInstance, nativeTurnID: String, reason: String) throws {
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        try validate(instance, for: invocation)
+        guard invocation.resultTurnID == nativeTurnID, [.running, .uncertain].contains(invocation.status) else { return }
+        guard invocation.interruptedTurnID != nativeTurnID || invocation.interruptionContinued == true else { return }
+        if invocation.stepTurn == nil, let path = invocation.nativeTranscriptPath {
+            run.invocations[index].stepTurn = .init(id: nativeTurnID, transcriptPath: path, prompt: invocation.submissionText(pluginID: instance.pluginID))
+        }
+        run.invocations[index].stepTurn?.stopped = true
+        run.invocations[index].stepTurn?.completionRequested = false
+        run.invocations[index].status = .running
+        run.invocations[index].interruptedTurnID = nativeTurnID
+        run.invocations[index].interruptionResumeRequested = nil
+        run.invocations[index].interruptionContinued = nil
+        run.invocations[index].continuationTurnID = nil
+        run.invocations[index].continuationInstance = nil
+        run.invocations[index].issue = reason
+        if run.finishRequest?.invocationID == invocationID {
+            run.finishRequest = nil
+        }
+        if run.loopExitRequest?.invocationID == invocationID {
+            run.loopExitRequest = nil
+        }
+        if !run.status.isTerminal {
+            run.status = .paused
+            run.issue = reason
+        }
+        changed()
+    }
+
     /// A verified failure remains authoritative after a later turn requests completion.
     mutating func failContinuation(
-        invocationID: UUID, instance: AgentWorkflowInstance, turn: AgentWorkflowStepTurn, reason: String
+        invocationID: UUID, instance: AgentWorkflowInstance, turn: AgentWorkflowStepTurn, reason: String, interrupted: Bool = false
     ) throws {
         let index = try index(of: invocationID)
         let invocation = run.invocations[index]
@@ -465,7 +496,7 @@ struct AgentWorkflowExecution: Sendable {
             let bound = run.instance(for: invocation), bound.agentID == instance.agentID,
             bound.pluginID == instance.pluginID, bound.workspacePane.isSamePane(as: instance.workspacePane),
             invocation.nativeTurnID != nil, [.running, .uncertain].contains(invocation.status),
-            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit else {
+            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit || invocation.interruptedTurnID != nil else {
             throw AgentWorkflowError("The failed continuation does not belong to this workflow task.")
         }
         var failedTurn = turn
@@ -473,7 +504,11 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stepTurn = failedTurn
         run.invocations[index].instance = instance
         run.invocations[index].delivery.toAgentID = instance.id
-        try fail(invocationID: invocationID, instance: instance, nativeTurnID: turn.id, reason: reason)
+        if interrupted {
+            try interrupt(invocationID: invocationID, instance: instance, nativeTurnID: turn.id, reason: reason)
+        } else {
+            try fail(invocationID: invocationID, instance: instance, nativeTurnID: turn.id, reason: reason)
+        }
     }
 
     /// Human turns are observed, not treated as new workflow deliveries.
@@ -489,7 +524,7 @@ struct AgentWorkflowExecution: Sendable {
         }
         guard
             !run.status.isTerminal || allowingTerminal, [.running, .uncertain].contains(invocation.status),
-            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit,
+            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit || invocation.interruptedTurnID != nil,
             invocation.nativeTurnID != nil, invocation.stepTurn?.completionRequested != true else { return }
         if invocation.stepTurn?.id == turn.id {
             guard invocation.stepTurn?.transcriptPath == turn.transcriptPath else {
@@ -519,6 +554,9 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].delivery.toAgentID = instance.id
         run.invocations[index].status = .running
         run.invocations[index].issue = nil
+        if invocation.interruptedTurnID != nil {
+            run.invocations[index].interruptionContinued = true
+        }
         changed()
     }
 
@@ -530,8 +568,9 @@ struct AgentWorkflowExecution: Sendable {
             invocation.status == .running, invocation.round == run.round,
             let turn = invocation.stepTurn, turn.id == expected.stepTurn?.id,
             turn.transcriptPath == expected.stepTurn?.transcriptPath, !turn.completionRequested,
+            invocation.interruptionContinued != true || turn.stopped,
             invocation.continuationTurnID != turn.id,
-            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit,
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit || invocation.interruptedTurnID != nil,
             let current = run.definition.instance(for: node.agentInstanceID, in: run.instances),
             current.matchesBinding(instance), instance.readiness == .ready else {
             throw AgentWorkflowError("The step changed or a continuation was already sent. Check the Agent tab before continuing again.")
@@ -717,6 +756,9 @@ struct AgentWorkflowExecution: Sendable {
             run.loopExitRequest = nil
         }
         run.roundLimit = limit
+        for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].interruptedTurnID != nil {
+            run.invocations[index].interruptionResumeRequested = true
+        }
         run.status = run.finishRequest == nil ? .running : .finishing
         run.automaticRetrySuppressed = nil
         run.issue = issue

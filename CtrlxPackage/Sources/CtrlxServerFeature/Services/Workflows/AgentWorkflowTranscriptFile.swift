@@ -263,7 +263,7 @@
         func updateCandidate(_ candidate: String) {
             let candidateOutcome = parser.updateCandidate(candidate)
             let recorded = parser.tracksCompletionAtEnd ? parser.recoveredCompletion : lastOutcome
-            if case .failed? = recorded {
+            if recorded?.failureReason != nil {
                 pendingOutcome = recorded
             } else {
                 pendingOutcome = candidateOutcome
@@ -351,7 +351,7 @@
                 if outcome == nil, !parser.tracksCompletionAtEnd {
                     if hasStop {
                         outcome = lastOutcome
-                    } else if case .failed? = lastOutcome {
+                    } else if lastOutcome?.failureReason != nil {
                         outcome = lastOutcome
                     }
                 }
@@ -393,6 +393,8 @@
                         if stopEnd != nil {
                             stopEnd = recordEnd
                         } else if case let .succeeded(answer) = outcome, stop?.corroboratesAnswer(answer) != false {
+                            stopEnd = recordEnd
+                        } else if case .interrupted = outcome {
                             stopEnd = recordEnd
                         }
                     }

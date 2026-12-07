@@ -10,6 +10,7 @@ actor AgentWorkflowService {
     private let schedule: @Sendable (UUID) async -> Void
     private let synchronizeEvents: @Sendable (UUID) async throws -> Void
     private let resumeStep: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
+    private let resumeMonitoring: @Sendable (AgentWorkflowRun) async throws -> Void
     private let recoverResults: @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun
     private let now: @Sendable () -> Date
     private let flushNotifications: @Sendable () async throws -> Void
@@ -29,6 +30,7 @@ actor AgentWorkflowService {
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
         synchronizeEvents: @escaping @Sendable (UUID) async throws -> Void = { _ in },
         resumeStep: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void = { _, _ in throw AgentWorkflowError("Workflow continuation input is unavailable.") },
+        resumeMonitoring: @escaping @Sendable (AgentWorkflowRun) async throws -> Void = { _ in },
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
         models: @escaping @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot = { _, _ in throw AgentWorkflowError("This Agent does not support model selection.") },
         now: @escaping @Sendable () -> Date = { Date() },
@@ -41,6 +43,7 @@ actor AgentWorkflowService {
         self.synchronizeEvents = synchronizeEvents
         self.checkInputOwner = checkInputOwner
         self.resumeStep = resumeStep
+        self.resumeMonitoring = resumeMonitoring
         self.recoverResults = recoverResults
         self.models = models
         self.now = now
@@ -304,6 +307,14 @@ actor AgentWorkflowService {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
         let instances = preflight.instances
+        for call in verified.invocations where call.round == verified.round && call.status == .running && call.interruptedTurnID != nil {
+            guard call.interruptionContinued != true || call.stepTurn?.stopped == true else { continue }
+            guard
+                let bound = verified.instance(for: call),
+                let live = instances.first(where: { $0.matchesBinding(bound) }), live.readiness == .ready else {
+                throw AgentWorkflowError("Restore the interrupted Agent and clear any draft, question or approval before continuing. Nothing was sent.")
+            }
+        }
         if let automaticRetry {
             guard
                 AgentWorkflowRetryPolicy.candidate(in: verified) == automaticRetry,
@@ -313,12 +324,24 @@ actor AgentWorkflowService {
         try Task.checkCancellation()
         let run = try await store.resume(runID: runID, expectedRevision: verified.revision, roundLimit: roundLimit, now: now())
         guard run.status != .paused else { return run }
+        do {
+            try await resumeMonitoring(run)
+        } catch {
+            try await store.update(runID: runID) {
+                guard [.running, .finishing].contains($0.run.status), $0.run.controlRevision == run.controlRevision else { return }
+                $0.pause(reason: "Could not resume Agent monitoring: \(error.localizedDescription)")
+            }
+            throw error
+        }
         for invocation in run.invocations where automaticRetry == nil && invocation.status == .running && invocation.round == run.round {
             guard
                 run.status == .running,
                 let turn = invocation.stepTurn, !turn.completionRequested,
-                let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit,
+                let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit || invocation.interruptedTurnID != nil,
                 let instance = run.definition.instance(for: node.agentInstanceID, in: instances) else { continue }
+            if invocation.interruptionContinued == true, !turn.stopped {
+                continue // A verified manual continuation is already running, even if catalog readiness lags.
+            }
             var attemptedTurn = turn
             var agentName = instance.displayName
             do {
@@ -329,6 +352,7 @@ actor AgentWorkflowService {
                     let call = current.invocations.first(where: { $0.id == invocation.id }),
                     call.status == .running, call.round == current.round,
                     let turn = call.stepTurn, !turn.completionRequested, call.continuationTurnID != turn.id,
+                    call.interruptionContinued != true || turn.stopped,
                     let agent = current.definition.instance(for: node.agentInstanceID, in: latest.instances), agent.readiness == .ready else { continue }
                 attemptedTurn = turn
                 agentName = agent.displayName
@@ -340,6 +364,7 @@ actor AgentWorkflowService {
                         let current = $0.run.invocations.first(where: { $0.id == invocation.id }),
                         current.status == .running, current.stepTurn?.id == attemptedTurn.id,
                         current.stepTurn?.transcriptPath == attemptedTurn.transcriptPath,
+                        current.interruptionContinued != true || current.stepTurn?.stopped == true,
                         current.stepTurn?.completionRequested == false else { return }
                     $0.pause(reason: "Could not confirm the continuation for \(agentName). Check its terminal: \(error.localizedDescription)")
                 }

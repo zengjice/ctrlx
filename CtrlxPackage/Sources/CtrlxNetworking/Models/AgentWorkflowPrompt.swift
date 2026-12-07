@@ -66,12 +66,14 @@ public enum AgentWorkflowPrompt {
         let invocation = invocationID.uuidString
         let completion: String
         if let exit = definition.loopExit, exit.source == nodeID {
-            completion = """
-            \(loopExitInstructions(definition: definition, exit: exit, invocation: invocation))
-            If the task is complete and the approval condition is not met, run ctrlx workflow complete-step --invocation \(invocation), then provide the final result.
-            """
-        } else {
+            let next = definition.nodes.first(where: { $0.id == nodeID })?.completion == .explicit
+                ? "If the task is complete and the approval condition is not met, run ctrlx workflow complete-step --invocation \(invocation), then provide the final result."
+                : "If the approval condition is not met, provide the findings to continue the round."
+            completion = loopExitInstructions(definition: definition, exit: exit, invocation: invocation) + "\n" + next
+        } else if definition.nodes.first(where: { $0.id == nodeID })?.completion == .explicit {
             completion = "If the task is already complete, do not repeat the work: run ctrlx workflow complete-step --invocation \(invocation), then provide the final result."
+        } else {
+            completion = "When the task is complete, provide its final result."
         }
         return """
         Continue the current workflow step using its existing task and instructions. \(completion) Otherwise continue the remaining work, respecting any outstanding questions or required approvals.

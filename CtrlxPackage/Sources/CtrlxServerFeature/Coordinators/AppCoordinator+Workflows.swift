@@ -127,6 +127,13 @@ extension AppCoordinator {
                 try await synchronizeWorkflowEvents(id, allowingStoppedReplay: true)
             }, resumeStep: { invocation, instance in
                 try await delivery.resumeStep(invocation, instance: instance)
+            }, resumeMonitoring: { [weak self] run in
+                guard let self, let monitor = await self.agentWorkflowCompletion else {
+                    throw AgentWorkflowError("Workflow monitoring is unavailable.")
+                }
+                try await monitor.resume(run) { [weak self] pluginID in
+                    await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
+                }
             }, recoverResults: { [weak self] original in
                 let recovered = try await recovery.recover(original)
                 await self?.agentWorkflowEvents?.discardRecoveredSubmissions(in: recovered)

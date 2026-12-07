@@ -2432,6 +2432,13 @@
                 )
                 .environment(relayClient)
             }
+            .overlay(alignment: .top) {
+                if
+                    let status = pane.workflow, status.canContinueInterruptedStep == true,
+                    let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
+                    AgentWorkflowContinuationBanner(status: status, endpoint: .remote(host, manager: connectionManager))
+                }
+            }
         }
 
         // MARK: - Status Bar
