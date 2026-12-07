@@ -66,6 +66,96 @@ struct AgentWorkflowRequestTests {
     }
 
     @Test
+    func longVerbatimTaskPrefixesPageWithinTheEncodedResponseBudget() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let text = "# Original task\n" + String(repeating: "\\\"\n", count: 3_000)
+        var ids: [UUID] = []
+        for _ in 0..<20 {
+            let run = try await f.service.start(
+                definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: text)
+            )
+            _ = try await f.service.end(runID: run.id, expectedRevision: run.revision)
+            ids.append(run.id)
+        }
+        var listed: [UUID] = [], offset = 0, pages = 0
+        for _ in 0..<ids.count {
+            let response = try await f.service.handle(.init(.runs(offset: offset), expectedHostID: f.hostID))
+            #expect(try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes)
+            let page = try #require(response.runs)
+            try #require(!page.items.isEmpty)
+            pages += 1
+            for item in page.items {
+                let prefix = try #require(item.initialTaskPreview)
+                #expect(prefix.hasPrefix("# Original task\n") && prefix.hasSuffix("…"))
+                #expect(text.hasPrefix(String(prefix.dropLast())) && prefix.utf8.count <= 4 * 1_024)
+            }
+            listed += page.items.map(\.id)
+            guard let next = page.nextOffset else { break }
+            try #require(next > offset)
+            offset = next
+        }
+        #expect(pages > 1)
+        #expect(listed == Array(ids.reversed()))
+    }
+
+    @Test
+    func maximumStartConflictsOmitTasksAndStayWithinTheResponseBudget() async throws {
+        let f = try await fixture(count: AgentWorkflowWire.maximumNodes)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let text = "# Original task\n" + String(repeating: "\\\"\n", count: 3_000)
+        var occupied: [AgentWorkflowRun] = []
+        for (index, instance) in f.instances.enumerated() {
+            let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
+            let definition = try await f.service.save(.init(
+                name: "Occupied \(index)", hostID: f.hostID, nodes: [node], edges: [], entryNodeID: node.id,
+                initialInput: .init(text: text)
+            ), expectedRevision: nil)
+            var run = try await f.service.start(
+                definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600)
+            )
+            if index.isMultiple(of: 2) {
+                run = try await f.service.pause(runID: run.id, expectedRevision: run.revision)
+            }
+            occupied.append(run)
+        }
+        var unbounded = AgentWorkflowResponse(hostID: f.hostID)
+        unbounded.startRejection = .init("Occupied", conflicts: occupied.map {
+            .init(run: .init($0), agentNames: $0.instances.map(\.displayName))
+        })
+        #expect(try JSONEncoder().encode(unbounded).count > AgentWorkflowWire.maximumEncodedBytes)
+
+        let nodes = f.instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
+        let definition = try await f.service.save(.init(
+            name: "All Agents", hostID: f.hostID, nodes: nodes,
+            edges: zip(nodes, nodes.dropFirst()).map { .init(source: $0.0.id, target: $0.1.id) },
+            entryNodeID: nodes[0].id
+        ), expectedRevision: nil)
+        let requestID = UUID()
+        let response = try await f.service.handle(.init(.start(
+            definitionID: definition.id, expectedRevision: definition.revision, requestID: requestID,
+            authorizationExpiresAt: now.addingTimeInterval(3_600)
+        ), expectedHostID: f.hostID))
+        let conflicts = try #require(response.startRejection).conflicts
+        #expect(response.run == nil && conflicts.count == AgentWorkflowWire.maximumNodes)
+        #expect(conflicts.map(\.id) == occupied.map(\.id))
+        #expect(conflicts.map { $0.run.name } == occupied.map { $0.definition.name })
+        #expect(conflicts.map { $0.run.status } == occupied.map(\.status))
+        #expect(conflicts.map(\.agentNames) == f.instances.map { [$0.displayName] })
+        #expect(conflicts.allSatisfy { $0.run.initialTaskPreview == nil })
+        #expect(try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes)
+        let saved = try await f.store.snapshot()
+        #expect(saved.runs.count == occupied.count && !saved.runs.contains { $0.id == requestID })
+        #expect(saved.runs.flatMap(\.invocations).isEmpty)
+
+        let list = try await f.service.handle(.init(.runs(offset: 0), expectedHostID: f.hostID))
+        let prefix = try #require(list.runs?.items.first?.initialTaskPreview)
+        #expect(prefix.hasPrefix("# Original task\n") && prefix.utf8.count > 4 * 1_024 - 64)
+    }
+
+    @Test
     func targetlessLegacyParticipantStillDetectsOccupiedInstance() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

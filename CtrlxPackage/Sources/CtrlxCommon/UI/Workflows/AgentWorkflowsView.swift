@@ -200,27 +200,28 @@ private struct AgentWorkflowHostView: View {
                     ForEach(runs ?? []) { run in
                         HStack {
                             AgentWorkflowListLink(destination: .run(route: endpoint.id, hostID: configurations.hostID, id: run.id), navigation: navigation) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(run.name)
-                                    runStatusLabel(run)
-                                    HStack(alignment: .firstTextBaseline, spacing: 16) {
+                                HStack(alignment: .top, spacing: 16) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(run.name)
+                                        runStatusLabel(run)
                                         runAgentsLabel(run)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        if let task = run.initialTaskPreview, !task.isEmpty {
-                                            Text(task)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.tail)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .help(task)
+                                        if let issue = run.issue {
+                                            Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                         }
                                     }
-                                    if let issue = run.issue {
-                                        Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    if let task = run.initialTaskPreview, !task.isEmpty {
+                                        Text(verbatim: task)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(3)
+                                            .truncationMode(.tail)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .help(task)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .contentShape(Rectangle())
                             }
                             .accessibilityIdentifier("workflow-open-run-\(run.id)")

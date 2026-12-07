@@ -880,7 +880,7 @@ actor AgentWorkflowStore {
             let conflictingIDs = Set(instanceIDs.compactMap { definition.instance(for: $0, in: run.instances)?.id })
             let agents = run.instances.filter { conflictingIDs.contains($0.id) }
             guard !agents.isEmpty else { return nil }
-            return .init(run: .init(run), agentNames: agents.map(\.displayName))
+            return .init(run: .init(run, includingAgents: false, includingInitialTask: false), agentNames: agents.map(\.displayName))
         }
         guard conflicts.isEmpty else {
             throw AgentWorkflowStartRejection("These Agents already belong to an unfinished workflow.", conflicts: conflicts)

@@ -28,7 +28,7 @@ struct AgentWorkflowServiceTests {
         let summary = try #require(response.runs?.items.first)
         #expect(summary.id == started.id && summary.status == .ended)
         #expect(summary.agentNames == started.instances.map(\.displayName))
-        #expect(summary.initialTaskPreview == "Run-specific task with more context")
+        #expect(summary.initialTaskPreview == "Run-specific task\nwith more context")
     }
 
     @Test

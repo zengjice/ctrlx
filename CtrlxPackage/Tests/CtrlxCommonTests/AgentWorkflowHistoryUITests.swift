@@ -345,7 +345,7 @@
                 ? instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
                 : [AgentWorkflowNode(name: "Brief", content: .init(text: "Task"))]
             let edges = zip(nodes, nodes.dropFirst()).map { AgentWorkflowEdge(source: $0.0.id, target: $0.1.id) }
-            let task = mode == "content" ? "" : "Improve the Workflow Runs list.\nShow the initial task beside the participating Agents. " + String(repeating: "Keep the preview on one line with an ellipsis. ", count: 30)
+            let task = mode == "content" ? "" : "# Improve the Workflow Runs list.\n- Keep the original task and line breaks.\n" + String(repeating: "保留任务原文；右侧显示多行，放不下的内容用省略号截断。", count: 30)
             let definition = AgentWorkflowDefinition(name: "Run agents fixture", hostID: hostID, nodes: nodes, edges: edges, entryNodeID: nodes[0].id, initialInput: .init(text: task))
             try definition.validate()
             var run = AgentWorkflowRun(definition: definition, instances: mode == "agents" ? instances : [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
@@ -392,7 +392,7 @@
                     let selector = NSSelectorFromString("accessibilityFrame")
                     let implementation = try #require(row.method(for: selector))
                     let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(row, selector)
-                    #expect(frame.height > 0 && frame.height <= 110, "Long initial tasks must not expand the Run row")
+                    #expect(frame.height > 0 && frame.height <= 110, "Long initial tasks must not grow the Run row without a line limit")
                     if completed, let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"] {
                         let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
                         hosting.cacheDisplay(in: hosting.bounds, to: bitmap)

@@ -55,20 +55,20 @@ struct AgentWorkflowWireTests {
         #expect(old.initialTaskPreview == nil)
     }
 
-    @Test(arguments: ["", "First line\n\nSecond line", String(repeating: "修复工作流 🛠️ ", count: 500)])
-    func runTaskPreviewsAreSingleLineBoundedAndRoundTrip(text: String) throws {
+    @Test(arguments: ["", "First line\n\nSecond line", "  # Heading\n- **Task**\n```swift\nlet value = 1\n```\n", String(repeating: "修复工作流 🛠️ ", count: 500)])
+    func runTaskPreviewsKeepVerbatimPrefixesAndRoundTrip(text: String) throws {
         let node = AgentWorkflowNode(name: "Brief", content: .init(text: "Step instructions"))
         let definition = AgentWorkflowDefinition(name: "Task preview", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: text))
         let run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture)
         let summary = AgentWorkflowRunSummary(run)
         let preview = try #require(summary.initialTaskPreview)
-        #expect(preview.utf8.count <= 600 && !preview.contains("\n"))
-        if text.isEmpty {
-            #expect(preview.isEmpty)
-        } else if text.hasPrefix("First") {
-            #expect(preview == "First line Second line")
+        #expect(preview.utf8.count <= 4 * 1_024)
+        if text.utf8.count <= 4 * 1_024 {
+            #expect(preview == text)
         } else {
-            #expect(preview.hasPrefix("修复工作流 🛠️") && preview.hasSuffix("…"))
+            #expect(preview.utf8.count > 4 * 1_024 - 64)
+            #expect(preview.hasSuffix("…"))
+            #expect(text.hasPrefix(String(preview.dropLast())))
         }
         #expect(try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: JSONEncoder().encode(summary)) == summary)
     }
