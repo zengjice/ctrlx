@@ -1116,7 +1116,13 @@
                 coreLookup: { [weak registry] pluginID in
                     await MainActor.run { registry?.core(pluginID) }
                 },
-                dispatcher: dispatcher
+                dispatcher: dispatcher,
+                timingLog: { [weak self] line in
+                    Task {
+                        let sink = await self?.pluginLogSinks["antigravity"]
+                        await sink?.append(line)
+                    }
+                }
             )
             ingressSocketServer = server
             do {
@@ -1986,7 +1992,10 @@
             projectPath: String?,
             permissionMode: String?
         ) async {
-            guard currentPluginEventIsValid else { return }
+            guard currentPluginEventIsValid else {
+                AntigravityHookTiming.current?.record(.stateRejected)
+                return
+            }
             windowManager.applyState(
                 pluginID: pluginID,
                 sessionID: sessionID,
@@ -1996,6 +2005,7 @@
                 permissionMode: permissionMode,
                 completionTurn: AgentEventContext.current?.completionTurn
             )
+            AntigravityHookTiming.current?.record(.stateApplied, state: state)
             if let paneID = tmuxPane, let names = pluginRegistry?.processNamesByPlugin {
                 // Identity persistence must not hold up live status or notification delivery.
                 Task { [weak windowManager] in

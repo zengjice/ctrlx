@@ -70,6 +70,42 @@ rewrite the user's hooks/settings JSON or change permission policy. Additional
 configuration directories are **Gemini roots** (the value of
 `ANTIGRAVITY_GEMINI_DIR`), not workspace directories.
 
+### Diagnosing delayed state updates
+
+Bridge 0.1.3 records content-free timing automatically. Update the Host, reinstall
+the native CtrlX plugin and restart `agy` to collect the full chain; updating only
+the Host adds receive/processing diagnostics for existing bridges but cannot add
+their earlier send timestamps. Do not restart a running task just to collect logs.
+
+- Hook records: `~/.ctrlx/state/plugins/antigravity/logs/hook-timing.jsonl`, beside
+  the configured ingress socket's state root. They record start, sending, sent, receipt
+  ACK, errors and early-return reasons, including missing turn evidence and an
+  invocation/step mismatch. The log rotates at 1 MiB with one previous file;
+  files are private (0600). Lock contention or write failure skips logging rather
+  than delaying the hook.
+- Host records: `ctrlx plugin logs antigravity --lines 200`. `hook_timing` entries
+  record receive, enqueue, processing, translation/defer, rejection, state
+  application and dispatch completion. State application is stamped immediately
+  after updating Host state, before Viewer pushes. These use the existing bounded
+  plugin log (5 MiB plus one rotated file), with asynchronous writes.
+
+Join records by `conversation`, `pane` and `sequence`. `unix_ms` is wall-clock
+milliseconds; `elapsed_ms` and `host_elapsed_ms` use monotonic clocks for their
+respective process stages. Sort by the recorded times, not file append order.
+The frame's `hook_sent_unix_ms` is stamped before serialization/forwarding;
+the local `sent` record confirms `sendall` returned. Use those distinct stages
+to separate preparation, socket forwarding and receipt.
+An ACK proves enqueueing, not state application; dispatch completion does not
+prove that a remote Viewer rendered the update. A native HTTP log entry likewise
+does not establish when a Hook was sent. Timing records contain only fixed stage/reason
+names, IDs, counters, timestamps and state kinds: no prompts, replies, transcript
+paths, model requests or credentials. Diagnostics never authorize an event or
+change the Agent's state/acceptance rules.
+
+An ignored PostInvocation is normal because it reports usage without changing
+state. SessionStart can lack an explicit input; a deferred Stop still waits for
+final native evidence. Diagnose a missing Working update using PreInvocation.
+
 ### Terminal display and manual launch
 
 CtrlX New Agent and Resume pass `--settings '{"altScreenMode":"always"}'` so each

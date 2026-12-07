@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Antigravity CLI hook → CtrlX. Never writes Antigravity's transcript."""
 import hashlib
+import fcntl
+import errno
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,43 @@ import urllib.request
 
 SOCKET_PATH = '__CTRLX_INGRESS_SOCK__'
 OTLP_ENDPOINT = '__CTRLX_OTLP_ENDPOINT__'
+
+
+class HookTiming:
+    """Content-free, bounded diagnostics; never block a hook on another writer."""
+    maximum_bytes = 1024 * 1024
+
+    def __init__(self, pane, sequence):
+        self.started = time.time_ns() // 1_000_000
+        self.sequence = sequence
+        self.fields = dict(sequence=sequence)
+        if pane.startswith('%') and pane[1:].isdigit() and len(pane) <= 21:
+            self.fields['pane'] = pane
+
+    def record(self, stage, **numbers):
+        now = time.time_ns() // 1_000_000
+        row = dict(self.fields, stage=stage, unix_ms=now,
+                   elapsed_ms=(time.clock_gettime_ns(time.CLOCK_MONOTONIC)//1000-self.sequence)//1000)
+        row.update({key:value for key,value in numbers.items() if type(value) is int and 0 <= value < 2**63})
+        try:
+            directory = Path(SOCKET_PATH).parent/'plugins/antigravity/logs'
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock = os.open(directory/'hook-timing.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path = directory/'hook-timing.jsonl'
+                if path.exists() and path.stat().st_size >= self.maximum_bytes:
+                    path.replace(directory/'hook-timing.jsonl.1')
+                output = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.fchmod(output, 0o600)
+                    os.write(output, (json.dumps(row, separators=(',', ':'))+'\n').encode())
+                finally:
+                    os.close(output)
+            finally:
+                os.close(lock)
+        except OSError:
+            return  # Logging failures/lock contention must not delay native execution.
 
 
 def user_text(content):
@@ -118,43 +157,61 @@ def matches_invocation(record, payload, boundary=None):
     return True
 
 
-def main():
-    pane = os.environ.get('TMUX_PANE')
-    if not pane:
-        return
-    sequence = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
+def forward(pane, sequence, timing):
     payload = json.load(sys.stdin)
     conversation = str(uuid.UUID(payload['conversationId']))
+    timing.fields['conversation'] = conversation
+    event = payload.get('hookEventName')
+    if event in ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'):
+        timing.fields['hook'] = event
+    timing.record('started', started_unix_ms=timing.started,
+                  invocation=payload.get('invocationNum'), initial_steps=payload.get('initialNumSteps'))
     path = Path(payload['transcriptPath'])
     # The CLI supplies the full native log and its conversation's artifact root.
     artifact = Path(payload['artifactDirectoryPath']).resolve()
     if artifact.name != conversation or not path.is_absolute() or not path.resolve().is_relative_to(artifact):
+        timing.record('dropped_invalid_artifact')
         return
     usage = {}
     boundary = {}
     selected = current_turn(path, usage, boundary, requested_input=payload.get('lastUserInput'))
     if selected is None:
+        timing.record('dropped_turn_not_found', tail_step=boundary.get('step'))
         return
     record, answer = selected
     if not matches_invocation(record, payload, boundary):
+        timing.record('dropped_invocation_mismatch', selected_step=record.get('step_index'),
+                      tail_step=boundary.get('step'), initial_steps=payload.get('initialNumSteps'))
         return
     text = user_text(record.get('content') or '')
     index = record.get('step_index')
     if type(index) is not int or index < 0:
+        timing.record('dropped_invalid_step')
         return
+    sent = time.time_ns() // 1_000_000
     payload.update(nativeTurnID='step-' + str(index), input=text, answer=answer,
-                   sourceSequence=sequence, nativeSubmittedAt=record.get('created_at'), nativeTranscriptTail=boundary)
+                   sourceSequence=sequence, nativeSubmittedAt=record.get('created_at'), nativeTranscriptTail=boundary,
+                   hookStartedAtUnixMs=timing.started, hookSentAtUnixMs=sent)
     body = json.dumps({'plugin_id':'antigravity',
                        'context':{'TMUX_PANE':pane, 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'},
                        'payload':payload}).encode()
     if len(body) > 4 * 1024 * 1024:
+        timing.record('dropped_oversized_frame')
         return
+    timing.record('sending', selected_step=index, sent_unix_ms=sent)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
         connection.connect(SOCKET_PATH)
         connection.sendall(struct.pack('>I', len(body)) + body)
-        connection.shutdown(socket.SHUT_WR)
-        connection.recv(1)  # Keep ancestry available until the Host captures it.
+        try:
+            connection.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            if error.errno != errno.ENOTCONN:
+                raise
+            # A peer may close immediately after sending a still-buffered ACK.
+        timing.record('sent')
+        ack = connection.recv(1)  # Receipt only; state may still be queued.
+        timing.record('acknowledged' if ack == b'\x01' else 'ack_missing')
     if payload.get('hookEventName') == 'PostInvocation' and usage and OTLP_ENDPOINT.startswith('http://127.0.0.1:'):
         attributes = [dict(key='event.name',value=dict(stringValue='antigravity.api_request')),dict(key='session.id',value=dict(stringValue=conversation)),dict(key='model',value=dict(stringValue=payload.get('modelName') or ''))]
         attributes += [dict(key=k,value=dict(intValue=max(0,usage[k]))) for k in ('input_tokens','output_tokens','cache_read_tokens') if k in usage]
@@ -162,6 +219,19 @@ def main():
         request = urllib.request.Request(OTLP_ENDPOINT+'/v1/logs',data=body,headers={'Content-Type':'application/json'})
         with urllib.request.urlopen(request,timeout=1) as response:
             response.read(128)
+
+
+def main():
+    pane = os.environ.get('TMUX_PANE')
+    if not pane:
+        return
+    sequence = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
+    timing = HookTiming(pane, sequence)
+    try:
+        forward(pane, sequence, timing)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        timing.record('failed', errno=error.errno if isinstance(error, OSError) else None)
+        raise
 
 
 if __name__ == '__main__':

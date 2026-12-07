@@ -26,10 +26,11 @@
         private let socketPath: String
         private let coreLookup: CoreLookup
         private let dispatcher: PluginEventDispatcher
+        private let timingLog: @Sendable (LogLine) -> Void
         @Dependency(PluginIngressPeerClient.self) private var peerClient
 
         private enum ReceivedFrame: Sendable {
-            case frame(IngressFrame, PluginIngressPeer?)
+            case frame(IngressFrame, PluginIngressPeer?, AntigravityHookTiming?)
             case barrier(UUID)
         }
 
@@ -84,11 +85,13 @@
         public init(
             socketPath: String,
             coreLookup: @escaping CoreLookup,
-            dispatcher: PluginEventDispatcher
+            dispatcher: PluginEventDispatcher,
+            timingLog: @escaping @Sendable (LogLine) -> Void = { _ in }
         ) {
             self.socketPath = socketPath
             self.coreLookup = coreLookup
             self.dispatcher = dispatcher
+            self.timingLog = timingLog
         }
 
         /// The path this server binds to (as supplied at init). Exposed so callers
@@ -171,38 +174,52 @@
                 bufferingPolicy: .unbounded
             )
             frameContinuation = continuation
-            let lookup = coreLookup
-            let dispatcher = dispatcher
-            let logger = logger
             consumerTask = Task {
                 for await received in stream {
-                    guard case let .frame(frame, peer) = received else {
+                    guard case let .frame(frame, peer, timing) = received else {
                         if case let .barrier(id) = received {
                             barriers.removeValue(forKey: id)?.resume()
                         }
                         continue
                     }
-                    guard let core = await lookup(frame.pluginID) else {
-                        logger.debug("Dropping ingress frame for unknown/disabled plugin '\(frame.pluginID)'")
-                        continue
-                    }
-                    if
-                        let deferred = core as? any PluginDeferredIngress,
-                        await deferred.deferIngress(frame, emit: { event in
-                            await dispatcher.dispatch(event, ingressPeer: peer)
-                        }) {
-                        continue
-                    }
-                    if let event = await core.handleIngress(frame) {
-                        await dispatcher.dispatch(event, ingressPeer: peer)
-                    } else {
-                        logger.debug("Core '\(frame.pluginID)' dropped ingress frame (returned nil)")
+                    await AntigravityHookTiming.$current.withValue(timing) {
+                        await process(frame, peer: peer, timing: timing)
                     }
                 }
             }
 
             acceptTask = Task { [weak self] in
                 await self?.acceptLoop()
+            }
+        }
+
+        private func process(_ frame: IngressFrame, peer: PluginIngressPeer?, timing: AntigravityHookTiming?) async {
+            timing?.record(.processing)
+            guard let core = await coreLookup(frame.pluginID) else {
+                timing?.record(.unavailable)
+                logger.debug("Dropping ingress frame for unknown/disabled plugin '\(frame.pluginID)'")
+                return
+            }
+            let dispatcher = dispatcher
+            if
+                let deferred = core as? any PluginDeferredIngress,
+                await deferred.deferIngress(frame, emit: { event in
+                    await AntigravityHookTiming.$current.withValue(timing) {
+                        timing?.record(.deferredReady)
+                        await dispatcher.dispatch(event, ingressPeer: peer)
+                        timing?.record(.dispatched)
+                    }
+                }) {
+                timing?.record(.deferred)
+                return
+            }
+            if let event = await core.handleIngress(frame) {
+                timing?.record(.translated)
+                await dispatcher.dispatch(event, ingressPeer: peer)
+                timing?.record(.dispatched)
+            } else {
+                timing?.record(.ignored)
+                logger.debug("Core '\(frame.pluginID)' dropped ingress frame (returned nil)")
             }
         }
 
@@ -303,8 +320,9 @@
                 // need a relative order. The bridge writes one frame and disconnects.
                 let logger = logger
                 let peerClient = peerClient
+                let timingLog = timingLog
                 Task {
-                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger)
+                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog)
                 }
             }
         }
@@ -318,7 +336,8 @@
             _ fd: Int32,
             into continuation: AsyncStream<ReceivedFrame>.Continuation,
             peerClient: PluginIngressPeerClient,
-            logger: Logger
+            logger: Logger,
+            timingLog: @escaping @Sendable (LogLine) -> Void
         ) async {
             defer { close(fd) }
 
@@ -349,6 +368,8 @@
                 // 3) Decode + hand off. A malformed frame is dropped but the socket
                 // survives for the next frame.
                 let frame: IngressFrame
+                let received = ContinuousClock.now
+                let receivedAt = Date()
                 do {
                     frame = try IngressFrame.decode(body: body)
                 } catch {
@@ -356,8 +377,11 @@
                     continue
                 }
 
+                let timing = AntigravityHookTiming(frame: frame, received: received, receivedAt: receivedAt, log: timingLog)
+                timing?.record(.received)
                 let peer = peerClient.capture(fd)
-                continuation.yield(.frame(frame, peer))
+                timing?.record(.enqueued)
+                continuation.yield(.frame(frame, peer, timing))
                 if frame.context["CTRLX_INGRESS_ACK"] == "1" {
                     // Receipt only: no application/Agent success is implied.
                     // The bridge waits here so kernel ancestry remains available

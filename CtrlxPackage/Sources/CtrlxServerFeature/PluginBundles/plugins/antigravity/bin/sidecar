@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}

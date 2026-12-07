@@ -191,6 +191,55 @@
 
         // MARK: - Tests
 
+        @Test(arguments: [false, true])
+        func antigravityTimingSurvivesImmediateAndDeferredDispatch(deferred: Bool) async throws {
+            let logs = Mutex<[LogLine]>([])
+            let collector = EventCollector()
+            let core = DeferredEchoCore()
+            let dispatcher = PluginEventDispatcher(onState: { plugin, session, state, pane, project, _ in
+                AntigravityHookTiming.current?.record(.stateApplied, state: state)
+                await collector.record(.init(pluginID: plugin, sessionID: session, state: state, tmuxPane: pane, projectPath: project))
+            })
+            let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher, timingLog: { line in
+                logs.withLock { $0.append(line) }
+            })
+            try await server.start()
+            defer { Task { await server.stop() } }
+            let conversation = UUID().uuidString
+            let directive = EchoDirective(sessionID: conversation, state: .doneWorking(summary: "private-answer-canary"))
+            var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
+            payload["conversationId"] = conversation
+            payload["hookEventName"] = "PreInvocation"
+            payload["sourceSequence"] = 42
+            payload["hookStartedAtUnixMs"] = 1_800_000_000_000 as Int64
+            payload["hookSentAtUnixMs"] = 1_800_000_000_010 as Int64
+            let frame = try IngressFrame(pluginID: "antigravity", context: ["TMUX_PANE": "%114", "CTRLX_INGRESS_ACK": "1", "DEFER": deferred ? "1" : "0"], payload: JSONSerialization.data(withJSONObject: payload))
+            let fd = try #require(connectClient(to: await pathOf(server), deadline: Date().addingTimeInterval(5)))
+            defer { close(fd) }
+            try #require(writeAll(fd, frame.encodeFrame()))
+            try await awaitIngressAcknowledgement(fd)
+            try await server.waitForPendingFrames()
+            if deferred {
+                #expect(await collector.events.isEmpty)
+                await core.finish()
+            }
+            #expect(await collector.events.count == 1)
+            let records = try logs.withLock { lines in
+                try lines.map { line in
+                    #expect(!line.message.contains("private-answer-canary"))
+                    return try #require(JSONSerialization.jsonObject(with: Data(line.message.dropFirst("hook_timing ".count).utf8)) as? [String: Any])
+                }
+            }
+            let stages = records.compactMap { $0["stage"] as? String }
+            #expect(stages == (deferred
+                    ? ["received", "enqueued", "processing", "deferred", "deferred_ready", "state_applied", "dispatched"]
+                    : ["received", "enqueued", "processing", "translated", "state_applied", "dispatched"]))
+            #expect(records.allSatisfy { $0["sequence"] as? Int == 42 && $0["pane"] as? String == "%114" })
+            #expect(records.first?["hook_started_unix_ms"] as? Int64 == 1_800_000_000_000)
+            #expect(AntigravityHookTiming.current == nil)
+            await server.stop()
+        }
+
         @Test("receipt captures a kernel peer before a synchronous hook exits")
         func receiptCapturesKernelPeer() async throws {
             let captured = Mutex<PluginIngressPeer?>(nil)

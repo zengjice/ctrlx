@@ -148,6 +148,9 @@
             let isCurrent = await withCurrentEvent(event, ingressPeer) {
                 await self.dispatchCurrent(event, ingressPeer: ingressPeer, quietCompletion: quietCompletion)
             }
+            if !isCurrent {
+                AntigravityHookTiming.current?.record(.rejected)
+            }
             if !isCurrent, event.workflow?.kind == .submitted, let ingressPeer {
                 await onUnconfirmedSubmission(event, ingressPeer)
             }
