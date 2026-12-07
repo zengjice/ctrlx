@@ -41,7 +41,13 @@ class NativeAntigravityTests(unittest.TestCase):
     def test_native_error_stop_can_continue_to_success_without_failing_the_workflow(self):
         self.native_case(recover_error=True)
 
-    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False):
+    def test_native_question_hooks_notify_and_resolve_the_same_call(self):
+        self.native_case(question=True)
+
+    def test_native_question_recovers_when_sidecar_restarts_and_tool_completion_is_lost(self):
+        self.native_case(question=True, restart_question=True)
+
+    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False, question=False, restart_question=False):
         with tempfile.TemporaryDirectory(prefix='cx-agy-',dir='/tmp') as directory:
             root = Path(directory)
             cert, key = root/'cert.pem', root/'key.pem'
@@ -85,7 +91,10 @@ class NativeAntigravityTests(unittest.TestCase):
                         continuing.set()
                         release.wait(timeout=15)
                     answer='Same answer' if continue_count else 'Fixture answer '+str(len(requests))
-                    response={'candidates':[{'content':{'role':'model','parts':[{'text':answer}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':20,'candidatesTokenCount':5,'totalTokenCount':25}}
+                    parts = [{'text':answer}]
+                    if question and len(requests) == 1:
+                        parts = [{'functionCall':dict(name='ask_question', args=dict(questions=[dict(question='Which private fixture?', options=['One','Two'], is_multi_select=False)]))}]
+                    response={'candidates':[{'content':{'role':'model','parts':parts},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':20,'candidatesTokenCount':5,'totalTokenCount':25}}
                     self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
                     self.wfile.write(('data: '+json.dumps(response)+'\n\n').encode())
 
@@ -99,6 +108,7 @@ class NativeAntigravityTests(unittest.TestCase):
             pending_lock=threading.Lock()
             stopped=threading.Event()
             def receive():
+                nonlocal sidecar
                 while not stopped.is_set():
                     try: client,_=listener.accept()
                     except socket.timeout: continue
@@ -117,6 +127,14 @@ class NativeAntigravityTests(unittest.TestCase):
                         client.sendall(b'\x01')
                         payload=frame['payload']
                         with pending_lock:
+                            if restart_question and payload['hookEventName']=='PostToolUse':
+                                restarted=load(ROOT/'bin/sidecar','agy_native_restarted')
+                                restarted.ENV.update(sidecar.ENV)
+                                restarted.SETTINGS.update(sidecar.SETTINGS)
+                                restarted.respond=respond
+                                sidecar=restarted
+                                self.assertEqual(sidecar.QUESTIONS,{})
+                                continue  # The native PostToolUse was lost during restart.
                             if payload['hookEventName']=='PreInvocation':
                                 pending.clear()
                             if payload['hookEventName']=='Stop':
@@ -199,7 +217,7 @@ class NativeAntigravityTests(unittest.TestCase):
                 # model, without a skill invocation or a CtrlX prompt reminder.
                 self.assertIn(json.dumps(rule,ensure_ascii=False)[1:-1],json.dumps(request_bodies,ensure_ascii=False))
                 conversation=result['conversation_id']
-                first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error else 1)
+                first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error or question else 1)
                 self.assertIn(first_answer,result['response'])
                 first_completion=completion_events.get(timeout=5)
                 self.assertEqual(first_completion['workflow']['kind'],'stopCandidate')
@@ -207,7 +225,7 @@ class NativeAntigravityTests(unittest.TestCase):
                 second,result=run('Second private task',conversation)
                 self.assertEqual(second.returncode,0,second.stderr)
                 self.assertEqual(result['conversation_id'],conversation)
-                second_answer='Same answer' if continue_count else 'Fixture answer '+str(3 if recover_error else 2)
+                second_answer='Same answer' if continue_count else 'Fixture answer '+str(3 if recover_error or question else 2)
                 self.assertIn(second_answer,result['response'])
                 second_completion=completion_events.get(timeout=5)
                 self.assertEqual(second_completion['workflow']['text'],second_answer)
@@ -231,7 +249,22 @@ class NativeAntigravityTests(unittest.TestCase):
                 self.assertEqual(stops[1 if recover_error else 0]['payload']['answer'],first_answer)
                 self.assertEqual(stops[-2]['payload']['answer'],second_answer)
                 self.assertEqual(stops[-1]['payload']['answer'],'')
-                self.assertEqual(len(telemetry),2*(continue_count+1))
+                self.assertEqual(len(telemetry),2*(continue_count+1)+(1 if question else 0))
+                if question:
+                    events = [r for r in results if r and r.get('notification',{}).get('isQuestion')]
+                    self.assertEqual(len(events),1, [f['payload']['hookEventName'] for f in frames])
+                    asked = events[0]
+                    self.assertEqual(asked['notification']['body'],'Which private fixture?')
+                    self.assertNotIn('state',asked)
+                    if restart_question:
+                        resumed = next(r for r in results[results.index(asked)+1:] if r and r.get('state') == {'working':{}})
+                        self.assertTrue(resumed['allQuestionsResolved'])
+                        self.assertNotIn('resolvedQuestionIDs',resumed)
+                    else:
+                        self.assertTrue(any(asked['notification']['questionID'] in r.get('resolvedQuestionIDs',[]) for r in results if r))
+                    tool_frames = [f for f in frames if f['payload']['hookEventName'] in ('PreToolUse','PostToolUse')]
+                    self.assertEqual([f['payload']['hookEventName'] for f in tool_frames],['PreToolUse','PostToolUse'])
+                    self.assertEqual(tool_frames[0]['payload']['toolCall']['id'],tool_frames[1]['payload']['toolCall']['id'])
                 attributes=telemetry[0]['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0]['attributes']
                 values={a['key']:a['value'] for a in attributes}
                 self.assertEqual(values['session.id']['stringValue'],conversation)

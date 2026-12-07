@@ -20,11 +20,11 @@ struct AntigravityHookTimingTests {
         return try .init(pluginID: plugin, context: ["TMUX_PANE": pane], payload: JSONSerialization.data(withJSONObject: payload))
     }
 
-    @Test
-    func oldHooksStillGetHostTimingWithoutLoggingContents() throws {
+    @Test(arguments: ["PreInvocation", "PreToolUse", "PostToolUse"])
+    func oldHooksStillGetHostTimingWithoutLoggingContents(hook: String) throws {
         let logs = Mutex<[LogLine]>([])
         let received = Date(timeIntervalSince1970: 1_800_000_000)
-        let context = try AntigravityHookTiming(frame: frame(), received: .now, receivedAt: received, log: { line in
+        let context = try AntigravityHookTiming(frame: frame(extra: ["hookEventName": hook]), received: .now, receivedAt: received, log: { line in
             logs.withLock { $0.append(line) }
         })
         let timing = try #require(context)

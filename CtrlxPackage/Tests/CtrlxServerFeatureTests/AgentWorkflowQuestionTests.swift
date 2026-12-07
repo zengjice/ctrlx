@@ -81,6 +81,9 @@ struct AgentWorkflowQuestionTests {
     }
 
     private func question(_ variant: String) async throws -> PluginEvent {
+        if variant == "antigravity" {
+            return try JSONDecoder().decode(PluginEvent.self, from: Data(#"{"pluginID":"antigravity","sessionID":"conversation-0","tmuxPane":"%0","appActions":[],"workflowBridgeVersion":1,"notification":{"title":"Antigravity wants answers","body":"Which approach?","isQuestion":true,"questionID":"conversation-0:step-0:question-call","kind":"question"}}"#.utf8))
+        }
         let claude = variant == "claude-code"
         let traex = variant.hasPrefix("traex")
         let asyncQuestion = variant == "codex-async"
@@ -103,9 +106,9 @@ struct AgentWorkflowQuestionTests {
         return try #require(await CodexPluginCore(distribution: traex ? .traex : .codex).handleIngress(frame))
     }
 
-    @Test(arguments: ["claude-code", "codex", "codex-async", "traex", "traex-async"])
+    @Test(arguments: ["claude-code", "codex", "codex-async", "traex", "traex-async", "antigravity"])
     func nativeQuestionsPreserveNotificationsAndAllowIntervention(variant: String) async throws {
-        let f = try await fixture(plugin: variant.hasPrefix("traex") ? "traex" : (variant == "claude-code" ? variant : "codex"))
+        let f = try await fixture(plugin: variant.hasPrefix("traex") ? "traex" : (["claude-code", "antigravity"].contains(variant) ? variant : "codex"))
         defer { try? FileManager.default.removeItem(at: f.root) }
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()

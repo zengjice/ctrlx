@@ -2107,6 +2107,18 @@ before the next automatic handoff. Questions retain their Agent notification
 delivery path, with workflow context when the current invocation is verified.
 Permission and plan approvals still pause the workflow.
 
+Antigravity bridge 0.1.4 subscribes to native `ask_question` PreToolUse/PostToolUse
+hooks. Question notifications and pending IDs use the same Mac/iOS attention path,
+qualified by conversation, turn and tool call. Answering or cancelling the native
+tool resolves that ID; a subsequent model invocation or verified final Stop
+explicitly clears the Host's current-session question IDs, even after a Sidecar
+restart loses its own pending IDs and PostToolUse. The Host retains each question's
+source sequence and clears only known questions earlier than that lifecycle event
+at the actual mutation, preserving a newer question when an old Stop arrives late.
+Pending-work Stops leave them open. Notifications open
+the native terminal for answers, without a fabricated response form. The updated
+Host and reinstalled native plugin are required; restart agy to load its hooks.
+
 iOS system alerts use APNs exclusively, independent of Viewer WebSocket presence.
 The Relay queues encrypted alert and badge pushes separately from WebSocket
 forwarding, with one ordered sender per APNs device token so slow delivery or

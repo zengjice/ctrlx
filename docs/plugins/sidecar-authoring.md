@@ -72,6 +72,18 @@ supply that evidence. Successful and failed Stops require an idle native summary
 and matching final native evidence after all Stop-hook decisions. See [Antigravity integration](../../plugins/antigravity/README.md)
 for installation, tested versions and capability boundaries.
 
+`PluginEvent.resolvedQuestionIDs` clears individual tool questions. Optional
+`allQuestionsResolved: true` uses the event's positive `sourceSequence` as a cutoff
+for the current pane/plugin/conversation after the usual Host identity checks.
+The Host records each question's sequence and clears only questions with an
+earlier known sequence at the actual mutation. Later questions and questions
+without sequence evidence remain pending. Emit it only when native lifecycle
+evidence proves earlier questions are closed. Antigravity's hook processes share
+a Host-monotonic counter; PreInvocation and verified final Stop supply cleanup
+even after Sidecar restarts. A delayed old Stop cannot clear the next turn's
+question, and pending-work Stops leave questions open. Older events omit the
+field, retaining their individual/asynchronous question behavior.
+
 OpenCode is bundled with `OpenCodePluginCore` for text workflows, tracked Agent
 messages, model/variant controls, native Fork and Resume. Bridge 0.3.0 uses the
 1.18.x in-process SDK to corroborate root user `msg_*` IDs and final assistant

@@ -162,7 +162,7 @@ def forward(pane, sequence, timing):
     conversation = str(uuid.UUID(payload['conversationId']))
     timing.fields['conversation'] = conversation
     event = payload.get('hookEventName')
-    if event in ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'):
+    if event in ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop', 'PreToolUse', 'PostToolUse'):
         timing.fields['hook'] = event
     timing.record('started', started_unix_ms=timing.started,
                   invocation=payload.get('invocationNum'), initial_steps=payload.get('initialNumSteps'))

@@ -29,6 +29,10 @@
             await dispatcher.dispatch(.init(pluginID: "codex", sessionID: "native", notification: .init(title: "Question", body: "Which?", isQuestion: true, questionID: "native:call"), tmuxPane: "%7"))
             #expect(manager.paneStates["%7"]?.agentSession?.isWorking == true)
             #expect(manager.paneStates["%7"]?.displayedState == .waiting)
+            for state in [AgentState.doneWorking(summary: "Unverified state update"), .working] {
+                manager.applyState(pluginID: "codex", sessionID: "native", state: state, tmuxPane: "%7", projectPath: nil)
+                #expect(manager.paneStates["%7"]?.agentSession?.hasPendingQuestions == true)
+            }
             var resolved = PluginEvent(pluginID: "codex", sessionID: "native", tmuxPane: "%7")
             resolved.resolvedQuestionIDs = ["native:other"]
             await dispatcher.dispatch(resolved)
@@ -39,6 +43,83 @@
             manager.applyQuestions(.init(pluginID: "codex", sessionID: "native", notification: .init(title: "Question", body: "Which?", isQuestion: true, questionID: "native:next"), tmuxPane: "%7"))
             manager.applyState(pluginID: "codex", sessionID: "new-session", state: .working, tmuxPane: "%7", projectPath: nil)
             #expect(manager.paneStates["%7"]?.agentSession?.hasPendingQuestions == false)
+        }
+
+        @Test("Session-wide question resolution requires a current event", arguments: [true, false])
+        func questionResolutionRequiresCurrentEvent(current: Bool) async {
+            let manager = makeWindowManager()
+            manager.applyQuestions(.init(pluginID: "antigravity", sessionID: "native", notification: .init(title: "Question", body: "Which?", isQuestion: true, questionID: "native:call"), tmuxPane: "%7", sourceSequence: 10))
+            let dispatcher = PluginEventDispatcher(onQuestions: { await manager.applyQuestions($0) }, withCurrentEvent: { _, _, operation in
+                guard current else { return false }
+                await operation()
+                return true
+            })
+            var event = PluginEvent(pluginID: "antigravity", sessionID: "native", tmuxPane: "%7", sourceSequence: 20)
+            event.allQuestionsResolved = true
+            await dispatcher.dispatch(event)
+            #expect(manager.paneStates["%7"]?.agentSession?.hasPendingQuestions == !current)
+        }
+
+        @Test("A delayed Stop from another hook process preserves the next turn's question")
+        func delayedStopCannotClearANewerQuestion() async throws {
+            let manager = makeWindowManager()
+            manager.applyState(pluginID: "antigravity", sessionID: "native", state: .working, tmuxPane: "%7", projectPath: nil)
+            func peer(_ pid: Int32, _ start: UInt64) throws -> PluginIngressPeer {
+                try #require(PluginIngressPeer.capture(peerPID: pid, userID: 501) { value in
+                    if value == pid {
+                        return .init(processID: pid, parentProcessID: 100, userID: 501, startSeconds: start, startMicroseconds: 0)
+                    }
+                    if value == 100 {
+                        return .init(processID: 100, parentProcessID: 1, userID: 501, startSeconds: 1, startMicroseconds: 0)
+                    }
+                    return nil
+                })
+            }
+            let oldPeer = try peer(200, 10), newPeer = try peer(300, 30)
+            let evidence = LockIsolated(AgentConversationEvidence(runtimeID: "root", conversationID: "native"))
+            let oldAccepted = LockIsolated(false)
+            let started = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+            defer { started.continuation.finish()
+                release.continuation.finish()
+            }
+            let dispatcher = PluginEventDispatcher(onQuestions: { await manager.applyQuestions($0) }, onWorkflow: { event, _ in
+                guard event.sourceSequence == 10 else { return }
+                started.continuation.yield()
+                var wait = release.stream.makeAsyncIterator()
+                _ = await wait.next()
+            }, withCurrentEvent: { event, peer, operation in
+                let accepted = evidence.withValue { $0.accept(event, nativeConversationID: nil, source: peer?.processes.first) }
+                if event.sourceSequence == 10 {
+                    oldAccepted.setValue(accepted)
+                }
+                guard accepted else { return false }
+                await operation()
+                return true
+            })
+            await dispatcher.dispatch(.init(pluginID: "antigravity", sessionID: "native", notification: .init(title: "Question", body: "Old?", isQuestion: true, questionID: "native:step-0:old"), tmuxPane: "%7", sourceSequence: 5), ingressPeer: oldPeer)
+            var stop = PluginEvent(pluginID: "antigravity", sessionID: "native", state: .doneWorking(summary: "Old final"), tmuxPane: "%7", workflow: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: "/private/native.jsonl", text: "Old final"), sourceSequence: 10)
+            stop.allQuestionsResolved = true
+            stop.resolvedQuestionIDs = ["native:step-0:old"]
+            let delayed = Task { await dispatcher.dispatch(stop, ingressPeer: oldPeer) }
+            var arrival = started.stream.makeAsyncIterator()
+            _ = await arrival.next()
+            await dispatcher.dispatch(.init(pluginID: "antigravity", sessionID: "native", notification: .init(title: "Question", body: "New?", isQuestion: true, questionID: "native:step-20:new"), tmuxPane: "%7", sourceSequence: 30), ingressPeer: newPeer)
+            release.continuation.yield()
+            await delayed.value
+            #expect(oldAccepted.value)
+            #expect(manager.paneStates["%7"]?.agentSession?.pendingQuestionIDs == ["native:step-20:new"])
+            #expect(manager.paneStates["%7"]?.displayedState == .waiting)
+        }
+
+        @Test("Bulk cleanup requires an earlier known question sequence", arguments: [nil, 0, 10, 11] as [UInt64?])
+        func questionCleanupHasAnOrderingBoundary(sequence: UInt64?) {
+            let manager = makeWindowManager()
+            manager.applyQuestions(.init(pluginID: "antigravity", sessionID: "native", notification: .init(title: "Question", body: "Known?", isQuestion: true, questionID: "known"), tmuxPane: "%7", sourceSequence: 10))
+            manager.applyQuestions(.init(pluginID: "antigravity", sessionID: "native", notification: .init(title: "Question", body: "Legacy?", isQuestion: true, questionID: "unknown"), tmuxPane: "%7"))
+            var event = PluginEvent(pluginID: "antigravity", sessionID: "native", tmuxPane: "%7", sourceSequence: sequence)
+            event.allQuestionsResolved = true
+            manager.applyQuestions(event)
+            #expect(manager.paneStates["%7"]?.agentSession?.pendingQuestionIDs == (sequence == 11 ? ["unknown"] : ["known", "unknown"]))
         }
 
         @Test("Session state menus reject replaced sessions while allowing changed child panes")

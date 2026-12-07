@@ -20,6 +20,9 @@ public struct PluginEvent: Codable, Sendable, Equatable {
     public let notification: NotificationSpec?
     /// Completion/cancellation of a previously announced tool question.
     public var resolvedQuestionIDs: [String]?
+    /// Resolve this session's questions whose known sourceSequence precedes
+    /// this event. Independent of the sidecar's retained call IDs after a restart.
+    public var allQuestionsResolved: Bool?
 
     /// Discrete agent-blind Mac-side triggers (markdown suggestion, pane close…).
     public let appActions: [AppAction]

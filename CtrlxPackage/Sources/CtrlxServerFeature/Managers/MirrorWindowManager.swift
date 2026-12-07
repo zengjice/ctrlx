@@ -92,6 +92,9 @@ final public class MirrorWindowManager {
     private var conversationEvidence: [String: AgentConversationEvidence] = [:]
 
     @ObservationIgnored
+    private var questionSequences: [String: [String: UInt64]] = [:]
+
+    @ObservationIgnored
     private var lastDetectedAgentProcesses: [String: TmuxService.DetectedAgentPane] = [:]
 
     @ObservationIgnored
@@ -169,18 +172,30 @@ final public class MirrorWindowManager {
     func applyQuestions(_ event: PluginEvent) {
         guard let paneID = event.tmuxPane else { return }
         let changedConversation = paneStates[paneID]?.claudeSessionID != event.sessionID
+        var sequences = changedConversation ? [:] : questionSequences[paneID] ?? [:]
         updateSession(paneId: paneID) { session in
             session.pluginID = event.pluginID
             if changedConversation {
                 session.pendingQuestionIDs = nil
             }
+            if event.allQuestionsResolved == true, let sequence = event.sourceSequence, sequence > 0 {
+                // Deferred Stops can land after the next turn's question.
+                for (id, askedAt) in sequences where askedAt < sequence {
+                    session.resolveQuestion(id)
+                }
+            }
             if let id = event.notification?.questionID, event.notification?.isQuestion == true {
                 session.recordQuestion(id)
+                if let sequence = event.sourceSequence, sequence > 0 {
+                    sequences[id] = max(sequences[id] ?? 0, sequence)
+                }
             }
             for id in event.resolvedQuestionIDs ?? [] {
                 session.resolveQuestion(id)
             }
+            sequences = sequences.filter { session.pendingQuestionIDs?.contains($0.key) == true }
         }
+        questionSequences[paneID] = sequences.isEmpty ? nil : sequences
         paneStates[paneID]?.claudeSessionID = event.sessionID
         if event.notification?.isQuestion == true {
             clearCLISessionState(forSessionOfPane: paneID)
@@ -270,6 +285,7 @@ final public class MirrorWindowManager {
             suppressedAgentProcessIDs.removeValue(forKey: paneId)
             lastDetectedAgentProcesses.removeValue(forKey: paneId)
             conversationEvidence.removeValue(forKey: paneId)
+            questionSequences.removeValue(forKey: paneId)
             updatedStates.removeValue(forKey: paneId)
             changed = true
         }
@@ -1169,6 +1185,7 @@ final public class MirrorWindowManager {
 
     private func clearAgentSessionState(forPane paneId: String) -> Bool {
         guard paneStates[paneId]?.agentSession != nil else { return false }
+        questionSequences.removeValue(forKey: paneId)
         identityWrites[paneId]?.task?.cancel()
         rememberedAgentIdentities.removeValue(forKey: paneId)
         paneStates[paneId]?.agentSession = nil

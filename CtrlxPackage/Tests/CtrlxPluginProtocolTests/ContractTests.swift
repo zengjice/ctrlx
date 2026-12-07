@@ -1,6 +1,6 @@
 import CtrlxNetworking
-import Foundation
 import CtrlxPluginProtocol
+import Foundation
 import Testing
 
 // MARK: - IngressFrame codec
@@ -119,6 +119,22 @@ struct PluginWireModelTests {
         )
         #expect(event.state == nil)
         #expect(try roundTrip(event) == event)
+    }
+
+    @Test("Session question resolution is optional and preserves old sidecar events")
+    func questionResolutionCompatibility() throws {
+        let legacy = Data(#"{"pluginID":"antigravity","sessionID":"native","appActions":[],"tmuxPane":"%7"}"#.utf8)
+        var event = try JSONDecoder().decode(PluginEvent.self, from: legacy)
+        #expect(event.allQuestionsResolved == nil)
+        event.allQuestionsResolved = true
+        #expect(try roundTrip(event) == event)
+        struct LegacyEvent: Decodable {
+            let pluginID: String
+            let sessionID: String
+            let appActions: [AppAction]
+        }
+        let decoded = try JSONDecoder().decode(LegacyEvent.self, from: JSONEncoder().encode(event))
+        #expect(decoded.pluginID == "antigravity" && decoded.sessionID == "native" && decoded.appActions.isEmpty)
     }
 
     @Test("each AgentResponse case survives a round-trip")

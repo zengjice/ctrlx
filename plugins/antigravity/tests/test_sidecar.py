@@ -37,9 +37,79 @@ class AntigravityTests(unittest.TestCase):
         first = self.translate('PreInvocation')
         second = self.translate('PreInvocation')
         self.assertEqual(first['workflow']['text'], 'Task')
+        self.assertFalse(first['workflow']['hasPendingWork'])
         self.assertNotIn('workflow', second)
         self.assertEqual(first['appActions'], [])
         self.assertEqual(first['workflowBridgeVersion'], 1)
+
+    def test_question_notifies_once_without_creating_an_unverified_response_form(self):
+        call = dict(id='call-1', name='ask_question', args=dict(questions=[dict(question='Which approach?', options=['One','Two'])]))
+        event = self.translate('PreToolUse', toolCall=call)
+        self.assertEqual(event['notification'], dict(title='Antigravity wants answers', body='Which approach?',
+                         isQuestion=True, questionID='conversation:step-0:call-1', kind='question'))
+        self.assertEqual(event['appActions'], [])
+        self.assertEqual(event['workflowBridgeVersion'], 1)
+        self.assertNotIn('state', event)
+        self.assertNotIn('workflow', event)
+        self.assertIsNone(self.translate('PreToolUse', toolCall=call))
+        resolved = self.translate('PostToolUse', toolCall=dict(id='call-1', name='ask_question'))
+        self.assertEqual(resolved['resolvedQuestionIDs'], ['conversation:step-0:call-1'])
+        self.assertNotIn('notification', resolved)
+
+    def test_question_resolution_is_call_specific_even_after_a_sidecar_restart(self):
+        for call_id in ('first','second'):
+            self.translate('PreToolUse', toolCall=dict(id=call_id, name='ask_question', args=dict(questions=[dict(question='Same question')])) )
+        first = self.translate('PostToolUse', toolCall=dict(id='first', name='ask_question'))
+        self.assertEqual(first['resolvedQuestionIDs'], ['conversation:step-0:first'])
+        self.assertEqual(self.sidecar.QUESTIONS['%1'], {'conversation:step-0:second'})
+        self.sidecar.QUESTIONS.clear()
+        second = self.translate('PostToolUse', toolCall=dict(id='second', name='ask_question'))
+        self.assertEqual(second['resolvedQuestionIDs'], ['conversation:step-0:second'])
+
+    def test_questions_are_cleared_on_continuation_or_confirmed_end_not_pending_work(self):
+        for ending in ('SessionStart','PreInvocation','Stop'):
+            with self.subTest(ending=ending):
+                self.translate('PreToolUse', toolCall=dict(id='pending', name='ask_question', args=dict(questions=[dict(question='Which?')])) )
+                waiting = self.translate('Stop', fullyIdle=False, terminationReason='NO_TOOL_CALL')
+                self.assertNotIn('resolvedQuestionIDs', waiting)
+                self.assertNotIn('allQuestionsResolved', waiting)
+                with patch.object(self.sidecar,'settled_stop',return_value=True):
+                    event = self.translate(ending, fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Final')
+                self.assertEqual(event['resolvedQuestionIDs'], ['conversation:step-0:pending'])
+                self.assertTrue(event['allQuestionsResolved'])
+                self.assertNotIn('%1', self.sidecar.QUESTIONS)
+
+    def test_restart_with_a_lost_tool_completion_still_clears_questions(self):
+        for ending in ('PreInvocation','Stop'):
+            with self.subTest(ending=ending):
+                self.translate('PreToolUse', toolCall=dict(id='lost', name='ask_question', args=dict(questions=[dict(question='Which?')])))
+                self.assertTrue(self.results[-1]['notification']['isQuestion'])
+                self.sidecar = load(ROOT/'bin/sidecar', 'agy_restarted')
+                self.sidecar.respond = lambda i,r: self.results.append(r)
+                self.assertEqual(self.sidecar.QUESTIONS, {})
+                with patch.object(self.sidecar,'settled_stop',return_value=False):
+                    self.assertIsNone(self.translate('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Still unverified'))
+                waiting = self.translate('Stop', fullyIdle=False, terminationReason='NO_TOOL_CALL')
+                self.assertNotIn('allQuestionsResolved', waiting)
+                with patch.object(self.sidecar,'settled_stop',return_value=True):
+                    resolved = self.translate(ending, fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Final')
+                self.assertTrue(resolved['allQuestionsResolved'])
+                self.assertNotIn('resolvedQuestionIDs', resolved)
+
+    def test_only_valid_native_questions_create_attention(self):
+        for call in (dict(id='x',name='run_command'), dict(name='ask_question'),
+                     dict(id='x',name='ask_question',args=dict(questions=[])),
+                     dict(id='x',name='ask_question',args=dict(questions=[dict(question=' ')])),
+                     dict(id='x',name='ask_question',args='invalid')):
+            with self.subTest(call=call):
+                self.assertIsNone(self.translate('PreToolUse',toolCall=call))
+        self.assertEqual(self.sidecar.QUESTIONS,{})
+
+    def test_multi_question_notification_is_numbered_and_bounded(self):
+        event = self.translate('PreToolUse', toolCall=dict(id='multi',name='ask_question',
+                               args=dict(questions=[dict(question='First?'),dict(question='中文'*400)])))
+        self.assertTrue(event['notification']['body'].startswith('2 questions: First? · 中文'))
+        self.assertEqual(len(event['notification']['body']),360)
 
     def test_pending_work_never_notifies_or_finishes(self):
         event = self.translate('Stop', fullyIdle=False, terminationReason='NO_TOOL_CALL', answer='Proposal')
@@ -228,7 +298,9 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), skill)
                     self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
-                                     {'enabled','SessionStart','PreInvocation','PostInvocation','Stop'})
+                                     {'enabled','SessionStart','PreInvocation','PostInvocation','Stop','PreToolUse','PostToolUse'})
+                    for name in ('PreToolUse','PostToolUse'):
+                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'ask_question')
                     return ''
 
                 # Match makePluginEnv's sidecar contract: no marketplace/ means

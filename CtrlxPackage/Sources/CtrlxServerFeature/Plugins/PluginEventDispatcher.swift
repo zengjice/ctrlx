@@ -162,7 +162,7 @@
                 await onWorkflow(event, ingressPeer)
             }
             let paneID = event.tmuxPane ?? event.sessionID
-            if event.notification?.isQuestion == true || event.resolvedQuestionIDs != nil {
+            if event.notification?.isQuestion == true || event.resolvedQuestionIDs != nil || event.allQuestionsResolved == true {
                 await onQuestions(event)
             }
             if let state = event.state {

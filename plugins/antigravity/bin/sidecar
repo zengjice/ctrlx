@@ -11,11 +11,12 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
 PROJECTS = {}
+QUESTIONS = {}
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from hook import current_turn, user_text
 
@@ -159,13 +160,46 @@ def handle_translate_event(req_id, params):
     bridge = context.get('CTRLX_INGRESS_ACK') == '1' and context.get('CTRLX_WORKFLOW_VERSION') == '1'
     if bridge:
         result['workflowBridgeVersion'] = 1
+    if event in ('PreToolUse', 'PostToolUse'):
+        call = payload.get('toolCall') or {}
+        call_id = call.get('id') if isinstance(call, dict) else None
+        if not call_id or not isinstance(call_id, str) or call.get('name') != 'ask_question':
+            respond(req_id, None)
+            return
+        question_id = conversation + ':' + turn + ':' + call_id
+        if event == 'PreToolUse':
+            args = call.get('args') or {}
+            questions = args.get('questions') if isinstance(args, dict) else None
+            if (not isinstance(questions, list) or not questions
+                    or any(not isinstance(q, dict) or not isinstance(q.get('question'), str)
+                           or not q['question'].strip() for q in questions)):
+                respond(req_id, None)
+                return
+            pending = QUESTIONS.setdefault(pane, set())
+            if question_id in pending:
+                respond(req_id, None)
+                return
+            pending.add(question_id)
+            detail = questions[0]['question'] if len(questions) == 1 else str(len(questions)) + ' questions: ' + ' · '.join(q['question'] for q in questions)
+            result['notification'] = dict(title='Antigravity wants answers', body=detail[:360],
+                                          isQuestion=True, questionID=question_id, kind='question')
+        else:
+            QUESTIONS.get(pane, set()).discard(question_id)
+            result['resolvedQuestionIDs'] = [question_id]
+        respond(req_id, result)
+        return
+    if event in ('SessionStart', 'PreInvocation') or (event == 'Stop' and (failed or payload.get('fullyIdle') is True)):
+        result['allQuestionsResolved'] = True
+        pending = QUESTIONS.pop(pane, set())
+        if pending:
+            result['resolvedQuestionIDs'] = sorted(pending)
     if event == 'SessionStart':
         result.update(conversationStarted=True, state={'idle':{}})
     elif event == 'PreInvocation':
         result['state'] = {'working':{}}
         identity = (conversation, turn, path, payload.get('input'), payload.get('nativeSubmittedAt'))
         if bridge and SUBMITTED.get(pane) != identity:
-            result['workflow'] = dict(kind='submitted', nativeTurnID=turn, transcriptPath=path, text=payload['input'])
+            result['workflow'] = dict(kind='submitted', nativeTurnID=turn, transcriptPath=path, text=payload['input'], hasPendingWork=False)
             SUBMITTED[pane] = identity
     elif event == 'Stop':
         pending = not failed and payload.get('fullyIdle') is not True
@@ -239,6 +273,8 @@ def handle_install(req_id, params):
         # Hooks run from the installed plugin root, never the temporary stage.
         command = shlex.quote(sys.executable) + ' ./scripts/hook.py'
         hooks = {name:[dict(type='command', command=command, timeout=10)] for name in ('SessionStart','PreInvocation','PostInvocation','Stop')}
+        for name in ('PreToolUse', 'PostToolUse'):
+            hooks[name] = [dict(matcher='ask_question', hooks=[dict(type='command', command=command, timeout=10)])]
         (stage/'hooks.json').write_text(json.dumps({'ctrlx':dict(enabled=True, **hooks)}))
         # Sidecar marketplaceSource is its own plugin directory. The Host
         # publishes the shared skills separately for all native integrations.

@@ -52,7 +52,7 @@ struct AntigravityHookTiming: Sendable {
             frame.pluginID == "antigravity", let pane = frame.tmuxPane,
             pane.count <= 21, pane.first == "%", !pane.dropFirst().isEmpty, pane.dropFirst().allSatisfy(\.isNumber),
             let payload = try? JSONDecoder().decode(Payload.self, from: frame.payload), payload.sourceSequence > 0,
-            ["SessionStart", "PreInvocation", "PostInvocation", "Stop"].contains(payload.hookEventName)
+            ["SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"].contains(payload.hookEventName)
         else { return nil }
         self.payload = payload
         self.pane = pane

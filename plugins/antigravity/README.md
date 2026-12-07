@@ -21,6 +21,18 @@ processes after updating the app.
   idle after all Stop hooks have decided, and verify the final native step.
   Native terminal errors are also checked against their persisted error record.
   Hook-requested continuation cannot prematurely finish or fail a workflow.
+- Native `ask_question` events produce question notifications and pending-question
+  marks on Mac and iOS, including Workflow-owned Agents. Tap to open the native
+  terminal and answer there. Bridge 0.1.4 subscribes to the tool's `PreToolUse` and
+  `PostToolUse`, deduplicates by conversation/turn/call, and clears only the matching
+  question on tool completion (including cancellation). Continuation or a verified
+  final Stop also tells the Host to clear the current session's questions, including
+  when a Sidecar restart lost both the pending call IDs and the completion hook;
+  the Host clears only questions with earlier source sequences, preserving the
+  next turn's question if an old Stop is dispatched late.
+  A Stop with pending work does not clear questions. This does not synthesize remote answer forms
+  or change the native permission policy. Update the Host, reinstall the native
+  CtrlX plugin and restart agy to load the new hook subscriptions.
 - Text Agent messages and workflows, including explicit completion and loop
   approval, with exact input and final Stop/native transcript corroboration.
 - Native model discovery (`agy models`) groups its declared effort variants into
@@ -132,8 +144,9 @@ still refuses arbitrary inline settings or settings files that may hold secrets.
 - Native `/fork` remains a terminal operation. 1.5.18 rejects `/fork` in print
   mode and advertises no ACP Fork capability; CtrlX does not copy SQLite files
   or expose an unverified automatic Fork command.
-- Questions and permission dialogs remain in the native terminal. They are not
-  converted into remote response forms without verified delivery keystrokes.
+- Question answering and permission dialogs remain in the native terminal.
+  Question notifications open that terminal; remote response forms and permission
+  notifications are not advertised without verified native handling.
 - Provider login/logout and custom app-data directories remain
   native CLI operations. Inline `--settings` overrides cannot be captured for
   automatic recovery because they may contain credentials.
@@ -160,6 +173,14 @@ injection. It does not use a personal account, a live tmux
 pane or the installed CtrlX application's socket. Interactive TUI onboarding,
 device UI and a signed full-App handoff are separate acceptance
 checks; compilation is not evidence that those UI flows ran.
+
+The native question test on agy 1.5.25 supplies a real `ask_question` model call
+through the same private proxy and checks both native tool hooks, their matching
+call IDs, the question notification and its resolution. Another case reloads the
+Sidecar and drops PostToolUse, then checks that the next
+native model invocation still resolves the Host's questions without saved call IDs.
+These checks run headlessly; interactive choice selection and system notification
+banners are separate checks.
 
 Model controls are additionally verified on **agy 1.5.24** with a private,
 no-network tmux fixture: native Model/Effort changes, footer confirmation and
