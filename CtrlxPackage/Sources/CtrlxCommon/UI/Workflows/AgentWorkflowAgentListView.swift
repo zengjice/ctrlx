@@ -140,6 +140,10 @@ struct AgentWorkflowAgentListView: View {
                 Section { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             }
         }
+        #if os(macOS)
+        // Popovers can retain the loading row's height after the catalog arrives.
+        .id(overview?.hostID)
+        #endif
         .navigationTitle("Agent workflows")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {

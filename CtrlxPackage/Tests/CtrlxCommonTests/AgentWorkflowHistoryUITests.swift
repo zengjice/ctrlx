@@ -253,21 +253,89 @@
         private struct PopoverFixture: View {
             let endpoint: AgentWorkflowEndpoint
             let pane: WorkspacePaneIdentity
+            var toolbar = false
             @State private var navigation = AgentWorkflowNavigation()
             @State private var showing = false
 
             var body: some View {
+                if toolbar {
+                    NavigationStack { Color.clear }
+                        .toolbar {
+                            ToolbarItemGroup(placement: .primaryAction) {
+                                button
+                                Button { } label: { Symbols.noteText.image }
+                                Button { } label: { Symbols.plus.image }
+                            }
+                        }
+                } else {
+                    button.padding(30)
+                }
+            }
+
+            private var button: some View {
                 AgentWorkflowControlButton(endpoint: endpoint, pane: pane) {
                     if !showing {
                         navigation.open(for: pane, route: endpoint.id)
                     }
                     showing.toggle()
                 }
-                .popover(isPresented: $showing) {
+                .popover(isPresented: $showing, arrowEdge: .bottom) {
                     AgentWorkflowsView(endpoints: { [endpoint] }, openAgent: { _, _ in }, close: { showing = false }, navigation: navigation)
+                        .frame(minWidth: 560, minHeight: 480)
                         .frame(width: 560, height: 600)
                 }
-                .padding(30)
+            }
+        }
+
+        @Test(arguments: [false, true], [AgentWorkflowRunStatus.running, .completed])
+        func agentPopoverRowsFitTheirContent(toolbar: Bool, status: AgentWorkflowRunStatus) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), pane = WorkspacePaneIdentity(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let instance = workflowInstance(hostID: hostID, pane: pane)
+            let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
+            let definition = AgentWorkflowDefinition(name: "Agent workflow row fixture", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id).resolvingAgents(in: [instance])
+            var run = AgentWorkflowRun(definition: definition, instances: [instance], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            run.status = status
+            let endpoint = AgentWorkflowEndpoint(id: "row-fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal,
+                     .run: response.run = .init(run, currentInstances: [instance])
+                case .definitions:
+                    try await Task.sleep(for: .milliseconds(150))
+                    response.definitions = .init(items: [.init(definition, includingAgents: true)], nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
+                default: Issue.record("Unexpected row fixture request")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: 100, y: 100, width: 700, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: PopoverFixture(endpoint: endpoint, pane: pane, toolbar: toolbar)
+                .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+            _ = try press(#require(element("workflow-terminal-list", in: window)))
+            let editID = "workflow-agent-edit-\(definition.id)"
+            _ = try await waitForElement(editID)
+            let popover = try #require(NSApp.windows.first { $0.isVisible && element(editID, in: $0) != nil })
+            let content = try #require(popover.contentView)
+            content.layoutSubtreeIfNeeded()
+            if let directory = ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_UI_EVIDENCE"], let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                content.cacheDisplay(in: content.bounds, to: bitmap)
+                try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent("agent-rows-\(toolbar)-\(status.rawValue).png"))
+            }
+            func table(in view: NSView) -> NSTableView? {
+                (view as? NSTableView) ?? view.subviews.lazy.compactMap { table(in: $0) }.first
+            }
+            let list = try #require(table(in: content))
+            let runID = "workflow-agent-\(status.isTerminal ? "recent" : "run")-\(run.id)"
+            for identifier in [runID, editID] {
+                let row = try #require((0..<list.numberOfRows).first { index in
+                    list.rowView(atRow: index, makeIfNecessary: true).map { element(identifier, in: $0) != nil } == true
+                })
+                #expect(list.rect(ofRow: row).height >= 56, "The actual list row must contain its multiline label and control: \(identifier)")
             }
         }
 
