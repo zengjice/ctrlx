@@ -18,6 +18,7 @@
         let canCreateIndependentResources: Bool
         let isCreatingWindow: Bool
         let forkUnavailableReason: String?
+        var hostSupportsAgentHandoff = false
         var onNewNote: (() -> Void)?
         var includesWindowManagement = false
         var includesFork = true
@@ -37,6 +38,7 @@
             state.canCreateIndependentResources = canCreateIndependentResources
             state.isCreatingWindow = isCreatingWindow
             state.forkUnavailableReason = forkUnavailableReason
+            state.hostSupportsAgentHandoff = hostSupportsAgentHandoff
             state.includesWindowManagement = includesWindowManagement
             state.includesFork = includesFork
             state.restartUnavailableReason = restartUnavailableReason
@@ -235,9 +237,16 @@
 
         private func forkMenu(_ window: TmuxWindow) -> some View {
             AgentForkButton(
-                sources: AgentForkConfiguration.orderedSources(panes: window.panes, focusedPaneID: focusedPaneID),
+                sources: AgentForkConfiguration.orderedSources(
+                    panes: window.panes,
+                    focusedPaneID: focusedPaneID,
+                    hostSupportsHandoff: hostSupportsAgentHandoff
+                ),
                 unavailableReason: forkUnavailableReason,
-                sourceUnavailableReason: AgentForkSource.unavailableReason(panes: window.panes)
+                sourceUnavailableReason: AgentForkSource.unavailableReason(
+                    panes: window.panes,
+                    hostSupportsHandoff: hostSupportsAgentHandoff
+                )
             ) {
                 choose(.window(stableID: window.stableId, operation: .fork))
             }

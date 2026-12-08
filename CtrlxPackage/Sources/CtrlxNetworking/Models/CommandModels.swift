@@ -1299,6 +1299,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     case createTmuxWindow(CreateTmuxWindow)
     case prepareAgentFork(PrepareAgentFork)
     case forkAgentSession(ForkAgentSession)
+    case retryAgentHandoffDelivery(RetryAgentHandoffDelivery)
     case restartAgentSession(RestartAgentSession)
     case recoverWorkspacePane(RecoverWorkspacePane)
     /// Submit edited prompt content from a viewer
@@ -1483,6 +1484,7 @@ public extension CommandType {
         case .trustAgentHooks,
              .prepareAgentFork,
              .forkAgentSession,
+             .retryAgentHandoffDelivery,
              .restartAgentSession,
              .recoverWorkspacePane,
              .agentModelControls,

@@ -12,26 +12,54 @@ public struct AgentForkConfiguration: Identifiable {
     public let id = UUID()
     let sources: [AgentForkSource]
     let directorySource: RoomDirectorySource?
+    let hostSupportsHandoff: Bool
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
     public init(
-        sources: [AgentForkSource], directorySource: RoomDirectorySource? = nil,
+        sources: [AgentForkSource],
+        directorySource: RoomDirectorySource? = nil,
+        hostSupportsHandoff: Bool = false,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
         self.sources = sources
         self.directorySource = directorySource
+        self.hostSupportsHandoff = hostSupportsHandoff
         self.prepare = prepare
         self.fork = fork
     }
 
-    public static func orderedSources(panes: [PaneState], focusedPaneID: String?) -> [AgentForkSource] {
+    public static func orderedSources(
+        panes: [PaneState],
+        focusedPaneID: String?,
+        hostSupportsHandoff: Bool = false
+    ) -> [AgentForkSource] {
         panes.sorted {
             let leftRank = $0.paneId == focusedPaneID ? 0 : ($0.isActive ? 1 : 2)
             let rightRank = $1.paneId == focusedPaneID ? 0 : ($1.isActive ? 1 : 2)
             return leftRank == rightRank ? $0.paneIndex < $1.paneIndex : leftRank < rightRank
-        }.compactMap(AgentForkSource.init(pane:)).filter(\.supportsFork)
+        }.compactMap(AgentForkSource.init(pane:)).filter {
+            $0.supportsForkOrHandoff(hostSupportsHandoff: hostSupportsHandoff)
+        }
+    }
+
+    func defaultTargetPluginID(for source: AgentForkSource, preparation: AgentForkPreparation?) -> String {
+        if source.supportsFork {
+            return source.pluginID
+        }
+        if let targets = preparation?.handoffTargets {
+            if let same = targets.first(where: { $0.pluginID == source.pluginID && $0.unavailableReason == nil }) {
+                return same.pluginID
+            }
+            if let firstAvailable = targets.first(where: { $0.unavailableReason == nil }) {
+                return firstAvailable.pluginID
+            }
+            if let first = targets.first {
+                return first.pluginID
+            }
+        }
+        return source.pluginID
     }
 
     func worktreeRequest(
@@ -47,8 +75,15 @@ public struct AgentForkConfiguration: Identifiable {
     }
 
     func forkRequest(
-        source: AgentForkSource, preparation: AgentForkPreparation?,
-        destination: AgentForkDestination = .currentDirectory, name: String, allowUncommittedChanges: Bool, targetProviderID: String?
+        source: AgentForkSource,
+        preparation: AgentForkPreparation?,
+        destination: AgentForkDestination = .currentDirectory,
+        name: String,
+        allowUncommittedChanges: Bool,
+        targetProviderID: String?,
+        targetPluginID: String? = nil,
+        continuationPrompt: String? = nil,
+        pinnedItemIDs: [String] = []
     ) throws -> ForkAgentSession {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let worktree = try worktreeRequest(
@@ -68,6 +103,48 @@ public struct AgentForkConfiguration: Identifiable {
             }
             targetDirectory = directory == source.workingDirectory ? nil : directory
         }
+
+        let resolvedTargetPluginID = targetPluginID ?? source.pluginID
+        let isCrossAgentHandoff = resolvedTargetPluginID != source.pluginID || !source.supportsFork
+
+        if isCrossAgentHandoff {
+            guard hostSupportsHandoff else {
+                throw AgentForkError("Update this Host to hand off conversations across Agents.")
+            }
+            guard let preparation, preparation.source == source else {
+                throw AgentForkError("Check the selected source before handing off context.")
+            }
+            if let unavailable = preparation.handoffUnavailableReason {
+                throw AgentForkError(unavailable)
+            }
+            guard
+                let targets = preparation.handoffTargets,
+                let targetOption = targets.first(where: { $0.pluginID == resolvedTargetPluginID }) else {
+                throw AgentForkError("Cross-Agent handoff targets are unavailable on this Host.")
+            }
+            if let reason = targetOption.unavailableReason {
+                throw AgentForkError(reason)
+            }
+            let normalizedLineEndings = continuationPrompt?
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedPrompt = (normalizedLineEndings?.isEmpty == false) ? normalizedLineEndings : nil
+            let request = ForkAgentSession(
+                source: source,
+                windowName: name,
+                worktree: worktree,
+                workingDirectory: targetDirectory,
+                targetProviderID: targetProviderID,
+                inheritsSourceConfiguration: nil,
+                targetPluginID: resolvedTargetPluginID,
+                continuationPrompt: normalizedPrompt,
+                pinnedItemIDs: pinnedItemIDs.isEmpty ? nil : pinnedItemIDs
+            )
+            try request.validateName()
+            return request
+        }
+
         let sourceSettings = preparation?.source == source ? preparation?.sourceSettings : nil
         let inheritsSource = sourceSettings.map { $0.providerID == targetProviderID } ?? false
         let request = ForkAgentSession(
@@ -118,8 +195,8 @@ public struct AgentForkButton: View {
             Label("Fork", symbol: .arrowTriangleBranch)
         }
         .disabled(disabledReason != nil)
-        .help(disabledReason ?? "Fork this Agent into a new window.")
-        .accessibilityHint(disabledReason ?? "Fork this Agent into a new window.")
+        .help(disabledReason ?? "Fork or hand off this Agent into a new window.")
+        .accessibilityHint(disabledReason ?? "Fork or hand off this Agent into a new window.")
         .accessibilityIdentifier("agentFork.open")
     }
 }
@@ -130,10 +207,14 @@ public struct AgentForkPanel: View {
     @Environment(\.dismiss) private var dismiss
     @State private var sourceID: String
     @State private var preparation: AgentForkPreparation?
+    @State private var targetPluginID: String
     @State private var forkName = ""
     @State private var destination = AgentForkDestination.currentDirectory
     @State private var draftDirectory = ""
     @State private var targetProviderID: String?
+    @State private var continuationPrompt = ""
+    @State private var pinnedItemIDs: Set<String> = []
+    @State private var showsContextPreview = false
     @State private var acceptsCleanWorktree = false
     @State private var showsDirectoryBrowser = false
     @State private var isCreatingDirectory = false
@@ -144,22 +225,71 @@ public struct AgentForkPanel: View {
 
     public init(configuration: AgentForkConfiguration) {
         self.configuration = configuration
-        self._sourceID = State(initialValue: configuration.sources.first?.paneID ?? "")
+        let first = configuration.sources.first
+        self._sourceID = State(initialValue: first?.paneID ?? "")
+        self._targetPluginID = State(initialValue: first?.pluginID ?? "")
     }
 
     private var source: AgentForkSource? {
         configuration.sources.first { $0.paneID == sourceID }
     }
 
+    private var handoffTargets: [AgentHandoffTargetOption] {
+        guard configuration.hostSupportsHandoff, let preparation, preparation.source == source else { return [] }
+        return preparation.handoffTargets ?? []
+    }
+
+    private var selectedTargetOption: AgentHandoffTargetOption? {
+        handoffTargets.first { $0.pluginID == targetPluginID }
+    }
+
+    private var isCrossAgentHandoff: Bool {
+        guard let source, configuration.hostSupportsHandoff else { return false }
+        return targetPluginID != source.pluginID || !source.supportsFork
+    }
+
+    private var isPortableSameAgentFork: Bool {
+        guard let source else { return false }
+        return isCrossAgentHandoff && targetPluginID == source.pluginID
+    }
+
+    private var targetDisplayName: String {
+        selectedTargetOption?.displayName ?? Self.displayName(for: targetPluginID)
+    }
+
     private var title: String {
+        if isPortableSameAgentFork {
+            switch destination {
+            case .currentDirectory: return "Context Fork in Current Directory"
+            case .otherDirectory: return "Context Fork in Other Directory"
+            case .worktree: return "Context Fork in New Worktree"
+            }
+        }
+        if isCrossAgentHandoff {
+            switch destination {
+            case .currentDirectory: return "Hand Off to \(targetDisplayName)"
+            case .otherDirectory: return "Hand Off to \(targetDisplayName) in Other Directory"
+            case .worktree: return "Hand Off to \(targetDisplayName) in New Worktree"
+            }
+        }
         switch destination {
         case .currentDirectory:
-            "Fork in Current Directory"
+            return "Fork in Current Directory"
         case .otherDirectory:
-            "Fork in Other Directory"
+            return "Fork in Other Directory"
         case .worktree:
-            "Fork in New Worktree"
+            return "Fork in New Worktree"
         }
+    }
+
+    private var submitTitle: String {
+        if request != nil {
+            return "Retry Same Request"
+        }
+        if isPortableSameAgentFork {
+            return "Context Fork"
+        }
+        return isCrossAgentHandoff ? "Hand Off" : "Fork"
     }
 
     private var canLaunch: Bool {
@@ -201,9 +331,13 @@ public struct AgentForkPanel: View {
             showsDirectoryBrowser = false
             isCreatingDirectory = false
             targetProviderID = nil
+            continuationPrompt = ""
+            pinnedItemIDs = []
+            showsContextPreview = false
             preparation = nil
             errorMessage = nil
             guard let source else { return }
+            targetPluginID = source.pluginID
             isLoading = true
             defer {
                 if sourceID == source.paneID {
@@ -215,11 +349,23 @@ public struct AgentForkPanel: View {
                 try Task.checkCancellation()
                 guard prepared.source == source else { throw AgentForkError("The source Agent changed. Reopen Fork for the current Agent.") }
                 preparation = prepared
-                targetProviderID = prepared.sourceSettings?.providerID
+                let defaultTarget = configuration.defaultTargetPluginID(for: source, preparation: prepared)
+                targetPluginID = defaultTarget
+                applyDefaultProvider(for: defaultTarget, source: source, preparation: prepared)
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
+            }
+        }
+        .onChange(of: targetPluginID) { _, next in
+            request = nil
+            // Only clear errors and reapply provider defaults after preparation for the
+            // active source has loaded, so programmatic resets during `sourceID` switches
+            // never wipe an immediate preparation error.
+            if !isLoading, let source, let preparation, preparation.source == source {
+                errorMessage = nil
+                applyDefaultProvider(for: next, source: source, preparation: preparation)
             }
         }
         .onChange(of: forkName) {
@@ -234,6 +380,18 @@ public struct AgentForkPanel: View {
             request = nil
         }
         .onChange(of: targetProviderID) { request = nil }
+        .onChange(of: continuationPrompt) { request = nil }
+        .onChange(of: pinnedItemIDs) { request = nil }
+    }
+
+    private func applyDefaultProvider(for pluginID: String, source: AgentForkSource, preparation: AgentForkPreparation) {
+        let isHandoff = configuration.hostSupportsHandoff && (pluginID != source.pluginID || !source.supportsFork)
+        if isHandoff {
+            let option = preparation.handoffTargets?.first { $0.pluginID == pluginID }
+            targetProviderID = option?.defaultProviderID
+        } else {
+            targetProviderID = preparation.sourceSettings?.providerID
+        }
     }
 
     private var fields: some View {
@@ -242,24 +400,19 @@ public struct AgentForkPanel: View {
             if configuration.sources.count > 1 {
                 Picker("Source Agent", selection: $sourceID) {
                     ForEach(configuration.sources) { source in
-                        let agentName = switch source.pluginID {
-                        case "codex": "Codex"
-                        case "traex": "Traex"
-                        case "claude-code": "Claude Code"
-                        case "pi": "Pi"
-                        case "opencode": "OpenCode"
-                        default: source.pluginID
-                        }
-                        Text("\(agentName) · pane \(source.paneID)").tag(source.paneID)
+                        Text("\(Self.displayName(for: source.pluginID)) · pane \(source.paneID)").tag(source.paneID)
                     }
                 }
                 .disabled(isLaunching)
                 .accessibilityIdentifier("agentFork.source")
             }
+            targetAgentFields
             if let source {
                 destinationFields(source)
-                Text("Opens a new conversation with the saved history. The original Agent keeps running; no prompt is sent automatically.")
-                    .font(.callout)
+                modeDescription
+            }
+            if isCrossAgentHandoff {
+                handoffFields
             }
             providerFields
             VStack(alignment: .leading, spacing: 8) {
@@ -283,12 +436,202 @@ public struct AgentForkPanel: View {
                 worktreeFields
             }
             if isLoading || isLaunching {
-                ProgressView(isLaunching ? "Creating Fork…" : "Checking source…").controlSize(.small)
+                ProgressView(isLaunching ? (isCrossAgentHandoff ? "Starting Handoff…" : "Creating Fork…") : "Checking source…")
+                    .controlSize(.small)
             }
             if let errorMessage {
                 Text(errorMessage).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
         }
+    }
+
+    @ViewBuilder
+    private var targetAgentFields: some View {
+        if let source, !handoffTargets.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Target Agent", selection: $targetPluginID) {
+                    ForEach(handoffTargets) { option in
+                        Text(targetOptionLabel(option, source: source)).tag(option.pluginID)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(isLaunching)
+                .accessibilityIdentifier("agentFork.targetAgent")
+                if let reason = selectedTargetOption?.unavailableReason {
+                    Label(reason, symbol: .exclamationmarkTriangle)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    private func targetOptionLabel(_ option: AgentHandoffTargetOption, source: AgentForkSource) -> String {
+        if option.unavailableReason != nil {
+            return "\(option.displayName) (Unavailable)"
+        }
+        if option.isNativeFork {
+            return "\(option.displayName) (Native Fork)"
+        }
+        if option.pluginID == source.pluginID {
+            return "\(option.displayName) (Context Handoff)"
+        }
+        return option.displayName
+    }
+
+    @ViewBuilder
+    private var modeDescription: some View {
+        if isPortableSameAgentFork {
+            Label(
+                "Portable context handoff (not native /fork). Exports verified context into a fresh \(targetDisplayName) conversation and delivers it automatically while the original keeps running.",
+                symbol: .infoCircle
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        } else if isCrossAgentHandoff {
+            Text("Exports verified context into a fresh \(targetDisplayName) conversation and delivers it automatically. The original Agent keeps running; credentials and permissions are not copied.")
+                .font(.callout)
+        } else {
+            Text("Opens a new conversation with the saved history. The original Agent keeps running; no prompt is sent automatically.")
+                .font(.callout)
+        }
+    }
+
+    @ViewBuilder
+    private var handoffFields: some View {
+        if let preparation, preparation.source == source {
+            if let unavailable = preparation.handoffUnavailableReason {
+                HStack(alignment: .top, spacing: 8) {
+                    Symbols.exclamationmarkTriangle.image
+                        .foregroundStyle(.orange)
+                    Text(unavailable)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityIdentifier("agentFork.handoffUnavailable")
+            } else if let preview = preparation.handoffPreview {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Symbols.infoCircle.image
+                            .foregroundStyle(.secondary)
+                        Text(handoffSummaryText(preview))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("agentFork.handoffSummary")
+
+                    ForEach(preview.warnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !preview.recentItems.isEmpty {
+                        DisclosureGroup(
+                            pinnedItemIDs.isEmpty
+                                ? "Preview & Pin Context Items (\(preview.recentItems.count))"
+                                : "Preview & Pin Context Items (\(pinnedItemIDs.count) pinned)",
+                            isExpanded: $showsContextPreview
+                        ) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(preview.recentItems) { item in
+                                    previewItemRow(item)
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(.callout)
+                        .disabled(isLaunching)
+                        .accessibilityIdentifier("agentFork.handoffPreview")
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Continuation Instruction")
+                            .font(.subheadline.weight(.semibold))
+                        TextField(
+                            "Continuation Instruction",
+                            text: $continuationPrompt,
+                            prompt: Text("Optional instruction for \(targetDisplayName)…"),
+                            axis: .vertical
+                        )
+                        .lineLimit(2...5)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(isLaunching)
+                        .accessibilityIdentifier("agentFork.continuationPrompt")
+                        Text("Sent with the handed-off context. Leave blank for the default continuation instruction.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let promptIssue = continuationPromptIssue {
+                            Text(promptIssue)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func previewItemRow(_ item: AgentHandoffPreviewItem) -> some View {
+        let isPinned = pinnedItemIDs.contains(item.id)
+        return Button {
+            if isPinned {
+                pinnedItemIDs.remove(item.id)
+            } else {
+                pinnedItemIDs.insert(item.id)
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                (isPinned ? Symbols.checkmarkCircleFill.image : Symbols.circle.image)
+                    .foregroundStyle(isPinned ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("#\(item.sequence) · \(Self.itemKindLabel(item.kind))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        if isPinned {
+                            Text("Pinned")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        } else if item.defaultSelected {
+                            Text("Included")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(item.summary)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var continuationPromptIssue: String? {
+        let normalized = continuationPrompt
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalized.utf8.count > 16_384 {
+            return "Continuation instruction must be 16,384 UTF-8 bytes or fewer."
+        }
+        if !normalized.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) || $0 == "\n" || $0 == "\t" }) {
+            return "Continuation instruction contains unsupported control characters."
+        }
+        return nil
+    }
+
+    private func handoffSummaryText(_ preview: AgentHandoffPreview) -> String {
+        let bytes = ByteCountFormatter.string(fromByteCount: Int64(preview.estimatedBytes), countStyle: .file)
+        let budget = ByteCountFormatter.string(fromByteCount: Int64(preview.targetMaximumInputBytes), countStyle: .file)
+        return "Context: \(preview.includedItemCount)/\(preview.totalItemCount) items · \(bytes) / \(budget)"
     }
 
     @ViewBuilder
@@ -353,25 +696,40 @@ public struct AgentForkPanel: View {
     @ViewBuilder
     private var providerFields: some View {
         if let preparation, preparation.source == source {
-            let settings = preparation.sourceSettings
-            let providers = preparation.providers ?? []
-            if !providers.isEmpty {
-                Picker("Target Provider", selection: $targetProviderID) {
-                    ForEach(providers) { provider in
-                        Text(provider.name).tag(Optional(provider.id))
+            if isCrossAgentHandoff {
+                let providers = selectedTargetOption?.providers ?? []
+                if !providers.isEmpty {
+                    Picker("Target Provider", selection: $targetProviderID) {
+                        ForEach(providers) { provider in
+                            Text(provider.name).tag(Optional(provider.id))
+                        }
+                        Text("Current CLI configuration").tag(String?.none)
                     }
-                    if let providerID = settings?.providerID, !providers.contains(where: { $0.id == providerID }) {
-                        Text(providerID).tag(Optional(providerID))
-                    }
-                    Text(settings != nil && settings?.providerID == nil ? "Source CLI configuration" : "Current CLI configuration").tag(String?.none)
+                    .pickerStyle(.menu)
+                    .disabled(isLaunching)
+                    .accessibilityIdentifier("agentFork.provider")
                 }
-                .pickerStyle(.menu)
-                .disabled(isLaunching)
-                .accessibilityIdentifier("agentFork.provider")
-            }
-            if let settings, settings.providerID == targetProviderID {
-                LabeledContent("Model", value: settings.modelSelection?.model ?? "Source settings")
-                LabeledContent("Reasoning Effort", value: settings.modelSelection?.effort ?? "Source settings")
+            } else {
+                let settings = preparation.sourceSettings
+                let providers = preparation.providers ?? []
+                if !providers.isEmpty {
+                    Picker("Target Provider", selection: $targetProviderID) {
+                        ForEach(providers) { provider in
+                            Text(provider.name).tag(Optional(provider.id))
+                        }
+                        if let providerID = settings?.providerID, !providers.contains(where: { $0.id == providerID }) {
+                            Text(providerID).tag(Optional(providerID))
+                        }
+                        Text(settings != nil && settings?.providerID == nil ? "Source CLI configuration" : "Current CLI configuration").tag(String?.none)
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(isLaunching)
+                    .accessibilityIdentifier("agentFork.provider")
+                }
+                if let settings, settings.providerID == targetProviderID {
+                    LabeledContent("Model", value: settings.modelSelection?.model ?? "Source settings")
+                    LabeledContent("Reasoning Effort", value: settings.modelSelection?.effort ?? "Source settings")
+                }
             }
         }
     }
@@ -380,7 +738,7 @@ public struct AgentForkPanel: View {
         HStack {
             Spacer()
             Button("Cancel", role: .cancel) { dismiss() }.disabled(isLaunching)
-            Button(request == nil ? "Fork" : "Retry Same Request") { Task { await start() } }
+            Button(submitTitle) { Task { await start() } }
                 .buttonStyle(.borderedProminent).disabled(!canLaunch).keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("agentFork.create")
         }
@@ -397,16 +755,25 @@ public struct AgentForkPanel: View {
             )
             .disabled(isLaunching)
         } else if let reason = preparation?.worktreeUnavailableReason {
-            Text("New worktree is unavailable: \(reason)\nYou can still fork in an existing directory.").font(.callout).foregroundStyle(.secondary)
+            Text("New worktree is unavailable: \(reason)\nYou can still continue in an existing directory.").font(.callout).foregroundStyle(.secondary)
         }
     }
 
     private func makeRequest() throws -> ForkAgentSession {
         guard let source else { throw AgentForkError("Choose a source Agent.") }
+        let orderedPinned = (preparation?.handoffPreview?.recentItems ?? [])
+            .map(\.id)
+            .filter { pinnedItemIDs.contains($0) }
         return try configuration.forkRequest(
-            source: source, preparation: preparation, destination: destination, name: forkName,
+            source: source,
+            preparation: preparation,
+            destination: destination,
+            name: forkName,
             allowUncommittedChanges: acceptsCleanWorktree,
-            targetProviderID: targetProviderID
+            targetProviderID: targetProviderID,
+            targetPluginID: isCrossAgentHandoff ? targetPluginID : nil,
+            continuationPrompt: isCrossAgentHandoff ? continuationPrompt : nil,
+            pinnedItemIDs: isCrossAgentHandoff ? orderedPinned : []
         )
     }
 
@@ -422,6 +789,31 @@ public struct AgentForkPanel: View {
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private static func displayName(for pluginID: String) -> String {
+        switch pluginID {
+        case "codex": "Codex"
+        case "traex": "Traex"
+        case "claude-code": "Claude Code"
+        case "antigravity": "Antigravity"
+        case "pi": "Pi"
+        case "opencode": "OpenCode"
+        default: pluginID
+        }
+    }
+
+    private static func itemKindLabel(_ kind: AgentHandoffPreviewItem.Kind) -> String {
+        switch kind {
+        case .userMessage: "User"
+        case .assistantMessage: "Assistant"
+        case .commandExecution: "Command"
+        case .fileChange: "Files"
+        case .proposedPlan: "Plan"
+        case .summary: "Summary"
+        case .error: "Error"
+        case .interrupted: "Interrupted"
         }
     }
 }

@@ -231,6 +231,30 @@ enum AgentWorkflowComposerInspection {
             }
             return (.ready, nil)
         }
+        if !composer.coloredPlaceholders.isEmpty, !body.isEmpty {
+            let matchesPlaceholder = composer.coloredPlaceholders.contains { candidate in
+                if body == candidate {
+                    return true
+                }
+                guard body.hasSuffix("..."), capture.cursorX + body.count >= capture.width - 2 else { return false }
+                let prefix = body.dropLast(3)
+                return prefix.count >= 8 && candidate.hasPrefix(prefix)
+            }
+            guard matchesPlaceholder, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
+            var placeholderColor: Attribute.Color?
+            for column in capture.cursorX..<capture.width {
+                let character = terminal.getCharacter(for: cells[column])
+                guard character != "\0", character != " " else { continue }
+                let foreground = cells[column].attribute.fg
+                guard foreground != .defaultColor else { return (.draft, nil) }
+                if let placeholderColor {
+                    guard foreground == placeholderColor else { return (.draft, nil) }
+                } else {
+                    placeholderColor = foreground
+                }
+            }
+            return (placeholderColor != nil ? .ready : .draft, nil)
+        }
         return (body.isEmpty ? .ready : .draft, nil)
     }
 }

@@ -132,7 +132,15 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
-        .init(prompt: "> ", enclosedByRules: true)
+        .init(
+            prompt: "> ",
+            enclosedByRules: true,
+            coloredPlaceholders: [
+                "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                "Plan mode: research & plan only (shift+tab to cycle)",
+                "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            ]
+        )
     }
 
     public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {

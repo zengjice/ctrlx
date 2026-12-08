@@ -13,6 +13,8 @@ final class AgentForkService {
     private let sourceSettings: @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings?
     private let sourceInvocation: @MainActor (AgentForkSource) async throws -> AgentResumeInvocation
     private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
+    private let prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)?
+    private let executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)?
     private var operations: [UUID: (request: ForkAgentSession, source: AgentForkSource, task: Task<String, Error>)] = [:]
     private var completed: [UUID] = []
 
@@ -23,7 +25,9 @@ final class AgentForkService {
         inherit: @escaping @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch = { _, _ in throw AgentForkError("Source configuration is unavailable.") },
         sourceSettings: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings? = { _ in nil },
         sourceInvocation: @escaping @MainActor (AgentForkSource) async throws -> AgentResumeInvocation = { _ in throw AgentForkError("The source Agent process configuration is unavailable.") },
-        launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
+        launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String,
+        prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)? = nil,
+        executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)? = nil
     ) {
         self.source = source
         self.core = core
@@ -32,23 +36,34 @@ final class AgentForkService {
         self.sourceSettings = sourceSettings
         self.sourceInvocation = sourceInvocation
         self.launch = launch
+        self.prepareHandoff = prepareHandoff
+        self.executeHandoff = executeHandoff
     }
 
     func prepare(_ expected: AgentForkSource, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws -> AgentForkPreparation {
         await refresh()
         let captured = try validatedSource(expected, identity: expectedWorkspacePane)
-        let agent = try validate(captured)
-        let settings = try await sourceSettings(captured)
-        if settings == nil {
-            _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
-        }
-        let providers: [AgentProviderOption]
-        if let selecting = agent as? any AgentProviderSelecting {
-            providers = await selecting.providerOptions()
+        let settings: AgentForkPreparation.SourceSettings?
+        let providers: [AgentProviderOption]?
+        if captured.supportsFork {
+            let agent = try validate(captured)
+            settings = try await sourceSettings(captured)
+            if settings == nil {
+                _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
+            }
+            if let selecting = agent as? any AgentProviderSelecting {
+                providers = await selecting.providerOptions()
+            } else {
+                providers = []
+            }
+            _ = try validate(captured)
         } else {
-            providers = []
+            guard captured.supportsHandoff, prepareHandoff != nil else {
+                throw AgentForkError("This Agent is unavailable or does not support native Fork.")
+            }
+            settings = nil
+            providers = nil
         }
-        _ = try validate(captured)
         @Dependency(AgentForkWorktreeClient.self) var worktrees
         let plan: AgentForkWorktree?
         let unavailableReason: String?
@@ -61,18 +76,38 @@ final class AgentForkService {
             plan = nil
             unavailableReason = error.localizedDescription
         }
-        _ = try validate(captured)
+        if captured.supportsFork {
+            _ = try validate(captured)
+        } else {
+            _ = try validatedSource(captured)
+        }
+        let handoff = await prepareHandoff?(captured, expectedWorkspacePane)
+        if !captured.supportsFork, handoff == nil {
+            throw AgentForkError("Cross-Agent handoff is still starting on this Host. Try again shortly.")
+        }
         return AgentForkPreparation(
             source: expected,
             worktree: plan,
             worktreeUnavailableReason: unavailableReason,
             providers: providers,
-            sourceSettings: settings
+            sourceSettings: settings,
+            handoffTargets: handoff?.targets,
+            handoffPreview: handoff?.preview,
+            handoffUnavailableReason: handoff?.unavailableReason
         )
     }
 
     func fork(_ request: ForkAgentSession, expectedWorkspacePane: WorkspacePaneIdentity? = nil, creationID: UUID? = nil) async throws -> String {
         try request.validateName()
+        if request.isCrossAgentHandoff {
+            guard creationID == nil else {
+                throw AgentForkError("Cross-Agent handoff is not supported for Orbiter creation.")
+            }
+            guard let executeHandoff else {
+                throw AgentForkError("Cross-Agent handoff is unavailable on this Host.")
+            }
+            return try await executeHandoff(request, expectedWorkspacePane)
+        }
         await refresh()
         let captured = try validatedSource(request.source, identity: expectedWorkspacePane)
         if let operation = operations[request.requestID] {

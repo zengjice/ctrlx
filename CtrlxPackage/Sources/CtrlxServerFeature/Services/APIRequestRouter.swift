@@ -38,6 +38,7 @@
         "workflow.exitLoop",
         "workflow.completeStep",
         "workflow.attachments",
+        "handoff.read",
 
         "system.set_env",
         "session.list",

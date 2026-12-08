@@ -12,11 +12,33 @@ struct AgentWorkflowComposerTests {
     private let codex = AgentWorkflowComposer(prompt: "› ", dimPlaceholder: "Ask Codex to do anything", pendingInputHints: ["Queued follow-up inputs"])
     private let claude = ClaudeCodePluginCore().workflowComposer
 
-    @Test("Antigravity's two-column empty prompt is ready without treating a draft as a placeholder")
+    @Test("Antigravity's two-column empty prompt and colored mode placeholders are ready without treating a draft as a placeholder")
     func antigravityInput() {
         let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
         let rule = String(repeating: "─", count: 80)
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> ", rule], cursor: 1, x: 2), composer: composer) == .ready)
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([rule, "\u{1b}[94m>\u{1b}[39m \u{1b}[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\u{1b}[39m", rule], cursor: 1, x: 2),
+            composer: composer
+        ) == .ready)
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([rule, "\u{1b}[38;5;111m>\u{1b}[39m \u{1b}[38;5;109mPlan mode: research & plan only (shift+tab to cycle)\u{1b}[39m", rule], cursor: 1, x: 2),
+            composer: composer
+        ) == .ready)
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([rule, "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAccept-edits mode: file edits auto-approved (shift+tab to cycle)\u{1b}[39m", rule], cursor: 1, x: 2),
+            composer: composer
+        ) == .ready)
+        let narrowRule = String(repeating: "─", count: 55)
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([narrowRule, "\u{1b}[38;5;111m>\u{1b}[39m \u{1b}[38;5;109mAuto mode: edits & safe commands auto-approved (s...\u{1b}[39m", narrowRule], cursor: 1, x: 2, width: 55),
+            composer: composer
+        ) == .ready)
+        // Uncolored text with the exact same placeholder string is still treated as a typed draft.
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([rule, "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", rule], cursor: 1, x: 2),
+            composer: composer
+        ) == .draft)
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> unsent draft", rule], cursor: 1, x: 2), composer: composer) == .draft)
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> first line", "second line", rule], cursor: 1, x: 2), composer: composer) == .draft)
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> ", rule], cursor: 1, x: 2, visible: false), composer: composer) == .unavailable)

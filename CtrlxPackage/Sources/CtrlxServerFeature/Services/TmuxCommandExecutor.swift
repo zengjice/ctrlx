@@ -163,6 +163,7 @@ public actor TmuxCommandExecutor {
                  .createTmuxWindow,
                  .prepareAgentFork,
                  .forkAgentSession,
+                 .retryAgentHandoffDelivery,
                  .restartAgentSession,
                  .recoverWorkspacePane,
                  .setSharedTerminalLayout,

@@ -13,6 +13,7 @@ final public class MirrorWindowManager {
     /// Contains tmux metadata, agent session, terminal title, and yolo mode.
     public private(set) var paneStates: [String: PaneState] = [:]
     private var workflowPresentation: [WorkspacePaneIdentity: AgentWorkflowPaneStatus] = [:]
+    private var handoffPresentation: [WorkspacePaneIdentity: AgentHandoffPaneStatus] = [:]
 
     func applyWorkflowPresentation(_ statuses: [WorkspacePaneIdentity: AgentWorkflowPaneStatus]) -> Bool {
         guard workflowPresentation != statuses else { return false }
@@ -25,10 +26,22 @@ final public class MirrorWindowManager {
         return workflowPresentation.first { $0.key.isSamePane(as: identity) }?.value
     }
 
+    func applyHandoffPresentation(_ statuses: [WorkspacePaneIdentity: AgentHandoffPaneStatus]) -> Bool {
+        guard handoffPresentation != statuses else { return false }
+        handoffPresentation = statuses
+        return true
+    }
+
+    func handoffStatus(for pane: PaneState) -> AgentHandoffPaneStatus? {
+        guard let identity = pane.workspaceIdentity else { return nil }
+        return handoffPresentation.first { $0.key.isSamePane(as: identity) }?.value
+    }
+
     var presentedPaneStates: [String: PaneState] {
         paneStates.mapValues { pane in
             var pane = pane
             pane.workflow = workflowStatus(for: pane)
+            pane.handoff = handoffStatus(for: pane)
             return pane
         }
     }

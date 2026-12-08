@@ -41,7 +41,21 @@ public struct RemoteWorkspaceRecoveryView<Content: View>: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            content
+            VStack(spacing: 0) {
+                if let handoff = pane.handoff {
+                    AgentHandoffDeliveryBanner(
+                        status: handoff,
+                        paneID: pane.paneId,
+                        isConnected: client.isHostConnected && client.hostSupportsAgentHandoff,
+                        onRetry: { request in
+                            let binding = client.workspaceInputState.binding(paneID: pane.paneId)
+                            _ = try await client.sendCommand(request, paneId: request.paneID, timeout: 30, inputBinding: binding).get()
+                            await client.requestSessionState()
+                        }
+                    )
+                }
+                content
+            }
         }
     }
 

@@ -280,7 +280,7 @@
                     // through _peerPID, TMUX_PANE or a claimed instance UUID.
                     @Dependency(PluginIngressPeerClient.self) var peers
                     let requiresPeer = OrbieQueryService.methods.contains(request.method)
-                        || ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments"].contains(request.method)
+                        || ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "handoff.read"].contains(request.method)
                     let peer = requiresPeer ? peers.capture(fd) : nil
                     if let handler {
                         response = await handler(request, peer)

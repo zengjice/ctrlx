@@ -1568,6 +1568,7 @@
                 canCreateIndependentResources: relayClient.hostSupportsIndependentResources,
                 isCreatingWindow: isCreatingWindow,
                 forkUnavailableReason: agentForkUnavailableReason(),
+                hostSupportsAgentHandoff: roomStore.hostsSupportingAgentHandoff.contains(hostId),
                 onNewNote: sharedTabSessionID == nil ? nil : { showRoomNotes(newNote: true) },
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
@@ -2008,13 +2009,17 @@
             }
         }
 
-        private func agentForkUnavailableReason(requiresDirectory: Bool = false) -> String? {
+        private func agentForkUnavailableReason(requiresDirectory: Bool = false, requiresHandoff: Bool = false) -> String? {
             roomStore.agentForkUnavailableReason(
-                hostID: hostId, isConnected: relayClient.isHostConnected, requiresDirectory: requiresDirectory
+                hostID: hostId,
+                isConnected: relayClient.isHostConnected,
+                requiresDirectory: requiresDirectory,
+                requiresHandoff: requiresHandoff
             )
         }
 
         private func forkConfiguration(window: TmuxWindow) -> AgentForkConfiguration {
+            let supportsHandoff = roomStore.hostsSupportingAgentHandoff.contains(hostId)
             let inputState = relayClient.workspaceInputState
             let directorySource: RoomDirectorySource? = roomStore.hostsSupportingAgentForkDirectory.contains(hostId) ? .remote(
                 hostID: hostId, connection: connectionManager.connection(for: hostId),
@@ -2022,8 +2027,13 @@
                 supportsCreation: roomStore.hostsSupportingDirectoryCreation.contains(hostId)
             ) : nil
             return AgentForkConfiguration(
-                sources: AgentForkConfiguration.orderedSources(panes: window.panes, focusedPaneID: activePaneId),
+                sources: AgentForkConfiguration.orderedSources(
+                    panes: window.panes,
+                    focusedPaneID: activePaneId,
+                    hostSupportsHandoff: supportsHandoff
+                ),
                 directorySource: directorySource,
+                hostSupportsHandoff: supportsHandoff,
                 prepare: { source in
                     if let reason = agentForkUnavailableReason() {
                         throw AgentForkError(reason)
@@ -2042,7 +2052,11 @@
 
         private func createAgentFork(_ request: ForkAgentSession, inputState: ViewerWorkspaceInputState) async throws {
             guard !isCreatingWindow else { throw AgentForkError("A window is already being created. Please wait.") }
-            if let reason = agentForkUnavailableReason(requiresDirectory: request.workingDirectory != nil) {
+            if
+                let reason = agentForkUnavailableReason(
+                    requiresDirectory: request.workingDirectory != nil,
+                    requiresHandoff: request.isCrossAgentHandoff
+                ) {
                 throw AgentForkError(reason)
             }
             guard request.source.sessionName == sessionName else { throw AgentForkError("Reopen Fork in the source room.") }

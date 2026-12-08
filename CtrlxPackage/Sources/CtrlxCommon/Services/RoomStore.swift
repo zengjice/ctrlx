@@ -71,6 +71,7 @@ final public class RoomStore {
     public private(set) var hostsSupportingSessionWorktrees: Set<String> = []
     public private(set) var hostsSupportingAgentWindowLaunch: Set<String> = []
     public private(set) var hostsSupportingAgentFork: Set<String> = []
+    public private(set) var hostsSupportingAgentHandoff: Set<String> = []
     public private(set) var hostsSupportingAgentRestart: Set<String> = []
     public private(set) var hostsSupportingAgentLogout: Set<String> = []
     public private(set) var hostsSupportingAgentForkDirectory: Set<String> = []
@@ -385,6 +386,11 @@ final public class RoomStore {
         } else {
             hostsSupportingAgentFork.remove(hostId)
         }
+        if state.supportsAgentHandoff == true {
+            hostsSupportingAgentHandoff.insert(hostId)
+        } else {
+            hostsSupportingAgentHandoff.remove(hostId)
+        }
         if state.supportsAgentRestart == true {
             hostsSupportingAgentRestart.insert(hostId)
         } else {
@@ -500,6 +506,7 @@ final public class RoomStore {
         hostsSupportingSessionWorktrees.remove(hostId)
         hostsSupportingAgentWindowLaunch.remove(hostId)
         hostsSupportingAgentFork.remove(hostId)
+        hostsSupportingAgentHandoff.remove(hostId)
         hostsSupportingAgentRestart.remove(hostId)
         hostsSupportingAgentLogout.remove(hostId)
         hostsSupportingAgentForkDirectory.remove(hostId)
@@ -654,11 +661,19 @@ final public class RoomStore {
         return nil
     }
 
-    public func agentForkUnavailableReason(hostID: String, isConnected: Bool, requiresDirectory: Bool = false) -> String? {
+    public func agentForkUnavailableReason(
+        hostID: String,
+        isConnected: Bool,
+        requiresDirectory: Bool = false,
+        requiresHandoff: Bool = false
+    ) -> String? {
         guard isConnected else { return "Host is offline. Reconnect before forking an Agent." }
         guard hostsSupportingAgentFork.contains(hostID) else { return "Update this Host to fork Agent conversations." }
         if requiresDirectory, !hostsSupportingAgentForkDirectory.contains(hostID) {
             return "Update this Host to fork into another directory."
+        }
+        if requiresHandoff, !hostsSupportingAgentHandoff.contains(hostID) {
+            return "Update this Host to hand off conversations across Agents."
         }
         return nil
     }

@@ -162,30 +162,63 @@ struct WindowPaneLayoutView: View {
         }
 
         private var terminal: some View {
-            TerminalContainerView(
-                paneState: paneState,
-                autoFocus: isSingle || isActiveInTmux,
-                showsFocusIndicator: !isSingle,
-                onStateChange: { _, _, _ in },
-                onTitleChange: { title in
-                    windowManager.updateTerminalTitle(paneId: paneState.paneId, title: title)
-                },
-                onOpenURL: onOpenURL,
-                onFocus: {
-                    // Mirror focus back to tmux so external clients attached
-                    // to this window land on the same active pane. Idempotent
-                    // when the pane is already active (e.g., on initial focus).
-                    let target = paneInfo.paneId
-                    let identity = paneState.workspaceIdentity
-                    Task {
-                        do {
-                            try await tmuxService.selectPane(target, expectedWorkspacePane: identity)
-                        } catch {
-                            print("Failed to select tmux pane \(target): \(error)")
+            VStack(spacing: 0) {
+                if let handoff = windowManager.handoffStatus(for: paneState) {
+                    AgentHandoffDeliveryBanner(
+                        status: handoff,
+                        paneID: paneState.paneId,
+                        isConnected: true,
+                        onRetry: { request in
+                            _ = try await coordinator.retryAgentHandoffDelivery(
+                                request,
+                                expectedWorkspacePane: paneState.workspaceIdentity
+                            )
+                        },
+                        onCopy: { handoffID in
+                            await coordinator.handoffRenderedPrompt(handoffID: handoffID)
+                        }
+                    )
+                }
+                TerminalContainerView(
+                    paneState: paneState,
+                    autoFocus: isSingle || isActiveInTmux,
+                    showsFocusIndicator: !isSingle,
+                    onStateChange: { _, _, _ in },
+                    onTitleChange: { title in
+                        windowManager.updateTerminalTitle(paneId: paneState.paneId, title: title)
+                    },
+                    onOpenURL: onOpenURL,
+                    onFocus: {
+                        // Mirror focus back to tmux so external clients attached
+                        // to this window land on the same active pane. Idempotent
+                        // when the pane is already active (e.g., on initial focus).
+                        let target = paneInfo.paneId
+                        let identity = paneState.workspaceIdentity
+                        Task {
+                            do {
+                                try await tmuxService.selectPane(target, expectedWorkspacePane: identity)
+                            } catch {
+                                print("Failed to select tmux pane \(target): \(error)")
+                            }
                         }
                     }
+                )
+                .overlay(alignment: .topTrailing) {
+                    PaneSplitButtons { direction in
+                        do {
+                            _ = try await tmuxService.splitPane(
+                                paneInfo.paneId,
+                                horizontal: direction == .horizontal,
+                                expectedWorkspacePane: paneState.workspaceIdentity
+                            )
+                        } catch {
+                            print("Failed to split pane: \(error)")
+                        }
+                    }
+                    .opacity(isHovering ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.15), value: isHovering)
                 }
-            )
+            }
             .id("\(paneInfo.tmuxServerID ?? ""):\(paneState.workspaceIdentity?.paneID.uuidString ?? paneState.paneId)")
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId))
             .overlay {
@@ -199,21 +232,6 @@ struct WindowPaneLayoutView: View {
             }
             .overlay(alignment: .bottomLeading) {
                 WorkspaceRecoveryDraftView(paneID: paneState.paneId)
-            }
-            .overlay(alignment: .topTrailing) {
-                PaneSplitButtons { direction in
-                    do {
-                        _ = try await tmuxService.splitPane(
-                            paneInfo.paneId,
-                            horizontal: direction == .horizontal,
-                            expectedWorkspacePane: paneState.workspaceIdentity
-                        )
-                    } catch {
-                        print("Failed to split pane: \(error)")
-                    }
-                }
-                .opacity(isHovering ? 1 : 0)
-                .animation(.easeInOut(duration: 0.15), value: isHovering)
             }
             .onHover { isHovering = $0 }
         }
