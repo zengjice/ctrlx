@@ -399,11 +399,17 @@ final public class TmuxService {
         return false
     }
 
-    func restartAgent(_ proof: AgentSessionIdentity, command: AgentRestartLaunch, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
+    func restartAgent(_ proof: AgentSessionIdentity, command: AgentRestartLaunch, inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
         let launch = try await prepareAgentRestart(command, source: proof.source)
-        try await gate.human(paneID: proof.source.paneID) { @MainActor in
-            try await self.performAgentRestart(proof, process: launch.process, environment: launch.environment, payload: launch.payload, validate: validate)
+        let operation: @Sendable () async throws -> Void = { @MainActor in
+            try await self.performAgentRestart(proof, process: launch.process, environment: launch.environment, payload: launch.payload, inputClaim: inputClaim, validate: validate)
+        }
+        if let inputClaim {
+            guard inputClaim.paneID == proof.source.paneID else { throw AgentRestartError("The recovery input claim belongs to another terminal.") }
+            try await gate.workflow(inputClaim, operation: operation)
+        } else {
+            try await gate.human(paneID: proof.source.paneID, operation: operation)
         }
     }
 
@@ -517,7 +523,7 @@ final public class TmuxService {
         return try AgentRestartTerminal.Snapshot(output: result.stdoutString)
     }
 
-    private func performAgentRestart(_ proof: AgentSessionIdentity, process: [String], environment: [String], payload: String?, validate: @MainActor @Sendable () async throws -> Void) async throws {
+    private func performAgentRestart(_ proof: AgentSessionIdentity, process: [String], environment: [String], payload: String?, inputClaim: AgentWorkflowInputGate.Claim?, validate: @MainActor @Sendable () async throws -> Void) async throws {
         let source = proof.source
         guard let workspace = source.workspaceIdentity else { throw AgentRestartError("The Agent terminal identity is not verified.") }
         let original = try await restartTerminal(source)
@@ -531,7 +537,12 @@ final public class TmuxService {
         do {
             // Recheck after taking the input queue, immediately before signalling.
             try await validate()
-            try processes.terminate(proof.processID, proof.runtimeID)
+            if let inputClaim {
+                guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
+                try gate.perform(inputClaim) { try processes.terminate(proof.processID, proof.runtimeID) }
+            } else {
+                try processes.terminate(proof.processID, proof.runtimeID)
+            }
             // No suspension between SIGTERM and recording its owner. Keep this
             // through timeouts/launch failures until that process's end is handled.
             restartedAgentSessions[source.paneID] = proof

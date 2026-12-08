@@ -2542,6 +2542,29 @@ resending input. A verified native failure ends the message immediately with its
 original reason, without waiting for a successful transcript. Workflow retains
 its existing wait policy.
 
+Orbie and Orbiters automatically try **Exit and Resume** for a verified final
+reply/native failure matching a known login-expiry message. Rules cover Codex and
+Traex's stale-account token-refresh errors, Claude Code's revoked/expired OAuth
+login messages, and Antigravity's `Authentication expired. Please log back in.`
+([official changelog](https://antigravity.google/docs/changelog/)). Matching uses
+complete error messages, not arbitrary quoted text, generic 401s, API-key errors,
+quota failures or network failures. Other ordinary Agents and Workflows are not
+automatically restarted by this feature. Claude's native `StopFailure` reports
+`authentication_failed` separately from its actionable `last_assistant_message`;
+the bridge retains that reply for authentication failures while preserving
+explicit error details and unrelated failure codes.
+
+The Host requires Orbie to remain enabled, the role's latest message, the same
+live process/conversation, no other pending message or Workflow, and an empty,
+idle terminal. New human input revokes the automatic restart through the shared
+input queue, including the final synchronous check before SIGTERM. The original
+conversation, provider and configuration are resumed through the existing restart
+service; no logout or message replay is performed. An intent is saved under
+`orbie/automatic-resume.json` before exit, limiting recovery to one attempt per
+conversation until a later verified normal reply. Host restart cannot repeat an
+interrupted attempt. The message shows the recovery outcome; credentials that
+remain expired still require signing in through the Agent's own terminal.
+
 For an ordinary message with an authenticated submission receipt, the verifier
 also accepts the provider's durable native completion if the Stop callback was
 lost, including across a CtrlX restart. It checks the exact conversation and turn,

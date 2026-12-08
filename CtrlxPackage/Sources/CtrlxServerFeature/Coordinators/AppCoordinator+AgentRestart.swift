@@ -3,21 +3,23 @@ import CtrlxPluginProtocol
 import Dependencies
 
 extension AppCoordinator {
-    func makeAgentRestartService() -> AgentRestartService {
+    func makeAgentRestartService(inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: @escaping @MainActor @Sendable () async throws -> Void = { }) -> AgentRestartService {
         AgentRestartService(
             capture: { [weak self] request, workspace in
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
+                try await validate()
                 return try await captureAgentRestartIdentity(request, workspace: workspace)
             },
             core: { [weak self] in self?.pluginRegistry?.core($0) as? any AgentSessionResuming },
             resume: { [weak self] proof, command in
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
-                try await tmuxService.restartAgent(proof, command: command) { [weak self] in
+                try await tmuxService.restartAgent(proof, command: command, inputClaim: inputClaim) { [weak self] in
                     guard let self else { throw AgentRestartError("Host is shutting down.") }
                     let current = try await captureAgentRestartIdentity(.init(source: proof.source, runtimeID: proof.runtimeID), workspace: proof.source.workspaceIdentity)
                     guard current.processID == proof.processID, current.runtimeID == proof.runtimeID else {
                         throw AgentRestartError("The Agent process changed before exit.")
                     }
+                    try await validate()
                 }
                 windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
                 await refreshAgentCommandIdentity()

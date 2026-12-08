@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
@@ -13,7 +14,7 @@ struct TmuxAgentRestartTests {
         let description: String
     }
 
-    @Test("Restart and SessionEnd preserve the pane; ordinary and successor exits still close it", arguments: ["direct", "shell", "environment", "preflight-ready", "preflight-failed", "changed", "busy", "busy-late", "busy-cached", "busy-cached-late", "cli-error", "normal-exit", "terminate-error", "successor-exit", "successor-cached-exit"])
+    @Test("Restart and SessionEnd preserve the pane; ordinary and successor exits still close it", arguments: ["direct", "shell", "environment", "preflight-ready", "preflight-failed", "changed", "busy", "busy-late", "busy-cached", "busy-cached-late", "cli-error", "normal-exit", "terminate-error", "successor-exit", "successor-cached-exit", "automatic", "automatic-input", "automatic-input-late"])
     func terminalLifecycle(mode: String) async throws {
         let directory = URL(fileURLWithPath: "/tmp/ctrlx-restart-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -160,10 +161,22 @@ struct TmuxAgentRestartTests {
                 } else {
                     launch = .init(resume: resume)
                 }
+                let gate = try #require(tmux.workflowInputGate)
+                let claim = mode.hasPrefix("automatic") ? gate.claim(paneID: info.paneId) : nil
+                let editing = LockIsolated<Task<Void, Error>?>(nil)
+                if mode == "automatic-input" {
+                    try await gate.human(paneID: info.paneId) { }
+                }
                 let restart = {
-                    try await tmux.restartAgent(.init(source: source, processID: pid, runtimeID: runtime), command: launch) {
+                    try await tmux.restartAgent(.init(source: source, processID: pid, runtimeID: runtime), command: launch, inputClaim: claim) {
                         if mode == "changed" {
                             throw AgentRestartError("The Agent changed")
+                        }
+                        if mode == "automatic-input-late", let claim {
+                            editing.setValue(Task { try await gate.human(paneID: info.paneId) { } })
+                            while (try? gate.validate(claim)) != nil {
+                                await Task.yield()
+                            }
                         }
                         if cached {
                             // Production validation primes this same one-second
@@ -173,11 +186,17 @@ struct TmuxAgentRestartTests {
                         }
                     }
                 }
-                let restartRejected = mode == "changed" || mode == "preflight-failed"
+                let automaticRejection = mode == "automatic-input" || mode == "automatic-input-late"
+                let restartRejected = mode == "changed" || mode == "preflight-failed" || automaticRejection
                 if restartRejected || mode == "terminate-error" {
-                    let error = await #expect(throws: AgentRestartError.self) { try await restart() }
-                    if mode == "preflight-failed" {
-                        #expect(error?.message == "Fixture: workspace routing unavailable")
+                    if automaticRejection {
+                        await #expect(throws: AgentWorkflowError.self) { try await restart() }
+                        try await editing.value?.value
+                    } else {
+                        let error = await #expect(throws: AgentRestartError.self) { try await restart() }
+                        if mode == "preflight-failed" {
+                            #expect(error?.message == "Fixture: workspace routing unavailable")
+                        }
                     }
                     #expect(!FileManager.default.fileExists(atPath: marker.path))
                     #expect(AgentSessionIdentityClient.processRuntimeID(pid) == runtime)

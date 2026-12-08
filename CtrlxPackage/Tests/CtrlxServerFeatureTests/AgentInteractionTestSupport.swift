@@ -57,6 +57,7 @@ final class AgentInteractionTestSupport {
     var replyProvider: @Sendable (String) async -> (any AgentWorkflowProviding)? = { _ in ReplyTestProvider() }
     var inspectReply: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance = { $0 }
     var synchronizeEvents: @Sendable () async throws -> Void = { }
+    var onCompleted: @Sendable (AgentMessage) async -> Void = { _ in }
     var catalog: AgentRuntimeCatalog!
     var interaction: AgentMessageService!
     var gate = AgentWorkflowInputGate()
@@ -110,6 +111,7 @@ final class AgentInteractionTestSupport {
                 try await synchronizeEvents()
             },
             verificationTimeout: verificationTimeout,
+            onCompleted: { [weak self] message in await self?.onCompleted(message) },
             onFailure: onFailure
         )
         try await interaction.start()
@@ -162,14 +164,14 @@ final class AgentInteractionTestSupport {
         return service
     }
 
-    func complete(_ message: AgentMessage, answer: String = "verified answer") async throws {
+    func complete(_ message: AgentMessage, answer: String = "verified answer", failure: Bool = false) async throws {
         let turn = UUID().uuidString
         let file = root.appendingPathComponent(turn).appendingPathExtension("jsonl")
         try (JSONEncoder().encode(["turn": turn, "final": answer]) + Data([10])).write(to: file)
         let peer = try #require(PluginIngressPeer.capture(peerPID: message.instance.processID, userID: 501) { pid in
             .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
         })
-        for (kind, text) in [(PluginWorkflowEvent.Kind.submitted, message.prompt), (.stopCandidate, answer)] {
+        for (kind, text) in [(PluginWorkflowEvent.Kind.submitted, message.prompt), (failure ? .failed : .stopCandidate, answer)] {
             try await interaction.receive(.init(
                 pluginID: message.instance.pluginID,
                 sessionID: message.instance.conversationID,
@@ -178,7 +180,7 @@ final class AgentInteractionTestSupport {
             ), peer: peer)
         }
         for _ in 0..<200 {
-            if try await interaction.store.message(message.id)?.status == .succeeded {
+            if try await interaction.store.message(message.id)?.status == (failure ? .failed : .succeeded) {
                 return
             }
             try await Task.sleep(for: .milliseconds(10))
