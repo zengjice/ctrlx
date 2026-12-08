@@ -114,6 +114,33 @@ struct TerminalArtifactPreviewTests {
         #expect(paths.count == 3)
     }
 
+    @Test(arguments: [ViewerRelayClientError.notConnected, .timeout, .commandFailed("File missing")])
+    func documentImageKeepsTransportFailuresRetryable(failure: ViewerRelayClientError) async throws {
+        let context = RepositoryFileContext(pluginID: "codex", sessionID: "doc", projectDirectory: "/Host/repo")
+        let info = FileBrowserEntry(path: "/Host/repo/image.png", name: "image.png", kind: .image, size: 8, revision: "1")
+        var reads = 0
+        let source = FileBrowserSource(id: "Host A", paneID: "%1") { operation in
+            switch operation {
+            case .repositoryInfo,
+                 .info: return .info(info)
+            case .read:
+                reads += 1
+                throw failure
+            default: throw FileBrowserError.message("Unexpected operation")
+            }
+        }
+        let epoch = UUID()
+        let preview = TerminalArtifactPreview(link: .init(path: "README.md", paneID: "%1", hostID: "Host A"), context: context, path: "/Host/repo/README.md", connectionGeneration: { epoch }) { source }
+        switch failure {
+        case .notConnected,
+             .timeout:
+            await #expect(throws: TerminalArtifactPreview.ConnectionUnavailable.self) { try await preview.loadDocumentImage("image.png") }
+        case .commandFailed:
+            await #expect(throws: ViewerRelayClientError.self) { try await preview.loadDocumentImage("image.png") }
+        }
+        #expect(reads == 1 && preview.connectionID == epoch)
+    }
+
     @Test(arguments: ["details.md", "../images/图%20片.png", "notes.txt"])
     func markdownPreviewFollowsTheClickedTargetAndRetainsItsSource(reference: String) async throws {
         let context = RepositoryFileContext(pluginID: "codex", sessionID: "conversation", projectDirectory: "/Host/worktree")
@@ -127,6 +154,8 @@ struct TerminalArtifactPreviewTests {
         let preview = TerminalArtifactPreview(link: .init(path: "docs/guide.md", paneID: "%1", hostID: "Host-A"), context: context, source: source, path: "/Host/worktree/docs/guide.md")
         let link = try preview.documentLink(reference)
         let result = try await preview.destination(for: link)
+        let next = try preview.replacingFile(with: link, resolvedPath: "/Host/worktree/" + link.path)
+        #expect(next.id != preview.id && next.link == link && next.context == preview.context)
         #expect(result.file == "/Host/worktree/" + link.path && result.file != preview.path)
         #expect(paths == [link.path])
         #expect(link.hostID == "Host-A" && link.paneID == "%1" && link.prefersPreview && !link.opensNewTab)
@@ -138,6 +167,12 @@ struct TerminalArtifactPreviewTests {
         }
         await #expect(throws: FileBrowserError.self) {
             try await preview.destination(for: .init(path: link.path, paneID: "%1", hostID: "Host-B"))
+        }
+        #expect(throws: FileBrowserError.self) {
+            try preview.replacingFile(with: .init(path: link.path, paneID: "%2", hostID: "Host-A"), resolvedPath: next.path)
+        }
+        #expect(throws: FileBrowserError.self) {
+            try preview.replacingFile(with: .init(path: link.path, paneID: "%1", hostID: "Host-B"), resolvedPath: next.path)
         }
     }
 

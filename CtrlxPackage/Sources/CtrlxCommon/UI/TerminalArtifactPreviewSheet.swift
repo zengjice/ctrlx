@@ -239,6 +239,11 @@
                 }
             }
             .task(id: pendingDocumentLink) { await openDocumentLink() }
+            .onChange(of: preview.connectionID) { _, connection in
+                if connection != nil {
+                    renderer.retryImagesAfterReconnect()
+                }
+            }
             .alert("Cannot Open Link", isPresented: Binding(get: { linkError != nil }, set: {
                 if !$0 {
                     linkError = nil
@@ -301,6 +306,7 @@
                     kind: kind,
                     dark: colorScheme == .dark,
                     imageLoader: preview.loadDocumentImage,
+                    imageConnectionID: { preview.connectionID },
                     openLink: { pendingDocumentLink = $0 }
                 )
             } catch is CancellationError { }

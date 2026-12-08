@@ -555,7 +555,17 @@
             let (file, source) = try await fileSource(id, captured: captured)
             let destination = try await TerminalFileDestination.resolve(path: path, context: file.context, source: source)
             guard let resolved = destination.file else { throw AgentWorkflowError("The link points to a folder.") }
-            return .init(link: .init(path: path, paneID: file.instance.paneID, hostID: host.id), context: file.context, source: source, path: resolved)
+            return makePreview(file, path: path, resolvedPath: resolved, source: source)
+        }
+
+        private func makePreview(_ file: OrbieChatFileSource, path: String, resolvedPath: String, source: FileBrowserSource) -> TerminalArtifactPreview {
+            .init(
+                link: .init(path: path, paneID: file.instance.paneID, hostID: host.id), context: file.context, path: resolvedPath,
+                inputBinding: .pane(pairID: host.id, hostID: file.instance.hostID, identity: file.instance.workspacePane),
+                initialConnectionID: source.connectionID
+            ) { [connections, pairID = host.id] in
+                connections.connection(for: pairID)
+            }
         }
 
         private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
@@ -575,7 +585,7 @@
                     let (file, source) = try await fileSource(id, captured: captured)
                     let destination = try await TerminalFileDestination.resolve(path: path, context: file.context, source: source)
                     if let resolved = destination.file, TerminalArtifactPreview.supports(path: resolved) {
-                        artifact = .init(link: .init(path: path, paneID: file.instance.paneID, hostID: host.id), context: file.context, source: source, path: resolved)
+                        artifact = makePreview(file, path: path, resolvedPath: resolved, source: source)
                     } else {
                         let tab = FileBrowserTab(path: destination.directory, sourcePaneID: file.instance.paneID)
                         tab.selectedFile = destination.file
@@ -595,10 +605,9 @@
                     let expectedHost = snapshot?.hostID, catalog.scope.hostID == expectedHost else {
                     throw AgentWorkflowError("Waiting for the source terminal’s current layout. Try again.")
                 }
-                let source = FileBrowserSource.remote(hostID: host.id, paneID: preview.link.paneID, connection: connection)
                 let destination = try await preview.destination(for: request)
                 if request.prefersPreview, let path = destination.file, TerminalArtifactPreview.supports(path: path) {
-                    artifact = .init(link: request, context: preview.context, source: source, path: path)
+                    artifact = try preview.replacingFile(with: request, resolvedPath: path)
                     return
                 }
                 let binding = connection.relayClient.workspaceInputState.binding(paneID: preview.link.paneID)

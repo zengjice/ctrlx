@@ -9,6 +9,18 @@ public struct TerminalArtifactPreview: Identifiable {
     public let context: RepositoryFileContext
     public let path: String
     let currentSource: @MainActor () throws -> FileBrowserSource
+    private let connectionGeneration: @MainActor () -> UUID?
+
+    var connectionID: UUID? {
+        connectionGeneration()
+    }
+
+    struct ConnectionUnavailable: LocalizedError {
+        let message: String
+        var errorDescription: String? {
+            message
+        }
+    }
 
     public init(link: TerminalFileLinkRequest, context: RepositoryFileContext, source: FileBrowserSource, path: String) {
         self.init(link: link, context: context, path: path) { source }
@@ -22,9 +34,15 @@ public struct TerminalArtifactPreview: Identifiable {
         initialConnectionID: UUID?,
         connection: @escaping @MainActor () -> ViewerConnection?
     ) {
-        self.init(link: link, context: context, path: path) {
+        self.init(link: link, context: context, path: path, connectionGeneration: {
+            guard
+                let current = connection(), current.id == link.hostID, current.isHostConnected,
+                current.relayClient.hostSupportsFileBrowsing,
+                current.relayClient.workspaceInputState.binding(paneID: link.paneID) != .unavailable else { return nil }
+            return current.relayClient.fileTransferEpoch
+        }) {
             guard let hostID = link.hostID, let connection = connection(), connection.isHostConnected else {
-                throw FileBrowserError.message("Host is offline. Reconnect and refresh the preview.")
+                throw ConnectionUnavailable(message: "Host is offline. Reconnect and refresh the preview.")
             }
             guard connection.id == hostID else {
                 throw FileBrowserError.message("The preview belongs to a different Host.")
@@ -34,20 +52,26 @@ public struct TerminalArtifactPreview: Identifiable {
             }
             // Recheck the original pane before adopting the current connection.
             // The repository requests then check its original Agent context on the Host.
-            _ = try inputBinding.expectedPane(current: connection.relayClient.workspaceInputState.binding(paneID: link.paneID))
+            let currentBinding = connection.relayClient.workspaceInputState.binding(paneID: link.paneID)
+            guard currentBinding != .unavailable else {
+                throw ConnectionUnavailable(message: "The Host is reconnecting. Waiting for its workspace.")
+            }
+            _ = try inputBinding.expectedPane(current: currentBinding)
             return .remote(hostID: hostID, paneID: link.paneID, connection: connection)
         }
     }
 
-    private init(
+    init(
         link: TerminalFileLinkRequest,
         context: RepositoryFileContext,
         path: String,
+        connectionGeneration: @escaping @MainActor () -> UUID? = { nil },
         currentSource: @escaping @MainActor () throws -> FileBrowserSource
     ) {
         self.link = link
         self.context = context
         self.path = path
+        self.connectionGeneration = connectionGeneration
         self.currentSource = currentSource
     }
 
@@ -64,6 +88,14 @@ public struct TerminalArtifactPreview: Identifiable {
             throw FileBrowserError.message("The link belongs to another Host or terminal.")
         }
         return try await TerminalFileDestination.resolve(path: request.path, context: context, source: currentSource())
+    }
+
+    /// A document link keeps the source and original identity captured at the first click.
+    public func replacingFile(with request: TerminalFileLinkRequest, resolvedPath: String) throws -> Self {
+        guard request.hostID == link.hostID, request.paneID == link.paneID else {
+            throw FileBrowserError.message("The link belongs to another Host or terminal.")
+        }
+        return .init(link: request, context: context, path: resolvedPath, connectionGeneration: connectionGeneration, currentSource: currentSource)
     }
 
     public static func supports(path: String?) -> Bool {
@@ -98,7 +130,7 @@ public struct TerminalArtifactPreview: Identifiable {
         await tab.loadPreview(source: source)
         try Task.checkCancellation()
         guard let data = tab.previewData, let info = tab.preview else {
-            throw FileBrowserError.message(tab.previewError ?? "This file cannot be previewed.")
+            throw tab.previewFailure ?? FileBrowserError.message(tab.previewError ?? "This file cannot be previewed.")
         }
         guard
             case let .info(current) = try await source.request(.repositoryInfo(path: link.path, context: context)),
@@ -169,9 +201,27 @@ public struct TerminalArtifactPreview: Identifiable {
         guard Self.isImage(path: imageLink.path) || Self.isSVG(path: imageLink.path) else {
             throw FileBrowserError.message("This image format is not supported.")
         }
-        let source = try currentSource()
-        let destination = try await TerminalFileDestination.resolve(path: imageLink.path, context: context, source: source)
-        guard let path = destination.file else { throw FileBrowserError.message("The image link points to a folder.") }
-        return try await Self(link: imageLink, context: context, source: source, path: path).load()
+        let connection = connectionID
+        do {
+            let source = try currentSource()
+            let destination = try await TerminalFileDestination.resolve(path: imageLink.path, context: context, source: source)
+            guard let path = destination.file else { throw FileBrowserError.message("The image link points to a folder.") }
+            return try await Self(link: imageLink, context: context, source: source, path: path).load()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if let transport = error as? ViewerRelayClientError {
+                switch transport {
+                case .notConnected,
+                     .timeout:
+                    throw ConnectionUnavailable(message: error.localizedDescription)
+                case .commandFailed: break
+                }
+            }
+            if connection != connectionID {
+                throw ConnectionUnavailable(message: error.localizedDescription)
+            }
+            throw error
+        }
     }
 }

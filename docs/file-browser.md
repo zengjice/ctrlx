@@ -440,6 +440,14 @@ Remote previews share the Viewer's four-request Host I/O budget with Files and
 other queued Host operations. Excess requests wait locally; keyboard input does
 not use these slots. Only an explicit Host queue-full rejection retries, with
 backoff within the original request deadline; ordinary file errors remain errors.
+When the same Host and its workspace catalog are ready after reconnecting,
+Markdown previews retry only images whose reads failed due to a connection loss
+or transport timeout. Successful images and the rendered document stay
+in place, preserving scrolling and selection. Retries share the four-image budget
+with the initial batch and revalidate the original Host, pane and workspace;
+legacy pane bindings still require reopening the link after reconnecting. Missing
+files, invalid images and other ordinary errors require a manual refresh. Closing,
+refreshing or replacing the preview cancels pending retries and discards late results.
 
 Document-relative image and file paths are resolved against the Markdown file's
 workspace location, including `../` only within that workspace. The Host still
