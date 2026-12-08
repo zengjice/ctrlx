@@ -901,8 +901,10 @@
                     await self?.handlePluginAppAction(action, event: event, peer: peer, origin: origin)
                 },
                 isYoloModeEnabled: { [weak self] paneID in
-                    guard let self else { return false }
-                    return await self.windowManager.isYoloModeEnabled(for: paneID)
+                    await MainActor.run {
+                        guard let self, self.currentPluginEventIsValid else { return false }
+                        return self.windowManager.isYoloModeEnabled(for: paneID)
+                    }
                 },
                 onWorkflow: { [weak self] event, peer in
                     await self?.handleAgentWorkflowEvent(event, peer: peer)

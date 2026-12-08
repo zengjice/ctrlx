@@ -47,7 +47,12 @@ class NativeAntigravityTests(unittest.TestCase):
     def test_native_question_recovers_when_sidecar_restarts_and_tool_completion_is_lost(self):
         self.native_case(question=True, restart_question=True)
 
-    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False, question=False, restart_question=False):
+    def test_native_yolo_approves_commands_only_when_enabled_and_preserves_rules(self):
+        for mode in ('off', 'on', 'ask', 'deny'):
+            with self.subTest(mode=mode):
+                self.native_case(permission=mode)
+
+    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False, question=False, restart_question=False, permission=None):
         with tempfile.TemporaryDirectory(prefix='cx-agy-',dir='/tmp') as directory:
             root = Path(directory)
             cert, key = root/'cert.pem', root/'key.pem'
@@ -94,6 +99,8 @@ class NativeAntigravityTests(unittest.TestCase):
                     parts = [{'text':answer}]
                     if question and len(requests) == 1:
                         parts = [{'functionCall':dict(name='ask_question', args=dict(questions=[dict(question='Which private fixture?', options=['One','Two'], is_multi_select=False)]))}]
+                    if permission and len(requests) == 1:
+                        parts = [{'functionCall':dict(name='run_command', args=dict(CommandLine='printf fixture-approved > permission-proof.txt', toolSummary='Write private permission fixture', WaitMsBeforeAsync=5000))}]
                     response={'candidates':[{'content':{'role':'model','parts':parts},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':20,'candidatesTokenCount':5,'totalTokenCount':25}}
                     self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
                     self.wfile.write(('data: '+json.dumps(response)+'\n\n').encode())
@@ -124,7 +131,8 @@ class NativeAntigravityTests(unittest.TestCase):
                             buffer+=chunk
                         frame=json.loads(buffer)
                         frames.append(frame)
-                        client.sendall(b'\x01')
+                        native_permission = frame['context'].get('CTRLX_NATIVE_TOOL_PERMISSION') == '1'
+                        client.sendall(b'\x02' if native_permission and permission != 'off' else b'\x01')
                         payload=frame['payload']
                         with pending_lock:
                             if restart_question and payload['hookEventName']=='PostToolUse':
@@ -148,6 +156,12 @@ class NativeAntigravityTests(unittest.TestCase):
             env={'PATH':os.environ['PATH'],'HOME':str(root),'XDG_CONFIG_HOME':str(root/'.config'),'BROWSER':'false','GEMINI_API_KEY':'fixture-only','SSL_CERT_FILE':str(cert),'HTTPS_PROXY':f'http://127.0.0.1:{proxy.server_port}','ANTIGRAVITY_GEMINI_DIR':str(root/'.gemini'),'TMUX_PANE':'%98'}
             config=root/'.gemini/antigravity-cli';config.mkdir(parents=True)
             (config/'settings.json').write_text(json.dumps(dict(modelProvider='gemini',model='Fixture',customModelsConfig=dict(customModels=dict(fixture=dict(modelName='gemini-api://fixture',label='Fixture',toolFormatterType='TOOL_FORMATTER_TYPE_NONE',modelFeatures=dict(supportsThinking=False)))))))
+            if permission:
+                settings = json.loads((config/'settings.json').read_text())
+                settings.update(agentMode='accept-edits', toolPermission='request-review')
+                if permission in ('ask', 'deny'):
+                    settings['permissions'] = {permission:['command(*)']}
+                (config/'settings.json').write_text(json.dumps(settings))
             sidecar=load(ROOT/'bin/sidecar','agy_native_sidecar')
             results=[]
             def respond(i,r):
@@ -217,7 +231,20 @@ class NativeAntigravityTests(unittest.TestCase):
                 # model, without a skill invocation or a CtrlX prompt reminder.
                 self.assertIn(json.dumps(rule,ensure_ascii=False)[1:-1],json.dumps(request_bodies,ensure_ascii=False))
                 conversation=result['conversation_id']
-                first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error or question else 1)
+                first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error or question or permission else 1)
+                if permission:
+                    tool_results = [part['functionResponse'] for body in request_bodies
+                                    for content in body.get('contents', []) for part in content.get('parts', [])
+                                    if 'functionResponse' in part]
+                    details = json.dumps(tool_results)[:2400]
+                    self.assertEqual((root/'permission-proof.txt').exists(), permission == 'on',
+                                     'Native command execution must follow YOLO and explicit ask/deny rules: '+permission+' '+details)
+                    tool_frames = [f for f in frames if f['context'].get('CTRLX_NATIVE_TOOL_PERMISSION') == '1']
+                    self.assertEqual(len(tool_frames), 1, details)
+                    self.assertEqual(tool_frames[0]['payload']['toolCall']['name'], 'run_command')
+                    if permission == 'on':
+                        self.assertIn(first_answer,result['response'])
+                    return
                 self.assertIn(first_answer,result['response'])
                 first_completion=completion_events.get(timeout=5)
                 self.assertEqual(first_completion['workflow']['kind'],'stopCandidate')

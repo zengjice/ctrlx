@@ -1,7 +1,7 @@
 # Antigravity CLI integration
 
 CtrlX bundles `antigravity` for Google's **`agy` CLI**, not the Antigravity IDE or
-Gemini CLI. The verified native version is **agy 1.5.18**; automation is admitted
+Gemini CLI. The verified native version is **agy 1.5.25**; automation is admitted
 for 1.5.x. Python 3.9+ is required by the hook adapter. Hook bridge 0.1.1
 is required for completion verification; reinstall it and restart running `agy`
 processes after updating the app.
@@ -47,6 +47,15 @@ processes after updating the app.
   verified model, effort, mode, agent and safety options. A custom
   `ANTIGRAVITY_GEMINI_DIR` is retained. Recovery verifies the native SQLite file
   before allowing the original process to exit.
+- Per-pane YOLO mode uses the native `PreToolUse` hook decision `auto_approve`.
+  The updated Host verifies the hook process, current conversation and pane, waits
+  for earlier ingress updates, then reads that pane's current YOLO setting. Each
+  tool call gets a fresh decision; disabling YOLO restores native policy. Explicit
+  Ask/Deny and administrator rules remain enforced by agy, and `ask_question`
+  keeps its native interaction. A missing/old Host or unverified identity never
+  grants approval. Bridge 0.1.5 is required: update the Host, reinstall the native
+  CtrlX plugin and restart agy after the current task reaches a safe boundary.
+  Existing permission dialogs still need a native answer; no keys are injected.
 - The installed native plugin includes CtrlX CLI, file-link, browser and iOS
   skills from the application's bundled skill source.
   Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared
@@ -144,7 +153,7 @@ still refuses arbitrary inline settings or settings files that may hold secrets.
 - Native `/fork` remains a terminal operation. 1.5.18 rejects `/fork` in print
   mode and advertises no ACP Fork capability; CtrlX does not copy SQLite files
   or expose an unverified automatic Fork command.
-- Question answering and permission dialogs remain in the native terminal.
+- Question answering and permission dialogs not auto-approved by YOLO remain in the native terminal.
   Question notifications open that terminal; remote response forms and permission
   notifications are not advertised without verified native handling.
 - Provider login/logout and custom app-data directories remain
