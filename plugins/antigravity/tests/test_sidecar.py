@@ -307,6 +307,10 @@ class AntigravityTests(unittest.TestCase):
                     if arguments[:2] == ['plugin', 'list']:
                         return json.dumps([dict(name='ctrlx',path=str(ROOT),version='0.1.1')] if upgrade else [])
                     stage = Path(arguments[-1])
+                    version = json.loads((stage/'.antigravity-plugin/plugin.json').read_text())['version']
+                    self.assertEqual(version, json.loads((ROOT/'plugin.json').read_text())['version'])
+                    bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
+                    self.assertEqual(version, json.loads((bundled/'plugin.json').read_text())['version'])
                     self.assertEqual((stage/'rules/AGENTS.md').read_text(), skill.split('\n---\n', 1)[1].strip()+'\n')
                     self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), skill)
                     self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
@@ -345,6 +349,39 @@ class AntigravityTests(unittest.TestCase):
             self.sidecar.ENV['marketplaceSource'] = str(ROOT)
             with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(root/'ingress.sock')), patch.object(self.sidecar, 'cli', side_effect=cli):
                 self.sidecar.handle_install(1, {})
+
+    @unittest.skipUnless(os.environ.get('CTRLX_AGY_NATIVE_PLUGIN_MAINTENANCE') == '1' and shutil.which('agy'), 'Opt-in isolated native agy plugin maintenance test.')
+    def test_native_plugin_update_check_and_uninstall_in_isolated_configuration(self):
+        agy = shutil.which('agy')
+        target = self.sidecar.VERSION
+        with tempfile.TemporaryDirectory(prefix='cx-agy-maintenance-') as temporary:
+            root = Path(temporary)
+            home = root/'home'
+            home.mkdir()
+            (root/'session-skills-root').write_text(str(ROOT.parents[1]/'plugin/ctrlx/skills'))
+            environment = dict(PATH=os.environ['PATH'], HOME=str(home),
+                               ANTIGRAVITY_GEMINI_DIR=str(home/'.gemini'),
+                               XDG_CONFIG_HOME=str(home/'.config'), XDG_CACHE_HOME=str(home/'.cache'),
+                               XDG_DATA_HOME=str(home/'.local/share'), CTRLX_PLUGIN_ROOT=str(ROOT),
+                               CTRLX_INGRESS_SOCK=str(root/'ingress.sock'))
+            self.sidecar.SETTINGS['command_path'] = agy
+            with patch.dict(os.environ, environment, clear=True):
+                for config in (None, str(root/'additional-gemini')):
+                    with self.subTest(configRoot=config):
+                        params = dict(configRoot=config)
+                        self.assertIsNone(self.sidecar.installed_entry(params))
+                        self.sidecar.VERSION = '0.1.2'
+                        self.sidecar.handle_install(1, params)
+                        self.assertTrue(Path(self.sidecar.installed_entry(params)['path']).resolve().is_relative_to(root.resolve()))
+                        self.sidecar.handle_install_status(1, params)
+                        self.assertEqual(self.results[-1], dict(installed=dict(version='0.1.2')))
+                        self.sidecar.VERSION = target
+                        self.sidecar.handle_install(1, params)
+                        self.sidecar.handle_install_status(1, params)
+                        self.assertEqual(self.results[-1], dict(installed=dict(version=target)))
+                        self.sidecar.handle_uninstall(1, params)
+                        self.sidecar.handle_install_status(1, params)
+                        self.assertEqual(self.results[-1], dict(notInstalled={}))
 
     def test_invalid_rule_source_does_not_install_an_incomplete_plugin(self):
         for content in (None, 'missing frontmatter', '---\nname: file-links\n---\n\n'):

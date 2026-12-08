@@ -6,10 +6,11 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSessionRenaming, PluginDeferredIngress {
+public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentSessionRenaming, PluginDeferredIngress {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
+    private let pluginVersion: String?
     var command = "agy"
     private struct PendingStop {
         let sequence: UInt64
@@ -64,8 +65,9 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
         }
     }
 
-    public init(sidecar: any PluginCore) {
+    public init(sidecar: any PluginCore, pluginVersion: String? = nil) {
         self.sidecar = sidecar
+        self.pluginVersion = pluginVersion
     }
 
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
@@ -99,6 +101,35 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
 
     public func installStatus(configRoot: String?) async -> PluginInstallStatus {
         await sidecar.installStatus(configRoot: configRoot)
+    }
+
+    public func bundledPluginVersion() async throws -> String {
+        guard let pluginVersion, AgentPluginResourceClient.isVersion(pluginVersion) else {
+            throw AgentPluginInstallError("The bundled Antigravity CtrlX plugin version is unavailable. Restart the updated CtrlX app and retry.")
+        }
+        return pluginVersion
+    }
+
+    public func reinstall(configRoot: String?) async throws -> PluginInstallStatus {
+        let target = try await bundledPluginVersion()
+        let before = await sidecar.installStatus(configRoot: configRoot)
+        if
+            case let .installed(version) = before, let version,
+            AgentPluginResourceClient.isVersion(version),
+            !AgentPluginResourceClient.updateAvailable(installed: version, bundled: target) {
+            return before
+        }
+        // The sidecar validates ownership and replaces its native cached plugin.
+        // Do not uninstall first: a failed install should retain the old plugin.
+        _ = try await sidecar.install(configRoot: configRoot)
+        let after = await sidecar.installStatus(configRoot: configRoot)
+        guard
+            case let .installed(version) = after, let version,
+            AgentPluginResourceClient.isVersion(version),
+            !AgentPluginResourceClient.updateAvailable(installed: version, bundled: target) else {
+            throw AgentPluginInstallError("Antigravity did not confirm CtrlX plugin version \(target). Retry installation in this configuration folder.")
+        }
+        return after
     }
 
     public func shutdown() async {

@@ -18,12 +18,14 @@
             let variable = switch pluginID {
             case "codex": "CODEX_HOME"
             case "traex": "TRAE_HOME"
+            case "antigravity": "ANTIGRAVITY_GEMINI_DIR"
             default: "CLAUDE_CONFIG_DIR"
             }
             let override = environment[variable].flatMap { $0.isEmpty ? nil : $0 }
             let directory = switch pluginID {
             case "codex": ".codex"
             case "traex": ".trae"
+            case "antigravity": ".gemini"
             default: ".claude"
             }
             let path = configRoot ?? override ?? home.appendingPathComponent(directory).path
