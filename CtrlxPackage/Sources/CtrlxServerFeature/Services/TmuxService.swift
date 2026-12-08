@@ -1166,29 +1166,25 @@ final public class TmuxService {
             guard !paneInfo.isEmpty else { return [:] }
             guard let tree = snapshot.processTree else { return nil }
 
-            // Walk the subtree of each pane shell, collecting every descendant
-            // whose process name a plugin claims. A pane can match more than one
-            // plugin (e.g. one agent launched from inside another's pane), so we
-            // can't break on the first hit: `descendants(of:)` order depends on
-            // the `ps`/PID snapshot, which would make the winner flip between
-            // runs. Pick the lexicographically smallest matching pluginID so
-            // attribution is deterministic (this also keeps "claude-code" winning
-            // over "codex", matching the previous behavior).
+            // Find outermost Agents across all plugins before choosing a plugin.
+            // A tool's CLI probe must not replace the Agent which launched it.
+            // Independent peers retain deterministic plugin attribution.
             var detected: [String: DetectedAgentPane] = [:]
             for (paneId, info) in paneInfo {
                 // An `exec codex resume` can replace the pane shell itself.
                 let processIDs = [info.pid] + tree.descendants(of: info.pid)
-                var matches: [String: Set<String>] = [:]
+                var matches: [String: String] = [:]
                 for pid in processIDs {
                     guard let name = tree.processName(for: pid) else { continue }
                     if let pluginID = pluginByProcessName[name] {
-                        matches[pluginID, default: []].insert(pid)
+                        matches[pid] = pluginID
                     }
                 }
-                if let winner = matches.keys.min(), let matchedProcesses = matches[winner] {
+                let roots = tree.outermostProcesses(in: Set(matches.keys), from: info.pid)
+                if let winner = roots.compactMap({ matches[$0] }).min() {
                     detected[paneId] = DetectedAgentPane(
                         path: info.path, pluginID: winner,
-                        processIDs: tree.outermostProcesses(in: matchedProcesses, from: info.pid)
+                        processIDs: Set(roots.filter { matches[$0] == winner })
                     )
                 }
             }
@@ -3583,8 +3579,8 @@ final public class TmuxService {
             names[pid]
         }
 
-        /// A Codex TUI can spawn another `codex` (e.g. an app-server) through
-        /// tools. Only independent roots identify sessions in this pane.
+        /// Tools can spawn helpers or other Agent CLIs. Only independent roots
+        /// identify sessions in this pane, regardless of plugin.
         func outermostProcesses(in candidates: Set<String>, from rootPid: String) -> Set<String> {
             guard candidates.count > 1 else { return candidates }
             var result: Set<String> = []

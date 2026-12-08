@@ -1181,9 +1181,15 @@ The Host stores verified native conversation identities in
 `<stateRoot>/agent-session-identities.json`, binding each UUID to its pane,
 session, stable window, plugin, and kernel process identity (PID + start time).
 After an app restart, process reconciliation restores only that UUID when exactly
-one outermost matching Agent process is still alive. Nested helpers such as a
-Codex TUI's `codex app-server` do not count as independent sessions; their startup
-or exit does not invalidate the main process identity. A reused PID/pane,
+one outermost matching Agent process is still alive. Outermost processes are
+selected across all enabled plugins before attributing a pane to a plugin.
+Nested helpers such as a Codex TUI's `codex app-server` or its `agy --help` /
+`agy usage` probes do not count as independent sessions; their startup or exit
+does not invalidate the main process identity. If a process exits between the
+process snapshot and kernel identity reads, workflow inspection uses its existing
+bounded retry instead of immediately pausing the run permanently. No unverified
+process receives input, and a persistent failure still requires operator recovery.
+A reused PID/pane,
 mismatched window or Agent, and multiple independent matching processes fail
 closed. A cached helper PID cannot substitute for the main process. Restoration
 does not replay old working, approval, telemetry, or notification state; recovered

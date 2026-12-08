@@ -42,7 +42,7 @@ extension AppCoordinator {
                 let provider = registry.core(candidate.pluginID) as? any AgentWorkflowProviding,
                 candidate.processIDs.count == 1,
                 let pane = windowManager.paneStates[paneID] else { continue }
-            let captured = try await captureAgentBinding(paneID: paneID, detected: candidate)
+            let captured = try await captureWorkflowAgentBinding(paneID: paneID, detected: candidate)
             let binding = captured.binding
             guard let pid = Int32(binding.processID) else { continue }
             let known = previous.first { binding.matches($0) }
