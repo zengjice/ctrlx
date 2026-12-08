@@ -1,0 +1,327 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="660" viewBox="0 0 1160 660" role="img" aria-labelledby="title desc">
+  <title id="title">CtrlX 架构：一台 Mac 全力运行，多端加密接手</title>
+  <desc id="desc">左侧为你的 Host Mac，包含全局编排层的 Orbie/Orbiter 与多 Agent Workflow，以及基于真实 tmux 的 Room 工作区，运行 Codex、Claude Code 等 7 款以上 CLI Agent，并与内置 Chromium 浏览器、iOS 模拟器、Files、Git、Room 便签、Dashboard 和 CLI 双向联动。中间为支持托管或一键自建的 Relay 中继，提供 X25519 与 ChaCha20-Poly1305 端到端加密、两端主动外连零入站端口与 APNs 锁屏推送。右侧为已配对的 iPhone/iPad 与另一台 Mac Viewer，支持一台 Viewer 连接多台 Host。底部虚线栏标示规划中的跨用户 Room 协作与 Android Viewer。</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1520"/>
+      <stop offset="100%" stop-color="#090E16"/>
+    </linearGradient>
+    <radialGradient id="hostGlow" cx="25%" cy="35%" r="55%">
+      <stop offset="0%" stop-color="#2AD49C" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#2AD49C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="relayGlow" cx="63%" cy="48%" r="35%">
+      <stop offset="0%" stop-color="#58C4F6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#58C4F6" stop-opacity="0"/>
+    </radialGradient>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#B9A6F5"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#6EE2B4"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#6ECBF5"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1158.5" height="658.5" rx="20" fill="url(#bg)" stroke="#223042" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1158" height="658" rx="20" fill="url(#hostGlow)"/>
+  <rect x="1" y="1" width="1158" height="658" rx="20" fill="url(#relayGlow)"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', sans-serif" fill="#F2F6FC">
+
+    <!-- Header -->
+    <text x="28" y="39" font-size="22" font-weight="700" letter-spacing="0.2">CtrlX 架构：一台 Mac 全力运行，多端加密接手</text>
+    <text x="28" y="60" font-size="13" fill="#8FA5BC">本机算力与工作现场 · 端到端加密中继 · 多端随时无缝接管</text>
+
+    <g transform="translate(990 22)">
+      <rect width="142" height="28" rx="14" fill="#132B24" stroke="#2D6D58" stroke-width="1.2"/>
+      <circle cx="16" cy="14" r="3.5" fill="#6EE2B4"/>
+      <text x="27" y="18.5" font-size="12.5" font-weight="600" fill="#8CEBC4">单台 Mac 即可使用</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- COLUMN 1: HOST MAC (x=28..564, width=536)                 -->
+    <!-- ========================================================= -->
+    <g id="host-mac">
+      <rect x="28" y="78" width="536" height="474" rx="16" fill="#141D28" stroke="#33475C" stroke-width="1.4"/>
+
+      <!-- Host header -->
+      <g transform="translate(46 95)" fill="none" stroke="#D3E0EC" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+        <rect x="2" y="1" width="22" height="14" rx="2"/>
+        <path d="M0 17 H26"/>
+      </g>
+      <text x="82" y="109" font-size="17.5" font-weight="700">你的 Host Mac</text>
+      <text x="206" y="108.5" font-size="12.5" fill="#8EA5BC">主力算力与工作现场</text>
+
+      <g transform="translate(388 91)">
+        <rect width="158" height="24" rx="12" fill="#1B2836" stroke="#31465B"/>
+        <text x="79" y="16" text-anchor="middle" font-size="11.5" fill="#A9C0D6">Apple Silicon · macOS 26+</text>
+      </g>
+
+      <!-- Layer A: Global Orchestration -->
+      <text x="46" y="138" font-size="12.5" font-weight="600" fill="#C9BAFA">全局编排层</text>
+
+      <!-- Orbie / Orbiter -->
+      <rect x="46" y="148" width="224" height="76" rx="11" fill="#1F1D32" stroke="#61558E" stroke-width="1.2"/>
+      <g transform="translate(65 170)" fill="#C9BAFA">
+        <path d="M0-8 Q1.8-1.8 8 0 Q1.8 1.8 0 8 Q-1.8 1.8 -8 0 Q-1.8-1.8 0-8 Z"/>
+        <circle cx="9" cy="-7" r="1.8"/>
+      </g>
+      <text x="84" y="174" font-size="15.5" font-weight="700">Orbie / Orbiter</text>
+      <text x="60" y="196" font-size="12" fill="#D5CBF2">全局快捷唤起 · 独立支线分身</text>
+      <text x="60" y="213" font-size="11.5" fill="#A59AC9">委派调度 · 交互式 HTML 报告</text>
+
+      <!-- Orbie -> Workflow arrow -->
+      <text x="296" y="178" text-anchor="middle" font-size="11.5" fill="#C9BAFA">控制</text>
+      <path d="M272 186 H319" fill="none" stroke="#B9A6F5" stroke-width="2" marker-end="url(#arrow-purple)"/>
+
+      <!-- Workflow -->
+      <rect x="322" y="148" width="224" height="76" rx="11" fill="#1F1D32" stroke="#61558E" stroke-width="1.2"/>
+      <g transform="translate(337 161)" fill="#1F1D32" stroke="#C9BAFA" stroke-width="1.6" stroke-linejoin="round">
+        <path d="M4 6 V15 H13" fill="none"/>
+        <rect x="0" y="0" width="8" height="7" rx="1.5"/>
+        <rect x="12" y="11" width="8" height="7" rx="1.5"/>
+      </g>
+      <text x="367" y="174" font-size="15.5" font-weight="700">多 Agent Workflow</text>
+      <text x="336" y="196" font-size="12" fill="#D5CBF2">角色分工 · 按步骤控模型/成本</text>
+      <text x="336" y="213" font-size="11.5" fill="#A59AC9">回执核验 · 验收门禁 · 断点续跑</text>
+
+      <!-- Orchestration -> Room bracket -->
+      <g fill="none" stroke="#B9A6F5" stroke-width="1.8" stroke-linejoin="round">
+        <path d="M158 224 V233 Q158 236 161 236 H431 Q434 236 434 233 V224"/>
+        <path d="M296 236 V247" marker-end="url(#arrow-purple)"/>
+      </g>
+
+      <!-- Layer B: Room Workspace -->
+      <rect x="46" y="250" width="500" height="284" rx="13" fill="#101E21" stroke="#396B5D" stroke-width="1.3"/>
+
+      <!-- Room header -->
+      <text x="62" y="277" font-size="18.5" font-weight="700" fill="#7CE8BA">Room</text>
+      <text x="122" y="276" font-size="12.5" fill="#92C2B0">项目工作区</text>
+      <g transform="translate(298 260)">
+        <rect width="232" height="23" rx="11.5" fill="#162E2B" stroke="#2C5A4D"/>
+        <text x="116" y="15.5" text-anchor="middle" font-size="11.2" fill="#95CEB9">基于真实 tmux · 断连不中断 · 重启可恢复</text>
+      </g>
+
+      <!-- Sub-block B1: CLI Agents -->
+      <rect x="62" y="293" width="468" height="84" rx="10" fill="#162A2A" stroke="#3D6E60" stroke-width="1.1"/>
+      <text x="76" y="315" font-size="14" font-weight="700" fill="#EBF8F2">7+ CLI Agents</text>
+      <text x="188" y="314.5" font-size="11.5" fill="#96C5B4">复用本机 CLI 账号 · Keychain 隔离自定义 Provider</text>
+
+      <!-- 7 Agent badges -->
+      <g font-size="11.5" font-weight="600" fill="#E7F6EF" text-anchor="middle">
+        <rect x="76" y="328" width="58" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="105" y="344">Codex</text>
+
+        <rect x="141" y="328" width="88" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="185" y="344">Claude Code</text>
+
+        <rect x="236" y="328" width="50" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="261" y="344">Traex</text>
+
+        <rect x="293" y="328" width="74" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="330" y="344">OpenCode</text>
+
+        <rect x="374" y="328" width="32" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="390" y="344">pi</text>
+
+        <rect x="413" y="328" width="42" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="434" y="344">agy</text>
+
+        <rect x="462" y="328" width="54" height="24" rx="6" fill="#1E3A37" stroke="#467C6D"/>
+        <text x="489" y="344">omp +</text>
+      </g>
+      <text x="76" y="368" font-size="11" fill="#82B09F">支持按角色搭配（如 Codex 开发 + Claude Code 评审），开放 Sidecar 协议可扩展</text>
+
+      <!-- Bi-directional human-agent workbench link -->
+      <path d="M112 381 V405" fill="none" stroke="#6EE2B4" stroke-width="1.8" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>
+      <path d="M480 381 V405" fill="none" stroke="#6EE2B4" stroke-width="1.8" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>
+      <rect x="136" y="382" width="320" height="22" rx="11" fill="#132926" stroke="#2F6152"/>
+      <text x="296" y="396.5" text-anchor="middle" font-size="11.2" font-weight="600" fill="#8EEBC4">双向共驾：Agent 自动验证 ⇄ 人类随时接管并标注回传</text>
+
+      <!-- Sub-block B2: Built-in Workbench Tools -->
+      <rect x="62" y="409" width="468" height="110" rx="10" fill="#122325" stroke="#335C54" stroke-width="1.1"/>
+      <text x="76" y="430" font-size="14" font-weight="700" fill="#EBF8F2">内置工作台工具与上下文</text>
+      <text x="516" y="430" text-anchor="end" font-size="11.2" fill="#8BB9A8">全真 PTY · 完整 ctrlx CLI 控制面</text>
+
+      <!-- 2x3 Tool Tiles -->
+      <g font-size="12" fill="#DFF2EA">
+        <!-- Row 1 -->
+        <rect x="76" y="441" width="141" height="30" rx="7" fill="#193033" stroke="#37625B"/>
+        <text x="146.5" y="460" text-anchor="middle" font-weight="600">真终端 · tmux</text>
+
+        <rect x="225.5" y="441" width="141" height="30" rx="7" fill="#193033" stroke="#37625B"/>
+        <text x="296" y="460" text-anchor="middle" font-weight="600">Browser · Chromium</text>
+
+        <rect x="375" y="441" width="141" height="30" rx="7" fill="#193033" stroke="#37625B"/>
+        <text x="445.5" y="460" text-anchor="middle" font-weight="600">iOS Simulator</text>
+
+        <!-- Row 2 -->
+        <rect x="76" y="479" width="141" height="30" rx="7" fill="#193033" stroke="#37625B"/>
+        <text x="146.5" y="498" text-anchor="middle" font-weight="600">Files · Git · IPA</text>
+
+        <rect x="225.5" y="479" width="141" height="30" rx="7" fill="#193033" stroke="#37625B"/>
+        <text x="296" y="498" text-anchor="middle" font-weight="600">Room Notes 便签</text>
+
+        <rect x="375" y="479" width="141" height="30" rx="7" fill="#193033" stroke="#37625B"/>
+        <text x="445.5" y="498" text-anchor="middle" font-weight="600">Dashboard · 额度</text>
+      </g>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- LINK: HOST <-> RELAY (x=564..634, width=70)               -->
+    <!-- ========================================================= -->
+    <g id="link-host-relay">
+      <path d="M569 314 H629" fill="none" stroke="#6ECBF5" stroke-width="2.2" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+      <text x="599" y="300" text-anchor="middle" font-size="11.2" font-weight="600" fill="#8ED7FA">主动外连</text>
+      <text x="599" y="333" text-anchor="middle" font-size="11" fill="#7EAEC8">E2EE 密文</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- COLUMN 2: RELAY (x=634..826, width=192)                   -->
+    <!-- ========================================================= -->
+    <g id="relay">
+      <rect x="634" y="114" width="192" height="398" rx="16" fill="#152431" stroke="#4C7A97" stroke-width="1.5"/>
+
+      <!-- Relay icon -->
+      <g transform="translate(730 142)" fill="#152431" stroke="#8FD8FA" stroke-width="1.8">
+        <path d="M-11 0 H0 L11 -6 M0 0 L11 6" fill="none"/>
+        <circle cx="-11" cy="0" r="2.8"/>
+        <circle cx="12" cy="-6" r="2.8"/>
+        <circle cx="12" cy="6" r="2.8"/>
+      </g>
+      <text x="730" y="176" text-anchor="middle" font-size="20" font-weight="700">Relay</text>
+
+      <rect x="669" y="187" width="122" height="23" rx="11.5" fill="#1B3447" stroke="#3D6884"/>
+      <text x="730" y="202.5" text-anchor="middle" font-size="11.5" font-weight="600" fill="#A9DCF6">托管 / 一键自建</text>
+
+      <!-- Relay card 1: E2EE -->
+      <rect x="648" y="226" width="164" height="80" rx="10" fill="#182B3A" stroke="#345870"/>
+      <g transform="translate(661 241)" fill="none" stroke="#7CD2F7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="1" y="6" width="10" height="8" rx="1.8"/>
+        <path d="M3.5 6 V3.8 A2.5 2.5 0 0 1 8.5 3.8 V6"/>
+      </g>
+      <text x="679" y="253" font-size="13" font-weight="700" fill="#92DDFC">端到端加密</text>
+      <text x="661" y="274" font-size="11.2" fill="#CEE4F2">X25519 + ChaCha20</text>
+      <text x="661" y="292" font-size="11" fill="#93B4CA">中继仅转发密文，不可解密</text>
+
+      <!-- Relay card 2: Zero inbound ports -->
+      <rect x="648" y="318" width="164" height="80" rx="10" fill="#182B3A" stroke="#345870"/>
+      <g transform="translate(661 333)" fill="none" stroke="#7CD2F7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M7 1 L2 8 H6.5 L5.5 14 L11 7 H6.5 Z"/>
+      </g>
+      <text x="679" y="345" font-size="13" font-weight="700" fill="#92DDFC">零入站端口</text>
+      <text x="661" y="366" font-size="11.2" fill="#CEE4F2">两端主动外连穿透</text>
+      <text x="661" y="384" font-size="11" fill="#93B4CA">无需公网 IP 或 VPN</text>
+
+      <!-- Relay card 3: APNs Push -->
+      <rect x="648" y="410" width="164" height="80" rx="10" fill="#182B3A" stroke="#345870"/>
+      <g transform="translate(661 425)" fill="none" stroke="#7CD2F7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6 2 A3.5 3.5 0 0 0 2.5 5.5 V9 L1 11 H11 L9.5 9 V5.5 A3.5 3.5 0 0 0 6 2 Z"/>
+        <path d="M4.8 13 A1.4 1.4 0 0 0 7.2 13"/>
+      </g>
+      <text x="679" y="437" font-size="13" font-weight="700" fill="#92DDFC">精准锁屏推送</text>
+      <text x="661" y="458" font-size="11.2" fill="#CEE4F2">APNs 点击直达原标签</text>
+      <text x="661" y="476" font-size="11" fill="#93B4CA">审批 · 提问 · 任务完成</text>
+
+      <!-- Subtle note below Relay -->
+      <text x="730" y="534" text-anchor="middle" font-size="11.5" fill="#7D9BB1">自建默认零账号 · 零订阅</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- LINK: RELAY <-> VIEWERS (x=826..882, width=56)            -->
+    <!-- ========================================================= -->
+    <g id="link-relay-viewers">
+      <path d="M831 314 H854" fill="none" stroke="#6ECBF5" stroke-width="2.2" marker-start="url(#arrow-blue)"/>
+      <path d="M854 314 V244 Q854 238 860 238 H878" fill="none" stroke="#6ECBF5" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+      <path d="M854 314 V430 Q854 436 860 436 H878" fill="none" stroke="#6ECBF5" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+      <circle cx="854" cy="314" r="3" fill="#6ECBF5"/>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- COLUMN 3: PAIRED VIEWERS (x=882..1132, width=250)         -->
+    <!-- ========================================================= -->
+    <g id="paired-viewers">
+      <rect x="882" y="78" width="250" height="474" rx="16" fill="#14202C" stroke="#3C617D" stroke-width="1.4"/>
+
+      <text x="900" y="108" font-size="17" font-weight="700">已配对的 Viewer</text>
+      <text x="900" y="127" font-size="12" fill="#8CB2CC">一台 Viewer 可连接多台 Host</text>
+
+      <!-- iPhone / iPad -->
+      <rect x="898" y="144" width="218" height="202" rx="12" fill="#1B2E40" stroke="#487494" stroke-width="1.2"/>
+      <g transform="translate(912 159)" fill="none" stroke="#9BDDFB" stroke-width="1.6" stroke-linejoin="round">
+        <rect x="1" y="0" width="11" height="17" rx="2.2"/>
+        <line x1="5" y1="14" x2="8" y2="14"/>
+      </g>
+      <text x="931" y="173" font-size="15" font-weight="700">iPhone / iPad</text>
+      <text x="1104" y="172" text-anchor="end" font-size="11" fill="#8BC9E8">iOS 18+</text>
+
+      <g font-size="12" fill="#D2E6F5">
+        <circle cx="915" cy="200" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="204">真终端 · 语音与自定义按键</text>
+
+        <circle cx="915" cy="228" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="232">接管 Mac 网页与模拟器</text>
+
+        <circle cx="915" cy="256" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="260">圈红截图标注回传原对话</text>
+
+        <circle cx="915" cy="284" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="288">Room 便签 · 文件 · 系统分享</text>
+      </g>
+
+      <rect x="912" y="308" width="190" height="24" rx="12" fill="#152534" stroke="#345A75"/>
+      <text x="1007" y="324" text-anchor="middle" font-size="11.2" font-weight="600" fill="#92D4F4">锁屏断连后 Mac 端照常运行</text>
+
+      <!-- Another Mac -->
+      <rect x="898" y="362" width="218" height="150" rx="12" fill="#1B2E40" stroke="#487494" stroke-width="1.2"/>
+      <g transform="translate(910 378)" fill="none" stroke="#9BDDFB" stroke-width="1.6" stroke-linejoin="round">
+        <rect x="1" y="0" width="16" height="11" rx="1.8"/>
+        <path d="M0 13 H18"/>
+      </g>
+      <text x="935" y="390" font-size="15" font-weight="700">另一台 Mac</text>
+      <text x="1104" y="389" text-anchor="end" font-size="11" fill="#8BC9E8">macOS 26+</text>
+
+      <g font-size="12" fill="#D2E6F5">
+        <circle cx="915" cy="420" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="424">远程操作多台 Host 的 Room</text>
+
+        <circle cx="915" cy="448" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="452">完整分屏 · Browser · 模拟器</text>
+
+        <circle cx="915" cy="476" r="2.2" fill="#6ECBF5"/>
+        <text x="925" y="480">可同时作为本机 Host 运行</text>
+      </g>
+
+      <text x="1007" y="536" text-anchor="middle" font-size="11.5" fill="#83A9C4">一次性配对码 · 秒级接入</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- BOTTOM ROADMAP STRIP (x=28..1132, width=1104)             -->
+    <!-- ========================================================= -->
+    <g id="roadmap">
+      <rect x="28" y="572" width="1104" height="66" rx="12" fill="#1B1813" stroke="#CFA263" stroke-width="1.4" stroke-dasharray="6 4"/>
+
+      <!-- Roadmap badge -->
+      <rect x="44" y="591" width="114" height="28" rx="14" fill="#2E2517" stroke="#A68049"/>
+      <text x="101" y="609.5" text-anchor="middle" font-size="12" font-weight="700" fill="#F5CF92">规划中 · Roadmap</text>
+
+      <!-- Planned 1: Cross-user Room -->
+      <circle cx="182" cy="605" r="4" fill="none" stroke="#F0C27B" stroke-width="1.8" stroke-dasharray="2 1.5"/>
+      <text x="196" y="601" font-size="13.5" font-weight="700" fill="#F6D7A4">跨用户 Room 协作</text>
+      <text x="196" y="620" font-size="11.8" fill="#C9B391">邀请同事运行在各自 Host Mac 上的 Agent 经 Relay 加入同一 Room，协同开发、评审与验收</text>
+
+      <!-- Divider -->
+      <line x1="752" y1="588" x2="752" y2="622" stroke="#4D402D" stroke-width="1.2"/>
+
+      <!-- Planned 2: Android Viewer -->
+      <circle cx="778" cy="605" r="4" fill="none" stroke="#F0C27B" stroke-width="1.8" stroke-dasharray="2 1.5"/>
+      <text x="792" y="601" font-size="13.5" font-weight="700" fill="#F6D7A4">Android Viewer</text>
+      <text x="792" y="620" font-size="11.8" fill="#C9B391">Android 手机和平板端加密远程控制客户端</text>
+    </g>
+  </g>
+</svg>

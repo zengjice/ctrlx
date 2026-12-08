@@ -1,148 +1,412 @@
+<div align="center">
+
+<img src="docs/assets/ctrlx-icon.png" alt="CtrlX" width="88" />
+
 # CtrlX
 
-CtrlX is an AI workbench for working with multiple agents. Describe what you need with context-aware dictation, have agents follow a workflow you approve, and take over from your Mac or iPhone to inspect and test the result.
+**One AI Agent Workbench for your terminal, browser, and iOS Simulator — run on Mac, take over from anywhere.**
 
-[Install on Mac](#open-your-first-project-on-mac) · [Connect an iPhone](#connect-an-iphone-or-another-mac) · [Feature list](#feature-list) · [Documentation](docs/README.md) · [简体中文](README_ZH.md)
+Native Swift · Real `tmux` terminal (not a chat wrapper) · End-to-end encrypted · Open source (AGPL-3.0)
 
-**Apple Silicon · macOS 26+ · iOS 18+.** Agents run on your Mac with your existing CLI accounts or configured model providers.
+[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Supported Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
 
-## Core features
+<sub>**Requirements:** Mac Host needs **Apple Silicon · macOS 26+ · tmux** ｜ Mobile Viewer needs **iOS / iPadOS 18+**. Uses your existing CLI logins or model providers — works completely standalone on a single Mac.</sub>
 
-| Area | Features |
-| --- | --- |
-| **Agent management and orchestration** | **Agent integrations:** Codex, Claude Code, Traex, OpenCode, pi and omp; extensible through plugins. |
-| | **Reliable workflows:** follow the roles, steps and handoff conditions you confirm. |
-| **Across devices** | **Switch devices freely:** pick up the same Room on Mac or iPhone while work runs on the Host. |
-| | **Cross-user agent collaboration (planned):** bring agents from different Macs into one Room. |
-| **Context** | **Context-aware dictation:** use project and terminal context to help correct names, paths and terminology. |
-| | **Quick Fork:** give another agent the discussion so far to handle a separate feature or bug. |
-| **Everyday experience** | **Workspace recovery:** restore tabs, layouts, editor drafts and resumable agent conversations. |
-| | **Built-in tools:** inspect and test results in Browser, Files and the iOS Simulator. |
-| | **Room notes:** keep details, commands and to-dos with each Room, shared between Mac and iOS. |
-| | **Agent updates:** check and update Codex and Claude Code. |
-| | **Tab groups:** keep an agent and its tools together. |
-| | **Split views:** compare the terminal and its results side by side. |
-| **Bots** | **Orbie, your global agent:** summon it to delegate work, check results and manage workflows. |
-| | **Specialist Orbiters:** use preset instructions for focused work, such as maintaining your speech vocabulary. |
-| | **On-demand specialist Orbiters:** start fresh or fork a conversation to handle a side task. |
+</div>
 
-## Context that carries over
+---
 
-**Keep the conversation with you, from the first request to testing the result.** Say you’re adding an export button to a report:
+## CtrlX in 66 seconds
 
-1. **Describe the change on Mac.** Attach a screenshot and dictate “Add an Export PDF button next to the filters and keep the column order.” Voice correction can draw on the project and terminal context. Check the draft and send it. [Context-aware voice input](docs/terminal-quick-actions.md#context-aware-voice-input)
-2. **Fork an interruption into its own task.** Another bug comes up? Press ⌘F in a Codex or Claude Code tab. The new agent investigates with the discussion so far while you keep developing in the original conversation. Create a Git worktree from the Fork menu if you need separate code changes.
-3. **Try it yourself on iPhone.** Tap a notification to answer the agent, then take over its `localhost` page in **Browser**. Export the report and open the PDF in **Files** from the downloads list. [Browser downloads](docs/agent-browser.md#human-downloads)
-4. **Show the original agent what needs fixing.** A long heading is cut off? Circle it in the PDF, add the marked-up image to the original conversation’s draft and write “Please show the full heading.” Export again to check the fix. Web pages and simulators support the same annotation feedback. [File annotations](docs/file-browser.md#in-place-preview-annotation)
+Start however fits the task — directly from a project terminal, via the global assistant, or with a reusable multi-agent flow. Every entry point lands in the same split-screen, cross-device workbench:
 
-## Keep long-running tasks on track
+| How to start | Best for | Entry point |
+| --- | --- | --- |
+| **New Room / Agent terminal** | Day-to-day coding, repo changes, multi-tab & split-tool work | Open a project directory as a **Room** (or pick up an existing `tmux` session) and launch Codex, Claude Code, or other CLI agents |
+| **Summon Orbie globally** | Quick delegation from any Mac app, status checks, rich reports | Press your hotkey from any Mac app (or open on iOS) to chat with **Orbie** and inspect interactive HTML results |
+| **Start an Agent Workflow** | Dev + review + repair with explicit roles and acceptance gates | Launch a saved **Workflow** or built-in template with per-step roles, models, and verified handoffs |
 
-**Turn a process you trust into a workflow you can run again.** Lay out the steps yourself or design them with Orbie, then confirm the assignments, expected results and handoff conditions before starting.
+This **66-second walkthrough** starts from an **Orbie** conversation and follows an agent testing a live web page and native iOS app, then hands off to iOS for takeover and annotated feedback:
 
-1. **Choose the roles and acceptance criteria.** Start with the **Develop, review and repair…** template. Pick Codex to develop and Claude Code to review. For the report, require matching records, unchanged column order and fully visible headings.
-2. **Finish one step before handing it over.** Review starts only when Codex marks development complete. You can also have two reviewers check the implementation and tests in parallel, waiting for both results before continuing.
-3. **Return findings to the original conversation.** Codex judges the findings and makes fixes, then the workflow runs another review as configured. Each step has a result you can inspect, and you can save the workflow to use again.
+<p align="center">
+  <a href="docs/assets/demo/ctrlx-workbench-en.mp4">
+    <img src="docs/assets/demo/ctrlx-workbench-en.jpg" alt="CtrlX 66-second demo poster: an agent testing Orbit Notes beside its terminal in the built-in browser" width="100%" />
+  </a>
+  <br />
+  <a href="docs/assets/demo/ctrlx-workbench-en.mp4"><strong>▶ Watch the 66-second demo (EN MP4)</strong></a> ·
+  <a href="docs/assets/demo/ctrlx-workbench-zh.mp4">观看 66 秒中文演示 (ZH MP4)</a>
+</p>
 
-[Try the development, review and repair template](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+<details>
+<summary>About this recording</summary>
 
-Work keeps running on your Mac when your iPhone disconnects, with notifications when an agent needs your answer. Enable **Keep this Mac awake** for long runs. After a Host restart, inspect the completed steps and choose **Continue** to resume.
+- Recorded with the **Orbit Notes** sample project (the web app and native iOS app are two separate implementations). The video enters through **Orbie** to connect the full loop; in daily use you can just as easily start from a new Room, a standalone Agent tab, or a Workflow.
+- iOS Viewer footage was captured in an authorized isolated simulator (labeled in-video). Model thinking and build waits are edited out; rapid browser interactions are shown at `0.5×` speed and marked on screen.
+- This cut does not yet include Orbie automatic delegation or a completed multi-agent Workflow handoff. See [product demo scripts and notes](docs/product-demo-scripts.md) for clip details and upcoming captures.
 
-**Let Orbie help you organize the work.** Summon Orbie from any Mac app to check progress, delegate work or manage a workflow. Use an **Orbiter** with preset instructions for specialist work, or create or fork one for an interruption, keeping Orbie’s main conversation focused.
+</details>
 
-## Product architecture
+---
 
-Agents, **Orbie**, **Workflow** and workbench tools run on your own **Host Mac**. **Viewers** connect through the **Relay**. The diagram includes the product vision: cross-user **Room collaboration** and the **Android Viewer** are still planned.
+## Why CtrlX?
 
-![CtrlX product vision. Orbie and Workflow run on your Host. Orbie can manage local Workflow runs through verified Host commands. In the Room, the development agent uses Codex and the test agent uses Claude Code. Agents on Lin’s, Mia’s and Sam’s Macs would join through the Relay. Paired iPhones and Macs also connect through the Relay. An Android Viewer is planned.](docs/assets/ctrlx-architecture.svg)
+Most AI coding tools either trap you inside a chat box or scatter your work across a dozen bare terminal tabs. Once you run multiple agents, want to inspect live web or mobile builds, or step away from your desk, context switching breaks down fast.
 
-- **Remote control.** Paired iOS and macOS **Viewers** connect to your Host through the **Relay** with end-to-end encryption. An Android Viewer is planned.
-- **Collaboration across Hosts.** Today the agents in a workflow run on the same Host. A **Room** groups your terminals, agents, and resource tabs on one Host. Planned cross-Host collaboration would let a Room span multiple Hosts. Teammates’ agents could join through the Relay and keep running on their own Macs.
+CtrlX connects the entire loop in four core capabilities:
 
-## Get started
+### 1. Beyond bare terminals: agents test what they build, and you take over anytime
 
-### Open your first project on Mac
+Instead of just claiming “fixed,” an agent can directly operate CtrlX’s built-in **Host Chromium Browser** and **private iOS Simulator** — opening `localhost`, clicking through flows, running native builds, and returning screenshots or recordings.
 
-Install tmux and CtrlX on an **Apple Silicon Mac running macOS 26 or later**.
+- **Answer beside the live result:** Keep the real terminal output on the left and the interactive web page or running iOS app right beside it.
+- **Take control, circle what’s wrong, send it back:** Need to try it yourself? Take control of the page or simulator at any moment. Spot a glitch, circle or draw arrows directly on the web page, simulator, or file preview, add the annotated image straight to the original agent’s draft, and hand control back when done.
+- **Desktop-grade built-in tools:** The Host Chromium browser supports **Chrome extensions (Chrome Web Store / CRX / ZIP)**, DevTools, bookmarks, downloads, and page audio. On Mac, you can also install a signed local `.ipa` directly onto a USB-connected iPhone.
+
+<table>
+<tr>
+<td width="50%">
+<strong>Agent + Built-in Browser</strong><br />
+<sub>Agents inspect and click <code>localhost</code> pages live; take over and annotate anytime.</sub><br /><br />
+<img src="docs/assets/demo/02-agent-browser-en.gif" alt="An agent operating the Orbit Notes web app inside CtrlX's built-in Chromium browser" width="100%" /><br />
+<sub><a href="docs/assets/demo/02-agent-browser-en.mp4">▶ Watch 16s HD MP4</a> · <a href="docs/agent-browser.md">Browser capabilities</a></sub>
+</td>
+<td width="50%">
+<strong>Agent + Built-in iOS Simulator</strong><br />
+<sub>Agents build, launch, tap, and record native iOS apps right inside the workbench.</sub><br /><br />
+<img src="docs/assets/demo/03-agent-simulator-en.gif" alt="An agent tapping and verifying the native Orbit Notes app inside CtrlX's built-in iOS Simulator" width="100%" /><br />
+<sub><a href="docs/assets/demo/03-agent-simulator-en.mp4">▶ Watch 16s HD MP4</a> · <a href="docs/agent-simulator-design.md">Simulator requirements (Xcode)</a></sub>
+</td>
+</tr>
+</table>
+
+---
+
+### 2. Step away from your Mac without stopping the work
+
+Your agents, source files, browser, and simulator stay running in `tmux` on your **Host Mac**. Pick up the exact same workspace over an end-to-end encrypted connection from your **iPhone, iPad, or another Mac**:
+
+- **Runs while disconnected; pings only when you’re needed:** Lock your phone or go offline — your Mac keeps working. Get lock-screen push notifications only when an agent **needs approval, asks a question, or finishes**, jumping straight to that tab.
+- **More than a mobile terminal:** View and control your Mac’s **`localhost` browser** and **iOS Simulator** right from iPhone, send annotated screenshots back to the original conversation, or use the **iOS Share Sheet** to drop photos and files into an agent draft or Host folder.
+- **Full PTY interaction:** Real scrollback, quick-action bars, custom keyboard buttons (`Tab`, `Ctrl-C`, saved snippets), and disciplined viewport fitting so devices never fight over terminal size.
+
+<p align="center">
+  <img src="docs/assets/demo/04-cross-device-en.gif" alt="iOS Viewer taking over a Mac-hosted iOS Simulator, verifying a filter, and sending an annotated screenshot back to the original agent" width="92%" />
+  <br />
+  <sub>iOS Viewer taking over a Mac-hosted simulator and sending annotated feedback back to the original agent (isolated simulator capture) · <a href="docs/assets/demo/04-cross-device-en.mp4">▶ Watch 16s HD MP4</a> · <a href="#step-2-optional-connect-an-iphone-ipad-or-another-mac">Pair a device</a></sub>
+</p>
+
+---
+
+### 3. From solo sessions to coordinated teams: Orbie + Multi-Agent Workflows
+
+When you’re juggling multiple streams — or want development and code review cleanly separated — CtrlX gives you two layers of orchestration:
+
+#### Global Assistant Orbie & Side-Task Orbiters
+
+- **Orbie (summon anywhere):** Bind a global Mac hotkey to open the same conversation from any app (and continue it on iOS). Delegate tasks, inspect local agent progress, manage Workflows, and view replies with Markdown, SVG, Mermaid, and **sandboxed interactive HTML result cards**.
+- **Orbiters (focused side conversations):** Spin up an independent conversation for research or side tasks, or fork an idle, supported conversation into an Orbiter with its context intact. Includes a built-in **Vocabulary Orbiter** to curate your voice-input glossary.
+
+<table>
+<tr>
+<td width="50%">
+<strong>Orbie conversation &amp; live status</strong><br />
+<sub>Summon from any Mac app to delegate work, follow progress, or stop a run.</sub><br /><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png" alt="Light appearance: Orbie displaying a request, Working status, and Stop button" width="100%" /></a><br />
+<sub><a href="docs/assets/demo/01-orbie-en.gif">View 12s GIF</a> · <a href="docs/assets/demo/01-orbie-en.mp4">▶ Watch HD MP4</a> · <a href="docs/services-reference.md#panel-queries-and-navigation">Orbie management docs</a></sub>
+</td>
+<td width="50%">
+<strong>Interactive HTML results in Orbie</strong><br />
+<sub>Open rich, colorful HTML reports and workspace artifacts directly from chat.</sub><br /><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png" alt="Dark appearance: Orbie showing rich colorful HTML Design, Build, and Ship result cards" width="100%" /></a><br />
+<sub>Open structured HTML reports and artifacts straight from the conversation</sub>
+</td>
+</tr>
+</table>
+
+#### Multi-Agent Workflows: play to each agent’s strengths with reliable, cost-aware handoffs
+
+Instead of relying on one agent to both write and judge its own code, save repeatable engineering flows as a **Workflow** (all steps in a run currently execute on the same Host Mac):
+
+<table>
+<tr>
+<td width="60%" valign="middle">
+<ul>
+<li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
+<li><strong>Control quality and cost per step:</strong> Configure <code>Model / Effort</code> independently on each agent step (strong reasoning models for architecture and implementation, lighter tiers for routine checks or commits), and use zero-token <strong>content nodes</strong> to join and forward upstream outputs without invoking a model.</li>
+<li><strong>Reliable handoffs, never blind guesswork:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>explicit completion &amp; human acceptance gates</strong>, fan-out / join / bounded loops (requiring an explicit exit-loop command rather than prose), rule-based retries, mid-run human input, and <strong>recovery after a Host restart</strong>.</li>
+</ul>
+<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
+</td>
+<td width="40%" align="center" valign="middle">
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Visual Workflow map showing development, review, triage, repeat loop, and approval paths" width="260" /></a><br />
+<sub><strong>Visual Workflow Map</strong><br />Shared across setup, live runs, and history</sub>
+</td>
+</tr>
+</table>
+
+---
+
+### 4. Thoughtful details built for heavy daily agent use
+
+Beyond the core loop, CtrlX removes the everyday friction of running coding agents all day:
+
+- **⌘F Quick Fork + Git Worktree + Provider Switching:** Interrupted by another bug? Press `⌘F` to fork with full conversation context, spin up an isolated **Git worktree** right from the Fork menu, and optionally switch to another configured compatible API Provider (secrets stay in your Mac Keychain with per-process isolation).
+- **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice; correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
+- **Shared Room Notes:** Keep text and inline screenshots per project Room, synced incrementally across Mac, iPhone, and iPad with **Active / Pending Acceptance / Done** states — pasting a note into a terminal or Workflow preserves its images.
+- **Unified Dashboard & `ctrlx` CLI:** Monitor Host resources, OTLP session tokens/latency, and deduplicated Codex / Claude Code account quotas and reset timers in one view. The bundled `ctrlx` CLI lets scripts and agents control Rooms, Browser, Simulator, Notes, Workflows, and `--push` mobile notifications.
+- **Restart Recovery & Flexible Windows:** Tear off any tab or entire Room into an independent Mac window (closing merges it back without killing `tmux`). Enable workspace recovery to restore tabs, splits, drafts, and verified native conversations after a Mac reboot.
+
+<table>
+<tr>
+<td width="33%" align="center">
+<strong>iPhone Terminal · Light &amp; Dark</strong><br />
+<sub>Matched app &amp; terminal theme with voice &amp; custom keys</sub><br /><br />
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/07-light-dark.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/07-light-dark.png" alt="iPhone real terminal light and dark comparison with voice, quick phrases, and custom keyboard buttons" width="100%" /></a>
+</td>
+<td width="33%" align="center">
+<strong>Room Notes Card Deck</strong><br />
+<sub>Synced across Mac &amp; iOS with status tracking</sub><br /><br />
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/03-room-notes.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/03-room-notes.png" alt="iPhone Room Notes colorful cards shown in light and dark appearance" width="100%" /></a>
+</td>
+<td width="33%" align="center">
+<strong>Rich Notes with Inline Images</strong><br />
+<sub>Keep visuals and context ready to paste into agents</sub><br /><br />
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/04-note-details.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/04-note-details.png" alt="iPhone Room Note detail view with inline image in light and dark appearance" width="100%" /></a>
+</td>
+</tr>
+</table>
+
+<details>
+<summary>Expand full-resolution Mac split screenshots &amp; light / dark theme comparison</summary>
+
+Choose matching light or dark presets for the Mac app and terminal while web pages, HTML reports, and demo apps keep their own colors. Click any image for full size (note: the four static Mac split captures below illustrate layout using two separate demo projects: a Python task tracker and Orbit Notes).
+
+<table>
+<tr>
+<td width="50%">
+<strong>Light · Agent + Browser</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-light.png" alt="Light Mac app and terminal: agent beside built-in browser" width="100%" /></a>
+</td>
+<td width="50%">
+<strong>Dark · Agent + Browser</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-dark.png" alt="Dark Mac app and terminal: agent beside built-in browser" width="100%" /></a>
+</td>
+</tr>
+<tr>
+<td width="50%">
+<strong>Light · Agent + iOS Simulator</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-light.png" alt="Light Mac app and terminal: agent beside iOS Simulator" width="100%" /></a>
+</td>
+<td width="50%">
+<strong>Dark · Agent + iOS Simulator</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-dark.png" alt="Dark Mac app and terminal: agent beside iOS Simulator" width="100%" /></a>
+</td>
+</tr>
+</table>
+
+</details>
+
+---
+
+## Supported agents & capabilities
+
+CtrlX reuses your existing CLI logins and model provider setups on Mac and ships with **7 deep CLI agent integrations**. Exact capabilities vary by integration and CLI version:
+
+| Agent | Architecture | Status & Notifications | Workflows / Tracked Messages | Model & Reasoning Effort | Fork / Recovery | Guide |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Codex** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Auto-resume | [Setup](docs/plugins/codex.md) |
+| **Claude Code** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Auto-resume | [Setup](docs/plugins/claude-code.md) |
+| **Traex** | Built-in Core | Native hooks · Question notifications | Text + images | Custom Providers · Native `/model` | Native Fork / Resume | [Setup](docs/plugins/traex.md) |
+| **OpenCode** | Core + Sidecar | Plugin bridge · Approval/question forms · OTLP | Text | Native model & variant switching | Same-dir Fork / Resume | [Setup](plugins/opencode/README.md) |
+| **pi** | Core + Sidecar | Extension bridge · OTLP telemetry | Text | Native model & thinking levels | Native Fork / Resume | [Setup](plugins/pi/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Token telemetry | Text | Separate Model & Effort controls | Native Resume / recovery | [Setup](plugins/antigravity/README.md) |
+| **omp** | Sidecar | Extension bridge · Approval/question forms · OTLP | Monitoring & forms | Native terminal control | Native terminal management | [Setup](plugins/omp/README.md) |
+
+> **Beyond these 7:** Any CLI running in `tmux` works as a plain terminal workspace in CtrlX Rooms, and you can build custom integrations using the [sidecar plugin contract](docs/plugins/sidecar-authoring.md). Check each guide above for supported CLI versions and Orbie compatibility.
+
+---
+
+## Get started in 5 minutes
+
+### Step 1: Get running on Mac (no phone required)
+
+On an **Apple Silicon Mac running macOS 26 or later**, install `tmux` and CtrlX (published Mac packages are Developer ID signed and notarized by Apple):
 
 ```bash
 brew install tmux
 curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh | bash
 ```
 
-Open CtrlX to see your Rooms, including existing tmux sessions on the Host. You can start with just a terminal. To use an agent, install its CLI on that Mac, sign in and configure the integration under **Settings → Agents**. Choose **New Room → Start in Directory…** to open a project, or **+ → New Agent…** to add a tab to an existing Room.
+1. **Connect an agent:** Install your preferred CLI on the Mac, finish its login or provider setup, then configure the integration in **Settings → Agents**.
+2. **Open your first Room:** Choose **New Room → Start in Directory…**, then add an agent with **+ → New Agent…** (existing local `tmux` sessions also appear automatically).
+3. **Send a first prompt that shows off the workbench** (type or dictate with the microphone, then review before sending):
 
-For a first request, click the microphone and ask “How do I run this project locally?” Click again to finish, then check the draft and send it.
+   > Find how to run this project locally, start it, open it in CtrlX’s Browser, inspect the home page, and take a screenshot.
 
-Codex, Claude Code and Traex have built-in integrations. Plugins are available for OpenCode, pi and omp. Actions such as answering structured questions and forking depend on the agent. Published Mac packages are Developer ID signed and notarized by Apple.
+   <sub>(For non-web projects, try “How do I run this project locally and run its test suite?”)</sub>
 
-### Connect an iPhone or another Mac
+### Step 2 (optional): Connect an iPhone, iPad, or another Mac
 
-1. **Install the Viewer.** Install CtrlX on another Mac or on an iPhone running **iOS 18 or later**.
-2. **Choose the same Relay.** On both devices, select the hosted Relay at `wss://ctrlx.zengjice.com:7001` or enter the address of your own Relay. If your Relay requires an access key, save it under **Settings → Relay** on the Host before generating a pairing code. [Relay access keys](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
-3. **Enter the pairing code.** Generate a code on the Mac running your agents (the Host) and enter it on the Viewer. Open the original Room to pick up where you left off.
+The Mac running your agents is the **Host**; any paired iPhone, iPad, or second Mac is a **Viewer** (one Viewer can connect to multiple Hosts):
 
-If you already have a CtrlX IPA signed for your iPhone, connect the phone to your Mac over USB and choose **File → Install IPA on iPhone…** in CtrlX on the Mac. You can also build and sign the app locally with Xcode. [Local installation](RELEASE.md#local-overwrite-installation)
+1. **Install the Viewer:** Get [CtrlX on the US App Store](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) for iPhone and iPad (**iOS / iPadOS 18+**; initial release is on the US App Store), or run the Mac installer above on another Mac.
+2. **Pick the same Relay:** Use the hosted Relay at `wss://ctrlx.zengjice.com:7001`, or enter your self-hosted Relay URL on both devices. If your Relay requires an access key, save it under **Settings → Relay** on the Host first. [Relay access keys](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
+3. **Enter the pairing code:** Generate a one-time code on the Host and enter it on the Viewer. Open your Room and pick up right where you left off.
 
-Keep the Host awake, online and running CtrlX while you work remotely. To send iPhone push notifications through a self-hosted Relay, configure APNs. [Push notifications](docs/self-hosting.md#apns)
+> For local development or an IPA already signed for your device, Xcode builds and **File → Install IPA on iPhone…** on Mac are supported. [Local build & installation](RELEASE.md#local-overwrite-installation)
 
-## Privacy and open source
+### Step 3 (next): Enable Orbie and try a Workflow
 
-Both devices connect outbound to the Relay, so the Host needs no open inbound port. Only the paired devices can decrypt workspace content. A self-hosted Relay in its default open mode requires no CtrlX account or subscription. [Architecture and encryption](docs/architecture.md) · [Self-hosting guide](docs/self-hosting.md)
+- **Enable Orbie:** Open **Orbie** from the Mac toolbar, then choose **Set Up Orbie…** or **Enable Orbie** in its panel. Configure your global shortcut under **Settings → Keyboard Shortcuts → Orbie** to summon the same conversation from any app.
+- **Try the Dev + Review Workflow:** In Workflows, pick **Quick start → Develop, review and repair…**, bind existing or new agents to the Developer and Reviewer roles, fill in your task, and inspect or edit the steps before running (including optional commit/merge steps). [Template details](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
 
-Agents use the AI service you configure. If you enable cloud dictation correction, CtrlX sends candidate transcriptions and a short excerpt from the current terminal directly to your chosen service. [Voice input and shortcuts](docs/terminal-quick-actions.md)
+---
 
-The Mac app, iOS app and Relay are open source. [Technical documentation](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Build instructions](AGENTS.md)
+## Core concepts & architecture in 10 seconds
 
-## License and origin
+| Concept | In one line |
+| --- | --- |
+| **Host** | Your primary Mac running agents, terminals, files, Browser, and iOS Simulator. |
+| **Viewer** | A paired iPhone, iPad, or second Mac connecting remotely; one Viewer can connect to multiple Hosts. |
+| **Room** | A project workspace container grouping terminals, agents, tool tabs, and notes — backed by real `tmux`. |
+| **Orbie / Orbiter** | **Orbie** is your global cross-app assistant; an **Orbiter** is an independent conversation for side tasks. |
+| **Workflow** | A reusable multi-agent flow defining roles, per-step models, handoffs, loops, and human acceptance gates. |
 
-CtrlX is an independent distribution based on
-[Gallager](https://github.com/gpambrozio/Gallager), with baseline commit
-`919c7772928531d4d0bb266bdf275691d361901e` dated 2026-08-14. It is maintained
-by ZengJice and is not affiliated with or endorsed by the Gallager project.
+**Available today:** Agents, Orbie, Workflows, and workbench tools run on your **Host Mac**; paired iPhone, iPad, and Mac **Viewers** connect over an end-to-end encrypted **Relay** with zero inbound ports on the Host.
 
-CtrlX is distributed under [GNU AGPL-3.0](LICENSE). Published binaries and the
-hosted Relay identify their corresponding source commit. The Relay exposes
-version and source information through `/version` and `/source`. See
-[NOTICE.md](NOTICE.md), [MODIFICATIONS.md](MODIFICATIONS.md) and
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+**Planned roadmap:** **Cross-User Rooms** (inviting teammates’ agents from their own Host Macs into one shared Room) and an **Android Viewer**, marked with dashed lines at the bottom of the diagram.
 
-## Feature list
+![CtrlX architecture: Orbie, Workflows, and Room workbench on your Host Mac; paired iPhone, iPad, and Mac Viewers over an E2EE Relay; planned Cross-User Rooms and Android Viewer at the bottom.](docs/assets/ctrlx-architecture-en.svg)
 
-| Area | Feature | What you can do |
-| --- | --- | --- |
-| **Workspace** | Project terminals | Open a terminal in your project directory or pick up an existing tmux session on your Mac. |
-| | Agent integrations | Use Codex, Claude Code and Traex in the same project, or add OpenCode, pi and omp through plugins. |
-| | Agent updates | Check, update or repair the Codex and Claude Code CLI installations on your Mac. |
-| | Tabs and splits | Group an agent with its tool tabs and put the terminal beside the result you’re checking. |
-| | Cross-device access | Return to the same tab on iPhone or another Mac while the agent keeps running on the Host between connections. |
-| | Workspace recovery | Enable recovery to get your tabs, splits and CtrlX editor drafts back after a Mac restart. |
-| | Conversation recovery | Supported Codex and Claude Code versions can resume verified conversations automatically, or you can choose **Resume** in the recovery panel. |
-| **Input and feedback** | Context-aware dictation | Let voice correction check branch names and paths against your terminal, then review the draft before sending. |
-| | Prompt editor | Press Ctrl-G in Codex or Claude Code to compose a multiline request in your configured editor and return it to the terminal. |
-| | Quick commands | Pick a command from the current agent’s menu, such as `/diff` in Codex to inspect changes. |
-| | Quick phrases | Insert a saved instruction with a tap, and share your phrase library by enabling sync on both paired devices. |
-| | Custom iPhone keys | Put frequently used text or keys such as Tab and Ctrl-C above the terminal keyboard. |
-| | iPhone share sheet | Share from another app, then add photos to the chosen agent’s draft or upload files to the current Files folder. |
-| | Remote clipboard | Copy text or images from Host files to your device, or paste an image from your clipboard into a Host folder. |
-| | Screenshot annotations | Mark a problem in a file preview, web page or simulator and add the image to the agent draft you choose. |
-| | Room notes | Save useful details, commands and to-dos per Room on the Host; revisit or add to them from Mac and iOS. |
-| **Working with agents** | Orbie, your global agent | Open **Orbie** from the Mac toolbar and choose **Set Up Orbie…** or **Enable Orbie**. Set a global shortcut in **Settings → Keyboard Shortcuts → Orbie** to open the same conversation from any Mac app. |
-| | Orbiters | Fork an Orbiter from your conversation with Orbie so it can handle a side task independently with the context you’ve already shared. |
-| | Quick Fork | Press ⌘F in a Codex or Claude Code tab on Mac to fork a conversation. **Target Provider** lets you choose another provider configured for the same CLI. For separate code changes, create a Git worktree from the Fork menu. |
-| | Model and reasoning effort | On supported agent tabs, put your preferred models and effort levels in the status bar and switch between them when the agent is idle. |
-| | Account switching | With an official Codex or Claude Code account, sign out of the account shared by that CLI configuration on the Host and reopen the conversation to sign in manually. |
-| **Long-running tasks** | Workflows | Save a workflow to use again. Agents on the same Mac follow the roles and handoff conditions you set. |
-| | Workflow recovery | After a Host restart, inspect the completed steps and choose **Continue** to pick up the run. |
-| | Questions and approvals | Tap an iPhone lock-screen notification to open the agent tab waiting for your answer. |
-| | Usage and quotas | Check Host resource usage alongside quotas and reset times reported by Codex and Claude Code. A quota shared by multiple Macs appears only once. |
-| | Keep Mac awake | Prevent the Host from falling asleep due to inactivity during a long run. |
-| **Inspecting results** | Files | Browse, search and transfer Host files, follow links in Markdown previews, or play a video. |
-| | Terminal file links | Open a file link in agent output to preview an image, a Markdown document or a Mermaid diagram. |
-| | Git changes | Inspect file diffs in the Mac Git tab and see how many commits each worktree has yet to merge into the local main branch. |
-| | Host browser | Use the Host’s Chromium from a paired device to open `localhost`, hear page audio and download files. |
-| | iOS Simulator | See and operate the Mac’s simulator from a paired device, or ask an agent to record the steps that reproduce a bug. |
-| | Shared tool control | Take over a web page or simulator, then hand control back to the agent when you’re done. |
-| | Install on iPhone | Pick a local IPA on your Mac and install it on a USB-connected iPhone. |
-| **Connection and privacy** | Encrypted pairing and self-hosting | Connect devices with end-to-end encryption over a hosted or self-hosted Relay without opening inbound ports on the Host. |
-| **Planned** | Cross-user Rooms | Invite a teammate’s agent into the same Room while each agent runs on its owner’s Host. |
-| | Android Viewer | Connect to an existing Mac workspace from an Android device. |
+---
+
+## Full feature map
+
+Expand any area below for the complete capability checklist:
+
+<details>
+<summary><strong>1. Workspace &amp; reliability</strong> — Rooms, splits, detached windows, recovery &amp; keep-awake</summary>
+
+| Feature | What you can do |
+| --- | --- |
+| Project terminals &amp; tmux pickup | Launch terminals in a project directory or pick up existing `tmux` sessions on your Mac. |
+| Tab groups &amp; splits | Group an agent with its tool tabs and view terminal output beside live results; click a collapsed group to return to its most active tab. |
+| Detached native windows | Drag a tab or an entire Room out into its own Mac window; closing merges state back without stopping `tmux` or your agent. |
+| Standalone tool tabs &amp; grants | Open Files, Browser, or iOS Simulator independently and grant temporary agent access when needed. |
+| Workspace &amp; conversation recovery | Restore saved tabs, splits, detached windows, and editor drafts after a Mac restart; supported Codex and Claude Code versions can auto-resume or manually **Resume** verified conversations. |
+| Smart attention sorting | Auto-sort Rooms by Needs Attention → Working → Idle (most recent activity first) → Plain Terminal, or drag to reorder; jump across local and remote Hosts from the global Needs Attention button. |
+| Keep Mac awake | Prevent Host idle sleep during long runs and remote sessions. |
+| Matched themes &amp; custom shortcuts | Pick matching light/dark presets for Mac app and terminal; customize workbench shortcuts with conflict detection. |
+
+</details>
+
+<details>
+<summary><strong>2. Input, feedback &amp; notes</strong> — Context dictation, annotations, phrases, share sheet &amp; Room Notes</summary>
+
+| Feature | What you can do |
+| --- | --- |
+| Context-aware dictation + glossary | Correct voice input using your personal vocabulary plus branch names and paths from the current terminal (optional cloud correction requires explicit opt-in); manage terms with the built-in Vocabulary Orbiter. |
+| In-place screenshot annotations | Circle issues or draw arrows on file previews (images/PDFs), web pages, or simulators and attach the result directly to any chosen agent’s input draft. |
+| Shared Room Notes | Sync project notes, inline images, and to-dos incrementally across Mac, iPhone, and iPad with Active / Pending Acceptance / Done states; pasting into terminals or Workflows preserves images. |
+| Prompt editor (`Ctrl-G`) | Press `Ctrl-G` in Codex or Claude Code to write multiline prompts in your configured editor and return them to the terminal. |
+| Quick commands &amp; synced phrases | Run common agent commands (such as `/diff`) from the menu, or insert saved phrases synced across paired devices. |
+| Custom iPhone keyboard bar | Put frequent snippets and keys (`Tab`, `Ctrl-C`, arrows) right above the iOS terminal keyboard. |
+| iOS Share Sheet | Share photos or files from other iOS apps straight into a chosen agent’s draft or the current Host Files folder. |
+| Remote clipboard | Copy text or images from Host files to your device, or paste clipboard images directly into a Host directory. |
+
+</details>
+
+<details>
+<summary><strong>3. Agent control, quotas &amp; providers</strong> — Fork, worktrees, model bar, Keychain isolation &amp; Dashboard</summary>
+
+| Feature | What you can do |
+| --- | --- |
+| Quick Fork (`⌘F`) + Git worktrees | Fork a supported conversation with context preserved and optionally create a fresh Git worktree right from the Fork menu. |
+| Custom API Providers + Keychain | Configure multiple compatible API Providers for Codex, Claude Code, and Traex; credentials stay in Mac Keychain and inject per process without leaking to disk. |
+| Model &amp; reasoning effort bar | Pin favorite models and reasoning effort levels to the status bar and switch with one click when idle. |
+| Account switching &amp; CLI updates | Check, update, or repair Codex and Claude Code CLIs on Mac; sign out of shared official accounts cleanly to sign back in manually. |
+| Dashboard resources &amp; quotas | Inspect Host CPU/memory/disk, OTLP per-session token/latency metrics, and deduplicated Codex / Claude Code account quotas and reset times across Mac and iOS. |
+
+</details>
+
+<details>
+<summary><strong>4. Multi-agent orchestration &amp; long runs</strong> — Orbie, Orbiters, Workflows &amp; notifications</summary>
+
+| Feature | What you can do |
+| --- | --- |
+| Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; discover local agents, send tracked messages, inspect receipts/history, control Workflows, and open interactive HTML outputs. |
+| Side-task Orbiters | Start an independent conversation or fork an idle conversation into an Orbiter with existing context. |
+| Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, fan out/join/loop, and use zero-model content nodes — with one unified visual map across editor, live runs, and history. |
+| Acceptance gates &amp; resume | Pause at explicit-completion steps for human verification, step in mid-run, pause/continue, inspect latest outputs, and resume runs after a Host restart. |
+| Actionable notifications | Receive notifications only for approvals, questions, or completion; tap an iPhone lock-screen notification to land on the exact agent tab. |
+
+</details>
+
+<details>
+<summary><strong>5. Inspecting results, built-in tools &amp; CLI API</strong> — Files, Git, Browser, Simulator, IPA installer &amp; CLI</summary>
+
+| Feature | What you can do |
+| --- | --- |
+| Files &amp; artifact previews | Browse, search, upload, and download Host files; preview images, PDFs, Markdown (with clickable links), Mermaid diagrams, and videos; click file links directly in terminal output. |
+| Git diffs &amp; worktree counts | Review diffs in the Mac Git tab and see how many unmerged commits each worktree has relative to the local main branch. |
+| Host Chromium browser | Access Host `localhost` pages from any paired device with page audio, downloads, bookmarks, DevTools, and Chrome Web Store / CRX / ZIP extension support. |
+| iOS Simulator &amp; shared control | View and operate the Mac’s simulator remotely, have agents record bug repros, and hand control back and forth cleanly. |
+| Local IPA install to iPhone | Pick a device-signed local `.ipa` on Mac and install it onto a USB-connected iPhone. |
+| `ctrlx` CLI &amp; Unix socket API | Auto-installed `~/.local/bin/ctrlx` for scripting Rooms, input, notifications (including `--push`), Browser, Simulator, Room Notes, Workflows, caches, and Relay speed tests. [CLI reference](docs/ctrlx-cli-api.md) |
+| Relay speed test &amp; cache tools | Measure Relay latency, jitter, upload, and download in settings; inspect and clean download/network caches. |
+
+</details>
+
+---
+
+## Security, privacy & FAQ
+
+<details open>
+<summary><strong>Can the Relay see my code, terminal output, or files?</strong></summary>
+
+No. Paired devices exchange **Curve25519 (X25519)** keys during pairing and derive symmetric session keys via **HKDF**. All workspace payloads are sealed end-to-end with **ChaCha20-Poly1305** before leaving your device. The Relay only routes ciphertext and handles pairing, presence, push delivery, and traffic metadata. Both devices connect outbound so your Host needs no open inbound ports, and you can self-host the Relay anytime. [Architecture &amp; encryption](docs/architecture.md) · [Self-hosting guide](docs/self-hosting.md)
+
+Data sent by agents to model providers follows each CLI’s own configuration. Optional cloud dictation correction is off by default; only after explicit opt-in and consent does CtrlX send candidate transcriptions and a short excerpt from the current terminal directly to your chosen provider. [Voice input details](docs/terminal-quick-actions.md#context-aware-voice-input)
+
+</details>
+
+<details>
+<summary><strong>Do I need an iPhone or iPad to use CtrlX?</strong></summary>
+
+Not at all. A single Apple Silicon Mac gives you the complete workbench: real `tmux` terminals, 7 agent integrations, Orbie, Workflows, built-in Chromium Browser, iOS Simulator, Room Notes, and Dashboard. Pairing an iPhone, iPad, or second Mac is completely optional.
+
+</details>
+
+<details>
+<summary><strong>Where do agents and models run? What does it cost?</strong></summary>
+
+Agent CLIs, your codebase, the browser, and the simulator all run locally on your Host Mac, using your existing CLI accounts or configured model providers (billed by those providers). The CtrlX Mac app, iOS app, and Relay are open source; a self-hosted Relay in its default open mode requires no CtrlX account or subscription. Hosted Relay access keys and traffic quotas follow the operator’s configuration. [Relay setup](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
+
+</details>
+
+<details>
+<summary><strong>What happens if my Mac sleeps or closes its lid?</strong></summary>
+
+For remote access, the Host Mac must stay **awake, online, and running CtrlX**. Enabling **Keep this Mac awake** in settings prevents idle sleep, though it does not guarantee connectivity with the lid closed. Locking or disconnecting your phone never interrupts agents running on the Host.
+
+</details>
+
+<details>
+<summary><strong>How do I install on iOS in regions where it isn’t on the App Store yet? What about push on a self-hosted Relay?</strong></summary>
+
+The initial iOS / iPadOS App Store release is available on the **US App Store** and is not yet listed in other regions such as Mainland China. If it isn’t available in your region — or if you want to build for development — you can build and sign the open-source app locally with Xcode, or install a signed IPA from Mac via **File → Install IPA on iPhone…**. [Local build &amp; install](RELEASE.md#local-overwrite-installation)
+
+The hosted Relay includes push support. To send iOS push notifications through a self-hosted Relay, configure APNs as documented in the [APNs setup guide](docs/self-hosting.md#apns).
+
+</details>
+
+---
+
+## Documentation, license & origin
+
+- **Feature guides:** [Documentation index](docs/README.md) · [Input &amp; quick actions](docs/terminal-quick-actions.md) · [Files &amp; previews](docs/file-browser.md) · [Browser](docs/agent-browser.md) · [iOS Simulator](docs/agent-simulator-design.md) · [Workflows](docs/multi-agent-design.md) · [CLI API](docs/ctrlx-cli-api.md)
+- **Self-hosting &amp; development:** [Self-hosting Relay](docs/self-hosting.md) · [Build instructions](AGENTS.md) · [Local installation &amp; release](RELEASE.md) · [Contributing](CONTRIBUTING.md) · [Release history](MODIFICATIONS.md)
+
+The CtrlX Mac app, iOS app, and Relay are open source under **[GNU AGPL-3.0](LICENSE)**. Published binaries and the hosted Relay identify their corresponding source commit, and the Relay exposes version and source details through `/version` and `/source`.
+
+CtrlX is an independent distribution based on [Gallager](https://github.com/gpambrozio/Gallager), with baseline commit `919c7772928531d4d0bb266bdf275691d361901e` dated 2026-08-14. It is independently maintained and is not affiliated with or endorsed by the Gallager project. See [NOTICE.md](NOTICE.md), [MODIFICATIONS.md](MODIFICATIONS.md), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
