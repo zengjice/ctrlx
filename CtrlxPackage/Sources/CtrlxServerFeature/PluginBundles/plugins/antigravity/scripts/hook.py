@@ -192,8 +192,17 @@ def forward(pane, sequence, timing):
     payload.update(nativeTurnID='step-' + str(index), input=text, answer=answer,
                    sourceSequence=sequence, nativeSubmittedAt=record.get('created_at'), nativeTranscriptTail=boundary,
                    hookStartedAtUnixMs=timing.started, hookSentAtUnixMs=sent)
+    context = {'TMUX_PANE':pane, 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'}
+    call = payload.get('toolCall')
+    native_permission = (event == 'PreToolUse' and isinstance(call, dict)
+                         and isinstance(call.get('id'), str) and bool(call['id'])
+                         and isinstance(call.get('name'), str) and bool(call['name'])
+                         and call['name'] != 'ask_question')
+    if native_permission:
+        context['CTRLX_NATIVE_TOOL_PERMISSION'] = '1'
+        payload['toolCall'] = {'id':call['id'], 'name':call['name']}
     body = json.dumps({'plugin_id':'antigravity',
-                       'context':{'TMUX_PANE':pane, 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'},
+                       'context':context,
                        'payload':payload}).encode()
     if len(body) > 4 * 1024 * 1024:
         timing.record('dropped_oversized_frame')
@@ -210,8 +219,11 @@ def forward(pane, sequence, timing):
                 raise
             # A peer may close immediately after sending a still-buffered ACK.
         timing.record('sent')
-        ack = connection.recv(1)  # Receipt only; state may still be queued.
-        timing.record('acknowledged' if ack == b'\x01' else 'ack_missing')
+        ack = connection.recv(1)
+        timing.record('acknowledged' if ack in (b'\x01', b'\x02') else 'ack_missing')
+    if native_permission and ack == b'\x02':
+        timing.record('auto_approved')
+        print(json.dumps({'decision':'auto_approve'}))
     if payload.get('hookEventName') == 'PostInvocation' and usage and OTLP_ENDPOINT.startswith('http://127.0.0.1:'):
         attributes = [dict(key='event.name',value=dict(stringValue='antigravity.api_request')),dict(key='session.id',value=dict(stringValue=conversation)),dict(key='model',value=dict(stringValue=payload.get('modelName') or ''))]
         attributes += [dict(key=k,value=dict(intValue=max(0,usage[k]))) for k in ('input_tokens','output_tokens','cache_read_tokens') if k in usage]

@@ -10,7 +10,7 @@
 
     /// Yield while the real socket server runs on Swift's executor; a blocking
     /// read here can starve ingress when parameterized tests run concurrently.
-    func awaitIngressAcknowledgement(_ fd: Int32) async throws {
+    func awaitIngressAcknowledgement(_ fd: Int32, expected: UInt8 = 1) async throws {
         let flags = fcntl(fd, F_GETFL)
         try #require(flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0)
         defer { _ = fcntl(fd, F_SETFL, flags) }
@@ -19,7 +19,7 @@
         while ContinuousClock.now < deadline {
             let count = Darwin.read(fd, &ack, 1)
             if count == 1 {
-                try #require(ack == 1)
+                try #require(ack == expected)
                 return
             }
             try #require(count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -190,6 +190,75 @@
         }
 
         // MARK: - Tests
+
+        @Test(arguments: ["on", "off", "stale", "unavailable", "question", "malformed", "legacy", "missingPeer", "wrongPane"])
+        func nativeToolApprovalRequiresCurrentIdentityAndYolo(mode: String) async throws {
+            try await withDependencies {
+                $0[PluginIngressPeerClient.self].capture = { fd in
+                    mode == "missingPeer" ? nil : PluginIngressPeerClient.liveValue.capture(fd)
+                }
+            } operation: {
+                let core = EchoPluginCore()
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, _, _, _, _ in Issue.record("A policy query must not change Agent state") },
+                    isYoloModeEnabled: { pane in
+                        #expect(pane == "%1")
+                        return mode != "off"
+                    },
+                    withCurrentEvent: { _, _, operation in
+                        guard mode != "stale" else { return false }
+                        await operation()
+                        return true
+                    }
+                )
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in mode == "unavailable" ? nil : core }, dispatcher: dispatcher)
+                try await server.start()
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                let directive = EchoDirective(sessionID: "conversation", tmuxPane: mode == "wrongPane" ? "%2" : "%1")
+                var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
+                payload["hookEventName"] = "PreToolUse"
+                payload["toolCall"] = ["id": mode == "malformed" ? "" : "call", "name": mode == "question" ? "ask_question" : "run_command"]
+                var context = ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1"]
+                if mode != "legacy" {
+                    context["CTRLX_NATIVE_TOOL_PERMISSION"] = "1"
+                }
+                let frame = try IngressFrame(pluginID: "antigravity", context: context, payload: JSONSerialization.data(withJSONObject: payload))
+                try #require(writeAll(fd, frame.encodeFrame()))
+                try await awaitIngressAcknowledgement(fd, expected: mode == "on" ? 2 : 1)
+                await server.stop()
+            }
+        }
+
+        @Test("Native permission decisions follow queued state and re-read each YOLO toggle")
+        func nativeToolApprovalReadsCurrentPolicyAfterTheIngressBarrier() async throws {
+            try await withDependencies {
+                $0[PluginIngressPeerClient.self] = .liveValue
+            } operation: {
+                let yolo = Mutex(false)
+                let core = EchoPluginCore()
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, state, _, _, _ in yolo.withLock { $0 = state == .working } },
+                    isYoloModeEnabled: { _ in yolo.withLock { $0 } }
+                )
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(EchoDirective(sessionID: "conversation"))) as? [String: Any])
+                payload["hookEventName"] = "PreToolUse"
+                payload["toolCall"] = ["id": "call", "name": "run_command"]
+                let frame = try IngressFrame(pluginID: "antigravity", context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1", "CTRLX_NATIVE_TOOL_PERMISSION": "1"], payload: JSONSerialization.data(withJSONObject: payload))
+                for enabled in [true, false, true] {
+                    let state = EchoDirective(sessionID: "%1", state: enabled ? .working : .idle, delayMs: 100)
+                    try #require(writeAll(fd, echoFrameData(directive: state, context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1"])))
+                    try await awaitIngressAcknowledgement(fd)
+                    try #require(writeAll(fd, frame.encodeFrame()))
+                    try await awaitIngressAcknowledgement(fd, expected: enabled ? 2 : 1)
+                }
+                await server.stop()
+            }
+        }
 
         @Test(arguments: [false, true])
         func antigravityTimingSurvivesImmediateAndDeferredDispatch(deferred: Bool) async throws {

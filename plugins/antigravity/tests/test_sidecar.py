@@ -105,6 +105,19 @@ class AntigravityTests(unittest.TestCase):
                 self.assertIsNone(self.translate('PreToolUse',toolCall=call))
         self.assertEqual(self.sidecar.QUESTIONS,{})
 
+    def test_native_permission_query_has_identity_but_no_form_or_question(self):
+        context = {'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1',
+                   'CTRLX_NATIVE_TOOL_PERMISSION':'1'}
+        for name in ('run_command','write_file'):
+            self.sidecar.handle_translate_event(1, dict(context=context, payload=dict(
+                hookEventName='PreToolUse', conversationId='conversation', nativeTurnID='step-0',
+                transcriptPath='/native/log.jsonl', input='Task', toolCall=dict(id='call',name=name))))
+            result = self.results[-1]
+            self.assertEqual((result['sessionID'],result['tmuxPane']),('conversation','%1'))
+            for key in ('state','notification','workflow'):
+                self.assertNotIn(key,result)
+            self.assertEqual(result['appActions'],[])
+
     def test_multi_question_notification_is_numbered_and_bounded(self):
         event = self.translate('PreToolUse', toolCall=dict(id='multi',name='ask_question',
                                args=dict(questions=[dict(question='First?'),dict(question='中文'*400)])))
@@ -300,7 +313,7 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
                                      {'enabled','SessionStart','PreInvocation','PostInvocation','Stop','PreToolUse','PostToolUse'})
                     for name in ('PreToolUse','PostToolUse'):
-                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'ask_question')
+                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'.*' if name == 'PreToolUse' else 'ask_question')
                     return ''
 
                 # Match makePluginEnv's sidecar contract: no marketplace/ means

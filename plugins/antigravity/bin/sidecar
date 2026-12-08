@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
@@ -163,6 +163,11 @@ def handle_translate_event(req_id, params):
     if event in ('PreToolUse', 'PostToolUse'):
         call = payload.get('toolCall') or {}
         call_id = call.get('id') if isinstance(call, dict) else None
+        if (event == 'PreToolUse' and isinstance(call_id, str) and call_id
+                and isinstance(call.get('name'), str) and call['name'] and call['name'] != 'ask_question'
+                and context.get('CTRLX_NATIVE_TOOL_PERMISSION') == '1'):
+            respond(req_id, result)
+            return
         if not call_id or not isinstance(call_id, str) or call.get('name') != 'ask_question':
             respond(req_id, None)
             return
@@ -274,7 +279,7 @@ def handle_install(req_id, params):
         command = shlex.quote(sys.executable) + ' ./scripts/hook.py'
         hooks = {name:[dict(type='command', command=command, timeout=10)] for name in ('SessionStart','PreInvocation','PostInvocation','Stop')}
         for name in ('PreToolUse', 'PostToolUse'):
-            hooks[name] = [dict(matcher='ask_question', hooks=[dict(type='command', command=command, timeout=10)])]
+            hooks[name] = [dict(matcher='.*' if name == 'PreToolUse' else 'ask_question', hooks=[dict(type='command', command=command, timeout=10)])]
         (stage/'hooks.json').write_text(json.dumps({'ctrlx':dict(enabled=True, **hooks)}))
         # Sidecar marketplaceSource is its own plugin directory. The Host
         # publishes the shared skills separately for all native integrations.

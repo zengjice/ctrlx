@@ -54,6 +54,16 @@ omp 0.1.2 and OpenCode 0.3.0 bridges implement this contract. Existing running
 extensions need the updated bridge loaded (restart/reload); updating only the
 Host does not add a sequence to an already-loaded old bridge.
 
+Antigravity bridge 0.1.5 may set `CTRLX_NATIVE_TOOL_PERMISSION=1` together
+with `CTRLX_INGRESS_ACK=1` on a non-question `PreToolUse` frame. The reply is one
+byte: `1` retains native policy (and remains compatible with an older Host); `2`
+authorizes the native hook to return `{"decision":"auto_approve"}`. This is a
+policy decision, not evidence of tool execution. The Host drains earlier ingress,
+requires a translated identity-only event, validates its kernel peer/current
+Agent binding, and rechecks the current pane's YOLO flag before replying. Missing,
+disabled or stale bindings fail closed. These queries do not change Agent state
+or publish permission forms; agy still enforces explicit Ask/Deny rules.
+
 Pi is bundled as a sidecar with a native `PiPluginCore` adapter for optional
 workflow, model, Fork and recovery protocols. The adapter preserves the sidecar
 wire contract; declaring `runtime: sidecar` alone does not grant those native

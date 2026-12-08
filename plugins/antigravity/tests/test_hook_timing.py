@@ -39,7 +39,7 @@ class HookTimingTests(unittest.TestCase):
         with patch.dict(os.environ, TMUX_PANE='%114'), patch.object(self.hook.sys, 'stdin', io.StringIO(json.dumps(self.payload))):
             self.hook.main()
 
-    def receive(self):
+    def receive(self, acknowledgement=b'\x01'):
         received = []
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             server.bind(self.hook.SOCKET_PATH)
@@ -57,13 +57,35 @@ class HookTimingTests(unittest.TestCase):
                             result += chunk
                         return result
                     received.append(json.loads(read(struct.unpack('>I', read(4))[0])))
-                    connection.sendall(b'\x01')
+                    connection.sendall(acknowledgement)
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             self.invoke()
             thread.join(4)
             self.assertFalse(thread.is_alive())
         return received[0]
+
+    def test_native_tool_approval_requires_the_explicit_host_decision(self):
+        for name in ('run_command', 'write_file', 'ask_question'):
+            for ack in (b'\x01', b'\x02', b'\x03'):
+                with self.subTest(name=name, ack=ack):
+                    Path(self.hook.SOCKET_PATH).unlink(missing_ok=True)
+                    self.payload.update(hookEventName='PreToolUse', toolCall=dict(id='call', name=name, args={'CommandLine':'private-command-canary'}))
+                    output = io.StringIO()
+                    with patch.object(self.hook.sys, 'stdout', output):
+                        frame = self.receive(ack)
+                    expected = name != 'ask_question'
+                    self.assertEqual(frame['context'].get('CTRLX_NATIVE_TOOL_PERMISSION') == '1', expected)
+                    self.assertEqual('args' not in frame['payload']['toolCall'], expected)
+                    self.assertEqual(output.getvalue().strip(), json.dumps({'decision':'auto_approve'}) if expected and ack == b'\x02' else '')
+
+    def test_missing_native_evidence_cannot_request_auto_approval(self):
+        self.transcript.write_text('')
+        self.payload.update(hookEventName='PreToolUse', toolCall=dict(id='call', name='run_command'))
+        output = io.StringIO()
+        with patch.object(self.hook.sys, 'stdout', output):
+            self.invoke()
+        self.assertEqual(output.getvalue(), '')
 
     def records(self):
         return [json.loads(line) for line in (self.logs/'hook-timing.jsonl').read_text().splitlines()]

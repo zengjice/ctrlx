@@ -2,6 +2,7 @@
     import CtrlxNetworking
     import CtrlxPluginProtocol
     import Foundation
+    import Synchronization
 
     /// The single, agent-blind consumer of every `PluginEvent` (spec §5). A core
     /// returns one from `handleIngress` or pushes one via `host.emit`; this
@@ -108,6 +109,17 @@
         }
 
         // MARK: - Dispatch
+
+        public func nativeToolAutoApproval(_ event: PluginEvent, ingressPeer: PluginIngressPeer?) async -> Bool {
+            guard let ingressPeer, let pane = event.tmuxPane else { return false }
+            let decision = Mutex(false)
+            let check = isYoloModeEnabled
+            let current = await withCurrentEvent(event, ingressPeer) {
+                let enabled = await check(pane)
+                decision.withLock { $0 = enabled }
+            }
+            return current && decision.withLock { $0 }
+        }
 
         /// Fan one envelope out to the sinks (spec §5).
         public func dispatch(_ event: PluginEvent, ingressPeer: PluginIngressPeer? = nil, origin: PluginEventOrigin? = nil) async {
