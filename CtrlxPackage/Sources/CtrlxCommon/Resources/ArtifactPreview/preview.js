@@ -1,7 +1,53 @@
 "use strict";
 
+let pendingPreviewScroll = null;
+let recordsPreviewScroll = false;
+
+function reportPreviewScroll() {
+  if (!recordsPreviewScroll || pendingPreviewScroll) return;
+  window.webkit?.messageHandlers?.artifactScroll?.postMessage({ x: window.scrollX, y: window.scrollY });
+}
+
+function restorePendingPreviewScroll() {
+  if (!pendingPreviewScroll) return;
+  const { x, y } = pendingPreviewScroll;
+  window.scrollTo(x, y);
+  // Keep the checkpoint when placeholders or failed image reads leave the page too short.
+  if (Math.abs(window.scrollX - x) < 1 && Math.abs(window.scrollY - y) < 1) {
+    pendingPreviewScroll = null;
+    reportPreviewScroll();
+  }
+}
+
+window.restorePreviewScroll = function (x, y) {
+  recordsPreviewScroll = true;
+  pendingPreviewScroll = { x: Math.max(0, x), y: Math.max(0, y) };
+  restorePendingPreviewScroll();
+};
+
+function cancelPreviewScrollRestore() {
+  if (!pendingPreviewScroll) return;
+  pendingPreviewScroll = null;
+  reportPreviewScroll();
+}
+
+const previewLayoutObserver = new ResizeObserver(restorePendingPreviewScroll);
+window.addEventListener("resize", restorePendingPreviewScroll, { passive: true });
+window.addEventListener("scroll", reportPreviewScroll, { passive: true });
+for (const type of ["wheel", "touchstart", "pointerdown", "click"]) {
+  window.addEventListener(type, cancelPreviewScrollRestore, { capture: true, passive: true });
+}
+window.addEventListener("keydown", event => {
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+    cancelPreviewScrollRestore();
+  }
+});
+
 window.renderPreview = async function (content, kind, dark) {
+  pendingPreviewScroll = null;
+  recordsPreviewScroll = false;
   const container = document.getElementById("content");
+  previewLayoutObserver.observe(container);
   container.replaceChildren();
   container.setAttribute("role", kind === "markdown" ? "article" : "img");
   container.setAttribute("aria-label", kind === "markdown" ? "Markdown preview" : "Artifact preview");

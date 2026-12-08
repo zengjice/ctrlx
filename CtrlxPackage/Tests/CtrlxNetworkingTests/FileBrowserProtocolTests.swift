@@ -4,6 +4,15 @@ import Testing
 
 struct FileBrowserProtocolTests {
     @Test
+    func optionalMarkdownPathsAreCompatibleWithOlderHosts() throws {
+        let legacy = Data(#"{"path":"/host/readme.md","name":"readme.md","kind":"markdown","size":4,"revision":"1","isSymbolicLink":false}"#.utf8)
+        let decoded = try JSONDecoder().decode(FileBrowserEntry.self, from: legacy)
+        #expect(decoded.canonicalPath == nil && decoded.markdownImageRoot == nil)
+        let current = FileBrowserEntry(path: decoded.path, name: decoded.name, kind: decoded.kind, size: 4, revision: "1", canonicalPath: "/host/readme.md", markdownImageRoot: "/host")
+        #expect(try JSONDecoder().decode(FileBrowserEntry.self, from: JSONEncoder().encode(current)) == current)
+    }
+
+    @Test
     func requestsRoundTripWithoutNewRelayMessageTypes() throws {
         let operations: [FileBrowserOperation] = [
             .list(path: nil, offset: 0, includeHidden: false),

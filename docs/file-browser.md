@@ -158,9 +158,9 @@ Mac / iOS Viewer 的 Copy Path、Copy Text、Copy Image 写入当前 Viewer 的�
 也不提供跨机器文件夹剪切。文本预览仍为只读。
 
 iOS Files 的图片内容预览支持本地双指缩放（适配至 4 倍）、放大后的单指移动，
-双击可放大至 3 倍或恢复适配。文本 / Markdown 预览支持双指调整阅读字号
-（默认字号的 1–3 倍），保留滚动和文本选择；状态仅属于当前预览，换文件或
-旋转 / 改变视图尺寸后恢复默认。PDF / Office 沿用原生预览手势，目录列表、
+双击可放大至 3 倍或恢复适配。文本预览支持双指调整阅读字号
+（默认字号的 1–3 倍）；Markdown 使用 WebKit 原生页面缩放和文本选择。字号状态
+仅属于当前预览，换文件或旋转 / 改变视图尺寸后恢复默认。PDF / Office 沿用原生预览手势，目录列表、
 工具栏和文件内容不受缩放影响。预览截图捕获当前可见的缩放 / 字号结果。
 
 共享图片限制为原始 384 KiB、JSON 编码后 576 KiB（含 Base64 和斜杠转义）；同时满足
@@ -693,15 +693,30 @@ Directory listing, hidden files, recursive filename/text search, UTF-8 text and
 Markdown, image and PDF previews, copy path/text. The local Mac Host also previews
 video/audio using AVKit and the validated local file URL, without loading media
 into memory or applying remote preview limits. Mac supports tree expansion;
-iOS opens folders as full-area lists. Markdown attachments do not automatically
+iOS opens folders as full-area lists. Files Markdown previews use the same bundled
+Marked/DOMPurify renderer as path-link previews, including sanitized static HTML,
+image tables, alignment, `details`/`summary` and fenced Mermaid diagrams. Markdown
+text remains selectable, with WebKit pinch zoom on iOS. Embedded images never
 fetch network resources or read Viewer-local `file://` URLs.
+
+Host `.info` responses optionally include `canonicalPath` and, for Markdown,
+`markdownImageRoot`. The image boundary is the canonical Git root, or the document
+folder when it is proven to be outside Git. Root inspection failures leave the text
+readable but deny automatic image reads. Each image is resolved relative to the
+canonical document, checked against that boundary before reading, and revalidated
+against its Host revision and canonical path afterward. Old Hosts omit the fields:
+HTML/text still renders, while embedded images show an update/refresh hint.
+The shared renderer retains its 24-image and 16-diagram limits, bounded transfers,
+sanitization and four-request concurrency. The retained Files preview pauses
+unfinished image reads when hidden and resumes them when visible; reconnecting
+rebuilds the preview against the new Files connection epoch. Legacy local Mac
+file tabs use the same renderer and Host metadata path.
 Markdown file links resolve relative to the current document's directory on its
 source Host. Clicking one previews the target in the same Files tab; folder links
 open that directory. Missing targets show an error without replacing the current
 preview, and navigating away cancels pending link navigation. Web links retain
-their usual URL handling. Same-document heading links do not reload the preview;
-scrolling to a heading is not yet supported.
-Markdown preview text can be selected and copied with Textual's native selection
+their usual URL handling. Same-document heading links scroll within the preview without reloading it.
+Markdown preview text can be selected and copied with WebKit's native selection
 interaction (drag and Copy/Command-C on Mac, long press and Copy on iOS).
 On Mac Host and Viewer, vertical scrolling over a Markdown code block scrolls the
 document; horizontal scrolling remains within the code block. This routing applies

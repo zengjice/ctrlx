@@ -4,7 +4,6 @@
     import ImageIO
     import PDFKit
     import SwiftUI
-    import Textual
     import UniformTypeIdentifiers
 
     /// Host files on all three surfaces. Only a local source can supply a native URL.
@@ -654,7 +653,7 @@
                     } else if let data = tab.previewData, let info = tab.preview {
                         FileBrowserPreview(data: data, kind: info.kind, path: info.path, capture: capture, position: session.position, onOpenFileLink: { [actions = session.actions] url in
                             actions.link = .init(url: url, documentPath: path)
-                        }).id(info.path)
+                        }, markdownDocument: .init(info: info, source: source)).id(info.path)
                     } else {
                         #if os(macOS)
                             if let url = tab.previewURL {
@@ -749,6 +748,7 @@
         let capture: FilePreviewCapture
         let position: FileBrowserPreviewPosition
         let onOpenFileLink: (URL) -> Void
+        let markdownDocument: FileBrowserMarkdownDocument
         @State private var image: CGImage?
         @State private var imageFailed = false
         @FocusState private var imageFocused: Bool
@@ -766,35 +766,18 @@
         var body: some View {
             Group {
                 switch kind {
-                case .text,
-                     .markdown:
+                case .markdown:
+                    FileBrowserMarkdownPreview(data: data, info: markdownDocument.info, source: markdownDocument.source, capture: capture, position: position, onOpenFileLink: onOpenFileLink)
+                case .text:
                     FilePreviewSnapshotView(capture: capture) {
                         ScrollView([.vertical, .horizontal]) {
-                            if kind == .markdown {
-                                StructuredText(markdown: String(decoding: data, as: UTF8.self), baseURL: URL(fileURLWithPath: path, isDirectory: false))
-                                    .textual.textSelection(.enabled)
-                                    .environment(\.openURL, OpenURLAction { url in
-                                        onOpenFileLink(url)
-                                        return .handled
-                                    })
-                                #if os(iOS)
-                                    .textual.fontScale(displayedReadingScale)
-                                #endif
-                                    .textual.imageAttachmentLoader(FilePreviewAttachments())
-                                    .textual.emojiAttachmentLoader(FilePreviewAttachments())
-                                    .padding()
-                                #if os(macOS)
-                                    .background(MarkdownScrollSupport())
-                                #endif
-                            } else {
-                                Text(String(decoding: data, as: UTF8.self))
-                                #if os(iOS)
-                                    .font(.system(size: bodySize * displayedReadingScale, design: .monospaced))
-                                #else
-                                    .font(.system(.body, design: .monospaced))
-                                #endif
-                                    .textSelection(.enabled).padding().frame(maxWidth: .infinity, alignment: .topLeading)
-                            }
+                            Text(String(decoding: data, as: UTF8.self))
+                            #if os(iOS)
+                                .font(.system(size: bodySize * displayedReadingScale, design: .monospaced))
+                            #else
+                                .font(.system(.body, design: .monospaced))
+                            #endif
+                                .textSelection(.enabled).padding().frame(maxWidth: .infinity, alignment: .topLeading)
                         }
                         .scrollPosition($scrollPosition)
                         .onScrollGeometryChange(for: CGPoint.self) { geometry in
@@ -814,7 +797,7 @@
                             guard !restoredScroll else { return }
                             let saved = position.scroll
                             if saved != .zero {
-                                // Textual resolves its text geometry after the first layout.
+                                // Restore after the first text layout.
                                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                                 guard !restoredScroll else { return }
                                 scrollPosition.scrollTo(point: saved)
@@ -876,13 +859,6 @@
                 }.value
                 imageFailed = image == nil
             }
-        }
-    }
-
-    /// A remote Markdown file must not silently fetch URLs or resolve file:// on the Viewer.
-    private struct FilePreviewAttachments: AttachmentLoader {
-        func attachment(for url: URL, text: String, environment: ColorEnvironmentValues) async throws -> AnyAttachment {
-            throw FileBrowserError.message("Open image files directly to preview attachments.")
         }
     }
 

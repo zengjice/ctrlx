@@ -406,7 +406,7 @@
                 try await wait(renderer)
                 let deadline = ContinuousClock.now + .seconds(10)
                 while ContinuousClock.now < deadline {
-                    if try (await renderer.webView.evaluateJavaScript("document.querySelector('.markdown-image img[src]') !== null && document.body.textContent.includes('Image missing')")) as? Bool == true {
+                    if try (await renderer.webView.evaluateJavaScript("document.querySelector('img[src^=\"data:image/png\"]') !== null && document.querySelector('img[src^=\"data:image/svg+xml\"]') !== null && document.body.textContent.includes('Image missing')")) as? Bool == true {
                         break
                     }
                     try await Task.sleep(for: .milliseconds(25))
@@ -843,17 +843,17 @@
             let hosting = try #require(window.contentView)
             try await waitUntil {
                 guard let web = webView(in: hosting) else { return false }
-                return try await web.evaluateJavaScript("document.body.textContent.includes('Not connected')") as? Bool == true
+                return try await web.evaluateJavaScript("document.querySelector('h1')?.textContent === 'Document' && document.body.textContent.includes('Not connected')") as? Bool == true
             }
             let web = try #require(webView(in: hosting))
             _ = try await web.evaluateJavaScript("window.originalHeading = document.querySelector('h1'); true")
             fixture.workspaceReady = false
             fixture.connectionID = UUID()
-            _ = try await web.evaluateJavaScript("document.querySelector('h1').textContent")
+            _ = try await web.evaluateJavaScript("document.querySelector('h1')?.textContent ?? ''")
             #expect(fixture.imageReads == 1)
             fixture.workspaceReady = true
             try await waitUntil {
-                try await web.evaluateJavaScript("document.querySelector('img').naturalWidth === 20 && !document.querySelector('.markdown-error')") as? Bool == true
+                try await web.evaluateJavaScript("document.querySelector('img')?.naturalWidth === 20 && !document.querySelector('.markdown-error')") as? Bool == true
             }
             #expect(fixture.imageReads == 2)
             #expect(fixture.documentReads == 1)

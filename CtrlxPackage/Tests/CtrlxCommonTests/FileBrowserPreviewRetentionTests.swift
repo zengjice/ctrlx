@@ -6,6 +6,7 @@
     import SwiftUI
     import Testing
     import Vision
+    import WebKit
     @testable import CtrlxCommon
 
     @MainActor
@@ -21,7 +22,7 @@
             // Captures composite the preview over a dark background.
             fixture.window.appearance = NSAppearance(named: .darkAqua)
             let capture = fixture.tab.previewSession.capture
-            try await wait { fixture.tab.previewData == fixture.data && fixture.previewScroll != nil }
+            try await wait { await fixture.isRendered() && fixture.tab.previewData == fixture.data }
             try await expectHeading("Document", in: capture)
 
             for document in documents {
@@ -29,7 +30,7 @@
                 fixture.tab.selectedFile = document.path
                 try await wait {
                     guard let current = retainedContainer(in: fixture.host) else { return false }
-                    return fixture.tab.previewData == document.data && fixture.previewScroll != nil && current !== previous
+                    return await fixture.isRendered() && fixture.tab.previewData == document.data && current !== previous
                 }
                 try await expectHeading(document.title, in: capture)
                 #expect(fixture.tab.previewError == nil)
@@ -41,9 +42,9 @@
             let fixture = Fixture(remote: remote)
             defer { fixture.close() }
             try await wait { fixture.tab.previewData == fixture.data && fixture.tab.previewSession.owner != nil }
-            let scroll = try #require(fixture.previewScroll)
-            scroll.contentView.scroll(to: .init(x: 0, y: 350))
-            scroll.reflectScrolledClipView(scroll.contentView)
+            try await wait { await fixture.isRendered() }
+            _ = try await snapshot(fixture.tab.previewSession.capture)
+            _ = try await fixture.web?.evaluateJavaScript("window.scrollTo(0, 350); true")
             try await wait { fixture.tab.previewSession.position.scroll.y >= 349 }
             let reads = fixture.reads.value
             let container = try #require(retainedContainer(in: fixture.host))
@@ -53,9 +54,9 @@
                 try await wait { fixture.tab.previewSession.owner == nil }
                 #expect(fixture.tab.previewSession.hasContent)
                 fixture.state.visible = true
-                try await wait { fixture.tab.previewSession.owner != nil && fixture.previewScroll != nil }
+                try await wait { await fixture.isRendered() && fixture.tab.previewSession.owner != nil }
                 #expect(retainedContainer(in: fixture.host) === container)
-                try await wait { abs((fixture.previewScroll?.contentView.bounds.minY ?? 0) - 350) < 2 }
+                try await wait { try await fixture.web?.evaluateJavaScript("Math.abs(window.scrollY - 350) < 2") as? Bool == true }
                 #expect(fixture.reads.value == reads)
             }
 
@@ -65,9 +66,22 @@
             #expect(fixture.tab.previewData == nil)
             #expect(!fixture.tab.previewSession.hasContent)
             fixture.state.visible = true
-            try await wait { fixture.tab.previewData == fixture.data && fixture.previewScroll != nil }
-            try await wait { abs((fixture.previewScroll?.contentView.bounds.minY ?? 0) - 350) < 2 }
+            try await wait { await fixture.isRendered() && fixture.tab.previewData == fixture.data }
+            try await wait { try await fixture.web?.evaluateJavaScript("Math.abs(window.scrollY - 350) < 2") as? Bool == true }
             #expect(fixture.reads.value == reads + 1)
+        }
+
+        @Test("Evicting a hidden Markdown document releases its WebKit view")
+        func evictedMarkdownIsReleased() async throws {
+            let fixture = Fixture(remote: true)
+            defer { fixture.close() }
+            try await wait { await fixture.isRendered() }
+            weak var web = fixture.web
+            #expect(web != nil)
+            fixture.state.visible = false
+            try await wait { fixture.tab.previewSession.owner == nil }
+            fixture.tab.previewSession.evict()
+            try await wait { web == nil }
         }
 
         @Test("Local media waits for its URL and keeps the same paused player across tab switches")
@@ -235,13 +249,20 @@
                 window.orderBack(nil)
             }
 
-            var previewScroll: NSScrollView? {
-                scrolls(in: host).filter { $0.documentView?.bounds.height ?? 0 > 1_000 }
-                    .max { $0.convert(.zero, to: host).x < $1.convert(.zero, to: host).x }
+            var web: WKWebView? {
+                web(in: host)
             }
 
-            private func scrolls(in view: NSView) -> [NSScrollView] {
-                (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrolls(in: $0) }
+            private func web(in view: NSView) -> WKWebView? {
+                if let web = view as? WKWebView {
+                    return web
+                }
+                return view.subviews.lazy.compactMap { self.web(in: $0) }.first
+            }
+
+            func isRendered() async -> Bool {
+                guard let web else { return false }
+                return (try? await web.evaluateJavaScript("document.body.classList.contains('markdown') && document.documentElement.scrollHeight > 1000")) as? Bool == true
             }
 
             func close() {
@@ -250,14 +271,14 @@
             }
         }
 
-        private func wait(_ condition: () -> Bool) async throws {
+        private func wait(_ condition: () async throws -> Bool) async throws {
             for _ in 0..<300 {
-                if condition() {
+                if try await condition() {
                     return
                 }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            try #require(condition(), "Preview did not reach the expected lifecycle state")
+            try #require(try await condition(), "Preview did not reach the expected lifecycle state")
         }
 
         private func retainedContainer(in view: NSView) -> NSView? {
@@ -267,8 +288,17 @@
             return view.subviews.lazy.compactMap { retainedContainer(in: $0) }.first
         }
 
+        private func snapshot(_ capture: FilePreviewCapture) async throws -> Data {
+            var data: Data?
+            try await wait {
+                data = try? await capture.capture(filename: "preview.md")
+                return data != nil
+            }
+            return try #require(data)
+        }
+
         private func expectHeading(_ heading: String, in capture: FilePreviewCapture) async throws {
-            let image = try await BrowserAnnotationRenderer.decode(capture.capture(filename: "preview.md"))
+            let image = try await BrowserAnnotationRenderer.decode(snapshot(capture))
             var request = RecognizeTextRequest()
             request.recognitionLevel = .fast
             let observations = try await request.perform(on: image)

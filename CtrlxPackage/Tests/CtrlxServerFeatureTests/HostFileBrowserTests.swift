@@ -4,11 +4,57 @@ import CtrlxCommon
 import CtrlxNetworking
 import Darwin
 import Dependencies
+import DependenciesTestSupport
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
 
+@Suite(.dependencies {
+    $0[ProcessRunner.self] = .liveValue
+    $0.continuousClock = ContinuousClock()
+})
 struct HostFileBrowserTests {
+    @Test("Markdown metadata grants a canonical Git root, or the document directory outside Git", arguments: [false, true])
+    func markdownImageBoundary(git: Bool) async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("docs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let document = folder.appendingPathComponent("readme.md")
+        try Data("# Test".utf8).write(to: document)
+        let alias = folder.appendingPathComponent("alias.md")
+        try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: document.path)
+        try await withDependencies {
+            $0[ProcessRunner.self] = .liveValue
+            $0.continuousClock = ContinuousClock()
+        } operation: {
+            if git {
+                _ = try await ProcessRunner.liveValue.runOrThrow(executable: "/usr/bin/git", arguments: ["-C", root.path, "init", "-q"])
+            }
+            let host = HostFileBrowser()
+            guard case let .info(info) = try await host.request(.info(path: alias.path)) else { throw FileBrowserError.message("Missing metadata") }
+            #expect(info.canonicalPath == document.resolvingSymlinksInPath().path)
+            #expect(info.markdownImageRoot == (git ? root : folder).resolvingSymlinksInPath().path)
+            #expect(info.isSymbolicLink)
+        }
+    }
+
+    @Test("Failed Git inspection leaves text readable without embedded-image permission")
+    func unavailableMarkdownRoot() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let document = root.appendingPathComponent("readme.md")
+        try Data("# Test".utf8).write(to: document)
+        try await withDependencies {
+            $0[ProcessRunner.self].run = { _, _, _, _ in throw FileBrowserError.message("Git unavailable") }
+        } operation: {
+            let host = HostFileBrowser()
+            guard case let .info(info) = try await host.request(.info(path: document.path)) else { throw FileBrowserError.message("Missing metadata") }
+            #expect(info.markdownImageRoot == nil)
+            #expect(try await host.localPreview(info) == Data("# Test".utf8))
+        }
+    }
+
     @Test
     func markdownSaveUpdatesThePreviewAndRejectsAStaleRevision() async throws {
         let root = try fixture()

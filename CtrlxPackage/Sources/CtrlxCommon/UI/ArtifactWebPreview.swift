@@ -22,6 +22,8 @@
         @ObservationIgnored private var imageLoader: (@MainActor (String) async throws -> Data)?
         @ObservationIgnored private var imageConnectionID: @MainActor () -> UUID? = { nil }
         @ObservationIgnored private var imageReferences: [String] = []
+        @ObservationIgnored private var completedImages: Set<String> = []
+        @ObservationIgnored var onScroll: (@MainActor (CGPoint) -> Void)?
         private struct FailedImage {
             let connectionID: UUID?
         }
@@ -36,6 +38,9 @@
             configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
             self.webView = WKWebView(frame: .zero, configuration: configuration)
             super.init()
+            let scroll = ArtifactScrollHandler()
+            scroll.renderer = self
+            configuration.userContentController.add(scroll, name: "artifactScroll")
             #if os(macOS)
                 webView.allowsMagnification = true
             #else
@@ -95,6 +100,8 @@
             imageRetryTask?.cancel()
             imageRetryTask = nil
             imageReferences = []
+            completedImages = []
+            onScroll = nil
             failedImages = [:]
             loadingImages = false
             timeoutTask?.cancel()
@@ -189,6 +196,41 @@
             }
         }
 
+        func pauseMarkdownImages() {
+            guard isReady else { stop()
+                return
+            }
+            generation = UUID()
+            renderTask?.cancel()
+            imageRetryTask?.cancel()
+            onScroll = nil
+            loadingImages = false
+        }
+
+        func resumeMarkdownImages() {
+            guard isReady, !loadingImages else { return }
+            let pending = imageReferences.filter { !completedImages.contains($0) }
+            guard !pending.isEmpty else { retryImagesAfterReconnect()
+                return
+            }
+            loadingImages = true
+            let token = generation
+            imageRetryTask = Task { [weak self] in
+                guard let self else { return }
+                do { try await self.loadMarkdownImages(pending, generation: token) }
+                catch {
+                    guard self.generation == token, !Task.isCancelled else { return }
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+
+        func restoreScroll(_ point: CGPoint, onScroll: @escaping @MainActor (CGPoint) -> Void) async throws {
+            self.onScroll = onScroll
+            _ = try await webView.callAsyncJavaScript("window.restorePreviewScroll(x, y); return true;", arguments: ["x": point.x, "y": point.y], in: nil, contentWorld: .page)
+            try Task.checkCancellation()
+        }
+
         private func loadMarkdownImages(_ references: [String], generation token: UUID) async throws {
             defer {
                 if generation == token {
@@ -251,6 +293,8 @@
                 arguments: ["reference": reference, "base64": image?.base64EncodedString() ?? "", "svg": svg, "error": failure ?? ""],
                 in: nil, contentWorld: .page
             )
+            guard generation == token else { return }
+            completedImages.insert(reference)
         }
 
         func webView(_: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -274,6 +318,17 @@
         func webViewWebContentProcessDidTerminate(_: WKWebView) {
             stop()
             error = "The preview renderer stopped. Refresh to try again."
+        }
+    }
+
+    @MainActor
+    final private class ArtifactScrollHandler: NSObject, WKScriptMessageHandler {
+        weak var renderer: ArtifactWebRenderer?
+        func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard
+                message.frameInfo.isMainFrame, let body = message.body as? [String: Double],
+                let x = body["x"], let y = body["y"], x.isFinite, y.isFinite else { return }
+            renderer?.onScroll?(CGPoint(x: max(0, x), y: max(0, y)))
         }
     }
 
