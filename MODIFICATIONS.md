@@ -7,6 +7,18 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.26 — Agent recovery and Antigravity plugin updates
+
+- Orbie and Orbiters can resume the original Agent conversation once after a
+  recognized authentication failure. The failed message stays available without
+  being sent again.
+- Check and update the native Antigravity plugin from Mac settings. Restart
+  Antigravity after updating to load the new hooks, including the fix that
+  respects each pane's Yolo Mode for tool approvals.
+- Workflows keep the outer Agent bound when it launches another Agent CLI
+  as a helper. Brief process detection races can retry within the existing
+  verification time limit.
+
 ## 3.1.25 — Markdown in Files and image recovery
 
 - Preview Markdown directly in Files, including static HTML tables, collapsible
