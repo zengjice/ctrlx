@@ -198,6 +198,9 @@ def forward(pane, sequence, timing):
                          and isinstance(call.get('id'), str) and bool(call['id'])
                          and isinstance(call.get('name'), str) and bool(call['name'])
                          and call['name'] != 'ask_question')
+    if event == 'PostToolUse' and isinstance(call, dict) and call.get('name') != 'ask_question':
+        payload['toolCall'] = {'id':call.get('id'), 'name':call.get('name')}
+        payload.pop('toolResult', None)
     if native_permission:
         context['CTRLX_NATIVE_TOOL_PERMISSION'] = '1'
         payload['toolCall'] = {'id':call['id'], 'name':call['name']}

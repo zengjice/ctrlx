@@ -627,7 +627,7 @@ public struct MacOrbiePanelView: View {
         guard let orbie = coordinator.orbie, let record = orbie.record else { return }
         perform {
             let options = try await coordinator.workflowAgentCreation(hostID: record.hostID)
-            let engines = options.agents.filter { ["codex", "claude-code", "traex"].contains($0.id) }
+            let engines = options.agents.filter { OrbieChatWire.engineIDs.contains($0.id) }
             creation = NewAgentTabConfiguration(
                 id: .init(hostID: "local", sessionName: "Orbie"), initialDirectory: orbie.directory,
                 agents: engines, directorySource: options.directorySource,

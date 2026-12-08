@@ -481,7 +481,7 @@
         }
 
         private func prepareCreation(_ captured: OrbieChatSnapshot) {
-            let engines = sessions.launchAgents(for: host.id).filter { ["codex", "claude-code", "traex"].contains($0.id) }
+            let engines = sessions.launchAgents(for: host.id).filter { OrbieChatWire.engineIDs.contains($0.id) }
             creation = .init(
                 id: .init(hostID: host.id, sessionName: "Orbie"),
                 initialDirectory: captured.directory,

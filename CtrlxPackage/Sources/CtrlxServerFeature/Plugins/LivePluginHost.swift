@@ -32,6 +32,8 @@
         private let onSendText: SendTextSink
         private let onSendKeys: SendKeysSink
         private let onAgentPanes: AgentPanesSink
+        private let captureObservedPeer: @Sendable (PluginEventOrigin) async -> PluginIngressPeer?
+        private let captureTerminal: @Sendable (String) async -> [String]?
         private let captureOrigin: @Sendable (String) async -> PluginEventOrigin?
 
         public init(
@@ -42,6 +44,8 @@
             onSendText: @escaping SendTextSink = { _, _, _ in },
             onSendKeys: @escaping SendKeysSink = { _, _, _ in },
             onAgentPanes: @escaping AgentPanesSink = { _ in nil },
+            captureObservedPeer: @escaping @Sendable (PluginEventOrigin) async -> PluginIngressPeer? = { _ in nil },
+            captureTerminal: @escaping @Sendable (String) async -> [String]? = { _ in nil },
             captureOrigin: @escaping @Sendable (String) async -> PluginEventOrigin? = { _ in nil }
         ) {
             self.pluginID = pluginID
@@ -52,6 +56,8 @@
             self.onSendKeys = onSendKeys
             self.onAgentPanes = onAgentPanes
             self.captureOrigin = captureOrigin
+            self.captureObservedPeer = captureObservedPeer
+            self.captureTerminal = captureTerminal
         }
 
         // MARK: - PluginHost
@@ -65,6 +71,14 @@
         }
 
         public func emit(_ event: PluginEvent, origin: PluginEventOrigin?) async {
+            if let origin, event.workflow == nil, event.appActions.isEmpty {
+                guard
+                    event.pluginID == pluginID, origin.pluginID == pluginID,
+                    event.tmuxPane == origin.paneID, event.sessionID == origin.conversationID,
+                    let peer = await captureObservedPeer(origin) else { return }
+                await dispatcher.dispatch(event, ingressPeer: peer, origin: origin)
+                return
+            }
             await dispatcher.dispatch(event, origin: origin)
         }
 
@@ -78,6 +92,10 @@
 
         public func sendKeys(sessionID: String, _ keys: [PluginTmuxKey]) async {
             await onSendKeys(pluginID, sessionID, keys)
+        }
+
+        public func terminalSnapshot(paneID: String) async -> [String]? {
+            await captureTerminal(paneID)
         }
 
         public func agentPanes() async -> [String] {

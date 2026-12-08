@@ -1,10 +1,10 @@
 # Antigravity CLI integration
 
 CtrlX bundles `antigravity` for Google's **`agy` CLI**, not the Antigravity IDE or
-Gemini CLI. The verified native version is **agy 1.5.25**; automation is admitted
-for 1.5.x. Python 3.9+ is required by the hook adapter. Hook bridge 0.1.1
-is required for completion verification; reinstall it and restart running `agy`
-processes after updating the app.
+Gemini CLI. The verified native version is **agy 1.5.26**; automation is admitted
+for 1.5.x. Python 3.9+ is required by the hook adapter. The expanded capabilities
+below require bridge **0.2.0**; reinstall it and restart `agy` at a safe task
+boundary after updating the app.
 
 ## Available capabilities
 
@@ -30,8 +30,9 @@ processes after updating the app.
   when a Sidecar restart lost both the pending call IDs and the completion hook;
   the Host clears only questions with earlier source sequences, preserving the
   next turn's question if an old Stop is dispatched late.
-  A Stop with pending work does not clear questions. This does not synthesize remote answer forms
-  or change the native permission policy. Update the Host, reinstall the native
+  A Stop with pending work does not clear questions. Bridge 0.2.0 additionally exposes
+  verified remote answer forms as described below, preserving native policy.
+  Update the Host, reinstall the native
   CtrlX plugin and restart agy to load the new hook subscriptions.
 - Text Agent messages and workflows, including explicit completion and loop
   approval, with exact input and final Stop/native transcript corroboration.
@@ -55,7 +56,8 @@ processes after updating the app.
   keeps its native interaction. A missing/old Host or unverified identity never
   grants approval. Bridge 0.1.5 is required: update the Host, reinstall the native
   CtrlX plugin and restart agy after the current task reaches a safe boundary.
-  Existing permission dialogs still need a native answer; no keys are injected.
+  Changing YOLO does not answer an existing permission dialog. A verified dialog
+  can be answered explicitly through the remote form introduced in bridge 0.2.0.
 - The installed native plugin includes CtrlX CLI, file-link, browser and iOS
   skills from the application's bundled skill source.
   Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared
@@ -155,22 +157,52 @@ Existing shells are not rewritten; other shells and custom split commands keep
 their original behavior. Recovery accepts the display-only inline settings but
 still refuses arbitrary inline settings or settings files that may hold secrets.
 
-## Deliberate capability boundaries
+## Expanded native support (plugin 0.2.0)
 
-- Workflow input is text-only. Image paste/attachment handling is not advertised.
-- Native `/fork` remains a terminal operation. 1.5.18 rejects `/fork` in print
-  mode and advertises no ACP Fork capability; CtrlX does not copy SQLite files
-  or expose an unverified automatic Fork command.
-- Question answering and permission dialogs not auto-approved by YOLO remain in the native terminal.
-  Question notifications open that terminal; remote response forms and permission
-  notifications are not advertised without verified native handling.
-- Provider login/logout and custom app-data directories remain
-  native CLI operations. Inline `--settings` overrides cannot be captured for
-  automatic recovery because they may contain credentials.
-- This plugin is not an Orbie/Orbiter chat engine.
-- Assistant rows alone do not prove that the execution finished. If the final
-  Stop is lost, recovery waits for final evidence rather than handing an
-  intermediate answer downstream. The adapter never appends to vendor logs.
+- Mac and iOS can select Antigravity for Orbie and new Orbiters. Existing
+  single-active-Workflow and verified process/conversation rules still apply.
+- Dashboard reads native subscription quota pools through `agy usage --json`.
+  Quotas remain configuration-scoped: the CLI does not supply a stable account ID.
+- Agents settings can install, update and repair the official agy CLI, and choose
+  a default native execution mode (`auto`, `accept-edits`, `plan`) and agent name.
+  These launch defaults also apply to launches requested by paired Viewers.
+- Native PNG/JPEG input supports screenshot/annotation recipients and Workflow
+  attachments. A Workflow verifies the native media count before submitting text.
+  An existing draft or attachment blocks automatic delivery.
+- Native Fork requires **agy 1.5.26+ in the 1.5 series** with ACP Fork support.
+  ACP creates the child; CtrlX never copies or edits the vendor database. New
+  tabs, other directories and Worktrees reuse the existing Fork destinations.
+- Native questions expose single/multi-select and write-in forms (including combined multi-select/custom answers) when the exact
+  current TUI question can be verified. Command/file-creation permissions expose allow-once
+  and deny after the real native permission menu appears. Remote responses keep
+  their request ID and recheck the native menu; explicit native Ask/Deny policies
+  retain precedence over YOLO. Wrapped/unknown menus stay in the terminal.
+- Recent project discovery reads the native summary database even when no CtrlX
+  Hook has cached that project. Tool activity exposes bounded command/file names,
+  never raw command arguments, tool output or model reasoning.
+- A native summary can restore Working before model execution Hooks arrive.
+  Host observations require a previously observed default configuration, the same live runtime and recorded conversation.
+  Unknown/busy metadata preserves the existing state.
+- Ordinary replies can recover a lost Stop from a stable latest native turn and
+  a fully idle summary, after native Hook continuation decisions. Workflow success
+  still requires its existing Stop/explicit completion path. Native cancellation
+  additionally checks the latest TUI interruption when no Stop was emitted.
+
+## Native boundaries
+
+- Google sign-in/account switching and Gemini/Agent Platform credentials remain
+  owned by agy's native sign-in/settings UI. CtrlX shows the native quota state and
+  provides instructions; it does not impersonate an IDE ACP client, store native
+  credentials in plugin settings, or advertise arbitrary third-party endpoints.
+- The CLI has no separate public plan-approval Hook. Actual command permissions
+  and `ask_question` waits are supported; CtrlX does not turn every PreToolUse or
+  a generated plan file into an approval request.
+- agy 1.5.26 TUI/usage does not honor `ANTIGRAVITY_GEMINI_DIR` as an alternate
+  profile selector in isolated verification. Automatic Fork rejects those profiles;
+  extra-profile quota entries report unsupported instead of reading the default
+  login. Native custom app-data/credential flows remain terminal operations.
+- Arbitrary inline `--settings` overrides cannot be persisted for automatic
+  recovery because they can contain credentials. The display-only override is safe.
 
 ## Validation
 

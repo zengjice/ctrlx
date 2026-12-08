@@ -10,8 +10,16 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
+    var knownDefaultConversations: Set<String> = []
+    var nativeStateTask: Task<Void, Never>?
+    var host: (any PluginHost)?
+    var nativeFormResponses: [String: String] = [:]
+    var nativeFormSequences: [String: UInt64] = [:]
+    var nativeForms: [String: AntigravityNativeForm] = [:]
+    var formTasks: [String: Task<Void, Never>] = [:]
     private let pluginVersion: String?
     var command = "agy"
+    var additionalConfigFolders: [String] = []
     private struct PendingStop {
         let sequence: UInt64
         let task: Task<Void, Never>
@@ -24,6 +32,19 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
             let event = payload["hookEventName"] as? String,
             let pane = frame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
+        if
+            let id = payload["conversationId"] as? String, UUID(uuidString: id) != nil,
+            let path = payload["artifactDirectoryPath"] as? String, path.hasPrefix("/") {
+            let expected = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/brain/" + id).resolvingSymlinksInPath()
+            if URL(fileURLWithPath: path).resolvingSymlinksInPath() == expected {
+                knownDefaultConversations.insert(id)
+            } else {
+                knownDefaultConversations.remove(id)
+            }
+        }
+        if await deferNativeForm(frame, payload: payload, event: event, pane: pane, emit: emit) {
+            return true
+        }
         let isSuccess = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"].contains(payload["terminationReason"] as? String ?? "")
         let needsFinalDecision = event == "Stop" && (payload["fullyIdle"] as? Bool == true || !isSuccess)
         if let pending = pendingStops[pane], sequence <= pending.sequence {
@@ -71,8 +92,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
+        self.host = host
         readSettings(env.settings)
         try await sidecar.initialize(env, host: host)
+        startNativeStateObservation()
     }
 
     public func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
@@ -80,6 +103,9 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
+        if await deliverNativeForm(sessionID: sessionID, requestID: requestID, response) {
+            return
+        }
         await sidecar.deliverResponse(sessionID: sessionID, requestID: requestID, response)
     }
 
@@ -133,6 +159,16 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func shutdown() async {
+        nativeStateTask?.cancel()
+        nativeStateTask = nil
+        knownDefaultConversations.removeAll()
+        for task in formTasks.values {
+            task.cancel()
+        }
+        formTasks.removeAll()
+        nativeFormResponses.removeAll()
+        nativeForms.removeAll()
+        nativeFormSequences.removeAll()
         for pending in pendingStops.values {
             pending.task.cancel()
         }
@@ -150,6 +186,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
 
     private func readSettings(_ data: Data) {
         let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        additionalConfigFolders = (settings?["additional_config_folders"] as? [String] ?? []).filter { $0.hasPrefix("/") }
         let value = (settings?["command_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value, !value.isEmpty {
             command = value
@@ -159,11 +196,11 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {
-        .init(maximumInputBytes: 256 * 1_024, mediaTypes: [])
+        .init(maximumInputBytes: 256 * 1_024, mediaTypes: ["image/png", "image/jpeg"])
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
-        .init(prompt: "> ", enclosedByRules: true)
+        .init(prompt: "> ", enclosedByRules: true, pendingInputHints: ["media attached"], usesMediaSummary: true)
     }
 
     public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {

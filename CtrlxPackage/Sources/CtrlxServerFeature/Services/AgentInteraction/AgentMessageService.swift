@@ -227,7 +227,7 @@ actor AgentMessageService {
     /// Stops watching; it cannot retract terminal bytes or terminate the Agent.
     func stopWaiting(_ id: UUID) async throws {
         try await store.update(id) {
-            guard $0.isPending, $0.nativeEvent?.kind != .failed else { return }
+            guard $0.isPending, $0.nativeEvent?.kind != .failed, $0.nativeEvent?.kind != .interrupted else { return }
             $0.status = .cancelled
             $0.issue = "Stopped waiting here. The Agent may still be running; continue in its terminal."
         }
@@ -295,7 +295,7 @@ actor AgentMessageService {
                     saved.status = .running
                     saved.issue = nil
                 } else if AgentReplyEvidence.turn(native, id: saved.nativeEvent?.nativeTurnID, path: saved.nativeEvent?.transcriptPath) {
-                    if native.kind == .failed {
+                    if native.kind == .failed || native.kind == .interrupted {
                         saved.recordNativeFailure(native)
                     } else {
                         saved.nativeEvent = native
@@ -326,7 +326,7 @@ actor AgentMessageService {
             id: message.id, instance: message.instance, prompt: message.prompt, candidate: event,
             savedActivity: message.activity ?? [], savedActivitySource: message.activitySource
         )
-        if event.kind == .failed {
+        if event.kind == .failed || event.kind == .interrupted {
             guard activityRecoveries.insert(message.id).inserted else { return }
             defer { activityRecoveries.remove(message.id) }
             do {

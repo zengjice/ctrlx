@@ -13,12 +13,14 @@
             case homebrew(prefix: String, cask: String)
             case nativeCodex(home: String)
             case nativeClaude(home: String)
+            case nativeAntigravity(home: String)
 
             var label: String {
                 switch self {
                 case let .homebrew(_, cask): "Homebrew · \(cask)"
                 case .nativeCodex,
-                     .nativeClaude: "Official native installation"
+                     .nativeClaude,
+                     .nativeAntigravity: "Official native installation"
                 }
             }
         }
@@ -37,7 +39,12 @@
         ) -> Self? {
             let launcher = URL(fileURLWithPath: launcherPath).standardizedFileURL
             let binary = launcher.resolvingSymlinksInPath()
-            guard FileManager.default.isExecutableFile(atPath: binary.path), launcher.path != binary.path else { return nil }
+            guard FileManager.default.isExecutableFile(atPath: binary.path) else { return nil }
+            if agent == .antigravity {
+                guard launcher.path == agent.nativePath(home: home), launcher.path == binary.path else { return nil }
+                return Self(agent: agent, launcherPath: launcher.path, binaryPath: binary.path, source: .nativeAntigravity(home: home.path))
+            }
+            guard launcher.path != binary.path else { return nil }
 
             for prefix in brewPrefixes {
                 guard launcher.path == "\(prefix)/bin/\(agent.command)" else { continue }
@@ -79,7 +86,8 @@
             case let .homebrew(prefix, _):
                 home = FileManager.default.homeDirectoryForCurrentUser
                 prefixes = [prefix]
-            case let .nativeClaude(path):
+            case let .nativeClaude(path),
+                 let .nativeAntigravity(path):
                 home = URL(fileURLWithPath: path)
                 prefixes = []
             case .nativeCodex:
@@ -92,6 +100,9 @@
         var signedTools: [(path: String, identifier: String)] {
             if agent == .claudeCode {
                 return [(binaryPath, "com.anthropic.claude-code")]
+            }
+            if agent == .antigravity {
+                return [(binaryPath, "cli")]
             }
             let package = URL(fileURLWithPath: binaryPath).deletingLastPathComponent().deletingLastPathComponent().path
             return [(binaryPath, "codex"), ("\(package)/bin/codex-code-mode-host", "codex-code-mode-host"), ("\(package)/codex-path/rg", "com.openai.codex.rg")]
@@ -135,9 +146,10 @@
             case let .nativeCodex(home):
                 try await repair(installation, event: event)
                 try await installOfficial(.codex, environment: ["CODEX_HOME": home, "CODEX_INSTALL_DIR": URL(fileURLWithPath: installation.launcherPath).deletingLastPathComponent().path], event: event)
-            case .nativeClaude:
+            case .nativeClaude,
+                 .nativeAntigravity:
                 try await repair(installation, event: event)
-                await event(.phase("Updating Claude Code"))
+                await event(.phase("Updating \(installation.agent.name)"))
                 // The native updater preserves autoUpdatesChannel and other update policies.
                 try await run(installation.binaryPath, ["update"], timeout: 20 * 60, event: event)
             }
@@ -150,7 +162,9 @@
         static func repair(_ installation: AgentCLIManagedInstallation, event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws {
             try installation.validateCurrent()
             await event(.phase("Verifying official signatures"))
-            let team = installation.agent == .codex ? "2DC432GLL2" : "Q6L2SF6YDW"
+            let team = switch installation.agent { case .codex: "2DC432GLL2"
+            case .claudeCode: "Q6L2SF6YDW"
+            case .antigravity: "EQHXZ8M8AV" }
             // Verify every executable before changing any quarantine attribute.
             for tool in installation.signedTools {
                 let requirement = "=anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(tool.identifier)\""

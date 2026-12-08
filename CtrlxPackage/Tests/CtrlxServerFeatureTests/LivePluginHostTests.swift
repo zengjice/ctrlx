@@ -1,21 +1,25 @@
 #if os(macOS)
     import CtrlxCommon
     import CtrlxNetworking
+    import CtrlxPluginProtocol
     import Dependencies
     import Foundation
-    import CtrlxPluginProtocol
     import Testing
     @testable import CtrlxServerFeature
 
     @MainActor
     @Suite("Live plugin process snapshots")
     struct LivePluginHostTests {
-        @Test("Live host preserves unavailable, confirmed empty, and live snapshots",
-              arguments: ["tmux-failure", "ps-failure", "cancelled", "empty", "live"])
+        @Test(
+            "Live host preserves unavailable, confirmed empty, and live snapshots",
+            arguments: ["tmux-failure", "ps-failure", "cancelled", "empty", "live"]
+        )
         func snapshotAvailability(scenario: String) async {
             await withDependencies {
                 $0[ProcessRunner.self].run = { @Sendable executable, arguments, _, _ in
-                    if scenario == "cancelled" { throw CancellationError() }
+                    if scenario == "cancelled" {
+                        throw CancellationError()
+                    }
                     if arguments.contains("list-panes") {
                         let separator = String(PaneInfo.fieldSeparator)
                         return ProcessResult(
@@ -26,8 +30,11 @@
                     }
                     if executable == "/bin/ps" {
                         let rows = scenario == "live" ? "100 1 zsh\n101 100 codex\n" : "100 1 zsh\n"
-                        return ProcessResult(exitCode: scenario == "ps-failure" ? 1 : 0,
-                                             stdout: Data(rows.utf8), stderr: Data())
+                        return ProcessResult(
+                            exitCode: scenario == "ps-failure" ? 1 : 0,
+                            stdout: Data(rows.utf8),
+                            stderr: Data()
+                        )
                     }
                     return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data())
                 }
@@ -55,6 +62,25 @@
                 // Existing sidecar listing keeps its array-shaped contract.
                 #expect(await host.agentPanes() == (snapshot ?? []))
             }
+        }
+
+        private actor States {
+            var count = 0
+            func received() {
+                count += 1
+            }
+        }
+
+        @Test(arguments: ["current", "different-pane", "different-conversation", "different-plugin", "missing-peer"])
+        func nativeObservationIsBoundToItsOrigin(change: String) async throws {
+            let states = States()
+            let origin = PluginEventOrigin(pluginID: "antigravity", paneID: "%1", workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID()), conversationID: "conversation", processID: "101", runtimeID: "501:101:100:0")
+            let peer = try #require(PluginIngressPeer.capture(peerPID: 101, userID: 501) { pid in
+                .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            })
+            let host = LivePluginHost(pluginID: "antigravity", dispatcher: PluginEventDispatcher(onState: { _, _, _, _, _, _ in await states.received() }), logSink: PluginLogSink(logFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-host-test-\(UUID()).log")), captureObservedPeer: { _ in change == "missing-peer" ? nil : peer })
+            await host.emit(.init(pluginID: change == "different-plugin" ? "codex" : "antigravity", sessionID: change == "different-conversation" ? "new" : "conversation", state: .working, tmuxPane: change == "different-pane" ? "%2" : "%1"), origin: origin)
+            #expect(await states.count == (change == "current" ? 1 : 0))
         }
 
         @Test("An unwired live host cannot provide lifecycle evidence")

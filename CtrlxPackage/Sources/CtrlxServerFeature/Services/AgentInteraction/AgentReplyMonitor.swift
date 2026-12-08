@@ -410,7 +410,20 @@ actor AgentReplyMonitor {
                     } else {
                         nil as AgentWorkflowTranscriptOutcome?
                     }
-                    if var outcome = poll.outcome ?? retry {
+                    let nativeRecovery: AgentWorkflowTranscriptOutcome?
+                    if poll.reachedEnd, let native = provider as? any AgentNativeReplyVerifying {
+                        let recovered = try await native.recoverNativeReply(conversationID: context.instance.conversationID, nativeTurnID: context.candidate.nativeTurnID, transcriptPath: context.candidate.transcriptPath)
+                        if recoverNative {
+                            nativeRecovery = recovered
+                        } else if case .interrupted = recovered {
+                            nativeRecovery = recovered
+                        } else {
+                            nativeRecovery = nil
+                        }
+                    } else {
+                        nativeRecovery = nil
+                    }
+                    if var outcome = poll.outcome ?? nativeRecovery ?? retry {
                         partialEnd = nil
                         if case let .succeeded(answer) = outcome, !matchesAnswer(context.candidate, answer) {
                             // Later records of this turn can still corroborate the current Stop.
@@ -449,7 +462,15 @@ actor AgentReplyMonitor {
                             let verified = try await final.verifiedOutcome(at: path, hasStop: !submissionOnly)
                             guard isCurrent(id, token: token, revision: revision) else { continue }
                             if let (latest, end) = verified {
-                                guard let latest else {
+                                let confirmed: AgentWorkflowTranscriptOutcome
+                                if let latest {
+                                    confirmed = latest
+                                } else if
+                                    let nativeRecovery, !end.hasPartialRecord,
+                                    let native = provider as? any AgentNativeReplyVerifying,
+                                    try await native.recoverNativeReply(conversationID: context.instance.conversationID, nativeTurnID: context.candidate.nativeTurnID, transcriptPath: path) == nativeRecovery {
+                                    confirmed = nativeRecovery
+                                } else {
                                     if end.hasPartialRecord {
                                         partialEnd = (outcome, end)
                                     }
@@ -458,10 +479,10 @@ actor AgentReplyMonitor {
                                 if let previousStop = context.previousStop, !end.follows(previousStop) {
                                     continue
                                 }
-                                if case let .succeeded(answer) = latest, submissionOnly || !matchesAnswer(context.candidate, answer) {
+                                if case let .succeeded(answer) = confirmed, nativeRecovery == nil && (submissionOnly || !matchesAnswer(context.candidate, answer)) {
                                     continue
                                 }
-                                outcome = latest
+                                outcome = confirmed
                                 nativeEnd = end
                             }
                         }
@@ -481,6 +502,11 @@ actor AgentReplyMonitor {
                             }
                             await file.updateCandidate(context.candidate.text)
                             try await Task.sleep(for: .milliseconds(200))
+                            continue
+                        }
+                        if
+                            let nativeRecovery, let native = provider as? any AgentNativeReplyVerifying,
+                            try await native.recoverNativeReply(conversationID: context.instance.conversationID, nativeTurnID: context.candidate.nativeTurnID, transcriptPath: context.candidate.transcriptPath) != nativeRecovery {
                             continue
                         }
                         try await completed(context, live, outcome, activity, nativeEnd)

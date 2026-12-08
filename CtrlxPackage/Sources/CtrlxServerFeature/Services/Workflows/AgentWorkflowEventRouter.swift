@@ -1781,7 +1781,11 @@ actor AgentWorkflowEventRouter {
             AgentReplyEvidence.turn(context.candidate, id: invocation.resultTurnID, path: invocation.resultTranscriptPath),
             run.instance(for: invocation)?.matchesBinding(context.instance) == true else { return nil }
         if invocation.stepTurn != nil, run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit {
-            guard context.candidate.kind == .failed || invocation.stepTurn?.completionRequested == true else { return nil }
+            guard context.candidate.kind == .failed || context.candidate.kind == .interrupted || invocation.stepTurn?.completionRequested == true else { return nil }
+        }
+        if context.candidate.kind == .interrupted {
+            try await runner.interrupted(runID: context.runID, invocationID: context.invocation.id, instance: context.instance, nativeTurnID: context.candidate.nativeTurnID, reason: context.candidate.text, nativeEnd: nil)
+            return nil
         }
         if context.candidate.kind == .failed {
             try await runner.failed(

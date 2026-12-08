@@ -392,7 +392,7 @@ var targets: [Target] = [
         dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
             + macOnlyTargetDependencies(for: "OpenCodePluginCore")
     ),
-    .target(name: "AntigravityPluginCore", dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]),
+    .target(name: "AntigravityPluginCore", dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]),
     .target(
         name: "PiPluginCore",
         dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
@@ -585,7 +585,7 @@ var targets: [Target] = [
         ]
     ),
     .testTarget(name: "OpenCodePluginCoreTests", dependencies: [.openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
-    .testTarget(name: "AntigravityPluginCoreTests", dependencies: [.antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
+    .testTarget(name: "AntigravityPluginCoreTests", dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
     .testTarget(
         name: "PiPluginCoreTests",
         dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]

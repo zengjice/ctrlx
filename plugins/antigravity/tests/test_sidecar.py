@@ -33,6 +33,29 @@ class AntigravityTests(unittest.TestCase):
         self.sidecar.handle_translate_event(1, dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'}, payload=dict(hookEventName=event, conversationId='conversation', nativeTurnID='step-0', transcriptPath='/native/log.jsonl', input='Task', **values)))
         return self.results[-1]
 
+    def test_native_launch_options_are_validated_and_do_not_change_the_cli_profile(self):
+        self.sidecar.handle_apply_settings(1, {'settings':{'native_mode':'plan','native_agent':'developer'}})
+        self.sidecar.handle_command_for_launch(2,{})
+        self.assertEqual(self.results[-1]['args'][-4:], ['--mode','plan','--agent','developer'])
+        self.sidecar.handle_apply_settings(3, {'settings':{'native_mode':'unsupported'}})
+        self.assertIn('error',self.results[-1])
+        self.assertEqual(self.sidecar.SETTINGS['native_mode'],'plan')
+
+    def test_recent_projects_are_read_from_the_native_summary_without_a_hook_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);project=home/'project';project.mkdir()
+            database=home/'.gemini/antigravity-cli/conversation_summaries.db'
+            database.parent.mkdir(parents=True)
+            c=sqlite3.connect(database)
+            c.execute('CREATE TABLE conversation_summaries(workspace_uris,last_modified_time,nesting_depth,killed)')
+            c.execute('INSERT INTO conversation_summaries VALUES(?,?,0,0)',(json.dumps([project.as_uri()]),'2026-12-08 15:00:00+00:00'))
+            c.commit();c.close()
+            with patch.object(self.sidecar.Path,'home',return_value=home): self.sidecar.refresh_native_projects()
+            self.assertIn(str(project),self.sidecar.PROJECTS)
+            c=sqlite3.connect(database)
+            self.assertEqual(c.execute('select count(*) from conversation_summaries').fetchone()[0],1)
+            c.close()
+
     def test_submission_is_one_per_real_input_not_per_invocation(self):
         first = self.translate('PreInvocation')
         second = self.translate('PreInvocation')
@@ -133,7 +156,7 @@ class AntigravityTests(unittest.TestCase):
     def test_failure_and_final_stop(self):
         with patch.object(self.sidecar,'settled_stop',return_value=True):
             failed = self.translate('Stop', fullyIdle=True, terminationReason='USER_CANCELED', error='Interrupted')
-        self.assertEqual(failed['workflow']['kind'], 'failed')
+        self.assertEqual(failed['workflow']['kind'], 'interrupted')
         self.assertEqual(failed['workflow']['text'], 'Interrupted')
         with patch.object(self.sidecar,'settled_stop',return_value=True):
             success = self.translate('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Final')
@@ -317,7 +340,7 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
                                      {'enabled','SessionStart','PreInvocation','PostInvocation','Stop','PreToolUse','PostToolUse'})
                     for name in ('PreToolUse','PostToolUse'):
-                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'.*' if name == 'PreToolUse' else 'ask_question')
+                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'.*')
                     return ''
 
                 # Match makePluginEnv's sidecar contract: no marketplace/ means

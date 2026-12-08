@@ -1,6 +1,7 @@
 import Foundation
 
 public enum OrbieChatWire {
+    public static let engineIDs: Set = ["codex", "claude-code", "traex", "antigravity"]
     public static let version = 1
     public static let maximumInputBytes = 32_000
     public static let maximumRequestBytes = 256 * 1_024

@@ -20,7 +20,7 @@ public enum AgentWorkflowPrompt {
     }
 
     public static func submittedText(_ input: AgentWorkflowInput, pluginID: String, imageNumbers: [Int]) -> String {
-        guard !imageNumbers.isEmpty else { return input.text }
+        guard !imageNumbers.isEmpty, pluginID != "antigravity" else { return input.text }
         let images = imageNumbers.map { "[Image #\($0)]" }.joined(separator: " ")
         return images + (pluginID == "claude-code" ? "" : " ") + input.text
     }

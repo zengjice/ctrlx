@@ -407,6 +407,7 @@
                 if nativePermission {
                     timing?.record(.processing)
                     autoApproved = await nativeToolAutoApproval(frame, peer)
+                    continuation.yield(.frame(frame, peer, timing))
                     timing?.record(.dispatched)
                 } else {
                     autoApproved = false

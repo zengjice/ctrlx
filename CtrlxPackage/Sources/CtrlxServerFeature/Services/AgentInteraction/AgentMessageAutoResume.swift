@@ -47,7 +47,7 @@ actor AgentMessageAutoResume {
     func completed(_ message: AgentMessage) async {
         guard
             [.failed, .succeeded].contains(message.status), message.completedAt != nil,
-            message.nativeEvent != nil, !message.instance.conversationID.isEmpty else { return }
+            message.nativeEvent != nil, message.nativeEvent?.kind != .interrupted, !message.instance.conversationID.isEmpty else { return }
         do {
             guard try await eligible(message) else { return }
             var attempts = try load()

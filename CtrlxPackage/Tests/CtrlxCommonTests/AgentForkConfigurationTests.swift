@@ -65,10 +65,10 @@ struct AgentForkConfigurationTests {
     func antigravityResumeIdentity() throws {
         let agy = pane("%9", index: 9, agent: "antigravity")
         let source = try #require(AgentForkSource(pane: agy))
-        #expect(source.pluginID == "antigravity" && !source.supportsFork)
-        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").isEmpty)
-        #expect(AgentForkSource.unavailableReason(panes: [agy])?.contains("/fork") == true)
-        #expect(AgentForkConfiguration.orderedSources(panes: [agy, pane("%1", index: 1)], focusedPaneID: "%9").map(\.paneID) == ["%1"])
+        #expect(source.pluginID == "antigravity" && source.supportsFork)
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").map(\.paneID) == ["%9"])
+        #expect(AgentForkSource.unavailableReason(panes: [agy]) == nil)
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy, pane("%1", index: 1)], focusedPaneID: "%9").map(\.paneID) == ["%9", "%1"])
     }
 
     #if os(macOS)
@@ -79,8 +79,8 @@ struct AgentForkConfigurationTests {
                 let panes = mixed ? [agy, pane("%1", index: 1)] : [agy]
                 let sources = AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: "%9")
                 let button = AgentForkButton(sources: sources, unavailableReason: nil, sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes), open: { })
-                #expect(buttonParts(button.contextMenuItem)?.isEnabled == mixed)
-                #expect(sources.map(\.pluginID) == (mixed ? ["codex"] : []))
+                #expect(buttonParts(button.contextMenuItem)?.isEnabled == true)
+                #expect(sources.map(\.pluginID) == (mixed ? ["antigravity", "codex"] : ["antigravity"]))
                 #expect(AgentForkSource(pane: agy) != nil)
             }
         }

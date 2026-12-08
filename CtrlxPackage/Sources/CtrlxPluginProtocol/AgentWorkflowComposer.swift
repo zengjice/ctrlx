@@ -3,6 +3,7 @@ import Foundation
 /// The native plugin describes its empty composer; the Host inspects actual
 /// terminal cells before allowing an automatic paste. Unknown layouts fail closed.
 public struct AgentWorkflowComposer: Sendable {
+    public let usesMediaSummary: Bool
     public let prompt: String
     public let dimPlaceholder: String?
     public let allowsAnyDimPlaceholder: Bool
@@ -15,7 +16,8 @@ public struct AgentWorkflowComposer: Sendable {
     public let placeholderPrefix: String?
     public let placeholderForeground: UInt8?
 
-    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, allowsTitleInTopRule: Bool = false) {
+    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, allowsTitleInTopRule: Bool = false, usesMediaSummary: Bool = false) {
+        self.usesMediaSummary = usesMediaSummary
         self.prompt = prompt
         self.dimPlaceholder = dimPlaceholder
         self.allowsAnyDimPlaceholder = allowsAnyDimPlaceholder

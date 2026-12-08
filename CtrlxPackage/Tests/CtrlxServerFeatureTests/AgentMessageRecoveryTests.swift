@@ -148,6 +148,17 @@ struct AgentMessageRecoveryTests {
         Issue.record("Message did not save \(expected)")
     }
 
+    @Test
+    func nativeCancellationSettlesAnOrdinaryMessageWithoutWaitingForASuccessReply() async throws {
+        let f = try await fixture("claude-code")
+        try await f.support.interaction.receive(f.event(.interrupted, text: "Interrupted"), peer: f.peer)
+        try await wait(.failed, f)
+        let saved = try #require(try await f.support.interaction.store.message(f.message.id))
+        #expect(saved.nativeEvent?.kind == .interrupted)
+        #expect(saved.issue == "Interrupted")
+        try await f.support.cleanup()
+    }
+
     @Test(arguments: [false, true])
     func claudeHookRejectionSettlesWithoutAUserRecordOrStop(wrapped: Bool) async throws {
         let f = try await fixture("claude-code", accepted: false)

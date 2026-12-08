@@ -51,6 +51,17 @@ extension AppCoordinator {
         return .init(pluginID: pluginID, paneID: paneID, workspacePane: binding.workspacePane, conversationID: conversationID, processID: binding.processID, runtimeID: binding.runtimeID)
     }
 
+    func captureObservedPluginPeer(_ origin: PluginEventOrigin) -> PluginIngressPeer? {
+        guard
+            let current = capturePluginEventOrigin(pluginID: origin.pluginID, paneID: origin.paneID),
+            current.workspacePane.isSamePane(as: origin.workspacePane), current.conversationID == origin.conversationID,
+            current.processID == origin.processID, current.runtimeID == origin.runtimeID,
+            let pid = Int32(origin.processID) else { return nil }
+        @Dependency(PluginIngressPeerClient.self) var peers
+        guard let peer = peers.captureProcess(pid), peer.contains(processID: pid, runtimeID: origin.runtimeID) else { return nil }
+        return peer
+    }
+
     func acceptsSessionEnd(_ context: AgentSessionEndContext, peer: PluginIngressPeer?) async -> Bool {
         @Dependency(AgentSessionIdentityClient.self) var identities
         guard let registry = pluginRegistry, context.matches(windowManager.paneStates[context.pane.paneId]) else { return false }
