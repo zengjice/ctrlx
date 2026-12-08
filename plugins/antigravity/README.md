@@ -86,7 +86,15 @@ or the instructions of a running conversation. This uses Antigravity's
 [native plugin rules](https://antigravity.google/docs/build-plugins/#rules);
 it does not modify workspace or global instruction files.
 
-Install/Uninstall use `agy plugin` and the native `ctrlx` plugin name. They do not
+The CtrlX Plugin status row offers Check, Update and Uninstall, like Codex and
+Claude Code. Check compares the installed native plugin with the version bundled
+in the running CtrlX app; it does not check or update the agy executable. Startup
+also checks enabled Antigravity configurations for an older native plugin.
+Update replaces an older cached native plugin and verifies the installed version;
+an equal or newer version is retained. Restart agy after updating to load the new
+hooks, skills and rules. Updating CtrlX alone does not update a cached native plugin.
+
+Install/Update/Uninstall use `agy plugin` and the native `ctrlx` plugin name. They do not
 rewrite the user's hooks/settings JSON or change permission policy. Additional
 configuration directories are **Gemini roots** (the value of
 `ANTIGRAVITY_GEMINI_DIR`), not workspace directories.
@@ -168,10 +176,17 @@ still refuses arbitrary inline settings or settings files that may hold secrets.
 
 ```sh
 python3 -m unittest discover -s plugins/antigravity/tests -v
+CTRLX_AGY_NATIVE_PLUGIN_MAINTENANCE=1 python3 -m unittest discover \
+  -s plugins/antigravity/tests -p test_sidecar.py -v
 CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover \
   -s plugins/antigravity/tests -p test_native_bridge.py -v
 ./scripts/unit-tests.sh -- --no-parallel --filter 'Antigravity'
 ```
+
+The native plugin-maintenance test installs an old version, updates to the bundled
+version, checks status and uninstalls using the real agy plugin manager in both
+default and additional temporary Gemini roots. It uses a private HOME and does
+not make model requests or modify the user's installed plugin.
 
 The opt-in native test uses a private HOME/Gemini root, a fixture-only API key,
 a loopback TLS proxy and a private ingress socket. It installs/uninstalls only

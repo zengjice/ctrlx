@@ -182,7 +182,7 @@
                 switch id {
                 case OpenCodePluginCore.pluginID: return OpenCodePluginCore(sidecar: sidecar)
                 case PiPluginCore.pluginID: return PiPluginCore(sidecar: sidecar)
-                case AntigravityPluginCore.pluginID: return AntigravityPluginCore(sidecar: sidecar)
+                case AntigravityPluginCore.pluginID: return AntigravityPluginCore(sidecar: sidecar, pluginVersion: manifest.version)
                 default: return sidecar
                 }
             }

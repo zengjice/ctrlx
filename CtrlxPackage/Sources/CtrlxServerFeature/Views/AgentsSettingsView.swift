@@ -782,7 +782,7 @@
                 additionalConfigFolders.removeAll { $0 == path }
                 persist()
             } : nil
-            if ["codex", "claude-code", "traex"].contains(pluginID), let installations = coordinator.agentPluginInstallations {
+            if ["codex", "claude-code", "traex", "antigravity"].contains(pluginID), let installations = coordinator.agentPluginInstallations {
                 BundledAgentPluginRow(
                     installations: installations,
                     location: AgentPluginLocation(pluginID: pluginID, configRoot: removable ? path : nil),

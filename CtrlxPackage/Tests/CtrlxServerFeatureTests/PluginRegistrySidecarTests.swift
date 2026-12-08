@@ -7,6 +7,17 @@
     @MainActor
     @Suite("PluginRegistry sidecar path")
     struct PluginRegistrySidecarTests {
+        @Test("Bundled Antigravity exposes native plugin maintenance using its loaded manifest version")
+        func antigravityMaintenance() async throws {
+            let registry = PluginRegistry()
+            let state = FileManager.default.temporaryDirectory.appendingPathComponent("agy-registry-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: state) }
+            registry.attachPaths(CtrlxPaths(stateRootOverride: state))
+            let core = try #require(registry.makeCore("antigravity") as? any AgentPluginMaintenance)
+            let manifest = try #require(registry.manifest("antigravity"))
+            #expect(try await core.bundledPluginVersion() == manifest.version)
+        }
+
         @Test("Bundled pi exposes native automation without replacing the sidecar contract")
         func piCapabilitiesAndResources() throws {
             let registry = PluginRegistry()
