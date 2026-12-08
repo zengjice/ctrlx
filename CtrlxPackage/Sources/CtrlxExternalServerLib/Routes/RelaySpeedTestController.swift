@@ -34,7 +34,7 @@ struct RelaySpeedTestController: RouteCollection {
                     try await req.application.relayAccessLimits.check("speed-test:global", limit: 12)
                 }
             } catch {
-                let failure = relayAccessFailure(error)
+                let failure = relayAccessFailure(error, using: access)
                 let status: HTTPResponseStatus = switch failure.code {
                 case .authenticationRequired: .unauthorized
                 case .rateLimited: .tooManyRequests
@@ -159,7 +159,11 @@ private actor RelaySpeedTestSession {
         } catch is CancellationError {
             queue.finish()
         } catch {
-            let reason = (error as? RelayAccessFailure)?.message ?? "The Relay could not complete this speed test."
+            let reason = if let failure = error as? RelayAccessFailure {
+                relayAccessFailure(failure, using: access).message
+            } else {
+                "The Relay could not complete this speed test."
+            }
             try? await socket.send(RelaySpeedTestControl.errorPrefix + reason)
             queue.finish()
             socket.close(code: .policyViolation, promise: nil)

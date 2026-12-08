@@ -269,7 +269,7 @@ actor APNsService {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            await connectionHub.rejectAccess(relayAccessFailure(error), pairID: pairID, accountID: principal.accountID, sourceWebSocket: connection.webSocket)
+            await connectionHub.rejectAccess(relayAccessFailure(error, using: access), pairID: pairID, accountID: principal.accountID, sourceWebSocket: connection.webSocket)
             throw error
         }
         try Task.checkCancellation()

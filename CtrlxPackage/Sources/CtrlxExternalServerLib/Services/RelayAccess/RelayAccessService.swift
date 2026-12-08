@@ -31,16 +31,19 @@ public struct RelayAccountConfiguration: Codable, Sendable {
 /// or Swift's cooperative executor. Transactions also coordinate admin processes.
 final public class RelayAccessService: Sendable {
     public static let defaultRateLimitBitsPerSecond: Int64 = 2_500_000
+    let authenticationHelpMessage: String?
     private let pool: NIOThreadPool
     private let database: RelaySQLite
     private let rateLimiter = RelayAccountRateLimiter()
 
-    private init(pool: NIOThreadPool, database: RelaySQLite) {
+    private init(pool: NIOThreadPool, database: RelaySQLite, authenticationHelpMessage: String?) {
         self.pool = pool
         self.database = database
+        let help = authenticationHelpMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.authenticationHelpMessage = help.isEmpty ? nil : help
     }
 
-    public static func open(directory: URL) async throws -> RelayAccessService {
+    public static func open(directory: URL, authenticationHelpMessage: String? = nil) async throws -> RelayAccessService {
         let pool = NIOThreadPool(numberOfThreads: 1)
         pool.start()
         do {
@@ -56,7 +59,7 @@ final public class RelayAccessService: Sendable {
                 try database.installSchema()
                 return database
             }
-            return RelayAccessService(pool: pool, database: database)
+            return RelayAccessService(pool: pool, database: database, authenticationHelpMessage: authenticationHelpMessage)
         } catch {
             try await pool.shutdownGracefully()
             throw error

@@ -31,7 +31,7 @@ struct PairingController: RouteCollection {
                 registration, token: req.headers.bearerAuthorization?.token, isReviewInvitation: true
             ))
         } catch {
-            let failure = relayAccessFailure(error)
+            let failure = relayAccessFailure(error, using: access)
             return .error(ErrorInfo(message: failure.message, code: failure.code.rawValue))
         }
     }
@@ -47,7 +47,7 @@ struct PairingController: RouteCollection {
                 req, using: access, operation: "review-invitation", limit: 30, role: "account"
             )
             try await access.removeOwnedPair(pairID, principal: principal)
-        } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error).message) }
+        } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error, using: access).message) }
         await req.application.connectionHub.broadcast(.unpaired, to: pairID)
         await req.application.pairingService.removePair(pairId: pairID)
         await req.application.connectionHub.disconnectAll(pairId: pairID)
@@ -77,7 +77,7 @@ struct PairingController: RouteCollection {
                 _ = try await req.application.relayAccessLimits.authenticate(req, using: access, operation: "register", limit: 30, role: "account")
                 return try .registered(await access.register(registration, token: req.headers.bearerAuthorization?.token))
             } catch {
-                let failure = relayAccessFailure(error)
+                let failure = relayAccessFailure(error, using: access)
                 return .error(ErrorInfo(message: failure.message, code: failure.code.rawValue))
             }
         }
@@ -118,7 +118,7 @@ struct PairingController: RouteCollection {
                 await req.application.pairingService.installPair(pair)
                 return .paired(info)
             } catch {
-                let failure = relayAccessFailure(error)
+                let failure = relayAccessFailure(error, using: access)
                 return .error(ErrorInfo(message: failure.message, code: failure.code.rawValue))
             }
         }
@@ -153,7 +153,7 @@ struct PairingController: RouteCollection {
         if let access = req.application.relayAccess {
             do {
                 _ = try await req.application.relayAccessLimits.authenticate(req, using: access, operation: "pair-access", limit: 120, pairID: pairId)
-            } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error).message) }
+            } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error, using: access).message) }
         }
 
         let connectionHub = req.application.connectionHub
@@ -187,7 +187,7 @@ struct PairingController: RouteCollection {
             do {
                 _ = try await access.authenticate(req.headers.bearerAuthorization?.token, pairID: pairId)
                 try await access.removePair(pairId)
-            } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error).message) }
+            } catch { throw Abort(.unauthorized, reason: relayAccessFailure(error, using: access).message) }
         }
 
         // Notify both sides that the pairing has been removed before disconnecting

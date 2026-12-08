@@ -9,6 +9,141 @@ import VaporTesting
 extension EnvSerializedSuites {
     @Suite("Metered Relay transport", .serialized)
     struct RelayAccessTransportTests {
+        @Test("Access guidance is optional, trimmed, and changes only authentication failure text", arguments: [nil, "", " \n\t ", " \nContact agent@gravtice.com.\n "] as [String?])
+        func accessHelpFormatting(help: String?) async throws {
+            try await withRelay(env: help.map { ["RELAY_ACCESS_HELP_MESSAGE": $0] } ?? [:]) { app, _ in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "formatting", monthlyBytes: 100)
+                let quota = try await service.status(token: key.key)
+                let failure = RelayAccessFailure(code: .authenticationRequired, message: "Original reason.", quota: quota, requiredBytes: 10)
+                let expectedMessage = help?.contains("agent@") == true
+                    ? "Original reason.\n\nContact agent@gravtice.com." : "Original reason."
+                #expect(relayAccessFailure(failure, using: service) == RelayAccessFailure(
+                    code: .authenticationRequired, message: expectedMessage, quota: quota, requiredBytes: 10
+                ))
+                for code: RelayAccessFailure.Code in [.accessDenied, .accountDisabled, .quotaExceeded, .unavailable, .rateLimited] {
+                    let other = RelayAccessFailure(code: code, message: "Original reason.", quota: quota, requiredBytes: 10)
+                    #expect(relayAccessFailure(other, using: service) == other)
+                }
+                #expect(relayAccessFailure(CancellationError(), using: service) == RelayAccessFailure(
+                    code: .unavailable, message: "Relay quota storage is unavailable. Please try again later."
+                ))
+            }
+        }
+
+        @Test("Status and first pairing return configured guidance without changing codes, HTTP status, or valid pairing")
+        func accessHelpHTTP() async throws {
+            let help = "此公共 Relay 供交流学习使用。请发送邮件至 agent@gravtice.com 申请 Access Token。"
+            try await withRelay(env: ["RELAY_ACCESS_HELP_MESSAGE": help]) { app, port in
+                let service = try #require(app.relayAccess)
+                let revoked = try await service.createAccount(name: "alice", monthlyBytes: 100)
+                let valid = try await service.rotateKey(account: revoked.accountID)
+                let registration = PairingRegistration(
+                    deviceId: "host", deviceName: "Host", pairingCode: "HELP01",
+                    publicKey: "host-key", publicKeyId: "host-id", username: "tester"
+                )
+                let body = try JSONEncoder().encode(registration)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                for token: String? in [nil, String(repeating: "x", count: 64), revoked.key] {
+                    let response = try await request(port: port, path: "/api/access/status", method: "GET", token: token)
+                    #expect(response.1 == 200)
+                    #expect(response.2 == "no-store")
+                    let status = try decoder.decode(RelayAccessStatus.self, from: response.0)
+                    #expect(status.metered)
+                    #expect(status.quota == nil)
+                    #expect(status.failure?.code == .authenticationRequired)
+                    #expect(status.failure?.message == "Relay credential expired or was revoked. Authenticate or pair again.\n\n" + help)
+
+                    let pairing = try await request(port: port, path: "/api/pairing/register", method: "POST", token: token, body: body)
+                    #expect(pairing.1 == 200)
+                    guard case let .error(error) = try decoder.decode(PairingResponse.self, from: pairing.0) else {
+                        Issue.record("Unauthenticated pairing was accepted")
+                        continue
+                    }
+                    #expect(error.code == RelayAccessFailure.Code.authenticationRequired.rawValue)
+                    let reason = token == nil ? "Enter a Relay access key or pair this device again."
+                        : "Relay credential expired or was revoked. Authenticate or pair again."
+                    #expect(error.message == reason + "\n\n" + help)
+                }
+                let status = try await request(port: port, path: "/api/access/status?role=account", method: "GET", token: valid.key)
+                #expect(try decoder.decode(RelayAccessStatus.self, from: status.0).quota?.accountID == valid.accountID)
+                let created = try await request(port: port, path: "/api/pairing/register", method: "POST", token: valid.key, body: body)
+                guard case let .registered(info) = try decoder.decode(PairingResponse.self, from: created.0) else {
+                    Issue.record("Authenticated pairing was rejected")
+                    return
+                }
+                #expect(info.relayCredential != nil)
+                let completion = PairingCompletion(
+                    pairingCode: registration.pairingCode, deviceId: "viewer", deviceName: "Viewer", publicKey: "viewer-key", publicKeyId: "viewer-id"
+                )
+                let completed = try await request(port: port, path: "/api/pairing/complete", method: "POST", body: JSONEncoder().encode(completion))
+                guard case let .paired(viewer) = try decoder.decode(PairingResponse.self, from: completed.0) else {
+                    Issue.record("Viewer pairing completion was rejected")
+                    return
+                }
+                #expect(viewer.pairId == info.pairId)
+                #expect(viewer.partnerPublicKey == registration.publicKey)
+                #expect(viewer.relayCredential != nil)
+            }
+        }
+
+        @Test("WebSocket authentication guidance arrives before rejection and cannot replace a valid peer")
+        func accessHelpWebSocket() async throws {
+            let help = "Contact agent@gravtice.com."
+            try await withRelay(env: ["RELAY_ACCESS_HELP_MESSAGE": help]) { app, port in
+                let service = try #require(app.relayAccess)
+                let key = try await service.createAccount(name: "alice", monthlyBytes: 100)
+                let (pair, hostKey, viewerKey) = try await makePair(service: service, key: key.key, code: "HELP02")
+                await app.pairingService.installPair(pair)
+                _ = try await service.rotateKey(account: key.accountID)
+                let good = try await connect(port: port, pairID: pair.id, role: "viewer", device: "viewer", token: viewerKey, frames: WireFrames())
+                try #require(await wait { await app.connectionHub.isViewerConnected(pairId: pair.id) })
+                let original = try #require(await app.connectionHub.getConnection(pairId: pair.id, deviceType: .viewer))
+                for token: String? in [nil, String(repeating: "x", count: 64), key.key, hostKey] {
+                    let frames = WireFrames()
+                    let rejected = try await connect(port: port, pairID: pair.id, role: "viewer", device: "viewer", token: token, frames: frames)
+                    try #require(await wait { rejected.isClosed })
+                    let error = try #require(frames.errors().first)
+                    let failure = try #require(error.relayAccess)
+                    if token == hostKey {
+                        #expect(failure.code == .accessDenied)
+                        #expect(!failure.message.contains(help))
+                    } else {
+                        #expect(failure.code == .authenticationRequired)
+                        #expect(failure.message.hasSuffix("\n\n" + help))
+                    }
+                    #expect(error.code == failure.code.rawValue)
+                    #expect(error.message == failure.message)
+                    #expect(error.recoverable == false)
+                    let current = await app.connectionHub.getConnection(pairId: pair.id, deviceType: .viewer)
+                    #expect(current?.webSocket === original.webSocket)
+                    #expect(!good.isClosed)
+                }
+                try await good.close()
+            }
+        }
+
+        @Test("Access guidance does not enable account authentication on an open Relay")
+        func accessHelpOpenMode() async throws {
+            try await withRelay(env: ["RELAY_ACCESS_MODE": "open", "RELAY_ACCESS_HELP_MESSAGE": "Contact agent@gravtice.com."]) { app, port in
+                #expect(app.relayAccess == nil)
+                let response = try await request(port: port, path: "/api/access/status", method: "GET")
+                #expect(response.1 == 200)
+                #expect(try JSONDecoder().decode(RelayAccessStatus.self, from: response.0) == RelayAccessStatus(metered: false))
+                let registration = PairingRegistration(
+                    deviceId: "host", deviceName: "Host", pairingCode: "HELP03",
+                    publicKey: "dGVzdC1tYWMtcHVibGljLWtleS0wMTIzNDU2Nzg5MDEyMw==", publicKeyId: "host-id", username: "tester"
+                )
+                let created = try await request(port: port, path: "/api/pairing/register", method: "POST", body: JSONEncoder().encode(registration))
+                #expect(created.1 == 200)
+                guard case .registered = try JSONDecoder().decode(PairingResponse.self, from: created.0) else {
+                    Issue.record("Open Relay pairing was rejected")
+                    return
+                }
+            }
+        }
+
         @Test("One account shapes text and binary traffic across pairings and both directions, preserving each stream's order", arguments: [false, true])
         func sharedAccountBandwidth(binary: Bool) async throws {
             try await withRelay { app, port in
@@ -612,11 +747,11 @@ extension EnvSerializedSuites {
             return try (pair, #require(host.relayCredential), #require(viewer.relayCredential))
         }
 
-        private func connect(port: Int, pairID: String, role: String, device: String, token: String, frames: WireFrames) async throws -> WebSocket {
+        private func connect(port: Int, pairID: String, role: String, device: String, token: String?, frames: WireFrames) async throws -> WebSocket {
             let (stream, continuation) = AsyncThrowingStream<WebSocket, any Error>.makeStream()
             WebSocket.connect(
                 to: "ws://127.0.0.1:\(port)/api/ws?pairId=\(pairID)&deviceType=\(role)&deviceId=\(device)",
-                headers: ["Authorization": "Bearer \(token)"],
+                headers: token.map { ["Authorization": "Bearer \($0)"] } ?? [:],
                 configuration: .init(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes),
                 on: MultiThreadedEventLoopGroup.singleton
             ) { socket in
@@ -695,6 +830,10 @@ final private class WireFrames: Sendable {
     }
 
     func failures() -> [RelayAccessFailure] {
+        errors().compactMap(\.relayAccess)
+    }
+
+    func errors() -> [ErrorMessage] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return storage.withLock { texts in
@@ -702,7 +841,7 @@ final private class WireFrames: Sendable {
                 guard
                     let message = try? decoder.decode(WebSocketMessage.self, from: Data($0.utf8)),
                     case let .error(error) = message else { return nil }
-                return error.relayAccess
+                return error
             }
         }
     }
