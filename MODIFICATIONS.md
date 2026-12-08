@@ -7,6 +7,14 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.25 — Markdown in Files and image recovery
+
+- Preview Markdown directly in Files, including static HTML tables, collapsible
+  sections, diagrams and workspace images.
+- Markdown previews retry images interrupted by a dropped connection or
+  timeout when the same Host reconnects. The document and images that already
+  loaded stay in place.
+
 ## 3.1.24 — Workflow continuation and terminal input
 
 - Resume an interrupted Codex or Traex Workflow step from the terminal banner.
