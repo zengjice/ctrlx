@@ -17,7 +17,6 @@ public enum AgentWorkflowReviewTemplate {
         let review = AgentWorkflowNode(
             name: "Review", agentInstanceID: reviewerID,
             input: .init(text: """
-            Use the review-changes skill when available.
             Review the current implementation and tests in the shared working directory. Report concrete findings with severity, location and evidence.
             Do not modify files.
 
@@ -27,14 +26,12 @@ public enum AgentWorkflowReviewTemplate {
         let judge = AgentWorkflowNode(
             name: "Judge findings", agentInstanceID: developerID,
             input: .init(text: """
-            Use the triage-review-findings skill when available.
-            Evaluate the Reviewer's findings against the code and KISS. List Accepted and Rejected findings with reasons.
+            Check the Reviewer's findings against the code. List Accepted and Rejected findings with brief reasons.
             Only judge the findings in this turn. Do not fix them yet.
             """), initialTask: .omit
         )
         let repair = AgentWorkflowNode(name: "Repair", agentInstanceID: developerID, input: .init(text: """
-        Use the fix-accepted-findings skill when available.
-        Fix the Accepted findings from your preceding judgment, following KISS. Run the relevant checks and report the results.
+        Fix the Accepted findings from your preceding judgment. Keep changes simple, run the relevant checks and report the results.
         """), initialTask: .omit, completion: .explicit)
         let commit = AgentWorkflowNode(name: "Commit", agentInstanceID: developerID, input: .init(text: "Commit the reviewed changes using a Conventional Commit. Report the commit and verification results."), initialTask: .omit)
         definition.participants = [
@@ -44,12 +41,12 @@ public enum AgentWorkflowReviewTemplate {
         definition.nodes = [prepare, develop, review, judge, repair, commit]
         definition.edges = [
             .init(source: prepare.id, target: develop.id),
-            .init(source: develop.id, target: review.id, includesResult: false),
+            .init(source: develop.id, target: review.id),
             .init(source: review.id, target: judge.id),
             .init(source: judge.id, target: repair.id, includesResult: false),
             .init(source: review.id, target: commit.id),
         ]
         definition.entryNodeID = prepare.id
-        definition.loop = .init(finalNodeID: repair.id, maximumRounds: 100, entryNodeID: review.id, includesResult: false, exitNodeID: commit.id)
+        definition.loop = .init(finalNodeID: repair.id, maximumRounds: 100, entryNodeID: review.id, includesResult: true, exitNodeID: commit.id)
     }
 }

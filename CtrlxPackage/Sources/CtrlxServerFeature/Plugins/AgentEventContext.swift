@@ -37,11 +37,22 @@ struct AgentConversationEvidence {
     var latestSource: PluginIngressPeer.Process?
     var latestSequence: UInt64?
     var submittedTurnID: UUID?
+    var completedNativeStateRevision: Int?
 
     mutating func switchConversation(to sessionID: String) {
         retired.insert(conversationID)
         conversationID = sessionID
         submittedTurnID = nil
+        completedNativeStateRevision = nil
+    }
+
+    func acceptsWorkingObservation(_ revision: Int) -> Bool {
+        revision >= 0 && (completedNativeStateRevision.map { revision > $0 } ?? true)
+    }
+
+    mutating func completedNativeState(_ revision: Int) {
+        guard revision >= 0 else { return }
+        completedNativeStateRevision = max(revision, completedNativeStateRevision ?? revision)
     }
 
     mutating func accept(_ event: PluginEvent, nativeConversationID: String?, source: PluginIngressPeer.Process? = nil) -> Bool {

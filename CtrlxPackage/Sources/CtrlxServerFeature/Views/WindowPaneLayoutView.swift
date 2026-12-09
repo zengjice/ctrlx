@@ -221,6 +221,11 @@ struct WindowPaneLayoutView: View {
             }
             .id("\(paneInfo.tmuxServerID ?? ""):\(paneState.workspaceIdentity?.paneID.uuidString ?? paneState.paneId)")
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId))
+            .overlay(alignment: .top) {
+                if let status = paneState.workflow, status.canContinueInterruptedStep == true {
+                    AgentWorkflowContinuationBanner(status: status, endpoint: coordinator.localWorkflowEndpoint())
+                }
+            }
             .overlay {
                 if !isSingle {
                     Rectangle()

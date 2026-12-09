@@ -2,6 +2,7 @@
     import AppKit
     import CtrlxNetworking
     import ImageIO
+    import Observation
     import SwiftUI
     import Testing
     import WebKit
@@ -405,7 +406,7 @@
                 try await wait(renderer)
                 let deadline = ContinuousClock.now + .seconds(10)
                 while ContinuousClock.now < deadline {
-                    if try (await renderer.webView.evaluateJavaScript("document.querySelector('.markdown-image img[src]') !== null && document.body.textContent.includes('Image missing')")) as? Bool == true {
+                    if try (await renderer.webView.evaluateJavaScript("document.querySelector('img[src^=\"data:image/png\"]') !== null && document.querySelector('img[src^=\"data:image/svg+xml\"]') !== null && document.body.textContent.includes('Image missing')")) as? Bool == true {
                         break
                     }
                     try await Task.sleep(for: .milliseconds(25))
@@ -687,6 +688,218 @@
             #expect(renderer.error == nil)
             #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('h1').textContent") as? String == "New document")
             #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('img') === null") as? Bool == true)
+        }
+
+        @Test
+        func reconnectRetriesOnlyDisconnectedImagesAndKeepsTheDocument() async throws {
+            let renderer = ArtifactWebRenderer()
+            let window = mount(renderer)
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let svg = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\" fill=\"red\"/></svg>".utf8)
+            var connection: UUID? = UUID()
+            var attempts: [String: Int] = [:]
+            defer { renderer.stop()
+                window.close()
+            }
+            renderer.load(content: """
+            # Document
+            <details><summary>Details</summary>Kept open</details>
+
+            ![Good](good.png)
+
+            ![Disconnected](retry.svg)
+
+            ![Duplicate](retry.svg)
+
+            ![Missing](missing.png)
+
+            ![Invalid](invalid.png)
+            """, kind: .markdown, dark: false, imageLoader: { reference in
+                attempts[reference, default: 0] += 1
+                switch reference {
+                case "retry.svg":
+                    if attempts[reference] == 1 {
+                        throw TerminalArtifactPreview.ConnectionUnavailable(message: "Host is offline")
+                    }
+                    return svg
+                case "missing.png": throw FileBrowserError.message("File missing")
+                case "invalid.png": return Data([0])
+                default: return png
+                }
+            }, imageConnectionID: { connection })
+            try await wait(renderer)
+            try await waitUntil {
+                try await renderer.webView.evaluateJavaScript("document.querySelector('img[alt=Good]').naturalWidth > 0 && document.body.textContent.includes('Host is offline') && document.body.textContent.includes('cannot be decoded')") as? Bool == true
+            }
+            _ = try await renderer.webView.evaluateJavaScript("window.originalHeading = document.querySelector('h1'); document.querySelector('summary').click(); true")
+            renderer.retryImagesAfterReconnect()
+            #expect(attempts["retry.svg"] == 1)
+            connection = nil
+            renderer.retryImagesAfterReconnect()
+            #expect(attempts["retry.svg"] == 1)
+            connection = UUID()
+            renderer.retryImagesAfterReconnect()
+            renderer.retryImagesAfterReconnect()
+            try await waitUntil {
+                try await renderer.webView.evaluateJavaScript("document.querySelectorAll('img[src]').length === 3 && !document.body.textContent.includes('Host is offline')") as? Bool == true
+            }
+            #expect(attempts == ["good.png": 1, "retry.svg": 2, "missing.png": 1, "invalid.png": 1])
+            #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('h1') === window.originalHeading && document.querySelector('details').open") as? Bool == true)
+            #expect(renderer.error == nil)
+        }
+
+        @Test
+        func reconnectDuringTheInitialBatchUsesTheSameFourImageSlots() async throws {
+            let renderer = ArtifactWebRenderer()
+            let window = mount(renderer)
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            var connection: UUID? = UUID()
+            var attempts: [String: Int] = [:]
+            var pending: [CheckedContinuation<Data, any Error>] = []
+            var holdsImages = true
+            var active = 0
+            var maximumActive = 0
+            defer {
+                renderer.stop()
+                pending.forEach { $0.resume(throwing: CancellationError()) }
+                window.close()
+            }
+            renderer.load(content: (0..<8).map { "![Image](\($0).png)" }.joined(separator: "\n\n"), kind: .markdown, dark: false, imageLoader: { reference in
+                attempts[reference, default: 0] += 1
+                active += 1
+                maximumActive = max(active, maximumActive)
+                defer { active -= 1 }
+                if reference == "0.png", attempts[reference] == 1 {
+                    throw TerminalArtifactPreview.ConnectionUnavailable(message: "Disconnected")
+                }
+                if holdsImages {
+                    return try await withCheckedThrowingContinuation { pending.append($0) }
+                }
+                return png
+            }, imageConnectionID: { connection })
+            try await wait(renderer)
+            try await waitUntil { pending.count == 4 }
+            connection = UUID()
+            renderer.retryImagesAfterReconnect()
+            #expect(attempts["0.png"] == 1)
+            holdsImages = false
+            let waiting = pending
+            pending.removeAll()
+            waiting.forEach { $0.resume(returning: png) }
+            try await waitUntil {
+                try await renderer.webView.evaluateJavaScript("document.querySelectorAll('img[src]').length === 8 && !document.querySelector('.markdown-error')") as? Bool == true
+            }
+            #expect(maximumActive == 4)
+            #expect(attempts["0.png"] == 2 && attempts.values.reduce(0, +) == 9)
+        }
+
+        @Test
+        func changingTheDocumentDiscardsAnInFlightReconnectRetry() async throws {
+            let renderer = ArtifactWebRenderer()
+            let window = mount(renderer)
+            var connection: UUID? = UUID()
+            var pending: CheckedContinuation<Data, Never>?
+            var attempts = 0
+            defer { renderer.stop()
+                pending?.resume(returning: Data())
+                window.close()
+            }
+            renderer.load(content: "# Old\n![Image](retry.svg)", kind: .markdown, dark: false, imageLoader: { _ in
+                attempts += 1
+                if attempts == 1 {
+                    throw TerminalArtifactPreview.ConnectionUnavailable(message: "Disconnected")
+                }
+                return await withCheckedContinuation { pending = $0 }
+            }, imageConnectionID: { connection })
+            try await wait(renderer)
+            try await waitUntil {
+                try await renderer.webView.evaluateJavaScript("document.body.textContent.includes('Disconnected')") as? Bool == true
+            }
+            connection = UUID()
+            renderer.retryImagesAfterReconnect()
+            try await waitUntil { pending != nil }
+            renderer.load(content: "# New", kind: .markdown, dark: true)
+            pending?.resume(returning: Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"/>".utf8))
+            pending = nil
+            try await wait(renderer)
+            renderer.retryImagesAfterReconnect()
+            #expect(attempts == 2)
+            #expect(try await renderer.webView.evaluateJavaScript("document.querySelector('h1').textContent === 'New' && !document.querySelector('img')") as? Bool == true)
+            #expect(renderer.error == nil)
+        }
+
+        @Test(arguments: [false, true])
+        func mountedMarkdownAutomaticallyRetriesAfterTheHostReconnects(followingLink: Bool) async throws {
+            let fixture = ReconnectingPreviewFixture()
+            let original = fixture.preview
+            let preview = try followingLink
+                ? original.replacingFile(with: .init(path: "next.md", paneID: "%1", hostID: "Host A"), resolvedPath: "/Host/repo/next.md")
+                : original
+            let controller = TerminalArtifactPreviewWindowController(preview: preview, colorScheme: .light) { _ in Issue.record("Unexpected navigation") }
+            let window = try #require(controller.window)
+            window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+            window.orderBack(nil)
+            defer { controller.close() }
+            let hosting = try #require(window.contentView)
+            try await waitUntil {
+                guard let web = webView(in: hosting) else { return false }
+                return try await web.evaluateJavaScript("document.querySelector('h1')?.textContent === 'Document' && document.body.textContent.includes('Not connected')") as? Bool == true
+            }
+            let web = try #require(webView(in: hosting))
+            _ = try await web.evaluateJavaScript("window.originalHeading = document.querySelector('h1'); true")
+            fixture.workspaceReady = false
+            fixture.connectionID = UUID()
+            _ = try await web.evaluateJavaScript("document.querySelector('h1')?.textContent ?? ''")
+            #expect(fixture.imageReads == 1)
+            fixture.workspaceReady = true
+            try await waitUntil {
+                try await web.evaluateJavaScript("document.querySelector('img')?.naturalWidth === 20 && !document.querySelector('.markdown-error')") as? Bool == true
+            }
+            #expect(fixture.imageReads == 2)
+            #expect(fixture.documentReads == 1)
+            #expect(try await web.evaluateJavaScript("document.querySelector('h1') === window.originalHeading") as? Bool == true)
+        }
+
+        @MainActor @Observable
+        final fileprivate class ReconnectingPreviewFixture {
+            var connectionID: UUID? = UUID()
+            var workspaceReady = true
+            var imageReads = 0
+            var documentReads = 0
+            private let context = RepositoryFileContext(pluginID: "codex", sessionID: "preview", projectDirectory: "/Host/repo")
+            private let markdown = Data("# Document\n\n![Architecture](retry.svg)".utf8)
+            private let svg = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\" fill=\"red\"/></svg>".utf8)
+
+            var preview: TerminalArtifactPreview {
+                .init(link: .init(path: "README.md", paneID: "%1", hostID: "Host A"), context: context, path: "/Host/repo/README.md", connectionGeneration: { self.workspaceReady ? self.connectionID : nil }) {
+                    guard self.connectionID != nil else { throw TerminalArtifactPreview.ConnectionUnavailable(message: "Host is offline") }
+                    return .init(id: "Host A", paneID: "%1") { try self.request($0) }
+                }
+            }
+
+            private func request(_ operation: FileBrowserOperation) throws -> FileBrowserResponse {
+                switch operation {
+                case let .repositoryInfo(path, _): return .info(info("/Host/repo/" + path))
+                case let .info(path): return .info(info(path))
+                case let .read(path, offset, revision):
+                    if path.hasSuffix(".svg") {
+                        imageReads += 1
+                        if imageReads == 1 {
+                            connectionID = nil
+                            throw ViewerRelayClientError.notConnected
+                        }
+                    } else {
+                        documentReads += 1
+                    }
+                    let data = path.hasSuffix(".svg") ? svg : markdown
+                    return .chunk(.init(path: path, revision: revision, offset: offset, data: data))
+                default: throw FileBrowserError.message("Unexpected file request")
+                }
+            }
+
+            private func info(_ path: String) -> FileBrowserEntry {
+                .init(path: path, name: (path as NSString).lastPathComponent, kind: .text, size: path.hasSuffix(".svg") ? svg.count : markdown.count, revision: "1")
+            }
         }
 
         private func waitUntil(_ condition: @MainActor () async throws -> Bool) async throws {

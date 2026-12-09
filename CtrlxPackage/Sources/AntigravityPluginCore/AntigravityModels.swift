@@ -5,7 +5,20 @@ import Dependencies
 import Foundation
 
 extension AntigravityPluginCore: AgentModelProviding {
-    private static let effortOrder = ["low", "medium", "high", "xhigh", "max"]
+    static let effortOrder = ["low", "medium", "high", "xhigh", "max"]
+
+    /// Resolves a grouped `AgentModelSelection` (whose `model` may be the family's
+    /// canonical `-low` variant ID) into non-conflicting `agy` CLI flags.
+    static func nativeModelArguments(for selection: AgentModelSelection) -> [(String, String)] {
+        guard let effort = selection.effort else {
+            return [("--model", selection.model)]
+        }
+        if let suffix = effortOrder.first(where: { selection.model.hasSuffix("-" + $0) && selection.model.count > $0.count + 1 }) {
+            let base = String(selection.model.dropLast(suffix.count))
+            return [("--model", base + effort)]
+        }
+        return [("--model", selection.model), ("--effort", effort)]
+    }
 
     public nonisolated var modelDiscoveryCommand: String? {
         "agy"

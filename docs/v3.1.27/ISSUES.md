@@ -1,0 +1,10 @@
+# Native compatibility and verification
+
+- Verified agy 1.5.26: historical ACP Fork produces a distinct child, preserves all source steps and leaves the parent unchanged. A different cwd becomes the child's native workspace. No vendor database is copied or edited.
+- The initial print fixture failure came from a split HOME/Gemini-root configuration. Native CLI usage/TUI ignored the environment override; moving the fixture to its private HOME/.gemini fixed it. ACP supports its explicit --gemini-dir option. Automatic terminal Fork rejects alternate roots, and extra-root quota entries are unsupported instead of exposing the default account.
+- Verified private native TUI cases: PNG reaches the model as image data; single/multiple questions and combined multi-select/write-in answers; command and file-creation permission menus. New or wrapped menu layouts fail closed to the native terminal.
+- Native cancellation can omit Stop entirely. Recovery requires the latest explicit input, stable fully idle summary/log, latest TUI interruption and the same process/conversation. Ordinary reply success can recover final evidence; Workflow success retains Stop/explicit completion requirements.
+- Working compensation applies only to the Host's recorded conversation and live runtime. It does not infer a new conversation ID from a busy process.
+- No public dedicated plan-approval Hook exists. Plan files do not automatically become blocking approvals; native questions and observed permission menus are the supported waits.
+- Native Google sign-in, account switching, Gemini/Agent Platform keys and logout remain native CLI operations. CtrlX does not impersonate third-party IDE clients or persist these credentials in plugin settings. Settings expose guidance and native quota state.
+- Existing unrelated broad-suite failures from the audit: DeviceNameClient startup fixture and three AppKit menu-action fixtures. They are not counted as passing. No live installation, personal account change or publication is authorized by this implementation step.

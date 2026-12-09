@@ -49,7 +49,17 @@ final class AgentForkService {
             let agent = try validate(captured)
             settings = try await sourceSettings(captured)
             if settings == nil {
-                _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
+                if agent.forkHasSideEffects {
+                    try await validateForkPreflight(
+                        agent,
+                        source: captured,
+                        projectPath: captured.workingDirectory,
+                        targetProviderID: nil,
+                        inheriting: false
+                    )
+                } else {
+                    _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
+                }
             }
             if let selecting = agent as? any AgentProviderSelecting {
                 providers = await selecting.providerOptions()
@@ -139,7 +149,21 @@ final class AgentForkService {
             sourceDirectory = resolved
             directory = resolved
         }
-        let command = try await forkCommand(agent, source: source, projectPath: directory, request: request)
+        let prebuiltCommand: AgentForkLaunch?
+        if agent.forkHasSideEffects {
+            if request.worktree != nil {
+                try await validateForkPreflight(
+                    agent,
+                    source: source,
+                    projectPath: directory,
+                    targetProviderID: request.targetProviderID,
+                    inheriting: request.inheritsSourceConfiguration == true
+                )
+            }
+            prebuiltCommand = nil
+        } else {
+            prebuiltCommand = try await forkCommand(agent, source: source, projectPath: directory, request: request)
+        }
         _ = try validate(source)
         if let worktree = request.worktree {
             @Dependency(AgentForkWorktreeClient.self) var worktrees
@@ -150,18 +174,45 @@ final class AgentForkService {
             await refresh()
             _ = try validate(source)
             // Only the new pane receives this command. Source state and keys are untouched.
-            let forkCommand = request.worktree == nil ? command : try await forkCommand(
-                agent,
-                source: source,
-                projectPath: directory,
-                request: request
-            )
+            let forkCommand: AgentForkLaunch = if let prebuiltCommand, request.worktree == nil {
+                prebuiltCommand
+            } else {
+                try await forkCommand(
+                    agent,
+                    source: source,
+                    projectPath: directory,
+                    request: request
+                )
+            }
             _ = try validate(source)
             let windowName = request.windowName ?? request.worktree?.name ?? (forkCommand.command.command as NSString).lastPathComponent.appending(" fork")
             return try await launch(source, windowName, RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
         } catch {
             throw AgentForkError(error.localizedDescription + (request.worktree == nil ? "" : "\nThe new worktree is kept at \(directory). Check it before retrying."))
         }
+    }
+
+    private func validateForkPreflight(
+        _ agent: any AgentSessionForking,
+        source: AgentForkSource,
+        projectPath: String,
+        targetProviderID: String?,
+        inheriting: Bool
+    ) async throws {
+        if !(agent is any AgentProviderForking), targetProviderID != nil {
+            throw AgentProviderError("This Agent does not support Forking into a different Provider.")
+        }
+        let invocation: AgentResumeInvocation? = if agent is any AgentSourceSessionForking {
+            try await sourceInvocation(source)
+        } else {
+            nil
+        }
+        try await agent.validateFork(
+            sessionID: source.sessionID,
+            projectPath: projectPath,
+            locatingWith: invocation,
+            inheriting: inheriting
+        )
     }
 
     private func validate(_ expected: AgentForkSource) throws -> any AgentSessionForking {

@@ -20,7 +20,7 @@
                     binary = root.appendingPathComponent("Caskroom/\(cask)/1/\(agent == .codex ? "bin/codex" : "claude")")
                     launcher = root.appendingPathComponent("bin/\(agent.command)")
                 } else {
-                    binary = root.appendingPathComponent(agent == .codex ? ".codex/packages/standalone/releases/1/bin/codex" : ".local/share/claude/versions/1")
+                    binary = root.appendingPathComponent(agent == .codex ? ".codex/packages/standalone/releases/1/bin/codex" : agent == .claudeCode ? ".local/share/claude/versions/1" : ".local/bin/agy")
                     launcher = URL(fileURLWithPath: agent.nativePath(home: root))
                 }
                 try Self.writeExecutable(binary)
@@ -30,7 +30,9 @@
                     try Self.writeExecutable(package.appendingPathComponent("codex-path/rg"))
                 }
                 try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try FileManager.default.createSymbolicLink(at: launcher, withDestinationURL: binary)
+                if launcher != binary {
+                    try FileManager.default.createSymbolicLink(at: launcher, withDestinationURL: binary)
+                }
                 self.installation = try #require(AgentCLIManagedInstallation.discover(agent, launcherPath: launcher.path, home: root, brewPrefixes: [root.path]))
                 for path in installation.quarantinePaths {
                     let value = Array("0081;fixture;CtrlX;".utf8)

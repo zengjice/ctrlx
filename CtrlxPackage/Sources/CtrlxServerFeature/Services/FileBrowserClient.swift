@@ -123,7 +123,7 @@ actor HostFileBrowser {
     private var previews: [(info: FileBrowserEntry, data: Data)] = []
     private var directoryPageSnapshot: (path: String, hidden: Bool, revision: String, entries: [FileBrowserEntry])?
 
-    func request(_ request: FileBrowserOperation) throws -> FileBrowserResponse {
+    func request(_ request: FileBrowserOperation) async throws -> FileBrowserResponse {
         try Task.checkCancellation()
         switch request {
         case .tabs:
@@ -135,7 +135,7 @@ actor HostFileBrowser {
         case let .list(path, offset, hidden):
             return try .listing(list(path: path ?? "~/", offset: offset, hidden: hidden))
         case let .info(path):
-            return try .info(entry(path: resolve(path)))
+            return try await .info(previewInfo(path: path))
         case let .read(path, offset, revision):
             let path = try resolve(path)
             let data = try read(path: path, offset: offset, revision: revision)
@@ -145,7 +145,8 @@ actor HostFileBrowser {
             let data = try read(path: path, offset: offset, revision: revision, download: true)
             return .chunk(.init(path: path, revision: revision, offset: offset, data: data))
         case let .saveMarkdown(path, revision, data):
-            return try .info(saveMarkdown(path: resolve(path), revision: revision, data: data))
+            let saved = try saveMarkdown(path: resolve(path), revision: revision, data: data)
+            return try await .info(previewInfo(path: saved.path))
         case let .search(path, query, mode, hidden):
             return try .search(search(path: resolve(path), query: query, mode: mode, hidden: hidden))
         }
@@ -155,6 +156,27 @@ actor HostFileBrowser {
         guard RepositoryFileLink.isValid(path: path), projectDirectory.hasPrefix("/") else {
             throw FileBrowserError.message("Invalid workspace-relative path.")
         }
+        let root = try await workspaceRoot(projectDirectory: projectDirectory)
+        return try workspaceEntry(path: path, root: root)
+    }
+
+    private func previewInfo(path: String) async throws -> FileBrowserEntry {
+        let info = try entry(path: resolve(path))
+        // A failed root lookup must not prevent reading the document itself.
+        let root = info.kind == .markdown ? try? await workspaceRoot(projectDirectory: (info.path as NSString).deletingLastPathComponent) : nil
+        return .init(
+            path: info.path,
+            name: info.name,
+            kind: info.kind,
+            size: info.size,
+            revision: info.revision,
+            isSymbolicLink: info.isSymbolicLink,
+            canonicalPath: URL(fileURLWithPath: info.path).resolvingSymlinksInPath().standardizedFileURL.path,
+            markdownImageRoot: root
+        )
+    }
+
+    private func workspaceRoot(projectDirectory: String) async throws -> String {
         @Dependency(ProcessRunner.self) var runner
         let result = try await runner.run("/usr/bin/git", ["-C", projectDirectory, "rev-parse", "--show-toplevel"], ["LC_ALL": "C"], 5)
         try Task.checkCancellation()
@@ -173,7 +195,10 @@ actor HostFileBrowser {
         guard directory.hasPrefix("/") else {
             throw FileBrowserError.message("The source Agent's workspace root is unavailable.")
         }
-        let root = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
+        return URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func workspaceEntry(path: String, root: String) throws -> FileBrowserEntry {
         let candidate = URL(fileURLWithPath: root).appendingPathComponent(path)
         let target = candidate.resolvingSymlinksInPath().standardizedFileURL.path
         let prefix = root == "/" ? root : root + "/"

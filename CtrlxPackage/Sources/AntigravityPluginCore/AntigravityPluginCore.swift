@@ -6,11 +6,20 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSessionRenaming, PluginDeferredIngress {
+public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentSessionRenaming, PluginDeferredIngress {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
+    var knownDefaultConversations: Set<String> = []
+    var nativeStateTask: Task<Void, Never>?
+    var host: (any PluginHost)?
+    var nativeFormResponses: [String: String] = [:]
+    var nativeFormSequences: [String: UInt64] = [:]
+    var nativeForms: [String: AntigravityNativeForm] = [:]
+    var formTasks: [String: Task<Void, Never>] = [:]
+    private let pluginVersion: String?
     var command = "agy"
+    var additionalConfigFolders: [String] = []
     private struct PendingStop {
         let sequence: UInt64
         let task: Task<Void, Never>
@@ -23,6 +32,19 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
             let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
             let event = payload["hookEventName"] as? String,
             let pane = frame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
+        if
+            let id = payload["conversationId"] as? String, UUID(uuidString: id) != nil,
+            let path = payload["artifactDirectoryPath"] as? String, path.hasPrefix("/") {
+            let expected = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/brain/" + id).resolvingSymlinksInPath()
+            if URL(fileURLWithPath: path).resolvingSymlinksInPath() == expected {
+                knownDefaultConversations.insert(id)
+            } else {
+                knownDefaultConversations.remove(id)
+            }
+        }
+        if await deferNativeForm(frame, payload: payload, event: event, pane: pane, emit: emit) {
+            return true
+        }
         let isSuccess = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"].contains(payload["terminationReason"] as? String ?? "")
         let needsFinalDecision = event == "Stop" && (payload["fullyIdle"] as? Bool == true || !isSuccess)
         if let pending = pendingStops[pane], sequence <= pending.sequence {
@@ -64,13 +86,16 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
         }
     }
 
-    public init(sidecar: any PluginCore) {
+    public init(sidecar: any PluginCore, pluginVersion: String? = nil) {
         self.sidecar = sidecar
+        self.pluginVersion = pluginVersion
     }
 
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
+        self.host = host
         readSettings(env.settings)
         try await sidecar.initialize(env, host: host)
+        startNativeStateObservation()
     }
 
     public func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
@@ -78,6 +103,9 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
     }
 
     public func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
+        if await deliverNativeForm(sessionID: sessionID, requestID: requestID, response) {
+            return
+        }
         await sidecar.deliverResponse(sessionID: sessionID, requestID: requestID, response)
     }
 
@@ -101,7 +129,46 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
         await sidecar.installStatus(configRoot: configRoot)
     }
 
+    public func bundledPluginVersion() async throws -> String {
+        guard let pluginVersion, AgentPluginResourceClient.isVersion(pluginVersion) else {
+            throw AgentPluginInstallError("The bundled Antigravity CtrlX plugin version is unavailable. Restart the updated CtrlX app and retry.")
+        }
+        return pluginVersion
+    }
+
+    public func reinstall(configRoot: String?) async throws -> PluginInstallStatus {
+        let target = try await bundledPluginVersion()
+        let before = await sidecar.installStatus(configRoot: configRoot)
+        if
+            case let .installed(version) = before, let version,
+            AgentPluginResourceClient.isVersion(version),
+            !AgentPluginResourceClient.updateAvailable(installed: version, bundled: target) {
+            return before
+        }
+        // The sidecar validates ownership and replaces its native cached plugin.
+        // Do not uninstall first: a failed install should retain the old plugin.
+        _ = try await sidecar.install(configRoot: configRoot)
+        let after = await sidecar.installStatus(configRoot: configRoot)
+        guard
+            case let .installed(version) = after, let version,
+            AgentPluginResourceClient.isVersion(version),
+            !AgentPluginResourceClient.updateAvailable(installed: version, bundled: target) else {
+            throw AgentPluginInstallError("Antigravity did not confirm CtrlX plugin version \(target). Retry installation in this configuration folder.")
+        }
+        return after
+    }
+
     public func shutdown() async {
+        nativeStateTask?.cancel()
+        nativeStateTask = nil
+        knownDefaultConversations.removeAll()
+        for task in formTasks.values {
+            task.cancel()
+        }
+        formTasks.removeAll()
+        nativeFormResponses.removeAll()
+        nativeForms.removeAll()
+        nativeFormSequences.removeAll()
         for pending in pendingStops.values {
             pending.task.cancel()
         }
@@ -119,6 +186,7 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
 
     private func readSettings(_ data: Data) {
         let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        additionalConfigFolders = (settings?["additional_config_folders"] as? [String] ?? []).filter { $0.hasPrefix("/") }
         let value = (settings?["command_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value, !value.isEmpty {
             command = value
@@ -128,18 +196,20 @@ public actor AntigravityPluginCore: PluginCore, AgentWorkflowProviding, AgentSes
     }
 
     public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {
-        .init(maximumInputBytes: 256 * 1_024, mediaTypes: [])
+        .init(maximumInputBytes: 256 * 1_024, mediaTypes: ["image/png", "image/jpeg"])
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
         .init(
             prompt: "> ",
             enclosedByRules: true,
+            pendingInputHints: ["media attached"],
             coloredPlaceholders: [
                 "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
                 "Plan mode: research & plan only (shift+tab to cycle)",
                 "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
-            ]
+            ],
+            usesMediaSummary: true
         )
     }
 

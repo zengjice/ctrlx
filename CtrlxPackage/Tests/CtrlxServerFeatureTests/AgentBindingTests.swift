@@ -18,6 +18,19 @@ struct AgentBindingTests {
 
     private let detected = TmuxService.DetectedAgentPane(path: "/repo", pluginID: "codex", processIDs: ["101"])
 
+    @Test
+    func completedNativeInputCannotBecomeWorkingFromALateObservation() {
+        var evidence = AgentConversationEvidence(runtimeID: "runtime", conversationID: "conversation")
+        #expect(evidence.acceptsWorkingObservation(0))
+        evidence.completedNativeState(0)
+        #expect(!evidence.acceptsWorkingObservation(0))
+        #expect(evidence.acceptsWorkingObservation(2))
+        evidence.completedNativeState(2)
+        #expect(!evidence.acceptsWorkingObservation(1))
+        evidence.switchConversation(to: "next")
+        #expect(evidence.acceptsWorkingObservation(0))
+    }
+
     @Test("Stable pane binding survives renaming and moving; recovery receives current routing metadata")
     func followsPane() throws {
         let original = pane()

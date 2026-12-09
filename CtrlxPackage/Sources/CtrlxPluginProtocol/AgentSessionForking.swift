@@ -2,14 +2,22 @@ import Foundation
 
 /// Optional native capability. Sidecars keep the existing PluginCore wire contract.
 public protocol AgentSessionForking: PluginCore {
+    nonisolated var forkHasSideEffects: Bool { get }
     func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch
     func commandForFork(sessionID: String, projectPath: String, inheriting invocation: AgentResumeInvocation) async throws -> AgentForkLaunch
+    func validateFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation?, inheriting: Bool) async throws
 }
 
 public extension AgentSessionForking {
+    nonisolated var forkHasSideEffects: Bool {
+        false
+    }
+
     func commandForFork(sessionID: String, projectPath: String, inheriting invocation: AgentResumeInvocation) async throws -> AgentForkLaunch {
         throw AgentResumeConfigurationError("This Agent does not support inheriting its source configuration.")
     }
+
+    func validateFork(sessionID _: String, projectPath _: String, locatingWith _: AgentResumeInvocation?, inheriting _: Bool) async throws { }
 }
 
 /// Locates source history without opting into source launch configuration.

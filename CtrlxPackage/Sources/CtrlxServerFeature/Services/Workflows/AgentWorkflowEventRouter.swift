@@ -10,6 +10,8 @@ struct AgentWorkflowTurnContext: Sendable {
     let candidate: PluginWorkflowEvent
     var hookStartedAt: Date?
     var previousStop: AgentWorkflowTranscriptFile.StopBoundary?
+    /// Native position proved while selecting a continuation, not an unconfirmed hook.
+    var submissionStart: AgentWorkflowTranscriptFile.SubmissionBoundary?
 }
 
 private extension PluginIngressPeer {
@@ -559,7 +561,7 @@ actor AgentWorkflowEventRouter {
                         || invocation.stepTurn?.stopped == true,
                         native.nativeTurnID != invocation.resultTurnID || invocation.stepTurn?.stopped == true || submission.isStepContinuation,
                         invocation.stepTurn?.completionRequested != true,
-                        run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit,
+                        run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit || invocation.interruptedTurnID != nil,
                         submission.continuationOnly ? receipt.couldResume(submission.context.instance)
                         : event.sessionID == submission.context.instance.conversationID && receipt.owns(submission.context.instance) else { continue }
                     try await enqueuePendingContinuation(receipt, run: run, invocation: invocation, bound: submission.context.instance)
@@ -569,7 +571,7 @@ actor AgentWorkflowEventRouter {
                     invocation.status == .running, let turn = invocation.stepTurn,
                     !turn.completionRequested,
                     native.nativeTurnID != turn.id || turn.stopped || invocation.continuationInstance != nil,
-                    let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit else { continue }
+                    let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit || invocation.interruptedTurnID != nil else { continue }
                 let prompt = AgentWorkflowPrompt.continuation(definition: run.definition, nodeID: node.id, invocationID: invocation.id)
                 let isManualContinuation = invocation.continuationTurnID != turn.id || native.text != prompt
                 let participant = run.definition.instance(for: node.agentInstanceID, in: run.instances)
@@ -707,7 +709,7 @@ actor AgentWorkflowEventRouter {
         for run in archive.runs where !run.status.isTerminal {
             for call in run.invocations where call.round == run.round && [.writing, .running, .uncertain, .awaitingAcceptance].contains(call.status) {
                 guard
-                    run.definition.nodes.first(where: { $0.id == call.nodeID })?.completion == .explicit,
+                    run.definition.nodes.first(where: { $0.id == call.nodeID })?.completion == .explicit || call.interruptedTurnID != nil,
                     let bound = run.instance(for: call),
                     let writer = ([bound] + archive.instances + (archive.pendingReceipts?[call.id]?.continuations?.map(\.writer) ?? [])).first(where: {
                         $0.agentID == bound.agentID && AgentReplyEvidence.owns(event, instance: $0, peer: peer)
@@ -842,7 +844,7 @@ actor AgentWorkflowEventRouter {
                     && (entry.value.isStepContinuation || entry.value.context.candidate.nativeTurnID != native.nativeTurnID)
                     && archive.runs.contains { run in
                         run.id == entry.value.context.runID && !run.status.isTerminal
-                            && run.definition.nodes.first(where: { $0.id == entry.value.context.invocation.nodeID })?.completion == .explicit
+                            && (run.definition.nodes.first(where: { $0.id == entry.value.context.invocation.nodeID })?.completion == .explicit || entry.value.context.invocation.interruptedTurnID != nil)
                     }
             })?.key {
             let recorded = archive.runs.lazy.flatMap(\.invocations).first { $0.id == id }
@@ -1125,10 +1127,13 @@ actor AgentWorkflowEventRouter {
                     candidate: following.event, hookStartedAt: following.startedAt
                 )
                 context = try await routeFollowing(next)
-            } else if useInitialReceipt, resolved.continuations.isEmpty, candidate.invocation.nativeTurnID == nil {
+            } else {
                 let current = try await store.snapshot().runs.first(where: { $0.id == candidate.runID })?.invocations.first(where: { $0.id == id })
-                if current?.stepTurn == nil {
-                    context = .init(runID: candidate.runID, invocation: candidate.invocation, instance: live, candidate: candidate.candidate)
+                let submitted = receipt?.submission.native ?? candidate.candidate
+                if
+                    candidate.invocation.nativeTurnID == nil || receipt != nil,
+                    let current, current.resultTurnID == submitted.nativeTurnID, current.stepTurn?.stopped != true {
+                    context = .init(runID: candidate.runID, invocation: current, instance: writer, candidate: submitted, submissionStart: receipt?.proof.nativeStart)
                 }
             }
             // Keep completion blocked until every event received during the
@@ -1323,6 +1328,10 @@ actor AgentWorkflowEventRouter {
                 continue
             }
             switch outcome {
+            case let .interrupted(reason):
+                try await store.failContinuation(entry, runID: run.id, invocationID: id, reason: reason, nativeEnd: end, interrupted: true)
+                try discardSettledSubmissions(using: await store.snapshot())
+                return (true, false)
             case let .failed(reason):
                 try await store.failContinuation(entry, runID: run.id, invocationID: id, reason: reason, nativeEnd: end)
                 try discardSettledSubmissions(using: await store.snapshot())
@@ -1771,8 +1780,12 @@ actor AgentWorkflowEventRouter {
             [.running, .uncertain].contains(invocation.status),
             AgentReplyEvidence.turn(context.candidate, id: invocation.resultTurnID, path: invocation.resultTranscriptPath),
             run.instance(for: invocation)?.matchesBinding(context.instance) == true else { return nil }
-        if invocation.stepTurn != nil {
-            guard context.candidate.kind == .failed || invocation.stepTurn?.completionRequested == true else { return nil }
+        if invocation.stepTurn != nil, run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit {
+            guard context.candidate.kind == .failed || context.candidate.kind == .interrupted || invocation.stepTurn?.completionRequested == true else { return nil }
+        }
+        if context.candidate.kind == .interrupted {
+            try await runner.interrupted(runID: context.runID, invocationID: context.invocation.id, instance: context.instance, nativeTurnID: context.candidate.nativeTurnID, reason: context.candidate.text, nativeEnd: nil)
+            return nil
         }
         if context.candidate.kind == .failed {
             try await runner.failed(

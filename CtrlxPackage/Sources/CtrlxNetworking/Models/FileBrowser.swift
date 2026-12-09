@@ -75,17 +75,21 @@ public struct FileBrowserEntry: Codable, Sendable, Equatable, Identifiable {
     public let size: Int
     public let revision: String
     public let isSymbolicLink: Bool
+    public let canonicalPath: String?
+    public let markdownImageRoot: String?
     public var id: String {
         path
     }
 
-    public init(path: String, name: String, kind: FileBrowserKind, size: Int, revision: String, isSymbolicLink: Bool = false) {
+    public init(path: String, name: String, kind: FileBrowserKind, size: Int, revision: String, isSymbolicLink: Bool = false, canonicalPath: String? = nil, markdownImageRoot: String? = nil) {
         self.path = path
         self.name = name
         self.kind = kind
         self.size = size
         self.revision = revision
         self.isSymbolicLink = isSymbolicLink
+        self.canonicalPath = canonicalPath
+        self.markdownImageRoot = markdownImageRoot
     }
 }
 

@@ -223,6 +223,24 @@
             }
         }
 
+        private func nativeToolAutoApproval(_ frame: IngressFrame, peer: PluginIngressPeer?) async -> Bool {
+            guard
+                frame.pluginID == "antigravity",
+                let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
+                payload["hookEventName"] as? String == "PreToolUse",
+                let call = payload["toolCall"] as? [String: Any],
+                let id = call["id"] as? String, !id.isEmpty,
+                let name = call["name"] as? String, !name.isEmpty, name != "ask_question" else { return false }
+            do { try await waitForPendingFrames() }
+            catch { return false }
+            guard
+                let core = await coreLookup(frame.pluginID),
+                let event = await core.handleIngress(frame),
+                event.pluginID == frame.pluginID, event.tmuxPane == frame.tmuxPane,
+                event.state == nil, event.notification == nil, event.workflow == nil, event.appActions.isEmpty else { return false }
+            return await dispatcher.nativeToolAutoApproval(event, ingressPeer: peer)
+        }
+
         /// Stop accepting, close the socket, and unlink the path. Idempotent.
         public func stop() {
             guard isRunning else { return }
@@ -321,8 +339,10 @@
                 let logger = logger
                 let peerClient = peerClient
                 let timingLog = timingLog
-                Task {
-                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog)
+                Task { [weak self] in
+                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog) { [weak self] frame, peer in
+                        await self?.nativeToolAutoApproval(frame, peer: peer) ?? false
+                    }
                 }
             }
         }
@@ -337,7 +357,8 @@
             into continuation: AsyncStream<ReceivedFrame>.Continuation,
             peerClient: PluginIngressPeerClient,
             logger: Logger,
-            timingLog: @escaping @Sendable (LogLine) -> Void
+            timingLog: @escaping @Sendable (LogLine) -> Void,
+            nativeToolAutoApproval: @escaping @Sendable (IngressFrame, PluginIngressPeer?) async -> Bool
         ) async {
             defer { close(fd) }
 
@@ -381,14 +402,25 @@
                 timing?.record(.received)
                 let peer = peerClient.capture(fd)
                 timing?.record(.enqueued)
-                continuation.yield(.frame(frame, peer, timing))
+                let nativePermission = frame.context["CTRLX_NATIVE_TOOL_PERMISSION"] == "1"
+                let autoApproved: Bool
+                if nativePermission {
+                    timing?.record(.processing)
+                    autoApproved = await nativeToolAutoApproval(frame, peer)
+                    continuation.yield(.frame(frame, peer, timing))
+                    timing?.record(.dispatched)
+                } else {
+                    autoApproved = false
+                    continuation.yield(.frame(frame, peer, timing))
+                }
                 if frame.context["CTRLX_INGRESS_ACK"] == "1" {
-                    // Receipt only: no application/Agent success is implied.
+                    // 1 is receipt/default policy; 2 is a verified native tool
+                    // auto-approval. Neither implies that a tool has executed.
                     // The bridge waits here so kernel ancestry remains available
                     // until captured, even when event processing is queued.
                     var noSIGPIPE: Int32 = 1
                     guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, socklen_t(MemoryLayout.size(ofValue: noSIGPIPE))) == 0 else { break }
-                    var acknowledgement: UInt8 = 1
+                    var acknowledgement: UInt8 = autoApproved ? 2 : 1
                     guard Darwin.write(fd, &acknowledgement, 1) == 1 else { break }
                 }
             }

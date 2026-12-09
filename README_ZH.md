@@ -1,145 +1,412 @@
+<div align="center">
+
+<img src="docs/assets/ctrlx-icon.png" alt="CtrlX" width="88" />
+
 # CtrlX
 
-CtrlX 是一款面向多 Agent 协作的 AI 工作台。用带上下文的语音把需求说清，让 Agent 按你确认的流程协作，再从 Mac 或 iPhone 接手查看、操作和验收。
+**把终端、浏览器和 iOS 模拟器装进同一个 AI Agent 工作台——Mac 全力跑，手机随时接手。**
 
-[安装 Mac 版](#在-mac-上打开第一个项目) · [连接 iPhone](#从-iphone-或另一台-mac-连接) · [功能清单](#功能清单) · [使用文档](docs/README.md) · [English](README.md)
+原生 Swift · 真实 `tmux` 终端（非聊天套壳） · 端到端加密 · 全栈开源（AGPL-3.0）
 
-**Apple Silicon · macOS 26+ · iOS 18+**。Agent 在你的 Mac 上运行，使用你已有的 CLI 账号或配置的模型服务。
+[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
 
-## 核心特性
+<sub>**系统要求**：Mac（Host）需 **Apple Silicon · macOS 26+ · tmux** ｜ 移动端（Viewer）需 **iOS / iPadOS 18+**。使用你已有的 CLI 账号或模型服务，单台 Mac 即可完整使用。</sub>
 
-| 大类 | 特性 |
-| --- | --- |
-| **多 Agent 管理与调度** | **多种 Agent**：Codex、Claude Code、Traex、OpenCode、pi、omp，可通过插件扩展。 |
-| | **可靠的 Workflow**：按你确认的分工、步骤和交接条件执行。 |
-| **跨端能力** | **自由切换设备**：Mac、iPhone 接续同一个 Room，任务留在 Host 上运行。 |
-| | **跨用户 Agent 协作（规划中）**：不同 Mac 上的 Agent 加入同一 Room。 |
-| **上下文增强** | **上下文语音输入**：结合项目和终端内容，辅助纠正名称、路径和术语。 |
-| | **快速 Fork**：带着已有讨论，分出 Agent 处理另一项需求或 bug。 |
-| **体验增强** | **工作区恢复**：找回标签、布局、编辑器草稿和可恢复的 Agent 对话。 |
-| | **自带工作台**：Browser、Files、iOS 模拟器中直接操作和验收。 |
-| | **Room 便签**：由 Host 保存，Mac 和 iOS 共享要点、命令和待办。 |
-| | **Agent 升级**：检查、更新 Codex 和 Claude Code。 |
-| | **标签组**：Agent 与关联工具放在一起。 |
-| | **分栏**：并排对照终端和运行结果。 |
-| **Bots** | **Orbie · 全局管理 Agent**：随时唤起，委派工作、查询结果、管理 Workflow。 |
-| | **Orbiter · 专家 Agent**：按预设职责处理专门事项，如词库整理。 |
-| | **Orbiter · 临时专家 Agent**：按需新建或 Fork，独立处理支线。 |
+</div>
 
-## 连贯的上下文
+---
 
-**从说清需求到亲手验收，始终接着已有的讨论。** 比如，给报表加一个导出按钮：
+## 66 秒看懂 CtrlX
 
-1. **在 Mac 上说需求。** 附上截图，口述「在筛选器旁边加一个导出 PDF 按钮，保留列顺序」。语音纠错参考当前项目与终端内容；核对草稿后再发。[上下文语音输入](docs/terminal-quick-actions.md#context-aware-voice-input)
-2. **临时需求，Fork 出去。** 另一个 bug 插进来时，在 Codex 或 Claude Code 标签按 ⌘F。新 Agent 带着已有讨论排查，你在原对话继续开发。需要隔离代码改动时，可从 Fork 菜单新建 Git worktree。
-3. **换到 iPhone 亲手试。** 点通知答复 Agent，在 **Browser** 接手它打开的 `localhost` 页面，点导出，再从下载记录进入 **Files** 查看 PDF。[浏览器下载](docs/agent-browser.md#human-downloads)
-4. **把问题指给原 Agent。** 长列名被截断？在 PDF 上圈出来，把标注图放进原对话的草稿，加一句「请显示完整列名」。修好后再导出验证；网页和模拟器也支持标注反馈。[文件标注](docs/file-browser.md#in-place-preview-annotation)
+无论你习惯直接开终端、找全局助理，还是跑固定协作流，CtrlX 都提供顺手的入口，并统一汇入同一个可分屏、可跨端接管的工作台：
 
-## 可靠的长程任务
+| 开工方式 | 适合场景 | 怎么开始 |
+| --- | --- | --- |
+| **新建 Room / Agent 终端** | 日常编码、改仓库、需要多标签与工具分屏 | 打开项目目录建 **Room**（或接管已有 `tmux`），直接启动 Codex、Claude Code 等真实终端 Agent |
+| **唤起全局助理 Orbie** | 随时一句话派活、跨项目查进度、看交互式报告 | 在任意 Mac App 按快捷键（或在手机上）打开 **Orbie** 对话，安排任务、查阅彩色 HTML 结果 |
+| **启动多 Agent Workflow** | 开发 + 评审 + 修复、需要明确分工与验收关口 | 选择模板或已保存的 **Workflow**，一键按角色、模型档位和交接条件启动协作流 |
 
-**把你信任的做事方法，变成可重复执行的 Workflow。** 你可以亲自编排，也可以和 Orbie 一起设计；启动前确认分工、交付内容和交接条件。
+下面这段 **66 秒演示**以 **Orbie 对话**开场，连贯展示 Agent 亲自操作内置浏览器与 iOS 模拟器，以及从手机接管验收并圈红标注回传的全过程：
 
-1. **定好分工与验收标准。** 从「开发／评审／修复」模板开始，选 Codex 开发、Claude Code 评审。例如要求导出的记录符合筛选条件、列顺序不变、长标题完整显示。
-2. **完成一步，再交下一步。** Codex 明确完成后才进入评审。也可以安排两个评审 Agent 并行检查实现和测试，等两份结果到齐再继续。
-3. **意见回到原对话。** 评审结果交回原来的 Codex 判断、修复，再按设定的流程复查。每步都有结果可查，常用流程可保存复用。
+<p align="center">
+  <a href="docs/assets/demo/ctrlx-workbench-zh.mp4">
+    <img src="docs/assets/demo/ctrlx-workbench-poster.png" alt="CtrlX 66 秒演示封面：Agent 操作 Orbit Notes 网页，终端与运行结果并排展示" width="100%" />
+  </a>
+  <br />
+  <a href="docs/assets/demo/ctrlx-workbench-zh.mp4"><strong>▶ 观看 66 秒完整演示（中文 MP4）</strong></a> ·
+  <a href="docs/assets/demo/ctrlx-workbench-en.mp4">Watch 66s Demo (EN MP4)</a>
+</p>
 
-[试用开发／评审／修复模板](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+<details>
+<summary>关于演示素材与录制说明</summary>
 
-iPhone 断开后，任务继续在 Mac 上运行；需要答复时会通知你。长任务可开启「保持 Mac 唤醒」。Host 重启后，查看已完成步骤的结果，点 **Continue** 接着执行。
+- 演示基于样例项目 **Orbit Notes**（网页版与原生 iOS App 为两个独立实现），以 **Orbie 对话**作为入口串联展示 Agent 工具操作与跨设备反馈；日常使用中同样可以直接通过新建 Room、新建 Agent 标签或启动 Workflow 开始任务。
+- iOS Viewer 画面为经授权的隔离模拟器实录（片中已标注）；推理与构建等待已剪去，部分快速网页交互以 `0.5×` 展示并注明倍率。
+- 本版主片尚未包含 Orbie 自动委派或 Workflow 完整交接；更多成片、字幕与补拍计划见 [产品演示说明](docs/product-demo-scripts.md)。
 
-**让 Orbie 帮你安排。** 从任意 Mac App 唤起 Orbie，查进展、委派工作或管理 Workflow。专门事项交给预设职责的 **Orbiter**，临时需求就新建或 Fork 一个 Orbiter，保留 Orbie 的主线讨论。
+</details>
 
-## 产品架构
+---
 
-Agent、**Orbie**、**Workflow** 和工作台工具都运行在你自己的 **Host Mac** 上；**Viewer** 通过 **Relay** 接入。下图包含目标形态：跨用户 **Room 协作**和 **Android Viewer** 仍在规划中。
+## 为什么是 CtrlX？
 
-![CtrlX 目标架构。Orbie 和 Workflow 位于你的 Host 上，Orbie 可通过经过核验的 Host 命令管理本机 Workflow。Room 内的开发 Agent 使用 Codex，测试 Agent 使用 Claude Code。Lin、Mia 和 Sam 的 Agent 将经 Relay 从各自的 Host 加入。已配对的 iPhone 和 Mac 也通过 Relay 接入，Android Viewer 在规划中。](docs/assets/ctrlx-architecture.svg)
+大多数 AI 编程工具要么把你锁在聊天框里，要么只给你一堆黑框终端标签。当你同时跑着多个 Agent、想亲眼看网页/App 的运行效果、或者离开工位想用手机接着验收时，来回切窗口就会迅速失控。
 
-- **远程控制。** iOS 和 macOS **Viewer** 已支持通过 **Relay** 端到端加密接入你的 Host。Android Viewer 在规划中。
-- **跨 Host 协作。** 目前，同一工作流的 Agent 在同一台 Host 上执行任务。现有 **Room** 在同一台 Host 上组织终端、Agent 和资源标签。跨 Host 协作仍在规划中，届时同事的 Agent 可以经 Relay 加入 Room，仍在各自的 Mac 上工作。
+CtrlX 用四个核心体验把整条开发闭环串在了一起：
 
-## 开始使用
+### 1. 不止是黑框：让 Agent 亲自验收，你随时接管
 
-### 在 Mac 上打开第一个项目
+Agent 不只输出一段“我改好了”的文字——它可以直接驱动 CtrlX 内置的 **Host Chromium 浏览器** 和 **私有 iOS 模拟器**，打开 `localhost`、点击页面、运行原生 App、截图或后台录屏来验证自己的改动。
 
-在运行 **macOS 26 或更新版本的 Apple Silicon Mac** 上安装 tmux 和 CtrlX。
+- **终端与结果并排**：左屏保留真实终端答复与命令输出，右屏实时查看运行中的网页或 iOS App。
+- **一键接管，圈红反馈直达原对话**：想亲自试一下？随时接管控制权。发现布局偏移或交互不对，直接在网页、模拟器或文件预览上**圈选、画箭头标注**，一键送进原 Agent 输入框，补一句说明就能继续改，测完再把控制权交还给 Agent。
+- **真正好用的桌面级内置工具**：内置 Chromium 支持 **Chrome 扩展（商店 / CRX / ZIP）**、DevTools、书签、下载与网页音频；开发 iOS 时还支持在 Mac 上直接把已签名的本地 `.ipa` 安装到 USB 连接的 iPhone。
+
+<table>
+<tr>
+<td width="50%">
+<strong>Agent + 内置浏览器（Browser）</strong><br />
+<sub>Agent 自动操作 <code>localhost</code> 网页并实时刷新，人类随时接管与标注。</sub><br /><br />
+<img src="docs/assets/demo/02-agent-browser-zh.gif" alt="Agent 在 CtrlX 内置浏览器中操作 Orbit Notes 网页" width="100%" /><br />
+<sub><a href="docs/assets/demo/02-agent-browser-zh.mp4">▶ 观看 16 秒高清 MP4</a> · <a href="docs/agent-browser.md">Browser 能力说明</a></sub>
+</td>
+<td width="50%">
+<strong>Agent + 内置 iOS 模拟器（Simulator）</strong><br />
+<sub>Agent 构建、启动并点击验证原生 iOS App，附截图与录屏证据。</sub><br /><br />
+<img src="docs/assets/demo/03-agent-simulator-zh.gif" alt="Agent 在 CtrlX 内置 iOS 模拟器中点击验证 Orbit Notes 原生 App" width="100%" /><br />
+<sub><a href="docs/assets/demo/03-agent-simulator-zh.mp4">▶ 观看 16 秒高清 MP4</a> · <a href="docs/agent-simulator-design.md">Simulator 要求与说明（需 Xcode）</a></sub>
+</td>
+</tr>
+</table>
+
+---
+
+### 2. 离开电脑不中断：从手机、平板或另一台 Mac 随时接手
+
+所有 Agent 进程、项目文件、浏览器和模拟器都持续运行在你的 **Host Mac** 的 `tmux` 会话中。你可以放心地离开工位，用 **iPhone、iPad 或另一台 Mac** 加密连回同一个工作现场：
+
+- **断连不中断，精准推锁屏**：手机切后台或断开网络，Mac 上的 Agent 照常推进。只有当它**需要审批、向你提问、或任务完成**时，才精准推送到 iPhone 锁屏，点开直达对应标签。
+- **手机上不只是看终端**：在 iPhone 上直接查看并操控运行在 Mac 上的 **`localhost` 网页**与 **iOS 模拟器**，圈红标注发回原对话；还能通过 **iOS 系统分享**直接把相册图片或其他 App 文件发进 Agent 草稿或 Host 文件目录。
+- **全真 PTY 交互**：完整滚动历史、快捷键栏、自定义按键（`Tab` / `Ctrl-C` / 常用短语），多端切换不互相抢占终端尺寸。
+
+<p align="center">
+  <img src="docs/assets/demo/04-cross-device-zh.gif" alt="iOS Viewer 接管运行在 Mac 上的 iOS 模拟器，验证界面并将截图标注发回原 Agent 输入框" width="92%" />
+  <br />
+  <sub>iOS Viewer 接管 Mac 端模拟器并将标注发回原 Agent（隔离模拟器实录） · <a href="docs/assets/demo/04-cross-device-zh.mp4">▶ 观看 16 秒高清 MP4</a> · <a href="#第二步可选连接-iphoneipad-或另一台-mac">如何配对设备</a></sub>
+</p>
+
+---
+
+### 3. 从单兵到编队：全局助理 Orbie + 可复用多 Agent Workflow
+
+当你同时推进多个任务，或者希望把“开发、评审、修复、提交”固定成靠谱的协作机制，CtrlX 提供了两层编排能力：
+
+#### 全局助理 Orbie & 任务分身 Orbiter
+
+- **Orbie（随时唤起的全局入口）**：在 Mac 任意 App 里按快捷键唤起同一段对话（iOS 端同步可用），直接安排任务、查询本机 Agent 进度或管理 Workflow；回复支持 Markdown、SVG、Mermaid，以及**沙盒隔离的可交互彩色 HTML 结果卡片/报告**。
+- **Orbiter（独立支线分身）**：临时要查个问题或做独立调研？新建一个 Orbiter，或从空闲且支持 Fork 的对话带上上下文分出 Orbiter，不污染主线；内置 **Vocabulary Orbiter** 专门帮你整理语音个人词库。
+
+<table>
+<tr>
+<td width="50%">
+<strong>Orbie 对话与实时执行</strong><br />
+<sub>任意 Mac App 快捷键唤起，同一对话下达需求、跟踪状态并随时停止。</sub><br /><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png" alt="浅色主题下的 Orbie 对话与 Working 执行状态" width="100%" /></a><br />
+<sub><a href="docs/assets/demo/01-orbie-zh.gif">查看 12 秒动图 GIF</a> · <a href="docs/assets/demo/01-orbie-zh.mp4">▶ 观看高清 MP4</a> · <a href="docs/services-reference.md#panel-queries-and-navigation">Orbie 管理说明</a></sub>
+</td>
+<td width="50%">
+<strong>Orbie 彩色交互式 HTML 结果</strong><br />
+<sub>直接在对话中展开结构化 HTML 报告与产物，告别纯文本大段刷屏。</sub><br /><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png" alt="深色主题下的 Orbie 彩色 HTML 结果卡片" width="100%" /></a><br />
+<sub>支持从对话直接打开工作区 HTML 报告与产物</sub>
+</td>
+</tr>
+</table>
+
+#### 多 Agent Workflow：发挥各自所长、可控成本的可靠协作流
+
+与其靠单一 Agent “既当运动员又当裁判”，不如把可复用的研发流程固化成 **Workflow**（当前同一工作流的步骤在同一台 Host Mac 上运行）：
+
+<table>
+<tr>
+<td width="60%" valign="middle">
+<ul>
+<li><strong>发挥不同 Agent 的长处</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——例如内置模板用 <strong>Codex</strong> 负责开发与修复、<strong>Claude Code</strong> 负责只读评审；同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
+<li><strong>按步骤选模型与推理强度，兼顾效果与成本</strong>：每个 Agent 步骤可独立配置 <code>Model / Effort</code>（架构与核心开发用强模型高推理，常规检查、汇总或提交切轻量档位）；多路汇总与模板转发还可交给零模型消耗的<strong>内容节点</strong>。</li>
+<li><strong>可靠的协作流转与明确交接</strong>：不靠脆弱的“猜终端输出”推进——Host 核验原生对话回执与最终回复后才触发下游，支持<strong>明确完成与人工验收门禁</strong>、分发 / 汇合 / 有界循环（评审通过才调用退出命令进入收尾）、规则自动重试、中途随时插话，以及 <strong>Host 重启后断点续跑</strong>。</li>
+</ul>
+<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a></p>
+</td>
+<td width="40%" align="center" valign="middle">
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Workflow 可视化流程图：展示开发、评审、判断修复以及循环与批准分支" width="260" /></a><br />
+<sub><strong>Workflow 可视化流程图</strong><br />配置、运行与历史共用同一张图</sub>
+</td>
+</tr>
+</table>
+
+---
+
+### 4. 为每天重度跑 Agent 打磨的顺手细节
+
+除了核心闭环，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
+
+- **⌘F 一键 Fork + Git Worktree + 切 Provider**：写到一半突然要修线上 Bug？按 `⌘F` 带着当前上下文分叉一个新对话，直接在面板里顺手建一个独立的 **Git Worktree** 隔离改动，还能切换同一 CLI 已配置的另一家兼容 API Provider（凭据仅存本机 Keychain，进程级隔离注入）。
+- **上下文感知语音输入 + 个人词库**：对着麦克风口述需求，纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
+- **Room 图文便签（Room Notes）**：为每个项目 Room 保存文字与内联截图，在 Mac、iPhone、iPad 间实时增量同步，按 **进行中 / 待验收 / 已完成** 管理要点，粘贴进 Workflow 或终端时保留图片。
+- **统一 Dashboard & `ctrlx` CLI**：一屏掌握 Host 资源、OTLP 会话 Token/耗时，以及多台 Mac 自动去重的 Codex / Claude Code 账号额度与重置时间；自动安装的 `ctrlx` CLI 让脚本和 Agent 自身都能控制 Room、浏览器、模拟器、便签、Workflow 和 `--push` 手机推送。
+- **重启无损恢复 & 灵活窗口**：支持把单个标签或整个 Room 拖出成独立 Mac 窗口；开启工作区恢复后，Mac 重启也能找回标签、分屏、编辑器草稿以及已核实的原生对话。
+
+<table>
+<tr>
+<td width="33%" align="center">
+<strong>iPhone 真终端 · 浅深双色</strong><br />
+<sub>App 与终端主题同步，底部语音与自定义按键</sub><br /><br />
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/07-light-dark.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/07-light-dark.png" alt="iPhone 端真实终端的浅色与深色对照，以及底部语音、快捷短语和自定义按键栏" width="100%" /></a>
+</td>
+<td width="33%" align="center">
+<strong>Room 图文便签卡片墙</strong><br />
+<sub>跨端实时同步、彩色卡片与三态进度管理</sub><br /><br />
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/03-room-notes.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/03-room-notes.png" alt="iPhone 端 Room Notes 彩色便签卡片的浅色与深色效果" width="100%" /></a>
+</td>
+<td width="33%" align="center">
+<strong>便签图文详情与流转</strong><br />
+<sub>内联截图与上下文，粘贴到终端保留图片</sub><br /><br />
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/04-note-details.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/04-note-details.png" alt="iPhone 端 Room Note 图文便签编辑详情的浅色与深色效果" width="100%" /></a>
+</td>
+</tr>
+</table>
+
+<details>
+<summary>展开查看 Mac 静态高分辨率分栏截图与浅色 / 深色主题对照</summary>
+
+Mac App 与终端可选用一致的浅色或深色主题；网页、HTML 报告和演示 App 保留自身的设计配色。点击任意图片可查看原尺寸（注：下方四张 Mac 静态分栏截图使用 Python 任务跟踪器与 Orbit Notes 两个独立演示项目展示界面布局）。
+
+<table>
+<tr>
+<td width="50%">
+<strong>浅色外观 · Agent + Browser</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-light.png" alt="Mac 浅色外观：Agent 终端与内置浏览器并排" width="100%" /></a>
+</td>
+<td width="50%">
+<strong>深色外观 · Agent + Browser</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/03-agent-browser-dark.png" alt="Mac 深色外观：Agent 终端与内置浏览器并排" width="100%" /></a>
+</td>
+</tr>
+<tr>
+<td width="50%">
+<strong>浅色外观 · Agent + iOS 模拟器</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-light.png" alt="Mac 浅色外观：Agent 终端与 iOS 模拟器并排" width="100%" /></a>
+</td>
+<td width="50%">
+<strong>深色外观 · Agent + iOS 模拟器</strong><br />
+<a href="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/04-agent-simulator-dark.png" alt="Mac 深色外观：Agent 终端与 iOS 模拟器并排" width="100%" /></a>
+</td>
+</tr>
+</table>
+
+</details>
+
+---
+
+## 支持的 Agent 与能力一览
+
+CtrlX 直接复用你 Mac 上现有的 CLI 账号与模型服务配置，目前已深度集成 **7 款主流 CLI Agent**。不同集成与 CLI 版本支持的操作范围如下：
+
+| Agent | 集成架构 | 状态监控与通知 | Workflow / 追踪消息 | 模型与推理强度 | Fork / 对话恢复 | 配置指南 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Codex** | 内置 Core | 原生 Hook · 提问/审批通知 | 文本 + 图片 | 状态栏快切 · 自定义 Provider | `⌘F` · Worktree · 自动恢复 | [配置说明](docs/plugins/codex.md) |
+| **Claude Code** | 内置 Core | 原生 Hook · 提问/审批通知 | 文本 + 图片 | 状态栏快切 · 自定义 Provider | `⌘F` · Worktree · 自动恢复 | [配置说明](docs/plugins/claude-code.md) |
+| **Traex** | 内置 Core | 原生 Hook · 提问通知 | 文本 + 图片 | 自定义 Provider · 原生 `/model` | 原生 Fork / Resume | [配置说明](docs/plugins/traex.md) |
+| **OpenCode** | Core + Sidecar | 插件桥 · 审批/提问表单 · OTLP | 文本 | 原生模型与变体切换 | 同目录 Fork / Resume | [配置说明](plugins/opencode/README.md) |
+| **pi** | Core + Sidecar | 扩展桥 · OTLP 遥测 | 文本 | 原生模型与思考强度 | 原生 Fork / Resume | [配置说明](plugins/pi/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | 原生 Hook · Token 统计 | 文本 | 模型与 Effort 独立快切 | 原生 Resume / 恢复 | [配置说明](plugins/antigravity/README.md) |
+| **omp** | Sidecar | 扩展桥 · 审批/提问表单 · OTLP | 状态监控与交互 | 原生终端控制 | 原生终端管理 | [配置说明](plugins/omp/README.md) |
+
+> **不止这 7 个**：任何运行在 `tmux` 里的命令行工具都可以直接在 CtrlX Room 中作为普通终端工作区使用；你也可以基于 [Sidecar 插件规范](docs/plugins/sidecar-authoring.md) 接入自定义 Agent。Orbie 对话与各单项功能的具体版本要求请以上表对应指南为准。
+
+---
+
+## 5 分钟开始使用
+
+### 第一步：在 Mac 上跑起来（无需手机也能用）
+
+在运行 **macOS 26 及以上版本的 Apple Silicon Mac** 上，安装 `tmux` 与 CtrlX（正式 Mac 安装包已通过 Developer ID 签名与 Apple 公证）：
 
 ```bash
 brew install tmux
 curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh | bash
 ```
 
-打开 CtrlX 就能看到 Room 列表，其中包括已有的 tmux 会话，只用普通终端也可以。要使用 Agent，先在这台 Mac 上安装并登录它的 CLI，在 **Settings → Agents** 配置集成，然后选 **New Room → Start in Directory…** 打开项目。已有 Room 里用 **+ → New Agent…** 添加标签。
+1. **接入你常用的 Agent**：确保对应的 CLI 已安装在 Mac 上并完成登录或服务配置，然后在 CtrlX 打开 **Settings → Agents** 完成插件集成。
+2. **打开第一个项目 Room**：点击 **New Room → Start in Directory…** 选择项目目录，再通过 **+ → New Agent…** 启动 Agent（本机已有的 `tmux` 会话也会自动出现在侧边栏）。
+3. **试一条最能感受 CtrlX 威力的首条指令**（打字或点麦克风口述，核对草稿后发送）：
 
-第一次可以点麦克风问「这个项目怎么在本地跑起来？」再点一下结束录音，核对草稿后发送。
+   > 找到这个项目的本地启动方式，启动后在 CtrlX 的浏览器中打开，检查首页并留下一张截图给我。
 
-CtrlX 内置 Codex、Claude Code 和 Traex 集成，另有 OpenCode、pi 和 omp 插件。提问和 Fork 等操作取决于所用 Agent。正式 Mac 安装包经过 Developer ID 签名和 Apple 公证。
+   <sub>（如果不是网页项目，也可以先试试「帮我看看这个项目怎么在本地跑起来并跑一遍测试？」）</sub>
 
-### 从 iPhone 或另一台 Mac 连接
+### 第二步（可选）：连接 iPhone、iPad 或另一台 Mac
 
-1. **安装 Viewer。** 在另一台 Mac 或 iPhone（**iOS 18 或更新版本**）上安装 CtrlX。
-2. **选择同一 Relay。** 两端都使用托管中继 `wss://ctrlx.zengjice.com:7001`，或都填入你的自建中继地址。如果 Relay 要求访问密钥，请先在 Host 的 **Settings → Relay** 保存密钥，再生成配对码。[Relay 访问密钥](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
-3. **输入配对码。** 在运行 Agent 的 Mac（Host）上生成配对码，在 Viewer 输入，打开原来的 Room 即可继续工作。
+运行 Agent 的 Mac 是 **Host**，连接它的设备是 **Viewer**（一台 Viewer 可同时连接多台 Host）：
 
-如果已有适用于这台 iPhone 的 CtrlX 签名 IPA，用 USB 把 iPhone 连到 Mac，在 Mac 版 CtrlX 中选择 **File → Install IPA on iPhone…** 即可安装。也可以用 Xcode 本地构建并签名。[本地签名安装](RELEASE.md#local-overwrite-installation)
+1. **安装 Viewer**：iPhone / iPad 前往 [美国 App Store 下载 CtrlX](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552)（需 **iOS / iPadOS 18+**；目前首发上架于美国地区）；另一台 Mac 直接运行上面的 Mac 安装命令。
+2. **选择同一 Relay**：两端选择托管中继 `wss://ctrlx.zengjice.com:7001`，或都填入你的自建 Relay 地址。若目标 Relay 启用了访问密钥，请先在 Host 的 **Settings → Relay** 保存密钥。[Relay 访问密钥说明](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
+3. **输入配对码**：在 Host 上生成一次性配对码，在 Viewer 输入。配对完成后打开原 Room，即可接着工作。
 
-远程使用期间，Host 需保持唤醒、联网并运行 CtrlX。自建 Relay 如需向 iPhone 推送通知，还需配置 APNs。[推送配置](docs/self-hosting.md#apns)
+> 开发者调试或已有适用于设备的签名 IPA 时，也可通过 Xcode 本地构建，或使用 Mac 菜单 **File → Install IPA on iPhone…** 安装。[本地构建与安装指南](RELEASE.md#local-overwrite-installation)
 
-## 隐私与开源
+### 第三步（进阶）：开启 Orbie 与多 Agent Workflow
 
-两端都主动连接 Relay，Host 无需开放入站端口。工作区内容只有配对设备能解密。自托管 Relay 的默认开放模式无需 CtrlX 账号或订阅。[架构与加密](docs/architecture.md) · [自托管指南](docs/self-hosting.md)
+- **启用 Orbie**：从 Mac 工具栏打开 **Orbie** 面板，选择 **Set Up Orbie…** 或 **Enable Orbie**。然后到 **Settings → Keyboard Shortcuts → Orbie** 设置全局快捷键，即可在任意 Mac App 中唤起同一段对话。
+- **一键试用开发 + 评审 Workflow**：在 Workflow 界面选择 **Quick start → Develop, review and repair…**，为 Developer、Reviewer 角色绑定已有或新建的 Agent，填写任务并确认步骤即可运行（模板里的提交/合并步骤可按需编辑或删减）。[查看模板详情](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
 
-Agent 使用你配置的 AI 服务。若开启云端语音纠错，候选文本和当前终端的一小段上下文会直接发送到你选择的服务。[语音与快捷操作](docs/terminal-quick-actions.md)
+---
 
-Mac App、iOS App 和 Relay 均开源。[技术文档](docs/README.md) · [贡献指南](CONTRIBUTING.md) · [构建说明](AGENTS.md)
+## 10 秒看懂核心概念与架构
 
-## 许可证与来源
+| 概念 | 一句话理解 |
+| --- | --- |
+| **Host** | 运行 Agent、终端、文件、Browser 和 iOS 模拟器的主力 Mac。 |
+| **Viewer** | 远程接入 Host 的 iPhone、iPad 或另一台 Mac；一台 Viewer 可连多台 Host。 |
+| **Room** | 一个项目的工作台容器，收纳该项目的终端、Agent、工具标签与便签，底层无缝映射 `tmux`。 |
+| **Orbie / Orbiter** | **Orbie** 是跨应用全局助理；**Orbiter** 是随时分出去处理支线任务的独立对话分身。 |
+| **Workflow** | 可复用的多 Agent 协作编排，约定角色分工、流转条件、循环与人工验收门禁。 |
 
-CtrlX 是基于 [Gallager](https://github.com/gpambrozio/Gallager) 的独立发行版，基线为
-2026-08-14 的 commit `919c7772928531d4d0bb266bdf275691d361901e`。CtrlX 由
-ZengJice 维护，与 Gallager 项目不存在隶属或官方背书关系。
+**当前已支持**：所有 Agent、Orbie、Workflow 和工作台工具运行在你的 **Host Mac** 上；配对的 iPhone、iPad 和另一台 Mac **Viewer** 通过端到端加密的 **Relay** 接入，Host 无需开放任何入站端口。
 
-CtrlX 以 [GNU AGPL-3.0](LICENSE) 发布。已发布二进制和托管中继服务会标识对应的源码 commit，
-中继服务通过 `/version` 和 `/source` 提供版本与源码信息。另见 [NOTICE.md](NOTICE.md)、
-[MODIFICATIONS.md](MODIFICATIONS.md) 和 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+**后续路线图（规划中）**：跨用户 **Room**（邀请同事运行在各自 Mac 上的 Agent 加入协作）以及 **Android Viewer**，在下图中以虚线标示。
 
-## 功能清单
+![CtrlX 架构：Host Mac 上的 Orbie、Workflow 与 Room 工作台；经端到端加密 Relay 接入的 iPhone、iPad 与另一台 Mac Viewer；底部标示规划中的跨用户 Room 与 Android Viewer。](docs/assets/ctrlx-architecture-zh.svg)
 
-| 场景 | 功能 | 你能做什么 |
-| --- | --- | --- |
-| **工作区** | 项目终端 | 在项目目录打开终端，或接着使用 Mac 上已有的 tmux 会话。 |
-| | 多种 Agent | 在同一项目里使用 Codex、Claude Code、Traex，或通过插件接入 OpenCode、pi、omp。 |
-| | Agent 升级 | 在 Mac 中检查、更新或修复 Codex、Claude Code 的 CLI 安装。 |
-| | 标签与分屏 | 把 Agent 和它打开的工具标签放在一组，分屏对照终端与运行结果。 |
-| | 跨设备接续 | 从 iPhone 或另一台 Mac 回到同一标签继续输入，断开后 Agent 仍在 Host 上运行。 |
-| | 工作区恢复 | 启用后，Mac 重启也能找回标签、分屏和 CtrlX 编辑器里的草稿。 |
-| | 对话续接 | 受支持的 Codex 和 Claude Code 版本可自动恢复已核实的对话，也可从恢复面板手动点 **Resume**。 |
-| **输入与反馈** | 上下文语音输入 | 口述需求时，语音纠错可参考终端里的分支名和路径，核对草稿后再发。 |
-| | 提示词编辑器 | 在 Codex 或 Claude Code 中按 Ctrl-G 打开配置好的编辑器，写完多行需求再送回终端。 |
-| | 快捷指令 | 从当前 Agent 的指令菜单选常用命令，例如在 Codex 里选 `/diff` 查看改动。 |
-| | 快捷短语 | 把常用要求存成一键可插入的短语，两台配对设备都启用同步后即可共用。 |
-| | iPhone 自定义按键 | 把常用文本、Tab 或 Ctrl-C 放在终端键盘上方，按一下即可输入。 |
-| | iPhone 系统分享 | 从其他 App 分享后，可把照片加入所选 Agent 的草稿，或把文件上传到当前 Files 目录。 |
-| | 远程剪贴板 | 复制 Host 文件里的文字或图片到当前设备，也可把剪贴板图片粘贴到 Host 目录。 |
-| | 截图标注 | 在文件预览、网页或模拟器里圈出问题，把标注图放进所选 Agent 的输入框。 |
-| | Room 便签 | 由 Host 为各 Room 保存要点、命令和待办，在 Mac 和 iOS 上随时查看或补充。 |
-| **Agent 协作** | 全局 Agent · Orbie | 从 Mac 工具栏打开 **Orbie** 面板，选择 **Set Up Orbie…** 或 **Enable Orbie**。然后到 **Settings → Keyboard Shortcuts → Orbie** 设置全局快捷键，即可在任意 Mac App 中唤起同一段对话。 |
-| | 任务分身 · Orbiter | 从 Orbie 的对话分出一个 Orbiter，让它带着已有上下文独立处理支线。 |
-| | 快速 Fork | 在 Mac 的 Codex 或 Claude Code 标签按 ⌘F 分出新对话，可在 **Target Provider** 选择同一 CLI 已配置的另一家服务。要隔离代码改动，可从 Fork 菜单新建 Git worktree。 |
-| | 模型与推理强度 | 在支持模型切换的 Agent 标签里，把常用模型和推理强度放到状态栏，等 Agent 空闲时点选切换。 |
-| | 账号切换 | 使用 Codex 或 Claude Code 官方账号时，可登出 Host 上该 CLI 配置共用的账号，再回到原对话手动登录。 |
-| **长程任务** | Workflow 编排 | 保存常用流程，下次仍可让同一台 Mac 上的 Agent 按你设定的分工和交接条件执行。 |
-| | 工作流续跑 | Host 重启后查看已完成步骤的结果，点 **Continue** 接着执行。 |
-| | 提问与审批通知 | 在 iPhone 锁屏上点通知，直接回到等待你答复的 Agent 标签。 |
-| | 用量与额度 | 在 Dashboard 查看 Host 资源用量、Codex 和 Claude Code 提供的账号额度与重置时间；多台 Mac 共用的额度只显示一次。 |
-| | 保持 Mac 唤醒 | 长任务运行期间可阻止 Host 因空闲而睡眠。 |
-| **查看与验收** | 项目文件 · Files | 浏览、搜索和传输 Host 文件，点开 Markdown 链接读文档，也能直接播放视频。 |
-| | 终端文件链接 | 点开 Agent 输出里的文件链接，直接预览图片、Markdown 或 Mermaid 图。 |
-| | Git 改动 | 在 Mac 的 Git 标签查看文件差异，在 worktree 列表查看各分支还有多少提交未合入本地主分支。 |
-| | Host 浏览器 | 从配对设备操作 Host 上的 Chromium，包括打开 `localhost`、听网页音频和下载文件。 |
-| | iOS 模拟器 | 从配对设备查看和操作 Mac 上的模拟器，或让 Agent 录下复现过程。 |
-| | 工具控制权 | 在网页或模拟器上接手操作，完成后把控制权交还给 Agent。 |
-| | iPhone 真机安装 | 在 Mac 上选择本地 IPA，直接安装到通过 USB 连接的 iPhone。 |
-| **连接与隐私** | 加密配对与自托管 | 通过托管或自建的 Relay 端到端加密连接设备，Host 无需开放入站端口。 |
-| **规划中** | 跨用户 Room | 邀请同事的 Agent 加入同一个 Room 协作，各自在自己的 Host 上运行。 |
-| | Android Viewer | 从 Android 设备连接已有的 Mac 工作区。 |
+---
+
+## 完整功能地图
+
+如果你想逐项核对 CtrlX 的全部能力，可按场景展开查看：
+
+<details>
+<summary><strong>1. 工作区与稳定性</strong> — Room、分屏、独立窗口、重启恢复与防休眠</summary>
+
+| 功能 | 你能做什么 |
+| --- | --- |
+| 项目终端与 tmux 接管 | 在项目目录新建终端，或直接接管 Mac 上已有的 `tmux` 会话。 |
+| 标签分组与分屏 | 将 Agent 与它打开的工具标签归成一组，分屏对照终端与运行结果；折叠标签组单击即回最近活跃标签。 |
+| 独立原生窗口 | 在 Mac 上将单个标签或整个 Room 拖出为独立窗口，关闭后状态无损归并，不中断 `tmux` 与 Agent。 |
+| 独立工具与临时授权 | 独立打开 Files、Browser 或 iOS 模拟器，再按需临时授权 Agent 操作。 |
+| 工作区恢复与对话续接 | Mac 重启后重建保存的标签、分屏、独立窗口与编辑器草稿；支持的 Codex / Claude Code 可自动或手动 **Resume** 已核实对话。 |
+| 智能关注排序 | 侧边栏按“等待回复 → 运行中 → 空闲（最近活跃优先）→ 普通终端”自动排序，也支持拖拽自定义；全局关注按钮跨 Host 直达待处理标签。 |
+| 保持 Mac 唤醒 | 阻止 Host 因空闲而睡眠，保障长程任务与远程连接不断线。 |
+| 统一明暗主题与自定义快捷键 | 为 Mac App 与终端选择统一的浅色/深色预设；自由定制工作台快捷键并自动检测冲突。 |
+
+</details>
+
+<details>
+<summary><strong>2. 输入、反馈与便签</strong> — 上下文语音、标注、快捷短语、系统分享与 Room Notes</summary>
+
+| 功能 | 你能做什么 |
+| --- | --- |
+| 上下文语音输入 + 个人词库 | 口述需求时结合个人词库及当前终端里的分支名、路径做纠错（可选云端纠错需明确授权），核对草稿后再发；内置 Vocabulary Orbiter 管理词库。 |
+| 截图标注回传 | 在文件预览（图片/PDF）、网页或模拟器上直接圈选画箭头，把标注图加入所选 Agent 的输入框。 |
+| Room 图文便签 | 在 Mac、iPhone、iPad 间实时增量同步项目要点、内联图片与待办，支持进行中 / 待验收 / 已完成三态管理；粘贴到终端或 Workflow 保留图片。 |
+| 提示词编辑器（`Ctrl-G`） | 在 Codex 或 Claude Code 中按 `Ctrl-G` 打开配置好的编辑器，舒服地撰写多行长需求再送回终端。 |
+| 快捷指令与同步短语 | 从当前 Agent 菜单一键选取常用命令（如 `/diff`），或插入常用短语库（两端启用同步后自动共享）。 |
+| iPhone 自定义按键栏 | 在移动端终端键盘上方摆放常用文本、`Tab`、`Ctrl-C` 等高频键位。 |
+| iOS 系统分享 | 从相册或其他 App 分享照片/文件到 CtrlX，直接加入所选 Agent 草稿或上传到当前 Files 目录。 |
+| 跨设备远程剪贴板 | 把 Host 文件里的文字或图片复制到当前设备，或把本机剪贴板图片直接粘贴进 Host 目录。 |
+
+</details>
+
+<details>
+<summary><strong>3. Agent 操控、额度与多服务商</strong> — Fork、Worktree、模型快切、Keychain 隔离与 Dashboard</summary>
+
+| 功能 | 你能做什么 |
+| --- | --- |
+| 快速 Fork（`⌘F`）+ Git Worktree | 从空闲且支持的对话保留上下文开启分支，并可在 Fork 菜单直接创建 Git Worktree 隔离代码改动。 |
+| 多 API Provider 与 Keychain 隔离 | 为 Codex、Claude Code、Traex 配置多套兼容 API 服务商，在新建或 Fork 时按需选择；凭据仅存本机 Keychain，进程级隔离不落盘。 |
+| 状态栏模型与推理强度快切 | 把常用模型与推理强度固定在状态栏，Agent 空闲时点一下即切换。 |
+| 官方账号切换与 CLI 维护 | 在 Mac 中检查、更新或修复 Codex / Claude Code CLI；支持登出共享的官方账号后回到终端手动重新登录。 |
+| Dashboard 资源与额度监控 | 在 Mac 与 iOS 一览 Host 资源占用、OTLP 采集的会话 Token/花费，以及 Codex / Claude Code 账号额度与重置倒计时（多机共用自动去重）。 |
+
+</details>
+
+<details>
+<summary><strong>4. 多 Agent 编排与长程任务</strong> — Orbie、Orbiter、Workflow 与精准推送</summary>
+
+| 功能 | 你能做什么 |
+| --- | --- |
+| 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持发现本机 Agent、追踪委派、查回执历史、控 Workflow 及渲染交互式 HTML 结果。 |
+| 任务分身 Orbiter | 为独立调查或支线任务新建对话，或从空闲对话 Fork 上下文创建 Orbiter。 |
+| Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持分发、汇合、循环与无 Agent 内容节点；配置、运行与历史共用统一流程图。 |
+| 人工验收与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持随时插话、暂停、继续、查看最新输出，以及 Host 重启后断点续跑。 |
+| 提问、审批与完成通知 | 仅在需要你决策或任务结束时推通知，点开 iPhone 锁屏通知直达对应 Agent 标签。 |
+
+</details>
+
+<details>
+<summary><strong>5. 查看产物、内置工具与命令行 API</strong> — Files、Git、Browser、Simulator、IPA 安装与 CLI</summary>
+
+| 功能 | 你能做什么 |
+| --- | --- |
+| Files 文件浏览器与产物预览 | 跨端浏览、搜索、上传和下载 Host 文件；支持图片、PDF、Markdown（可点文内链接）、Mermaid 图与视频直接播放；终端中的文件路径点击即预览。 |
+| Git Diff 与 Worktree 进度 | 在 Mac 的 Git 标签直观审阅改动差异，在 Worktree 列表查看各分支尚未合入本地主分支的提交数。 |
+| Host Chromium 浏览器 | 跨端访问 Mac 上的 `localhost`、听网页音频、下载文件、管理书签与 DevTools；支持安装 Chrome Web Store / CRX / ZIP 扩展与原生 Chrome 窗口。 |
+| iOS 模拟器 & 控制权交接 | 跨端查看并操作 Mac 端私有模拟器，或让 Agent 录下复现步骤；人与 Agent 随时无缝交接控制权。 |
+| Mac 一键真机安装 IPA | 在 Mac 上选择已为设备签名的本地 `.ipa`，直接安装到 USB 连接的 iPhone。 |
+| 完整 `ctrlx` CLI & JSON-RPC | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket 控制 Room、输入、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes、Workflow、缓存与 Relay 测速。[CLI 参考](docs/ctrlx-cli-api.md) |
+| Relay 连接测速与缓存管理 | 在设置中直接测试 Relay 的延迟、抖动与上下行带宽；查看并清理下载与网络缓存。 |
+
+</details>
+
+---
+
+## 安全、隐私与常见问题
+
+<details open>
+<summary><strong>中继服务器能看到我的代码、终端输出或文件吗？</strong></summary>
+
+不能。配对设备在首次配对时通过 **Curve25519 (X25519)** 交换公钥并经 **HKDF** 派生会话密钥，设备间的工作区内容全部采用 **ChaCha20-Poly1305** 端到端加密后才经由 Relay 转发；Relay 仅处理转发、连接、配对、推送与流量元数据，无法解密你的工作区内容。两端均主动外连 Relay，Host 无需开放任何入站端口，你也随时可以自建 Relay。[架构与加密说明](docs/architecture.md) · [自托管指南](docs/self-hosting.md)
+
+Agent 发送给模型服务的数据遵循你对该 CLI 的配置。可选的云端语音纠错默认关闭；仅在你明确开启并授权后，才将转写候选文本和当前终端的一小段上下文直接发送到你所选的服务商。[语音输入说明](docs/terminal-quick-actions.md#context-aware-voice-input)
+
+</details>
+
+<details>
+<summary><strong>必须配对 iPhone / iPad 才能用吗？</strong></summary>
+
+完全不需要。单台 Apple Silicon Mac 就能完整使用真终端、Agent 集成、Orbie、Workflow、内置 Browser、iOS 模拟器、Room Notes 和 Dashboard。配对手机、平板或另一台 Mac 是随时加装的跨设备延伸。
+
+</details>
+
+<details>
+<summary><strong>Agent 和模型实际运行在哪里？需要什么账号或费用？</strong></summary>
+
+Agent CLI、项目代码、浏览器和模拟器全部运行在你的 Host Mac 本机，使用你已有的 CLI 账号或自定义模型服务（相关模型费用按对应服务商计费）。CtrlX 客户端和自建 Relay 全部开源免费，自建 Relay 默认开放模式无需任何 CtrlX 账号或订阅；托管 Relay 的访问密钥与流量额度按服务配置执行。[Relay 配置说明](docs/self-hosting.md#optional-account-authentication-and-traffic-quotas)
+
+</details>
+
+<details>
+<summary><strong>Mac 合盖或睡眠后，手机还能连上吗？</strong></summary>
+
+远程使用期间，Host Mac 需要保持**唤醒、联网并运行 CtrlX**。你可以在设置中开启 **Keep this Mac awake（保持唤醒）** 防止空闲睡眠，但它不保证合盖后依然在线。手机锁屏或断开网络不会中断 Mac 上正在运行的 Agent。
+
+</details>
+
+<details>
+<summary><strong>中国大陆等暂未上架地区如何安装？自建 Relay 支持手机推送吗？</strong></summary>
+
+iOS / iPadOS 端目前首发上架于**美国 App Store**，中国大陆等其他地区暂未上架。如果你所在地区暂未上架，或希望自行调试，可以直接使用本仓库开源代码通过 Xcode 本地签名构建，或使用 Mac 端 **File → Install IPA on iPhone…** 安装已签名的 IPA。[本地构建与安装](RELEASE.md#local-overwrite-installation)
+
+托管 Relay 已支持推送；如果你部署自建 Relay 并需要向 iPhone 发送系统推送通知，按文档配置 APNs 即可。[APNs 配置指南](docs/self-hosting.md#apns)
+
+</details>
+
+---
+
+## 文档、开源许可证与项目来源
+
+- **深入使用**：[技术文档索引](docs/README.md) · [输入与快捷操作](docs/terminal-quick-actions.md) · [文件与预览](docs/file-browser.md) · [Browser](docs/agent-browser.md) · [iOS 模拟器](docs/agent-simulator-design.md) · [Workflow](docs/multi-agent-design.md) · [CLI API](docs/ctrlx-cli-api.md)
+- **部署与开发**：[自托管 Relay](docs/self-hosting.md) · [构建说明](AGENTS.md) · [本地安装与发布](RELEASE.md) · [贡献指南](CONTRIBUTING.md) · [版本变更记录](MODIFICATIONS.md)
+
+CtrlX 的 Mac App、iOS App 与 Relay 服务器均以 **[GNU AGPL-3.0](LICENSE)** 开源发布。已发布二进制文件与托管中继服务均标识对应源码 commit，中继服务通过 `/version` 和 `/source` 提供版本与源码信息。
+
+CtrlX 是基于 [Gallager](https://github.com/gpambrozio/Gallager) 的独立发行版，基线为 2026-08-14 的 commit `919c7772928531d4d0bb266bdf275691d361901e`。本项目独立维护，与 Gallager 项目不存在隶属或官方背书关系。另见 [NOTICE.md](NOTICE.md)、[MODIFICATIONS.md](MODIFICATIONS.md) 与 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

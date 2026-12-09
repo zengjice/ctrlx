@@ -19,6 +19,7 @@ struct RemoteWindowPaneLayoutView: View {
     let window: TmuxWindow
     let connection: ViewerConnection
     let settings: AppSettings
+    @Environment(AppCoordinator.self) private var coordinator
     /// Handler invoked when a URL is clicked inside any of this window's
     /// remote terminals. Returning `true` consumes the click; `false` lets
     /// `InteractiveTerminalView` fall back to `URLOpener` (system default
@@ -135,6 +136,11 @@ struct RemoteWindowPaneLayoutView: View {
             )
         }
         .modifier(VisiblePaneAttentionModifier(paneId: pane.paneId, connection: connection))
+        .overlay(alignment: .top) {
+            if let status = pane.workflow, status.canContinueInterruptedStep == true {
+                AgentWorkflowContinuationBanner(status: status, endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager))
+            }
+        }
         .overlay(alignment: .bottomLeading) { WorkspaceRecoveryDraftView(paneID: pane.paneId, hostID: connection.id) }
         .overlay {
             if let editorInfo = pane.editorSession {
@@ -165,6 +171,7 @@ struct RemoteWindowPaneLayoutView: View {
         let isActiveInTmux: Bool
         let onOpenURL: TerminalOpenURLHandler?
 
+        @Environment(AppCoordinator.self) private var coordinator
         @State private var isHovering = false
 
         var body: some View {
@@ -226,6 +233,11 @@ struct RemoteWindowPaneLayoutView: View {
             }
             .overlay(alignment: .bottomLeading) {
                 WorkspaceRecoveryDraftView(paneID: paneState.paneId, hostID: connection.id)
+            }
+            .overlay(alignment: .top) {
+                if let status = paneState.workflow, status.canContinueInterruptedStep == true {
+                    AgentWorkflowContinuationBanner(status: status, endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager))
+                }
             }
             .onHover { isHovering = $0 }
         }

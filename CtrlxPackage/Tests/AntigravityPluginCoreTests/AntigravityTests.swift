@@ -63,7 +63,7 @@ struct AntigravityTests {
         parser.captureActivity(aligningWith: [])
         _ = try parser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Task"))
         _ = try parser.consume(row(1, type: "PLANNER_RESPONSE", content: "private", tools: [["name": "run_command", "args": "secret"], ["name": "read_file"]]))
-        #expect(parser.activity.map(\.text) == ["run_command", "read_file"])
+        #expect(parser.activity.map(\.text) == ["Ran a command", "Read a file"])
         #expect(parser.activity.map(\.kind) == [.command, .file])
     }
 

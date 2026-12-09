@@ -976,8 +976,9 @@ processes and launches from remote Viewers. Changing the default does not alter
 running Agents; their manual overrides survive hook updates and native
 conversation switches. Exiting or replacing the Agent clears its flag; the next
 Agent takes its own type's current default. The setting does not change native
-CLI permission flags. Only plugin-declared auto-approvable permissions use it;
-questions and plan approvals retain their existing response flow. Mac/iOS
+CLI permission flags. Plugin-declared auto-approvable permissions and agy's
+verified native `PreToolUse` decisions use it; native explicit Ask/Deny rules
+still apply. Questions and plan approvals retain their existing response flow. Mac/iOS
 Viewers display the actual Host flag through the existing pane state protocol.
 Settings saves and plugin enable/disable operations share a per-plugin FIFO in
 the registry, covering file writes, live Core applies and Viewer publication.
@@ -1180,9 +1181,15 @@ The Host stores verified native conversation identities in
 `<stateRoot>/agent-session-identities.json`, binding each UUID to its pane,
 session, stable window, plugin, and kernel process identity (PID + start time).
 After an app restart, process reconciliation restores only that UUID when exactly
-one outermost matching Agent process is still alive. Nested helpers such as a
-Codex TUI's `codex app-server` do not count as independent sessions; their startup
-or exit does not invalidate the main process identity. A reused PID/pane,
+one outermost matching Agent process is still alive. Outermost processes are
+selected across all enabled plugins before attributing a pane to a plugin.
+Nested helpers such as a Codex TUI's `codex app-server` or its `agy --help` /
+`agy usage` probes do not count as independent sessions; their startup or exit
+does not invalidate the main process identity. If a process exits between the
+process snapshot and kernel identity reads, workflow inspection uses its existing
+bounded retry instead of immediately pausing the run permanently. No unverified
+process receives input, and a persistent failure still requires operator recovery.
+A reused PID/pane,
 mismatched window or Agent, and multiple independent matching processes fail
 closed. A cached helper PID cannot substitute for the main process. Restoration
 does not replay old working, approval, telemetry, or notification state; recovered
@@ -2540,6 +2547,29 @@ an unverified result; refreshing Orbie/Orbiters can retry saved evidence without
 resending input. A verified native failure ends the message immediately with its
 original reason, without waiting for a successful transcript. Workflow retains
 its existing wait policy.
+
+Orbie and Orbiters automatically try **Exit and Resume** for a verified final
+reply/native failure matching a known login-expiry message. Rules cover Codex and
+Traex's stale-account token-refresh errors, Claude Code's revoked/expired OAuth
+login messages, and Antigravity's `Authentication expired. Please log back in.`
+([official changelog](https://antigravity.google/docs/changelog/)). Matching uses
+complete error messages, not arbitrary quoted text, generic 401s, API-key errors,
+quota failures or network failures. Other ordinary Agents and Workflows are not
+automatically restarted by this feature. Claude's native `StopFailure` reports
+`authentication_failed` separately from its actionable `last_assistant_message`;
+the bridge retains that reply for authentication failures while preserving
+explicit error details and unrelated failure codes.
+
+The Host requires Orbie to remain enabled, the role's latest message, the same
+live process/conversation, no other pending message or Workflow, and an empty,
+idle terminal. New human input revokes the automatic restart through the shared
+input queue, including the final synchronous check before SIGTERM. The original
+conversation, provider and configuration are resumed through the existing restart
+service; no logout or message replay is performed. An intent is saved under
+`orbie/automatic-resume.json` before exit, limiting recovery to one attempt per
+conversation until a later verified normal reply. Host restart cannot repeat an
+interrupted attempt. The message shows the recovery outcome; credentials that
+remain expired still require signing in through the Agent's own terminal.
 
 For an ordinary message with an authenticated submission receipt, the verifier
 also accepts the provider's durable native completion if the Stop callback was

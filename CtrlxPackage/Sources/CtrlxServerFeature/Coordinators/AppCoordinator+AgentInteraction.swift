@@ -37,8 +37,21 @@ extension AppCoordinator {
                 try beforeWrite(launch)
             }
         })
+        let messageStore = AgentMessageStore(directory: directory.appendingPathComponent("messages"))
+        let automaticResume = AgentMessageAutoResume(
+            file: paths.orbieStateRoot.appendingPathComponent("automatic-resume.json"), store: messageStore,
+            eligible: { [weak self] message in
+                guard let self else { return false }
+                return try await ownsAutomaticResumeMessage(message, paths: paths)
+            },
+            restart: { [weak self] message in
+                guard let self else { throw CancellationError() }
+                try await automaticallyResumeAgent(message, paths: paths, gate: gate)
+            },
+            onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-auto-resume").error("\($0)") }
+        )
         let messages = AgentMessageService(
-            store: AgentMessageStore(directory: directory.appendingPathComponent("messages")),
+            store: messageStore,
             catalog: catalog,
             writer: writer,
             temporaryDirectory: directory.appendingPathComponent("input"),
@@ -60,6 +73,7 @@ extension AppCoordinator {
                 guard let self else { throw CancellationError() }
                 try await synchronizeAgentIngress()
             },
+            onCompleted: { await automaticResume.completed($0) },
             onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-messages").error("\($0)") }
         )
         agentMessages = messages

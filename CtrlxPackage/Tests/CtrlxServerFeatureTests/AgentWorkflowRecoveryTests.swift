@@ -279,6 +279,7 @@ struct AgentWorkflowRecoveryTests {
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[HostIdentityClient.self].load = { UUID() }
+            $0[DeviceNameClient.self].current = { "Test Host" }
         } operation: {
             let coordinator = AppCoordinator()
             coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: directory)

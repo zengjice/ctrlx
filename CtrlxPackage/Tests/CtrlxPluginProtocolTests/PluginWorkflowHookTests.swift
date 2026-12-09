@@ -80,6 +80,25 @@ struct PluginWorkflowHookTests {
         #expect(event.kind == .failed && event.text == "rate_limit")
     }
 
+    @Test("Native Claude authentication failures retain their actionable reply", arguments: [false, true])
+    func authenticationFailureReply(details: Bool) throws {
+        let text = "Please run /login · API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token."
+        var fields: [String: Any] = [
+            "prompt_id": "native", "hook_event_name": "StopFailure", "error": "authentication_failed",
+            "last_assistant_message": text,
+        ]
+        if details {
+            fields["error_details"] = "Explicit native details"
+        }
+        let event = try #require(PluginWorkflowHook.event(payload: payload(fields), nativeTurnKey: "prompt_id"))
+        #expect(event.kind == .failed && event.text == (details ? "Explicit native details" : text))
+        fields.removeValue(forKey: "error_details")
+        fields.removeValue(forKey: "last_assistant_message")
+        #expect(try PluginWorkflowHook.event(payload: payload(fields), nativeTurnKey: "prompt_id")?.text == "authentication_failed")
+        fields["last_assistant_message"] = ""
+        #expect(try PluginWorkflowHook.event(payload: payload(fields), nativeTurnKey: "prompt_id")?.text == "authentication_failed")
+    }
+
     @Test
     func legacyPluginEventsDecodeWithoutWorkflow() throws {
         let event = PluginEvent(pluginID: "codex", sessionID: "s", state: .idle)

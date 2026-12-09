@@ -269,13 +269,13 @@
                 || event.momentumPhase.contains(.ended) {
                 scrollAccumulator.reset()
             }
-            // When mouse mode is active, synthesize SGR mouse wheel escape sequences
+            // Synthesize SGR mouse wheel escape sequences
             // and batch them into a single onRawInput call. The Host reuses its
             // existing control connection; batching preserves event order while
             // avoiding one command (or fallback process) per crossed line.
             if
                 let interactive = interactiveView,
-                interactive.shouldReportMouseEvent(event),
+                interactive.shouldReportScrollEvent(event),
                 let tv = terminalView {
                 let deltaY = event.scrollingDeltaY
                 guard deltaY != 0 else { return }
@@ -314,10 +314,22 @@
                 interactive.onRawInput?(Data(batch.utf8))
                 return
             }
-            scrollAccumulator.reset()
             if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+                scrollAccumulator.reset()
                 onHorizontalScroll?(-event.scrollingDeltaX)
+            } else if let interactive = interactiveView, interactive.isFullscreenCodex, let tv = terminalView {
+                // SwiftTerm turns alternate-screen local scrolling into arrow
+                // keys. Codex treats those as composer history, even when the
+                // pointer is over the transcript. Local-only gestures must stay local.
+                let threshold = event.hasPreciseScrollingDeltas ? max(Double(interactive.cellSize.height), 1) : 1
+                let lines = scrollAccumulator.consume(delta: Double(event.scrollingDeltaY), pointsPerEvent: threshold)
+                if lines > 0 {
+                    tv.scrollUp(lines: lines)
+                } else if lines < 0 {
+                    tv.scrollDown(lines: -lines)
+                }
             } else {
+                scrollAccumulator.reset()
                 terminalView?.scrollWheel(with: event)
             }
         }
@@ -1914,6 +1926,21 @@
             let terminal = terminalView.getTerminal()
             return terminalView.allowMouseReporting
                 && terminal.mouseMode != .off
+                && (!event.modifierFlags.contains(.shift) || terminal.mouseShiftCapture)
+        }
+
+        fileprivate var isFullscreenCodex: Bool {
+            scrollingAgentID == "codex" && terminalView.getTerminal().isCurrentBufferAlternate
+        }
+
+        fileprivate func shouldReportScrollEvent(_ event: NSEvent) -> Bool {
+            let terminal = terminalView.getTerminal()
+            let codexVerticalScroll = isFullscreenCodex && abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
+            // Codex owns transcript scrolling in fullscreen mode. A snapshot
+            // can restore the alternate buffer before its mouse-mode flags;
+            // wheel packets remain valid and must not fall back to arrow keys.
+            return terminalView.allowMouseReporting
+                && (terminal.mouseMode != .off || codexVerticalScroll)
                 && (!event.modifierFlags.contains(.shift) || terminal.mouseShiftCapture)
         }
 

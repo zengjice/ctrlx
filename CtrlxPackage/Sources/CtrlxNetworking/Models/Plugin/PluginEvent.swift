@@ -16,6 +16,10 @@ public struct PluginEvent: Codable, Sendable, Equatable {
     /// event still flows for its `notification` / `appActions`.
     public let state: AgentState?
 
+    /// Monotonic native input index, scoped to one conversation. Lets a Host
+    /// reject delayed Working observations after that input has already ended.
+    public var nativeStateRevision: Int?
+
     /// A pre-baked Mac notification + iOS push (strings formatted by the core).
     public let notification: NotificationSpec?
     /// Completion/cancellation of a previously announced tool question.
@@ -56,7 +60,7 @@ public struct PluginEvent: Codable, Sendable, Equatable {
     public var emptyStopTurn: PluginWorkflowTurn?
 
     public var completionTurn: PluginWorkflowTurn? {
-        if let workflow, workflow.kind == .stopCandidate {
+        if let workflow, workflow.kind == .stopCandidate || workflow.kind == .interrupted {
             return .init(nativeTurnID: workflow.nativeTurnID, transcriptPath: workflow.transcriptPath)
         }
         return emptyStopTurn

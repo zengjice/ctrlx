@@ -70,7 +70,12 @@ public enum PluginWorkflowHook {
             }
             return .init(kind: .stopCandidate, nativeTurnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath, text: answer, hasPendingWork: pending)
         case "StopFailure":
+            // Claude's authentication code omits the actionable error details.
+            let reply = object["last_assistant_message"] as? String
+            let authenticationMessage = nativeTurnKey == "prompt_id" && object["error"] as? String == "authentication_failed" && reply?.isEmpty == false
+                ? reply : nil
             let reason = (object["error_details"] as? String)
+                ?? authenticationMessage
                 ?? (object["error"] as? String)
                 ?? (object["error_type"] as? String)
                 ?? "The Agent failed before completing this turn."

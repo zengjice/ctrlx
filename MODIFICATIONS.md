@@ -7,6 +7,41 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.26 — Agent recovery and Antigravity plugin updates
+
+- Orbie and Orbiters can resume the original Agent conversation once after a
+  recognized authentication failure. The failed message stays available without
+  being sent again.
+- Check and update the native Antigravity plugin from Mac settings. Restart
+  Antigravity after updating to load the new hooks, including the fix that
+  respects each pane's Yolo Mode for tool approvals.
+- Workflows keep the outer Agent bound when it launches another Agent CLI
+  as a helper. Brief process detection races can retry within the existing
+  verification time limit.
+
+## 3.1.25 — Markdown in Files and image recovery
+
+- Preview Markdown directly in Files, including static HTML tables, collapsible
+  sections, diagrams and workspace images.
+- Markdown previews retry images interrupted by a dropped connection or
+  timeout when the same Host reconnects. The document and images that already
+  loaded stay in place.
+
+## 3.1.24 — Workflow continuation and terminal input
+
+- Resume an interrupted Codex or Traex Workflow step from the terminal banner.
+  Continue keeps the original task and can reconnect a verified turn that you
+  already continued manually.
+- Read up to three lines of the original task in the Workflow run list. The
+  Mac Workflow popover now resizes its rows when run details finish loading.
+- New Develop, review and repair workflows use shorter prompts and pass the
+  Developer's output and attachments to the Reviewer after development and each repair.
+- Vertical scrolling in full-screen Codex on Mac now preserves the current
+  composer entry while scrolling the terminal.
+- Antigravity question notifications open the native terminal. Pending question
+  indicators clear when the question is resolved. Update the Host, reinstall the
+  CtrlX plugin for Antigravity and restart `agy` to load the new question hooks.
+
 ## 3.1.23 — Antigravity status diagnostics
 
 - Diagnose delayed Antigravity status updates with timing records from the native

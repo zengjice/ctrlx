@@ -1,13 +1,26 @@
 #if os(macOS)
+    import AppKit
     import CtrlxCommon
     import CtrlxNetworking
     import CtrlxPluginProtocol
     import Foundation
+    import SwiftUI
     import Testing
     @testable import CtrlxServerFeature
 
     @Suite("Agent plugin installation state") @MainActor
     struct AgentPluginInstallationsTests {
+        @Test("Antigravity targets its Gemini root rather than another Agent's configuration")
+        func antigravityHome() {
+            let environment = ["CODEX_HOME": "/codex", "CLAUDE_CONFIG_DIR": "/claude", "ANTIGRAVITY_GEMINI_DIR": "/custom/gemini"]
+            let home = URL(fileURLWithPath: "/fixture")
+            let location = AgentPluginLocation(pluginID: "antigravity", configRoot: nil, environment: environment, home: home)
+            #expect(location.configRoot == "/custom/gemini")
+            #expect(location == AgentPluginLocation(pluginID: "antigravity", configRoot: "/custom/other/../gemini"))
+            #expect(AgentPluginLocation(pluginID: "antigravity", configRoot: nil, environment: [:], home: home).configRoot == "/fixture/.gemini")
+            #expect(AgentPluginLocation(pluginID: "antigravity", configRoot: "/explicit", environment: environment, home: home).configRoot == "/explicit")
+        }
+
         @Test("Traex installation paths never borrow Codex or Claude configuration")
         func traexHome() {
             let environment = ["CODEX_HOME": "/other-codex", "CLAUDE_CONFIG_DIR": "/other-claude", "TRAE_HOME": "/selected-traex"]
@@ -114,7 +127,7 @@
             #expect(service.updates == [locations[1]])
         }
 
-        @Test("Only a known older installed version produces a notice", arguments: ["codex", "claude-code"])
+        @Test("Only a known older installed version produces a notice", arguments: ["codex", "claude-code", "antigravity"])
         func versions(pluginID: String) async {
             let core = Core()
             let location = AgentPluginLocation(pluginID: pluginID, configRoot: nil)
@@ -160,7 +173,7 @@
             #expect(await core.checks == (fails ? 1 : 0))
         }
 
-        @Test("Post-change notices distinguish reinstall from uninstall and clear on a failed operation", arguments: ["codex", "claude-code"])
+        @Test("Post-change notices distinguish reinstall from uninstall and clear on a failed operation", arguments: ["codex", "claude-code", "antigravity"])
         func changeNotices(pluginID: String) async {
             let core = Core()
             let location = AgentPluginLocation(pluginID: pluginID, configRoot: nil)
@@ -228,6 +241,87 @@
             #expect(service.installations[codexDefault]?.lastChange == nil)
             #expect(service.installations[claudeDefault]?.lastChange == nil)
             #expect(service.updates == [claudeDefault])
+        }
+
+        @Test("Antigravity's shared native-plugin row exposes working Check, Update and Uninstall controls")
+        func antigravityControls() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let core = Core()
+            let service = AgentPluginInstallations(reminders: .inMemory(channel: .plugin)) { _ in core }
+            let location = AgentPluginLocation(pluginID: "antigravity", configRoot: "/fixture/gemini")
+            await service.refresh(location)
+            #expect(service.updates == [location])
+            let host = NSHostingView(rootView: BundledAgentPluginRow(
+                installations: service, location: location, folderPath: "~/.gemini",
+                agentName: "Antigravity CLI", onRemove: nil
+            ).padding())
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 220), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            for _ in 0..<100 {
+                if await core.checks >= 2, service.installations[location]?.isBusy == false {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let check = try await button("Check", in: host)
+            let checks = await core.checks
+            #expect(press(check))
+            for _ in 0..<100 {
+                if await core.checks > checks, !service.installations[location, default: .init()].isBusy {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(await core.checks > checks)
+            #expect(try press(await button("Update", in: host)))
+            for _ in 0..<100 {
+                if service.installations[location]?.lastChange == .installed, service.installations[location]?.isBusy == false {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(service.installations[location]?.status == .installed(version: "1.1.0"))
+            #expect(service.updates.isEmpty)
+            #expect(await core.reinstalledRoots == ["/fixture/gemini"])
+            #expect(try press(await button("Uninstall", in: host)))
+            for _ in 0..<100 where service.installations[location]?.lastChange != .uninstalled {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(service.installations[location]?.status == .notInstalled)
+            _ = try await button("Install", in: host)
+        }
+
+        private func button(_ label: String, in view: NSView) async throws -> NSObject {
+            for _ in 0..<100 {
+                view.layoutSubtreeIfNeeded()
+                var queue: [NSObject] = [view]
+                while !queue.isEmpty {
+                    let node = queue.removeFirst()
+                    let name = NSSelectorFromString("accessibilityLabel")
+                    if
+                        node.responds(to: name), node.perform(name)?.takeUnretainedValue() as? String == label,
+                        node.responds(to: NSSelectorFromString("accessibilityPerformPress")) {
+                        return node
+                    }
+                    let children = NSSelectorFromString("accessibilityChildren")
+                    if node.responds(to: children) {
+                        queue += node.perform(children)?.takeUnretainedValue() as? [NSObject] ?? []
+                    }
+                    queue += (node as? NSView)?.subviews ?? []
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw AgentPluginInstallError("Missing button: \(label)")
+        }
+
+        private func press(_ node: NSObject) -> Bool {
+            let selector = NSSelectorFromString("accessibilityPerformPress")
+            guard let implementation = node.method(for: selector) else { return false }
+            return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(node, selector)
         }
     }
 #endif

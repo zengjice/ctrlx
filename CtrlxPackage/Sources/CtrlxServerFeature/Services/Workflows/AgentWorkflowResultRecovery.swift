@@ -371,6 +371,8 @@ extension AgentWorkflowStore {
             try execution.succeed(.init(invocationID: invocation.id, nativeTurnID: turn.nativeTurnID, text: text, completedAt: now), instance: instance, now: now)
         case let .failed(reason)?:
             try execution.fail(invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID, reason: reason)
+        case let .interrupted(reason)?:
+            try execution.interrupt(invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID, reason: reason)
         case nil:
             try execution.stopStepTurn(invocationID: invocation.id, turnID: turn.nativeTurnID)
             if let boundary = nativeEnd?.stopBoundary, execution.run.invocations[index].stepTurn?.id == turn.nativeTurnID {

@@ -14,11 +14,13 @@ actor AgentMessageService {
     private let provider: @Sendable (String) async -> (any AgentWorkflowProviding)?
     private let synchronizeEvents: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
+    private let onCompleted: @Sendable (AgentMessage) async -> Void
     private let verificationTimeout: Duration
     private var monitor: AgentReplyMonitor?
     private var nextCatalogRefresh = ContinuousClock.now
     private var events: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
+    private var completions: [UUID: Task<Void, Never>] = [:]
     private var activityRecoveries: Set<UUID> = []
     private var reportedActivityRecoveryErrors: Set<UUID> = []
     private var stopped = false
@@ -33,6 +35,7 @@ actor AgentMessageService {
         provider: @escaping @Sendable (String) async -> (any AgentWorkflowProviding)?,
         synchronizeEvents: @escaping @Sendable () async throws -> Void = { },
         verificationTimeout: Duration = .seconds(60),
+        onCompleted: @escaping @Sendable (AgentMessage) async -> Void = { _ in },
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.store = store
@@ -45,6 +48,7 @@ actor AgentMessageService {
         self.synchronizeEvents = synchronizeEvents
         self.verificationTimeout = verificationTimeout
         self.onFailure = onFailure
+        self.onCompleted = onCompleted
     }
 
     func inspectBinding(_ expected: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
@@ -62,7 +66,7 @@ actor AgentMessageService {
         monitor = AgentReplyMonitor(state: { [weak self] context in
             guard let self else { throw CancellationError() }
             return try await self.replyState(context)
-        }, completed: { [store] context, live, outcome, activity, _ in
+        }, completed: { [weak self, store] context, live, outcome, activity, _ in
             try await store.update(context.id) { message in
                 guard
                     message.isPending, message.instance.matchesConversation(live),
@@ -71,12 +75,14 @@ actor AgentMessageService {
                 case let .succeeded(text): message.status = .succeeded
                     message.answer = text
                     message.issue = nil
-                case let .failed(reason): message.status = .failed
+                case let .failed(reason),
+                     let .interrupted(reason): message.status = .failed
                     message.issue = reason
                 }
                 message.mergeActivity(activity, finalizing: true)
                 message.completedAt = Date()
             }
+            await self?.notifyCompletion(context.id)
         }, waiting: { [store] context, reason, temporary in
             try await store.update(context.id) { message in
                 guard message.isPending else { return }
@@ -151,6 +157,7 @@ actor AgentMessageService {
     }
 
     func availability(_ agentID: AgentID) async throws -> String? {
+        guard !stopped else { return "Agent messaging is shutting down." }
         if let pending = try await store.pending().first(where: { $0.agentID == agentID }) {
             return pending.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
         }
@@ -220,7 +227,7 @@ actor AgentMessageService {
     /// Stops watching; it cannot retract terminal bytes or terminate the Agent.
     func stopWaiting(_ id: UUID) async throws {
         try await store.update(id) {
-            guard $0.isPending, $0.nativeEvent?.kind != .failed else { return }
+            guard $0.isPending, $0.nativeEvent?.kind != .failed, $0.nativeEvent?.kind != .interrupted else { return }
             $0.status = .cancelled
             $0.issue = "Stopped waiting here. The Agent may still be running; continue in its terminal."
         }
@@ -288,7 +295,7 @@ actor AgentMessageService {
                     saved.status = .running
                     saved.issue = nil
                 } else if AgentReplyEvidence.turn(native, id: saved.nativeEvent?.nativeTurnID, path: saved.nativeEvent?.transcriptPath) {
-                    if native.kind == .failed {
+                    if native.kind == .failed || native.kind == .interrupted {
                         saved.recordNativeFailure(native)
                     } else {
                         saved.nativeEvent = native
@@ -319,7 +326,7 @@ actor AgentMessageService {
             id: message.id, instance: message.instance, prompt: message.prompt, candidate: event,
             savedActivity: message.activity ?? [], savedActivitySource: message.activitySource
         )
-        if event.kind == .failed {
+        if event.kind == .failed || event.kind == .interrupted {
             guard activityRecoveries.insert(message.id).inserted else { return }
             defer { activityRecoveries.remove(message.id) }
             do {
@@ -330,6 +337,7 @@ actor AgentMessageService {
                         $0.recordNativeFailure(event)
                     }
                 }
+                notifyCompletion(message.id)
                 guard
                     let monitor,
                     let saved = try await store.message(message.id),
@@ -374,11 +382,28 @@ actor AgentMessageService {
         (events.count, acknowledgements.count, await monitor?.activeCount ?? 0)
     }
 
+    private func notifyCompletion(_ id: UUID) {
+        guard !stopped, completions[id] == nil else { return }
+        completions[id] = Task {
+            do {
+                let message = try await store.message(id)
+                try Task.checkCancellation()
+                if let message, !message.isPending {
+                    await onCompleted(message)
+                }
+            } catch is CancellationError {
+                // A saved result remains available; interrupted recovery is not replayed.
+            } catch { onFailure(error.localizedDescription) }
+            completions.removeValue(forKey: id)
+        }
+    }
+
     func shutdown() async {
         stopped = true
-        let work = events.values.map(\.task) + Array(acknowledgements.values)
+        let work = events.values.map(\.task) + Array(acknowledgements.values) + Array(completions.values)
         events.removeAll()
         acknowledgements.removeAll()
+        completions.removeAll()
         for task in work {
             task.cancel()
         }

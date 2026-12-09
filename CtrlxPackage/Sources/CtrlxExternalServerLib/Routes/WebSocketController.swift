@@ -150,7 +150,7 @@ struct WebSocketController: RouteCollection {
             return
         } catch {
             guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
-            let failure = relayAccessFailure(error)
+            let failure = relayAccessFailure(error, using: access)
             let message = WebSocketMessage.error(ErrorMessage(
                 code: failure.code.rawValue,
                 message: failure.message,
@@ -437,7 +437,7 @@ private func handleIncomingMessage(
         guard !Task.isCancelled, !ws.isClosed else { return }
         if let principal {
             guard await connectionHub.isCurrent(pairId: pairId, deviceType: deviceType, webSocket: ws) else { return }
-            await connectionHub.rejectAccess(relayAccessFailure(error), pairID: pairId, accountID: principal.accountID, sourceWebSocket: ws)
+            await connectionHub.rejectAccess(relayAccessFailure(error, using: access), pairID: pairId, accountID: principal.accountID, sourceWebSocket: ws)
         }
         logger.error("Failed to handle WebSocket message: \(error)")
     }

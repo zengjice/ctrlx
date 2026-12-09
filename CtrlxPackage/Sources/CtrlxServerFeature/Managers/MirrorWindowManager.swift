@@ -740,6 +740,12 @@ final public class MirrorWindowManager {
             let pid = Int32(current.processID), peer.contains(processID: pid, runtimeID: current.runtimeID),
             let pane = paneStates[binding.paneID] else { return nil }
         if var evidence = conversationEvidence[binding.paneID], evidence.runtimeID == binding.runtimeID {
+            if
+                peer.processes.first?.processID == pid, event.state == .working,
+                let revision = event.nativeStateRevision, evidence.conversationID == event.sessionID,
+                !evidence.acceptsWorkingObservation(revision) {
+                return nil
+            }
             guard evidence.accept(event, nativeConversationID: nativeConversationID, source: peer.processes.first) else { return nil }
             conversationEvidence[binding.paneID] = evidence
         } else {
@@ -756,6 +762,9 @@ final public class MirrorWindowManager {
         }
         if pane.claudeSessionID != event.sessionID {
             replaceAgentConversation(event.sessionID, binding: current)
+        }
+        if case .doneWorking = event.state, let revision = event.nativeStateRevision {
+            conversationEvidence[binding.paneID]?.completedNativeState(revision)
         }
         let completion: PluginWorkflowTurn?
         if case .doneWorking = event.state {

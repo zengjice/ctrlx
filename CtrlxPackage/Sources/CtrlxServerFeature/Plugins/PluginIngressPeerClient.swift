@@ -6,12 +6,13 @@
 
     @DependencyClient
     struct PluginIngressPeerClient: Sendable {
+        var captureProcess: @Sendable (Int32) -> PluginIngressPeer? = { _ in nil }
         var capture: @Sendable (_ socketFD: Int32) -> PluginIngressPeer? = { _ in nil }
     }
 
     extension PluginIngressPeerClient: DependencyKey {
-        static let testValue = Self(capture: { _ in nil })
-        static let liveValue = Self(capture: { fd in
+        static let testValue = Self(captureProcess: { _ in nil }, capture: { _ in nil })
+        static let liveValue = Self(captureProcess: { pid in PluginIngressPeer.capture(peerPID: pid, userID: getuid(), inspect: inspect) }, capture: { fd in
             var pid: Int32 = 0
             var size = socklen_t(MemoryLayout.size(ofValue: pid))
             guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0, pid > 1 else { return nil }

@@ -51,6 +51,7 @@ final public class FileBrowserTab: Identifiable {
     public private(set) var previewURL: URL?
     public private(set) var error: String?
     public private(set) var previewError: String?
+    @ObservationIgnored private(set) var previewFailure: (any Error)?
     public private(set) var isLoading = false
     public private(set) var isPreviewLoading = false
     @ObservationIgnored private var loadID = UUID()
@@ -136,6 +137,7 @@ final public class FileBrowserTab: Identifiable {
         openSession.cancel()
         previewID = UUID()
         previewSession.close()
+        previewFailure = nil
         previewData = nil
         previewURL = nil
         isPreviewLoading = false
@@ -361,6 +363,7 @@ final public class FileBrowserTab: Identifiable {
             previewURL = nil
         }
         previewError = nil
+        previewFailure = nil
         isPreviewLoading = false
         guard let selectedFile = key.path else { return }
         isPreviewLoading = !previewSession.hasContent
@@ -434,6 +437,7 @@ final public class FileBrowserTab: Identifiable {
             if token == previewID {
                 previewSession.evict()
                 previewError = error.localizedDescription
+                previewFailure = error
             }
         }
     }

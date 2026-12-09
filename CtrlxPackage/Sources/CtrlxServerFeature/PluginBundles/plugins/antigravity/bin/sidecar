@@ -10,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
+from urllib.parse import urlparse, unquote
 
-VERSION = "0.1.4"
+VERSION = "0.2.0"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
@@ -157,12 +159,19 @@ def handle_translate_event(req_id, params):
     result = dict(pluginID='antigravity', sessionID=conversation, tmuxPane=pane,
                   projectPath=payload.get('cwd'), appActions=[],
                   sourceSequence=payload.get('sourceSequence'))
+    if turn.startswith('step-') and turn[5:].isdigit() and len(turn[5:]) < 19:
+        result['nativeStateRevision'] = int(turn[5:])
     bridge = context.get('CTRLX_INGRESS_ACK') == '1' and context.get('CTRLX_WORKFLOW_VERSION') == '1'
     if bridge:
         result['workflowBridgeVersion'] = 1
     if event in ('PreToolUse', 'PostToolUse'):
         call = payload.get('toolCall') or {}
         call_id = call.get('id') if isinstance(call, dict) else None
+        if (event == 'PreToolUse' and isinstance(call_id, str) and call_id
+                and isinstance(call.get('name'), str) and call['name'] and call['name'] != 'ask_question'
+                and context.get('CTRLX_NATIVE_TOOL_PERMISSION') == '1'):
+            respond(req_id, result)
+            return
         if not call_id or not isinstance(call_id, str) or call.get('name') != 'ask_question':
             respond(req_id, None)
             return
@@ -204,12 +213,13 @@ def handle_translate_event(req_id, params):
     elif event == 'Stop':
         pending = not failed and payload.get('fullyIdle') is not True
         answer = payload.get('answer') or ''
+        interrupted = payload.get('terminationReason') == 'USER_CANCELED'
         text = payload.get('error') or ('Antigravity stopped: ' + str(payload.get('terminationReason'))) if failed else answer
         result['state'] = {'working':{}} if pending else {'doneWorking':{'summary':text or None}}
         if not pending:
-            result['notification'] = dict(title='Antigravity CLI', body=text[:360] or 'Finished working', kind='failed' if failed else 'replyEnded')
+            result['notification'] = dict(title='Antigravity CLI', body=text[:360] or 'Finished working', kind='interrupted' if interrupted else 'failed' if failed else 'replyEnded')
         if bridge and (failed or answer or pending):
-            result['workflow'] = dict(kind='failed' if failed else 'stopCandidate', nativeTurnID=turn,
+            result['workflow'] = dict(kind='interrupted' if interrupted else 'failed' if failed else 'stopCandidate', nativeTurnID=turn,
                                       transcriptPath=path, text=text, hasPendingWork=pending)
         if not failed and not answer:
             result['emptyStopTurn'] = dict(nativeTurnID=turn,transcriptPath=path)
@@ -274,7 +284,7 @@ def handle_install(req_id, params):
         command = shlex.quote(sys.executable) + ' ./scripts/hook.py'
         hooks = {name:[dict(type='command', command=command, timeout=10)] for name in ('SessionStart','PreInvocation','PostInvocation','Stop')}
         for name in ('PreToolUse', 'PostToolUse'):
-            hooks[name] = [dict(matcher='ask_question', hooks=[dict(type='command', command=command, timeout=10)])]
+            hooks[name] = [dict(matcher='.*', hooks=[dict(type='command', command=command, timeout=10)])]
         (stage/'hooks.json').write_text(json.dumps({'ctrlx':dict(enabled=True, **hooks)}))
         # Sidecar marketplaceSource is its own plugin directory. The Host
         # publishes the shared skills separately for all native integrations.
@@ -304,6 +314,31 @@ def handle_install_status(req_id, params):
         respond(req_id, {'agentUnavailable':{}})
 
 
+def refresh_native_projects():
+    roots = [str(Path.home()/'.gemini')] + SETTINGS.get('additional_config_folders', [])
+    for root in roots:
+        if not isinstance(root, str) or not os.path.isabs(root):
+            continue
+        path = Path(root)/'antigravity-cli/conversation_summaries.db'
+        try:
+            connection = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=0)
+            try:
+                connection.execute('PRAGMA query_only=ON')
+                for uris, modified in connection.execute('SELECT workspace_uris,last_modified_time FROM conversation_summaries WHERE nesting_depth=0 AND killed=0 ORDER BY last_modified_time DESC LIMIT 2000'):
+                    stamp = datetime.fromisoformat(modified).timestamp() - 978307200
+                    for uri in json.loads(uris):
+                        parsed = urlparse(uri)
+                        directory = unquote(parsed.path)
+                        if parsed.scheme == 'file' and parsed.netloc in ('', 'localhost') and os.path.isabs(directory) and os.path.isdir(directory):
+                            PROJECTS[directory] = max(PROJECTS.get(directory, 0), stamp)
+            finally:
+                connection.close()
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            continue  # A busy or unsupported native store never erases known projects.
+
+
 def publish_projects():
     notify('set_projects', {'projects':[dict(name=os.path.basename(path) or path, path=path, pluginID='antigravity', lastUsed=used) for path,used in PROJECTS.items() if os.path.isdir(path)]})
 
@@ -317,6 +352,7 @@ def load_projects():
             pass
         except (OSError,ValueError,AttributeError) as error:
             log('warning', 'Could not load Antigravity projects: ' + str(error))
+    refresh_native_projects()
     publish_projects()
 
 
@@ -342,13 +378,26 @@ def handle_initialize(req_id, params):
 
 
 def handle_apply_settings(req_id, params):
+    settings = (params or {}).get('settings') or {}
+    if settings.get('native_mode', '') not in ('', 'auto', 'accept-edits', 'plan'):
+        respond(req_id, {'error':{'field':'native_mode','message':'Choose a native Antigravity execution mode.'}})
+        return
+    name = settings.get('native_agent', '')
+    if not isinstance(name, str) or len(name) > 128 or any(ord(c) < 32 for c in name) or name.startswith('-'):
+        respond(req_id, {'error':{'field':'native_agent','message':'Choose a valid native agent name.'}})
+        return
     SETTINGS.clear()
     SETTINGS.update((params or {}).get('settings') or {})
     respond(req_id, {'applied':{}})
 
 
 def handle_command_for_launch(req_id, params):
-    respond(req_id, dict(command=agent_command(), args=['--settings', '{"altScreenMode":"always"}'], env={}) if SETTINGS.get('auto_run', True) else None)
+    args = ['--settings', '{"altScreenMode":"always"}']
+    if SETTINGS.get('native_mode') in ('auto','accept-edits','plan'):
+        args += ['--mode', SETTINGS['native_mode']]
+    if SETTINGS.get('native_agent'):
+        args += ['--agent', SETTINGS['native_agent']]
+    respond(req_id, dict(command=agent_command(), args=args, env={}) if SETTINGS.get('auto_run', True) else None)
 
 
 def handle_uninstall(req_id, params):
@@ -365,7 +414,7 @@ def handle_uninstall(req_id, params):
 REQUEST_HANDLERS = dict(initialize=handle_initialize, translate_event=handle_translate_event,
                        apply_settings=handle_apply_settings, command_for_launch=handle_command_for_launch,
                        install=handle_install, install_status=handle_install_status, uninstall=handle_uninstall,
-                       deliver_response=lambda i,p: respond(i, {}), refresh_projects=lambda i,p: (publish_projects(), respond(i, {})))
+                       deliver_response=lambda i,p: respond(i, {}), refresh_projects=lambda i,p: (refresh_native_projects(), publish_projects(), respond(i, {})))
 
 def main():
     while True:

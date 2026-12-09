@@ -12,7 +12,7 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
     public static let handoffSupportedPluginIDs: Set = ["codex", "claude-code", "antigravity"]
 
     public var supportsFork: Bool {
-        pluginID != "antigravity"
+        true
     }
 
     public var supportsHandoff: Bool {
@@ -42,14 +42,8 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
         if panes.contains(where: { AgentForkSource(pane: $0)?.supportsForkOrHandoff(hostSupportsHandoff: hostSupportsHandoff) == true }) {
             return nil
         }
-        let supportedPlugins: Set<String> = hostSupportsHandoff
-            ? ["codex", "claude-code", "traex", "pi", "opencode", "antigravity"]
-            : ["codex", "claude-code", "traex", "pi", "opencode"]
-        let supported = panes.filter { supportedPlugins.contains($0.agentSession?.pluginID ?? "") }
+        let supported = panes.filter { ["codex", "claude-code", "traex", "pi", "opencode", "antigravity"].contains($0.agentSession?.pluginID ?? "") }
         guard !supported.isEmpty else {
-            if panes.contains(where: { $0.agentSession?.pluginID == "antigravity" }) {
-                return "Use /fork in the Antigravity CLI terminal. Automatic Fork is not available for this Agent."
-            }
             return "Fork requires a recognized Agent with native session support."
         }
         if supported.allSatisfy({ pane in !isValidSessionID(pane.claudeSessionID ?? "", pluginID: pane.agentSession?.pluginID ?? "") }) {

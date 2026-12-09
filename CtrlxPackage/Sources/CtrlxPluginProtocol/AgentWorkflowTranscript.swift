@@ -4,6 +4,15 @@ import Foundation
 public enum AgentWorkflowTranscriptOutcome: Equatable, Sendable {
     case succeeded(String)
     case failed(String)
+    case interrupted(String)
+
+    public var failureReason: String? {
+        switch self {
+        case let .failed(reason),
+             let .interrupted(reason): reason
+        case .succeeded: nil
+        }
+    }
 }
 
 public struct AgentTurnActivity: Codable, Equatable, Identifiable, Sendable {

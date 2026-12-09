@@ -155,7 +155,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 expected = hashlib.sha256((server.root / "task.png").read_bytes()).hexdigest()
                 assert expected in list(image_hashes(messages[start:])), "Claude did not receive its native preset image"
                 state["imageRead"] = True
-                assert "Initial task:" not in prompt and "Answer from" not in prompt and "Content from" not in prompt
+                assert "Initial task:" not in prompt and "Content from" not in prompt
+                source = "Initial development" if "Answer from Initial development (round 1):" in prompt else "Repair"
+                assert f"Answer from {source} (round 1):" in prompt
+                assert ("DEVELOPMENT_DONE" if source == "Initial development" else "REPAIR_DONE") in prompt
                 if phase == 0:
                     call = ("Bash", {"command": "cat sample.py", "description": "Review the shared fixture implementation"})
                 else:

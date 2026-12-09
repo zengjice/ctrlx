@@ -138,9 +138,11 @@ struct FileBrowserConnectionTests {
                     let previousEpoch = viewer.fileTransferEpoch
                     current.setValue(original)
                     await viewer.disconnect()
+                    #expect(preview.connectionID == nil)
                     await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
                     try await waitUntil { host.isViewerConnected && viewer.hostSupportsPaneFiles && viewer.workspaceInputState.catalog?.scope.serverID == original.serverID }
                     #expect(viewer.fileTransferEpoch != previousEpoch)
+                    #expect(preview.connectionID == viewer.fileTransferEpoch)
                     #expect(try await preview.load() == Data())
                     #expect(commands > 2)
 

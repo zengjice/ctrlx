@@ -5,25 +5,32 @@
     import DependenciesMacros
     import Foundation
 
-    /// These are the two bundled CLIs with an official native installer, not plugin IDs in general.
+    /// Bundled CLIs with a verified official native installer, not plugin IDs in general.
     enum InstallableAgentCLI: String, CaseIterable, Identifiable, Sendable {
         case codex
         case claudeCode = "claude-code"
+        case antigravity
 
         var id: String {
             rawValue
         }
 
         var name: String {
-            self == .codex ? "Codex" : "Claude Code"
+            switch self { case .codex: "Codex"
+            case .claudeCode: "Claude Code"
+            case .antigravity: "Antigravity CLI" }
         }
 
         var command: String {
-            self == .codex ? "codex" : "claude"
+            switch self { case .codex: "codex"
+            case .claudeCode: "claude"
+            case .antigravity: "agy" }
         }
 
         var installerURL: String {
-            self == .codex ? "https://chatgpt.com/codex/install.sh" : "https://claude.ai/install.sh"
+            switch self { case .codex: "https://chatgpt.com/codex/install.sh"
+            case .claudeCode: "https://claude.ai/install.sh"
+            case .antigravity: "https://antigravity.google/cli/install.sh" }
         }
 
         var installerShell: String {
@@ -36,6 +43,12 @@
                 URL(string: "https://registry.npmjs.org/@openai%2Fcodex/latest")
             case .claudeCode:
                 URL(string: "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code/latest")
+            case .antigravity:
+                #if arch(arm64)
+                    URL(string: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json")
+                #else
+                    URL(string: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_amd64.json")
+                #endif
             }
         }
 

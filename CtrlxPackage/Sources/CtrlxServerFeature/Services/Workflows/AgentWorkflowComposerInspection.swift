@@ -72,6 +72,14 @@ enum AgentWorkflowComposerInspection {
         guard
             lines.count >= capture.height,
             let start = (max(0, capture.cursorY - 16)...capture.cursorY).reversed().first(where: { lines[$0].hasPrefix(composer.prompt) }) else { return nil }
+        if composer.usesMediaSummary {
+            guard
+                lines[start].dropFirst(composer.prompt.count).allSatisfy(\.isWhitespace), start >= 2,
+                let summary = lines[(start - 2)..<start].first(where: { $0.contains("media attached") }),
+                let match = summary.firstMatch(of: /📎 ([1-9][0-9]*) media attached/),
+                let count = Int(match.1), count <= 8 else { return nil }
+            return Array(1...count)
+        }
         let text = ([String(lines[start].dropFirst(composer.prompt.count))] + Array(lines[(start + 1)..<(capture.cursorY + 1)]))
             .joined().filter { !$0.isWhitespace }
         guard !text.isEmpty, text.replacingOccurrences(of: "\\[Image#[1-9][0-9]*\\]", with: "", options: .regularExpression).isEmpty else { return nil }

@@ -37,14 +37,14 @@ struct AgentWorkflowStepsTests {
         #expect(definition.entryNodeID == definition.nodes[0].id)
         #expect(definition.activeNodeIDs(round: 2) == Set(definition.nodes[2...4].map(\.id)))
         #expect(definition.entryNodeID(round: 2) == definition.nodes[2].id)
-        #expect(definition.loop?.includesResult == false)
+        #expect(definition.loop?.includesResult == true)
         #expect(definition.loop?.maximumRounds == 100)
         #expect(definition.loop?.finalNodeID == definition.nodes[4].id)
         #expect(definition.loopExit == .init(source: definition.nodes[2].id, target: definition.nodes[5].id))
         #expect(definition.afterLoopNodeIDs == [definition.nodes[5].id])
         #expect(Set(definition.edges) == [
             .init(source: definition.nodes[0].id, target: definition.nodes[1].id),
-            .init(source: definition.nodes[1].id, target: definition.nodes[2].id, includesResult: false),
+            .init(source: definition.nodes[1].id, target: definition.nodes[2].id),
             .init(source: definition.nodes[2].id, target: definition.nodes[3].id),
             .init(source: definition.nodes[3].id, target: definition.nodes[4].id, includesResult: false),
             .init(source: definition.nodes[2].id, target: definition.nodes[5].id),
@@ -53,17 +53,18 @@ struct AgentWorkflowStepsTests {
     }
 
     @Test
-    func templatePreparesBeforeDevelopmentAndCommitsAfterApprovalWithPortableSkillInstructions() {
+    func templatePreparesBeforeDevelopmentAndCommitsAfterApprovalWithGenericInstructions() {
         let definition = sample()
         let prepare = AgentWorkflowPrompt.preview(definition: definition, node: definition.nodes[0], round: 1).text
         #expect(prepare.contains("primary working tree") && prepare.contains("linked worktree") && prepare.contains("merge main"))
         let review = AgentWorkflowPrompt.preview(definition: definition, node: definition.nodes[2], round: 1).text
-        #expect(review.contains("review-changes skill when available"))
+        #expect(review.contains("Review the current implementation and tests"))
         #expect(review.contains("no P2 or higher-priority findings"))
         #expect(review.contains("ctrlx workflow exit-loop") && review.contains("continue to Commit"))
         #expect(!review.contains("ctrlx workflow finish"))
-        #expect(definition.nodes[3].input.text.contains("triage-review-findings skill when available"))
-        #expect(definition.nodes[4].input.text.contains("fix-accepted-findings skill when available"))
+        #expect(definition.nodes[3].input.text.contains("List Accepted and Rejected findings"))
+        #expect(definition.nodes[4].input.text.contains("Fix the Accepted findings"))
+        #expect(definition.nodes.allSatisfy { !$0.input.text.localizedCaseInsensitiveContains("skill") })
         let commit = AgentWorkflowPrompt.preview(definition: definition, node: definition.nodes[5], round: 1).text
         #expect(commit.contains("Answer from Review") && !commit.contains("Initial task:"))
     }
@@ -86,7 +87,7 @@ struct AgentWorkflowStepsTests {
     }
 
     @Test
-    func completionOnlyInputsDoNotLeakAnswersImagesOrOriginalTask() {
+    func crossRoleInputsIncludeUpstreamOutputAndSameRoleWaitOnlyKeepsContext() {
         let definition = sample()
         let prepare = AgentWorkflowPrompt.preview(definition: definition, node: definition.nodes[0], round: 1)
         #expect(!prepare.text.contains("Initial task:") && prepare.attachmentIDs.isEmpty)
@@ -97,7 +98,9 @@ struct AgentWorkflowStepsTests {
         for round in [1, 2] {
             let review = AgentWorkflowPrompt.preview(definition: definition, node: definition.nodes[2], round: round)
             #expect(review.text.contains("Review the current implementation"))
-            #expect(!review.text.contains("Initial task:") && !review.text.contains("Answer from") && !review.text.contains("Content from"))
+            #expect(!review.text.contains("Initial task:") && !review.text.contains("Content from"))
+            let source = round == 1 ? "Initial development (round 1)" : "Repair (round 1)"
+            #expect(review.text.contains("Answer from \(source)"))
             #expect(review.attachmentIDs.isEmpty)
         }
         let judge = AgentWorkflowPrompt.preview(definition: definition, node: definition.nodes[3], round: 1)
@@ -122,7 +125,7 @@ struct AgentWorkflowStepsTests {
         case "unknown-participant": definition.nodes[3].agentInstanceID = UUID()
         case "unknown-loop-entry": definition.loop?.entryNodeID = UUID()
         case "external-loop-dependency": definition.edges.append(.init(source: nodes[0].id, target: nodes[4].id))
-        default: definition.edges.append(.init(source: nodes[1].id, target: nodes[2].id, includesResult: true))
+        default: definition.edges.append(.init(source: nodes[1].id, target: nodes[2].id, includesResult: false))
         }
         #expect(throws: AgentWorkflowError.self) { try definition.validate() }
     }

@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
 
@@ -109,7 +110,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
             default: .tool
             }
             if let step = entry.step_index {
-                activityLog?.record(id: "step-\(step)-tool-\(index)", kind: kind, text: tool.name, timestamp: AgentTurnActivity.parseTimestamp(entry.created_at))
+                activityLog?.record(id: "step-\(step)-tool-\(index)", kind: kind, text: tool.summary, timestamp: AgentTurnActivity.parseTimestamp(entry.created_at))
             }
         }
         return recoveredCompletion
@@ -125,5 +126,28 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
         let tool_calls: [Tool]?
     }
 
-    private struct Tool: Decodable { let name: String }
+    private struct Tool: Decodable {
+        let name: String
+        let args: JSONValue?
+
+        var summary: String {
+            let fields = args?.objectValue ?? [:]
+            switch name {
+            case "run_command":
+                let command = fields["CommandLine"]?.stringValue?.split(whereSeparator: \.isWhitespace).first.map(String.init)
+                let safe = command.flatMap { value in
+                    value.count > 64 || value.count > 256 || value.wholeMatch(of: /[a-zA-Z0-9_\/.+-]+/) == nil ? nil : String(URL(fileURLWithPath: value).lastPathComponent.prefix(64))
+                }
+                return safe.map { "Ran \($0)" } ?? "Ran a command"
+            case "read_file",
+                 "write_file",
+                 "edit_file":
+                let path = fields["Path"]?.stringValue ?? fields["file_path"]?.stringValue ?? fields["FilePath"]?.stringValue ?? fields["TargetFile"]?.stringValue
+                let action = name == "read_file" ? "Read" : "Edited"
+                return path.map { "\(action) \(URL(fileURLWithPath: $0).lastPathComponent)" } ?? "\(action) a file"
+            case "search_web": return "Searched the web"
+            default: return "Called \(name)"
+            }
+        }
+    }
 }

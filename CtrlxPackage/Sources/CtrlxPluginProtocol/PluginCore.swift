@@ -101,6 +101,9 @@ public protocol PluginHost: Sendable {
     /// Callers must preserve their previous state on nil.
     func agentPanesIfAvailable() async -> [String]?
 
+    /// Read-only snapshot for native forms. Nil means unavailable; never a routing identity.
+    func terminalSnapshot(paneID: String) async -> [String]?
+
     /// Structured log line, appended to the plugin's log file and surfaced in
     /// Settings → View Logs.
     func log(_ line: LogLine) async
@@ -112,6 +115,10 @@ public extension PluginHost {
     }
 
     func eventOrigin(paneID: String) async -> PluginEventOrigin? {
+        nil
+    }
+
+    func terminalSnapshot(paneID: String) async -> [String]? {
         nil
     }
 

@@ -1,0 +1,240 @@
+import CtrlxNetworking
+import CtrlxPluginProtocol
+import Foundation
+
+struct AntigravityNativeForm: Sendable {
+    let requestID: String
+    let conversationID: String
+    let sequence: UInt64
+    let callID: String
+    let nativeTool: String
+    let permission: Bool
+    let questions: AskUserQuestionRequest
+}
+
+extension AntigravityPluginCore {
+    func deferNativeForm(_ frame: IngressFrame, payload: [String: Any], event: String, pane: String, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool {
+        let sequence = payload["sourceSequence"] as? UInt64 ?? 0
+        if ["PreToolUse", "PostToolUse"].contains(event), sequence < (nativeFormSequences[pane] ?? 0) {
+            return true
+        }
+        nativeFormSequences[pane] = max(sequence, nativeFormSequences[pane] ?? 0)
+        if
+            event == "PostToolUse", let form = nativeForms[pane], sequence >= form.sequence,
+            (payload["toolCall"] as? [String: Any])?["id"] as? String == form.callID {
+            formTasks.removeValue(forKey: pane)?.cancel()
+            nativeForms.removeValue(forKey: pane)
+            nativeFormResponses.removeValue(forKey: pane)
+            let base = await sidecar.handleIngress(frame)
+            var event = PluginEvent(pluginID: Self.pluginID, sessionID: form.conversationID, state: .working, tmuxPane: pane, projectPath: payload["cwd"] as? String, sourceSequence: sequence)
+            event.resolvedQuestionIDs = base?.resolvedQuestionIDs
+            await emit(event)
+            return true
+        }
+        if ["SessionStart", "PreInvocation", "Stop"].contains(event), sequence >= (nativeForms[pane]?.sequence ?? 0) {
+            formTasks.removeValue(forKey: pane)?.cancel()
+            nativeForms.removeValue(forKey: pane)
+            nativeFormResponses.removeValue(forKey: pane)
+        }
+        guard
+            event == "PreToolUse", let host,
+            let call = payload["toolCall"] as? [String: Any],
+            let name = call["name"] as? String, ["ask_question", "run_command", "write_file"].contains(name),
+            let callID = call["id"] as? String, !callID.isEmpty, let conversation = payload["conversationId"] as? String,
+            let turn = payload["nativeTurnID"] as? String else { return false }
+        let permission = name != "ask_question"
+        let raw = (call["args"] as? [String: Any])?["questions"] as? [[String: Any]]
+        guard let questions = permission ? AskUserQuestionRequest(questions: []) : raw.flatMap(Self.questions) else { return false }
+        let requestID = conversation + ":" + turn + ":" + callID
+        if nativeForms[pane]?.requestID == requestID {
+            return true
+        }
+        formTasks.removeValue(forKey: pane)?.cancel()
+        let form = AntigravityNativeForm(requestID: requestID, conversationID: conversation, sequence: payload["sourceSequence"] as? UInt64 ?? 0, callID: callID, nativeTool: name, permission: permission, questions: questions)
+        nativeForms[pane] = form
+        formTasks[pane] = Task { [weak self] in
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while !Task.isCancelled, ContinuousClock.now < deadline {
+                if let lines = await host.terminalSnapshot(paneID: pane), permission ? Self.permissionDenyIndex(lines, tool: name) != nil : Self.questionPosition(lines, questions: questions) == 0 {
+                    await self?.emitNativeForm(frame, form: form, pane: pane, lines: lines, emit: emit)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            // Preserve the existing question alert when terminal inspection is unavailable.
+            await self?.emitNativeQuestionAlert(frame, requestID: requestID, pane: pane, emit: emit)
+        }
+        return true
+    }
+
+    private func emitNativeQuestionAlert(_ frame: IngressFrame, requestID: String, pane: String, emit: @Sendable (PluginEvent) async -> Void) async {
+        guard !Task.isCancelled, nativeForms[pane]?.requestID == requestID else { return }
+        let event = await sidecar.handleIngress(frame)
+        guard !Task.isCancelled, nativeForms[pane]?.requestID == requestID else { return }
+        nativeForms.removeValue(forKey: pane)
+        formTasks.removeValue(forKey: pane)
+        if let event {
+            await emit(event)
+        }
+    }
+
+    private func emitNativeForm(_ frame: IngressFrame, form: AntigravityNativeForm, pane: String, lines: [String], emit: @Sendable (PluginEvent) async -> Void) async {
+        guard
+            !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID,
+            let base = await sidecar.handleIngress(frame),
+            !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID else { return }
+        formTasks.removeValue(forKey: pane)
+        await emit(.init(
+            pluginID: Self.pluginID,
+            sessionID: form.conversationID,
+            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: false), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
+            notification: base.notification ?? (form.permission ? .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval) : nil),
+            tmuxPane: pane,
+            projectPath: base.projectPath,
+            workflowBridgeVersion: base.workflowBridgeVersion,
+            sourceSequence: base.sourceSequence
+        ))
+    }
+
+    static func questions(_ raw: [[String: Any]]) -> AskUserQuestionRequest? {
+        guard !raw.isEmpty, raw.count <= 8 else { return nil }
+        var questions: [AskUserQuestionRequest.Question] = []
+        for (index, value) in raw.enumerated() {
+            guard
+                let question = value["question"] as? String, !question.isEmpty, question.utf8.count <= 4_096,
+                let options = value["options"] as? [String], options.count <= 20,
+                options.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 }) else { return nil }
+            questions.append(.init(id: "q\(index)", question: question, header: "", options: options.enumerated().map {
+                .init(id: "q\(index)-o\($0.offset)", label: $0.element, description: "")
+            }, multiSelect: value["is_multi_select"] as? Bool ?? false))
+        }
+        return .init(questions: questions)
+    }
+
+    static func permissionDescription(_ lines: [String], tool: String) -> String {
+        let endTitle = tool == "run_command" ? "Run this command?" : "Allow creation of this file?"
+        guard let end = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == endTitle }) else { return "Review this action in the Antigravity terminal." }
+        let start: Int
+        if tool == "run_command", let marker = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") }) {
+            start = marker + 1
+        } else if let rule = lines[..<end].lastIndex(where: { !$0.isEmpty && $0.allSatisfy { $0 == "─" } }) {
+            start = rule + 1
+        } else {
+            start = max(0, end - 8)
+        }
+        let text = lines[start..<end].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(text.prefix(2_000)) + "\n\nReview the full command or diff in the terminal if it is truncated."
+    }
+
+    static func permissionDenyIndex(_ lines: [String], tool: String) -> Int? {
+        if tool == "run_command", isCommandPermission(lines) {
+            return 3
+        }
+        if tool == "write_file", lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "Allow creation of this file?" }), lines.contains(where: { $0.contains("1. Yes, allow creation") }), lines.contains(where: { $0.contains("2. No, deny creation") }) {
+            return 1
+        }
+        return nil
+    }
+
+    static func isCommandPermission(_ lines: [String]) -> Bool {
+        lines.contains { $0.trimmingCharacters(in: .whitespaces) == "Run this command?" }
+            && lines.contains { $0.contains("1. Yes, run command") }
+            && lines.contains { $0.contains("4. No, cancel") }
+    }
+
+    static func questionPosition(_ lines: [String], questions: AskUserQuestionRequest) -> Int? {
+        guard
+            lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "Question" }),
+            lines.contains(where: { $0.contains("esc Skip") }) else { return nil }
+        return questions.questions.indices.first { index in
+            lines.contains { $0.trimmingCharacters(in: .whitespaces) == "Question \(index + 1)/\(questions.questions.count): \(questions.questions[index].question)" }
+        }
+    }
+
+    func deliverNativeForm(sessionID: String, requestID: String, _ response: AgentResponse) async -> Bool {
+        guard let form = nativeForms[sessionID], form.requestID == requestID else { return false }
+        guard nativeFormResponses[sessionID] != requestID else { return true }
+        if form.permission {
+            guard
+                case let .permission(decision, _) = response, let host,
+                let lines = await host.terminalSnapshot(paneID: sessionID), let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
+                let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1, nativeForms[sessionID]?.requestID == requestID, nativeFormResponses[sessionID] != requestID else { return true }
+            let target: Int
+            switch decision { case .allow: target = 0
+            case .deny: target = denyIndex
+            case .denyWithFeedback: return true }
+            nativeFormResponses[sessionID] = requestID
+            await host.sendKeys(sessionID: sessionID, Self.paced(Array(repeating: .up, count: cursor - 1) + Array(repeating: .down, count: target) + [.enter]))
+            return true
+        }
+        guard
+            case let .askUserQuestion(answers) = response, let host, answers.count == form.questions.questions.count,
+            Set(answers.map(\.questionID)).count == answers.count else { return true }
+        guard
+            form.questions.questions.allSatisfy({ question in
+                answers.first(where: { $0.questionID == question.id }).flatMap { Self.answerKeys($0, question: question) } != nil
+            }) else { return true }
+        for (index, question) in form.questions.questions.enumerated() {
+            guard
+                let answer = answers.first(where: { $0.questionID == question.id }),
+                let keys = Self.answerKeys(answer, question: question),
+                nativeForms[sessionID]?.requestID == requestID,
+                let lines = await host.terminalSnapshot(paneID: sessionID),
+                Self.questionPosition(lines, questions: form.questions) == index,
+                !lines.contains(where: { $0.contains("[x]") }),
+                let marker = Self.selectedMenuIndex(lines), marker <= question.options.count + 1, nativeForms[sessionID]?.requestID == requestID, index > 0 || nativeFormResponses[sessionID] != requestID else {
+                await host.log(.init(level: .warn, message: "Antigravity question changed. Complete the current question in its terminal."))
+                return true
+            }
+            if index == 0 {
+                nativeFormResponses[sessionID] = requestID
+            }
+            await host.sendKeys(sessionID: sessionID, Self.paced(Array(repeating: .up, count: marker - 1) + keys))
+            if index + 1 < form.questions.questions.count {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+                while ContinuousClock.now < deadline {
+                    if let lines = await host.terminalSnapshot(paneID: sessionID), Self.questionPosition(lines, questions: form.questions) == index + 1 {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        }
+        return true
+    }
+
+    static func selectedMenuIndex(_ lines: [String]) -> Int? {
+        guard
+            let line = lines.last(where: { $0.hasPrefix("> ") }),
+            let index = line.dropFirst(2).split(separator: ".").first.flatMap({ Int($0) }), (1...21).contains(index) else { return nil }
+        return index
+    }
+
+    private static func paced(_ keys: [PluginTmuxKey]) -> [PluginTmuxKey] {
+        keys.enumerated().flatMap { $0.offset == 0 ? [$0.element] : [.delay(50), $0.element] }
+    }
+
+    static func answerKeys(_ answer: QuestionAnswer, question: AskUserQuestionRequest.Question) -> [PluginTmuxKey]? {
+        let selected = answer.selectedOptionIDs
+        guard Set(selected).count == selected.count, selected.allSatisfy({ id in question.options.contains { $0.id == id } }) else { return nil }
+        let indices = question.options.indices.filter { selected.contains(question.options[$0].id) }
+        let custom = answer.freeText.flatMap { $0.isEmpty ? nil : $0 }
+        guard question.multiSelect || (custom == nil ? indices.count == 1 : indices.isEmpty) else { return nil }
+        if let custom {
+            guard custom.utf8.count <= 4_096, !custom.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        }
+        var keys: [PluginTmuxKey] = []
+        var cursor = 0
+        for index in indices {
+            keys += Array(repeating: .down, count: index - cursor)
+            if question.multiSelect {
+                keys.append(.space)
+            }
+            cursor = index
+        }
+        if let custom {
+            return keys + Array(repeating: .down, count: question.options.count - cursor) + [.enter, .text(custom), .enter]
+        }
+        return keys + [.enter]
+    }
+}

@@ -66,7 +66,7 @@ extension AppCoordinator {
             guard orbie.record?.enabled == enabled else { throw AgentWorkflowError(orbie.issue ?? "Orbie could not be updated.") }
             response.snapshot = try await orbieChatSnapshot(OrbieChatWire.mainConversation, endingAt: nil, hostID: hostID)
         case let .create(pluginID, providerID):
-            guard ["codex", "claude-code", "traex"].contains(pluginID) else {
+            guard OrbieChatWire.engineIDs.contains(pluginID) else {
                 throw AgentWorkflowError("Choose a supported Orbie engine.")
             }
             try await orbie.create(pluginID: pluginID, providerID: providerID)

@@ -99,7 +99,7 @@ struct AgentWorkflowResultRecoveryTests {
             #expect(saved.nativeTurnID == "original" && saved.instance?.matchesBinding(writer) == true)
             switch outcome {
             case "success": #expect(saved.status == .succeeded && saved.result?.text == "Original findings")
-            case "failed": #expect(saved.status == .failed && saved.issue == "The native Codex turn was interrupted.")
+            case "failed": #expect(saved.status == .running && saved.interruptedTurnID == "original" && saved.issue == "The native Codex turn was interrupted.")
             default: #expect(saved.status == .running && saved.stepTurn?.stopped == true && saved.stepTurn?.completionRequested == false && saved.result == nil)
             }
             let restarted = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: writer.hostID)
@@ -885,7 +885,7 @@ struct AgentWorkflowResultRecoveryTests {
     }
 
     @Test
-    func nativeFailureIsArchivedWithoutInventingAnAnswer() async throws {
+    func nativeInterruptionIsArchivedWithoutInventingAnAnswer() async throws {
         let f = try await fixture(plugin: "codex")
         defer { try? FileManager.default.removeItem(at: f.root) }
         var bytes = try records(plugin: "codex", input: f.input, finished: false)
@@ -893,7 +893,7 @@ struct AgentWorkflowResultRecoveryTests {
         try bytes.write(to: f.transcript)
         let run = try await f.recovery.recover(f.run)
         #expect(run.status == .paused)
-        #expect(run.invocations[0].status == .failed && run.invocations[0].result == nil)
+        #expect(run.invocations[0].status == .running && run.invocations[0].interruptedTurnID == "turn" && run.invocations[0].result == nil)
         #expect(run.invocations[0].issue == "The native Codex turn was interrupted.")
     }
 
@@ -909,7 +909,8 @@ struct AgentWorkflowResultRecoveryTests {
         bytes.append(10)
         try bytes.write(to: f.transcript)
         let run = try await f.recovery.recover(f.run)
-        #expect(run.invocations[0].status == (aborted ? .failed : .succeeded))
+        #expect(run.invocations[0].status == (aborted ? .running : .succeeded))
+        #expect(run.invocations[0].interruptedTurnID == (aborted ? "turn" : nil))
         #expect(run.invocations[0].result?.text == (aborted ? nil : "Updated answer"))
     }
 
@@ -1032,7 +1033,8 @@ struct AgentWorkflowResultRecoveryTests {
         let current = try #require(await f.store.snapshot().runs.first)
         #expect(current.invocations.map(\.id) == [invocation.id])
         #expect(current.status == .paused && current.invocations[0].result == nil)
-        #expect(current.invocations[0].status == (change == "identity-change" ? .running : .failed))
+        #expect(current.invocations[0].status == .running)
+        #expect(current.invocations[0].interruptedTurnID == (change == "identity-change" ? nil : "turn"))
         await monitor.shutdown()
         await router.shutdown()
         await runner.shutdown()
@@ -1103,7 +1105,7 @@ struct AgentWorkflowResultRecoveryTests {
         await #expect(throws: AgentWorkflowError.self) { try await recovery.recover(f.run) }
         #expect(try await f.store.snapshot().runs.first == f.run)
         let corrected = try await f.recovery.recover(f.run)
-        #expect(corrected.invocations[0].status == .failed && corrected.invocations[0].result == nil)
+        #expect(corrected.invocations[0].status == .running && corrected.invocations[0].interruptedTurnID == "turn" && corrected.invocations[0].result == nil)
     }
 
     @Test(arguments: [false, true])

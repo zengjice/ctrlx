@@ -46,7 +46,7 @@ struct MacOrbitersView: View {
     }
 
     private var engines: [RoomLaunchAgent] {
-        coordinator.workflowAgentLaunchOptions().filter { ["codex", "claude-code", "traex"].contains($0.id) }
+        coordinator.workflowAgentLaunchOptions().filter { OrbieChatWire.engineIDs.contains($0.id) }
     }
 
     private var selectedEngine: RoomLaunchAgent? {

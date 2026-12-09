@@ -33,6 +33,29 @@ class AntigravityTests(unittest.TestCase):
         self.sidecar.handle_translate_event(1, dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'}, payload=dict(hookEventName=event, conversationId='conversation', nativeTurnID='step-0', transcriptPath='/native/log.jsonl', input='Task', **values)))
         return self.results[-1]
 
+    def test_native_launch_options_are_validated_and_do_not_change_the_cli_profile(self):
+        self.sidecar.handle_apply_settings(1, {'settings':{'native_mode':'plan','native_agent':'developer'}})
+        self.sidecar.handle_command_for_launch(2,{})
+        self.assertEqual(self.results[-1]['args'][-4:], ['--mode','plan','--agent','developer'])
+        self.sidecar.handle_apply_settings(3, {'settings':{'native_mode':'unsupported'}})
+        self.assertIn('error',self.results[-1])
+        self.assertEqual(self.sidecar.SETTINGS['native_mode'],'plan')
+
+    def test_recent_projects_are_read_from_the_native_summary_without_a_hook_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);project=home/'project';project.mkdir()
+            database=home/'.gemini/antigravity-cli/conversation_summaries.db'
+            database.parent.mkdir(parents=True)
+            c=sqlite3.connect(database)
+            c.execute('CREATE TABLE conversation_summaries(workspace_uris,last_modified_time,nesting_depth,killed)')
+            c.execute('INSERT INTO conversation_summaries VALUES(?,?,0,0)',(json.dumps([project.as_uri()]),'2026-12-08 15:00:00+00:00'))
+            c.commit();c.close()
+            with patch.object(self.sidecar.Path,'home',return_value=home): self.sidecar.refresh_native_projects()
+            self.assertIn(str(project),self.sidecar.PROJECTS)
+            c=sqlite3.connect(database)
+            self.assertEqual(c.execute('select count(*) from conversation_summaries').fetchone()[0],1)
+            c.close()
+
     def test_submission_is_one_per_real_input_not_per_invocation(self):
         first = self.translate('PreInvocation')
         second = self.translate('PreInvocation')
@@ -105,6 +128,19 @@ class AntigravityTests(unittest.TestCase):
                 self.assertIsNone(self.translate('PreToolUse',toolCall=call))
         self.assertEqual(self.sidecar.QUESTIONS,{})
 
+    def test_native_permission_query_has_identity_but_no_form_or_question(self):
+        context = {'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1',
+                   'CTRLX_NATIVE_TOOL_PERMISSION':'1'}
+        for name in ('run_command','write_file'):
+            self.sidecar.handle_translate_event(1, dict(context=context, payload=dict(
+                hookEventName='PreToolUse', conversationId='conversation', nativeTurnID='step-0',
+                transcriptPath='/native/log.jsonl', input='Task', toolCall=dict(id='call',name=name))))
+            result = self.results[-1]
+            self.assertEqual((result['sessionID'],result['tmuxPane']),('conversation','%1'))
+            for key in ('state','notification','workflow'):
+                self.assertNotIn(key,result)
+            self.assertEqual(result['appActions'],[])
+
     def test_multi_question_notification_is_numbered_and_bounded(self):
         event = self.translate('PreToolUse', toolCall=dict(id='multi',name='ask_question',
                                args=dict(questions=[dict(question='First?'),dict(question='中文'*400)])))
@@ -120,7 +156,7 @@ class AntigravityTests(unittest.TestCase):
     def test_failure_and_final_stop(self):
         with patch.object(self.sidecar,'settled_stop',return_value=True):
             failed = self.translate('Stop', fullyIdle=True, terminationReason='USER_CANCELED', error='Interrupted')
-        self.assertEqual(failed['workflow']['kind'], 'failed')
+        self.assertEqual(failed['workflow']['kind'], 'interrupted')
         self.assertEqual(failed['workflow']['text'], 'Interrupted')
         with patch.object(self.sidecar,'settled_stop',return_value=True):
             success = self.translate('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', answer='Final')
@@ -294,13 +330,17 @@ class AntigravityTests(unittest.TestCase):
                     if arguments[:2] == ['plugin', 'list']:
                         return json.dumps([dict(name='ctrlx',path=str(ROOT),version='0.1.1')] if upgrade else [])
                     stage = Path(arguments[-1])
+                    version = json.loads((stage/'.antigravity-plugin/plugin.json').read_text())['version']
+                    self.assertEqual(version, json.loads((ROOT/'plugin.json').read_text())['version'])
+                    bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
+                    self.assertEqual(version, json.loads((bundled/'plugin.json').read_text())['version'])
                     self.assertEqual((stage/'rules/AGENTS.md').read_text(), skill.split('\n---\n', 1)[1].strip()+'\n')
                     self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), skill)
                     self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
                                      {'enabled','SessionStart','PreInvocation','PostInvocation','Stop','PreToolUse','PostToolUse'})
                     for name in ('PreToolUse','PostToolUse'):
-                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'ask_question')
+                        self.assertEqual(json.loads((stage/'hooks.json').read_text())['ctrlx'][name][0]['matcher'],'.*')
                     return ''
 
                 # Match makePluginEnv's sidecar contract: no marketplace/ means
@@ -332,6 +372,39 @@ class AntigravityTests(unittest.TestCase):
             self.sidecar.ENV['marketplaceSource'] = str(ROOT)
             with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(root/'ingress.sock')), patch.object(self.sidecar, 'cli', side_effect=cli):
                 self.sidecar.handle_install(1, {})
+
+    @unittest.skipUnless(os.environ.get('CTRLX_AGY_NATIVE_PLUGIN_MAINTENANCE') == '1' and shutil.which('agy'), 'Opt-in isolated native agy plugin maintenance test.')
+    def test_native_plugin_update_check_and_uninstall_in_isolated_configuration(self):
+        agy = shutil.which('agy')
+        target = self.sidecar.VERSION
+        with tempfile.TemporaryDirectory(prefix='cx-agy-maintenance-') as temporary:
+            root = Path(temporary)
+            home = root/'home'
+            home.mkdir()
+            (root/'session-skills-root').write_text(str(ROOT.parents[1]/'plugin/ctrlx/skills'))
+            environment = dict(PATH=os.environ['PATH'], HOME=str(home),
+                               ANTIGRAVITY_GEMINI_DIR=str(home/'.gemini'),
+                               XDG_CONFIG_HOME=str(home/'.config'), XDG_CACHE_HOME=str(home/'.cache'),
+                               XDG_DATA_HOME=str(home/'.local/share'), CTRLX_PLUGIN_ROOT=str(ROOT),
+                               CTRLX_INGRESS_SOCK=str(root/'ingress.sock'))
+            self.sidecar.SETTINGS['command_path'] = agy
+            with patch.dict(os.environ, environment, clear=True):
+                for config in (None, str(root/'additional-gemini')):
+                    with self.subTest(configRoot=config):
+                        params = dict(configRoot=config)
+                        self.assertIsNone(self.sidecar.installed_entry(params))
+                        self.sidecar.VERSION = '0.1.2'
+                        self.sidecar.handle_install(1, params)
+                        self.assertTrue(Path(self.sidecar.installed_entry(params)['path']).resolve().is_relative_to(root.resolve()))
+                        self.sidecar.handle_install_status(1, params)
+                        self.assertEqual(self.results[-1], dict(installed=dict(version='0.1.2')))
+                        self.sidecar.VERSION = target
+                        self.sidecar.handle_install(1, params)
+                        self.sidecar.handle_install_status(1, params)
+                        self.assertEqual(self.results[-1], dict(installed=dict(version=target)))
+                        self.sidecar.handle_uninstall(1, params)
+                        self.sidecar.handle_install_status(1, params)
+                        self.assertEqual(self.results[-1], dict(notInstalled={}))
 
     def test_invalid_rule_source_does_not_install_an_incomplete_plugin(self):
         for content in (None, 'missing frontmatter', '---\nname: file-links\n---\n\n'):

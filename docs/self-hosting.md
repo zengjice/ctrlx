@@ -122,6 +122,24 @@ Pair-specific Host/Viewer credentials are then saved separately in Keychain.
 Authenticated network access requires HTTPS/WSS; loopback HTTP is permitted
 for local development and SSH tunnels.
 
+To provide application instructions for a restricted public Relay, set the optional
+`RELAY_ACCESS_HELP_MESSAGE` in the selected Relay environment file, then restart
+with the updated Relay build. For example:
+
+```dotenv
+RELAY_ACCESS_HELP_MESSAGE="此公共 Relay 供交流学习使用，首次接入需开通账号并获取 Access Token。请发送邮件至 agent@gravtice.com 申请。取得 Token 后，在 Mac 的 Settings → Relay → Relay Traffic → Access Key 中保存，再进行设备配对。"
+```
+
+The Relay appends this plain text to the existing reason only for
+`RELAY_AUTH_REQUIRED` (missing, invalid, expired or revoked credentials), across
+access status, pairing and WebSocket errors. Existing clients display the returned
+message; no client or protocol update is required. Error codes, HTTP statuses and
+credential checks stay unchanged. Quota, disabled-account, permission, rate-limit
+and storage errors retain their own reasons. Unset/blank values add no guidance;
+open-mode self-hosted Relays are unaffected. This option does not pause pairing or
+prevent authenticated accounts from connecting. `PAIRING_PAUSED_MESSAGE` instead
+refuses **all** new registrations and should be used only for maintenance.
+
 The Mac's Relay Traffic section combines its account and paired Hosts. The same
 account's allowance is shown once, using the latest quota revision. Viewer-only
 Macs can read the allowance through their pairing credentials. Check and Reconnect

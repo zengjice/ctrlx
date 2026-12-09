@@ -174,10 +174,10 @@ struct CodexWorkflowTranscriptTests {
     }
 
     @Test
-    func abortIsFailureAndV2CompletionAliasIsAccepted() throws {
+    func abortIsInterruptionAndV2CompletionAliasIsAccepted() throws {
         var parser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
         _ = try parser.consume(record("session_meta", ["id": "session"]))
-        #expect(try parser.consume(record("event_msg", ["type": "turn_aborted", "turn_id": "turn"])) == .failed("The native Codex turn was interrupted."))
+        #expect(try parser.consume(record("event_msg", ["type": "turn_aborted", "turn_id": "turn"])) == .interrupted("The native Codex turn was interrupted."))
         #expect(try parser.consume(record("event_msg", ["type": "turn_complete", "turn_id": "turn", "last_agent_message": "Final"])) == .succeeded("Final"))
     }
 }

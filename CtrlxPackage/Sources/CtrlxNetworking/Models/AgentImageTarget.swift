@@ -16,7 +16,7 @@ public struct AgentImageTarget: Codable, Sendable, Equatable, Identifiable {
     public init?(pane: PaneState) {
         guard
             let agent = pane.agentSession,
-            ["codex", "claude-code", "traex"].contains(agent.pluginID),
+            ["codex", "claude-code", "traex", "antigravity"].contains(agent.pluginID),
             let sessionID = pane.claudeSessionID, !sessionID.isEmpty else { return nil }
         self.paneID = pane.paneId
         self.sessionID = sessionID
@@ -26,6 +26,7 @@ public struct AgentImageTarget: Codable, Sendable, Equatable, Identifiable {
         let name = switch agent.pluginID {
         case "codex": "Codex"
         case "traex": "Traex"
+        case "antigravity": "Antigravity"
         default: "Claude Code"
         }
         self.label = "\(pane.windowName) · \(name) · \(pane.paneId)"

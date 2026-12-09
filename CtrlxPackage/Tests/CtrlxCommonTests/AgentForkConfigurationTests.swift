@@ -65,10 +65,10 @@ struct AgentForkConfigurationTests {
     func antigravityResumeIdentity() throws {
         let agy = pane("%9", index: 9, agent: "antigravity")
         let source = try #require(AgentForkSource(pane: agy))
-        #expect(source.pluginID == "antigravity" && !source.supportsFork)
-        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").isEmpty)
-        #expect(AgentForkSource.unavailableReason(panes: [agy])?.contains("/fork") == true)
-        #expect(AgentForkConfiguration.orderedSources(panes: [agy, pane("%1", index: 1)], focusedPaneID: "%9").map(\.paneID) == ["%1"])
+        #expect(source.pluginID == "antigravity" && source.supportsFork)
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").map(\.paneID) == ["%9"])
+        #expect(AgentForkSource.unavailableReason(panes: [agy]) == nil)
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy, pane("%1", index: 1)], focusedPaneID: "%9").map(\.paneID) == ["%9", "%1"])
     }
 
     #if os(macOS)
@@ -79,8 +79,8 @@ struct AgentForkConfigurationTests {
                 let panes = mixed ? [agy, pane("%1", index: 1)] : [agy]
                 let sources = AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: "%9")
                 let button = AgentForkButton(sources: sources, unavailableReason: nil, sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes), open: { })
-                #expect(buttonParts(button.contextMenuItem)?.isEnabled == mixed)
-                #expect(sources.map(\.pluginID) == (mixed ? ["codex"] : []))
+                #expect(buttonParts(button.contextMenuItem)?.isEnabled == true)
+                #expect(sources.map(\.pluginID) == (mixed ? ["antigravity", "codex"] : ["antigravity"]))
                 #expect(AgentForkSource(pane: agy) != nil)
             }
         }
@@ -330,17 +330,15 @@ struct AgentForkConfigurationTests {
         }
     #endif
 
-    @Test("Handoff-capable Host unlocks Antigravity sources while legacy Hosts and Quick Fork stay native-only")
-    func antigravityUnlockedByHandoffCapability() {
+    @Test("Antigravity is included for native Fork and ordered by focus rank across legacy and handoff Hosts")
+    func antigravityIncludedForNativeForkAndHandoff() {
         let agy = pane("%9", index: 9, agent: "antigravity")
         let codex = pane("%1", index: 1, agent: "codex")
-        // Legacy Host / Quick Fork (default hostSupportsHandoff == false): Antigravity stays excluded.
-        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").isEmpty)
-        #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9").map(\.paneID) == ["%1"])
-        // Handoff-capable Host: Antigravity is unlocked and ordered by focus rank.
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").map(\.paneID) == ["%9"])
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9").map(\.paneID) == ["%9", "%1"])
         #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9", hostSupportsHandoff: true).map(\.paneID) == ["%9"])
         #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9", hostSupportsHandoff: true).map(\.paneID) == ["%9", "%1"])
-        #expect(AgentForkSource.unavailableReason(panes: [agy], hostSupportsHandoff: false)?.contains("/fork") == true)
+        #expect(AgentForkSource.unavailableReason(panes: [agy], hostSupportsHandoff: false) == nil)
         #expect(AgentForkSource.unavailableReason(panes: [agy], hostSupportsHandoff: true) == nil)
     }
 
@@ -441,17 +439,18 @@ struct AgentForkConfigurationTests {
         #expect(!nativeWhileBusy.isCrossAgentHandoff)
         #expect(nativeWhileBusy.inheritsSourceConfiguration == true)
 
-        // Portable same-Agent context fork on Antigravity.
+        // Same-Agent Antigravity defaults to native Fork; switching target performs cross-Agent handoff.
         let preparedAgy = AgentForkPreparation(
             source: agy,
             worktree: nil,
+            sourceSettings: .init(providerID: nil, modelSelection: nil),
             handoffTargets: [
-                .init(pluginID: "antigravity", displayName: "Antigravity", isNativeFork: false),
+                .init(pluginID: "antigravity", displayName: "Antigravity", isNativeFork: true),
                 .init(pluginID: "claude-code", displayName: "Claude Code", isNativeFork: false),
             ]
         )
         #expect(config.defaultTargetPluginID(for: agy, preparation: preparedAgy) == "antigravity")
-        let agyFork = try config.forkRequest(
+        let agyNativeFork = try config.forkRequest(
             source: agy,
             preparation: preparedAgy,
             name: "agy-fork",
@@ -459,8 +458,19 @@ struct AgentForkConfigurationTests {
             targetProviderID: nil,
             targetPluginID: "antigravity"
         )
-        #expect(agyFork.isCrossAgentHandoff)
-        #expect(agyFork.targetPluginID == "antigravity")
+        #expect(!agyNativeFork.isCrossAgentHandoff)
+        #expect(agyNativeFork.inheritsSourceConfiguration == true)
+        let agyToClaude = try config.forkRequest(
+            source: agy,
+            preparation: preparedAgy,
+            name: "agy-to-claude",
+            allowUncommittedChanges: false,
+            targetProviderID: nil,
+            targetPluginID: "claude-code",
+            continuationPrompt: "Continue in Claude"
+        )
+        #expect(agyToClaude.isCrossAgentHandoff)
+        #expect(agyToClaude.targetPluginID == "claude-code")
 
         // Legacy Host (hostSupportsHandoff == false) refuses cross-Agent handoff.
         let legacyConfig = AgentForkConfiguration(

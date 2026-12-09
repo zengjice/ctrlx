@@ -55,6 +55,15 @@ struct AntigravityDeferredIngressTests {
         try .init(pluginID: "antigravity", context: ["TMUX_PANE": "%1"], payload: JSONSerialization.data(withJSONObject: ["hookEventName": event, "sourceSequence": sequence, "fullyIdle": true, "terminationReason": reason]))
     }
 
+    @Test
+    func oldToolHooksCannotReplaceTheNextQuestionForm() async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        _ = try await core.deferIngress(frame("PreInvocation", sequence: 30), emit: { _ in })
+        #expect(try await core.deferIngress(frame("PreToolUse", sequence: 10), emit: { _ in Issue.record("Late tool hook must be dropped") }))
+        #expect(try await core.deferIngress(frame("PostToolUse", sequence: 20), emit: { _ in Issue.record("Late completion must be dropped") }))
+        await core.shutdown()
+    }
+
     @Test(.timeLimit(.minutes(1)), arguments: ["NO_TOOL_CALL", "ERROR", "USER_CANCELED"])
     func aDeferredStopDoesNotBlockContinuationAndCannotEmitAfterItIsSuperseded(reason: String) async throws {
         let arrived = AsyncStream<UInt64>.makeStream()

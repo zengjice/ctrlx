@@ -83,11 +83,42 @@
             }
         }
 
+        @Test("Revoking the credential after upload returns the configured guidance before download", arguments: [nil, " \n\t ", "Contact agent@gravtice.com."] as [String?])
+        func credentialRevokedDuringTransfer(help: String?) async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-speed-test-revocation-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let access = try await RelayAccessService.open(directory: directory, authenticationHelpMessage: help)
+            do {
+                let config = RelaySpeedTestConfiguration(payloadBytes: 65_536, chunkBytes: 16_384)
+                let key = try await access.createAccount(name: "revocation", monthlyBytes: 1_000_000, rateLimitBitsPerSecond: 100_000_000)
+                try await withServer(configuration: config, access: access) { _, server in
+                    do {
+                        _ = try await RelaySpeedTestClient.measure(server: server, pairedHostIDs: [], credentials: credentials(key.key)) { progress in
+                            if progress.phase == .download, progress.fraction == 0 {
+                                do { _ = try await access.rotateKey(account: key.accountID) }
+                                catch { Issue.record(error) }
+                            }
+                        }
+                        Issue.record("Revoked credentials must stop the transfer")
+                    } catch let error as RelaySpeedTestError {
+                        let original = "Relay credential expired or was revoked. Authenticate or pair again."
+                        let expected = help == "Contact agent@gravtice.com." ? original + "\n\nContact agent@gravtice.com." : original
+                        #expect(error.message == expected)
+                    }
+                    #expect(try await access.accountStatus(account: key.accountID).usedBytes == Int64(config.payloadBytes))
+                }
+                try await access.shutdown()
+            } catch {
+                try await access.shutdown()
+                throw error
+            }
+        }
+
         @Test("The exact payload allowance succeeds and an insufficient allowance still fails", arguments: [-1, 0, RelaySpeedTestConfiguration.maximumChunkBytes])
         func allowanceBoundary(extraBytes: Int) async throws {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-speed-test-boundary-\(UUID())")
             defer { try? FileManager.default.removeItem(at: directory) }
-            let access = try await RelayAccessService.open(directory: directory)
+            let access = try await RelayAccessService.open(directory: directory, authenticationHelpMessage: "Contact agent@gravtice.com.")
             do {
                 let config = RelaySpeedTestConfiguration()
                 let required = Int64(config.payloadBytes * 2)
@@ -100,7 +131,7 @@
                             _ = try await RelaySpeedTestClient.measure(server: server, pairedHostIDs: [], credentials: credentials(key.key), progress: { _ in })
                             Issue.record("An insufficient allowance must not complete the test")
                         } catch {
-                            #expect(error.localizedDescription.contains("quota"))
+                            #expect(error.localizedDescription == "Relay traffic quota is insufficient. Add quota or wait for the monthly reset.")
                         }
                     } else {
                         let result = try await RelaySpeedTestClient.measure(server: server, pairedHostIDs: [], credentials: credentials(key.key), progress: { _ in })

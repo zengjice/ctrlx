@@ -127,6 +127,13 @@ extension AppCoordinator {
                 try await synchronizeWorkflowEvents(id, allowingStoppedReplay: true)
             }, resumeStep: { invocation, instance in
                 try await delivery.resumeStep(invocation, instance: instance)
+            }, resumeMonitoring: { [weak self] run in
+                guard let self, let monitor = await self.agentWorkflowCompletion else {
+                    throw AgentWorkflowError("Workflow monitoring is unavailable.")
+                }
+                try await monitor.resume(run) { [weak self] pluginID in
+                    await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
+                }
             }, recoverResults: { [weak self] original in
                 let recovered = try await recovery.recover(original)
                 await self?.agentWorkflowEvents?.discardRecoveredSubmissions(in: recovered)
@@ -343,7 +350,7 @@ extension AppCoordinator {
             let current = detected[instance.paneID] else {
             throw AgentWorkflowInspectionUnavailable()
         }
-        let pane = try await captureAgentBinding(paneID: instance.paneID, detected: current)
+        let pane = try await captureWorkflowAgentBinding(paneID: instance.paneID, detected: current)
         guard pane.binding.matches(instance) else {
             throw AgentWorkflowInspectionUnavailable()
         }
@@ -367,6 +374,16 @@ extension AppCoordinator {
         live.workspacePane = pane.binding.workspacePane
         live.workingDirectory = pane.info.currentPath
         return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter)
+    }
+
+    func captureWorkflowAgentBinding(paneID: String, detected: TmuxService.DetectedAgentPane) async throws -> (binding: AgentProcessBinding, info: PaneInfo) {
+        do {
+            return try await captureAgentBinding(paneID: paneID, detected: detected)
+        } catch is AgentForkError {
+            // The process can exit between ps and kernel identity reads. Let
+            // workflow verification retry within its existing time limit.
+            throw AgentWorkflowInspectionUnavailable()
+        }
     }
 
     func inspectWorkflowCapabilities(

@@ -268,6 +268,8 @@
         @State private var commandApplied = false
         @State private var providerToDelete: AgentProviderDraft?
         @State private var showDeleteProviderConfirmation = false
+        @State private var nativeMode = ""
+        @State private var nativeAgent = ""
         @State private var autoRun = true
         @State private var logLevel: LogLevel = .info
         @State private var closePaneOnSessionEnd = false
@@ -384,6 +386,26 @@
                 // Providers
                 if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID || pluginID == "traex" {
                     providerSettingsSection
+                }
+
+                if pluginID == "antigravity" {
+                    Section("Antigravity launch") {
+                        Picker("Execution mode", selection: $nativeMode) {
+                            Text("Current CLI configuration").tag("")
+                            Text("Auto").tag("auto")
+                            Text("Accept edits").tag("accept-edits")
+                            Text("Plan").tag("plan")
+                        }
+                        .onChange(of: nativeMode) { persist() }
+                        HStack {
+                            TextField("Native agent name (optional)", text: $nativeAgent).onSubmit { persist() }
+                            Button("Apply") { persist() }
+                        }
+                        Text("Applies to new sessions, including those started from paired devices. Use the exact name shown by agy agents. Existing sessions keep their current mode and agent.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("Sign in, switch the Google account or configure a Gemini / Agent Platform key in the native agy terminal. Use /logout there to sign out, then restart agy. Credentials remain owned by the native CLI.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
 
                 // Behaviour
@@ -782,7 +804,7 @@
                 additionalConfigFolders.removeAll { $0 == path }
                 persist()
             } : nil
-            if ["codex", "claude-code", "traex"].contains(pluginID), let installations = coordinator.agentPluginInstallations {
+            if ["codex", "claude-code", "traex", "antigravity"].contains(pluginID), let installations = coordinator.agentPluginInstallations {
                 BundledAgentPluginRow(
                     installations: installations,
                     location: AgentPluginLocation(pluginID: pluginID, configRoot: removable ? path : nil),
@@ -904,6 +926,8 @@
                 // Any non-bundled sidecar: generic settings that persist + reach
                 // the sidecar via apply_settings.
                 let s = SidecarPluginSettings.decode(from: data)
+                nativeMode = s.nativeMode
+                nativeAgent = s.nativeAgent
                 commandPath = s.commandPath
                 autoRun = s.autoRun
                 logLevel = s.logLevel
@@ -988,6 +1012,8 @@
                     autoRun: autoRun,
                     logLevel: logLevel,
                     additionalConfigFolders: additionalConfigFolders,
+                    nativeMode: nativeMode,
+                    nativeAgent: nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
                     closePaneOnSessionEnd: closePaneOnSessionEnd
                 )
                 return (try? encoder.encode(s)) ?? Data()

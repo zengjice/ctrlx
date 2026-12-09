@@ -368,7 +368,8 @@ struct AgentWorkflowNativeReviewLoopTests {
             #expect(latest.invocations.filter { $0.delivery.input.attachmentIDs == [imageID] }.count == 3)
             for invocation in latest.invocations where invocation.nodeID == definition.nodes[2].id {
                 #expect(!invocation.delivery.input.text.contains("USER_IMAGE_TASK"))
-                #expect(!invocation.delivery.input.text.contains("Answer from") && invocation.delivery.input.attachmentIDs == [imageID])
+                let source = invocation.round == 1 ? "Initial development (round 1)" : "Repair (round 1)"
+                #expect(invocation.delivery.input.text.contains("Answer from \(source)") && invocation.delivery.input.attachmentIDs == [imageID])
             }
             for instance in instances {
                 #expect(try processRuntime(instance.processID) == instance.processRuntimeID)

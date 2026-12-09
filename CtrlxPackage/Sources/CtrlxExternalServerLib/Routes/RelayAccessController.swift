@@ -20,7 +20,7 @@ struct RelayAccessController: RouteCollection {
                     try await req.application.relayAccessLimits.check("status:account:" + quota.accountID, limit: 240)
                     status = RelayAccessStatus(metered: true, quota: quota)
                 } catch {
-                    status = RelayAccessStatus(metered: true, failure: relayAccessFailure(error))
+                    status = RelayAccessStatus(metered: true, failure: relayAccessFailure(error, using: service))
                 }
             } else {
                 status = RelayAccessStatus(metered: false)
@@ -32,8 +32,10 @@ struct RelayAccessController: RouteCollection {
     }
 }
 
-func relayAccessFailure(_ error: any Error) -> RelayAccessFailure {
-    error as? RelayAccessFailure ?? RelayAccessFailure(code: .unavailable, message: "Relay quota storage is unavailable. Please try again later.")
+func relayAccessFailure(_ error: any Error, using access: RelayAccessService? = nil) -> RelayAccessFailure {
+    let failure = error as? RelayAccessFailure ?? RelayAccessFailure(code: .unavailable, message: "Relay quota storage is unavailable. Please try again later.")
+    guard failure.code == .authenticationRequired, let help = access?.authenticationHelpMessage else { return failure }
+    return RelayAccessFailure(code: failure.code, message: failure.message + "\n\n" + help, quota: failure.quota, requiredBytes: failure.requiredBytes)
 }
 
 struct RelayAccessStorageKey: StorageKey { typealias Value = RelayAccessService }

@@ -190,7 +190,7 @@ extension PluginWorkflowEvent {
 }
 
 struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 13
+    static let currentSchemaVersion = 14
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
@@ -237,6 +237,9 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             turn = .init(nativeTurnID: id, transcriptPath: path)
         }
         guard let event = receipt.completion(for: turn), event.kind == .failed else { return nil }
+        if event.nativeTurnID == invocation.interruptedTurnID, invocation.interruptionContinued != true {
+            return nil
+        }
         return event
     }
 
@@ -497,7 +500,7 @@ actor AgentWorkflowStore {
         runID: UUID,
         invocationID: UUID,
         reason: String,
-        nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?
+        nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?, interrupted: Bool = false
     ) throws {
         var archive = try load()
         guard
@@ -514,8 +517,14 @@ actor AgentWorkflowStore {
             invocationID: invocationID,
             instance: entry.writer,
             turn: .init(id: entry.submission.nativeTurnID, transcriptPath: entry.submission.transcriptPath, prompt: entry.submission.text),
-            reason: reason
+            reason: reason, interrupted: interrupted
         )
+        if interrupted {
+            archive.pendingReceipts?[invocationID]?.continuations?.removeAll { $0 == entry }
+            if archive.pendingReceipts?[invocationID]?.continuationFailure?.receipt.identifies(entry) == true {
+                archive.pendingReceipts?[invocationID]?.continuationFailure = nil
+            }
+        }
         archive.runs[runIndex] = execution.run
         revokeWrites(in: execution.run)
         try commit(archive)
@@ -576,6 +585,9 @@ actor AgentWorkflowStore {
         }
         updatedReceipt.backgroundTurn = event.hasPendingWork ? turn : nil
         updatedReceipt.completion = event
+        if invocation.interruptedTurnID != nil, run.status == .paused {
+            updatedReceipt.needsResultRecovery = true
+        }
         updatedReceipt.completionHookStartedAt = context.hookStartedAt
         var events = updatedReceipt.continuationCompletions ?? []
         let observed = AgentWorkflowContinuationCompletion(writer: context.instance, event: event, startedAt: context.hookStartedAt)

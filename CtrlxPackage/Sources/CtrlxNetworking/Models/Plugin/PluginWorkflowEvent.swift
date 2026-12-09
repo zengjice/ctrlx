@@ -19,6 +19,7 @@ public struct PluginWorkflowEvent: Codable, Equatable, Sendable {
         case submitted
         case stopCandidate
         case failed
+        case interrupted
     }
 
     public let kind: Kind

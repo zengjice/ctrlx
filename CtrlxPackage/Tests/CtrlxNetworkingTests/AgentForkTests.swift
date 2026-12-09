@@ -216,11 +216,11 @@ struct AgentForkTests {
             claudeSessionID: UUID().uuidString
         )
         let agy = try #require(AgentForkSource(pane: agyPane))
-        #expect(!agy.supportsFork)
+        #expect(agy.supportsFork)
         #expect(agy.supportsHandoff)
-        #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: false) == false)
+        #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: false) == true)
         #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: true) == true)
-        #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: false)?.contains("/fork") == true)
+        #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: false) == nil)
         #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: true) == nil)
 
         // Legacy session state and pane state omit handoff fields cleanly.
@@ -275,14 +275,24 @@ struct AgentForkTests {
                 continuationPrompt: "Should fail on native fork"
             ).validateName()
         }
-        // Portable same-Agent context fork on Antigravity is treated as handoff.
-        let portableAgy = ForkAgentSession(
+        // Antigravity supports native ACP Fork (same-Agent is native; cross-Agent is handoff).
+        let nativeAgy = ForkAgentSession(source: agy, targetPluginID: "antigravity")
+        #expect(!nativeAgy.isCrossAgentHandoff)
+        try nativeAgy.validateName()
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(
+                source: agy,
+                targetPluginID: "antigravity",
+                continuationPrompt: "Should fail on native Antigravity fork"
+            ).validateName()
+        }
+        let crossFromAgy = ForkAgentSession(
             source: agy,
-            targetPluginID: "antigravity",
-            continuationPrompt: "Continue in fresh session"
+            targetPluginID: "codex",
+            continuationPrompt: "Continue in Codex"
         )
-        #expect(portableAgy.isCrossAgentHandoff)
-        try portableAgy.validateName()
+        #expect(crossFromAgy.isCrossAgentHandoff)
+        try crossFromAgy.validateName()
 
         // Preparation payload with preview and targets round-trips.
         let prep = AgentForkPreparation(

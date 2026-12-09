@@ -606,29 +606,83 @@ struct AgentHandoffServiceTests {
         #expect(conflict.error?.code == "invalid_params")
     }
 
-    @Test("AgentForkService allows Antigravity portable context fork preparation and execution without AgentSessionForking")
-    func antigravityPortableForkThroughAgentForkService() async throws {
+    @Test("AgentForkService routes Antigravity same-Agent to native Fork without double ACP mutation on worktree, and cross-Agent to handoff")
+    func antigravityNativeWorktreeForkAndCrossAgentHandoffThroughAgentForkService() async throws {
+        actor SideEffectForkCore: AgentSourceSessionForking {
+            nonisolated var forkHasSideEffects: Bool {
+                true
+            }
+
+            var validateCalls: [String] = []
+            var forkCalls: [String] = []
+
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_: IngressFrame) async -> PluginEvent? {
+                nil
+            }
+
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? {
+                nil
+            }
+
+            func install(configRoot _: String?) async throws -> InstallResult {
+                .installed(message: "ok")
+            }
+
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus {
+                .installed(version: "1.0")
+            }
+
+            func applySettings(_: Data) async -> SettingsResult {
+                .applied
+            }
+
+            func shutdown() async { }
+
+            func validateFork(sessionID _: String, projectPath: String, locatingWith _: AgentResumeInvocation?, inheriting _: Bool) async throws {
+                validateCalls.append(projectPath)
+            }
+
+            func commandForFork(sessionID _: String, projectPath: String) async throws -> AgentForkLaunch {
+                forkCalls.append(projectPath)
+                return .init(command: .init(command: "agy", args: ["--conversation", "child"], env: [:]))
+            }
+
+            func commandForFork(sessionID _: String, projectPath: String, locatingWith _: AgentResumeInvocation) async throws -> AgentForkLaunch {
+                forkCalls.append(projectPath)
+                return .init(command: .init(command: "agy", args: ["--conversation", "child"], env: [:]))
+            }
+        }
+
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = AgentHandoffStore(directory: dir)
         let agySource = try makeSource(pluginID: "antigravity")
-        let agyCore = FakeHandoffCore(pluginID: "antigravity", items: [
+        let agyForkCore = SideEffectForkCore()
+        let agyExportCore = FakeHandoffCore(pluginID: "antigravity", items: [
             AgentHandoffItem(id: "step-0", sequence: 1, kind: .userMessage, role: .user, text: "Design API"),
             AgentHandoffItem(id: "step-1", sequence: 2, kind: .assistantMessage, role: .assistant, text: "Here is the API design"),
         ])
+        let codexCore = FakeHandoffCore(pluginID: "codex", items: [])
 
         let handoffService = AgentHandoffService(
             store: store,
             inspectSource: { expected, _, _ in
-                .init(identity: .init(source: expected, processID: "2002", runtimeID: "rt-2002"), exporter: agyCore, invocation: nil, displayName: "Antigravity", unavailableReason: nil)
+                .init(identity: .init(source: expected, processID: "2002", runtimeID: "rt-2002"), exporter: agyExportCore, invocation: nil, displayName: "Antigravity", unavailableReason: nil)
             },
             targetPlugins: {
-                [.init(pluginID: "antigravity", displayName: "Antigravity", core: agyCore, providers: [], defaultProviderID: nil)]
+                [
+                    .init(pluginID: "antigravity", displayName: "Antigravity", core: agyExportCore, providers: [], defaultProviderID: nil),
+                    .init(pluginID: "codex", displayName: "Codex", core: codexCore, providers: [], defaultProviderID: nil),
+                ]
             },
             launchTarget: { _, windowName, _, targetPluginID, _ in
-                #expect(targetPluginID == "antigravity")
-                #expect(windowName == "Antigravity fork")
+                #expect(targetPluginID == "codex")
+                #expect(windowName == "Codex handoff")
                 return .init(paneID: "%88", workspacePane: nil)
             },
             paneExists: { _, _ in true },
@@ -640,33 +694,50 @@ struct AgentHandoffServiceTests {
             readinessPollInterval: .milliseconds(10)
         )
 
+        var nativeLaunchDir: String?
         let forkService = AgentForkService(
             source: { _ in agySource },
-            core: { _ in nil }, // Antigravity does NOT conform to AgentSessionForking!
+            core: { $0 == "antigravity" ? agyForkCore : nil },
             refresh: { },
-            launch: { _, _, _, _, _, _ in
-                Issue.record("Native fork launch must not run for Antigravity portable fork")
-                return "%0"
+            sourceInvocation: { _ in AgentResumeInvocation(executable: "/usr/local/bin/agy", arguments: [], version: "1.5.26") },
+            launch: { _, _, prepared, _, _, _ in
+                nativeLaunchDir = prepared.workingDirectory
+                return "%77"
             },
             prepareHandoff: { source, pane in await handoffService.prepare(source, expectedWorkspacePane: pane) },
             executeHandoff: { request, pane in try await handoffService.execute(request, expectedWorkspacePane: pane) }
         )
 
+        let worktreePlan = AgentForkWorktree(repositoryRoot: "/repo", primaryRoot: "/repo", head: "deadbeef", relativeDirectory: "", hasUncommittedChanges: false)
         try await withDependencies {
             $0[RoomDirectoryClient.self].resolve = { $0 }
-            $0[AgentForkWorktreeClient.self].inspect = { _ in throw AgentForkError("not a git repo") }
+            $0[AgentForkWorktreeClient.self].inspect = { _ in worktreePlan }
+            $0[AgentForkWorktreeClient.self].create = { _, wt in "/repo/.worktrees/\(wt.name)" }
         } operation: {
+            // 1. Prepare must NOT call mutating commandForFork even when sourceSettings == nil.
             let prep = try await forkService.prepare(agySource)
             #expect(prep.handoffPreview?.totalItemCount == 2)
-            #expect(prep.handoffTargets?.first?.pluginID == "antigravity")
-            #expect(prep.handoffTargets?.first?.isNativeFork == false)
+            #expect(prep.handoffTargets?.first(where: { $0.pluginID == "antigravity" })?.isNativeFork == true)
+            #expect(await agyForkCore.validateCalls == ["/repo"])
+            #expect(await agyForkCore.forkCalls.isEmpty)
 
-            let paneID = try await forkService.fork(.init(
+            // 2. Native Fork into New Worktree validates first, creates worktree, then calls commandForFork ONCE with the worktree path.
+            let nativePane = try await forkService.fork(.init(
                 source: agySource,
-                targetPluginID: "antigravity",
+                worktree: .init(name: "feat-agy", expectedHead: "deadbeef", allowUncommittedChanges: false),
+                targetPluginID: "antigravity"
+            ))
+            #expect(nativePane == "%77")
+            #expect(nativeLaunchDir == "/repo/.worktrees/feat-agy")
+            #expect(await agyForkCore.forkCalls == ["/repo/.worktrees/feat-agy"])
+
+            // 3. Cross-Agent handoff from Antigravity to Codex routes through AgentHandoffService.
+            let handoffPane = try await forkService.fork(.init(
+                source: agySource,
+                targetPluginID: "codex",
                 continuationPrompt: "Implement the design"
             ))
-            #expect(paneID == "%88")
+            #expect(handoffPane == "%88")
         }
         await handoffService.shutdown()
     }

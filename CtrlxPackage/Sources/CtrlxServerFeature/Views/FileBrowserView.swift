@@ -7,7 +7,6 @@ import Files
 import PDFKit
 import ProjectNavigator
 import SwiftUI
-import Textual
 import WebKit
 
 /// OS-level entries to hide in the file navigator (same as skippedEntries in the service).
@@ -2102,7 +2101,7 @@ private struct LiveFileContentView: View {
                     }
                 case .markdown:
                     if let text {
-                        MarkdownContentView(text: text, savedScrollY: scrollOffsetY)
+                        MarkdownContentView(text: text, path: filePath, savedScrollY: scrollOffsetY).id(filePath)
                     }
                 case .text:
                     if let text {
@@ -2391,84 +2390,37 @@ private struct AVPlayerViewRepresentable: NSViewRepresentable {
     }
 }
 
-/// Renders markdown with `StructuredText` inside a `ScrollView`.
-///
-/// Workaround for https://github.com/gonzalezreal/textual/issues/49: Textual's selection
-/// overlay uses preference-driven geometry that isn't coherent on first layout inside a
-/// SwiftUI `ScrollView`, so selection only becomes live after the user manually scrolls.
-/// The `.task` reproduces that scroll: when restoring to a non-zero saved offset, the
-/// scroll-to-target itself is enough; when the target is zero, we nudge to 4 and back
-/// so the offset actually moves. The `minHeight` pegged to the container guarantees the
-/// content is always taller than the viewport so the zero-target nudge has somewhere to
-/// go — even for markdown short enough to fit without scrolling. Remove this dance once
-/// the upstream issue is fixed.
-///
-/// `savedScrollY` is an optional binding owned by an open file tab. When set, the view
-/// restores its scroll position from the binding on first appearance and updates it on
-/// every user scroll, so switching tabs/sessions and returning preserves the position.
-/// When `nil`, an internal `@State` provides ephemeral storage and the original
-/// "always start at the top" behaviour applies.
+/// The legacy local Files surface shares the same sanitized renderer as Host/Viewer Files.
 private struct MarkdownContentView: View {
     let text: String
+    let path: String
     var savedScrollY: Binding<CGFloat>?
-
-    @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var localScrollY: CGFloat = 0
-    /// Set to `true` after the initial restore completes. Until then, scroll
-    /// notifications from layout/restore are ignored so they don't overwrite
-    /// the saved offset with intermediate values (0 → nudge → restore).
-    @State private var isTrackingUserScroll = false
-
-    private var scrollY: Binding<CGFloat> {
-        savedScrollY ?? $localScrollY
-    }
+    @Dependency(FileBrowserClient.self) private var files
+    @State private var info: FileBrowserEntry?
+    @State private var error: String?
 
     var body: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                StructuredText(markdown: text)
-                    .padding()
-                    .background(MarkdownScrollSupport())
-                    .frame(
-                        maxWidth: .infinity,
-                        minHeight: geometry.size.height + 8,
-                        alignment: .topLeading
-                    )
+        Group {
+            if let info {
+                let files = files
+                FileBrowserMarkdownPreview(text: text, info: info, source: .init(id: "local", paneID: nil, localPreview: { try await files.localPreview($0) }, request: { try await files.request($0) }), savedScrollY: savedScrollY)
+            } else if let error {
+                Text(error).textSelection(.enabled).padding()
+            } else {
+                ProgressView()
             }
-            .scrollPosition($scrollPosition)
-            .onScrollGeometryChange(for: CGFloat.self) { proxy in
-                proxy.contentOffset.y
-            } action: { _, newValue in
-                guard isTrackingUserScroll else { return }
-                scrollY.wrappedValue = newValue
-            }
-            .textual.textSelection(.enabled)
-            .task(id: text) {
-                // Capture the saved offset before the initial layout fires
-                // any scroll notifications. For a non-zero target, the
-                // scroll itself activates the Textual selection overlay; for
-                // a zero target we nudge to 4 first, then settle on 0.
-                //
-                // Reset the tracking gate first: when `text` changes (file
-                // edited on disk → re-read), the flag is still `true` from
-                // the previous run, so layout-driven scroll events would
-                // clobber the saved offset before `scrollTo` runs.
-                let target = scrollY.wrappedValue
-                isTrackingUserScroll = false
-                try? await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled else { return }
-                if target == 0 {
-                    scrollPosition.scrollTo(y: 4)
-                    try? await Task.sleep(for: .milliseconds(50))
-                    guard !Task.isCancelled else { return }
-                    scrollPosition.scrollTo(y: 0)
-                } else {
-                    scrollPosition.scrollTo(y: target)
+        }
+        .task(id: text) {
+            info = nil
+            error = nil
+            do {
+                guard case let .info(value) = try await files.request(.info(path: path)) else {
+                    throw FileBrowserError.message("The Host returned no file information.")
                 }
-                try? await Task.sleep(for: .milliseconds(50))
-                guard !Task.isCancelled else { return }
-                isTrackingUserScroll = true
-            }
+                try Task.checkCancellation()
+                info = value
+            } catch is CancellationError { }
+            catch { self.error = error.localizedDescription }
         }
     }
 }

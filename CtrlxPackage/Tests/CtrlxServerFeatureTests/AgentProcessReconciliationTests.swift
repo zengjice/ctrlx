@@ -231,14 +231,19 @@
 
         @Test(
             "Agent detection ignores nested helpers but keeps independent peers",
-            arguments: ["codex", "claude-code"],
+            arguments: ["codex", "claude-code", "antigravity"].flatMap { parent in
+                ["codex", "claude-code", "antigravity"].map { (parent, $0) }
+            },
             ["nested", "exec", "peers"]
         )
-        func outermostAgentProcesses(pluginID: String, shape: String) async throws {
-            let command = pluginID == "codex" ? "codex" : "claude"
+        func outermostAgentProcesses(plugins: (String, String), shape: String) async throws {
+            let (pluginID, childPluginID) = plugins
+            let names = ["codex": ["codex"], "claude-code": ["claude"], "antigravity": ["agy"]]
+            let command = try #require(names[pluginID]?.first)
+            let child = try #require(names[childPluginID]?.first)
             let mainPID = shape == "exec" ? "100" : "101"
             var rows = shape == "exec" ? "100 1 \(command)\n" : "100 1 zsh\n101 100 \(command)\n"
-            rows += "201 \(mainPID) node_repl\n202 201 /tools/\(command)\n303 202 \(command)\n"
+            rows += "201 \(mainPID) node_repl\n202 201 /tools/\(child)\n303 202 \(child)\n"
             if shape == "peers" {
                 rows += "501 100 zsh\n502 501 \(command)\n503 502 \(command)\n"
             }
@@ -258,10 +263,43 @@
                 }
             } operation: {
                 let tmux = TmuxService(tmuxPath: "/usr/bin/tmux")
-                let panes = await tmux.detectAgentPanesIfAvailable(processNamesByPlugin: [pluginID: [command]])
+                let panes = await tmux.detectAgentPanesIfAvailable(processNamesByPlugin: names)
                 let detected = try #require(panes?["%5"])
                 #expect(detected.pluginID == pluginID)
                 #expect(detected.processIDs == (shape == "peers" ? [mainPID, "502"] : [mainPID]))
+            }
+        }
+
+        @Test("An agy probe appearing and exiting preserves the Codex conversation and working state")
+        func nestedProbePreservesCurrentSession() async throws {
+            let original = "100 1 zsh\n101 100 codex\n201 101 python3\n"
+            let rows = LockIsolated(original)
+            let conversation = UUID().uuidString
+            try await withDependencies {
+                $0[AgentSessionIdentityClient.self].runtimeID = { $0 == "101" ? "start" : nil }
+                $0[ProcessRunner.self].run = { executable, _, _, _ in
+                    let output = executable == "/bin/ps" ? rows.value : "%5\(PaneInfo.fieldSeparator)100\(PaneInfo.fieldSeparator)/repo\n"
+                    return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+                }
+            } operation: {
+                let tmux = TmuxService(tmuxPath: "/usr/bin/tmux")
+                let manager = makeWindowManager(tmuxService: tmux)
+                var pane = try #require(manager.paneStates["%5"])
+                pane.workspaceIdentity = .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                manager.setPaneStatesForPreview([pane])
+                _ = manager.reconcileDetectedAgentSessions(detected(path: "/repo"))
+                manager.applyState(pluginID: "codex", sessionID: conversation, state: .working, tmuxPane: "%5", projectPath: "/repo")
+                for snapshot in [original, original + "202 201 agy\n", original] {
+                    rows.setValue(snapshot)
+                    let current = try #require(await tmux.detectAgentPanesIfAvailable(
+                        processNamesByPlugin: ["codex": ["codex"], "antigravity": ["agy"]], refreshSnapshot: true
+                    ))
+                    _ = manager.reconcileDetectedAgentSessions(current)
+                    #expect(manager.currentAgentBinding(forPane: "%5")?.processID == "101")
+                    #expect(manager.paneStates["%5"]?.claudeSessionID == conversation)
+                    #expect(manager.paneStates["%5"]?.agentSession?.pluginID == "codex")
+                    #expect(manager.paneStates["%5"]?.agentSession?.state == .working)
+                }
             }
         }
 

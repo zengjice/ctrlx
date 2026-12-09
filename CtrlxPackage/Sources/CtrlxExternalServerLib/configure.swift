@@ -47,7 +47,7 @@ public func configure(_ app: Application, env: [String: String]? = nil) async th
             try LicensingConfiguration.fromEnvironment(env) == nil else {
             throw RelayConfigurationError.invalidAccessMode
         }
-        let access = try await RelayAccessService.open(directory: dataDirectory)
+        let access = try await RelayAccessService.open(directory: dataDirectory, authenticationHelpMessage: env["RELAY_ACCESS_HELP_MESSAGE"])
         await app.storage.setWithAsyncShutdown(RelayAccessStorageKey.self, to: access, onShutdown: { try await $0.shutdown() })
         accessPairs = try await access.pairs()
     }

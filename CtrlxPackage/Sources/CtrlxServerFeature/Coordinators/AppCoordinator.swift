@@ -915,8 +915,10 @@
                     await self?.handlePluginAppAction(action, event: event, peer: peer, origin: origin)
                 },
                 isYoloModeEnabled: { [weak self] paneID in
-                    guard let self else { return false }
-                    return await self.windowManager.isYoloModeEnabled(for: paneID)
+                    await MainActor.run {
+                        guard let self, self.currentPluginEventIsValid else { return false }
+                        return self.windowManager.isYoloModeEnabled(for: paneID)
+                    }
                 },
                 onWorkflow: { [weak self] event, peer in
                     await self?.handleAgentWorkflowEvent(event, peer: peer)
@@ -1231,6 +1233,14 @@
                 },
                 onAgentPanes: { [weak self] pluginID in
                     await self?.handlePluginAgentPanes(pluginID: pluginID)
+                },
+                captureObservedPeer: { [weak self] origin in await self?.captureObservedPluginPeer(origin) },
+                captureTerminal: { [weak self] paneID in
+                    guard let self, let pane = await self.windowManager.paneStates[paneID], pane.agentSession?.pluginID == id, let identity = pane.workspaceIdentity else { return nil }
+                    do {
+                        let capture = try await self.tmuxService.captureAgentTerminal(paneID: paneID, identity: identity)
+                        return capture.inCopyMode ? nil : capture.plainLines
+                    } catch { return nil }
                 },
                 captureOrigin: { [weak self] paneID in
                     await self?.capturePluginEventOrigin(pluginID: id, paneID: paneID)

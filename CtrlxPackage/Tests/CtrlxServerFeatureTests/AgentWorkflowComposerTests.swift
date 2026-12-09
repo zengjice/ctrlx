@@ -44,6 +44,18 @@ struct AgentWorkflowComposerTests {
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> ", rule], cursor: 1, x: 2, visible: false), composer: composer) == .unavailable)
     }
 
+    @Test("Antigravity image receipts use native media counts and preserve existing drafts")
+    func antigravityMedia() {
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let rule = String(repeating: "─", count: 80)
+        let staged = capture(["  ▸ 📎 2 media attached", rule, "> ", rule], cursor: 2)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(staged, composer: composer) == [1, 2])
+        #expect(AgentWorkflowComposerInspection.readiness(staged, composer: composer) == .awaitingHuman)
+        let draft = capture(["  ▸ 📎 2 media attached", rule, "> unsent", rule], cursor: 2)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(draft, composer: composer) == nil)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(capture([rule, "> ", rule], cursor: 1), composer: composer) == nil)
+    }
+
     @Test("Native Antigravity idle and draft captures", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_AGY_UI_EVIDENCE"] != nil))
     func nativeAntigravityInput() throws {
         let root = try URL(fileURLWithPath: #require(ProcessInfo.processInfo.environment["CTRLX_AGY_UI_EVIDENCE"]))
