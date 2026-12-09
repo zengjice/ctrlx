@@ -250,7 +250,20 @@ ctrlx browser record-stop --tab <id> --recording <returned-recording-id>
   engine directory, caps bytes and emits scoped completion events. CLI exports
   via exclusive creation. Managed dialogs use CEF callbacks, not AppKit modal
   loops; acceptance/dismissal, disconnect/owner-exit cancellation and reset are
-  scoped to that browser. Engine disconnect/revocation also disables Fetch so
+  scoped to that browser. Page-leave/reload confirmations use the same channel
+  with type `beforeunload`. Dialog events are published once, rather than also
+  forwarding CEF's duplicate native events. Without a managed connection, the
+  original engine automatically continues only live Agent-owned pages whose
+  conversation still matches the owner. Viewer control is checked before choosing
+  any engine dialog channel, including already connected engines.
+  A pending managed dialog keeps its page busy, refusing Viewer takeover until
+  the engine answers or disconnect cancellation finishes; other pages remain independent.
+  Human-only, stale-conversation and Viewer-controlled pages retain their
+  unsaved-work confirmation. Ordinary confirm/prompt behavior is unchanged.
+  `tests/before_unload.py` verifies tab switching, navigation/reload/close,
+  acceptance, dismissal, event uniqueness, pending-dialog takeover refusal and disconnect in an isolated signed
+  native app; test-only callback probes check Viewer takeover and stale-conversation
+  routing without opening an AppKit modal. Engine disconnect/revocation also disables Fetch so
   orphaned interceptions cannot leave the native page blocked forever. It removes
   registered future init scripts, stops capture and detaches iframe sessions.
 - One managed upstream session per owned tab preserves refs without sharing a
