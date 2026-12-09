@@ -1865,7 +1865,10 @@ not change existing settings keys or Agent identifiers.
 on this Host Mac. Connection errors, timeouts, temporary server failures, rate
 limiting and the Antigravity network-issue message are enabled by default.
 Antigravity's `FAILED_PRECONDITION (code 400): User location is not supported for
-the API use.` rule is disabled by default and applies only to Antigravity.
+the API use.` rule is disabled by default. Every rule also has an Agent-type
+scope: **All types (default)** includes current and future plugins, or users can
+select individual types. The two Antigravity message rules use this same scope,
+not a hard-coded Agent restriction. Empty type selections match no Agents.
 Selections persist as per-rule overrides; missing preferences retain the defaults.
 The scheduler reads the current selection again before resuming a failed step,
 including after asynchronous preflight. Disabling rules does not disable manual

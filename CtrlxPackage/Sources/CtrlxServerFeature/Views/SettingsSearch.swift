@@ -68,7 +68,7 @@ struct SettingsSearchItem: Identifiable {
     }
 
     static let all: [Self] = [
-        .init(title: "Workflow Automatic Retry", tab: .workflow, section: .workflowRetry, keywords: "rules network timeout rate limit Antigravity agy location 工作流 自动重试 规则 网络 超时 地区"),
+        .init(title: "Workflow Automatic Retry", tab: .workflow, section: .workflowRetry, keywords: "rules Agent types network timeout rate limit Antigravity agy location 工作流 自动重试 规则 类型 范围 全部 网络 超时 地区"),
         .init(title: "Cache Management", tab: .cache, section: .cache, keywords: "storage size capacity path folder cleanup downloads network 缓存 清理 容量 路径 下载 空间"),
         .init(title: "Keyboard Shortcuts", tab: .keyboardShortcuts, section: .shortcuts, keywords: "hotkey keys reset record 快捷键 键盘 录制"),
         .init(title: "Orbie Global Shortcut", tab: .keyboardShortcuts, section: .orbie, keywords: "hotkey global panel keyboard 全局 快捷键 助理"),

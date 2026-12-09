@@ -15,6 +15,7 @@ struct SettingsSearchTests {
         ("自动批准", .agents, .agentBehavior),
         ("自动重试", .workflow, .workflowRetry),
         ("workflow retry", .workflow, .workflowRetry),
+        ("workflow agent types", .workflow, .workflowRetry),
         ("agy location", .workflow, .workflowRetry),
         ("telemetry", .agents, .agentAdvanced),
         ("  LOG   level  ", .agents, .agentAdvanced),

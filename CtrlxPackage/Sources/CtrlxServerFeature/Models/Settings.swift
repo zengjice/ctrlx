@@ -279,6 +279,36 @@ final public class AppSettings {
         Set(AgentWorkflowRetryRule.allCases.filter(isWorkflowRetryEnabled))
     }
 
+    var workflowRetryAgentTypes: [String: [String]] = [:] {
+        didSet {
+            if let data = try? JSONEncoder().encode(workflowRetryAgentTypes) {
+                preferences.setData(data, Keys.workflowRetryAgentTypes)
+            }
+        }
+    }
+
+    var workflowRetryConfiguration: AgentWorkflowRetryConfiguration {
+        .init(enabledRules: enabledWorkflowRetryRules, agentTypesByRule: workflowRetryAgentTypes.mapValues { Set($0) })
+    }
+
+    func workflowRetryAgentTypes(for rule: AgentWorkflowRetryRule) -> Set<String>? {
+        workflowRetryAgentTypes[rule.rawValue].map { Set($0) }
+    }
+
+    func setWorkflowRetryAgentTypes(_ types: Set<String>?, for rule: AgentWorkflowRetryRule) {
+        workflowRetryAgentTypes[rule.rawValue] = types?.sorted()
+    }
+
+    func setWorkflowRetryAgentSelected(_ selected: Bool, pluginID: String, for rule: AgentWorkflowRetryRule, allPluginIDs: Set<String>) {
+        var types = workflowRetryAgentTypes(for: rule) ?? allPluginIDs
+        if selected {
+            types.insert(pluginID)
+        } else {
+            types.remove(pluginID)
+        }
+        setWorkflowRetryAgentTypes(types, for: rule)
+    }
+
     func isWorkflowRetryEnabled(_ rule: AgentWorkflowRetryRule) -> Bool {
         workflowRetryRuleOverrides[rule.rawValue] ?? rule.isEnabledByDefault
     }
@@ -556,6 +586,9 @@ final public class AppSettings {
     // MARK: - Initialization
 
     public init() {
+        if let data = preferences.data(Keys.workflowRetryAgentTypes), let saved = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            self.workflowRetryAgentTypes = saved
+        }
         if let data = preferences.data(Keys.workflowRetryRuleOverrides), let saved = try? JSONDecoder().decode([String: Bool].self, from: data) {
             self.workflowRetryRuleOverrides = saved
         }
@@ -689,6 +722,7 @@ final public class AppSettings {
     // MARK: - Keys
 
     public enum Keys: String {
+        case workflowRetryAgentTypes
         case workflowRetryRuleOverrides
         case yoloModeDefaultPluginIDs
         case orbieShortcut

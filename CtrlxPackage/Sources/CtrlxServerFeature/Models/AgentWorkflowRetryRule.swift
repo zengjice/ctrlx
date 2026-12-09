@@ -40,3 +40,17 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
         }
     }
 }
+
+struct AgentWorkflowRetryConfiguration: Equatable, Sendable {
+    var enabledRules: Set<AgentWorkflowRetryRule> = AgentWorkflowRetryRule.defaultEnabled
+    /// Missing entries mean every current and future Agent type; an empty set means none.
+    var agentTypesByRule: [String: Set<String>] = [:]
+
+    func enabledRules(for pluginID: String?) -> Set<AgentWorkflowRetryRule> {
+        Set(enabledRules.filter { rule in
+            guard let types = agentTypesByRule[rule.rawValue] else { return true }
+            guard let pluginID else { return false }
+            return types.contains(pluginID)
+        })
+    }
+}

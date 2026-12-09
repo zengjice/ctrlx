@@ -15,7 +15,7 @@ enum AgentWorkflowRetryPolicy {
         }
     }
 
-    static func candidate(in run: AgentWorkflowRun, enabledRules: Set<AgentWorkflowRetryRule> = AgentWorkflowRetryRule.defaultEnabled) -> Candidate? {
+    static func candidate(in run: AgentWorkflowRun, configuration: AgentWorkflowRetryConfiguration = .init()) -> Candidate? {
         guard run.status == .paused, run.automaticRetrySuppressed != true, let issue = run.issue else { return nil }
         var latest: [UUID: AgentWorkflowInvocation] = [:]
         for call in run.invocations where call.round == run.round && run.activeNodeIDs.contains(call.nodeID) {
@@ -27,7 +27,7 @@ enum AgentWorkflowRetryPolicy {
             !failures.isEmpty, failures.contains(where: { $0.issue == issue }),
             failures.allSatisfy({ failure in
                 guard failure.nativeTurnID != nil, let reason = failure.issue else { return false }
-                return isTransient(reason, pluginID: run.instance(for: failure)?.pluginID, enabledRules: enabledRules)
+                return isTransient(reason, pluginID: run.instance(for: failure)?.pluginID, configuration: configuration)
             }) else { return nil }
         let attempt = failures.map { failure in
             run.invocations.filter { $0.round == run.round && $0.nodeID == failure.nodeID && $0.status == .failed }.count
@@ -36,7 +36,8 @@ enum AgentWorkflowRetryPolicy {
         return Candidate(invocationIDs: Set(failures.map(\.id)), controlRevision: run.controlRevision, attempt: attempt)
     }
 
-    static func isTransient(_ reason: String, pluginID: String? = nil, enabledRules: Set<AgentWorkflowRetryRule> = AgentWorkflowRetryRule.defaultEnabled) -> Bool {
+    static func isTransient(_ reason: String, pluginID: String? = nil, configuration: AgentWorkflowRetryConfiguration = .init()) -> Bool {
+        let enabledRules = configuration.enabledRules(for: pluginID)
         let text = reason.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let permanent = [
             "unauthorized", "forbidden", "authentication", "invalid api key", "incorrect api key", "token expired",
@@ -46,7 +47,7 @@ enum AgentWorkflowRetryPolicy {
         ]
         guard !permanent.contains(where: text.contains) else { return false }
         let statusCodes = Set(text.matches(of: /\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*(\d{3})\b/).compactMap { Int($0.output.1) })
-        let locationError = pluginID == "antigravity" && text.contains("failed_precondition (code 400): user location is not supported for the api use")
+        let locationError = text.contains("failed_precondition (code 400): user location is not supported for the api use")
         let location = enabledRules.contains(.antigravityLocation) && locationError
         guard !statusCodes.contains(where: { (400...499).contains($0) && $0 != 408 && $0 != 429 && !($0 == 400 && location) }) else { return false }
         if locationError {

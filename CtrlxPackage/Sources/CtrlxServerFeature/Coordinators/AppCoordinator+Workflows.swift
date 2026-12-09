@@ -144,8 +144,8 @@ extension AppCoordinator {
                 let snapshot = try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)
                 guard snapshot.runtimeID == instance.processRuntimeID else { throw AgentWorkflowError("The Agent restarted. Refresh the Agent list.") }
                 return snapshot
-            }, retryRules: { [settings = self.settings] in
-                await MainActor.run { settings.enabledWorkflowRetryRules }
+            }, retryConfiguration: { [settings = self.settings] in
+                await MainActor.run { settings.workflowRetryConfiguration }
             }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") })
             await agentWorkflowService?.startMonitoring()
             agentWorkflowEvents = AgentWorkflowEventRouter(store: store, runner: runner, catalog: agentRuntimeCatalog, inspect: { [weak self] instance in

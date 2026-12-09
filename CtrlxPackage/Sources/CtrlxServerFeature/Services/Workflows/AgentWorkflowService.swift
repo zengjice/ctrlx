@@ -13,7 +13,7 @@ actor AgentWorkflowService {
     private let resumeMonitoring: @Sendable (AgentWorkflowRun) async throws -> Void
     private let recoverResults: @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun
     private let now: @Sendable () -> Date
-    private let retryRules: @Sendable () async -> Set<AgentWorkflowRetryRule>
+    private let retryConfiguration: @Sendable () async -> AgentWorkflowRetryConfiguration
     private let flushNotifications: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
@@ -35,7 +35,7 @@ actor AgentWorkflowService {
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
         models: @escaping @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot = { _, _ in throw AgentWorkflowError("This Agent does not support model selection.") },
         now: @escaping @Sendable () -> Date = { Date() },
-        retryRules: @escaping @Sendable () async -> Set<AgentWorkflowRetryRule> = { AgentWorkflowRetryRule.defaultEnabled },
+        retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
         flushNotifications: @escaping @Sendable () async throws -> Void = { },
         onFailure: @escaping @Sendable (String) -> Void = { _ in }
     ) {
@@ -49,7 +49,7 @@ actor AgentWorkflowService {
         self.recoverResults = recoverResults
         self.models = models
         self.now = now
-        self.retryRules = retryRules
+        self.retryConfiguration = retryConfiguration
         self.onFailure = onFailure
         self.flushNotifications = flushNotifications
     }
@@ -134,11 +134,11 @@ actor AgentWorkflowService {
 
     private func retryFailedRuns(at timestamp: Date) async throws {
         let archive = try await store.snapshot()
-        let enabledRules = await retryRules()
+        let configuration = await retryConfiguration()
         let candidates = archive.runs.compactMap { run -> (AgentWorkflowRun, AgentWorkflowRetryPolicy.Candidate)? in
             guard
                 run.authorizationExpiresAt > timestamp, archive.pendingFailure(in: run) == nil,
-                let candidate = AgentWorkflowRetryPolicy.candidate(in: run, enabledRules: enabledRules) else { return nil }
+                let candidate = AgentWorkflowRetryPolicy.candidate(in: run, configuration: configuration) else { return nil }
             return (run, candidate)
         }
         let eligible = Set(candidates.map { $0.0.id })
@@ -158,10 +158,10 @@ actor AgentWorkflowService {
                 _ = try await resume(runID: run.id, expectedRevision: run.revision, automaticRetry: candidate)
             } catch {
                 try Task.checkCancellation()
-                let enabledRules = await retryRules()
+                let configuration = await retryConfiguration()
                 // A newer operator action or different failure owns the pause now.
                 try await store.update(runID: run.id) {
-                    guard AgentWorkflowRetryPolicy.candidate(in: $0.run, enabledRules: enabledRules) == candidate else { return }
+                    guard AgentWorkflowRetryPolicy.candidate(in: $0.run, configuration: configuration) == candidate else { return }
                     $0.pause(reason: "Automatic retry stopped. Continue manually after checking the Agent: \(error.localizedDescription)")
                 }
             }
@@ -269,10 +269,10 @@ actor AgentWorkflowService {
     }
 
     func resume(runID: UUID, expectedRevision: Int, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil, automaticRetry: AgentWorkflowRetryPolicy.Candidate? = nil) async throws -> AgentWorkflowRun {
-        let enabledRules = await retryRules()
+        let configuration = await retryConfiguration()
         guard
             var original = try await store.snapshot().runs.first(where: { $0.id == runID }),
-            automaticRetry.map({ AgentWorkflowRetryPolicy.candidate(in: original, enabledRules: enabledRules) == $0 }) ?? (original.revision == expectedRevision) else {
+            automaticRetry.map({ AgentWorkflowRetryPolicy.candidate(in: original, configuration: configuration) == $0 }) ?? (original.revision == expectedRevision) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
         if let authorizationExpiresAt {
@@ -322,9 +322,9 @@ actor AgentWorkflowService {
             }
         }
         if let automaticRetry {
-            let enabledRules = await retryRules()
+            let configuration = await retryConfiguration()
             guard
-                AgentWorkflowRetryPolicy.candidate(in: verified, enabledRules: enabledRules) == automaticRetry,
+                AgentWorkflowRetryPolicy.candidate(in: verified, configuration: configuration) == automaticRetry,
                 preflight.pendingFailure(in: verified) == nil,
                 retryAgentsReady(in: verified, candidate: automaticRetry, instances: instances) else { return verified }
         }
