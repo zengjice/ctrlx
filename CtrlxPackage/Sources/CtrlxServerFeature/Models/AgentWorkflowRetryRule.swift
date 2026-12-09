@@ -24,8 +24,8 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
         case .timeout: "Request timeouts"
         case .temporaryService: "Temporary server failures"
         case .rateLimit: "Rate limiting"
-        case .antigravityNetwork: "Antigravity: network issue"
-        case .antigravityLocation: "Antigravity: unsupported location"
+        case .antigravityNetwork: "Network issue"
+        case .antigravityLocation: "Unsupported location"
         }
     }
 
