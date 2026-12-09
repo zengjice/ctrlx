@@ -17,6 +17,7 @@ public struct SidecarPluginSettings: Codable, Sendable, Equatable {
     public var additionalConfigFolders: [String]
     public var nativeMode: String
     public var nativeAgent: String
+    public var nativeAuthentication: String
     public var closePaneOnSessionEnd: Bool
 
     public init(
@@ -26,10 +27,12 @@ public struct SidecarPluginSettings: Codable, Sendable, Equatable {
         additionalConfigFolders: [String] = [],
         nativeMode: String = "",
         nativeAgent: String = "",
+        nativeAuthentication: String = "",
         closePaneOnSessionEnd: Bool = false
     ) {
         self.nativeMode = nativeMode
         self.nativeAgent = nativeAgent
+        self.nativeAuthentication = nativeAuthentication
         self.commandPath = commandPath
         self.autoRun = autoRun
         self.logLevel = logLevel
@@ -40,6 +43,7 @@ public struct SidecarPluginSettings: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case nativeMode = "native_mode"
         case nativeAgent = "native_agent"
+        case nativeAuthentication = "native_authentication"
         case commandPath = "command_path"
         case autoRun = "auto_run"
         case logLevel = "log_level"
@@ -51,6 +55,7 @@ public struct SidecarPluginSettings: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.nativeMode = try c.decodeIfPresent(String.self, forKey: .nativeMode) ?? ""
         self.nativeAgent = try c.decodeIfPresent(String.self, forKey: .nativeAgent) ?? ""
+        self.nativeAuthentication = try c.decodeIfPresent(String.self, forKey: .nativeAuthentication) ?? ""
         self.commandPath = try c.decodeIfPresent(String.self, forKey: .commandPath) ?? ""
         self.autoRun = try c.decodeIfPresent(Bool.self, forKey: .autoRun) ?? true
         self.logLevel = try c.decodeIfPresent(LogLevel.self, forKey: .logLevel) ?? .info

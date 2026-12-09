@@ -33,15 +33,13 @@ extension AntigravityPluginCore: AgentSessionResuming {
             }
             guard let value = options.popFirst() else { break }
             if key == "--settings" {
-                // Only a display-only override is safe to persist. Arbitrary
-                // inline settings or a settings file may contain credentials.
+                // Persist only display/authentication selectors. Keys remain in
+                // Host Keychain; arbitrary settings can contain credentials.
                 guard
-                    let settings = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: String],
-                    settings.count == 1, let mode = settings["altScreenMode"],
-                    ["always", "default", "never"].contains(mode) else {
+                    let settings = Self.safeInlineSettings(value) else {
                     throw AgentResumeConfigurationError("Custom Antigravity startup settings must be resumed in the terminal.")
                 }
-                hasDisplayOverride = true
+                hasDisplayOverride = hasDisplayOverride || settings["altScreenMode"] != nil
             }
         }
         return (hasDisplayOverride ? [] : terminalLaunchArguments) + captured
@@ -51,7 +49,8 @@ extension AntigravityPluginCore: AgentSessionResuming {
         let root = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
         guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { throw AgentResumeConfigurationError("Custom Antigravity app-data directories must be resumed in the terminal.") }
         let arguments = try Self.capture(invocation?.arguments ?? [])
-        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : nil)
+        let unmanagedKey = invocation?.providerID != "gemini" && arguments.contains(where: { Self.safeInlineSettings($0)?["modelProvider"] == "gemini" })
+        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : unmanagedKey ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment." : nil, providerID: invocation?.providerID)
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
@@ -73,6 +72,7 @@ extension AntigravityPluginCore: AgentSessionResuming {
             throw AgentResumeConfigurationError("Resume requires a verified agy 1.5.x executable.")
         }
         let arguments = try Self.capture(descriptor.arguments)
-        return try .init(command: .init(command: executable, args: arguments + ["--conversation", descriptor.sessionID], env: environment))
+        let launch = try await authenticated(.init(command: executable, args: arguments + ["--conversation", descriptor.sessionID], env: environment), providerID: descriptor.providerID ?? "cli")
+        return .init(command: launch)
     }
 }

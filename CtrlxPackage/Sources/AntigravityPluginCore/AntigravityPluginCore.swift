@@ -12,6 +12,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     public nonisolated let sidecar: any PluginCore
     var knownDefaultConversations: Set<String> = []
     var nativeStateTask: Task<Void, Never>?
+    var nativeStateNeedsPaneRefresh = false
     var host: (any PluginHost)?
     var nativeFormResponses: [String: String] = [:]
     var nativeFormSequences: [String: UInt64] = [:]
@@ -20,6 +21,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     private let pluginVersion: String?
     var command = "agy"
     var additionalConfigFolders: [String] = []
+    var nativeAuthentication = ""
     private struct PendingStop {
         let sequence: UInt64
         let task: Task<Void, Never>
@@ -37,7 +39,9 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             let path = payload["artifactDirectoryPath"] as? String, path.hasPrefix("/") {
             let expected = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/brain/" + id).resolvingSymlinksInPath()
             if URL(fileURLWithPath: path).resolvingSymlinksInPath() == expected {
-                knownDefaultConversations.insert(id)
+                if knownDefaultConversations.insert(id).inserted {
+                    nativeStateNeedsPaneRefresh = true
+                }
             } else {
                 knownDefaultConversations.remove(id)
             }
@@ -114,7 +118,11 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func commandForLaunch(projectPath: String) async -> LaunchCommand? {
-        await sidecar.commandForLaunch(projectPath: projectPath)
+        do { return try await commandForLaunch(projectPath: projectPath, providerID: nil) }
+        catch {
+            await host?.log(.init(level: .error, message: error.localizedDescription))
+            return nil
+        }
     }
 
     public func install(configRoot: String?) async throws -> InstallResult {
@@ -187,6 +195,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     private func readSettings(_ data: Data) {
         let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         additionalConfigFolders = (settings?["additional_config_folders"] as? [String] ?? []).filter { $0.hasPrefix("/") }
+        nativeAuthentication = settings?["native_authentication"] as? String ?? ""
         let value = (settings?["command_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value, !value.isEmpty {
             command = value

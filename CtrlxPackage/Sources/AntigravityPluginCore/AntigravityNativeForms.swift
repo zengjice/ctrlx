@@ -10,6 +10,8 @@ struct AntigravityNativeForm: Sendable {
     let nativeTool: String
     let permission: Bool
     let questions: AskUserQuestionRequest
+    var permissionSignature: String?
+    var permissionSuggestions: [PermissionSuggestionOption] = []
 }
 
 extension AntigravityPluginCore {
@@ -84,10 +86,15 @@ extension AntigravityPluginCore {
             let base = await sidecar.handleIngress(frame),
             !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID else { return }
         formTasks.removeValue(forKey: pane)
+        let suggestions = form.permission ? Self.permissionSuggestions(lines, tool: form.nativeTool) : []
+        if form.permission {
+            nativeForms[pane]?.permissionSignature = Self.permissionSignature(lines, tool: form.nativeTool)
+            nativeForms[pane]?.permissionSuggestions = suggestions
+        }
         await emit(.init(
             pluginID: Self.pluginID,
             sessionID: form.conversationID,
-            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: false), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
+            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: false, suggestions: suggestions), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
             notification: base.notification ?? (form.permission ? .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval) : nil),
             tmuxPane: pane,
             projectPath: base.projectPath,
@@ -142,12 +149,55 @@ extension AntigravityPluginCore {
             && lines.contains { $0.contains("4. No, cancel") }
     }
 
+    static func permissionSignature(_ lines: [String], tool: String) -> String? {
+        guard let denyIndex = permissionDenyIndex(lines, tool: tool) else { return nil }
+        let title = tool == "run_command" ? "Run this command?" : "Allow creation of this file?"
+        guard let end = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == title }) else { return nil }
+        let start = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") || (!$0.isEmpty && $0.allSatisfy { $0 == "─" }) }) ?? 0
+        let footer = lines[(end + 1)...].firstIndex(where: { $0.contains("↑/↓ Navigate") }) ?? lines.endIndex
+        return (start..<footer).map { index in
+            let line = lines[index]
+            guard index > end else { return line }
+            let text = line.trimmingCharacters(in: .whitespaces)
+            let option = text.hasPrefix("> ") ? String(text.dropFirst(2)) : text
+            // Only numbered menu rows have selection decoration; payload whitespace is meaningful.
+            return (1...(denyIndex + 1)).contains(where: { option.hasPrefix("\($0). ") }) ? option : line
+        }.joined(separator: "\n")
+    }
+
+    static func permissionSuggestions(_ lines: [String], tool: String) -> [PermissionSuggestionOption] {
+        guard tool == "run_command", isCommandPermission(lines) else { return [] }
+        let values = lines.map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "> ", with: "") }
+        var suggestions: [PermissionSuggestionOption] = []
+        if let line = values.first(where: { $0.hasPrefix("2. Yes, and always allow in this conversation for commands that start with '") }), line.last == "'" {
+            suggestions.append(.init(id: "native-choice-2", label: "Allow for this conversation", detail: String(line.dropFirst(3).prefix(2_000))))
+        }
+        if let line = values.first(where: { $0.hasPrefix("3. Yes, and always allow for commands that start with '") && $0.hasSuffix("' (Persist to settings.json)") }) {
+            suggestions.append(.init(id: "native-choice-3", label: "Always allow (save rule)", detail: String(line.dropFirst(3).prefix(2_000))))
+        }
+        return suggestions
+    }
+
     static func questionPosition(_ lines: [String], questions: AskUserQuestionRequest) -> Int? {
         guard
             lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "Question" }),
             lines.contains(where: { $0.contains("esc Skip") }) else { return nil }
         return questions.questions.indices.first { index in
-            lines.contains { $0.trimmingCharacters(in: .whitespaces) == "Question \(index + 1)/\(questions.questions.count): \(questions.questions[index].question)" }
+            let prefix = "Question \(index + 1)/\(questions.questions.count): "
+            guard let start = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix(prefix) }) else { return false }
+            var expected = (prefix + questions.questions[index].question).split(whereSeparator: \.isWhitespace).joined(separator: " ")[...]
+            for line in lines[start...] {
+                let segment = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                guard !segment.isEmpty, expected.hasPrefix(segment) else { return false }
+                expected.removeFirst(segment.count)
+                while expected.first?.isWhitespace == true {
+                    expected.removeFirst()
+                }
+                if expected.isEmpty {
+                    return true
+                }
+            }
+            return false
         }
     }
 
@@ -156,11 +206,21 @@ extension AntigravityPluginCore {
         guard nativeFormResponses[sessionID] != requestID else { return true }
         if form.permission {
             guard
-                case let .permission(decision, _) = response, let host,
+                case let .permission(decision, suggestionID) = response, let host,
                 let lines = await host.terminalSnapshot(paneID: sessionID), let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
+                let signature = form.permissionSignature, signature == Self.permissionSignature(lines, tool: form.nativeTool),
                 let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1, nativeForms[sessionID]?.requestID == requestID, nativeFormResponses[sessionID] != requestID else { return true }
             let target: Int
-            switch decision { case .allow: target = 0
+            switch decision { case .allow:
+                if let suggestionID {
+                    guard
+                        form.permissionSuggestions.contains(where: { $0.id == suggestionID }),
+                        Self.permissionSuggestions(lines, tool: form.nativeTool).contains(where: { $0.id == suggestionID }),
+                        let choice = Int(suggestionID.dropFirst("native-choice-".count)), (2...3).contains(choice) else { return true }
+                    target = choice - 1
+                } else {
+                    target = 0
+                }
             case .deny: target = denyIndex
             case .denyWithFeedback: return true }
             nativeFormResponses[sessionID] = requestID

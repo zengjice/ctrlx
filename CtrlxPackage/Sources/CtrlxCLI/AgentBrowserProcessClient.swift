@@ -25,6 +25,7 @@ struct AgentBrowserProcess: Equatable, Sendable {
         case "traex",
              "traecli": return "Traex"
         case "claude": return "Claude Code"
+        case "agy": return "Antigravity"
         default:
             // Claude's native installer resolves its launcher to claude/versions/<version>.
             let directory = path.deletingLastPathComponent()
@@ -62,7 +63,7 @@ struct AgentBrowserProcessClient: Sendable {
             pid = process.parentPID
         }
         throw AgentBrowserTransport.Failure(
-            "Cannot identify a calling agent process. Run this browser action from a local native Codex, Traex or Claude Code tool; no tab was selected or changed."
+            "Cannot identify a calling agent process. Run this browser action from a local native Codex, Traex, Claude Code or Antigravity tool; no tab was selected or changed."
         )
     }
 

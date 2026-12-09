@@ -3,7 +3,7 @@
   "id": "antigravity",
   "display_name": "Antigravity CLI",
   "short_name": "agy",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "process_names": [
     "agy"
   ],

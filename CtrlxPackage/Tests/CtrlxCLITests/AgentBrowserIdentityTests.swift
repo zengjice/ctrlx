@@ -17,15 +17,15 @@ struct AgentBrowserIdentityTests {
         })
     }
 
-    @Test(arguments: ["codex", "traex", "traecli", "claude", "home/.local/share/claude/versions/2.1.276", "Caskroom/claude-code/2.1.276/claude"])
+    @Test(arguments: ["codex", "traex", "traecli", "claude", "agy", "home/.local/share/claude/versions/2.1.276", "Caskroom/claude-code/2.1.276/claude"])
     func nativeAgentThroughToolShellAndHelper(_ name: String) throws {
         let agent = process(10, name: name)
         let processes = client([agent, process(11, parent: 10, name: "codex-code-mode-host"), process(12, parent: 11, name: "zsh")])
         #expect(try processes.callingAgent(from: 12, uid: 501) == agent)
-        #expect(agent.agentName == (name == "codex" ? "Codex" : ["traex", "traecli"].contains(name) ? "Traex" : "Claude Code"))
+        #expect(agent.agentName == (name == "codex" ? "Codex" : ["traex", "traecli"].contains(name) ? "Traex" : name == "agy" ? "Antigravity" : "Claude Code"))
     }
 
-    @Test(arguments: ["codex", "traex", "claude"], ["codex", "traex", "claude"])
+    @Test(arguments: ["codex", "traex", "claude", "agy"], ["codex", "traex", "claude", "agy"])
     func nestedAgentsUseNearestNativeProcess(_ outerName: String, _ innerName: String) throws {
         let inner = process(20, parent: 11, name: innerName)
         let processes = client([process(10, name: outerName), process(11, parent: 10, name: "zsh"), inner, process(21, parent: 20, name: "sh")])
@@ -48,6 +48,9 @@ struct AgentBrowserIdentityTests {
         "codex-fake",
         "claude-helper",
         "not-claude",
+        "cli",
+        "agy-helper",
+        "not-agy",
         "claude-code",
         "other/versions/2.1.276",
         "claude/versions/helper",
@@ -69,7 +72,7 @@ struct AgentBrowserIdentityTests {
         #expect(throws: AgentBrowserTransport.Failure.self) { try client(longChain).callingAgent(from: 10, uid: 501) }
     }
 
-    @Test(arguments: ["codex", "traex", "traecli", "claude"])
+    @Test(arguments: ["codex", "traex", "traecli", "claude", "agy"])
     func exitedAndReusedPIDCannotValidateOldOwner(_ name: String) {
         let old = process(10, name: name)
         for processes in [client([]), client([process(10, name: name, start: 101)]), client([process(10, name: "zsh")])] {
@@ -88,7 +91,7 @@ struct AgentBrowserIdentityTests {
         try AgentBrowserProcessClient.liveValue.validate(value)
     }
 
-    @Test(arguments: ["codex", "traex", "traecli", "claude", "codex-code-mode-host", "pretender"])
+    @Test(arguments: ["codex", "traex", "traecli", "claude", "agy", "codex-code-mode-host", "pretender"])
     func removedExecutablePreservesOnlyKernelVerifiedIdentity(_ name: String) async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -50,7 +50,7 @@ struct AgentCommandMenuTests {
         #expect(claude?.canSend == true)
     }
 
-    @Test("Each agent accepts only its own catalog", arguments: ["codex", "claude-code"])
+    @Test("Each agent accepts only its own catalog", arguments: ["codex", "claude-code", "antigravity"])
     func agentAllowlist(pluginID: String) throws {
         let current = try #require(context(pluginID: pluginID))
         for command in AgentQuickCommand.allCases {
@@ -61,14 +61,45 @@ struct AgentCommandMenuTests {
 
     @Test("Agent-specific names and bare-command semantics do not leak between catalogs")
     func distinctCommandSemantics() {
-        for command in [AgentQuickCommand.agent, .plugins, .vim, .apps, .memories, .app, .side, .raw, .title, .pets,
-                        .new, .archive, .delete, .approve] {
+        for command in [
+            AgentQuickCommand.agent,
+            .plugins,
+            .vim,
+            .apps,
+            .memories,
+            .app,
+            .side,
+            .raw,
+            .title,
+            .pets,
+            .new,
+            .archive,
+            .delete,
+            .approve,
+        ] {
             #expect(AgentCommandRequest(command, in: context()) != nil)
             #expect(AgentCommandRequest(command, in: context(pluginID: "claude-code")) == nil)
         }
-        for command in [AgentQuickCommand.plugin, .context, .memory, .tasks, .help,
-                        .effort, .autocompact, .branch, .outputStyle, .reloadSkills, .reloadPlugins,
-                        .advisor, .chrome, .export, .desktop, .login, .background, .rewind] {
+        for command in [
+            AgentQuickCommand.plugin,
+            .context,
+            .memory,
+            .tasks,
+            .help,
+            .effort,
+            .autocompact,
+            .branch,
+            .outputStyle,
+            .reloadSkills,
+            .reloadPlugins,
+            .advisor,
+            .chrome,
+            .export,
+            .desktop,
+            .login,
+            .background,
+            .rewind,
+        ] {
             #expect(AgentCommandRequest(command, in: context(pluginID: "claude-code")) != nil)
             #expect(AgentCommandRequest(command, in: context()) == nil)
         }
@@ -115,7 +146,7 @@ struct AgentCommandMenuTests {
             "/agents", "/agent", "/plugins", "/cost", "/stats", "/code-review",
             "/vim", "/pr-comments", "/ultraplan", "/new", "/reset", "/settings", "/app", "/rc", "/tp", "/bg",
         ]))
-        #expect(AgentQuickCommand(rawValue: "agents") == nil)
+        #expect(!AgentQuickCommand.commands(for: "claude-code").contains(.agents))
     }
 
     @Test("Panel buttons use the unique send allowlist in stable order", arguments: ["codex", "claude-code"])
@@ -200,7 +231,7 @@ struct AgentCommandMenuTests {
 
     @Test("Every command belongs to at least one agent catalog")
     func catalogCoverage() {
-        let commands = ["codex", "claude-code"].flatMap { AgentQuickCommand.commands(for: $0) }
+        let commands = ["codex", "claude-code", "antigravity"].flatMap { AgentQuickCommand.commands(for: $0) }
         #expect(Set(AgentQuickCommand.allCases) == Set(commands))
     }
 
@@ -208,6 +239,30 @@ struct AgentCommandMenuTests {
     func unknownAgent(pluginID: String) {
         #expect(AgentQuickCommand.commands(for: pluginID).isEmpty)
         #expect(context(pluginID: pluginID) == nil)
+    }
+
+    @Test("AGY exposes its native command panel without inheriting Codex-only commands")
+    func antigravityCommands() throws {
+        let current = try #require(context(pluginID: "antigravity"))
+        #expect(current.canSend)
+        #expect(current.commands.contains(.agents))
+        #expect(current.commands.contains(.credits))
+        #expect(current.commands.contains(.hooks))
+        #expect(!current.commands.contains(.fast))
+        #expect(!current.commands.contains(.status))
+        #expect(!current.commands.contains(.review))
+        #expect(Set(current.commands).count == current.commands.count)
+        for command in current.commands {
+            let request = try #require(AgentCommandRequest(command, in: current))
+            if [.goal, .plan, .rename].contains(command) {
+                #expect(request.submission == .insertArguments)
+                #expect(request.keys == [.text(command.text + " ")])
+            } else {
+                #expect(request.keys == [.text(command.text), .delay(200), .enter])
+            }
+            #expect(!request.isValid(in: context(pluginID: "codex")))
+            #expect(!request.isValid(in: context(pluginID: "antigravity", revision: 1)))
+        }
     }
 
     @Test("Missing or mismatched pane sessions cannot supply commands")
@@ -227,8 +282,11 @@ struct AgentCommandMenuTests {
     @Test("Offline, background/unready and external editors allow browsing but block submission")
     func unavailable() throws {
         let captured = try #require(context())
-        for unavailable in [context(connected: false), context(ready: false),
-                            context(externalEditor: true)] {
+        for unavailable in [
+            context(connected: false),
+            context(ready: false),
+            context(externalEditor: true),
+        ] {
             // A non-nil context is sufficient to open the command panel.
             let browsable = try #require(unavailable)
             #expect(browsable.commands == captured.commands)
@@ -258,8 +316,14 @@ struct AgentCommandMenuTests {
     @Test("A panel opened while unavailable follows live recovery without losing its target")
     func availabilityRecovery() throws {
         let captured = try #require(context(connected: false))
-        for current in [context(ready: false), context(), context(state: .working),
-                        context(connected: false), context(externalEditor: true), context()] {
+        for current in [
+            context(ready: false),
+            context(),
+            context(state: .working),
+            context(connected: false),
+            context(externalEditor: true),
+            context(),
+        ] {
             let live = try #require(current)
             #expect(captured.hasSameInput(as: live))
             let request = AgentCommandRequest(.status, in: live)
@@ -358,13 +422,18 @@ struct AgentCommandMenuTests {
         let current = try #require(context(pluginID: pluginID))
         for command in current.commands {
             let request = try #require(AgentCommandRequest(command, in: current))
-            for changed in [context(pluginID: pluginID, connected: false), context(pluginID: pluginID, ready: false),
-                            context(pluginID: pluginID, externalEditor: true),
-                            context(pluginID: pluginID, state: .awaitingReplies(AskUserQuestionRequest(questions: []), requestID: "q")),
-                            context(pluginID: pluginID, state: .awaitingPermission(PermissionRequest(title: "Shell", description: "Run pwd"), requestID: "p")),
-                            context(pluginID: pluginID, state: .awaitingPlanApproval(ApprovePlanRequest(title: "Plan", plan: "Run tests"), requestID: "a")),
-                            context(paneID: "%13", pluginID: pluginID), context(hostID: "host-b", pluginID: pluginID),
-                            context(pluginID: pluginID, revision: 1), context(pluginID: pluginID == "codex" ? "claude-code" : "codex")] {
+            for changed in [
+                context(pluginID: pluginID, connected: false),
+                context(pluginID: pluginID, ready: false),
+                context(pluginID: pluginID, externalEditor: true),
+                context(pluginID: pluginID, state: .awaitingReplies(AskUserQuestionRequest(questions: []), requestID: "q")),
+                context(pluginID: pluginID, state: .awaitingPermission(PermissionRequest(title: "Shell", description: "Run pwd"), requestID: "p")),
+                context(pluginID: pluginID, state: .awaitingPlanApproval(ApprovePlanRequest(title: "Plan", plan: "Run tests"), requestID: "a")),
+                context(paneID: "%13", pluginID: pluginID),
+                context(hostID: "host-b", pluginID: pluginID),
+                context(pluginID: pluginID, revision: 1),
+                context(pluginID: pluginID == "codex" ? "claude-code" : "codex"),
+            ] {
                 #expect(!request.isValid(in: changed))
                 if let changed, !changed.canSend {
                     #expect(AgentCommandRequest(command, in: changed) == nil)

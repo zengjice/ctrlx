@@ -174,23 +174,30 @@ def forward(pane, sequence, timing):
         return
     usage = {}
     boundary = {}
-    selected = current_turn(path, usage, boundary, requested_input=payload.get('lastUserInput'))
-    if selected is None:
+    try:
+        selected = current_turn(path, usage, boundary, requested_input=payload.get('lastUserInput'))
+    except FileNotFoundError:
+        if event != 'SessionStart':
+            raise
+        selected = None
+    if selected is None and event != 'SessionStart':
         timing.record('dropped_turn_not_found', tail_step=boundary.get('step'))
         return
-    record, answer = selected
-    if not matches_invocation(record, payload, boundary):
-        timing.record('dropped_invocation_mismatch', selected_step=record.get('step_index'),
-                      tail_step=boundary.get('step'), initial_steps=payload.get('initialNumSteps'))
-        return
-    text = user_text(record.get('content') or '')
-    index = record.get('step_index')
-    if type(index) is not int or index < 0:
-        timing.record('dropped_invalid_step')
-        return
+    index = None
+    if selected is not None:
+        record, answer = selected
+        if not matches_invocation(record, payload, boundary):
+            timing.record('dropped_invocation_mismatch', selected_step=record.get('step_index'),
+                          tail_step=boundary.get('step'), initial_steps=payload.get('initialNumSteps'))
+            return
+        index = record.get('step_index')
+        if type(index) is not int or index < 0:
+            timing.record('dropped_invalid_step')
+            return
+        payload.update(nativeTurnID='step-' + str(index), input=user_text(record.get('content') or ''), answer=answer,
+                       nativeSubmittedAt=record.get('created_at'), nativeTranscriptTail=boundary)
     sent = time.time_ns() // 1_000_000
-    payload.update(nativeTurnID='step-' + str(index), input=text, answer=answer,
-                   sourceSequence=sequence, nativeSubmittedAt=record.get('created_at'), nativeTranscriptTail=boundary,
+    payload.update(sourceSequence=sequence,
                    hookStartedAtUnixMs=timing.started, hookSentAtUnixMs=sent)
     context = {'TMUX_PANE':pane, 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'}
     call = payload.get('toolCall')

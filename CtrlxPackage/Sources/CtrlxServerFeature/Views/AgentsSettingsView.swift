@@ -1,4 +1,5 @@
 #if os(macOS)
+    import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
     import CodexPluginCore
@@ -270,6 +271,10 @@
         @State private var showDeleteProviderConfirmation = false
         @State private var nativeMode = ""
         @State private var nativeAgent = ""
+        @State private var nativeAuthentication = ""
+        @State private var nativeAPIKey = ""
+        @State private var savingNativeKey = false
+        @State private var nativeKeyMessage: String?
         @State private var autoRun = true
         @State private var logLevel: LogLevel = .info
         @State private var closePaneOnSessionEnd = false
@@ -390,6 +395,23 @@
 
                 if pluginID == "antigravity" {
                     Section("Antigravity launch") {
+                        Picker("Authentication", selection: $nativeAuthentication) {
+                            Text("Current native CLI configuration").tag("")
+                            Text("Gemini API key").tag("gemini")
+                        }
+                        .onChange(of: nativeAuthentication) { persist() }
+                        HStack {
+                            SecureField("Gemini API key (leave empty to keep saved key)", text: $nativeAPIKey)
+                            Button("Save key") { Task { await saveNativeKey(remove: false) } }
+                                .disabled(nativeAPIKey.isEmpty || savingNativeKey)
+                            Button("Remove saved key") { Task { await saveNativeKey(remove: true) } }
+                                .disabled(savingNativeKey)
+                        }
+                        if let nativeKeyMessage {
+                            Text(nativeKeyMessage).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("The key stays in this Host's Keychain. New Agent and cross-Agent handoff can choose the authentication method; Resume and Fork preserve the original choice. Native CLI configuration keeps your existing sign-in and settings.")
+                            .font(.caption).foregroundStyle(.secondary)
                         Picker("Execution mode", selection: $nativeMode) {
                             Text("Current CLI configuration").tag("")
                             Text("Auto").tag("auto")
@@ -798,6 +820,30 @@
             persist()
         }
 
+        private func saveNativeKey(remove: Bool) async {
+            guard !savingNativeKey else { return }
+            savingNativeKey = true
+            defer { savingNativeKey = false }
+            writeError = nil
+            do {
+                if remove {
+                    try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
+                    nativeKeyMessage = "Saved Gemini API key removed."
+                } else {
+                    let key = nativeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty, key.utf8.count <= 8_192, !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                        writeError = "Enter a valid Gemini API key."
+                        return
+                    }
+                    try await secrets.storeSecret(key, AntigravityAuthentication.geminiKeychainAccount)
+                    nativeKeyMessage = "Gemini API key saved in this Host's Keychain."
+                }
+                nativeAPIKey = ""
+            } catch {
+                writeError = "The Gemini API key could not be updated in Keychain."
+            }
+        }
+
         @ViewBuilder
         private func configFolderRow(path: String, removable: Bool) -> some View {
             let remove: (() -> Void)? = removable ? {
@@ -928,6 +974,7 @@
                 let s = SidecarPluginSettings.decode(from: data)
                 nativeMode = s.nativeMode
                 nativeAgent = s.nativeAgent
+                nativeAuthentication = s.nativeAuthentication == "cli" ? "" : s.nativeAuthentication
                 commandPath = s.commandPath
                 autoRun = s.autoRun
                 logLevel = s.logLevel
@@ -1014,6 +1061,7 @@
                     additionalConfigFolders: additionalConfigFolders,
                     nativeMode: nativeMode,
                     nativeAgent: nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
+                    nativeAuthentication: nativeAuthentication,
                     closePaneOnSessionEnd: closePaneOnSessionEnd
                 )
                 return (try? encoder.encode(s)) ?? Data()
@@ -1535,8 +1583,7 @@
             }
         }
 
-        @ViewBuilder
-        private var statusAndAction: some View {
+        @ViewBuilder private var statusAndAction: some View {
             switch status {
             case let .installed(version):
                 HStack(spacing: 6) {

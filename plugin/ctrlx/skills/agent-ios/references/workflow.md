@@ -1,6 +1,6 @@
 # Agent iOS workflow
 
-Use `ctrlx ios` in the calling Codex, Traex or native Claude Code's local CtrlX tmux workbench.
+Use `ctrlx ios` in the calling Codex, Traex, native Claude Code or Antigravity's local CtrlX tmux workbench.
 Currently supports iOS Simulator only.
 Authority follows the socket caller's nearest supported agent process, never an
 environment token or focused tab.
@@ -9,6 +9,8 @@ environment token or focused tab.
   `--no-daemon` (verified with 0.162.1). Remote endpoints are rejected.
 - Traex: start with `ctrlx ios run -- traex` (or `traecli`); the same local
   `--no-daemon` policy is verified with Traex 0.213.1.
+- Antigravity: start native `agy` directly in the CtrlX terminal. Its tool processes
+  retain the native process ancestry; do not add Codex's `--no-daemon` flag.
 - Claude Code: start native `claude` directly in the CtrlX terminal. The native
   `claude/versions/<version>` installation path is recognized. `ctrlx ios run` is
   for Codex-family CLIs; do not pass `claude` or add Codex's `--no-daemon` flag to Claude.

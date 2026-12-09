@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse, unquote
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
@@ -145,6 +145,16 @@ def handle_translate_event(req_id, params):
     pane, conversation = context.get('TMUX_PANE'), payload.get('conversationId')
     turn, path = payload.get('nativeTurnID'), payload.get('transcriptPath')
     event = payload.get('hookEventName')
+    if pane and conversation and path and event == 'SessionStart' and not turn:
+        # Native identity can precede the first explicit input. This is neither
+        # a task receipt nor permission to clear an existing interactive form.
+        result = dict(pluginID='antigravity', sessionID=conversation, tmuxPane=pane,
+                      conversationStarted=True, projectPath=payload.get('cwd'),
+                      sourceSequence=payload.get('sourceSequence'), appActions=[])
+        if context.get('CTRLX_INGRESS_ACK') == '1' and context.get('CTRLX_WORKFLOW_VERSION') == '1':
+            result['workflowBridgeVersion'] = 1
+        respond(req_id, result)
+        return
     if not pane or not conversation or not turn or not path:
         respond(req_id, None)
         return
@@ -303,7 +313,7 @@ def handle_install(req_id, params):
         (stage/'rules/AGENTS.md').write_text(body.strip()+'\n', encoding='utf-8')
         cli(params, ['plugin','validate','--strict',str(stage)])
         cli(params, ['plugin','install',str(stage)])
-    respond(req_id, {'installed':{'message':'Antigravity CtrlX plugin installed. Restart agy to load its hooks, skills and rules.'}})
+    respond(req_id, {'installed':{'message':'Antigravity CtrlX plugin installed. agy 1.5.27 loads updated hooks and rules on the next turn without restarting. Check Agent activity after that turn; restart older CLIs at a safe task boundary if updates are not loaded.'}})
 
 
 def handle_install_status(req_id, params):
@@ -379,6 +389,9 @@ def handle_initialize(req_id, params):
 
 def handle_apply_settings(req_id, params):
     settings = (params or {}).get('settings') or {}
+    if settings.get('native_authentication', '') not in ('', 'cli', 'gemini'):
+        respond(req_id, {'error':{'field':'native_authentication','message':'Choose native CLI authentication or a Gemini API key.'}})
+        return
     if settings.get('native_mode', '') not in ('', 'auto', 'accept-edits', 'plan'):
         respond(req_id, {'error':{'field':'native_mode','message':'Choose a native Antigravity execution mode.'}})
         return

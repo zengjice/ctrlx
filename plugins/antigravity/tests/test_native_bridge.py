@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import queue
+import shlex
 import concurrent.futures
 from pathlib import Path
 import shutil
@@ -52,7 +53,14 @@ class NativeAntigravityTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.native_case(permission=mode)
 
-    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False, question=False, restart_question=False, permission=None):
+    @unittest.skipUnless(os.environ.get('CTRLX_NATIVE_CLI'), 'Provide the current-source CtrlxCLI for native caller acceptance.')
+    def test_native_browser_command_identifies_the_actual_agy_process(self):
+        cli = str(Path(os.environ['CTRLX_NATIVE_CLI']).resolve())
+        check = 'import json,pathlib,subprocess;v=json.loads(pathlib.Path("caller.json").read_text());pathlib.Path("caller-executable.txt").write_bytes(subprocess.check_output(["ps","-p",str(v["pid"]),"-o","comm="]))'
+        command = shlex.quote(cli) + ' browser identity > caller.json && python3 -c ' + shlex.quote(check) + ' && printf fixture-approved > permission-proof.txt'
+        self.native_case(permission='on', tool_command=command)
+
+    def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False, question=False, restart_question=False, permission=None, tool_command=None):
         with tempfile.TemporaryDirectory(prefix='cx-agy-',dir='/tmp') as directory:
             root = Path(directory)
             cert, key = root/'cert.pem', root/'key.pem'
@@ -100,7 +108,7 @@ class NativeAntigravityTests(unittest.TestCase):
                     if question and len(requests) == 1:
                         parts = [{'functionCall':dict(name='ask_question', args=dict(questions=[dict(question='Which private fixture?', options=['One','Two'], is_multi_select=False)]))}]
                     if permission and len(requests) == 1:
-                        parts = [{'functionCall':dict(name='run_command', args=dict(CommandLine='printf fixture-approved > permission-proof.txt', toolSummary='Write private permission fixture', WaitMsBeforeAsync=5000))}]
+                        parts = [{'functionCall':dict(name='run_command', args=dict(CommandLine=tool_command or 'printf fixture-approved > permission-proof.txt', toolSummary='Write private permission fixture', WaitMsBeforeAsync=5000))}]
                     response={'candidates':[{'content':{'role':'model','parts':parts},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':20,'candidatesTokenCount':5,'totalTokenCount':25}}
                     self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
                     self.wfile.write(('data: '+json.dumps(response)+'\n\n').encode())
@@ -244,6 +252,11 @@ class NativeAntigravityTests(unittest.TestCase):
                     self.assertEqual(tool_frames[0]['payload']['toolCall']['name'], 'run_command')
                     if permission == 'on':
                         self.assertIn(first_answer,result['response'])
+                        if tool_command:
+                            identity = json.loads((root/'caller.json').read_text())
+                            self.assertGreater(identity['pid'], 1)
+                            self.assertTrue(identity['runtime'].startswith(str(identity['pid']) + '-'))
+                            self.assertEqual(Path((root/'caller-executable.txt').read_text().strip()).name, 'agy')
                     return
                 self.assertIn(first_answer,result['response'])
                 first_completion=completion_events.get(timeout=5)

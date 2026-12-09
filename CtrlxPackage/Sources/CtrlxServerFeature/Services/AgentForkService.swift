@@ -211,7 +211,8 @@ final class AgentForkService {
             sessionID: source.sessionID,
             projectPath: projectPath,
             locatingWith: invocation,
-            inheriting: inheriting
+            inheriting: inheriting,
+            targetProviderID: targetProviderID
         )
     }
 
@@ -237,10 +238,16 @@ final class AgentForkService {
         targetProviderID: String?
     ) async throws -> AgentForkLaunch {
         if let selecting = agent as? any AgentProviderForking {
+            let invocation = if agent is any AgentSourceSessionForking {
+                try await sourceInvocation(source)
+            } else {
+                nil as AgentResumeInvocation?
+            }
             return try await selecting.commandForFork(
                 sessionID: source.sessionID,
                 projectPath: projectPath,
-                targetProviderID: targetProviderID
+                targetProviderID: targetProviderID,
+                locatingWith: invocation
             )
         }
         guard targetProviderID == nil else {

@@ -3,13 +3,21 @@ import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 
-extension AntigravityPluginCore: AgentSourceSessionForking {
+extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking {
     public nonisolated var forkHasSideEffects: Bool {
         true
     }
 
-    public func validateFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation?, inheriting: Bool) async throws {
-        _ = try await validatedForkPlan(sessionID, directory: projectPath, source: invocation, inherit: inheriting)
+    public func validateFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation?, inheriting: Bool, targetProviderID: String? = nil) async throws {
+        _ = try await validatedForkPlan(sessionID, directory: projectPath, source: invocation, inherit: inheriting, targetProviderID: targetProviderID)
+    }
+
+    public func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?) async throws -> AgentForkLaunch {
+        try await fork(sessionID, directory: projectPath, source: nil, inherit: false, targetProviderID: targetProviderID)
+    }
+
+    public func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?, locatingWith invocation: AgentResumeInvocation?) async throws -> AgentForkLaunch {
+        try await fork(sessionID, directory: projectPath, source: invocation, inherit: false, targetProviderID: targetProviderID)
     }
 
     public func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
@@ -28,9 +36,13 @@ extension AntigravityPluginCore: AgentSourceSessionForking {
         _ sessionID: String,
         directory: String,
         source: AgentResumeInvocation?,
-        inherit: Bool
-    ) async throws -> (executable: String, root: String, arguments: [String]) {
+        inherit: Bool,
+        targetProviderID: String? = nil
+    ) async throws -> (executable: String, root: String, command: LaunchCommand) {
         let descriptor = try await recoveryDescriptor(sessionID: sessionID, projectPath: directory, invocation: source)
+        if inherit, let reason = descriptor.automaticResumeUnavailableReason {
+            throw AgentResumeConfigurationError(reason)
+        }
         let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
         guard descriptor.configurationRoot == defaultRoot else { throw AgentResumeConfigurationError("The native agy terminal does not select alternate Gemini directories. Fork this configuration in its terminal.") }
         guard
@@ -54,16 +66,18 @@ extension AntigravityPluginCore: AgentSourceSessionForking {
             let ignored: Set<String> = stripsEffort ? ["--project", "--effort"] : ["--project"]
             arguments = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: ["--sandbox", "--dangerously-skip-permissions"], ignoredValues: ignored, ignoredFlags: [], valueOverrides: modelOverrides)
         }
-        return (executable, descriptor.configurationRoot, arguments)
+        let id = inherit ? (descriptor.providerID ?? "cli") : (targetProviderID ?? nativeAuthentication)
+        let launch = try await authenticated(.init(command: executable, args: arguments, env: ["ANTIGRAVITY_GEMINI_DIR": descriptor.configurationRoot]), providerID: id)
+        return (executable, descriptor.configurationRoot, launch)
     }
 
-    private func fork(_ sessionID: String, directory: String, source: AgentResumeInvocation?, inherit: Bool) async throws -> AgentForkLaunch {
-        let plan = try await validatedForkPlan(sessionID, directory: directory, source: source, inherit: inherit)
+    private func fork(_ sessionID: String, directory: String, source: AgentResumeInvocation?, inherit: Bool, targetProviderID: String? = nil) async throws -> AgentForkLaunch {
+        let plan = try await validatedForkPlan(sessionID, directory: directory, source: source, inherit: inherit, targetProviderID: targetProviderID)
         @Dependency(AntigravitySessionClient.self) var sessions
         @Dependency(AntigravityACPClient.self) var acp
         // ACP owns the database mutation. No file copying or writes to the source.
         let child = try await acp.fork(plan.executable, plan.root, sessionID, directory)
         try await sessions.verify(plan.root, child)
-        return .init(command: .init(command: plan.executable, args: plan.arguments + ["--conversation", child], env: ["ANTIGRAVITY_GEMINI_DIR": plan.root]))
+        return .init(command: .init(command: plan.executable, args: plan.command.args + ["--conversation", child], env: plan.command.env))
     }
 }

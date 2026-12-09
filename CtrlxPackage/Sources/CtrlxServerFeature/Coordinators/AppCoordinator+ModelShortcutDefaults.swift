@@ -84,7 +84,7 @@ extension AppCoordinator {
         }
         environment.merge(launch.env) { _, override in override }
         let context = AgentModelContext(
-            invocation: .init(executable: path, arguments: launch.args, version: version),
+            invocation: .init(executable: path, arguments: launch.args, providerID: launch.env[AgentProviderEnvironment.markerKey], version: version),
             environment: environment, directory: directory
         )
         if let issue = models.modelRuntimeIssue(context) {

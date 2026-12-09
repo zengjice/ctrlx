@@ -87,6 +87,21 @@ class HookTimingTests(unittest.TestCase):
             self.invoke()
         self.assertEqual(output.getvalue(), '')
 
+    def test_session_start_can_forward_native_identity_before_any_explicit_input(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                Path(self.hook.SOCKET_PATH).unlink(missing_ok=True)
+                if missing:
+                    self.transcript.unlink()
+                else:
+                    self.transcript.write_text('')
+                self.payload['hookEventName'] = 'SessionStart'
+                frame = self.receive()
+                self.assertEqual(frame['payload']['conversationId'], self.conversation)
+                self.assertNotIn('nativeTurnID', frame['payload'])
+                self.assertNotIn('input', frame['payload'])
+                self.assertNotIn('CTRLX_NATIVE_TOOL_PERMISSION', frame['context'])
+
     def records(self):
         return [json.loads(line) for line in (self.logs/'hook-timing.jsonl').read_text().splitlines()]
 

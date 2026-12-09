@@ -20,6 +20,14 @@ public protocol AgentProviderForking: AgentSessionForking {
         projectPath: String,
         targetProviderID: String?
     ) async throws -> AgentForkLaunch
+
+    func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?, locatingWith invocation: AgentResumeInvocation?) async throws -> AgentForkLaunch
+}
+
+public extension AgentProviderForking {
+    func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?, locatingWith _: AgentResumeInvocation?) async throws -> AgentForkLaunch {
+        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID)
+    }
 }
 
 public struct AgentProviderError: Error, LocalizedError, Sendable {

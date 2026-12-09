@@ -47,7 +47,8 @@ extension AntigravityPluginCore {
             var nextProcessScan = ContinuousClock.now
             while !Task.isCancelled {
                 guard self != nil else { return }
-                if ContinuousClock.now >= nextProcessScan {
+                let needsRefresh = await self?.takeNativePaneRefresh() == true
+                if needsRefresh || ContinuousClock.now >= nextProcessScan {
                     if let current = await host.agentPanesIfAvailable() {
                         panes = current
                     }
@@ -80,6 +81,12 @@ extension AntigravityPluginCore {
 
     private func knowsDefaultConfiguration(_ id: String) -> Bool {
         knownDefaultConversations.contains(id)
+    }
+
+    private func takeNativePaneRefresh() -> Bool {
+        let value = nativeStateNeedsPaneRefresh
+        nativeStateNeedsPaneRefresh = false
+        return value
     }
 
     private func hasNativeForm(_ pane: String) -> Bool {

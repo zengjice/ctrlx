@@ -642,7 +642,7 @@ struct AgentHandoffServiceTests {
 
             func shutdown() async { }
 
-            func validateFork(sessionID _: String, projectPath: String, locatingWith _: AgentResumeInvocation?, inheriting _: Bool) async throws {
+            func validateFork(sessionID _: String, projectPath: String, locatingWith _: AgentResumeInvocation?, inheriting _: Bool, targetProviderID _: String?) async throws {
                 validateCalls.append(projectPath)
             }
 

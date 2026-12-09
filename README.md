@@ -219,7 +219,7 @@ CtrlX reuses your existing CLI logins and model provider setups on Mac and ships
 | **Traex** | Built-in Core | Native hooks · Question notifications | Text + images | Custom Providers · Native `/model` | Native Fork / Resume | [Setup](docs/plugins/traex.md) |
 | **OpenCode** | Core + Sidecar | Plugin bridge · Approval/question forms · OTLP | Text | Native model & variant switching | Same-dir Fork / Resume | [Setup](plugins/opencode/README.md) |
 | **pi** | Core + Sidecar | Extension bridge · OTLP telemetry | Text | Native model & thinking levels | Native Fork / Resume | [Setup](plugins/pi/README.md) |
-| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Token telemetry | Text | Separate Model & Effort controls | Native Resume / recovery | [Setup](plugins/antigravity/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Question/permission forms · Token telemetry | Text + images | Separate Model & Effort · Native/Gemini authentication | Native Fork / Resume | [Setup](plugins/antigravity/README.md) |
 | **omp** | Sidecar | Extension bridge · Approval/question forms · OTLP | Monitoring & forms | Native terminal control | Native terminal management | [Setup](plugins/omp/README.md) |
 
 > **Beyond these 7:** Any CLI running in `tmux` works as a plain terminal workspace in CtrlX Rooms, and you can build custom integrations using the [sidecar plugin contract](docs/plugins/sidecar-authoring.md). Check each guide above for supported CLI versions and Orbie compatibility.

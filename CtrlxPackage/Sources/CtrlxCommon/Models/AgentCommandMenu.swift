@@ -19,6 +19,13 @@ package enum AgentQuickCommand: String, CaseIterable, Identifiable, Sendable {
     case branch
     case rename
     case agent
+    case agents
+    case artifact
+    case credits
+    case changelog
+    case keybindings
+    case projects
+    case thinking
     case diff
     case review
     case ps
@@ -98,8 +105,14 @@ package enum AgentQuickCommand: String, CaseIterable, Identifiable, Sendable {
     case logout
     case exit
 
-    package var id: String { rawValue }
-    package var text: String { "/\(rawValue)" }
+    package var id: String {
+        rawValue
+    }
+
+    package var text: String {
+        "/\(rawValue)"
+    }
+
     package enum Submission: Sendable {
         case execute
         case insertArguments
@@ -116,7 +129,11 @@ package enum AgentQuickCommand: String, CaseIterable, Identifiable, Sendable {
     /// intentionally for entering an objective, not inspecting the current goal.
     package func submission(for pluginID: String) -> Submission {
         switch (pluginID, self) {
-        case ("codex", .goal), ("claude-code", .goal): .insertArguments
+        case ("codex", .goal),
+             ("claude-code", .goal): .insertArguments
+        case ("antigravity", .goal),
+             ("antigravity", .plan),
+             ("antigravity", .rename): .insertArguments
         default: .execute
         }
     }
@@ -131,7 +148,17 @@ package enum AgentQuickCommand: String, CaseIterable, Identifiable, Sendable {
 
     package var isSessionAction: Bool {
         switch self {
-        case .new, .clear, .archive, .delete, .approve, .background, .rewind, .stop, .login, .logout, .exit: true
+        case .new,
+             .clear,
+             .archive,
+             .delete,
+             .approve,
+             .background,
+             .rewind,
+             .stop,
+             .login,
+             .logout,
+             .exit: true
         default: false
         }
     }
@@ -142,30 +169,39 @@ package enum AgentQuickCommand: String, CaseIterable, Identifiable, Sendable {
     package static func commands(for pluginID: String) -> [Self] {
         switch pluginID {
         case "codex": [
-            .model, .status, .usage,
-            .fast, .personality, .plan, .goal, .compact, .resume, .fork, .rename, .agent,
-            .diff, .review, .ps,
-            .permissions, .skills, .mcp, .plugins, .theme, .keymap, .statusline, .experimental, .debugConfig,
-            .ide, .vim, .apps, .hooks, .memories, .copy, .import, .feedback, .initialize,
-            .app, .side, .raw, .title, .pets,
-            .new, .clear, .archive, .delete, .approve, .stop, .logout, .exit,
-        ]
+                .model, .status, .usage,
+                .fast, .personality, .plan, .goal, .compact, .resume, .fork, .rename, .agent,
+                .diff, .review, .ps,
+                .permissions, .skills, .mcp, .plugins, .theme, .keymap, .statusline, .experimental, .debugConfig,
+                .ide, .vim, .apps, .hooks, .memories, .copy, .import, .feedback, .initialize,
+                .app, .side, .raw, .title, .pets,
+                .new, .clear, .archive, .delete, .approve, .stop, .logout, .exit,
+            ]
         // Checked against Claude 2.1.276: bare /rename auto-names the session;
         // /branch switches to a conversation copy, while /fork runs one in the
         // background. /agents is removed; /plugin remains singular.
         case "claude-code": [
-            .model, .status, .usage,
-            .effort, .fast, .plan, .goal, .compact, .autocompact, .context, .resume, .branch, .fork, .rename,
-            .diff, .review,
-            .permissions, .skills, .mcp, .plugin, .reloadSkills, .reloadPlugins,
-            .config, .theme, .outputStyle, .memory, .hooks, .tasks, .help,
-            .advisor, .artifacts, .copy, .export, .import, .feedback, .bug, .ide, .chrome, .color,
-            .desktop, .mobile, .passes, .powerup, .privacySettings, .radio, .rateLimitOptions, .recap,
-            .releaseNotes, .remoteControl, .remoteEnv, .sandbox, .scrollSpeed, .skillDoctor, .teleport,
-            .tui, .focus, .upgrade, .usageCredits, .voice, .webSetup, .workflows,
-            .statusline, .doctor, .debug, .initialize, .insights, .securityReview, .simplify,
-            .background, .rewind, .clear, .stop, .login, .logout, .exit,
-        ]
+                .model, .status, .usage,
+                .effort, .fast, .plan, .goal, .compact, .autocompact, .context, .resume, .branch, .fork, .rename,
+                .diff, .review,
+                .permissions, .skills, .mcp, .plugin, .reloadSkills, .reloadPlugins,
+                .config, .theme, .outputStyle, .memory, .hooks, .tasks, .help,
+                .advisor, .artifacts, .copy, .export, .import, .feedback, .bug, .ide, .chrome, .color,
+                .desktop, .mobile, .passes, .powerup, .privacySettings, .radio, .rateLimitOptions, .recap,
+                .releaseNotes, .remoteControl, .remoteEnv, .sandbox, .scrollSpeed, .skillDoctor, .teleport,
+                .tui, .focus, .upgrade, .usageCredits, .voice, .webSetup, .workflows,
+                .statusline, .doctor, .debug, .initialize, .insights, .securityReview, .simplify,
+                .background, .rewind, .clear, .stop, .login, .logout, .exit,
+            ]
+        // agy 1.5.27 native /help. Required task/name arguments stay in the draft.
+        case "antigravity": [
+                .model, .effort, .usage,
+                .plan, .goal, .compact, .resume, .fork, .rename,
+                .diff, .context, .permissions, .agents, .tasks, .artifact,
+                .skills, .mcp, .plugin, .hooks, .config, .keybindings, .statusline, .theme, .projects, .thinking,
+                .credits, .changelog, .help, .copy, .feedback, .title,
+                .clear, .rewind, .logout, .exit,
+            ]
         default: []
         }
     }
@@ -201,9 +237,17 @@ package struct AgentCommandContext: Identifiable, Equatable, Sendable {
     package let inputRevision: UInt64
     package let unavailableReason: String?
 
-    package var id: Target { target }
-    package var commands: [AgentQuickCommand] { AgentQuickCommand.commands(for: target.pluginID) }
-    package var canSend: Bool { unavailableReason == nil }
+    package var id: Target {
+        target
+    }
+
+    package var commands: [AgentQuickCommand] {
+        AgentQuickCommand.commands(for: target.pluginID)
+    }
+
+    package var canSend: Bool {
+        unavailableReason == nil
+    }
 
     /// Availability may change while browsing; only a different input target or
     /// local draft edit makes the captured panel stale.
@@ -221,24 +265,29 @@ package struct AgentCommandContext: Identifiable, Equatable, Sendable {
         hasExternalEditor: Bool,
         inputRevision: UInt64
     ) {
-        guard let paneID, let session, session.paneId == paneID,
-              !AgentQuickCommand.commands(for: session.pluginID).isEmpty
+        guard
+            let paneID, let session, session.paneId == paneID,
+            !AgentQuickCommand.commands(for: session.pluginID).isEmpty
         else { return nil }
         self.target = Target(hostID: hostID, paneID: paneID, pluginID: session.pluginID)
         self.inputRevision = inputRevision
         if !isConnected {
-            unavailableReason = "Reconnect to the host to send commands."
+            self.unavailableReason = "Reconnect to the host to send commands."
         } else if !isInputAvailable {
-            unavailableReason = "Wait until the terminal is ready."
+            self.unavailableReason = "Wait until the terminal is ready."
         } else if hasExternalEditor {
-            unavailableReason = "Close the external editor before sending an agent command."
+            self.unavailableReason = "Close the external editor before sending an agent command."
         } else {
             switch session.state {
-            case .awaitingPlanApproval, .awaitingPermission, .awaitingReplies:
-                unavailableReason = "Answer the agent's pending question or approval first."
-            case .idle, .working, .doneWorking:
+            case .awaitingPlanApproval,
+                 .awaitingPermission,
+                 .awaitingReplies:
+                self.unavailableReason = "Answer the agent's pending question or approval first."
+            case .idle,
+                 .working,
+                 .doneWorking:
                 // The agent decides which slash commands it accepts mid-turn.
-                unavailableReason = nil
+                self.unavailableReason = nil
             }
         }
     }
@@ -250,8 +299,13 @@ package struct AgentCommandRequest: Equatable, Sendable {
     package let command: AgentQuickCommand
     package let context: AgentCommandContext
 
-    package var keys: [TmuxKey] { command.keys(for: context.target.pluginID) }
-    package var submission: AgentQuickCommand.Submission { command.submission(for: context.target.pluginID) }
+    package var keys: [TmuxKey] {
+        command.keys(for: context.target.pluginID)
+    }
+
+    package var submission: AgentQuickCommand.Submission {
+        command.submission(for: context.target.pluginID)
+    }
 
     package init?(_ command: AgentQuickCommand, in context: AgentCommandContext?) {
         guard let context, context.canSend, context.commands.contains(command) else { return nil }

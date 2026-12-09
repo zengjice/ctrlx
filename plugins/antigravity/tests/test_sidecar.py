@@ -41,6 +41,26 @@ class AntigravityTests(unittest.TestCase):
         self.assertIn('error',self.results[-1])
         self.assertEqual(self.sidecar.SETTINGS['native_mode'],'plan')
 
+    def test_native_authentication_accepts_only_supported_selectors_without_keys(self):
+        self.sidecar.handle_apply_settings(1, {'settings':{'native_authentication':'gemini'}})
+        self.assertIn('applied', self.results[-1])
+        self.sidecar.handle_apply_settings(2, {'settings':{'native_authentication':'arbitrary-endpoint'}})
+        self.assertEqual(self.results[-1]['error']['field'], 'native_authentication')
+        self.assertEqual(self.sidecar.SETTINGS['native_authentication'], 'gemini')
+        self.sidecar.handle_command_for_launch(3, {})
+        self.assertNotIn('GEMINI_API_KEY', self.results[-1]['env'])
+
+    def test_session_start_without_a_turn_is_identity_only_and_preserves_questions(self):
+        self.translate('PreToolUse', toolCall=dict(id='pending', name='ask_question', args=dict(questions=[dict(question='Which?')])))
+        self.sidecar.handle_translate_event(2, dict(context={'TMUX_PANE':'%1','CTRLX_INGRESS_ACK':'1','CTRLX_WORKFLOW_VERSION':'1'},
+                                                  payload=dict(hookEventName='SessionStart',conversationId='conversation',transcriptPath='/native/new.jsonl',sourceSequence=1)))
+        event=self.results[-1]
+        self.assertTrue(event['conversationStarted'])
+        self.assertEqual(event['workflowBridgeVersion'],1)
+        for field in ('workflow','state','resolvedQuestionIDs','allQuestionsResolved','notification'):
+            self.assertNotIn(field,event)
+        self.assertIn('%1',self.sidecar.QUESTIONS)
+
     def test_recent_projects_are_read_from_the_native_summary_without_a_hook_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             home=Path(tmp);project=home/'project';project.mkdir()

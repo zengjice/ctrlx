@@ -1358,3 +1358,12 @@ Regression coverage: `AgentCommandMenuTests`, `QuickPhraseTests`, `QuickPhraseEd
 `KeystrokeDebouncerTests`. When manually checking the UI, cover local and remote
 split panes, focus changes while a popover is open, adding/editing/deleting phrases while
 offline, typing after closing the editor, and sending with an existing draft.
+
+### Antigravity command catalog
+
+AGY 1.5.27 has a curated Commands catalog, including native model/effort, usage,
+permissions, hooks/plugins, artifacts, tasks and Credits. Native authentication
+can make individual commands unavailable (for example Credits in Gemini API-key
+mode). `/plan `, `/goal ` and `/rename ` insert an editable argument prefix;
+other entries follow their verified native invocation. Codex-only `/fast`,
+`/review` and `/status` are not advertised for AGY.

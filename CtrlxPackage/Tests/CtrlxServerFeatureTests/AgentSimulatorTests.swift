@@ -406,7 +406,7 @@
             }
         }
 
-        @Test(arguments: ["traex", "traecli", "claude", "home/.local/share/claude/versions/2.1.276", "Caskroom/claude-code/2.1.276/claude"])
+        @Test(arguments: ["traex", "traecli", "claude", "agy", "home/.local/share/claude/versions/2.1.276", "Caskroom/claude-code/2.1.276/claude"])
         func nearestAgentOwnsToolCalls(_ claudeExecutable: String) async {
             let entries = [
                 process(10, name: "codex"), process(11, parent: 10, name: "sh"), process(20, parent: 11, name: claudeExecutable),
@@ -424,14 +424,14 @@
             #expect(inner.result?["owner"]?.objectValue?["pid"]?.intValue == 20)
         }
 
-        @Test(arguments: ["other/versions/2.1.276", "claude/versions/helper", "claude/versions/2.1.276/helper", "claude/versions/2x1x276"])
+        @Test(arguments: ["cli", "agy-helper", "not-agy", "other/versions/2.1.276", "claude/versions/helper", "claude/versions/2.1.276/helper", "claude/versions/2x1x276"])
         func unrelatedVersionedExecutableCannotOwnSimulator(_ executable: String) async {
             var system = SimulatorSystemClient()
             system.inspect = { pid in process(pid, name: executable) }
             #expect(!(await identity(peer: 10, system: system)).ok)
         }
 
-        @Test(arguments: ["codex", "home/.local/share/claude/versions/2.1.276"])
+        @Test(arguments: ["codex", "agy", "home/.local/share/claude/versions/2.1.276"])
         func foreignOrReusedProcessFailsClosed(_ executable: String) async {
             var foreign = SimulatorSystemClient()
             foreign.inspect = { pid in process(pid, name: executable, uid: getuid() + 1) }

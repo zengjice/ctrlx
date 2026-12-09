@@ -219,7 +219,7 @@ CtrlX 直接复用你 Mac 上现有的 CLI 账号与模型服务配置，目前�
 | **Traex** | 内置 Core | 原生 Hook · 提问通知 | 文本 + 图片 | 自定义 Provider · 原生 `/model` | 原生 Fork / Resume | [配置说明](docs/plugins/traex.md) |
 | **OpenCode** | Core + Sidecar | 插件桥 · 审批/提问表单 · OTLP | 文本 | 原生模型与变体切换 | 同目录 Fork / Resume | [配置说明](plugins/opencode/README.md) |
 | **pi** | Core + Sidecar | 扩展桥 · OTLP 遥测 | 文本 | 原生模型与思考强度 | 原生 Fork / Resume | [配置说明](plugins/pi/README.md) |
-| **Antigravity (`agy`)** | Core + Sidecar | 原生 Hook · Token 统计 | 文本 | 模型与 Effort 独立快切 | 原生 Resume / 恢复 | [配置说明](plugins/antigravity/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | 原生 Hook · 提问/权限表单 · Token 遥测 | 文本 + 图片 | 独立 Model / Effort · 原生/Gemini 认证 | 原生 Fork / Resume | [配置说明](plugins/antigravity/README.md) |
 | **omp** | Sidecar | 扩展桥 · 审批/提问表单 · OTLP | 状态监控与交互 | 原生终端控制 | 原生终端管理 | [配置说明](plugins/omp/README.md) |
 
 > **不止这 7 个**：任何运行在 `tmux` 里的命令行工具都可以直接在 CtrlX Room 中作为普通终端工作区使用；你也可以基于 [Sidecar 插件规范](docs/plugins/sidecar-authoring.md) 接入自定义 Agent。Orbie 对话与各单项功能的具体版本要求请以上表对应指南为准。

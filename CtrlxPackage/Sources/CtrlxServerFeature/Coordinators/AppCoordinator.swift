@@ -1,4 +1,5 @@
 #if os(macOS)
+    import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
     import CodexPluginCore
@@ -1833,6 +1834,9 @@
             case ClaudeCodePluginCore.pluginID:
                 let settings = ClaudeCodeSettings.decode(from: pluginSettingsData(id: id))
                 return (settings.providerOptions, settings.resolvedDefaultProviderID)
+            case AntigravityPluginCore.pluginID:
+                let settings = SidecarPluginSettings.decode(from: pluginSettingsData(id: id))
+                return (AntigravityAuthentication.options, settings.nativeAuthentication == "gemini" ? "gemini" : "cli")
             default:
                 return ([], nil)
             }

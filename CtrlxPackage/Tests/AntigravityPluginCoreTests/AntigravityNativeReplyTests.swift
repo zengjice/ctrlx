@@ -76,4 +76,13 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which?", "↑/↓ Navigate · esc Skip"], questions: request) == 0)
         #expect(AntigravityPluginCore.questionPosition(["> Which?"], questions: request) == nil)
     }
+
+    @Test("Wrapped native questions retain word boundaries and reject a different question")
+    func wrappedQuestions() throws {
+        let request = try #require(AntigravityPluginCore.questions([["question": "Which implementation should the developer continue?", "options": ["One", "Two"]]]))
+        #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implementation", "should the developer continue?", "> 1. One", "esc Skip"], questions: request) == 0)
+        #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implemen", "tation should the developer continue?", "> 1. One", "esc Skip"], questions: request) == 0)
+        #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implementation", "should another developer continue?", "> 1. One", "esc Skip"], questions: request) == nil)
+        #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implementation", "> 1. should the developer continue?", "esc Skip"], questions: request) == nil)
+    }
 }

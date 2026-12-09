@@ -11,7 +11,7 @@ public struct AgentLaunchProviderPicker: View {
     }
 
     public var body: some View {
-        Picker("Provider", selection: Binding(
+        Picker(agent.id == "antigravity" ? "Authentication" : "Provider", selection: Binding(
             get: { agent.providerID(for: selection) },
             set: { selection = $0 }
         )) {
