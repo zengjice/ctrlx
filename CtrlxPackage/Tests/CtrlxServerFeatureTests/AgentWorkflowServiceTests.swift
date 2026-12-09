@@ -63,10 +63,10 @@ struct AgentWorkflowServiceTests {
         var scheduled: [UUID] = []
         var beforeScan: (() async -> Void)?
 
-        init() {
+        init(pluginID: String = "codex") {
             self.observations = ["Developer", "Reviewer"].enumerated().map { index, name in
                 .init(
-                    pluginID: "codex", processID: Int32(100 + index), processRuntimeID: "start-\(index)",
+                    pluginID: pluginID, processID: Int32(100 + index), processRuntimeID: "start-\(index)",
                     workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
                     paneID: "%\(index)", conversationID: UUID().uuidString,
                     displayName: name, workingDirectory: "/work",
@@ -93,17 +93,17 @@ struct AgentWorkflowServiceTests {
         let definition: AgentWorkflowDefinition
     }
 
-    private func fixture(clock: (@Sendable () -> Date)? = nil, completion: AgentWorkflowNode.Completion = .replyEnded, unboundDeveloper: Bool = false) async throws -> Fixture {
+    private func fixture(clock: (@Sendable () -> Date)? = nil, completion: AgentWorkflowNode.Completion = .replyEnded, unboundDeveloper: Bool = false, pluginID: String = "codex", retryRules: @escaping @Sendable () async -> Set<AgentWorkflowRetryRule> = { AgentWorkflowRetryRule.defaultEnabled }) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-service-\(UUID())")
         let hostID = UUID()
         let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
-        let backend = Backend()
+        let backend = Backend(pluginID: pluginID)
         if unboundDeveloper {
             backend.observations[0].conversationID = ""
         }
         let service = AgentWorkflowService(
             store: store, scan: { _ in try await backend.scan() },
-            schedule: { id in await MainActor.run { backend.scheduled.append(id) } }, now: clock ?? { now }
+            schedule: { id in await MainActor.run { backend.scheduled.append(id) } }, now: clock ?? { now }, retryRules: retryRules
         )
         let instances = try await service.refreshInstancesCatalog()
         let nodes = instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id, completion: completion) }
@@ -133,6 +133,71 @@ struct AgentWorkflowServiceTests {
             try $0.accept(invocationID: call.id, instance: instance, nativeTurnID: turnID)
             try $0.fail(invocationID: call.id, instance: instance, nativeTurnID: turnID, reason: reason)
         }
+    }
+
+    @Test(arguments: [false, true])
+    func antigravityLocationRetriesOnlyWhenSelected(selected: Bool) async throws {
+        let clock = LockIsolated(now)
+        var rules = AgentWorkflowRetryRule.defaultEnabled
+        if selected {
+            rules.insert(.antigravityLocation)
+        }
+        let enabled = rules
+        let f = try await fixture(clock: { clock.value }, pluginID: "antigravity", retryRules: { enabled })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        _ = try await failEntry(f, runID: run.id, reason: "FAILED_PRECONDITION (code 400): User location is not supported for\nthe API use.", at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == (selected ? .running : .paused))
+        #expect(f.backend.scheduled.count == (selected ? 2 : 1))
+    }
+
+    @Test
+    func disablingRetryDuringPreflightCancelsThePendingRetry() async throws {
+        let clock = LockIsolated(now)
+        let rules = LockIsolated(AgentWorkflowRetryRule.defaultEnabled)
+        let f = try await fixture(clock: { clock.value }, retryRules: { rules.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        _ = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        try await f.service.checkActiveRuns()
+        let disableAt = f.backend.scans + 2
+        f.backend.beforeScan = {
+            if f.backend.scans == disableAt {
+                rules.setValue([])
+            }
+        }
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(rules.value.isEmpty)
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(f.backend.scheduled.count == 1)
+
+        f.backend.beforeScan = nil
+        rules.setValue(AgentWorkflowRetryRule.defaultEnabled)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(f.backend.scheduled.count == 2)
+    }
+
+    @Test
+    func disablingAllRulesStillAllowsManualResume() async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value }, retryRules: { [] })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        _ = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(300) }
+        try await f.service.checkActiveRuns()
+        let paused = try #require(await f.store.snapshot().runs.first { $0.id == run.id })
+        #expect(paused.status == .paused && f.backend.scheduled.count == 1)
+        let resumed = try await f.service.resume(runID: run.id, expectedRevision: paused.revision)
+        #expect(resumed.status == .running && f.backend.scheduled.count == 2)
     }
 
     @Test(arguments: [

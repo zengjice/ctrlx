@@ -13,6 +13,9 @@ struct SettingsSearchTests {
         ("provider", .agents, .agentProviders),
         ("yolo", .agents, .agentBehavior),
         ("自动批准", .agents, .agentBehavior),
+        ("自动重试", .workflow, .workflowRetry),
+        ("workflow retry", .workflow, .workflowRetry),
+        ("agy location", .workflow, .workflowRetry),
         ("telemetry", .agents, .agentAdvanced),
         ("  LOG   level  ", .agents, .agentAdvanced),
         ("reconnect", .relay, .reconnection),
@@ -46,7 +49,7 @@ struct SettingsSearchTests {
     func catalogCoverage() {
         let items = SettingsSearchItem.all
         #expect(Set(items.map(\.id)).count == items.count)
-        let tabs: [SettingsTab] = [.general, .appearance, .keyboardShortcuts, .browser, .cache, .sidebarLayout, .editors, .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .about]
+        let tabs: [SettingsTab] = [.general, .appearance, .keyboardShortcuts, .browser, .cache, .sidebarLayout, .editors, .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .workflow, .about]
         for tab in tabs {
             #expect(items.contains { $0.tab == tab })
         }
