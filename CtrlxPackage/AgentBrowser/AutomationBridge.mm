@@ -255,7 +255,11 @@ class Bridge final : public CefDevToolsMessageObserver {
 #include "BrowserRecording.inc"
  public:
   void OnDevToolsEvent(CefRefPtr<CefBrowser> browser, const CefString& method, const void* data, size_t size) override {
-    EngineEvent(browser, method, data, size);
+    // DialogBegin/handleJavaScriptDialog own managed dialog events. CEF emits
+    // these too; forwarding both leaves a stale second confirmation in engines.
+    const auto name = method.ToString();
+    if (name != "Page.javascriptDialogOpening" && name != "Page.javascriptDialogClosed")
+      EngineEvent(browser, method, data, size);
 #if defined(CTRLX_UPSTREAM_BROWSER_PROBE)
     ProbeDevToolsEvent(browser, method, data, size);
 #endif
@@ -293,6 +297,7 @@ class Bridge final : public CefDevToolsMessageObserver {
     return it == tabs_.end() ? nullptr : it->second.browser;
   }
   bool Busy(CefRefPtr<CefBrowser> browser) {
+    if (engineDialogs_.contains(browser->GetIdentifier())) return true;
     for (const auto& [key, pending] : enginePending_)
       if (key.first == browser->GetIdentifier()) return true;
     for (auto& [id, client] : clients_)
@@ -835,8 +840,8 @@ void AgentBrowserDownloadUpdate(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDown
   if (bridge) bridge->DownloadUpdate(browser, item, callback);
 }
 bool AgentBrowserDialog(CefRefPtr<CefBrowser> browser, cef_jsdialog_type_t type, const CefString& message,
-    const CefString& defaultText, CefRefPtr<CefJSDialogCallback> callback) {
-  return bridge && bridge->DialogBegin(browser, type, message, defaultText, callback);
+    const CefString& defaultText, CefRefPtr<CefJSDialogCallback> callback, bool beforeUnload) {
+  return bridge && bridge->DialogBegin(browser, type, message, defaultText, callback, beforeUnload);
 }
 void AgentBrowserDialogReset(CefRefPtr<CefBrowser> browser) { if (bridge) bridge->DialogReset(browser); }
 void StopAgentBrowser() { if (bridge) bridge->Stop(); bridge = nullptr; }

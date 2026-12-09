@@ -12,6 +12,13 @@
     if (value) [queue addObject:@{@"method": String(method.ToString()), @"params": value}];
   }
  private:
+  class ProbeDialogCallback final : public CefJSDialogCallback {
+   public:
+    bool completed = false, accepted = false;
+    void Continue(bool accept, const CefString&) override { completed = true; accepted = accept; }
+   private:
+    IMPLEMENT_REFCOUNTING(ProbeDialogCallback);
+  };
   std::map<int, NSMutableArray*> probeEvents_;
   std::set<int> probeOverflow_;
   std::map<int, size_t> probeRemoteCaptureCounts_;
@@ -51,6 +58,25 @@
     client.browser = tabs_.at(client.tab).browser;
     client.generation = tabs_.at(client.tab).generation;
     int browserID = client.browser->GetIdentifier();
+    if ([command isEqual:@"probe.dialog-policy"]) {
+      if (engineDialogs_.contains(browserID)) {
+        Reply(id, nil, @"A real managed dialog is pending."); return true;
+      }
+      // Exercise the production routing decision without opening an AppKit
+      // modal. Real CEF callbacks are covered separately by before_unload.py.
+      const auto saved = ownership_;
+      if ([request[@"changedConversation"] boolValue]) {
+        std::vector<std::string> changed;
+        ownership_.BindConversation(client.run, "probe-original-conversation", changed);
+        ownership_.BindConversation(client.run, "probe-other-conversation", changed);
+      }
+      CefRefPtr<ProbeDialogCallback> callback = new ProbeDialogCallback;
+      bool handled = DialogBegin(client.browser, JSDIALOGTYPE_CONFIRM, "Unsaved fixture", "", callback, true);
+      NSDictionary* result = @{@"handled": @(handled), @"completed": @(callback->completed), @"accepted": @(callback->accepted)};
+      DialogCancel(browserID);
+      ownership_ = saved;
+      Reply(id, result); return true;
+    }
     if ([command isEqual:@"probe.focus"]) {
       NSString* action = request[@"action"];
       if ([action isEqual:@"input"]) {
