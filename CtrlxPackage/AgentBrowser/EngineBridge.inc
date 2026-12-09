@@ -532,20 +532,39 @@
   }
  public:
   bool DialogBegin(CefRefPtr<CefBrowser> browser, cef_jsdialog_type_t type, const CefString& message,
-      const CefString& defaultText, CefRefPtr<CefJSDialogCallback> callback) {
+      const CefString& defaultText, CefRefPtr<CefJSDialogCallback> callback, bool beforeUnload) {
+    if (HumanControlled(browser)) return false;
     for (const auto& [connection, token] : engineConnections_) {
       if (!EngineAlive(token) || !tabs_.at(engineGrants_.at(token).tab).browser->IsSame(browser)) continue;
       DialogCancel(browser->GetIdentifier());
       engineDialogs_[browser->GetIdentifier()] = {token, callback};
       auto event = JSON(@{@"url": String(browser->GetMainFrame()->GetURL().ToString()),
         @"message": String(message.ToString()), @"defaultPrompt": String(defaultText.ToString()), @"hasBrowserHandler": @YES,
-        @"type": type == JSDIALOGTYPE_PROMPT ? @"prompt" : (type == JSDIALOGTYPE_CONFIRM ? @"confirm" : @"alert")});
+        @"type": beforeUnload ? @"beforeunload" : (type == JSDIALOGTYPE_PROMPT ? @"prompt" : (type == JSDIALOGTYPE_CONFIRM ? @"confirm" : @"alert"))});
       EngineEvent(browser, "Page.javascriptDialogOpening", event.data(), event.size());
       return true; // The engine answers the callback; no AppKit modal loop.
     }
+    // The original engine has no dialog channel. A live Agent's own page may
+    // leave without blocking the Host; human pages and Viewer control retain
+    // their ordinary unsaved-work confirmation.
+    if (beforeUnload) {
+      for (const auto& [id, tab] : tabs_) {
+        if (!tab.browser->IsSame(browser)) continue;
+        const auto& owner = ownership_.owners.at(id);
+        if (ownership_.Owns(owner, id) && Alive(ownership_.runs.at(owner))) {
+          callback->Continue(true, "");
+          return true;
+        }
+        break;
+      }
+    }
     return false; // Human-only tabs retain CEF's default dialog UI.
   }
-  void DialogReset(CefRefPtr<CefBrowser> browser) { engineDialogs_.erase(browser->GetIdentifier()); }
+  void DialogReset(CefRefPtr<CefBrowser> browser) {
+    if (!engineDialogs_.erase(browser->GetIdentifier())) return;
+    auto event = JSON(@{@"result": @NO, @"userInput": @""});
+    EngineEvent(browser, "Page.javascriptDialogClosed", event.data(), event.size());
+  }
   bool DownloadBegin(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDownloadItem> item, CefRefPtr<CefBeforeDownloadCallback> callback) {
     auto found = engineDownloads_.find(browser->GetIdentifier());
     if (found == engineDownloads_.end() || !EngineAlive(found->second.token) ||

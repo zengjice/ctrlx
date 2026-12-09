@@ -15,7 +15,7 @@ enum AgentWorkflowRetryPolicy {
         }
     }
 
-    static func candidate(in run: AgentWorkflowRun) -> Candidate? {
+    static func candidate(in run: AgentWorkflowRun, configuration: AgentWorkflowRetryConfiguration = .init()) -> Candidate? {
         guard run.status == .paused, run.automaticRetrySuppressed != true, let issue = run.issue else { return nil }
         var latest: [UUID: AgentWorkflowInvocation] = [:]
         for call in run.invocations where call.round == run.round && run.activeNodeIDs.contains(call.nodeID) {
@@ -25,7 +25,10 @@ enum AgentWorkflowRetryPolicy {
         let failures = latest.values.filter { $0.status == .failed }
         guard
             !failures.isEmpty, failures.contains(where: { $0.issue == issue }),
-            failures.allSatisfy({ $0.nativeTurnID != nil && $0.issue.map(isTransient) == true }) else { return nil }
+            failures.allSatisfy({ failure in
+                guard failure.nativeTurnID != nil, let reason = failure.issue else { return false }
+                return isTransient(reason, pluginID: run.instance(for: failure)?.pluginID, configuration: configuration)
+            }) else { return nil }
         let attempt = failures.map { failure in
             run.invocations.filter { $0.round == run.round && $0.nodeID == failure.nodeID && $0.status == .failed }.count
         }.max() ?? 0
@@ -33,8 +36,9 @@ enum AgentWorkflowRetryPolicy {
         return Candidate(invocationIDs: Set(failures.map(\.id)), controlRevision: run.controlRevision, attempt: attempt)
     }
 
-    static func isTransient(_ reason: String) -> Bool {
-        let text = reason.lowercased()
+    static func isTransient(_ reason: String, pluginID: String? = nil, configuration: AgentWorkflowRetryConfiguration = .init()) -> Bool {
+        let enabledRules = configuration.enabledRules(for: pluginID)
+        let text = reason.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let permanent = [
             "unauthorized", "forbidden", "authentication", "invalid api key", "incorrect api key", "token expired",
             "quota", "usage limit", "usage_limit",
@@ -42,14 +46,28 @@ enum AgentWorkflowRetryPolicy {
             "context length", "token limit", "aborted by user", "user cancelled", "user canceled",
         ]
         guard !permanent.contains(where: text.contains) else { return false }
-        guard text.range(of: #"\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*(?!408\b|429\b)4\d{2}\b"#, options: .regularExpression) == nil else { return false }
-        let transient = [
-            "connection failed", "error sending request", "connection reset", "connection refused", "connection closed",
-            "network is unreachable", "network error", "timed out", "timeout", "temporarily unavailable",
-            "there was a network issue connecting to the server",
-            "service unavailable", "server overloaded", "rate limit", "rate_limit", "too many requests",
-        ]
-        return transient.contains(where: text.contains)
-            || text.range(of: #"\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*(?:408|429|500|502|503|504)\b"#, options: .regularExpression) != nil
+        let statusCodes = Set(text.matches(of: /\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*(\d{3})\b/).compactMap { Int($0.output.1) })
+        let locationError = text.contains("failed_precondition (code 400): user location is not supported for the api use")
+        let location = enabledRules.contains(.antigravityLocation) && locationError
+        guard !statusCodes.contains(where: { (400...499).contains($0) && $0 != 408 && $0 != 429 && !($0 == 400 && location) }) else { return false }
+        if locationError {
+            return location
+        }
+        return enabledRules.contains { rule in
+            switch rule {
+            case .connection:
+                ["connection failed", "error sending request", "connection reset", "connection refused", "connection closed", "network is unreachable", "network error"].contains(where: text.contains)
+            case .timeout:
+                text.contains("timed out") || text.contains("timeout") || !statusCodes.isDisjoint(with: [408, 504])
+            case .temporaryService:
+                ["temporarily unavailable", "service unavailable", "server overloaded"].contains(where: text.contains) || !statusCodes.isDisjoint(with: [500, 502, 503])
+            case .rateLimit:
+                ["rate limit", "rate_limit", "too many requests"].contains(where: text.contains) || statusCodes.contains(429)
+            case .antigravityNetwork:
+                text.contains("there was a network issue connecting to the server")
+            case .antigravityLocation:
+                location
+            }
+        }
     }
 }

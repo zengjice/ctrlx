@@ -2,9 +2,9 @@
 
 依赖阶段 2 完成。本阶段将跨 Agent 交接无缝整合进现有 Fork 面板，覆盖 Mac Host、Mac Viewer 与 iOS。
 
-- [x] `AgentForkSource` 与 `main`（`0daab3ed`）原生 Antigravity ACP Fork 对齐，Codex / Claude Code / Antigravity 均走同类型原生 Fork，并支持三者之间的跨 Agent 上下文交接；Quick Fork 维持仅同类型原生 Fork。
+- [x] `AgentForkSource` 与 `main`（`0daab3ed`）原生 Antigravity ACP Fork 对齐，Codex / Claude Code / Antigravity 均走同类型原生 Fork，跨 Agent 交接单独检查 Host 的 `supportsAgentHandoff`；Quick Fork 维持仅同类型原生 Fork。
 - [x] 升级 `CtrlxCommon` 中共享 `AgentForkPanel` 与 `AgentForkConfiguration`：
-  - [x] 新增 `Target Agent` 选择器（动态展示已启用且可交接的目标插件，支持 Codex / Claude Code / Antigravity 3×3 互通，其中三类同 Agent 均走原生 Fork，跨 Agent 走便携式上下文交接）。
+  - [x] 新增 `Target Agent` 选择器（动态展示已启用且可交接的目标插件，支持 Codex / Claude Code / Antigravity；同类型使用原生 Fork，不同类型交接上下文）。
   - [x] 跨 Agent 时自动切换为目标 Provider 列表、展示交接摘要与可折叠预览（支持勾选置顶 `pinnedItemIDs`）、提供 `continuationPrompt` 输入框及源忙态拦截提示。
   - [x] 同 Agent 原生 Fork 时 100% 保留原有布局、Provider 继承与文案。
 - [x] 目标 Tab 顶部新增轻量 `AgentHandoffDeliveryBanner` 提示条（`delivering` / `awaitingDelivery` 一键补发与 Mac Host 复制交接文本 / `uncertain` 警示不可重发 / `failed`），处理启动弹窗阻塞场景。

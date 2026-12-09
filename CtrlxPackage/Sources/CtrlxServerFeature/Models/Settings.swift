@@ -64,6 +64,7 @@ public enum SettingsTab: String, Sendable {
     case sidebarLayout
     case editors
     case agents
+    case workflow
     case about
 }
 
@@ -265,6 +266,56 @@ final public class AppSettings {
     }
 
     // MARK: - Behavior Settings
+
+    var workflowRetryRuleOverrides: [String: Bool] = [:] {
+        didSet {
+            if let data = try? JSONEncoder().encode(workflowRetryRuleOverrides) {
+                preferences.setData(data, Keys.workflowRetryRuleOverrides)
+            }
+        }
+    }
+
+    var enabledWorkflowRetryRules: Set<AgentWorkflowRetryRule> {
+        Set(AgentWorkflowRetryRule.allCases.filter(isWorkflowRetryEnabled))
+    }
+
+    var workflowRetryAgentTypes: [String: [String]] = [:] {
+        didSet {
+            if let data = try? JSONEncoder().encode(workflowRetryAgentTypes) {
+                preferences.setData(data, Keys.workflowRetryAgentTypes)
+            }
+        }
+    }
+
+    var workflowRetryConfiguration: AgentWorkflowRetryConfiguration {
+        .init(enabledRules: enabledWorkflowRetryRules, agentTypesByRule: workflowRetryAgentTypes.mapValues { Set($0) })
+    }
+
+    func workflowRetryAgentTypes(for rule: AgentWorkflowRetryRule) -> Set<String>? {
+        workflowRetryAgentTypes[rule.rawValue].map { Set($0) }
+    }
+
+    func setWorkflowRetryAgentTypes(_ types: Set<String>?, for rule: AgentWorkflowRetryRule) {
+        workflowRetryAgentTypes[rule.rawValue] = types?.sorted()
+    }
+
+    func setWorkflowRetryAgentSelected(_ selected: Bool, pluginID: String, for rule: AgentWorkflowRetryRule, allPluginIDs: Set<String>) {
+        var types = workflowRetryAgentTypes(for: rule) ?? allPluginIDs
+        if selected {
+            types.insert(pluginID)
+        } else {
+            types.remove(pluginID)
+        }
+        setWorkflowRetryAgentTypes(types, for: rule)
+    }
+
+    func isWorkflowRetryEnabled(_ rule: AgentWorkflowRetryRule) -> Bool {
+        workflowRetryRuleOverrides[rule.rawValue] ?? rule.isEnabledByDefault
+    }
+
+    func setWorkflowRetryEnabled(_ enabled: Bool, for rule: AgentWorkflowRetryRule) {
+        workflowRetryRuleOverrides[rule.rawValue] = enabled
+    }
 
     /// Host-owned defaults for newly detected Agent sessions; live pane overrides stay independent.
     var yoloModeDefaultPluginIDs: Set<String> = [] {
@@ -535,6 +586,12 @@ final public class AppSettings {
     // MARK: - Initialization
 
     public init() {
+        if let data = preferences.data(Keys.workflowRetryAgentTypes), let saved = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            self.workflowRetryAgentTypes = saved
+        }
+        if let data = preferences.data(Keys.workflowRetryRuleOverrides), let saved = try? JSONDecoder().decode([String: Bool].self, from: data) {
+            self.workflowRetryRuleOverrides = saved
+        }
         self.orbieShortcutRaw = preferences.string(Keys.orbieShortcut)
         self.yoloModeDefaultPluginIDs = Set(Self.loadCodable(from: preferences, key: Keys.yoloModeDefaultPluginIDs))
         self.debugModeEnabled = preferences.optionalBool(Keys.debugModeEnabled) ?? false
@@ -665,6 +722,8 @@ final public class AppSettings {
     // MARK: - Keys
 
     public enum Keys: String {
+        case workflowRetryAgentTypes
+        case workflowRetryRuleOverrides
         case yoloModeDefaultPluginIDs
         case orbieShortcut
         case debugModeEnabled

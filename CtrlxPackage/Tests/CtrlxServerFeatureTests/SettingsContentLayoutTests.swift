@@ -54,7 +54,7 @@ struct SettingsContentLayoutTests {
 
             for size in [CGSize(width: 760, height: 520), CGSize(width: 900, height: 600), CGSize(width: 1_100, height: 700)] {
                 window.setContentSize(size)
-                for tab in [SettingsTab.appearance, .browser, .cache, .sidebarLayout, .editors, .agents, .relay, .remoteAccess, .remoteHosts, .about, .appearance, .sidebarLayout] {
+                for tab in [SettingsTab.appearance, .browser, .cache, .sidebarLayout, .editors, .agents, .workflow, .relay, .remoteAccess, .remoteHosts, .about, .appearance, .sidebarLayout] {
                     coordinator.settings.selectedSettingsTab = tab
                     try await Task.sleep(for: .milliseconds(100))
                     host.layoutSubtreeIfNeeded()

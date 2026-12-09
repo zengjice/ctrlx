@@ -244,6 +244,10 @@ class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
       const CefString& message, const CefString& defaultText, CefRefPtr<CefJSDialogCallback> callback, bool&) override {
     return AgentBrowserDialog(browser, type, message, defaultText, callback);
   }
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser, const CefString& message,
+      bool, CefRefPtr<CefJSDialogCallback> callback) override {
+    return AgentBrowserDialog(browser, JSDIALOGTYPE_CONFIRM, message, "", callback, true);
+  }
   void OnResetDialogState(CefRefPtr<CefBrowser> browser) override { AgentBrowserDialogReset(browser); }
   bool OnBeforeDownload(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDownloadItem> item,
       const CefString& suggestedName, CefRefPtr<CefBeforeDownloadCallback> callback) override {

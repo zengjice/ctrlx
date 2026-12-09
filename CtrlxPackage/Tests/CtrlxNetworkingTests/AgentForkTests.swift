@@ -218,7 +218,7 @@ struct AgentForkTests {
         let agy = try #require(AgentForkSource(pane: agyPane))
         #expect(agy.supportsFork)
         #expect(agy.supportsHandoff)
-        #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: false) == true)
+        #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: false))
         #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: true) == true)
         #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: false) == nil)
         #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: true) == nil)

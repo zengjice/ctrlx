@@ -656,7 +656,6 @@ struct AgentHandoffServiceTests {
                 return .init(command: .init(command: "agy", args: ["--conversation", "child"], env: [:]))
             }
         }
-
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -694,14 +693,14 @@ struct AgentHandoffServiceTests {
             readinessPollInterval: .milliseconds(10)
         )
 
-        var nativeLaunchDir: String?
+        var nativeLaunchDirs: [String?] = []
         let forkService = AgentForkService(
             source: { _ in agySource },
             core: { $0 == "antigravity" ? agyForkCore : nil },
             refresh: { },
             sourceInvocation: { _ in AgentResumeInvocation(executable: "/usr/local/bin/agy", arguments: [], version: "1.5.26") },
             launch: { _, _, prepared, _, _, _ in
-                nativeLaunchDir = prepared.workingDirectory
+                nativeLaunchDirs.append(prepared.workingDirectory)
                 return "%77"
             },
             prepareHandoff: { source, pane in await handoffService.prepare(source, expectedWorkspacePane: pane) },
@@ -717,7 +716,8 @@ struct AgentHandoffServiceTests {
             // 1. Prepare must NOT call mutating commandForFork even when sourceSettings == nil.
             let prep = try await forkService.prepare(agySource)
             #expect(prep.handoffPreview?.totalItemCount == 2)
-            #expect(prep.handoffTargets?.first(where: { $0.pluginID == "antigravity" })?.isNativeFork == true)
+            let nativeTarget = try #require(prep.handoffTargets?.first(where: { $0.pluginID == "antigravity" }))
+            #expect(nativeTarget.isNativeFork)
             #expect(await agyForkCore.validateCalls == ["/repo"])
             #expect(await agyForkCore.forkCalls.isEmpty)
 
@@ -728,16 +728,17 @@ struct AgentHandoffServiceTests {
                 targetPluginID: "antigravity"
             ))
             #expect(nativePane == "%77")
-            #expect(nativeLaunchDir == "/repo/.worktrees/feat-agy")
+            #expect(nativeLaunchDirs == ["/repo/.worktrees/feat-agy"])
             #expect(await agyForkCore.forkCalls == ["/repo/.worktrees/feat-agy"])
 
-            // 3. Cross-Agent handoff from Antigravity to Codex routes through AgentHandoffService.
+            // 3. Cross-Agent handoff from Antigravity to Codex routes through AgentHandoffService without native Fork launch.
             let handoffPane = try await forkService.fork(.init(
                 source: agySource,
                 targetPluginID: "codex",
                 continuationPrompt: "Implement the design"
             ))
             #expect(handoffPane == "%88")
+            #expect(nativeLaunchDirs == ["/repo/.worktrees/feat-agy"])
         }
         await handoffService.shutdown()
     }

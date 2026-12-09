@@ -330,12 +330,14 @@ struct AgentForkConfigurationTests {
         }
     #endif
 
-    @Test("Antigravity is included for native Fork and ordered by focus rank across legacy and handoff Hosts")
-    func antigravityIncludedForNativeForkAndHandoff() {
+    @Test("Antigravity native Fork remains available with or without cross-Agent handoff capability")
+    func antigravityNativeForkWithHandoffCapability() {
         let agy = pane("%9", index: 9, agent: "antigravity")
         let codex = pane("%1", index: 1, agent: "codex")
+        // Native Fork does not require the separate cross-Agent handoff capability.
         #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").map(\.paneID) == ["%9"])
         #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9").map(\.paneID) == ["%9", "%1"])
+        // Handoff support preserves the same native source ordering.
         #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9", hostSupportsHandoff: true).map(\.paneID) == ["%9"])
         #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9", hostSupportsHandoff: true).map(\.paneID) == ["%9", "%1"])
         #expect(AgentForkSource.unavailableReason(panes: [agy], hostSupportsHandoff: false) == nil)
@@ -459,6 +461,7 @@ struct AgentForkConfigurationTests {
             targetPluginID: "antigravity"
         )
         #expect(!agyNativeFork.isCrossAgentHandoff)
+        #expect(agyNativeFork.targetPluginID == nil)
         #expect(agyNativeFork.inheritsSourceConfiguration == true)
         let agyToClaude = try config.forkRequest(
             source: agy,

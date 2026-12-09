@@ -40,7 +40,7 @@ void AgentBrowserCancelHumanInput(CefRefPtr<CefBrowser> browser);
 void RequestRemoteBrowserTab(NSString* tab, NSData* request, void (^completion)(NSData*, NSString*));
 bool AgentBrowserDownloadBegin(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefBeforeDownloadCallback>);
 void AgentBrowserDownloadUpdate(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefDownloadItemCallback>);
-bool AgentBrowserDialog(CefRefPtr<CefBrowser>, cef_jsdialog_type_t, const CefString&, const CefString&, CefRefPtr<CefJSDialogCallback>);
+bool AgentBrowserDialog(CefRefPtr<CefBrowser>, cef_jsdialog_type_t, const CefString&, const CefString&, CefRefPtr<CefJSDialogCallback>, bool beforeUnload = false);
 void AgentBrowserDialogReset(CefRefPtr<CefBrowser>);
 
 #ifdef CTRLX_UPSTREAM_BROWSER_PROBE
