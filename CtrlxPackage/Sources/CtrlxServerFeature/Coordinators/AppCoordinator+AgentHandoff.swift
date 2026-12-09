@@ -1,0 +1,361 @@
+import CtrlxCommon
+import CtrlxNetworking
+import CtrlxPluginProtocol
+import Dependencies
+import Foundation
+import Logging
+
+private let handoffLogger = Logger(label: "com.jicezeng.ctrlx.agent-handoff")
+
+extension AppCoordinator {
+    func setupAgentHandoff(paths: CtrlxPaths) async {
+        await stopAgentHandoff()
+        let store = AgentHandoffStore(directory: paths.stateRoot.appendingPathComponent("AgentHandoff"))
+        let service = AgentHandoffService(
+            store: store,
+            inspectSource: { [weak self] source, expectedWorkspacePane, expectedRuntimeID in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.inspectHandoffSource(
+                    source,
+                    expectedWorkspacePane: expectedWorkspacePane,
+                    expectedRuntimeID: expectedRuntimeID
+                )
+            },
+            targetPlugins: { [weak self] in
+                guard let self else { return [] }
+                return await self.handoffTargetPlugins()
+            },
+            launchTarget: { [weak self] source, windowName, prepared, targetPluginID, targetProviderID in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.launchHandoffTarget(
+                    source: source,
+                    windowName: windowName,
+                    prepared: prepared,
+                    targetPluginID: targetPluginID,
+                    targetProviderID: targetProviderID
+                )
+            },
+            paneExists: { [weak self] paneID, expectedWorkspacePane in
+                guard let self else { return false }
+                let panes = await self.tmuxService.refreshPanes()
+                self.windowManager.updatePaneStates(from: panes)
+                guard let pane = panes.first(where: { $0.paneId == paneID }) else { return false }
+                if let expectedWorkspacePane, let current = pane.workspaceIdentity {
+                    return expectedWorkspacePane.isSamePane(as: current)
+                }
+                return true
+            },
+            discoverTarget: { [weak self] paneID, expectedWorkspacePane, targetPluginID in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.discoverHandoffTarget(
+                    paneID: paneID,
+                    expectedWorkspacePane: expectedWorkspacePane,
+                    targetPluginID: targetPluginID
+                )
+            },
+            sendMessage: { [weak self] message in
+                guard let messages = await self?.agentMessages else {
+                    throw AgentForkError("Agent messaging is unavailable on this Host.")
+                }
+                try await messages.send(message)
+                return try await messages.store.message(message.id)
+            },
+            lookupMessage: { [weak self] id in
+                guard let messages = await self?.agentMessages else { return nil }
+                return try await messages.store.message(id)
+            },
+            authorizeReader: { [weak self] record, peer in
+                guard let self else { return false }
+                return await self.authorizeHandoffContextReader(record: record, peer: peer)
+            },
+            isMessagingReady: { [weak self] in
+                self?.agentMessages != nil && self?.agentRuntimeCatalog != nil
+            }
+        )
+        agentHandoffService = service
+
+        do {
+            try await service.start()
+            await publishHandoffPresentation(store: store)
+        } catch {
+            handoffLogger.error("Could not initialize Agent handoff storage: \(error)")
+        }
+
+        agentHandoffPresentationTask = Task { @MainActor [weak self] in
+            for await _ in await store.changes() {
+                guard !Task.isCancelled, let self else { return }
+                await self.publishHandoffPresentation(store: store)
+            }
+        }
+
+        if let messages = agentMessages {
+            agentHandoffMessageObserverTask = Task { @MainActor [weak self] in
+                for await _ in await messages.store.changes() {
+                    guard !Task.isCancelled, let self else { return }
+                    await self.agentHandoffService?.reconcileMessageStates()
+                }
+            }
+        }
+    }
+
+    func stopAgentHandoff() async {
+        agentHandoffPresentationTask?.cancel()
+        agentHandoffPresentationTask = nil
+        agentHandoffMessageObserverTask?.cancel()
+        agentHandoffMessageObserverTask = nil
+        _ = windowManager.applyHandoffPresentation([:])
+        await agentHandoffService?.shutdown()
+        agentHandoffService = nil
+    }
+
+    func retryAgentHandoffDelivery(
+        _ request: RetryAgentHandoffDelivery,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil
+    ) async throws -> String {
+        guard let agentHandoffService else {
+            throw AgentForkError("Agent handoff is unavailable on this Host.")
+        }
+        return try await agentHandoffService.retryDelivery(request, expectedWorkspacePane: expectedWorkspacePane)
+    }
+
+    func handoffRenderedPrompt(handoffID: UUID) async -> String? {
+        guard let service = agentHandoffService else { return nil }
+        return try? await service.store.record(id: handoffID)?.renderedPrompt
+    }
+
+    func handleHandoffContextRead(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
+        guard let agentHandoffService else {
+            return .internalError(id: request.id, "Agent handoff storage is not ready on this Host.")
+        }
+        return await agentHandoffService.handleContextRead(request, peer: peer)
+    }
+
+    // MARK: - Host Integration Helpers
+
+    private func publishHandoffPresentation(store: AgentHandoffStore) async {
+        do {
+            let statuses = try await store.panePresentations()
+            if windowManager.applyHandoffPresentation(statuses) {
+                await connectedViewerManager?.pushSessionStateToAll()
+            }
+        } catch {
+            handoffLogger.error("Could not update handoff pane status: \(error)")
+        }
+    }
+
+    private func inspectHandoffSource(
+        _ source: AgentForkSource,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        expectedRuntimeID: String?
+    ) async throws -> AgentHandoffService.SourceInspection {
+        try? await synchronizeAgentIngress()
+        let identity = try await captureAgentForkIdentity(source, runtimeID: expectedRuntimeID)
+        if let expectedWorkspacePane, let current = identity.source.workspaceIdentity, !expectedWorkspacePane.isSamePane(as: current) {
+            throw AgentForkError("The source pane changed. Reopen Fork for the current Agent.")
+        }
+        guard let registry = pluginRegistry, let exporter = registry.core(identity.source.pluginID) as? any AgentContextExporting else {
+            throw AgentForkError("Context handoff is not available for '\(identity.source.pluginID)'.")
+        }
+        let displayName = registry.manifest(identity.source.pluginID)?.displayName ?? identity.source.pluginID
+        let unavailableReason = await handoffSourceUnavailableReason(for: identity)
+        @Dependency(WorkspaceAgentProcessClient.self) var processes
+        let invocation = try await processes.invocation(identity.processID, identity.runtimeID)
+        return AgentHandoffService.SourceInspection(
+            identity: identity,
+            exporter: exporter,
+            invocation: invocation,
+            displayName: displayName,
+            unavailableReason: unavailableReason
+        )
+    }
+
+    private func handoffSourceUnavailableReason(for identity: AgentSessionIdentity) async -> String? {
+        guard let pane = windowManager.paneStates[identity.source.paneID] else {
+            return "The source Agent pane is no longer available."
+        }
+        if pane.agentSession?.state.isActiveWorking == true {
+            return "Wait for the source Agent to finish its current turn before handing off context."
+        }
+        if pane.agentSession?.hasPendingQuestions == true || pane.agentSession?.state.openForm != nil {
+            return "Answer or dismiss the source Agent's pending question before handing off context."
+        }
+        if pane.editorSession != nil {
+            return "Close the active prompt editor in the source Agent before handing off context."
+        }
+        if let workspace = identity.source.workspaceIdentity {
+            if let store = agentWorkflowStore, let archive = try? await store.snapshot() {
+                let inActiveWorkflow = archive.runs.contains { run in
+                    !run.status.isTerminal && run.instances.contains { $0.workspacePane.isSamePane(as: workspace) }
+                }
+                if inActiveWorkflow {
+                    return "This Agent is participating in an active Workflow. Pause or finish the Workflow before handing off."
+                }
+            }
+            if let hostID = agentRuntimeCatalog?.hostID, let messages = agentMessages {
+                let agentID = AgentID(hostID: hostID, paneID: workspace.paneID)
+                if let issue = try? await messages.availability(agentID) {
+                    return issue
+                }
+            }
+        }
+        return nil
+    }
+
+    private func handoffTargetPlugins() async -> [AgentHandoffService.TargetPluginInfo] {
+        guard let registry = pluginRegistry else { return [] }
+        var infos: [AgentHandoffService.TargetPluginInfo] = []
+        for pluginID in AgentHandoffService.supportedPluginOrder {
+            let core = registry.core(pluginID)
+            let displayName = registry.manifest(pluginID)?.displayName ?? Self.fallbackDisplayName(for: pluginID)
+            let providers: [AgentProviderOption]
+            let defaultProviderID: String?
+            if let selecting = core as? any AgentProviderSelecting {
+                providers = await selecting.providerOptions()
+                defaultProviderID = agentProviderPresentation(id: pluginID).defaultProviderID
+            } else {
+                let presentation = agentProviderPresentation(id: pluginID)
+                providers = presentation.options
+                defaultProviderID = presentation.defaultProviderID
+            }
+            infos.append(AgentHandoffService.TargetPluginInfo(
+                pluginID: pluginID,
+                displayName: displayName,
+                core: core,
+                providers: providers,
+                defaultProviderID: defaultProviderID
+            ))
+        }
+        return infos
+    }
+
+    private func launchHandoffTarget(
+        source: AgentForkSource,
+        windowName: String,
+        prepared: RoomLaunchPreparation,
+        targetPluginID: String,
+        targetProviderID: String?
+    ) async throws -> AgentHandoffService.LaunchedTarget {
+        let shortcutDefaults = newAgentModelShortcuts(pluginID: targetPluginID, providerID: targetProviderID)
+        let agentLaunch = try tmuxService.agentLaunch(prepared)
+        let paneID = try await tmuxService.newWindow(
+            sessionName: source.sessionName,
+            workingDirectory: prepared.workingDirectory,
+            windowName: windowName,
+            runCommand: agentLaunch?.command,
+            launchPayload: agentLaunch?.payload,
+            forceLoginShell: true,
+            expectedWorkspacePane: source.workspaceIdentity,
+            expectedSourcePaneID: source.paneID
+        )
+        for attempt in 0..<PaneSurfaceRetry.attempts {
+            let panes = await tmuxService.refreshPanes()
+            windowManager.updatePaneStates(from: panes)
+            if panes.contains(where: { $0.paneId == paneID }) {
+                break
+            }
+            if attempt < PaneSurfaceRetry.attempts - 1 {
+                try await Task.sleep(for: PaneSurfaceRetry.delay)
+            }
+        }
+        let captured = try? await tmuxService.captureWorkspacePane(target: paneID)
+        if let captured {
+            agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
+        }
+        await connectedViewerManager?.pushSessionStateToAll()
+        return AgentHandoffService.LaunchedTarget(paneID: paneID, workspacePane: captured?.identity)
+    }
+
+    private func discoverHandoffTarget(
+        paneID: String,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        targetPluginID: String
+    ) async throws -> AgentHandoffService.TargetDiscovery {
+        guard let catalog = agentRuntimeCatalog else {
+            throw AgentForkError("The Agent runtime catalog is unavailable.")
+        }
+        let instances = try await catalog.snapshot(refresh: true)
+        guard
+            let instance = instances.first(where: { candidate in
+                candidate.paneID == paneID
+                    && candidate.pluginID == targetPluginID
+                    && (expectedWorkspacePane == nil || expectedWorkspacePane?.isSamePane(as: candidate.workspacePane) == true)
+            }) else {
+            return AgentHandoffService.TargetDiscovery(
+                instance: nil,
+                issue: "Waiting for the target Agent to start and open its input prompt."
+            )
+        }
+        return AgentHandoffService.TargetDiscovery(
+            instance: instance,
+            issue: instance.capabilityIssue ?? instance.inputIssue
+        )
+    }
+
+    private func authorizeHandoffContextReader(record: AgentHandoffRecord, peer: PluginIngressPeer) async -> Bool {
+        guard let registry = pluginRegistry else { return false }
+        @Dependency(AgentSessionIdentityClient.self) var identities
+
+        // Fast path: caller descends directly from the bound target Agent process.
+        if
+            let paneID = record.targetPaneID,
+            let boundPID = record.targetProcessID,
+            let boundRuntimeID = record.targetProcessRuntimeID,
+            peer.contains(processID: boundPID, runtimeID: boundRuntimeID) {
+            guard
+                identities.runtimeID(String(boundPID)) == boundRuntimeID,
+                let detected = await tmuxService.detectAgentPanesIfAvailable(
+                    processNamesByPlugin: registry.processNamesByPlugin,
+                    refreshSnapshot: true
+                ),
+                let process = detected[paneID],
+                process.pluginID == record.targetPluginID,
+                process.processIDs.contains(String(boundPID)) else {
+                return false
+            }
+            if let boundConversation = record.targetConversationID, !boundConversation.isEmpty {
+                if CodexProcessSessionReader.supports(pluginID: record.targetPluginID) {
+                    guard await identities.codexOwnsSession(String(boundPID), boundRuntimeID, boundConversation) else {
+                        return false
+                    }
+                } else {
+                    guard
+                        let state = windowManager.paneStates[paneID],
+                        let native = await identities.currentIdentity(in: state, detected: process),
+                        native.processID == String(boundPID),
+                        native.runtimeID == boundRuntimeID,
+                        native.source.sessionID.lowercased() == boundConversation.lowercased() else {
+                        return false
+                    }
+                }
+                guard identities.runtimeID(String(boundPID)) == boundRuntimeID else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // Resumed-conversation path: target Agent restarted into the exact same accepted conversation.
+        guard
+            let boundConversation = record.targetConversationID, !boundConversation.isEmpty,
+            let catalog = agentRuntimeCatalog,
+            let instances = try? await catalog.snapshot(refresh: true),
+            let matching = instances.first(where: {
+                $0.pluginID == record.targetPluginID
+                    && $0.conversationID.lowercased() == boundConversation.lowercased()
+                    && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID)
+            }),
+            let live = try? await inspectWorkflowInstance(matching, verifyNativeWriter: true) else {
+            return false
+        }
+        return live.matchesBinding(matching) && live.conversationID.lowercased() == boundConversation.lowercased()
+    }
+
+    private static func fallbackDisplayName(for pluginID: String) -> String {
+        switch pluginID {
+        case "codex": "Codex"
+        case "claude-code": "Claude Code"
+        case "antigravity": "Antigravity"
+        default: pluginID
+        }
+    }
+}

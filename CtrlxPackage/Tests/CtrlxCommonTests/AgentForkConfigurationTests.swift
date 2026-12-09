@@ -329,4 +329,231 @@ struct AgentForkConfigurationTests {
             return (title, isEnabled, action)
         }
     #endif
+
+    @Test("Antigravity native Fork remains available with or without cross-Agent handoff capability")
+    func antigravityNativeForkWithHandoffCapability() {
+        let agy = pane("%9", index: 9, agent: "antigravity")
+        let codex = pane("%1", index: 1, agent: "codex")
+        // Native Fork does not require the separate cross-Agent handoff capability.
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9").map(\.paneID) == ["%9"])
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9").map(\.paneID) == ["%9", "%1"])
+        // Handoff support preserves the same native source ordering.
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy], focusedPaneID: "%9", hostSupportsHandoff: true).map(\.paneID) == ["%9"])
+        #expect(AgentForkConfiguration.orderedSources(panes: [agy, codex], focusedPaneID: "%9", hostSupportsHandoff: true).map(\.paneID) == ["%9", "%1"])
+        #expect(AgentForkSource.unavailableReason(panes: [agy], hostSupportsHandoff: false) == nil)
+        #expect(AgentForkSource.unavailableReason(panes: [agy], hostSupportsHandoff: true) == nil)
+    }
+
+    @Test("Cross-Agent handoff request builds cleanly, isolates native Fork from busy handoff gate, and enforces Host capability")
+    func crossAgentHandoffConfiguration() throws {
+        let codex = try #require(AgentForkSource(pane: pane("%1", index: 1, agent: "codex")))
+        let agy = try #require(AgentForkSource(pane: pane("%2", index: 2, agent: "antigravity")))
+        let directorySource = RoomDirectorySource(id: "host", list: { _ in throw CancellationError() })
+        let config = AgentForkConfiguration(
+            sources: [codex, agy],
+            directorySource: directorySource,
+            hostSupportsHandoff: true,
+            prepare: { .init(source: $0, worktree: nil) },
+            fork: { _ in }
+        )
+
+        let targets: [AgentHandoffTargetOption] = [
+            .init(pluginID: "codex", displayName: "Codex", isNativeFork: true, providers: [.init(id: "openai", name: "OpenAI")]),
+            .init(pluginID: "claude-code", displayName: "Claude Code", isNativeFork: false, providers: [.init(id: "anthropic", name: "Anthropic")], defaultProviderID: "anthropic"),
+            .init(pluginID: "antigravity", displayName: "Antigravity", isNativeFork: false, unavailableReason: "Enable Antigravity in Settings."),
+        ]
+        let preparedCodex = AgentForkPreparation(
+            source: codex,
+            worktree: .init(repositoryRoot: "/Host/repo", primaryRoot: "/Host/repo", head: "HEAD", relativeDirectory: "", hasUncommittedChanges: false),
+            sourceSettings: .init(providerID: "openai", modelSelection: nil),
+            handoffTargets: targets,
+            handoffPreview: .init(
+                sourcePluginID: "codex",
+                sourceDisplayName: "Codex",
+                totalItemCount: 4,
+                includedItemCount: 4,
+                omittedItemCount: 0,
+                estimatedBytes: 1_024,
+                targetMaximumInputBytes: 64_000,
+                truncated: false
+            )
+        )
+        #expect(config.defaultTargetPluginID(for: codex, preparation: preparedCodex) == "codex")
+
+        // Cross-Agent request sets targetPluginID, never inherits source configuration, and carries target provider + prompt + pins.
+        let handoff = try config.forkRequest(
+            source: codex,
+            preparation: preparedCodex,
+            destination: .otherDirectory("/Other"),
+            name: "claude-handoff",
+            allowUncommittedChanges: false,
+            targetProviderID: "anthropic",
+            targetPluginID: "claude-code",
+            continuationPrompt: "  Continue fixing tests  ",
+            pinnedItemIDs: ["item-2"]
+        )
+        #expect(handoff.isCrossAgentHandoff)
+        #expect(handoff.targetPluginID == "claude-code")
+        #expect(handoff.targetProviderID == "anthropic")
+        #expect(handoff.inheritsSourceConfiguration == nil)
+        #expect(handoff.workingDirectory == "/Other")
+        #expect(handoff.continuationPrompt == "Continue fixing tests")
+        #expect(handoff.pinnedItemIDs == ["item-2"])
+
+        // Unavailable target plugin is rejected.
+        #expect(throws: AgentForkError.self) {
+            _ = try config.forkRequest(
+                source: codex,
+                preparation: preparedCodex,
+                name: "agy",
+                allowUncommittedChanges: false,
+                targetProviderID: nil,
+                targetPluginID: "antigravity"
+            )
+        }
+
+        // Busy handoff blocks cross-Agent handoff while STILL allowing same-Agent native Fork!
+        let busyPrepared = AgentForkPreparation(
+            source: codex,
+            worktree: nil,
+            sourceSettings: .init(providerID: "openai", modelSelection: nil),
+            handoffTargets: targets,
+            handoffUnavailableReason: "Wait for the source Agent to finish its current turn."
+        )
+        #expect(throws: AgentForkError.self) {
+            _ = try config.forkRequest(
+                source: codex,
+                preparation: busyPrepared,
+                name: "claude-handoff",
+                allowUncommittedChanges: false,
+                targetProviderID: nil,
+                targetPluginID: "claude-code"
+            )
+        }
+        let nativeWhileBusy = try config.forkRequest(
+            source: codex,
+            preparation: busyPrepared,
+            name: "codex-native",
+            allowUncommittedChanges: false,
+            targetProviderID: "openai",
+            targetPluginID: "codex"
+        )
+        #expect(!nativeWhileBusy.isCrossAgentHandoff)
+        #expect(nativeWhileBusy.inheritsSourceConfiguration == true)
+
+        // Same-Agent Antigravity requests use its native Fork.
+        let preparedAgy = AgentForkPreparation(
+            source: agy,
+            worktree: nil,
+            handoffTargets: [
+                .init(pluginID: "antigravity", displayName: "Antigravity", isNativeFork: true),
+                .init(pluginID: "claude-code", displayName: "Claude Code", isNativeFork: false),
+            ]
+        )
+        #expect(config.defaultTargetPluginID(for: agy, preparation: preparedAgy) == "antigravity")
+        let agyFork = try config.forkRequest(
+            source: agy,
+            preparation: preparedAgy,
+            name: "agy-fork",
+            allowUncommittedChanges: false,
+            targetProviderID: nil,
+            targetPluginID: "antigravity"
+        )
+        #expect(!agyFork.isCrossAgentHandoff)
+        #expect(agyFork.targetPluginID == nil)
+
+        // Legacy Host (hostSupportsHandoff == false) refuses cross-Agent handoff.
+        let legacyConfig = AgentForkConfiguration(
+            sources: [codex],
+            hostSupportsHandoff: false,
+            prepare: { .init(source: $0, worktree: nil) },
+            fork: { _ in }
+        )
+        #expect(throws: AgentForkError.self) {
+            _ = try legacyConfig.forkRequest(
+                source: codex,
+                preparation: preparedCodex,
+                name: "blocked",
+                allowUncommittedChanges: false,
+                targetProviderID: nil,
+                targetPluginID: "claude-code"
+            )
+        }
+
+        // Cross-Agent handoff is rejected when preparation did not supply handoffTargets.
+        let noTargetsPrepared = AgentForkPreparation(source: codex, worktree: nil, handoffTargets: nil)
+        #expect(throws: AgentForkError.self) {
+            _ = try config.forkRequest(
+                source: codex,
+                preparation: noTargetsPrepared,
+                name: "missing-targets",
+                allowUncommittedChanges: false,
+                targetProviderID: nil,
+                targetPluginID: "claude-code"
+            )
+        }
+
+        // CRLF / CR line endings in continuationPrompt are normalized cleanly instead of tripping control-char validation.
+        let crlfRequest = try config.forkRequest(
+            source: codex,
+            preparation: preparedCodex,
+            name: "crlf-ok",
+            allowUncommittedChanges: false,
+            targetProviderID: "anthropic",
+            targetPluginID: "claude-code",
+            continuationPrompt: "Step 1\r\nStep 2\rStep 3"
+        )
+        #expect(crlfRequest.continuationPrompt == "Step 1\nStep 2\nStep 3")
+        #expect(throws: AgentForkError.self) {
+            _ = try config.forkRequest(
+                source: codex,
+                preparation: preparedCodex,
+                name: "ctrl-char",
+                allowUncommittedChanges: false,
+                targetProviderID: "anthropic",
+                targetPluginID: "claude-code",
+                continuationPrompt: "Bad\u{001B}[31mEscape"
+            )
+        }
+    }
+
+    @Test("RoomStore gates cross-Agent handoff separately from native Fork and clears on downgrade")
+    func roomStoreHandoffCapabilityGate() {
+        let store = RoomStore()
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true))
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true) == nil)
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresHandoff: true)?.contains("Update") == true)
+
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true, supportsAgentHandoff: true))
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresHandoff: true) == nil)
+
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true))
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresHandoff: true)?.contains("Update") == true)
+    }
+
+    #if os(macOS)
+        @Test("AgentHandoffDeliveryBanner renders cleanly across all delivery statuses")
+        func deliveryBannerRendersAllStatuses() {
+            _ = NSApplication.shared
+            for deliveryStatus: AgentHandoffDeliveryStatus in [.delivering, .awaitingDelivery, .uncertain, .failed] {
+                let status = AgentHandoffPaneStatus(
+                    handoffID: UUID(),
+                    sourcePluginID: "codex",
+                    targetPluginID: "claude-code",
+                    status: deliveryStatus,
+                    message: "Status: \(deliveryStatus.rawValue)",
+                    canRetry: deliveryStatus == .awaitingDelivery
+                )
+                let host = NSHostingView(rootView: AgentHandoffDeliveryBanner(
+                    status: status,
+                    paneID: "%9",
+                    isConnected: true,
+                    onRetry: { _ in },
+                    onCopy: { _ in "rendered context" }
+                ))
+                host.layoutSubtreeIfNeeded()
+                #expect(host.fittingSize.height > 0)
+            }
+        }
+    #endif
 }

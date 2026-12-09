@@ -121,7 +121,7 @@ actor AgentRuntimeCatalog {
         if let evidence = bridges.first(where: { $0.matchesProcess(instance) }) {
             return evidence.issue
         }
-        if allowsFirstSubmission, CodexProcessSessionReader.supports(pluginID: instance.pluginID) {
+        if allowsFirstSubmission, AgentWorkflowBridgeEvidence.defersHookUntilFirstPrompt(pluginID: instance.pluginID) {
             return nil
         }
         return "This Agent has not confirmed its CtrlX hook. Refresh its hooks or submit a normal prompt before sending here."

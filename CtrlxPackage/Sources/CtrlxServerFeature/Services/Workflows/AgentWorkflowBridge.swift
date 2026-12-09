@@ -6,7 +6,14 @@ struct AgentWorkflowBridgeEvidence: Codable, Equatable, Sendable {
     /// These CLIs allocate their first native conversation only after input.
     /// Binding still requires the authenticated writer and exact delivered text.
     static func createsConversationOnFirstInput(pluginID: String) -> Bool {
-        CodexProcessSessionReader.supports(pluginID: pluginID) || pluginID == "opencode"
+        CodexProcessSessionReader.supports(pluginID: pluginID) || pluginID == "opencode" || pluginID == "antigravity"
+    }
+
+    /// Codex and Antigravity emit their first native hook (SessionStart /
+    /// PreInvocation) only after the first prompt is submitted. Receipt and
+    /// completion verification still require this process's observed evidence.
+    static func defersHookUntilFirstPrompt(pluginID: String) -> Bool {
+        CodexProcessSessionReader.supports(pluginID: pluginID) || pluginID == "antigravity"
     }
 
     let pluginID: String
@@ -47,9 +54,9 @@ extension AgentWorkflowStore {
 
     func bridgeIssue(for instance: AgentWorkflowInstance, allowsFirstSubmission: Bool = false) throws -> String? {
         guard let evidence = try load().bridgeEvidence?.first(where: { $0.matchesProcess(instance) }) else {
-            // Codex starts hooks on its first prompt, including after resume.
+            // Codex and Antigravity start hooks on their first prompt, including after resume.
             // Receipt and completion checks still require this process's evidence.
-            if allowsFirstSubmission, CodexProcessSessionReader.supports(pluginID: instance.pluginID) {
+            if allowsFirstSubmission, AgentWorkflowBridgeEvidence.defersHookUntilFirstPrompt(pluginID: instance.pluginID) {
                 return nil
             }
             return "This Agent has not confirmed its workflow hook. Update its CtrlX plugin, then restart the Agent or submit a normal prompt before starting a workflow."

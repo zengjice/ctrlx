@@ -932,7 +932,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
 
     /// Returns all CODEX_HOME roots to scan/watch: the default root plus any
     /// additional roots from settings.
-    private func codexHomeRoots() -> [URL] {
+    func codexHomeRoots() -> [URL] {
         [distribution.defaultHome()] + settings.additionalConfigFolders.map {
             URL(fileURLWithPath: $0).standardizedFileURL
         }

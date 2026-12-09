@@ -88,6 +88,12 @@ struct AgentWorkflowBridgeTests {
         var claude = AgentWorkflowObservation(instance)
         claude.pluginID = "claude-code"
         #expect(try await f.store.bridgeIssue(for: claude.instance(hostID: instance.hostID, id: instance.id), allowsFirstSubmission: true) != nil)
+        var agy = AgentWorkflowObservation(instance)
+        agy.pluginID = "antigravity"
+        let agyInstance = agy.instance(hostID: instance.hostID, id: instance.id)
+        #expect(AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: "antigravity"))
+        #expect(try await f.store.bridgeIssue(for: agyInstance, allowsFirstSubmission: true) == nil)
+        #expect(try await f.store.bridgeIssue(for: agyInstance, allowsFirstSubmission: false) != nil)
         for version in [0, 2] {
             #expect(try await f.record(f.event(version: version)))
             #expect(try await f.store.bridgeIssue(for: instance, allowsFirstSubmission: true) != nil)

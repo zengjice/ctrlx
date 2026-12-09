@@ -69,6 +69,9 @@ struct WindowTabMenuStateTests {
         after = before
         after.logoutUnavailableReason = "Update this Host"
         #expect(after != before)
+        after = before
+        after.hostSupportsAgentHandoff = true
+        #expect(after != before)
     }
 
     @Test("Browser loading and unrelated tabs do not reset the menu; visible tab changes do")

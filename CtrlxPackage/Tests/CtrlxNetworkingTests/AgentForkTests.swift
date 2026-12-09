@@ -196,4 +196,125 @@ struct AgentForkTests {
         let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as? [String: Any])
         #expect(json["providers"] != nil && !json.keys.contains { $0.lowercased().contains("key") })
     }
+
+    @Test("Cross-Agent handoff wire fields remain backwards-compatible and validate strictly")
+    func crossAgentHandoffWireAndValidation() throws {
+        let codex = try #require(AgentForkSource(pane: .init(
+            paneId: "%1",
+            sessionName: "work",
+            tmuxWindowId: "@1",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%1", pluginID: "codex"),
+            claudeSessionID: UUID().uuidString
+        )))
+        let agyPane = PaneState(
+            paneId: "%2",
+            sessionName: "work",
+            tmuxWindowId: "@2",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%2", pluginID: "antigravity"),
+            claudeSessionID: UUID().uuidString
+        )
+        let agy = try #require(AgentForkSource(pane: agyPane))
+        #expect(agy.supportsFork)
+        #expect(agy.supportsHandoff)
+        #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: false))
+        #expect(agy.supportsForkOrHandoff(hostSupportsHandoff: true) == true)
+        #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: false) == nil)
+        #expect(AgentForkSource.unavailableReason(panes: [agyPane], hostSupportsHandoff: true) == nil)
+
+        // Legacy session state and pane state omit handoff fields cleanly.
+        let legacyState = try JSONDecoder().decode(
+            SessionStateMessage.self,
+            from: Data(#"{"pairId":"old","paneStates":{},"homeDirectory":"/Host"}"#.utf8)
+        )
+        #expect(legacyState.supportsAgentHandoff == nil)
+        let handoffStatus = AgentHandoffPaneStatus(
+            handoffID: UUID(),
+            sourcePluginID: "codex",
+            targetPluginID: "claude-code",
+            status: .awaitingDelivery,
+            message: "Finish trust prompt",
+            canRetry: true
+        )
+        let newState = SessionStateMessage(
+            pairId: "host",
+            paneStates: ["%3": PaneState(paneId: "%3", sessionName: "work", handoff: handoffStatus)],
+            supportsAgentHandoff: true
+        )
+        let relayedState = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(newState.withPairId("viewer")))
+        #expect(relayedState.supportsAgentHandoff == true)
+        #expect(relayedState.paneStates["%3"]?.handoff == handoffStatus)
+
+        // Cross-Agent request validation.
+        let cross = ForkAgentSession(
+            source: codex,
+            windowName: "claude-handoff",
+            targetProviderID: "anthropic",
+            targetPluginID: "claude-code",
+            continuationPrompt: "Finish fixing the parser\nand run tests",
+            pinnedItemIDs: ["item-1", "item-2"]
+        )
+        #expect(cross.isCrossAgentHandoff)
+        try cross.validateName()
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(cross)) == cross)
+
+        // Cross-Agent cannot inherit source configuration.
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(
+                source: codex,
+                inheritsSourceConfiguration: true,
+                targetPluginID: "claude-code"
+            ).validateName()
+        }
+        // Native Fork rejects handoff-only fields.
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(
+                source: codex,
+                targetPluginID: "codex",
+                continuationPrompt: "Should fail on native fork"
+            ).validateName()
+        }
+        // Same-Agent Antigravity Fork uses native history and excludes handoff-only fields.
+        let nativeAgy = ForkAgentSession(
+            source: agy,
+            targetPluginID: "antigravity"
+        )
+        #expect(!nativeAgy.isCrossAgentHandoff)
+        try nativeAgy.validateName()
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: agy, targetPluginID: "antigravity", continuationPrompt: "Handoff-only input").validateName()
+        }
+
+        // Preparation payload with preview and targets round-trips.
+        let prep = AgentForkPreparation(
+            source: codex,
+            worktree: nil,
+            handoffTargets: [
+                .init(pluginID: "codex", displayName: "Codex", isNativeFork: true),
+                .init(pluginID: "claude-code", displayName: "Claude Code", isNativeFork: false, providers: [.init(id: "default", name: "Default")]),
+            ],
+            handoffPreview: .init(
+                sourcePluginID: "codex",
+                sourceDisplayName: "Codex",
+                totalItemCount: 10,
+                includedItemCount: 8,
+                omittedItemCount: 2,
+                estimatedBytes: 12_000,
+                targetMaximumInputBytes: 64_000,
+                truncated: true,
+                warnings: ["2 older items omitted"],
+                recentItems: [
+                    .init(id: "u-1", sequence: 1, kind: .userMessage, summary: "Fix bug", defaultSelected: true),
+                ]
+            )
+        )
+        #expect(try JSONDecoder().decode(AgentForkPreparation.self, from: JSONEncoder().encode(prep)) == prep)
+
+        // RetryAgentHandoffDelivery command round-trips and uses file request queue.
+        let retry = RetryAgentHandoffDelivery(handoffID: UUID(), paneID: "%9")
+        let retryCommand = CommandMessage(paneId: "%9", command: retry.commandType)
+        #expect(retryCommand.command.usesFileRequestQueue)
+        #expect(try JSONDecoder().decode(CommandMessage.self, from: JSONEncoder().encode(retryCommand)).command == retry.commandType)
+    }
 }

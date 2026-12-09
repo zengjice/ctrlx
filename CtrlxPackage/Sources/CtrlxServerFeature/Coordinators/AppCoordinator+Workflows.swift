@@ -191,9 +191,11 @@ extension AppCoordinator {
                 workflowLogger.error("Could not load Agent conversations: \(error)")
             }
         }
+        await setupAgentHandoff(paths: paths)
     }
 
     func stopAgentWorkflows() async {
+        await stopAgentHandoff()
         agentWorkflowPresentationTask?.cancel()
         agentWorkflowPresentationTask = nil
         _ = windowManager.applyWorkflowPresentation([:])

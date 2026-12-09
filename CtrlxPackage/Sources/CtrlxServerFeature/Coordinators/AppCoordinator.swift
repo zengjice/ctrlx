@@ -192,6 +192,10 @@
 
         @ObservationIgnored var agentWorkflowCompletion: AgentWorkflowCompletionMonitor?
 
+        @ObservationIgnored var agentHandoffService: AgentHandoffService?
+        @ObservationIgnored var agentHandoffPresentationTask: Task<Void, Never>?
+        @ObservationIgnored var agentHandoffMessageObserverTask: Task<Void, Never>?
+
         @ObservationIgnored private lazy var agentForkService = makeAgentForkService()
         @ObservationIgnored lazy var agentRestartService = makeAgentRestartService()
 
@@ -286,6 +290,16 @@
                     }
                     await connectedViewerManager?.pushSessionStateToAll()
                     return paneID
+                },
+                prepareHandoff: { [weak self] source, expectedWorkspacePane in
+                    await self?.agentHandoffService?.prepare(source, expectedWorkspacePane: expectedWorkspacePane)
+                },
+                executeHandoff: { [weak self] request, expectedWorkspacePane in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    guard let service = self.agentHandoffService else {
+                        throw AgentForkError("Cross-Agent handoff is unavailable on this Host.")
+                    }
+                    return try await service.execute(request, expectedWorkspacePane: expectedWorkspacePane)
                 }
             )
         }
@@ -1811,7 +1825,7 @@
             }
         }
 
-        private func agentProviderPresentation(id: String) -> (options: [AgentProviderOption], defaultProviderID: String?) {
+        func agentProviderPresentation(id: String) -> (options: [AgentProviderOption], defaultProviderID: String?) {
             switch id {
             case CodexPluginCore.pluginID:
                 let settings = CodexSettings.decode(from: pluginSettingsData(id: id))
@@ -3485,6 +3499,10 @@
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await self.handleWorkflowAgentCommand(request, peer: peer)
                 }
+                if request.method == "handoff.read" {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await self.handleHandoffContextRead(request, peer: peer)
+                }
                 return await router.handleRequest(request)
             }
 
@@ -4214,6 +4232,11 @@
                     do { return try .success(for: command.id, paneId: await forkAgentSession(spec, expectedWorkspacePane: command.expectedWorkspacePane)) }
                     catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
+                if case let .retryAgentHandoffDelivery(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
+                    do { return try .success(for: command.id, paneId: await retryAgentHandoffDelivery(spec, expectedWorkspacePane: command.expectedWorkspacePane)) }
+                    catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
                 if case let .restartAgentSession(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
                     do {
@@ -4360,6 +4383,7 @@
                     supportsAgentWindowLaunch: true,
                     supportsAgentFork: true,
                     supportsAgentForkInheritance: true,
+                    supportsAgentHandoff: true,
                     supportsAgentRestart: true,
                     supportsAgentLogout: true,
                     supportsAgentForkDirectory: true,

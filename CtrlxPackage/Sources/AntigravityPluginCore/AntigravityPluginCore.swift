@@ -200,7 +200,17 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
-        .init(prompt: "> ", enclosedByRules: true, pendingInputHints: ["media attached"], usesMediaSummary: true)
+        .init(
+            prompt: "> ",
+            enclosedByRules: true,
+            pendingInputHints: ["media attached"],
+            coloredPlaceholders: [
+                "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                "Plan mode: research & plan only (shift+tab to cycle)",
+                "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            ],
+            usesMediaSummary: true
+        )
     }
 
     public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {

@@ -46,7 +46,7 @@ public enum PluginWorkflowHook {
     public static func submittedText(_ text: String, nativeTurnKey: String) -> String {
         guard
             nativeTurnKey == "prompt_id",
-            let paste = text.wholeMatch(of: /(?s)((?:\[Image #[1-9][0-9]*\]\s+)*)<pasted_content id="([a-zA-Z0-9_-]+)">\n(.*)\n<\/pasted_content id="([a-zA-Z0-9_-]+)">\s*/),
+            let paste = text.wholeMatch(of: /(?s)\s*((?:\[Image #[1-9][0-9]*\]\s+)*)<pasted_content id="([a-zA-Z0-9_-]+)">\n(.*)\n<\/pasted_content id="([a-zA-Z0-9_-]+)">\s*/),
             paste.2 == paste.4,
             paste.3.contains("[CtrlX workflow invocation: ") || paste.3.contains("[CtrlX message: ") else { return text }
         let images = paste.1.matches(of: /\[Image #[1-9][0-9]*\]/).map { String($0.0) }.joined(separator: " ")

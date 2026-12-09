@@ -17,42 +17,68 @@ public enum AgentForkHistoryLayout: Sendable {
     }
 }
 
+public struct AgentForkHistoryLocation: Equatable, Sendable {
+    public let root: String
+    public let filePath: String
+
+    public init(root: String, filePath: String) {
+        self.root = root
+        self.filePath = filePath
+    }
+}
+
 @DependencyClient
 public struct AgentForkHistoryClient: Sendable {
     public var root: @Sendable (_ sessionID: String, _ roots: [String], _ layout: AgentForkHistoryLayout) async throws -> String
+    public var locate: @Sendable (_ sessionID: String, _ roots: [String], _ layout: AgentForkHistoryLayout) async throws -> AgentForkHistoryLocation
 }
 
 extension AgentForkHistoryClient: DependencyKey {
-    public static let liveValue = Self(root: { try await AgentForkHistoryResolver.shared.root(sessionID: $0, roots: $1, layout: $2) })
+    public static let liveValue = Self(
+        root: { try await AgentForkHistoryResolver.shared.locate(sessionID: $0, roots: $1, layout: $2).root },
+        locate: { try await AgentForkHistoryResolver.shared.locate(sessionID: $0, roots: $1, layout: $2) }
+    )
 }
 
 private actor AgentForkHistoryResolver {
     static let shared = AgentForkHistoryResolver()
 
-    func root(sessionID: String, roots: [String], layout: AgentForkHistoryLayout) throws -> String {
+    func locate(sessionID: String, roots: [String], layout: AgentForkHistoryLayout) throws -> AgentForkHistoryLocation {
         guard let uuid = UUID(uuidString: sessionID) else { throw AgentForkError("The Agent conversation ID is invalid.") }
         let id = uuid.uuidString.lowercased()
         let files = FileManager.default
-        var matches: Set<String> = []
+        var matchedRoots: Set<String> = []
+        var matchedFiles: [String: String] = [:]
+        var seenRoots: Set<String> = []
         for root in roots {
-            let rootURL = URL(fileURLWithPath: root).resolvingSymlinksInPath()
-            let storage = rootURL.appendingPathComponent(layout.directory)
+            let trimmedRoot = root.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedRoot.isEmpty, trimmedRoot.hasPrefix("/") else { continue }
+            let rootURL = URL(fileURLWithPath: trimmedRoot).resolvingSymlinksInPath()
+            guard seenRoots.insert(rootURL.path).inserted else { continue }
+            let storage = rootURL.appendingPathComponent(layout.directory).resolvingSymlinksInPath()
+            guard storage.path.hasPrefix(rootURL.path + "/") else { continue }
             guard let entries = files.enumerator(at: storage, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { continue }
             for case let url as URL in entries {
                 try Task.checkCancellation()
                 let name = url.lastPathComponent.lowercased()
                 let match = layout == .claude ? name == "\(id).jsonl" : name.hasSuffix("-\(id).jsonl")
-                if match, try (url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true {
-                    matches.insert(rootURL.path)
-                    break
+                guard match else { continue }
+                let resolved = url.resolvingSymlinksInPath()
+                guard
+                    resolved.path.hasPrefix(storage.path + "/"),
+                    (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                matchedRoots.insert(rootURL.path)
+                if let existing = matchedFiles[resolved.path], existing != rootURL.path {
+                    throw AgentForkError("The conversation exists in multiple Agent config directories. Resolve the ambiguity before forking.")
                 }
+                matchedFiles[resolved.path] = rootURL.path
             }
         }
-        guard matches.count == 1, let root = matches.first else {
-            throw AgentForkError(matches.isEmpty
+        guard matchedRoots.count == 1, matchedFiles.count == 1, let match = matchedFiles.first else {
+            throw AgentForkError(matchedFiles.isEmpty
                 ? "The source conversation history is unavailable. Check this Agent's config directory in Host Settings."
-                : "The conversation exists in multiple Agent config directories. Resolve the ambiguity before forking.")
+                : "The conversation exists in multiple Agent config files or directories. Resolve the ambiguity before continuing.")
         }
-        return root
+        return AgentForkHistoryLocation(root: match.value, filePath: match.key)
     }
 }

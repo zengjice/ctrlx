@@ -48,7 +48,7 @@ struct PluginWorkflowHookTests {
         }
     }
 
-    @Test(arguments: ["", "[Image #1]\n\n", "[Image #3] [Image #5]\n\n"])
+    @Test(arguments: ["", "\n\n", "[Image #1]\n\n", "[Image #3] [Image #5]\n\n"])
     func claudeCollapsedPastesKeepExactWorkflowTextAndImageNumbers(images: String) throws {
         let body = "Review the patch.\n[CtrlX workflow invocation: fixture]"
         let wrapped = images + "<pasted_content id=\"8e79\">\n" + body + "\n</pasted_content id=\"8e79\">\n"

@@ -2954,13 +2954,21 @@ public struct MainView: View {
         let sourcePaneID = selected.flatMap { tabs?.sourcePaneID(for: $0) }
         let source = sourcePaneID.flatMap { terminalMenuPane(hostID: hostID, paneID: $0) }
         let reveal: (() -> Void)? = source.map { pane in { linked.onRevealSource(pane.paneId) } }
+        let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
         return WorkbenchTabToolbar(
             files: (tabs?.openFileTabs ?? []).compactMap { tabs?.directoryTabs[$0.id] },
             browsers: tabs?.openBrowserTabs ?? [], creationItems: availableItems,
             fork: AgentForkButton(
-                sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: target?.paneID),
+                sources: AgentForkConfiguration.orderedSources(
+                    panes: panes,
+                    focusedPaneID: target?.paneID,
+                    hostSupportsHandoff: supportsHandoff
+                ),
                 unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) },
-                sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes)
+                sourceUnavailableReason: AgentForkSource.unavailableReason(
+                    panes: panes,
+                    hostSupportsHandoff: supportsHandoff
+                )
             ) {
                 pendingAgentFork = agentForkConfiguration(panes: panes, hostID: hostID, focusedPaneID: target?.paneID)
             },
@@ -4237,14 +4245,23 @@ public struct MainView: View {
             resourceItem("Open Browser", symbol: .globe, choices: tabs.openBrowserTabs.filter { !$0.isSimulator }.map { (.browser($0.id), $0.tabLabel) }),
             resourceItem("Open iOS Simulator", symbol: .iphone, choices: tabs.openBrowserTabs.filter(\.isSimulator).map { (.browser($0.id), $0.tabLabel) }),
             AgentForkButton(
-                sources: AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: clickedPane?.paneId),
+                sources: AgentForkConfiguration.orderedSources(
+                    panes: panes,
+                    focusedPaneID: clickedPane?.paneId,
+                    hostSupportsHandoff: hostSupportsAgentHandoff(hostID: hostID)
+                ),
                 unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) } ?? unavailableReason,
-                sourceUnavailableReason: AgentForkSource.unavailableReason(panes: panes),
+                sourceUnavailableReason: AgentForkSource.unavailableReason(
+                    panes: panes,
+                    hostSupportsHandoff: hostSupportsAgentHandoff(hostID: hostID)
+                ),
                 open: {
                     performFromSource {
+                        let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
                         let sources = panes.compactMap { pane -> PaneState? in
                             guard
-                                let expected = AgentForkSource(pane: pane), expected.supportsFork,
+                                let expected = AgentForkSource(pane: pane),
+                                expected.supportsForkOrHandoff(hostSupportsHandoff: supportsHandoff),
                                 let live = terminalMenuPane(hostID: hostID, paneID: pane.paneId),
                                 let current = AgentForkSource(pane: live), expected.matches(current) else { return nil }
                             return live
@@ -7843,7 +7860,16 @@ public struct MainView: View {
         }
     }
 
-    private func agentForkUnavailableReason(hostID: String, requiresDirectory: Bool = false) -> String? {
+    private func hostSupportsAgentHandoff(hostID: String?) -> Bool {
+        guard let hostID else { return true }
+        return coordinator.remoteRoomStore?.hostsSupportingAgentHandoff.contains(hostID) == true
+    }
+
+    private func agentForkUnavailableReason(
+        hostID: String,
+        requiresDirectory: Bool = false,
+        requiresHandoff: Bool = false
+    ) -> String? {
         let isConnected = coordinator.viewerConnectionManager?.connection(for: hostID)?.isHostConnected == true
         guard isConnected else {
             return "Host is offline. Reconnect before forking an Agent."
@@ -7851,12 +7877,22 @@ public struct MainView: View {
         guard let store = coordinator.remoteRoomStore else {
             return "Update this Host to fork Agent conversations."
         }
-        return store.agentForkUnavailableReason(hostID: hostID, isConnected: isConnected, requiresDirectory: requiresDirectory)
+        return store.agentForkUnavailableReason(
+            hostID: hostID,
+            isConnected: isConnected,
+            requiresDirectory: requiresDirectory,
+            requiresHandoff: requiresHandoff
+        )
     }
 
     private func agentForkConfiguration(panes: [PaneState], hostID: String?, focusedPaneID: String? = nil) -> AgentForkConfiguration {
+        let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
         let focused = focusedPaneID ?? terminalQuickActions.active.flatMap { $0.hostID == hostID ? $0.paneID : nil }
-        let sources = AgentForkConfiguration.orderedSources(panes: panes, focusedPaneID: focused)
+        let sources = AgentForkConfiguration.orderedSources(
+            panes: panes,
+            focusedPaneID: focused,
+            hostSupportsHandoff: supportsHandoff
+        )
         let inputState = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.workspaceInputState }
         let store = coordinator.remoteRoomStore
         let directorySource: RoomDirectorySource? = if let hostID {
@@ -7870,7 +7906,9 @@ public struct MainView: View {
             localDirectorySource
         }
         return AgentForkConfiguration(
-            sources: sources, directorySource: directorySource,
+            sources: sources,
+            directorySource: directorySource,
+            hostSupportsHandoff: supportsHandoff,
             prepare: { source in
                 if let hostID {
                     if let reason = agentForkUnavailableReason(hostID: hostID) {
@@ -7896,7 +7934,12 @@ public struct MainView: View {
         defer { isCreatingAgentTab = false }
         let paneID: String
         if let hostID {
-            if let reason = agentForkUnavailableReason(hostID: hostID, requiresDirectory: request.workingDirectory != nil) {
+            if
+                let reason = agentForkUnavailableReason(
+                    hostID: hostID,
+                    requiresDirectory: request.workingDirectory != nil,
+                    requiresHandoff: request.isCrossAgentHandoff
+                ) {
                 throw AgentForkError(reason)
             }
             guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {

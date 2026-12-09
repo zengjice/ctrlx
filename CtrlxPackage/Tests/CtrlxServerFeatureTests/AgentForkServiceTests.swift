@@ -504,4 +504,31 @@ struct AgentForkServiceTests {
             #expect(fixture.launches.count == 1)
         }
     }
+
+    @Test("Antigravity preparation fails closed when cross-Agent handoff service is not ready yet")
+    func antigravityPrepareFailsClosedWithoutHandoffService() async throws {
+        let agy = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%9",
+            sessionName: "work",
+            tmuxWindowId: "@9",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%9", pluginID: "antigravity"),
+            claudeSessionID: UUID().uuidString
+        )))
+        let service = AgentForkService(
+            source: { _ in agy },
+            core: { _ in nil },
+            refresh: { },
+            launch: { _, _, _, _, _, _ in "%0" },
+            prepareHandoff: { _, _ in nil }
+        )
+        await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].inspect = { _ in throw AgentForkError("not a git repo") }
+        } operation: {
+            await #expect(throws: AgentForkError.self) {
+                _ = try await service.prepare(agy)
+            }
+        }
+    }
 }

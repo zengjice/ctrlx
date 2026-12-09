@@ -21,7 +21,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     public static let pluginID = "claude-code"
 
     private var host: (any PluginHost)?
-    private var settings = ClaudeCodeSettings()
+    var settings = ClaudeCodeSettings()
 
     private let scanner = ClaudeCodeScanner()
     private let accountReporter = ClaudeAccountReporter()

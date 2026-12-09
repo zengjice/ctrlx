@@ -91,6 +91,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsAgentWindowLaunch: Bool?
     public let supportsAgentFork: Bool?
     public let supportsAgentForkInheritance: Bool?
+    public let supportsAgentHandoff: Bool?
     public let supportsAgentRestart: Bool?
     public let supportsAgentLogout: Bool?
     /// Older Hosts ignore a Fork's target directory, so Viewers only expose it
@@ -187,6 +188,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsAgentWindowLaunch
         case supportsAgentFork
         case supportsAgentForkInheritance
+        case supportsAgentHandoff
         case supportsAgentRestart
         case supportsAgentLogout
         case supportsAgentForkDirectory
@@ -236,6 +238,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsAgentWindowLaunch: Bool? = nil,
         supportsAgentFork: Bool? = nil,
         supportsAgentForkInheritance: Bool? = nil,
+        supportsAgentHandoff: Bool? = nil,
         supportsAgentRestart: Bool? = nil,
         supportsAgentLogout: Bool? = nil,
         supportsAgentForkDirectory: Bool? = nil,
@@ -326,6 +329,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsAgentWindowLaunch = supportsAgentWindowLaunch
         self.supportsAgentFork = supportsAgentFork
         self.supportsAgentForkInheritance = supportsAgentForkInheritance
+        self.supportsAgentHandoff = supportsAgentHandoff
         self.supportsAgentRestart = supportsAgentRestart
         self.supportsAgentLogout = supportsAgentLogout
         self.supportsAgentForkDirectory = supportsAgentForkDirectory
@@ -380,6 +384,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsAgentWindowLaunch: supportsAgentWindowLaunch,
             supportsAgentFork: supportsAgentFork,
             supportsAgentForkInheritance: supportsAgentForkInheritance,
+            supportsAgentHandoff: supportsAgentHandoff,
             supportsAgentRestart: supportsAgentRestart,
             supportsAgentLogout: supportsAgentLogout,
             supportsAgentForkDirectory: supportsAgentForkDirectory,
@@ -559,6 +564,8 @@ public struct PaneState: Codable, Sendable, Identifiable {
     public var agentSession: AgentSession?
     /// Latest run for this stable pane, supplied by the Host alongside Agent state.
     public var workflow: AgentWorkflowPaneStatus?
+    /// Active cross-Agent handoff delivery status for this pane, if any.
+    public var handoff: AgentHandoffPaneStatus?
 
     /// A real question/approval can represent its run; unread completion cannot.
     public var showsWorkflowAttention: Bool {
@@ -695,7 +702,8 @@ public struct PaneState: Codable, Sendable, Identifiable {
         recap: SessionRecap? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
         workspaceRecovery: WorkspacePaneRecovery? = nil,
-        orbieHostID: UUID? = nil
+        orbieHostID: UUID? = nil,
+        handoff: AgentHandoffPaneStatus? = nil
     ) {
         self.paneId = paneId
         self.target = target
@@ -705,6 +713,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.workspaceIdentity = workspaceIdentity
         self.workspaceRecovery = workspaceRecovery
         self.orbieHostID = orbieHostID
+        self.handoff = handoff
         self.paneIndex = paneIndex
         self.command = command
         self.currentPath = currentPath

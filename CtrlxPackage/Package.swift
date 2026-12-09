@@ -339,6 +339,7 @@ var targets: [Target] = [
         name: "CtrlxPluginProtocol",
         dependencies: [
             .ctrlxNetworking,
+            .crypto,
         ]
     ),
     .target(

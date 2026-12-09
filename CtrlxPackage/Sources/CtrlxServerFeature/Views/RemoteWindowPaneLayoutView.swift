@@ -202,6 +202,16 @@ struct RemoteWindowPaneLayoutView: View {
                     },
                     onOpenURL: onOpenURL
                 )
+                .overlay(alignment: .topTrailing) {
+                    PaneSplitButtons { direction in
+                        _ = await connection.sendCommand(
+                            SplitTmuxPane(direction: direction),
+                            paneId: paneState.paneId, inputBinding: binding
+                        )
+                    }
+                    .opacity(isHovering ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.15), value: isHovering)
+                }
             }
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId, connection: connection))
             .overlay {
@@ -223,16 +233,6 @@ struct RemoteWindowPaneLayoutView: View {
             }
             .overlay(alignment: .bottomLeading) {
                 WorkspaceRecoveryDraftView(paneID: paneState.paneId, hostID: connection.id)
-            }
-            .overlay(alignment: .topTrailing) {
-                PaneSplitButtons { direction in
-                    _ = await connection.sendCommand(
-                        SplitTmuxPane(direction: direction),
-                        paneId: paneState.paneId, inputBinding: binding
-                    )
-                }
-                .opacity(isHovering ? 1 : 0)
-                .animation(.easeInOut(duration: 0.15), value: isHovering)
             }
             .overlay(alignment: .top) {
                 if let status = paneState.workflow, status.canContinueInterruptedStep == true {

@@ -9,8 +9,18 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
     public let windowID: String
     public let workingDirectory: String
     public let workspaceIdentity: WorkspacePaneIdentity?
+    public static let handoffSupportedPluginIDs: Set = ["codex", "claude-code", "antigravity"]
+
     public var supportsFork: Bool {
         true
+    }
+
+    public var supportsHandoff: Bool {
+        Self.handoffSupportedPluginIDs.contains(pluginID)
+    }
+
+    public func supportsForkOrHandoff(hostSupportsHandoff: Bool) -> Bool {
+        supportsFork || (hostSupportsHandoff && supportsHandoff)
     }
 
     public static func isValidSessionID(_ id: String, pluginID: String) -> Bool {
@@ -25,7 +35,11 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
     }
 
     public static func unavailableReason(panes: [PaneState]) -> String? {
-        if panes.contains(where: { AgentForkSource(pane: $0)?.supportsFork == true }) {
+        unavailableReason(panes: panes, hostSupportsHandoff: false)
+    }
+
+    public static func unavailableReason(panes: [PaneState], hostSupportsHandoff: Bool) -> String? {
+        if panes.contains(where: { AgentForkSource(pane: $0)?.supportsForkOrHandoff(hostSupportsHandoff: hostSupportsHandoff) == true }) {
             return nil
         }
         let supported = panes.filter { ["codex", "claude-code", "traex", "pi", "opencode", "antigravity"].contains($0.agentSession?.pluginID ?? "") }
@@ -115,19 +129,29 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
     public let providers: [AgentProviderOption]?
     /// Older Hosts omit this field and only support inheritance for Quick Fork.
     public let sourceSettings: SourceSettings?
+    /// Older Hosts omit cross-Agent handoff fields; clients stay on native Fork.
+    public let handoffTargets: [AgentHandoffTargetOption]?
+    public let handoffPreview: AgentHandoffPreview?
+    public let handoffUnavailableReason: String?
 
     public init(
         source: AgentForkSource,
         worktree: AgentForkWorktree?,
         worktreeUnavailableReason: String? = nil,
         providers: [AgentProviderOption]? = nil,
-        sourceSettings: SourceSettings? = nil
+        sourceSettings: SourceSettings? = nil,
+        handoffTargets: [AgentHandoffTargetOption]? = nil,
+        handoffPreview: AgentHandoffPreview? = nil,
+        handoffUnavailableReason: String? = nil
     ) {
         self.source = source
         self.worktree = worktree
         self.worktreeUnavailableReason = worktreeUnavailableReason
         self.providers = providers
         self.sourceSettings = sourceSettings
+        self.handoffTargets = handoffTargets
+        self.handoffPreview = handoffPreview
+        self.handoffUnavailableReason = handoffUnavailableReason
     }
 }
 
@@ -169,6 +193,19 @@ public struct ForkAgentSession: CommandSpec, Equatable {
     public let targetProviderID: String?
     /// Keep the verified source Provider and invocation instead of launch defaults.
     public let inheritsSourceConfiguration: Bool?
+    /// Target Agent plugin ID for cross-Agent handoff or portable same-Agent context fork.
+    /// `nil` (or equal to `source.pluginID` when native Fork is supported) runs native Fork.
+    public let targetPluginID: String?
+    /// Continuation instruction appended to the rendered handoff context.
+    public let continuationPrompt: String?
+    /// Historical item IDs explicitly pinned by the user into the handoff budget.
+    public let pinnedItemIDs: [String]?
+
+    public var isCrossAgentHandoff: Bool {
+        guard let targetPluginID else { return false }
+        return targetPluginID != source.pluginID || !source.supportsFork
+    }
+
     public init(
         requestID: UUID = UUID(),
         source: AgentForkSource,
@@ -176,7 +213,10 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         worktree: Worktree? = nil,
         workingDirectory: String? = nil,
         targetProviderID: String? = nil,
-        inheritsSourceConfiguration: Bool? = nil
+        inheritsSourceConfiguration: Bool? = nil,
+        targetPluginID: String? = nil,
+        continuationPrompt: String? = nil,
+        pinnedItemIDs: [String]? = nil
     ) {
         self.requestID = requestID
         self.source = source
@@ -185,11 +225,44 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         self.workingDirectory = workingDirectory
         self.targetProviderID = targetProviderID
         self.inheritsSourceConfiguration = inheritsSourceConfiguration
+        self.targetPluginID = targetPluginID
+        self.continuationPrompt = continuationPrompt
+        self.pinnedItemIDs = pinnedItemIDs
     }
 
     public func validateName() throws {
-        if inheritsSourceConfiguration == true, targetProviderID != nil {
-            throw AgentForkError("An inherited Fork must keep its source Provider.")
+        if isCrossAgentHandoff {
+            if inheritsSourceConfiguration == true {
+                throw AgentForkError("Cross-Agent handoff cannot inherit the source Agent's runtime configuration.")
+            }
+            guard let targetPluginID, AgentForkSource.handoffSupportedPluginIDs.contains(targetPluginID) else {
+                throw AgentForkError("Choose a supported target Agent for context handoff.")
+            }
+            if let continuationPrompt {
+                guard
+                    continuationPrompt.utf8.count <= 16_384,
+                    continuationPrompt.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) || $0 == "\n" || $0 == "\t" })
+                else {
+                    throw AgentForkError("The continuation instruction is too long or contains unsupported control characters.")
+                }
+            }
+            if let pinnedItemIDs {
+                guard
+                    pinnedItemIDs.count <= 256,
+                    pinnedItemIDs.allSatisfy({
+                        !$0.isEmpty && $0.utf8.count <= 256 && !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+                    })
+                else {
+                    throw AgentForkError("Pinned context item IDs are invalid.")
+                }
+            }
+        } else {
+            if continuationPrompt != nil || pinnedItemIDs != nil {
+                throw AgentForkError("Continuation instructions and pinned context items require cross-Agent handoff.")
+            }
+            if inheritsSourceConfiguration == true, targetProviderID != nil {
+                throw AgentForkError("An inherited Fork must keep its source Provider.")
+            }
         }
         if let windowName {
             guard
