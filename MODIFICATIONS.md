@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.27 — Antigravity controls, Agent handoff and Workflow retries
+
+- Use Antigravity's native session, model and approval controls from CtrlX.
+  Fork supported native sessions, answer consecutive questions and choose the
+  authentication mode for a new session. Update the CtrlX plugin and restart
+  Antigravity to load the new hooks.
+- Carry context into a new conversation when switching between Codex, Claude
+  Code and Antigravity.
+- Configure when Workflows retry automatically and limit each rule to selected
+  Agent types.
+- Handle browser leave-page confirmation dialogs without stalling the Agent
+  that closed or navigated away from the page.
+
 ## 3.1.26 — Agent recovery and Antigravity plugin updates
 
 - Orbie and Orbiters can resume the original Agent conversation once after a
