@@ -67,7 +67,9 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
             arguments = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: ["--sandbox", "--dangerously-skip-permissions"], ignoredValues: ignored, ignoredFlags: [], valueOverrides: modelOverrides)
         }
         let id = inherit ? (descriptor.providerID ?? "cli") : (targetProviderID ?? nativeAuthentication)
-        let launch = try await authenticated(.init(command: executable, args: arguments, env: ["ANTIGRAVITY_GEMINI_DIR": descriptor.configurationRoot]), providerID: id)
+        var environment = inherit ? try Self.authenticationEnvironment(descriptor) : [:]
+        environment["ANTIGRAVITY_GEMINI_DIR"] = descriptor.configurationRoot
+        let launch = try await authenticated(.init(command: executable, args: arguments, env: environment), providerID: id)
         return (executable, descriptor.configurationRoot, launch)
     }
 
@@ -78,6 +80,6 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         // ACP owns the database mutation. No file copying or writes to the source.
         let child = try await acp.fork(plan.executable, plan.root, sessionID, directory)
         try await sessions.verify(plan.root, child)
-        return .init(command: .init(command: plan.executable, args: plan.command.args + ["--conversation", child], env: plan.command.env))
+        return .init(command: .init(command: plan.executable, args: plan.command.args + ["--conversation", child], env: plan.command.env, unsetEnvironment: plan.command.unsetEnvironment))
     }
 }

@@ -229,7 +229,7 @@ public struct SessionTelemetryStatusBar: View {
         let showMeter = (telemetry?.tokensUsed ?? 0) > 0 || (telemetry?.costUSD ?? 0) > 0
         let model = telemetry?.model
         let hasMode = PermissionModePresentation(mode: permissionMode) != nil
-        if showMeter || model != nil || hasMode {
+        if showMeter || model != nil || hasMode || telemetry?.lastLocalRoundDurationMs != nil {
             HStack(spacing: 8) {
                 Divider()
                     .frame(height: 12)
@@ -242,6 +242,11 @@ public struct SessionTelemetryStatusBar: View {
                 }
                 if let model {
                     ModelTag(model: model)
+                }
+                if let duration = telemetry?.lastLocalRoundDurationMs {
+                    Text("Local round: \(duration.latencyString)")
+                        .monospacedDigit()
+                        .help("Confirmed submit to confirmed end on this Host, including tool and permission waits")
                 }
                 PermissionModeChip(mode: permissionMode)
             }

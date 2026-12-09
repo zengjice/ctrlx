@@ -24,3 +24,52 @@ Follow-up evidence lives under `.build-local/diagnostics/agy-support-followup/`.
 - Follow-up verification gap: the iOS device-SDK build hit disk exhaustion and Xcode's build service crashed. Private Simulator boot/screenshot/close also remains unverified due to capacity. Actual native AGY Browser flows passed with both engines; iOS caller identity/inventory/config succeeded. Rerun only the affected build/device acceptance once sufficient space is available; neither failure is counted as a passing build or device test.
 
 - P2-11 follow-up repair: permission signatures preserve command/file payload whitespace and rule text. Only recognized numbered menu rows below the permission title normalize selection decoration and outer UI padding. The new delivery regressions failed in seven scenarios before the fix; all 14 tests across delivery, native reply and asynchronous form ingress suites pass after it. Unchanged single/conversation/persistent approvals, cursor movement and file allow/deny remain covered. Prior iOS build/Simulator capacity gaps are unchanged. Evidence: `.build-local/diagnostics/agy-support-followup/repair-p2-11/`.
+
+
+## Second follow-up: agy 1.5.27 / bridge 0.2.2
+
+- Native file edits use `edit_file` and their own two-choice approval menu.
+  Overwrite/append still use the observed creation menu. Signatures retain exact
+  payload whitespace. Wrapped questions also accept the verified 44-column
+  footer whose Skip hint is clipped; 60/100-column and consecutive questions pass.
+- Native denial interrupts the round and offers the ordinary next-turn composer.
+  No independent denial-with-feedback operation was observed; remote custom
+  instructions stay disabled rather than sending a new turn as a permission reply.
+- Native ADC is positively verified with private credentials and loopback TLS:
+  token renewal, userinfo and loadCodeAssist use the fixture Bearer token, including
+  when a saved Gemini provider is overridden with an empty native selector.
+  CtrlX exposes the ADC choice and preserves only absolute credential/config paths
+  for Resume/inherited Fork. Google owns credential contents and renewal.
+  Relative/ambiguous ADC file paths prevent automatic recovery for managed AGY;
+  the selector does not restrict Codex/Claude startup environments.
+- Lost-SessionStart recovery is limited to an explicit kernel-verified Resume of
+  the recorded conversation and default root. Summary state must agree with the
+  latest explicit input; process/conversation are rechecked after asynchronous
+  reads. These observations supply Working only, never Workflow completion.
+- Local round duration measures Host-confirmed submit through confirmed end for
+  the same process/conversation/native input. Missing endpoints are omitted;
+  stale/duplicate events cannot end a newer round. It includes tools and waits
+  and remains separate from native API/first-token telemetry on Mac and iOS.
+- The old disk-capacity gap is closed for current Mac/iOS device compilation and
+  real AGY Simulator **basic** operations. Two actual Browser engines and owned
+  Simulator open/status/snapshot/screenshot/close passed. A separate system
+  Settings activation check timed out after launch and remains inconclusive;
+  no timed-out write was retried. Physical cross-device UI and real-account
+  authentication/billing are still pending. See STAGE10_TODO.md for exact scope.
+
+
+### P2-12 repair: isolate model-discovery authentication
+
+AGY model discovery now uses the existing exact-environment runner for the
+captured source process, with the existing 15-second timeout and a 2 MiB output
+limit. Missing ADC selectors stay absent; an explicit source selector, HOME,
+PATH and XDG configuration are preserved. Shared ProcessRunner.run is unchanged.
+
+The new environment-contract regression failed with the old merging API. After
+the correction, 20 freshly compiled targeted tests passed, including real child
+processes launched with a fixture Host ADC selector, default/explicit ADC,
+Gemini running-key reuse, native CLI settings, and failed/truncated catalog
+rejection. No real account credentials or network authentication were used.
+The prior full-App/native acceptance scope remains as recorded in Stage 10;
+this repair changes only Mac model-discovery execution and its tests.
+Evidence: `.build-local/diagnostics/agy-support-next/repair-p2-12/`.

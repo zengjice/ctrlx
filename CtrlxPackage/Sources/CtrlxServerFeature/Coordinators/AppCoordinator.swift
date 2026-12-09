@@ -1245,6 +1245,9 @@
                 },
                 captureOrigin: { [weak self] paneID in
                     await self?.capturePluginEventOrigin(pluginID: id, paneID: paneID)
+                },
+                captureInvocation: { [weak self] origin in
+                    await self?.capturePluginProcessInvocation(origin)
                 }
             )
         }

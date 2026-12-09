@@ -398,6 +398,7 @@
                         Picker("Authentication", selection: $nativeAuthentication) {
                             Text("Current native CLI configuration").tag("")
                             Text("Gemini API key").tag("gemini")
+                            Text("Application Default Credentials (ADC)").tag("adc")
                         }
                         .onChange(of: nativeAuthentication) { persist() }
                         HStack {
@@ -412,6 +413,10 @@
                         }
                         Text("The key stays in this Host's Keychain. New Agent and cross-Agent handoff can choose the authentication method; Resume and Fork preserve the original choice. Native CLI configuration keeps your existing sign-in and settings.")
                             .font(.caption).foregroundStyle(.secondary)
+                        if nativeAuthentication == "adc" {
+                            Text("Configure Google Application Default Credentials on this Host first. Google manages the credential file and renewal; CtrlX stores only its location. Native CLI configuration also supports Google OAuth and Google Cloud project sign-in in the terminal.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Picker("Execution mode", selection: $nativeMode) {
                             Text("Current CLI configuration").tag("")
                             Text("Auto").tag("auto")

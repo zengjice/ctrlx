@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse, unquote
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
@@ -389,8 +389,8 @@ def handle_initialize(req_id, params):
 
 def handle_apply_settings(req_id, params):
     settings = (params or {}).get('settings') or {}
-    if settings.get('native_authentication', '') not in ('', 'cli', 'gemini'):
-        respond(req_id, {'error':{'field':'native_authentication','message':'Choose native CLI authentication or a Gemini API key.'}})
+    if settings.get('native_authentication', '') not in ('', 'cli', 'gemini', 'adc'):
+        respond(req_id, {'error':{'field':'native_authentication','message':'Choose native CLI authentication, a Gemini API key, or ADC.'}})
         return
     if settings.get('native_mode', '') not in ('', 'auto', 'accept-edits', 'plan'):
         respond(req_id, {'error':{'field':'native_mode','message':'Choose a native Antigravity execution mode.'}})

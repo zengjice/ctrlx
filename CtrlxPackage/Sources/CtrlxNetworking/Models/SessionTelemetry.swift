@@ -69,6 +69,10 @@ public struct SessionTelemetry: Codable, Sendable, Equatable {
     /// or `nil` before the first turn completes.
     public var lastTurnLatencyMs: Int?
 
+    /// Host-confirmed submit to confirmed end, including tools and user waits.
+    /// This is a local wall duration, never native first-token/API latency.
+    public var lastLocalRoundDurationMs: Int?
+
     /// The model the latest turn ran on (e.g. "claude-opus-4-8"), if known.
     public var model: String?
 
@@ -110,6 +114,7 @@ public struct SessionTelemetry: Codable, Sendable, Equatable {
         cacheCreationTokens: Int = 0,
         costUSD: Double = 0,
         lastTurnLatencyMs: Int? = nil,
+        lastLocalRoundDurationMs: Int? = nil,
         model: String? = nil,
         recentTurns: [TurnSample] = [],
         activeTimeSeconds: Int = 0,
@@ -126,6 +131,7 @@ public struct SessionTelemetry: Codable, Sendable, Equatable {
         self.cacheCreationTokens = cacheCreationTokens
         self.costUSD = costUSD
         self.lastTurnLatencyMs = lastTurnLatencyMs
+        self.lastLocalRoundDurationMs = lastLocalRoundDurationMs
         self.model = model
         self.recentTurns = recentTurns
         self.activeTimeSeconds = activeTimeSeconds
@@ -211,6 +217,7 @@ public struct SessionTelemetry: Codable, Sendable, Equatable {
         case cacheCreationTokens
         case costUSD
         case lastTurnLatencyMs
+        case lastLocalRoundDurationMs
         case model
         case recentTurns
         case activeTimeSeconds
@@ -235,6 +242,7 @@ public struct SessionTelemetry: Codable, Sendable, Equatable {
             ?? (inputTokens + outputTokens)
         self.costUSD = try container.decodeIfPresent(Double.self, forKey: .costUSD) ?? 0
         self.lastTurnLatencyMs = try container.decodeIfPresent(Int.self, forKey: .lastTurnLatencyMs)
+        self.lastLocalRoundDurationMs = try container.decodeIfPresent(Int.self, forKey: .lastLocalRoundDurationMs)
         self.model = try container.decodeIfPresent(String.self, forKey: .model)
         self.recentTurns = try container.decodeIfPresent([TurnSample].self, forKey: .recentTurns) ?? []
         // Issue #598 aggregate counters — all optional-with-default so an older

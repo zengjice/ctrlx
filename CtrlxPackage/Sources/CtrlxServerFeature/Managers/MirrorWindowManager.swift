@@ -120,6 +120,7 @@ final public class MirrorWindowManager {
     @Dependency(AgentSessionIdentityClient.self) private var agentIdentities
 
     @ObservationIgnored private let agentActivity = AgentActivityStore()
+    @ObservationIgnored private var localRoundTimer = AgentLocalRoundTimer()
 
     /// Called when session metadata (description, color, or emoji) changes,
     /// to push updated state to viewers.
@@ -1242,8 +1243,18 @@ final public class MirrorWindowManager {
     @discardableResult
     public func applyTelemetry(_ telemetry: SessionTelemetry, forClaudeSessionID sessionID: String) -> String? {
         guard let paneId = paneId(forClaudeSessionID: sessionID) else { return nil }
-        paneStates[paneId]?.telemetry = telemetry
+        var merged = telemetry
+        merged.lastLocalRoundDurationMs = paneStates[paneId]?.telemetry?.lastLocalRoundDurationMs
+        paneStates[paneId]?.telemetry = merged
         return paneId
+    }
+
+    func recordLocalRound(_ event: PluginEvent, runtimeID: String) {
+        localRoundTimer.retain(panes: Set(paneStates.keys))
+        guard let duration = localRoundTimer.observe(event, runtimeID: runtimeID), let paneID = event.tmuxPane else { return }
+        var telemetry = paneStates[paneID]?.telemetry ?? SessionTelemetry()
+        telemetry.lastLocalRoundDurationMs = duration
+        paneStates[paneID]?.telemetry = telemetry
     }
 
     /// Records a permission-mode change on the pane bound to `sessionID`.

@@ -47,7 +47,9 @@ class AntigravityTests(unittest.TestCase):
         self.sidecar.handle_apply_settings(2, {'settings':{'native_authentication':'arbitrary-endpoint'}})
         self.assertEqual(self.results[-1]['error']['field'], 'native_authentication')
         self.assertEqual(self.sidecar.SETTINGS['native_authentication'], 'gemini')
-        self.sidecar.handle_command_for_launch(3, {})
+        self.sidecar.handle_apply_settings(3, {'settings':{'native_authentication':'adc'}})
+        self.assertIn('applied', self.results[-1])
+        self.sidecar.handle_command_for_launch(4, {})
         self.assertNotIn('GEMINI_API_KEY', self.results[-1]['env'])
 
     def test_session_start_without_a_turn_is_identity_only_and_preserves_questions(self):

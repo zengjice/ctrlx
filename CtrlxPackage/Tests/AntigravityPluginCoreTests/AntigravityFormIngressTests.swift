@@ -97,22 +97,24 @@ private extension AntigravityPluginCore {
 enum NativeFormIngressKind: CaseIterable, Sendable {
     case question
     case permission
+    case fileEdit
     case fallback
 
     var lines: [String]? {
         switch self {
         case .question: ["Question", "Question 1/1: Which?", "> 1. One", " 2. Two", "↑/↓ Navigate · esc Skip"]
         case .permission: ["Run this command?", "> 1. Yes, run command", " 2. Allow conversation", " 3. Always allow", " 4. No, cancel"]
+        case .fileEdit: ["Pending edit", "──────────", "fixture.txt  +1 -1", "  1  -  before", "  1  +  after", "Accept this file edit?", "> 1. Yes, accept this change", "  2. No, reject this change", "↑/↓ Navigate · f full diff"]
         case .fallback: nil
         }
     }
 }
 
 struct AntigravityFormIngressTests {
-    private func frame(_ event: String, sequence: UInt64, permission: Bool = false) throws -> IngressFrame {
+    private func frame(_ event: String, sequence: UInt64, permission: Bool = false, nativeTool: String? = nil) throws -> IngressFrame {
         try .init(pluginID: "antigravity", context: ["TMUX_PANE": "%1"], payload: JSONSerialization.data(withJSONObject: [
             "hookEventName": event, "sourceSequence": sequence, "conversationId": "conversation", "nativeTurnID": "step-0",
-            "toolCall": ["id": "call-\(sequence)", "name": permission ? "run_command" : "ask_question", "args": ["questions": [["question": "Which?", "options": ["One", "Two"]]]]],
+            "toolCall": ["id": "call-\(sequence)", "name": nativeTool ?? (permission ? "run_command" : "ask_question"), "args": ["questions": [["question": "Which?", "options": ["One", "Two"]]]]],
         ]))
     }
 
@@ -125,7 +127,7 @@ struct AntigravityFormIngressTests {
         let host = FormIngressHost(kind.lines)
         await core.setFormIngressHost(host)
         var waiting = arrivals.stream.makeAsyncIterator()
-        #expect(try await core.deferIngress(frame("PreToolUse", sequence: 10, permission: kind == .permission), emit: { await host.emit($0) }))
+        #expect(try await core.deferIngress(frame("PreToolUse", sequence: 10, permission: kind == .permission, nativeTool: kind == .fileEdit ? "edit_file" : nil), emit: { await host.emit($0) }))
         let firstTask = try #require(await core.pendingFormTask())
         #expect(await waiting.next() == 10)
 

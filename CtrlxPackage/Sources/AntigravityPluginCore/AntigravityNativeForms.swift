@@ -41,7 +41,7 @@ extension AntigravityPluginCore {
         guard
             event == "PreToolUse", let host,
             let call = payload["toolCall"] as? [String: Any],
-            let name = call["name"] as? String, ["ask_question", "run_command", "write_file"].contains(name),
+            let name = call["name"] as? String, ["ask_question", "run_command", "write_file", "edit_file"].contains(name),
             let callID = call["id"] as? String, !callID.isEmpty, let conversation = payload["conversationId"] as? String,
             let turn = payload["nativeTurnID"] as? String else { return false }
         let permission = name != "ask_question"
@@ -119,7 +119,7 @@ extension AntigravityPluginCore {
     }
 
     static func permissionDescription(_ lines: [String], tool: String) -> String {
-        let endTitle = tool == "run_command" ? "Run this command?" : "Allow creation of this file?"
+        let endTitle = permissionTitle(tool: tool)
         guard let end = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == endTitle }) else { return "Review this action in the Antigravity terminal." }
         let start: Int
         if tool == "run_command", let marker = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") }) {
@@ -140,7 +140,18 @@ extension AntigravityPluginCore {
         if tool == "write_file", lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "Allow creation of this file?" }), lines.contains(where: { $0.contains("1. Yes, allow creation") }), lines.contains(where: { $0.contains("2. No, deny creation") }) {
             return 1
         }
+        if tool == "edit_file", lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "Accept this file edit?" }), lines.contains(where: { $0.contains("1. Yes, accept this change") }), lines.contains(where: { $0.contains("2. No, reject this change") }) {
+            return 1
+        }
         return nil
+    }
+
+    private static func permissionTitle(tool: String) -> String {
+        switch tool {
+        case "run_command": "Run this command?"
+        case "edit_file": "Accept this file edit?"
+        default: "Allow creation of this file?"
+        }
     }
 
     static func isCommandPermission(_ lines: [String]) -> Bool {
@@ -151,7 +162,7 @@ extension AntigravityPluginCore {
 
     static func permissionSignature(_ lines: [String], tool: String) -> String? {
         guard let denyIndex = permissionDenyIndex(lines, tool: tool) else { return nil }
-        let title = tool == "run_command" ? "Run this command?" : "Allow creation of this file?"
+        let title = permissionTitle(tool: tool)
         guard let end = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == title }) else { return nil }
         let start = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") || (!$0.isEmpty && $0.allSatisfy { $0 == "─" }) }) ?? 0
         let footer = lines[(end + 1)...].firstIndex(where: { $0.contains("↑/↓ Navigate") }) ?? lines.endIndex
@@ -181,7 +192,7 @@ extension AntigravityPluginCore {
     static func questionPosition(_ lines: [String], questions: AskUserQuestionRequest) -> Int? {
         guard
             lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "Question" }),
-            lines.contains(where: { $0.contains("esc Skip") }) else { return nil }
+            lines.contains(where: { $0.contains("esc Skip") || ($0.contains("↑/↓ Navigate") && $0.contains("enter Select")) }) else { return nil }
         return questions.questions.indices.first { index in
             let prefix = "Question \(index + 1)/\(questions.questions.count): "
             guard let start = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix(prefix) }) else { return false }

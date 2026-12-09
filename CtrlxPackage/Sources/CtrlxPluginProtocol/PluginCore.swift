@@ -81,6 +81,9 @@ public protocol PluginHost: Sendable {
     func emit(_ event: PluginEvent) async
     func emit(_ event: PluginEvent, origin: PluginEventOrigin?) async
     func eventOrigin(paneID: String) async -> PluginEventOrigin?
+    /// Kernel-verified startup selectors for this exact observed process.
+    /// Transient only: raw arguments must never become persisted plugin state.
+    func processInvocation(matching origin: PluginEventOrigin) async -> AgentResumeInvocation?
 
     /// Write text to the tmux pane backing this session (verbatim, no key
     /// processing). Used to deliver prompt/reply text or free-text answers.
@@ -115,6 +118,10 @@ public extension PluginHost {
     }
 
     func eventOrigin(paneID: String) async -> PluginEventOrigin? {
+        nil
+    }
+
+    func processInvocation(matching origin: PluginEventOrigin) async -> AgentResumeInvocation? {
         nil
     }
 

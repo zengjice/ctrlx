@@ -66,3 +66,18 @@ Follow-up implementation/verification on 2026-12-09:
 - All 113 pre-existing draft files preserve their original content hashes and modes. No commit, push, installation, personal credential change or deployment was performed.
 
 Evidence is retained in `.build-local/diagnostics/agy-support-followup/`; the managed private App copy remains incomplete because Simulator device acceptance could not run. Only completed fixture processes were stopped. No user build cache was removed to conceal the disk limitation.
+
+## Second follow-up
+
+Baseline: main `47e39c58`, native agy 1.5.27. Preserve the 113 unrelated drafts.
+
+- Stage 8: reproduce additional permission/question layouts with private native fixtures, then extend only verified forms and response paths; investigate native denial feedback.
+- Stage 9: verify additional native authentication paths, expand corroborated state recovery, and expose separately named local round duration without calling it native TTFT.
+- Stage 10: complete current-source iOS device compilation and isolated signed Host/real-AGY Simulator and remote interaction acceptance now that disk capacity is available.
+
+Native routes must be demonstrated before advertising support. Google/SSO browser sign-in remains user-operated; fixture credentials and private profiles do not authorize touching personal authentication or existing tasks. Any surface absent from the verified CLI stays an explicit boundary. Existing native finality, request IDs and process/conversation ownership remain authoritative.
+
+Second follow-up implementation is complete for verified paths. Stage 8–10 records
+include the remaining device/account and extra Simulator activation gaps; these
+are not passing acceptance results. Current-source Mac/iOS builds and native AGY
+Browser/Simulator basic flows passed, with original draft preservation verified.

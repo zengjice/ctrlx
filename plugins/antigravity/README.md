@@ -3,7 +3,7 @@
 CtrlX bundles `antigravity` for Google's **`agy` CLI**, not the Antigravity IDE or
 Gemini CLI. The verified native version is **agy 1.5.27**; automation is admitted
 for 1.5.x. Python 3.9+ is required by the hook adapter. The expanded capabilities
-below require bridge **0.2.1**. Update the native CtrlX plugin after updating
+below require bridge **0.2.2**. Update the native CtrlX plugin after updating
 the app; agy 1.5.27 reloads its hooks and rules on the next turn without a restart.
 Older native versions may require a restart at a safe task boundary.
 
@@ -181,10 +181,10 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   ACP creates the child; CtrlX never copies or edits the vendor database. New
   tabs, other directories and Worktrees reuse the existing Fork destinations.
 - Native questions expose single/multi-select and write-in forms (including combined multi-select/custom answers) when the exact
-  current TUI question can be verified. Command/file-creation permissions expose allow-once
+  current TUI question can be verified. Command/file-creation/file-edit permissions expose allow-once
   and deny after the real native permission menu appears. Remote responses keep
   their request ID and recheck the native menu; explicit native Ask/Deny policies
-  retain precedence over YOLO. Unknown menus stay in the terminal. Bridge 0.2.1 also verifies wrapped question
+  retain precedence over YOLO. Unknown menus stay in the terminal. Bridge 0.2.2 also verifies narrow/wrapped question
   text, including words split across lines. Command permission forms offer native
   conversation/persistent-rule choices only when their complete scope is visible.
   They recheck the command/diff and native option text before any keystroke; an
@@ -193,14 +193,14 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   Hook has cached that project. Tool activity exposes bounded command/file names,
   never raw command arguments, tool output or model reasoning.
 - A native summary can restore Working before model execution Hooks arrive.
-  Host observations require a previously observed default configuration, the same live runtime and recorded conversation.
+  Host observations require an observed default configuration or an explicit kernel-verified Resume of the recorded conversation, the same live runtime, and a matching latest explicit input in the native transcript.
   Unknown/busy metadata preserves the existing state.
 - Ordinary replies can recover a lost Stop from a stable latest native turn and
   a fully idle summary, after native Hook continuation decisions. Workflow success
   still requires its existing Stop/explicit completion path. Native cancellation
   additionally checks the latest TUI interruption when no Stop was emitted.
 
-## Tools, commands and native authentication (plugin 0.2.1)
+## Tools, commands and native authentication (plugin 0.2.2)
 
 - Native `agy` process ancestry now supports CtrlX Browser and Agent-owned iOS
   Simulator commands, including nested tool children. The nearest recognized
@@ -212,8 +212,9 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   available alongside session commands. `/plan `, `/goal ` and `/rename ` insert
   an argument prefix for the user to finish; they do not submit an empty task.
   Native Credits may be unavailable for the current authentication method.
-- Settings → Agents → Antigravity CLI can choose Current native CLI configuration
-  or Gemini API key. Save/remove the Gemini key explicitly; it remains in this
+- Settings → Agents → Antigravity CLI can choose Current native CLI configuration,
+  Gemini API key, or Application Default Credentials (ADC). Save/remove the Gemini
+  key explicitly; it remains in this
   Host's Keychain. The selector alone is persisted in plugin settings. Native
   configuration keeps existing sign-in/settings; the Gemini option passes only
   the nonsecret native selector in argv and the key in the process environment.
@@ -221,14 +222,25 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   clients. Resume and inherited Fork preserve the source choice and reload a
   rotated key from Host Keychain; missing credentials fail before exiting or
   cloning. An unmanaged inline Gemini configuration cannot silently adopt a
-  managed key. Model discovery uses the running process's key, not a newer saved
+  managed key. ADC uses the native Google credential resolver and renewal; CtrlX
+  preserves only the credential file/config location for Resume and inherited Fork.
+  Configure ADC on the Host before choosing it. Automatic recovery requires an
+  absolute credential-file path when GOOGLE_APPLICATION_CREDENTIALS is set. Model discovery uses the running process's key, not a newer saved
   key intended for future launches.
+
+- A distinct **Local round** metric measures Host-confirmed submission to confirmed
+  end for the same process, conversation and native input. It includes tools and
+  permission waits, is not native first-token latency, and is omitted when either
+  endpoint is missing. Late or duplicate events cannot finish a newer turn.
+- Native `edit_file` has its own two-choice approval menu. Overwrite and append
+  use the observed `write_file` menu. Denial interrupts the turn; no separate
+  native denial-with-feedback input was found, so remote custom feedback stays hidden.
 
 ## Native boundaries
 
 - Google sign-in/account switching and Agent Platform credentials remain owned
-  by agy's native sign-in/settings UI. The managed Gemini API-key option below is
-  the only additional authentication integration. CtrlX does not impersonate an
+  by agy's native sign-in/settings UI. Managed Gemini keys and the native ADC
+  selector are the additional authentication integrations. CtrlX does not impersonate an
   IDE ACP client, store credentials in plugin settings, or advertise arbitrary
   third-party endpoints. Native usage JSON supplies quota pools, not a stable
   account ID, Credits balance or first-token latency. Whole-command elapsed time
@@ -241,7 +253,7 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   extra-profile quota entries report unsupported instead of reading the default
   login. Native custom app-data/credential flows remain terminal operations.
 - Arbitrary inline `--settings` overrides cannot be persisted for automatic
-  recovery because they can contain credentials. The display override and managed `modelProvider: gemini` selector are safe;
+  recovery because they can contain credentials. The display override, managed `modelProvider: gemini` and empty native-provider selectors are safe;
   API keys never enter persisted recovery descriptors.
 
 ## Validation

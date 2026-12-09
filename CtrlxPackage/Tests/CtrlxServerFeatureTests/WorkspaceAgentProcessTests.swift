@@ -255,10 +255,10 @@ struct WorkspaceAgentProcessTests {
         await stopProcess()
     }
 
-    private func arguments(_ argv: [String], environment: [String]) -> Data {
+    private func arguments(_ argv: [String], environment: [String], executable: String = "/tools/agent") -> Data {
         var argc = Int32(argv.count)
         var data = Data(bytes: &argc, count: MemoryLayout<Int32>.size)
-        data += Data("/tools/agent\0\0\0".utf8)
+        data += Data((executable + "\0\0\0").utf8)
         for value in argv + environment {
             data += Data((value + "\0").utf8)
         }
@@ -291,5 +291,22 @@ struct WorkspaceAgentProcessTests {
         #expect(throws: WorkspaceRecoveryError.self) { try WorkspaceAgentProcessArguments.parse(arguments(["agent"], environment: ["\(AgentProviderEnvironment.markerKey)=one", "\(AgentProviderEnvironment.markerKey)=two"])) }
         #expect(throws: WorkspaceRecoveryError.self) { try WorkspaceAgentProcessArguments.parse(Data([1, 0, 0, 0, 65])) }
         #expect(throws: WorkspaceRecoveryError.self) { try WorkspaceAgentProcessArguments.parse(Data([255, 255, 255, 255])) }
+    }
+
+    @Test("ADC credential selectors affect only managed AGY; other Agents keep their existing startup environment")
+    func adcCredentialLocationScope() throws {
+        let marker = "\(AgentProviderEnvironment.markerKey)=adc"
+        let native = try WorkspaceAgentProcessArguments.parse(arguments(["agy"], environment: ["GOOGLE_APPLICATION_CREDENTIALS=/private/adc.json", marker], executable: "/tools/agy"))
+        #expect(native.configurationRoots["GOOGLE_APPLICATION_CREDENTIALS"] == "/private/adc.json")
+        for executable in ["/tools/codex", "/tools/claude"] {
+            let unrelated = try WorkspaceAgentProcessArguments.parse(arguments([executable], environment: [marker, "GOOGLE_APPLICATION_CREDENTIALS=relative.json"], executable: executable))
+            #expect(unrelated.configurationRoots["GOOGLE_APPLICATION_CREDENTIALS"] == nil)
+            #expect(unrelated.environment["GOOGLE_APPLICATION_CREDENTIALS"] == "relative.json")
+        }
+        for locations in [["relative.json"], ["/one", "/two"]] {
+            #expect(throws: WorkspaceRecoveryError.self) {
+                try WorkspaceAgentProcessArguments.parse(arguments(["agy"], environment: [marker] + locations.map { "GOOGLE_APPLICATION_CREDENTIALS=\($0)" }, executable: "/tools/agy"))
+            }
+        }
     }
 }

@@ -111,36 +111,36 @@ struct AntigravityFormDeliveryTests {
         await core.shutdown()
     }
 
-    private func filePermission(_ contents: String, cursor: Int = 1) -> [String] {
+    private func filePermission(_ contents: String, cursor: Int = 1, tool: String = "write_file") -> [String] {
         [
             "Create file",
             "──────────",
             "fixture.txt",
             contents,
-            "Allow creation of this file?",
-            cursor == 1 ? "> 1. Yes, allow creation" : "  1. Yes, allow creation",
-            cursor == 2 ? "> 2. No, deny creation" : "  2. No, deny creation",
+            tool == "edit_file" ? "Accept this file edit?" : "Allow creation of this file?",
+            cursor == 1 ? (tool == "edit_file" ? "> 1. Yes, accept this change" : "> 1. Yes, allow creation") : (tool == "edit_file" ? "  1. Yes, accept this change" : "  1. Yes, allow creation"),
+            cursor == 2 ? (tool == "edit_file" ? "> 2. No, reject this change" : "> 2. No, deny creation") : (tool == "edit_file" ? "  2. No, reject this change" : "  2. No, deny creation"),
             "↑/↓ Navigate",
         ]
     }
 
-    @Test("File-content whitespace changes reject an old approval", arguments: [" alpha  beta", "  alpha beta"])
-    func amendedFileWhitespaceIsNotApproved(_ contents: String) async {
+    @Test("File-content whitespace changes reject an old approval", arguments: [" alpha  beta", "  alpha beta"], ["write_file", "edit_file"])
+    func amendedFileWhitespaceIsNotApproved(_ contents: String, tool: String) async {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        let original = filePermission("  alpha  beta")
-        let host = FormHost(filePermission(contents))
-        await core.seed(.init(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "write_file", permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(original, tool: "write_file")), host: host)
+        let original = filePermission("  alpha  beta", tool: tool)
+        let host = FormHost(filePermission(contents, tool: tool))
+        await core.seed(.init(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: tool, permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(original, tool: tool)), host: host)
         await core.deliverResponse(sessionID: "%1", requestID: "request", .permission(decision: .allow, appliedSuggestionID: nil))
         #expect(await host.batches.isEmpty)
         await core.shutdown()
     }
 
-    @Test("Unchanged file permissions still allow or deny after cursor movement", arguments: [PermissionDecision.allow, .deny])
-    func filePermissionDecisions(_ decision: PermissionDecision) async {
+    @Test("Unchanged file permissions still allow or deny after cursor movement", arguments: [PermissionDecision.allow, .deny], ["write_file", "edit_file"])
+    func filePermissionDecisions(_ decision: PermissionDecision, tool: String) async {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        let original = filePermission("  alpha  beta")
-        let host = FormHost(filePermission("  alpha  beta", cursor: 2))
-        await core.seed(.init(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "write_file", permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(original, tool: "write_file")), host: host)
+        let original = filePermission("  alpha  beta", tool: tool)
+        let host = FormHost(filePermission("  alpha  beta", cursor: 2, tool: tool))
+        await core.seed(.init(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: tool, permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(original, tool: tool)), host: host)
         await core.deliverResponse(sessionID: "%1", requestID: "request", .permission(decision: decision, appliedSuggestionID: nil))
         let keys = await host.batches.flatMap { $0 }
         #expect(keys.first == .up && keys.last == .enter)

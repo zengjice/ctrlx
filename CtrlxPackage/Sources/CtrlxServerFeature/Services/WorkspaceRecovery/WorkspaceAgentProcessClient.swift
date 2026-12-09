@@ -188,6 +188,7 @@ enum WorkspaceAgentProcessArguments {
         var providerID: String?
         var hasEnvironment = false
         var environment: [String: String] = [:]
+        var adcLocations: Set<String> = []
         while offset < bytes.count {
             if bytes[offset] == 0 {
                 offset += 1
@@ -199,6 +200,9 @@ enum WorkspaceAgentProcessArguments {
             let name = String(entry[..<equal])
             let value = String(entry[entry.index(after: equal)...])
             environment[name] = value
+            if name == "GOOGLE_APPLICATION_CREDENTIALS" {
+                adcLocations.insert(value)
+            }
             if name == AgentProviderEnvironment.markerKey {
                 guard !value.isEmpty, value.utf8.count <= 128, providerID == nil || providerID == value else {
                     throw WorkspaceRecoveryError("The Agent Provider identity is not unambiguous.")
@@ -215,6 +219,15 @@ enum WorkspaceAgentProcessArguments {
         // macOS may return only argv for protected processes. That is not
         // evidence that CODEX_HOME / CLAUDE_CONFIG_DIR was unset.
         guard hasEnvironment else { throw WorkspaceRecoveryError("The Agent process environment is unavailable; its configuration directory cannot be verified.") }
+        if providerID == "adc", URL(fileURLWithPath: executable).lastPathComponent == "agy" {
+            guard adcLocations.count <= 1 else { throw WorkspaceRecoveryError("The native ADC credential file is ambiguous.") }
+            if let location = adcLocations.first, !location.isEmpty {
+                guard location.hasPrefix("/"), !location.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                    throw WorkspaceRecoveryError("Use an absolute ADC credential file path before automatic Resume or Fork.")
+                }
+                roots["GOOGLE_APPLICATION_CREDENTIALS"] = location
+            }
+        }
         return Parsed(executable: executable, arguments: arguments, configurationRoots: roots, providerID: providerID, environment: environment)
     }
 }

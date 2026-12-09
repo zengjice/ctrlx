@@ -276,7 +276,7 @@
                 }
 
                 // Live OTEL meter strip for the viewed session (issue #597, surface C).
-                if let telemetry, telemetry.tokensUsed > 0 || telemetry.costUSD > 0 {
+                if let telemetry, telemetry.tokensUsed > 0 || telemetry.costUSD > 0 || telemetry.lastLocalRoundDurationMs != nil {
                     mirrorMeterStrip(telemetry)
                 }
 
@@ -476,12 +476,18 @@
         /// last-turn latency (issue #597, surface C).
         private func mirrorMeterStrip(_ telemetry: SessionTelemetry) -> some View {
             HStack(spacing: 8) {
-                SessionMeterView(telemetry: telemetry)
+                if telemetry.tokensUsed > 0 || telemetry.costUSD > 0 {
+                    SessionMeterView(telemetry: telemetry)
+                }
                 if let latency = telemetry.lastTurnLatencyMs {
                     Text("· \(latency.latencyString)")
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                }
+                if let duration = telemetry.lastLocalRoundDurationMs {
+                    Text("Local round: \(duration.latencyString)")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
                 Spacer()
             }

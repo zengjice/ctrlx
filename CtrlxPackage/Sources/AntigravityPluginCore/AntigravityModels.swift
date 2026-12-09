@@ -42,8 +42,12 @@ extension AntigravityPluginCore: AgentModelProviding {
                 throw AgentModelError("The active Agent's Gemini API key environment is unavailable. Use /model in its terminal.")
             }
             arguments = ["--settings", #"{"modelProvider":"gemini"}"#, "models"]
+        } else if context.invocation.providerID == "adc" {
+            environment["AGY_ADC_AUTH"] = "true"
+            environment.removeValue(forKey: "GEMINI_API_KEY")
+            arguments = ["--settings", #"{"modelProvider":""}"#, "models"]
         }
-        let result = try await process.run(context.discoveryExecutable, arguments, environment, 15)
+        let result = try await process.runWithExactEnvironment(context.discoveryExecutable, arguments, environment, 15, 2 * 1_024 * 1_024, nil)
         guard result.isSuccess, !result.outputTruncated else { throw AgentModelError("Antigravity could not list its models. Check its login in the terminal.") }
         return try Self.parseModels(result.stdoutString)
     }

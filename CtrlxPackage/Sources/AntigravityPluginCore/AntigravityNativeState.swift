@@ -26,13 +26,35 @@ extension AntigravityNativeStateClient: DependencyKey {
         guard sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT last_user_input_step_index,last_user_input_time FROM conversation_summaries WHERE conversation_id=? AND status='CASCADE_RUN_STATUS_RUNNING' AND last_user_input_step_index>=0", -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
-        return id.withCString { pointer in
+        return try id.withCString { pointer in
             defer { sqlite3_finalize(statement) }
             guard sqlite3_bind_text(statement, 1, pointer, -1, nil) == SQLITE_OK, sqlite3_step(statement) == SQLITE_ROW else { return nil }
             guard let time = sqlite3_column_text(statement, 1) else { return nil }
-            return "\(sqlite3_column_int64(statement, 0)):\(String(cString: time))"
+            let step = sqlite3_column_int64(statement, 0)
+            let path = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli/brain/\(id)/.system_generated/logs/transcript.jsonl")
+            guard try AntigravityNativeStateClient.hasExplicitInput(path, step: step) else { return nil }
+            return "\(step):\(String(cString: time))"
         }
     })
+}
+
+extension AntigravityNativeStateClient {
+    static func hasExplicitInput(_ path: URL, step: Int64) throws -> Bool {
+        let source = try FileHandle(forReadingFrom: path)
+        defer { try? source.close() }
+        let end = try source.seekToEnd()
+        let limit: UInt64 = 2_097_152
+        try source.seek(toOffset: end > limit ? end - limit : 0)
+        let data = try source.read(upToCount: Int(limit)) ?? Data()
+        guard data.last == 10 else { return false }
+        for line in data.split(separator: 10).reversed() {
+            guard
+                let row = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                row["type"] as? String == "USER_INPUT", row["source"] as? String != "SYSTEM_SDK" else { continue }
+            return row["source"] as? String == "USER_EXPLICIT" && (row["step_index"] as? Int64) == step
+        }
+        return false
+    }
 }
 
 extension AntigravityPluginCore {
@@ -43,6 +65,7 @@ extension AntigravityPluginCore {
             @Dependency(AntigravityNativeStateClient.self) var native
             let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
             var observed: [String: String] = [:]
+            var verifiedResumes: [String: String] = [:]
             var panes: [String] = []
             var nextProcessScan = ContinuousClock.now
             while !Task.isCancelled {
@@ -54,10 +77,19 @@ extension AntigravityPluginCore {
                     }
                     nextProcessScan = ContinuousClock.now.advanced(by: .seconds(5))
                     observed = observed.filter { panes.contains($0.key) }
+                    verifiedResumes = verifiedResumes.filter { panes.contains($0.key) }
                 }
                 for pane in panes {
+                    guard let origin = await host.eventOrigin(paneID: pane) else { continue }
+                    let known = await self?.knowsDefaultConfiguration(origin.conversationID) == true
+                    let process = origin.runtimeID + ":" + origin.conversationID
+                    if !known, verifiedResumes[pane] != process {
+                        guard
+                            let invocation = await host.processInvocation(matching: origin),
+                            Self.isDefaultResume(invocation, conversationID: origin.conversationID, root: root) else { continue }
+                        verifiedResumes[pane] = process
+                    }
                     guard
-                        let origin = await host.eventOrigin(paneID: pane), await self?.knowsDefaultConfiguration(origin.conversationID) == true,
                         let revision = try? await native.workingRevision(root, origin.conversationID) else { continue }
                     let key = origin.runtimeID + ":" + origin.conversationID + ":" + revision
                     guard
@@ -77,6 +109,29 @@ extension AntigravityPluginCore {
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
+    }
+
+    static func isDefaultResume(_ invocation: AgentResumeInvocation, conversationID: String, root: String) -> Bool {
+        guard
+            invocation.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil,
+            invocation.configurationRoots["ANTIGRAVITY_GEMINI_DIR"].map({ URL(fileURLWithPath: $0).standardizedFileURL == URL(fileURLWithPath: root).standardizedFileURL }) ?? true,
+            (try? capture(invocation.arguments)) != nil else { return false }
+        var arguments = invocation.arguments[...]
+        var selected: String?
+        let values: Set = ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings", "--prompt-interactive", "-i", "--print", "-p", "--prompt"]
+        while let argument = arguments.popFirst() {
+            if argument == "--" {
+                break
+            }
+            let parts = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if ["--conversation", "--resume", "-r"].contains(parts[0]) {
+                guard selected == nil else { return false }
+                selected = parts.count == 2 ? parts[1] : arguments.popFirst()
+            } else if values.contains(parts[0]), parts.count == 1 {
+                _ = arguments.popFirst()
+            }
+        }
+        return selected == conversationID
     }
 
     private func knowsDefaultConfiguration(_ id: String) -> Bool {

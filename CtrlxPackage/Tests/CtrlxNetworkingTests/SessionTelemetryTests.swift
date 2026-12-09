@@ -3,6 +3,16 @@ import Testing
 @testable import CtrlxNetworking
 
 struct SessionTelemetryTests {
+    @Test
+    func localDurationIsOptionalAndDoesNotChangeNativeLatency() throws {
+        var telemetry = SessionTelemetry(lastTurnLatencyMs: 120, lastLocalRoundDurationMs: 8_000)
+        telemetry.recordTurnLatency(240)
+        let decoded = try JSONDecoder().decode(SessionTelemetry.self, from: JSONEncoder().encode(telemetry))
+        #expect(decoded.lastTurnLatencyMs == 240)
+        #expect(decoded.lastLocalRoundDurationMs == 8_000)
+        #expect(try JSONDecoder().decode(SessionTelemetry.self, from: Data("{}".utf8)).lastLocalRoundDurationMs == nil)
+    }
+
     @Test("accumulate sums tokens by type and tracks latest model/latency")
     func accumulateSums() {
         var telemetry = SessionTelemetry()

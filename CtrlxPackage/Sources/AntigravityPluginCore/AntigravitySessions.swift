@@ -50,7 +50,8 @@ extension AntigravityPluginCore: AgentSessionResuming {
         guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { throw AgentResumeConfigurationError("Custom Antigravity app-data directories must be resumed in the terminal.") }
         let arguments = try Self.capture(invocation?.arguments ?? [])
         let unmanagedKey = invocation?.providerID != "gemini" && arguments.contains(where: { Self.safeInlineSettings($0)?["modelProvider"] == "gemini" })
-        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : unmanagedKey ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment." : nil, providerID: invocation?.providerID)
+        let credentialLocations = invocation?.providerID == "adc" ? invocation?.configurationRoots.filter { ["GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME"].contains($0.key) } : nil
+        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : unmanagedKey ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment." : nil, providerID: invocation?.providerID, configurationRoots: credentialLocations)
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
@@ -64,7 +65,8 @@ extension AntigravityPluginCore: AgentSessionResuming {
         @Dependency(AntigravitySessionClient.self) var sessions
         try await sessions.verify(descriptor.configurationRoot, descriptor.sessionID)
         let executable = descriptor.executable ?? command
-        let environment = ["ANTIGRAVITY_GEMINI_DIR": descriptor.configurationRoot]
+        var environment = try Self.authenticationEnvironment(descriptor)
+        environment["ANTIGRAVITY_GEMINI_DIR"] = descriptor.configurationRoot
         // Read-only native metadata verifies availability before the old terminal
         // is stopped. The native CLI remains the owner of the SQLite history.
         let check = try await process.run(executable, ["--version"], environment, 10)

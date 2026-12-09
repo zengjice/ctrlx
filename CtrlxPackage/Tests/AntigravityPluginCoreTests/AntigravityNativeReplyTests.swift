@@ -5,6 +5,22 @@ import Testing
 @testable import AntigravityPluginCore
 
 struct AntigravityNativeReplyTests {
+    @Test("Lost SessionStart can recover only an explicit Resume of the same default-root conversation")
+    func resumeOwnership() {
+        func accepts(_ args: [String], roots: [String: String] = [:]) -> Bool {
+            AntigravityPluginCore.isDefaultResume(.init(executable: "/fixture/agy", arguments: args, configurationRoots: roots), conversationID: "conversation", root: "/fixture/.gemini")
+        }
+        #expect(accepts(["--conversation", "conversation"]))
+        #expect(accepts(["--resume=conversation"]))
+        #expect(accepts(["-r", "conversation", "--settings", #"{"altScreenMode":"always"}"#]))
+        #expect(!accepts(["--continue"]))
+        #expect(!accepts(["--conversation", "other"]))
+        #expect(!accepts(["--model", "--conversation", "conversation"]))
+        #expect(!accepts(["--", "--conversation", "conversation"]))
+        #expect(!accepts(["--conversation", "conversation"], roots: ["ANTIGRAVITY_APP_DATA_DIR": "/elsewhere"]))
+        #expect(!accepts(["--conversation", "conversation"], roots: ["ANTIGRAVITY_GEMINI_DIR": "/elsewhere"]))
+    }
+
     @Test
     func settledNativeReplyRequiresTheSameFinalTurnAndSummary() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-reply-\(UUID())")
@@ -43,6 +59,11 @@ struct AntigravityNativeReplyTests {
         defer { sqlite3_close(db) }
         let id = UUID().uuidString
         try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,last_user_input_step_index,last_user_input_time);INSERT INTO conversation_summaries VALUES('\(id)','CASCADE_RUN_STATUS_RUNNING',0,'now')", nil, nil, nil) == SQLITE_OK)
+        let log = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data((#"{"step_index":0,"type":"USER_INPUT","source":"USER_IMPLICIT"}"# + "\n").utf8).write(to: log)
+        #expect(try await AntigravityNativeStateClient.liveValue.workingRevision(root.path, id) == nil)
+        try Data((#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT"}"# + "\n").utf8).write(to: log)
         #expect(try await AntigravityNativeStateClient.liveValue.workingRevision(root.path, id) == "0:now")
         try #require(sqlite3_exec(db, "UPDATE conversation_summaries SET last_user_input_step_index=-1", nil, nil, nil) == SQLITE_OK)
         #expect(try await AntigravityNativeStateClient.liveValue.workingRevision(root.path, id) == nil)
@@ -84,5 +105,15 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implemen", "tation should the developer continue?", "> 1. One", "esc Skip"], questions: request) == 0)
         #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implementation", "should another developer continue?", "> 1. One", "esc Skip"], questions: request) == nil)
         #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implementation", "> 1. should the developer continue?", "esc Skip"], questions: request) == nil)
+    }
+
+    @Test("Narrow native questions retain wrapped options when the Skip hint is truncated")
+    func narrowQuestionFooter() throws {
+        let request = try #require(AntigravityPluginCore.questions([["question": "Which private implementation should be selected?", "options": ["Preserve the original Agent, saved history and workspace.", "Replace the existing task."]]]))
+        let lines = ["Question", "Question 1/1: Which private implementation", "should be selected?", "> 1. Preserve the original Agent, saved", "history and workspace.", "  2. Replace the existing task.", "  3. Write-in...", "  ↑/↓ Navigate · → Next · enter Select · esc"]
+        #expect(AntigravityPluginCore.questionPosition(lines, questions: request) == 0)
+        #expect(AntigravityPluginCore.selectedMenuIndex(lines) == 1)
+        #expect(AntigravityPluginCore.questionPosition(Array(lines.dropLast()), questions: request) == nil)
+        #expect(AntigravityPluginCore.permissionDenyIndex(lines, tool: "edit_file") == nil)
     }
 }

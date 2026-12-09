@@ -36,14 +36,43 @@ private actor AuthenticationSidecar: PluginCore {
 }
 
 struct AntigravityAuthenticationTests {
+    @Test("ADC uses the native credential resolver and preserves only credential locations on Resume and Fork")
+    func adcAuthentication() async throws {
+        try await withDependencies {
+            $0[SecretsService.self].loadSecret = { _ in Issue.record("ADC must not load a Gemini key")
+                return nil
+            }
+            $0[AntigravitySessionClient.self].verify = { _, _ in }
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.27".utf8), stderr: Data()) }
+            $0[AntigravityACPClient.self].fork = { _, _, _, _ in "22222222-2222-4222-8222-222222222222" }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
+            let launch = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "adc"))
+            #expect(launch.env["AGY_ADC_AUTH"] == "true")
+            #expect(launch.unsetEnvironment.contains("GEMINI_API_KEY"))
+            #expect(launch.args.contains(#"{"altScreenMode":"always","modelProvider":""}"#))
+            let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: launch.args, configurationRoots: ["GOOGLE_APPLICATION_CREDENTIALS": "/private/adc.json", "XDG_CONFIG_HOME": "/private/config"], providerID: "adc", version: "1.5.27")
+            let id = "11111111-1111-4111-8111-111111111111"
+            let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: source)
+            let resume = try await core.commandForResume(descriptor)
+            #expect(resume.command.env["GOOGLE_APPLICATION_CREDENTIALS"] == "/private/adc.json")
+            #expect(resume.command.env["AGY_ADC_AUTH"] == "true")
+            let fork = try await core.commandForFork(sessionID: id, projectPath: "/project", inheriting: source)
+            #expect(fork.command.env["GOOGLE_APPLICATION_CREDENTIALS"] == "/private/adc.json")
+            #expect(fork.command.env["AGY_ADC_AUTH"] == "true")
+            #expect(fork.command.unsetEnvironment.contains("GEMINI_API_KEY"))
+        }
+    }
+
     @Test("Model discovery uses the running Agent's authentication without adopting a rotated key")
     func modelDiscoveryAuthentication() async throws {
         try await withDependencies {
-            $0[ProcessRunner.self].run = { executable, arguments, environment, _ in
+            $0[ProcessRunner.self].runWithExactEnvironment = { executable, arguments, environment, timeout, limit, input in
                 #expect(executable == "/fixture/agy")
                 #expect(arguments == ["--settings", #"{"modelProvider":"gemini"}"#, "models"])
-                #expect(environment?["GEMINI_API_KEY"] == "running-key")
-                #expect(environment?["TMUX_PANE"] == "")
+                #expect(environment["GEMINI_API_KEY"] == "running-key")
+                #expect(environment["TMUX_PANE"] == "")
+                #expect(timeout == 15 && limit > 0 && input == nil)
                 return .init(exitCode: 0, stdout: Data("fixture\tFixture\n".utf8), stderr: Data())
             }
             $0[SecretsService.self].loadSecret = { _ in
@@ -57,6 +86,90 @@ struct AntigravityAuthenticationTests {
             #expect(models.map(\.id) == ["fixture"])
             await #expect(throws: AgentModelError.self) {
                 try await core.modelOptions(.init(invocation: invocation, environment: [:], directory: "/project"))
+            }
+        }
+    }
+
+    @Test("Model discovery preserves source environment omissions and explicit credentials", arguments: ["adc-default", "adc-file", "cli"])
+    func modelDiscoveryEnvironment(_ mode: String) async throws {
+        let adc = mode != "cli"
+        var source = ["PATH": "/fixture/bin:/usr/bin", "HOME": "/fixture/agent-home", "XDG_CONFIG_HOME": "/fixture/agent-config"]
+        if mode == "adc-file" || !adc {
+            source["GOOGLE_APPLICATION_CREDENTIALS"] = "/fixture/agent-adc.json"
+        }
+        if adc {
+            source["GEMINI_API_KEY"] = "unused-source-key"
+        }
+        var expected = source
+        expected["TMUX_PANE"] = ""
+        if adc {
+            expected["AGY_ADC_AUTH"] = "true"
+            expected.removeValue(forKey: "GEMINI_API_KEY")
+        }
+        let expectedEnvironment = expected
+        let sourceEnvironment = source
+        try await withDependencies {
+            $0[ProcessRunner.self].run = { _, _, _, _ in
+                Issue.record("Model discovery must not merge the Host's environment")
+                return .init(exitCode: 0, stdout: Data("host\tHost credential catalog\n".utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { executable, arguments, environment, _, _, _ in
+                #expect(executable == "/fixture/agy")
+                #expect(environment == expectedEnvironment)
+                #expect(arguments == (adc ? ["--settings", #"{"modelProvider":""}"#, "models"] : ["models"]))
+                return .init(exitCode: 0, stdout: Data("source\tSource credential catalog\n".utf8), stderr: Data())
+            }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: adc ? "adc" : "cli", version: "1.5.27")
+            let models = try await core.modelOptions(.init(invocation: invocation, environment: sourceEnvironment, directory: "/fixture/project"))
+            #expect(models.map(\.id) == ["source"])
+        }
+    }
+
+    @Test("Real discovery children keep a missing ADC selector absent and preserve an explicit source path", arguments: [false, true])
+    func modelDiscoveryActualChild(_ explicitCredentials: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-model-env-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agy")
+        try Data("""
+        #!/bin/sh
+        selector=absent
+        if [ -n "$GOOGLE_APPLICATION_CREDENTIALS" ]; then
+          selector=inherited
+          if [ "$GOOGLE_APPLICATION_CREDENTIALS" = /fixture/source-adc.json ]; then selector=source; fi
+        fi
+        printf 'fixture\\t%s\\n' "$selector"
+        """.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        var environment = ["PATH": "/usr/bin:/bin", "HOME": root.path]
+        if explicitCredentials {
+            environment["GOOGLE_APPLICATION_CREDENTIALS"] = "/fixture/source-adc.json"
+        }
+        let sourceEnvironment = environment
+        try await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[ProcessRunner.self] = .liveValue
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
+            let invocation = AgentResumeInvocation(executable: executable.path, arguments: [], providerID: "adc", version: "1.5.27")
+            let models = try await core.modelOptions(.init(invocation: invocation, environment: sourceEnvironment, directory: root.path))
+            #expect(models.map(\.name) == [explicitCredentials ? "source" : "absent"])
+        }
+    }
+
+    @Test("Failed or truncated discovery never exposes a partial model catalog", arguments: [false, true])
+    func modelDiscoveryRejectsIncompleteOutput(_ truncated: Bool) async {
+        await withDependencies {
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                .init(exitCode: truncated ? 0 : 1, stdout: Data("partial\tPartial catalog\n".utf8), stderr: Data(), outputTruncated: truncated)
+            }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: "adc", version: "1.5.27")
+            await #expect(throws: AgentModelError.self) {
+                try await core.modelOptions(.init(invocation: invocation, environment: [:], directory: "/fixture/project"))
             }
         }
     }

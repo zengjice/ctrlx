@@ -40,6 +40,7 @@ extension AppCoordinator {
             nativeConversationID = await identities.codexSessionID(binding.processID, binding.runtimeID)
         }
         guard let context = windowManager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nativeConversationID) else { return false }
+        windowManager.recordLocalRound(event, runtimeID: binding.runtimeID)
         await AgentEventContext.$current.withValue(context) { await operation() }
         return true
     }
@@ -60,6 +61,15 @@ extension AppCoordinator {
         @Dependency(PluginIngressPeerClient.self) var peers
         guard let peer = peers.captureProcess(pid), peer.contains(processID: pid, runtimeID: origin.runtimeID) else { return nil }
         return peer
+    }
+
+    func capturePluginProcessInvocation(_ origin: PluginEventOrigin) async -> AgentResumeInvocation? {
+        guard captureObservedPluginPeer(origin) != nil else { return nil }
+        @Dependency(WorkspaceAgentProcessClient.self) var processes
+        guard
+            let invocation = try? await processes.invocation(origin.processID, origin.runtimeID),
+            captureObservedPluginPeer(origin) != nil else { return nil }
+        return invocation
     }
 
     func acceptsSessionEnd(_ context: AgentSessionEndContext, peer: PluginIngressPeer?) async -> Bool {

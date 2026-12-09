@@ -35,6 +35,7 @@
         private let captureObservedPeer: @Sendable (PluginEventOrigin) async -> PluginIngressPeer?
         private let captureTerminal: @Sendable (String) async -> [String]?
         private let captureOrigin: @Sendable (String) async -> PluginEventOrigin?
+        private let captureInvocation: @Sendable (PluginEventOrigin) async -> AgentResumeInvocation?
 
         public init(
             pluginID: String,
@@ -46,7 +47,8 @@
             onAgentPanes: @escaping AgentPanesSink = { _ in nil },
             captureObservedPeer: @escaping @Sendable (PluginEventOrigin) async -> PluginIngressPeer? = { _ in nil },
             captureTerminal: @escaping @Sendable (String) async -> [String]? = { _ in nil },
-            captureOrigin: @escaping @Sendable (String) async -> PluginEventOrigin? = { _ in nil }
+            captureOrigin: @escaping @Sendable (String) async -> PluginEventOrigin? = { _ in nil },
+            captureInvocation: @escaping @Sendable (PluginEventOrigin) async -> AgentResumeInvocation? = { _ in nil }
         ) {
             self.pluginID = pluginID
             self.dispatcher = dispatcher
@@ -56,6 +58,7 @@
             self.onSendKeys = onSendKeys
             self.onAgentPanes = onAgentPanes
             self.captureOrigin = captureOrigin
+            self.captureInvocation = captureInvocation
             self.captureObservedPeer = captureObservedPeer
             self.captureTerminal = captureTerminal
         }
@@ -84,6 +87,11 @@
 
         public func eventOrigin(paneID: String) async -> PluginEventOrigin? {
             await captureOrigin(paneID)
+        }
+
+        public func processInvocation(matching origin: PluginEventOrigin) async -> AgentResumeInvocation? {
+            guard origin.pluginID == pluginID else { return nil }
+            return await captureInvocation(origin)
         }
 
         public func sendText(sessionID: String, _ text: String) async {
