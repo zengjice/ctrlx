@@ -196,6 +196,9 @@ public protocol AgentWorkflowProviding: Actor {
     nonisolated var workflowComposer: AgentWorkflowComposer { get }
     nonisolated var workflowCLIVersionSupport: String? { get }
     nonisolated func supportsWorkflowCLI(_ version: String) -> Bool
+    /// True only for a complete startup update menu where Escape means Skip.
+    /// The Host owns process verification, input serialization and the single key.
+    nonisolated func isSkippableStartupUpdate(_ lines: [String]) -> Bool
     nonisolated func workflowTranscript(
         conversationID: String,
         nativeTurnID: String,
@@ -205,6 +208,10 @@ public protocol AgentWorkflowProviding: Actor {
 }
 
 public extension AgentWorkflowProviding {
+    nonisolated func isSkippableStartupUpdate(_: [String]) -> Bool {
+        false
+    }
+
     nonisolated var workflowCLIVersionSupport: String? {
         nil
     }

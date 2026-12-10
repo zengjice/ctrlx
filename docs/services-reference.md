@@ -2666,6 +2666,19 @@ closed on startup with a notice to check the terminal. Credentials that remain
 expired still require signing in through the Agent's own terminal; a second
 authentication failure does not trigger another restart/retry loop.
 
+During automatic recovery only, a native plugin can recognize a complete startup
+update menu via `AgentWorkflowProviding.isSkippableStartupUpdate`. Codex's known
+menu uses Escape for **Skip**, as defined by its
+[native update prompt](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/update_prompt.rs).
+The Host verifies the new process, original pane and directory before native
+conversation discovery, then recaptures the screen inside the original input
+claim and sends one Escape. It does not choose Update or permanently dismiss
+future versions. Stale startup rendering cannot cause repeated keys; any human
+input, changed role, process or dialog revokes the action. Other plugins default
+to manual handling until they provide a verified rule. Login, trust and permission
+dialogs stay manual. Message retry still requires the original native conversation
+and a verified empty composer after startup completes.
+
 For an ordinary message with an authenticated submission receipt, the verifier
 also accepts the provider's durable native completion if the Stop callback was
 lost, including across a CtrlX restart. It checks the exact conversation and turn,

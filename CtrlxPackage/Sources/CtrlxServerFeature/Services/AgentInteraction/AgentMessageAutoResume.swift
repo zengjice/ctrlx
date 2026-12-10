@@ -7,14 +7,19 @@ actor AgentMessageAutoResume {
     static func waitForReady(
         _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
         validate: @Sendable () async throws -> Void,
+        skipStartupUpdate: @Sendable () async throws -> Bool = { false },
         snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
         inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     ) async throws -> AgentWorkflowInstance {
         let deadline = ContinuousClock.now.advanced(by: timeout)
+        var skippedStartupUpdate = false
         while true {
             try Task.checkCancellation()
             try await validate()
             do {
+                if !skippedStartupUpdate {
+                    skippedStartupUpdate = try await skipStartupUpdate()
+                }
                 if let current = try await snapshot().first(where: { $0.agentID == original.agentID }), !current.conversationID.isEmpty {
                     guard current.matchesConversation(original), current.workingDirectory == original.workingDirectory else {
                         throw AgentRestartError("The resumed Agent conversation changed. Nothing was retried.")

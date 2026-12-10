@@ -1,5 +1,6 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Foundation
 
 extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
     public nonisolated var sessionRenameCommand: AgentSessionRenameCommand {
@@ -20,6 +21,17 @@ extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
 
     public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {
         .init(maximumInputBytes: 256 * 1_024, mediaTypes: ["image/png", "image/jpeg"])
+    }
+
+    public nonisolated func isSkippableStartupUpdate(_ lines: [String]) -> Bool {
+        guard distribution == .codex else { return false }
+        // Codex 0.160–0.175 update_prompt.rs: Escape selects NotNow, without
+        // changing the saved dismissal version or selecting the default updater.
+        let text = lines.map { line in
+            let value = line.trimmingCharacters(in: .whitespaces)
+            return value.hasPrefix("› ") ? String(value.dropFirst(2)) : value
+        }.joined().filter { !$0.isWhitespace }
+        return text.wholeMatch(of: /Updateavailable·[0-9]+\.[0-9]+\.[0-9]+→[0-9]+\.[0-9]+\.[0-9]+Releasenotes:https:\/\/github\.com\/openai\/codex\/releases\/latest1\.Updatenow\(runs`[^`]+`\)2\.Skip3\.Skipuntilnextversionentercontinue·escskip/) != nil
     }
 
     public nonisolated func workflowTranscript(conversationID: String, nativeTurnID: String, prompt: String, candidate: String) -> any AgentWorkflowTranscriptParser {
