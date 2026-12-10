@@ -7,6 +7,18 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.28 — Incremental Agent handoff and text selection
+
+- Return to a verified previous Agent conversation in its existing tab and
+  hand off only the history it has not seen. Handoff budgets account for the
+  target model's context window and current usage.
+- Select and copy locked Workflow task text, and identify retry rules by their
+  clearer titles.
+- Copy text selected with the mouse in the Antigravity composer on Mac.
+- Group unverified account quota entries in the workbench toolbar.
+- Keep iOS terminal selections stable while output arrives or the viewport
+  scrolls.
+
 ## 3.1.27 — Antigravity controls, Agent handoff and Workflow retries
 
 - Use Antigravity's native session, model and approval controls from CtrlX.
