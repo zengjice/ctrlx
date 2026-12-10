@@ -8,7 +8,7 @@
     @MainActor
     @Suite("iOS fullscreen mouse scrolling", .serialized)
     struct TerminalMouseScrollRoutingTests {
-        @Test("A retained selection follows the active buffer's scrolling route, independent of Agent name", arguments: ["codex", "traex"], [false, true])
+        @Test("A retained selection keeps both buffers local, independent of Agent name", arguments: ["codex", "traex"], [false, true])
         func selectedDragUsesTheActiveBuffer(agent: String, alternate: Bool) async throws {
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
@@ -28,9 +28,9 @@
             let selection = try #require(view.getSelection())
             let offset = view.contentOffset
             let mousePan = try #require(view.gestureRecognizers?.compactMap { $0 as? TerminalMousePanGestureRecognizer }.first)
-            #expect(view.usesRemoteMouseScrolling == alternate)
-            #expect(view.isScrollEnabled == !alternate)
-            #expect(view.gestureRecognizerShouldBegin(mousePan) == alternate)
+            #expect(!view.usesRemoteMouseScrolling)
+            #expect(view.isScrollEnabled)
+            #expect(!view.gestureRecognizerShouldBegin(mousePan))
             var raw = Data()
             view.onRawInput = { raw.append($0) }
             let pan = TestTerminalPan()
@@ -38,7 +38,7 @@
             pan.point = CGPoint(x: view.cellDimension.width * 10.5, y: offset.y + view.cellDimension.height * 2.5)
             pan.delta.y = view.cellDimension.height * 3 + 0.01
             view.handleMouseModePan(pan)
-            #expect(raw.isEmpty == !alternate)
+            #expect(raw.isEmpty)
             #expect(view.selectionActive && view.getSelection() == selection)
             #expect(view.contentOffset == offset)
             pan.state = .ended

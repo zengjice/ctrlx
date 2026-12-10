@@ -68,6 +68,7 @@ enum TerminalCursorTapNavigation {
         private var appliedTheme: TerminalTheme?
         private var inputCursorStyle = TerminalInputCursorStyle()
         private var terminalCaretColor: UIColor?
+        private var selectionOutput = TerminalSelectionOutput()
 
         func applyTheme(_ theme: TerminalTheme) {
             guard appliedTheme != theme else { return }
@@ -442,6 +443,14 @@ enum TerminalCursorTapNavigation {
         /// SwiftTerm keeps `yDisp`, `userScrolling`, and `contentOffset` in sync,
         /// including preserving history while the user is scrolled up.
         func feedTerminalData(_ bytes: ArraySlice<UInt8>) {
+            if selectionActive {
+                if selectionOutput.append(bytes) {
+                    return
+                }
+                // Bound retained output. Resume in order rather than dropping
+                // bytes or letting a long-running selection grow without limit.
+                clearSelection()
+            }
             isFeedingTerminalData = true
             defer {
                 isFeedingTerminalData = false
@@ -461,6 +470,8 @@ enum TerminalCursorTapNavigation {
         }
 
         func resetTerminal() {
+            _ = selectionOutput.take()
+            clearSelection()
             restoreTerminalCursor()
             getTerminal().resetToInitialState()
             updateInputCursor()
@@ -556,6 +567,8 @@ enum TerminalCursorTapNavigation {
         }
 
         func invalidateInput() {
+            _ = selectionOutput.take()
+            clearSelection()
             cancelCursorNavigation()
             cancelMouseScroll()
             questionExpansion.invalidate()
@@ -704,9 +717,9 @@ enum TerminalCursorTapNavigation {
         }
 
         var usesRemoteMouseScrolling: Bool {
-            // Fullscreen TUIs own their history; their alternate buffer cannot
-            // scroll it locally, even while a selection remains on screen.
-            guard isMouseModeActive, !selectionActive || getTerminal().isCurrentBufferAlternate else { return false }
+            // A remote wheel redraws the cells underneath a local selection.
+            // While selecting, only the retained local content may scroll.
+            guard isMouseModeActive, !selectionActive else { return false }
             guard canScroll else { return true }
             // Accessibility paging can move the pixels without updating yDisp.
             // SwiftTerm aligns the live screen's first row, capped by UIKit's maximum.
@@ -894,6 +907,12 @@ enum TerminalCursorTapNavigation {
             guard didFinishInit else { return }
             cancelMouseScroll()
             updateLocalScrolling()
+            if !selectionActive {
+                let pending = selectionOutput.take()
+                if !pending.isEmpty {
+                    feedTerminalData(Array(pending)[...])
+                }
+            }
         }
 
         @objc
@@ -1125,6 +1144,7 @@ enum TerminalCursorTapNavigation {
         func prepareForExternalInput() {
             cancelQuestionCheck()
             guard !isForwardingProxyInput, !isSendingCursorNavigation else { return }
+            clearSelection()
             cancelMouseScroll()
             cancelCursorNavigation()
             inputProxy.prepareForExternalInput()
@@ -1158,6 +1178,7 @@ enum TerminalCursorTapNavigation {
 
         private func forwardProxyInput(_ input: () -> Void) {
             guard inputEnabled else { return }
+            clearSelection()
             cancelQuestionCheck()
             cancelMouseScroll()
             let wasForwarding = isForwardingProxyInput

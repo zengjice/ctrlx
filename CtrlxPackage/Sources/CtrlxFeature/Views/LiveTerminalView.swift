@@ -2014,10 +2014,10 @@
             func replace(width: Int, height: Int, scrollbackLineLimit: Int, content: Data) {
                 terminalView?.cancelCursorNavigation()
                 terminalView?.cancelQuestionCheck()
-                terminalView?.changeScrollback(scrollbackLineLimit)
-                handleResize(width: width, height: height)
                 feedCoalescer.replace(with: content) { [weak self] in
                     self?.terminalView?.resetTerminal()
+                    self?.terminalView?.changeScrollback(scrollbackLineLimit)
+                    self?.handleResize(width: width, height: height)
                 }
                 terminalView?.scrollToBottom()
                 outerScrollView?.requestScrollToBottom()
@@ -2029,6 +2029,11 @@
 
             func handleResize(width: Int, height: Int) {
                 guard let terminalView else { return }
+                let terminal = terminalView.getTerminal()
+                if terminal.cols != width || terminal.rows != height {
+                    // Replay selected output at its original dimensions before reflow.
+                    terminalView.clearSelection()
+                }
                 terminalView.cancelCursorNavigation()
                 terminalView.cancelQuestionCheck()
 

@@ -31,7 +31,7 @@
             tap(view, count: tapCount, column: 1, row: 0)
             let pan = try #require(view.panSelectionGesture)
             #expect(pan.delegate === view)
-            #expect(view.isScrollEnabled == (mode != "alternate"))
+            #expect(view.isScrollEnabled)
             // An idle recognizer reports the origin, next to the start handle.
             #expect(pan.delegate?.gestureRecognizerShouldBegin?(pan) == true)
             view.setSelectionRange(start: .init(col: 20, row: 4), end: .init(col: 25, row: 4))
@@ -90,6 +90,8 @@
                 #expect(view.allowMouseReporting == mouseReporting)
             }
             feed(view, "\u{1b}[?1049h")
+            #expect(view.selectionActive)
+            view.clearSelection()
             #expect(!view.selectionActive)
             #expect(view.allowMouseReporting == mouseReporting)
         }
@@ -108,6 +110,67 @@
             }
         }
 
+        @Test("Redraws cannot replace selected text or clear the copy action", arguments: [false, true])
+        func selectionHoldsStreamingRedraw(alternate: Bool) async throws {
+            let (window, view) = await makeView()
+            defer { close(window, view) }
+            if alternate {
+                feed(view, "\u{1b}[?1049h")
+            }
+            feed(view, "\u{1b}[2;1Hselected text\r\nlast row\u{1b}[?1000h")
+            view.setSelectionRange(start: .init(col: 0, row: 1), end: .init(col: 8, row: 1))
+            let selected = try #require(view.getSelection())
+            let before = try #require(view.makeTextSnapshot()).text
+            for bytes in ["\u{1b}[2;3r\u{1b}[3;1H\r\n", "\u{1b}[r\u{1b}[2;1Hreplacement"] {
+                feed(view, bytes)
+                await Task.yield()
+                #expect(view.selectionActive && view.getSelection() == selected)
+                #expect(view.makeTextSnapshot()?.text == before)
+                #expect(view.canPerformAction(#selector(view.copy(_:)), withSender: UIMenuController.shared))
+            }
+            view.copy(nil)
+            #expect(UIPasteboard.general.string == selected)
+            #expect(!view.selectionActive)
+            #expect(view.makeTextSnapshot()?.text.contains("replacement") == true)
+        }
+
+        @Test("Resize replays pending bytes before reflow; a reset discards obsolete bytes", arguments: [false, true])
+        func selectionGeometryBoundary(reset: Bool) async throws {
+            let (window, view) = await makeView()
+            defer { close(window, view) }
+            feed(view, "old text")
+            view.setSelectionRange(start: .init(col: 0, row: 0), end: .init(col: 3, row: 0))
+            feed(view, "\u{1b}[2;1Hpending")
+            let coordinator = TerminalStreamContainerView.Coordinator()
+            coordinator.terminalView = view
+            if reset {
+                coordinator.replace(width: 60, height: 20, scrollbackLineLimit: 100, content: Data("fresh".utf8))
+                #expect(view.makeTextSnapshot()?.text == "fresh")
+            } else {
+                coordinator.resizeAfterPendingFeed(width: 60, height: 20)
+                #expect(view.makeTextSnapshot()?.text.contains("pending") == true)
+            }
+            #expect(!view.selectionActive && view.getTerminal().cols == 60)
+            feed(view, "!")
+            #expect(view.makeTextSnapshot()?.text.contains("pending") == !reset)
+        }
+
+        @Test("Split control sequences and UTF-8 resume in order after selection")
+        func selectionResumesOrderedBytes() async throws {
+            let (window, view) = await makeView()
+            defer { close(window, view) }
+            feed(view, "old text")
+            view.setSelectionRange(start: .init(col: 0, row: 0), end: .init(col: 3, row: 0))
+            for byte in "\u{1b}[2;1H你好\u{1b}[3;1Hlast".utf8 {
+                view.feedTerminalData([byte][...])
+            }
+            #expect(view.getSelection() == "old")
+            view.prepareForExternalInput()
+            #expect(!view.selectionActive)
+            #expect(view.makeTextSnapshot()?.text.contains("你好") == true)
+            #expect(view.makeTextSnapshot()?.text.contains("last") == true)
+        }
+
         @Test("An explicitly assigned pan delegate is preserved")
         func preservesPanDelegate() async {
             let (window, view) = await makeView()
@@ -121,7 +184,7 @@
 
         final private class TerminalPanDelegate: NSObject, UIGestureRecognizerDelegate { }
 
-        @Test("Selected fullscreen scrolling locks the outer viewport; normal-buffer selection releases it", arguments: [false, true])
+        @Test("Selection releases the outer viewport without remote wheel input in either buffer", arguments: [false, true])
         func selectionReleasesOuterMouseScrollLock(alternate: Bool) async {
             let (window, view) = await makeView()
             defer { close(window, view) }
@@ -143,7 +206,7 @@
                 coordinator.scrollViewWillBeginDragging(scroll)
                 scroll.contentOffset.y = 140
                 coordinator.scrollViewDidScroll(scroll)
-                #expect(scroll.contentOffset.y == (selected && !alternate ? 140 : 80))
+                #expect(scroll.contentOffset.y == (selected ? 140 : 80))
             }
         }
 
@@ -170,8 +233,7 @@
                 scroll.testDecelerating = true
             }
             if startsSelected {
-                // A region below the first screen row scrolls in place, without adding history.
-                feed(view, "\u{1b}[2;3r\u{1b}[3;1H\r\n")
+                view.clearSelection()
                 #expect(!view.selectionActive)
             } else {
                 view.setSelectionRange(start: .init(col: 0, row: 1), end: .init(col: 8, row: 1))

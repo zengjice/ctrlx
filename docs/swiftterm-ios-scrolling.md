@@ -740,9 +740,11 @@ feedback split across feeds, cancellation and unchanged selection/IME routing.
 - Handle dragging, its magnifier/scroll exclusivity, single-tap selection exit,
   explicit copy actions and the separate copy page are unchanged. The hook does
   not modify terminal bytes, sizing or viewport synchronization.
-- Streaming output preserves local selection with Send Mouse Events enabled.
-  SwiftTerm still clears selection when the terminal switches buffers or the
-  selected rows are removed.
+- While terminal text is selected, incoming bytes are retained locally in order
+  instead of redrawing or removing the selected rows. Copy, deselection and new
+  input resume that output. A resize drains it before reflow; an authoritative
+  reset discards obsolete pending bytes. The queue is limited to 1 MiB; reaching
+  that limit ends selection and resumes output without dropping bytes.
 
 Regression coverage: Ctrlx's `TerminalCursorTapNavigationTests` and iOS-only
 `TerminalSelectionRoutingTests` exercise real double/triple tap handlers,
@@ -1003,15 +1005,16 @@ combined with a partial-row viewport reaches the same tail; earlier pages keep n
 Offset and layout changes also refresh local scroll availability. A subsequent gesture
 at the live tail can then send remote wheel input again. Horizontal
 overflow remains owned by the outer viewport; selection does not enable Window switching.
-An alternate-screen TUI owns its history rather than exposing it as local scrollback.
-When mouse mode is enabled there, a vertical drag away from the selection handles keeps
-sending remote wheel input while the selection remains active. Both local scroll views
-wait for that wheel pan; the wheel pan waits for the selection-handle hit test. The
-outer viewport therefore cannot consume the vertical drag instead of the TUI. Selected
-drags do not start momentum. This routing follows the native buffer/mouse mode, not
-the Agent name: inline Traex history remains local, and Codex's existing fullscreen
-three-row wheel compensation is unchanged. Horizontal overflow and selection handles
-retain their own gestures; without mouse mode, scrolling remains local.
+Both normal and alternate-screen selections keep scrolling local. A drag away from
+the handles moves the retained content through the inner history or outer viewport;
+it cannot send a remote wheel that replaces the cells under the highlight. A handle
+drag extends the selection, including across clipped viewport edges. Terminal output
+is held until selection ends, so both the highlighted text and Copy refer to the same
+content. This does not fetch history owned only by a fullscreen TUI: leave selection
+before asking that application to scroll further back. After selection ends, normal
+remote wheel routing and Codex's three-row compensation resume. Horizontal overflow
+and selection handles retain their own gestures; Window switching remains disabled
+while selecting.
 
 Selection drags also reserve the terminal viewport against native edge Back and iOS 26
 content Back. A viewport-local pan guard allows the selection handles and both scroll
