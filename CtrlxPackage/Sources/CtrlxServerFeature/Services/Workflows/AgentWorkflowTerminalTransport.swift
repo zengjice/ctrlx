@@ -119,7 +119,11 @@ final class AgentWorkflowTerminalTransport {
 
     private func prepare(_ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) async throws {
         guard prepared[invocation.id] == nil else { throw AgentWorkflowError("This input is already prepared.") }
-        let claim = gate.claim(paneID: instance.paneID)
+        var claim = gate.claim(paneID: instance.paneID)
+        if let saved = try await store.automaticResumeInputClaim(for: invocation) {
+            claim = saved
+        }
+        try gate.validate(claim)
         let modelSelection = try await store.modelSelection(for: invocation)
         if modelSelection != nil {
             try await loadModels(instance)

@@ -93,7 +93,7 @@ extension AppCoordinator {
         }
     }
 
-    private func skipAutomaticResumeUpdate(
+    func skipAutomaticResumeUpdate(
         _ original: AgentWorkflowInstance, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
         validate: @escaping @MainActor @Sendable () async throws -> Void
     ) async throws -> Bool {

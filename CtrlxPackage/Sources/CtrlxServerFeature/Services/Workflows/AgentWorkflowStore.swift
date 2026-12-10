@@ -280,6 +280,9 @@ actor AgentWorkflowStore {
     private let migrateRolesOnLoad: Bool
     private let onCompleted: @Sendable (AgentWorkflowRun) -> Void
     private let onNotificationPending: @Sendable () -> Void
+    private let inputGate: AgentWorkflowInputGate?
+    private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
+    private var resumedInputClaims: [UUID: (controlRevision: Int?, round: Int, claims: [UUID: AgentWorkflowInputGate.Claim])] = [:]
     private var archive: AgentWorkflowArchive?
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var writeAuthorizations: [UUID: AgentWorkflowWriteAuthorization] = [:]
@@ -291,13 +294,26 @@ actor AgentWorkflowStore {
     var attachmentExpiry: Task<Void, Never>?
     var attachmentUploadsClosed = false
 
-    init(fileURL: URL, hostID: UUID, notificationHostName: String? = nil, migrateRolesOnLoad: Bool = true, onNotificationPending: @escaping @Sendable () -> Void = { }, onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }) {
+    init(fileURL: URL, hostID: UUID, notificationHostName: String? = nil, migrateRolesOnLoad: Bool = true, inputGate: AgentWorkflowInputGate? = nil, onNotificationPending: @escaping @Sendable () -> Void = { }, onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }) {
         self.fileURL = fileURL
         self.hostID = hostID
         self.notificationHostName = notificationHostName
         self.migrateRolesOnLoad = migrateRolesOnLoad
         self.onCompleted = onCompleted
         self.onNotificationPending = onNotificationPending
+        self.inputGate = inputGate
+    }
+
+    func automaticResumeClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
+        automaticResumeClaims[invocationID]
+    }
+
+    func automaticResumeInputClaim(for invocation: AgentWorkflowInvocation) throws -> AgentWorkflowInputGate.Claim? {
+        guard
+            let run = try load().runs.first(where: { $0.id == invocation.delivery.runID }),
+            let saved = resumedInputClaims[run.id], saved.controlRevision == run.controlRevision,
+            saved.round == run.round, invocation.round == saved.round else { return nil }
+        return saved.claims[invocation.nodeID]
     }
 
     func snapshot() throws -> AgentWorkflowArchive {
@@ -1006,15 +1022,23 @@ actor AgentWorkflowStore {
         return authorization
     }
 
-    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int?, now: Date) throws -> AgentWorkflowRun {
+    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int?, now: Date, automaticInputClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]) throws -> AgentWorkflowRun {
         let archive = try load()
-        return try update(runID: runID, expectedRevision: expectedRevision) { execution in
+        let run = try update(runID: runID, expectedRevision: expectedRevision) { execution in
             if let failure = archive.pendingFailure(in: execution.run) {
                 execution.pause(reason: failure.text)
             } else {
                 try execution.resume(instances: archive.instances, roundLimit: roundLimit, now: now)
             }
         }
+        // No await: schedulers cannot observe the resumed run through this actor
+        // until its original input claims are available to every preparation path.
+        if run.status == .running, !automaticInputClaims.isEmpty {
+            resumedInputClaims[run.id] = (run.controlRevision, run.round, automaticInputClaims)
+        } else {
+            resumedInputClaims.removeValue(forKey: run.id)
+        }
+        return run
     }
 
     func finishContinuation(_ invocation: AgentWorkflowInvocation, authorization: AgentWorkflowWriteAuthorization, written: Bool) throws {
@@ -1336,6 +1360,20 @@ actor AgentWorkflowStore {
             updated.earlyCompletions = retained.isEmpty ? nil : retained
         }
         guard updated != archive else { return }
+        var claims = automaticResumeClaims
+        var failedIDs: Set<UUID> = []
+        for run in updated.runs where !run.status.isTerminal {
+            for call in run.invocations where call.status == .failed && call.automaticResumeAttempted != true {
+                failedIDs.insert(call.id)
+                guard
+                    claims[call.id] == nil, let inputGate, let previous = archive?.runs.first(where: { $0.id == run.id }),
+                    previous.invocations.first(where: { $0.id == call.id })?.status != .failed,
+                    let instance = run.instance(for: call), let issue = call.issue,
+                    AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: issue) else { continue }
+                // Capture before persisting the failure, not at the later recovery poll.
+                claims[call.id] = inputGate.claim(paneID: instance.paneID)
+            }
+        }
         let data = try JSONEncoder().encode(updated)
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
@@ -1344,6 +1382,10 @@ actor AgentWorkflowStore {
         )
         try data.write(to: fileURL, options: .atomic)
         archive = updated
+        automaticResumeClaims = claims.filter { failedIDs.contains($0.key) }
+        resumedInputClaims = resumedInputClaims.filter { id, saved in
+            updated.runs.contains { $0.id == id && !$0.status.isTerminal && $0.controlRevision == saved.controlRevision && $0.round == saved.round }
+        }
         if addedNotification {
             onNotificationPending()
         }

@@ -123,6 +123,8 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     /// restarts so an unconfirmed terminal write is not automatically repeated.
     public var continuationTurnID: String?
     public var continuationInstance: AgentWorkflowInstance?
+    /// Persist before automatic Exit and Resume; an interrupted restart is not replayable.
+    public var automaticResumeAttempted: Bool?
 
     public var resultTurnID: String? {
         stepTurn?.id ?? nativeTurnID

@@ -69,6 +69,7 @@ struct AgentWorkflowResultRecovery: Sendable {
             let canSucceed = node.completion != .explicit || invocation.stepTurn?.completionRequested == true
             let completion = receipt?.completion(for: turn)
             let knownFailure = completion?.kind == .failed
+                || completion.map { AgentAuthenticationFailure.matches(pluginID: bound.pluginID, text: $0.text) } == true
             guard
                 !turn.nativeTurnID.isEmpty, receipt?.backgroundTurn != turn,
                 invocation.status == .uncertain || receipt?.needsResultRecovery == true || knownFailure,
@@ -100,7 +101,9 @@ struct AgentWorkflowResultRecovery: Sendable {
             }
             try Task.checkCancellation()
             let result: AgentWorkflowTranscriptOutcome?
-            if case .succeeded = outcome, !canSucceed {
+            if case let .succeeded(answer) = outcome, AgentAuthenticationFailure.matches(pluginID: live.pluginID, text: answer) {
+                result = .failed(answer)
+            } else if case .succeeded = outcome, !canSucceed {
                 // Explicit steps can accept the delivery and wait for a completion request.
                 result = nil
             } else {

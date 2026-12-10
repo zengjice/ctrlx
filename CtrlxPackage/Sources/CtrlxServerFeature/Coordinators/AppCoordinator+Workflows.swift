@@ -37,7 +37,7 @@ extension AppCoordinator {
             // Legacy Orbie records must retain their original revision until imported.
             let store = AgentWorkflowStore(
                 fileURL: paths.stateRoot.appendingPathComponent("Workflows/ledger.json"), hostID: hostID, notificationHostName: deviceName.current(),
-                migrateRolesOnLoad: false,
+                migrateRolesOnLoad: false, inputGate: gate,
                 onNotificationPending: { [weak self] in
                     Task { @MainActor [weak self] in await self?.flushWorkflowNotifications() }
                 }
@@ -117,6 +117,15 @@ extension AppCoordinator {
             }, transcriptPath: { instance in
                 await recoveryTranscripts.transcriptPath(processID: String(instance.processID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID)
             })
+            let automaticResume = AgentWorkflowAutoResume(store: store, gate: gate, restart: { [weak self] call, instance, claim, validate in
+                guard let self else { throw CancellationError() }
+                return try await automaticallyResumeWorkflowAgent(call, instance: instance, gate: gate, claim: claim, validate: validate)
+            }, refresh: { [weak self] in
+                guard let service = await self?.agentWorkflowService else { throw CancellationError() }
+                return try await service.refreshInstancesCatalog()
+            }, schedule: { run in
+                await runner.schedule(runID: run.id)
+            })
             agentWorkflowService = AgentWorkflowService(store: store, scan: { [weak self] confirmed in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 guard let catalog = await self.agentRuntimeCatalog else { throw AgentWorkflowError("The Agent directory is unavailable.") }
@@ -144,7 +153,7 @@ extension AppCoordinator {
                 let snapshot = try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)
                 guard snapshot.runtimeID == instance.processRuntimeID else { throw AgentWorkflowError("The Agent restarted. Refresh the Agent list.") }
                 return snapshot
-            }, retryConfiguration: { [settings = self.settings] in
+            }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
             }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") })
             await agentWorkflowService?.startMonitoring()

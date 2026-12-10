@@ -39,6 +39,37 @@ struct AgentWorkflowTerminalTransportTests {
         }
     }
 
+    @Test(arguments: ["before-prepare", "after-prepare", "manual-continue"])
+    func automaticRecoveryRetainsItsOriginalHumanInputClaim(scenario: String) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let gate = AgentWorkflowInputGate(), writes = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(store: f.store, gate: gate, temporaryDirectory: f.root.appendingPathComponent("input"), inspect: { $0 }, submit: { _, _, _, validate, _ in
+            try validate { writes.withValue { $0 += 1 } }
+        }, onFailure: { Issue.record("\($0)") })
+        let paused = try await f.store.update(runID: f.invocation.delivery.runID) { $0.pause(reason: "Recovering the Agent") }
+        let run = try await f.store.resume(runID: paused.id, expectedRevision: paused.revision, roundLimit: nil, now: Date(), automaticInputClaims: [f.invocation.nodeID: gate.claim(paneID: f.instance.paneID)])
+        if scenario == "after-prepare" {
+            try await delivery.transport.prepare(f.invocation, f.instance)
+        }
+        try await gate.human(paneID: f.instance.paneID) { }
+        if scenario == "manual-continue" {
+            _ = try await f.store.update(runID: run.id) { $0.pause(reason: "Operator paused", operatorInitiated: true) }
+            let paused = try await f.store.snapshot().runs[0]
+            _ = try await f.store.resume(runID: run.id, expectedRevision: paused.revision, roundLimit: nil, now: Date())
+            try await delivery.transport.prepare(f.invocation, f.instance)
+            try await markWriting(f)
+            try await delivery.transport.write(f.invocation, f.instance)
+        } else if scenario == "before-prepare" {
+            await #expect(throws: AgentWorkflowError.self) { try await delivery.transport.prepare(f.invocation, f.instance) }
+        } else {
+            try await markWriting(f)
+            await #expect(throws: AgentWorkflowInputNotWritten.self) { try await delivery.transport.write(f.invocation, f.instance) }
+        }
+        #expect(writes.value == (scenario == "manual-continue" ? 1 : 0))
+        await delivery.transport.discard(f.invocation.id)
+    }
+
     @Test(arguments: [false, true])
     func modelsArePreparedOutsideTheQueueAndConfirmedBeforeTaskInput(configured: Bool) async throws {
         let selection = AgentModelSelection(model: "other", effort: "high")

@@ -16,6 +16,7 @@ actor AgentWorkflowService {
     private let retryConfiguration: @Sendable () async -> AgentWorkflowRetryConfiguration
     private let flushNotifications: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
+    private let automaticResume: AgentWorkflowAutoResume?
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
     private var refreshing: Task<[AgentWorkflowInstance], Error>?
     private var monitoring: Task<Void, Never>?
@@ -35,6 +36,7 @@ actor AgentWorkflowService {
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
         models: @escaping @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot = { _, _ in throw AgentWorkflowError("This Agent does not support model selection.") },
         now: @escaping @Sendable () -> Date = { Date() },
+        automaticResume: AgentWorkflowAutoResume? = nil,
         retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
         flushNotifications: @escaping @Sendable () async throws -> Void = { },
         onFailure: @escaping @Sendable (String) -> Void = { _ in }
@@ -49,6 +51,7 @@ actor AgentWorkflowService {
         self.recoverResults = recoverResults
         self.models = models
         self.now = now
+        self.automaticResume = automaticResume
         self.retryConfiguration = retryConfiguration
         self.onFailure = onFailure
         self.flushNotifications = flushNotifications
@@ -92,6 +95,7 @@ actor AgentWorkflowService {
             throw error
         }
         try Task.checkCancellation()
+        try await automaticResume?.check()
         try await retryFailedRuns(at: now())
         let runs = try await store.snapshot().runs.filter { $0.status == .running || $0.status == .finishing }
         var observedIdle: Set<UUID> = []

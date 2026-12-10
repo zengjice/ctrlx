@@ -1946,7 +1946,9 @@ including after asynchronous preflight. Disabling rules does not disable manual
 Continue. Existing safeguards still require a verified failed native turn, a
 ready Agent and valid authorization, with at most three retries after 10, 30 and
 60 seconds. Manual pauses, uncertain submissions, authentication/permission
-failures and exhausted quotas remain excluded.
+failures and exhausted quotas remain excluded from these transient-error retries.
+Known native login-expiry messages have the separate bounded **Exit and Resume**
+recovery described below; enabling a retry rule does not broaden that matcher.
 
 tmux fields use a local draft. **Save for Next Launch** validates the executable
 and socket syntax, then writes only the next-launch preferences; the running
@@ -2641,8 +2643,8 @@ Traex's stale-account token-refresh errors, Claude Code's revoked/expired OAuth
 login messages, and Antigravity's `Authentication expired. Please log back in.`
 ([official changelog](https://antigravity.google/docs/changelog/)). Matching uses
 complete error messages, not arbitrary quoted text, generic 401s, API-key errors,
-quota failures or network failures. Other ordinary Agents and Workflows are not
-automatically restarted by this feature. Claude's native `StopFailure` reports
+quota failures or network failures. Other ordinary Agents are not automatically
+restarted by this feature. Claude's native `StopFailure` reports
 `authentication_failed` separately from its actionable `last_assistant_message`;
 the bridge retains that reply for authentication failures while preserving
 explicit error details and unrelated failure codes.
@@ -2665,6 +2667,27 @@ interrupted attempt or resend an uncertain write. Interrupted status bubbles are
 closed on startup with a notice to check the terminal. Credentials that remain
 expired still require signing in through the Agent's own terminal; a second
 authentication failure does not trigger another restart/retry loop.
+
+Workflows use the same login-expiry matcher and original-conversation restart
+service. A verified authentication failure pauses the run, saves an
+`automaticResumeAttempted` marker on its failed invocation, and displays the
+automatic recovery status in the existing Mac/iOS run issue. An exact known
+authentication error returned as a final answer is also a failure, including for
+an explicit-completion step which could not issue `complete-step`.
+`AgentWorkflowAutoResume` restores the original pane, native conversation,
+directory and configuration, verifies the new process and empty composer, then
+resumes the run. The runner creates a new invocation with a new completion-command
+ID for each failed step; successful upstream results and attachments remain intact.
+The human-input claim captured when saving the failure is retained through
+recovery, preparation and terminal write, including the interval before polling.
+The Store installs this protection atomically with resume, before any scheduling
+entry point can prepare a retry. A parallel branch's completion cannot bypass it.
+Manual pause/end, expired authorization, pending questions, uncertain submissions,
+new input or changed native identity stop recovery. A step gets one automatic
+restart per round; another login failure remains paused for manual sign-in and
+Continue. Host restart never replays a saved automatic restart. Mixed failures
+which include a different error remain manual; authentication recovery does not
+broaden the configurable transient-error retry rules.
 
 During automatic recovery only, a native plugin can recognize a complete startup
 update menu via `AgentWorkflowProviding.isSkippableStartupUpdate`. Codex's known

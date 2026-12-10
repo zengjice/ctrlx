@@ -412,6 +412,10 @@ struct AgentWorkflowExecution: Sendable {
         guard let nativeTurnID = result.nativeTurnID, !nativeTurnID.isEmpty, invocation.resultTurnID == nativeTurnID else {
             throw AgentWorkflowError("The result has no matching accepted native turn.")
         }
+        if [.running, .uncertain].contains(invocation.status), AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: result.text) {
+            try fail(invocationID: invocation.id, instance: instance, nativeTurnID: nativeTurnID, reason: result.text)
+            return true
+        }
         if run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit {
             guard invocation.stepTurn?.completionRequested == true else { return false }
         }
@@ -452,6 +456,17 @@ struct AgentWorkflowExecution: Sendable {
             run.status = .paused
             run.issue = reason
         }
+        changed()
+    }
+
+    mutating func beginAutomaticResume(_ candidate: AgentWorkflowAutoResume.Candidate) throws {
+        guard AgentWorkflowAutoResume.candidate(in: run) == candidate else {
+            throw AgentWorkflowError("The workflow changed before automatic Exit and Resume.")
+        }
+        for index in run.invocations.indices where candidate.invocationIDs.contains(run.invocations[index].id) {
+            run.invocations[index].automaticResumeAttempted = true
+        }
+        run.issue = "Automatically recovering the Agent login with Exit and Resume…"
         changed()
     }
 

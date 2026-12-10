@@ -1137,6 +1137,24 @@ struct AgentWorkflowResultRecoveryTests {
     }
 
     @Test
+    func explicitStepRecoversAuthenticationAnswerWithoutACompletionCommand() async throws {
+        let f = try await fixture(plugin: "codex", explicit: true, completeStep: false, restart: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let error = "Your access token could not be refreshed. Please log out and sign in again."
+        let native = try records(plugin: "codex", input: f.input)
+        let text = try #require(String(data: native, encoding: .utf8)).replacingOccurrences(of: "Three findings", with: error)
+        try Data(text.utf8).write(to: f.transcript)
+        let invocation = try #require(f.run.invocations.first)
+        let completion = try #require(f.event(.stopCandidate, text: error).workflow)
+        try await f.store.recordCompletionEvidence(.init(runID: f.run.id, invocation: invocation, instance: f.instance, candidate: completion))
+        let paused = try await f.store.update(runID: f.run.id) { $0.pause(reason: "Result verification was interrupted") }
+        let run = try await f.recovery.recover(paused)
+        #expect(run.status == .paused && run.invocations[0].status == .failed)
+        #expect(run.invocations[0].issue == error && run.invocations[0].result == nil)
+        #expect(AgentWorkflowAutoResume.candidate(in: run) != nil)
+    }
+
+    @Test
     func firstReceiptCannotOverwriteAConversationChangedDuringIngressDrain() async throws {
         let f = try await fixture(plugin: "codex", accepted: false, conversation: "")
         defer { try? FileManager.default.removeItem(at: f.root) }
