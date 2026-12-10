@@ -4,11 +4,51 @@ import Foundation
 /// One restart per native conversation until a later verified reply succeeds.
 /// Persist before exit: an interrupted launch is never replayed after Host restart.
 actor AgentMessageAutoResume {
-    static func belongsToLatestRoleMessage(_ message: AgentMessage, orbie: OrbieRecord, orbiters: OrbiterIndex) -> Bool {
+    static func waitForReady(
+        _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
+        validate: @Sendable () async throws -> Void,
+        snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
+        inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    ) async throws -> AgentWorkflowInstance {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while true {
+            try Task.checkCancellation()
+            try await validate()
+            do {
+                if let current = try await snapshot().first(where: { $0.agentID == original.agentID }), !current.conversationID.isEmpty {
+                    guard current.matchesConversation(original), current.workingDirectory == original.workingDirectory else {
+                        throw AgentRestartError("The resumed Agent conversation changed. Nothing was retried.")
+                    }
+                    if current.processRuntimeID != original.processRuntimeID {
+                        let live = try await inspect(current)
+                        guard live.matchesBinding(current) else {
+                            throw AgentRestartError("The resumed Agent changed. Nothing was retried.")
+                        }
+                        if live.capabilityIssue == nil, live.readiness == .ready {
+                            try await validate()
+                            return live
+                        }
+                        guard live.capabilityIssue != nil || [.busy, .unavailable].contains(live.readiness) else {
+                            throw AgentRestartError("The resumed Agent needs input or has a terminal draft. Nothing was retried.")
+                        }
+                    }
+                }
+            } catch is AgentWorkflowInspectionUnavailable {
+                // The native process and composer may not be verifiable during startup.
+            }
+            guard ContinuousClock.now < deadline else {
+                throw AgentRestartError("The resumed Agent did not become ready. Check its terminal; nothing was retried.")
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    static func belongsToLatestRoleMessage(_ message: AgentMessage, orbie: OrbieRecord, orbiters: OrbiterIndex, afterResume: Bool = false) -> Bool {
         guard orbie.enabled else { return false }
         let matches: (AgentWorkflowInstance?) -> Bool = { binding in
             guard let binding else { return false }
-            return binding.matchesBinding(message.instance)
+            return (afterResume && binding.matchesConversation(message.instance) && binding.workingDirectory == message.instance.workingDirectory)
+                || binding.matchesBinding(message.instance)
                 || (binding.conversationID.isEmpty && binding.matchesProcess(message.instance))
         }
         if orbie.messageIDs.last == message.id, matches(orbie.binding) {
@@ -27,14 +67,14 @@ actor AgentMessageAutoResume {
     private let file: URL
     private let store: AgentMessageStore
     private let eligible: @Sendable (AgentMessage) async throws -> Bool
-    private let restart: @Sendable (AgentMessage) async throws -> Void
+    private let restart: @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     private var busy = Set<AgentID>()
 
     init(
         file: URL, store: AgentMessageStore,
         eligible: @escaping @Sendable (AgentMessage) async throws -> Bool,
-        restart: @escaping @Sendable (AgentMessage) async throws -> Void,
+        restart: @escaping @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void,
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.file = file
@@ -69,20 +109,30 @@ actor AgentMessageAutoResume {
             attempts.removeAll { $0.agentID == message.agentID }
             attempts.append(.init(agentID: message.agentID, pluginID: message.instance.pluginID, conversationID: message.instance.conversationID, messageID: message.id))
             try save(attempts)
+            let retryID = UUID()
             do {
+                try await update(.init(retryMessageID: retryID, phase: .restarting), for: message)
                 try Task.checkCancellation()
-                try await restart(message)
-                try await notice("Automatically exited and resumed this Agent. The previous message was not sent again. If sign-in is still expired, sign in again in its terminal.", for: message)
+                try await restart(message, retryID) { [self] in
+                    try await update(.init(retryMessageID: retryID, phase: .resending), for: message)
+                }
+                let retry = try await store.message(retryID)
+                guard
+                    let retry, retry.retryOf == message.id,
+                    retry.nativeEvent != nil || [.awaitingAcceptance, .running, .succeeded].contains(retry.status) else {
+                    throw AgentRestartError(retry?.issue ?? "The retry was not confirmed as submitted. Check the Agent terminal before sending again.")
+                }
+                try await update(.init(retryMessageID: retryID, phase: .completed), for: message)
             } catch {
-                try await notice("Automatic Exit and Resume could not finish: \(error.localizedDescription)", for: message)
+                try await update(.init(retryMessageID: retryID, phase: .failed, detail: error.localizedDescription), for: message)
             }
         } catch { onFailure("Could not automatically resume Agent: \(error.localizedDescription)") }
     }
 
-    private func notice(_ text: String, for original: AgentMessage) async throws {
+    private func update(_ recovery: RichChatMessage.Recovery, for original: AgentMessage) async throws {
         try await store.update(original.id) { message in
             guard message.nativeEvent == original.nativeEvent, !message.isPending else { return }
-            message.issue = [original.issue, text].compactMap { $0 }.joined(separator: "\n\n")
+            message.recovery = recovery
         }
     }
 

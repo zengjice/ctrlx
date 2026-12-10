@@ -305,7 +305,8 @@ extension AppCoordinator {
                         actions: presented.actions.filter { $0.id != "copy" },
                         activityIDs: presented.activityIDs,
                         source: presented.source,
-                        completionTurn: presented.completionTurn
+                        completionTurn: presented.completionTurn,
+                        recovery: presented.recovery
                     )
                 }
                 return presented

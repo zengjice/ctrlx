@@ -2,16 +2,16 @@ import CtrlxNetworking
 import Foundation
 
 extension AppCoordinator {
-    func ownsAutomaticResumeMessage(_ message: AgentMessage, paths: CtrlxPaths) async throws -> Bool {
+    func ownsAutomaticResumeMessage(_ message: AgentMessage, paths: CtrlxPaths, afterResume: Bool = false) async throws -> Bool {
         guard
             let saved = try await agentMessages?.store.message(message.id), !saved.isPending,
             saved.nativeEvent == message.nativeEvent, saved.instance.matchesBinding(message.instance) else { return false }
         let orbie = try await OrbieStore(paths: paths, hostID: message.instance.hostID).load()
         let orbiters = try await OrbiterStore(paths: paths, hostID: message.instance.hostID).load()
-        return AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: orbie, orbiters: orbiters)
+        return AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: orbie, orbiters: orbiters, afterResume: afterResume)
     }
 
-    func automaticallyResumeAgent(_ message: AgentMessage, paths: CtrlxPaths, gate: AgentWorkflowInputGate) async throws {
+    func automaticallyResumeAgent(_ message: AgentMessage, retryID: UUID, paths: CtrlxPaths, gate: AgentWorkflowInputGate, resumed: @escaping @Sendable () async throws -> Void) async throws {
         let instance = message.instance
         let claim = gate.claim(paneID: instance.paneID)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -60,5 +60,30 @@ extension AppCoordinator {
         let request = RestartAgentSession(requestID: message.id, source: source, runtimeID: instance.processRuntimeID)
         let service = makeAgentRestartService(inputClaim: claim, validate: validate)
         try await service.restart(request, expectedWorkspacePane: instance.workspacePane)
+        let live = try await AgentMessageAutoResume.waitForReady(instance, validate: { [weak self] in
+            guard let self else { throw CancellationError() }
+            try gate.validate(claim)
+            guard try await ownsAutomaticResumeMessage(message, paths: paths, afterResume: true) else {
+                throw AgentRestartError("The Orbie or Orbiter message changed. Nothing was retried.")
+            }
+            if let issue = try await agentMessages?.availability(instance.agentID) {
+                throw AgentRestartError(issue)
+            }
+        }, snapshot: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []
+        }, inspect: { [weak self] candidate in
+            guard let self else { throw CancellationError() }
+            return try await inspectWorkflowInput(candidate)
+        })
+        try await resumed()
+        try gate.validate(claim)
+        if let orbie, orbie.record?.messageIDs.last == message.id {
+            try await orbie.send(text: message.text, id: retryID, expected: live, automaticRetryOf: message.id, inputClaim: claim)
+        } else if let orbiters, let role = orbiters.agents.first(where: { $0.messageIDs.last == message.id }) {
+            try await orbiters.send(role.id, text: message.text, messageID: retryID, expected: live, automaticRetryOf: message.id, inputClaim: claim)
+        } else {
+            throw AgentRestartError("The role or its latest message changed. Nothing was retried.")
+        }
     }
 }

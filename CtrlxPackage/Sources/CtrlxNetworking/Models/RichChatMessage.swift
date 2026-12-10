@@ -1,6 +1,26 @@
 import Foundation
 
 public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
+    public struct Recovery: Codable, Equatable, Sendable {
+        public enum Phase: String, Codable, Sendable {
+            case restarting
+            case resending
+            case completed
+            case failed
+            case interrupted
+        }
+
+        public let retryMessageID: UUID
+        public var phase: Phase
+        public var detail: String?
+
+        public init(retryMessageID: UUID, phase: Phase, detail: String? = nil) {
+            self.retryMessageID = retryMessageID
+            self.phase = phase
+            self.detail = detail
+        }
+    }
+
     /// Display ownership only; command authorization still uses the original instance.
     public struct Source: Codable, Equatable, Sendable {
         public let agentID: AgentID
@@ -77,8 +97,9 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     public let issue: String?
     public let actions: [Action]
     public let references: [Reference]
+    public let recovery: Recovery?
 
-    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil) {
+    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil) {
         self.id = id
         self.text = text
         self.answer = answer
@@ -90,6 +111,7 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
         self.issue = issue
         self.actions = actions
         self.references = Self.references(in: answer ?? "")
+        self.recovery = recovery
     }
 
     /// Register validated targets; Marked decides which occurrences are links or examples.

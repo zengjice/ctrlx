@@ -2652,11 +2652,19 @@ live process/conversation, no other pending message or Workflow, and an empty,
 idle terminal. New human input revokes the automatic restart through the shared
 input queue, including the final synchronous check before SIGTERM. The original
 conversation, provider and configuration are resumed through the existing restart
-service; no logout or message replay is performed. An intent is saved under
+service without logging out. Before exit, a separate blue chat bubble announces
+recovery; that same bubble updates when the original conversation's new process
+is verified idle, and after submitting one retry of the failed last message.
+Both Mac and iOS render this saved status. The failed delivery keeps its original
+runtime evidence; the retry has its own durable message ID and reply, without
+duplicating the user bubble. A newer message, changed role/conversation, terminal
+draft, human input or active Workflow prevents the retry. An intent is saved under
 `orbie/automatic-resume.json` before exit, limiting recovery to one attempt per
 conversation until a later verified normal reply. Host restart cannot repeat an
-interrupted attempt. The message shows the recovery outcome; credentials that
-remain expired still require signing in through the Agent's own terminal.
+interrupted attempt or resend an uncertain write. Interrupted status bubbles are
+closed on startup with a notice to check the terminal. Credentials that remain
+expired still require signing in through the Agent's own terminal; a second
+authentication failure does not trigger another restart/retry loop.
 
 For an ordinary message with an authenticated submission receipt, the verifier
 also accepts the provider's durable native completion if the Stop callback was
@@ -2816,10 +2824,13 @@ Each collection creates a fresh conversation; engine/Provider selection uses the
 normal enabled-Agent path. Lists identify it with `presetID: vocabulary`, and Mac
 Orbiters shows the built-in role and input scope.
 
-Collection retries reuse both UUIDs and unchanged arguments. An Agent that is
+Explicit collection retries reuse both UUIDs and unchanged arguments. An Agent that is
 still starting is returned with a null message; a subsequent explicit retry can
-submit when ready. A recorded message is never replayed. The initial preset
-message cannot be replaced with arbitrary text. After native success, the result
+submit when ready. A recorded message is never replayed under the same ID. Automatic
+authentication recovery uses a separately tracked retry; `apply-result` retains the
+original preset message ID and verifies the retry's backlink, role, native conversation,
+directory, unchanged task text and successful native completion. The initial preset
+message cannot be replaced with arbitrary text. After verified success, the result
 reader accepts the fixed regular `COLLECTION.json` and a nonempty `RESULT.md`;
 it validates source, kind, project scope, original words and explicit aliases
 against the persisted request before invoking the existing atomic writer.

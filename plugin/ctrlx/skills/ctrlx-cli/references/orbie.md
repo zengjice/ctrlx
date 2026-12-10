@@ -100,9 +100,12 @@ use `vocabulary apply` without starting an Agent.
    same collect request when ready. If a response is lost, inspect the original
    receipt/history before retrying. A recorded failed/uncertain message is not
    permission to resubmit terminal bytes. Do not allocate replacement UUIDs blindly.
-5. Wait for `agents receipt ID --message-id UUID` to report `succeeded`, then
-   call `orbie vocabulary apply-result ID --message-id UUID`. The Host reads the
-   fixed regular `COLLECTION.json` and requires a nonempty `RESULT.md`. It rejects
+5. Wait for a verified `succeeded` receipt for the initial task or its linked
+   automatic recovery retry, then call `orbie vocabulary apply-result ID
+   --message-id UUID` with the **original task message UUID**. Recovery does not
+   change that task ID or rewrite its initial failed receipt. The Host verifies
+   the retry association, reads the fixed regular `COLLECTION.json` and requires
+   a nonempty `RESULT.md`. It rejects
    changed source/kind/scope, invented terms or aliases, missing original spellings,
    symlinks and oversized results before updating the personal vocabulary.
    Applying the same result again is safe. Ordinary Orbiters cannot use this path.

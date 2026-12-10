@@ -25,7 +25,7 @@ enum AgentMessagePresentation {
         if message.isPending {
             actions.append(.init(id: "stop", title: "Stop Waiting"))
         }
-        return .init(id: message.id, text: message.text, answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions, activityIDs: message.activity?.map(\.id), source: .init(message.instance), completionTurn: message.completionTurn)
+        return .init(id: message.id, text: message.retryOf == nil ? message.text : "", answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions, activityIDs: message.activity?.map(\.id), source: .init(message.instance), completionTurn: message.completionTurn, recovery: message.recovery)
     }
 }
 

@@ -24,6 +24,8 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     var answer: String?
     var completedAt: Date?
     var issue: String?
+    var recovery: RichChatMessage.Recovery?
+    var retryOf: UUID?
 
     var completionTurn: PluginWorkflowTurn? {
         guard let nativeEvent, nativeEvent.kind != .submitted else { return nil }
@@ -44,6 +46,8 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case answer
         case completedAt
         case issue
+        case recovery
+        case retryOf
         case activitySource = "failureActivitySource"
     }
 
@@ -174,6 +178,18 @@ actor AgentMessageStore {
         let message = try JSONDecoder().decode(AgentMessage.self, from: Data(contentsOf: file))
         guard message.id == id else { throw AgentWorkflowError("The message record has an invalid identity. Its data was preserved.") }
         return message
+    }
+
+    func interruptAutomaticResumes() throws {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
+            guard
+                let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), var saved = try message(id),
+                saved.recovery?.phase == .restarting || saved.recovery?.phase == .resending else { continue }
+            saved.recovery?.phase = .interrupted
+            saved.recovery?.detail = "Recovery was interrupted by a Host restart. Check the latest reply or Agent terminal; this attempt will not be retried automatically."
+            try save(saved)
+        }
     }
 
     func latestAnswer(_ ids: [UUID]) throws -> AgentMessage? {

@@ -37,12 +37,12 @@ struct OrbieChatClientTests {
     @Test
     func optionalMessageSourceAndActivityIDsPreserveOldPeerDecoding() throws {
         let original = instance(hostID: UUID())
-        let message = RichChatMessage(id: UUID(), text: "Work", answer: nil, activity: ["Same text", "Same text"], pending: true, activityIDs: ["first", "second"], source: .init(original))
+        let message = RichChatMessage(id: UUID(), text: "Work", answer: nil, activity: ["Same text", "Same text"], pending: true, activityIDs: ["first", "second"], source: .init(original), recovery: .init(retryMessageID: UUID(), phase: .restarting))
         let data = try JSONEncoder().encode(message)
         #expect(try JSONDecoder().decode(RichChatMessage.self, from: data) == message)
         let oldPeer = try JSONDecoder().decode(LegacyMessage.self, from: data)
         let legacy = try JSONDecoder().decode(RichChatMessage.self, from: JSONEncoder().encode(oldPeer))
-        #expect(legacy.activity == message.activity && legacy.source == nil && legacy.activityIDs == nil)
+        #expect(legacy.activity == message.activity && legacy.source == nil && legacy.activityIDs == nil && legacy.recovery == nil)
         var current = original
         current.readiness = .awaitingHuman
         #expect(RichChatPendingStatus(instance: current).notice(for: message) != nil)

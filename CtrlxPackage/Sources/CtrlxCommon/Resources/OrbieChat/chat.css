@@ -1,5 +1,7 @@
 :root { color-scheme:light; --surface:#fff; --soft:#f3f2ef; --user:#ecd6c5; --line:#e6e2dc; --text:#292724; --muted:#716c66; --accent:#975b3f; }
 :root.dark { color-scheme:dark; --surface:#211f1d; --soft:#302d2a; --user:#594132; --line:#49443f; --text:#f2efeb; --muted:#b7afa7; --accent:#e0b295; }
+:root { --recovery:#edf4fc; --recovery-ink:#285783; }
+:root.dark { --recovery:#243444; --recovery-ink:#b9d8f6; }
 * { box-sizing:border-box; }
 /* layout() owns scroll anchoring while lazy replies change height. */
 html { overflow-anchor:none; }
@@ -11,6 +13,8 @@ article:last-child { margin-bottom:0; }
 .user { width:fit-content; max-width:85%; margin:0 0 12px auto; padding:12px 18px; border-radius:22px; background:var(--user); white-space:pre-wrap; }
 .user:empty { display:none; }
 .reply { margin:12px 0 8px; width:fit-content; max-width:100%; min-width:0; padding:16px 20px; border-radius:24px; background:var(--soft); }
+.automatic-recovery { background:var(--recovery); color:var(--recovery-ink); white-space:pre-wrap; }
+.automatic-recovery.recovering { border-inline-start:3px solid currentColor; }
 .author,.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 .markdown-body { font:inherit; color:inherit; background:transparent; min-width:0; }
 .markdown-body h1 { font-size:1.45em; } .markdown-body h2 { font-size:1.25em; } .markdown-body h3 { font-size:1.1em; }
