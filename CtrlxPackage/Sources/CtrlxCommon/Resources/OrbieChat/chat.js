@@ -602,7 +602,7 @@
         if (!row) {
           const element = node("article");
           element.dataset.messageId = model.id;
-          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
+          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), recovery: node("div", "reply automatic-recovery"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
           row.visible = false;
           row.observer = new IntersectionObserver(entries => {
             row.visible = entries.some(entry => entry.isIntersecting);
@@ -610,7 +610,9 @@
           }, {rootMargin:'500px'});
           row.reply.append(row.author, row.body, row.issue);
           row.status.append(row.statusActions);
-          element.append(row.user, row.status, row.reply, row.activity, row.actions);
+          element.append(row.user, row.status, row.reply, row.activity, row.actions, row.recovery);
+          row.recovery.setAttribute("role", "status");
+          row.recovery.setAttribute("aria-live", "polite");
           rows.set(model.id, row);
           root.append(element);
           row.observer.observe(element);
@@ -633,6 +635,18 @@
             row.renderedAnswer = undefined;
             row.body.replaceChildren(node('p', 'issue', model.answer ? 'Preparing reply…' : ''));
           }
+        }
+        row.recovery.hidden = !model.recovery;
+        if (model.recovery && JSON.stringify(previous?.recovery) !== JSON.stringify(model.recovery)) {
+          const labels = {
+            restarting: 'Restoring this Agent…\nI’m exiting and resuming the original conversation, then I’ll retry your last message once.',
+            resending: 'Agent resumed.\nI’m resending your last message.',
+            completed: 'Recovery completed.\nYour last message was submitted again. Its reply will appear below.',
+            failed: 'Automatic recovery stopped.\nCheck the Agent terminal before trying again.',
+            interrupted: 'Automatic recovery interrupted.'
+          };
+          row.recovery.textContent = ['CtrlX', labels[model.recovery.phase] || 'Check the Agent terminal for recovery status.', model.recovery.detail].filter(Boolean).join('\n\n');
+          row.recovery.classList.toggle('recovering', ['restarting', 'resending'].includes(model.recovery.phase));
         }
         const waiting = model.pending && !model.answer;
         row.status.hidden = !model.pending;

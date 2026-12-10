@@ -55,8 +55,8 @@ struct OrbieManagementTests {
         }
     }
 
-    @Test
-    func builtInVocabularyOwnsInstructionsAndVerifiesResultBeforeApplying() async throws {
+    @Test(arguments: ["none", "native-failure", "auth-reply"])
+    func builtInVocabularyOwnsInstructionsAndVerifiesResultBeforeApplying(recoveryMode: String) async throws {
         let x = try await Fixture()
         let requestID = UUID(), messageID = UUID()
         let input = VocabularyOrbiterInput(sourceID: "preset-acceptance", kind: .acceptanceTest, terms: ["Orbie", "欧比", "Orbie"], aliases: ["欧比": "Orbie"])
@@ -86,17 +86,81 @@ struct OrbieManagementTests {
         let apply: [String: JSONValue] = ["id": .string(id), "messageID": .string(messageID.uuidString)]
         #expect(await !x.call("vocabulary.applyResult", apply).ok)
         let message = try #require(try await x.f.interaction.store.message(messageID))
-        try await x.f.complete(message)
+        if recoveryMode == "none" {
+            try await x.f.complete(message)
+        } else {
+            let authError = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
+            try await x.f.complete(message, answer: authError, failure: recoveryMode == "native-failure")
+            let original = try #require(try await x.f.interaction.store.message(messageID))
+            let recovery = AgentMessageAutoResume(file: x.f.root.appendingPathComponent("automatic-resume.json"), store: await x.f.interaction.store, eligible: { _ in true }, restart: { failed, retryID, resumed in
+                try await Task { @MainActor in
+                    let claim = x.f.gate.claim(paneID: failed.instance.paneID)
+                    let index = try #require(x.f.observations.firstIndex { $0.matchesProcess(failed.instance) })
+                    x.f.observations[index].processID += 1_000
+                    x.f.observations[index].processRuntimeID = "501:\(x.f.observations[index].processID):100:0"
+                    let live = try #require(try await x.f.catalog.snapshot(refresh: true).first { $0.agentID == failed.agentID })
+                    try await resumed()
+                    try await x.orbiters.send(id, text: failed.text, messageID: retryID, expected: live, automaticRetryOf: failed.id, inputClaim: claim)
+                }.value
+            }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+            await recovery.completed(original)
+            await recovery.completed(original)
+            let saved = try #require(try await x.f.interaction.store.message(messageID))
+            #expect(saved.status == original.status && saved.nativeEvent == original.nativeEvent)
+            #expect(saved.recovery?.phase == .completed)
+            let retryID = try #require(saved.recovery?.retryMessageID)
+            #expect(await !x.call("vocabulary.applyResult", apply).ok)
+            let retry = try #require(try await x.f.interaction.store.message(retryID))
+            try await x.f.complete(retry)
+            #expect(await !x.call("vocabulary.applyResult", ["id": .string(id), "messageID": .string(retryID.uuidString)]).ok)
+        }
         let updated = await x.call("vocabulary.applyResult", apply)
         #expect(updated.ok, "\(updated.error?.message ?? "")")
         #expect(await x.call("vocabulary.applyResult", apply).result == updated.result)
         let saved = try await PersonalVocabularyClient.fileBacked(url: x.f.root.appendingPathComponent("vocabulary.json")).read()
-        #expect(saved.entries.count == 1 && saved.entries[0].sources.count == 1)
-        #expect(saved.entries[0].sources[0].kind == .acceptanceTest)
+        let entry = try #require(saved.entries.first)
+        #expect(saved.entries.count == 1 && entry.sources.count == 1)
+        #expect(entry.sources.first?.kind == .acceptanceTest)
         var changed = p
         changed["messageID"] = .string(UUID().uuidString)
         #expect(await !x.call("vocabulary.collect", changed).ok)
-        #expect(x.f.launches.count == 2 && x.f.writes.count == 1)
+        #expect(x.f.launches.count == 2 && x.f.writes.count == (recoveryMode == "none" ? 1 : 2))
+        try await x.f.cleanup()
+    }
+
+    @Test(arguments: ["pending", "failed", "missing-native", "unrelated-message", "wrong-conversation", "foreign-role", "wrong-backlink", "wrong-text"])
+    func vocabularyRejectsUnverifiedOrUnrelatedRecovery(kind: String) async throws {
+        let x = try await Fixture()
+        let requestID = UUID(), messageID = UUID(), retryID = UUID()
+        let input = VocabularyOrbiterInput(sourceID: "recovery-validation", terms: ["Orbie"])
+        let params: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
+        let start = await x.call("vocabulary.collect", params)
+        let id = try #require(start.result?["id"]?.stringValue)
+        let original = try #require(try await x.f.interaction.store.message(messageID))
+        try await x.f.complete(original, answer: "Authentication failed", failure: true)
+        let target = kind == "foreign-role" ? try await x.create() : id
+        try await x.orbiters.send(target, text: kind == "wrong-text" ? "An unrelated follow-up" : original.text, messageID: retryID, automaticRetryOf: kind == "foreign-role" || kind == "unrelated-message" ? nil : messageID)
+        try await x.f.interaction.store.update(messageID) { $0.recovery = .init(retryMessageID: retryID, phase: .completed) }
+        if kind != "pending" {
+            let retry = try #require(try await x.f.interaction.store.message(retryID))
+            try await x.f.complete(retry, failure: kind == "failed")
+        }
+        try await x.f.interaction.store.update(retryID) {
+            if kind == "missing-native" {
+                $0.nativeEvent = nil
+            }
+            if kind == "wrong-conversation" {
+                $0.instance.conversationID = "another-conversation"
+            }
+            if kind == "wrong-backlink" {
+                $0.retryOf = UUID()
+            }
+        }
+        let directory = x.f.paths.orbiterDirectory(requestID)
+        try JSONEncoder().encode(input.expectedCollection()).write(to: directory.appendingPathComponent("COLLECTION.json"))
+        try "A valid proposal still needs its verified task completion.".write(to: directory.appendingPathComponent("RESULT.md"), atomically: true, encoding: .utf8)
+        #expect(await !x.call("vocabulary.applyResult", ["id": .string(id), "messageID": .string(messageID.uuidString)]).ok)
+        #expect(!FileManager.default.fileExists(atPath: x.f.root.appendingPathComponent("vocabulary.json").path))
         try await x.f.cleanup()
     }
 

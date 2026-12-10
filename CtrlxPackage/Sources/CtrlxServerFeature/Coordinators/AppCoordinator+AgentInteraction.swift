@@ -44,9 +44,9 @@ extension AppCoordinator {
                 guard let self else { return false }
                 return try await ownsAutomaticResumeMessage(message, paths: paths)
             },
-            restart: { [weak self] message in
+            restart: { [weak self] message, retryID, resumed in
                 guard let self else { throw CancellationError() }
-                try await automaticallyResumeAgent(message, paths: paths, gate: gate)
+                try await automaticallyResumeAgent(message, retryID: retryID, paths: paths, gate: gate, resumed: resumed)
             },
             onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-auto-resume").error("\($0)") }
         )

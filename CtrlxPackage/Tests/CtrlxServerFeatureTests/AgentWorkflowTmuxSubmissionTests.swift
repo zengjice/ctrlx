@@ -118,4 +118,54 @@ struct AgentWorkflowTmuxSubmissionTests {
         #expect(try run(tmux, ["-S", socket] + commands.flatMap { $0 }).trimmingCharacters(in: .whitespacesAndNewlines) == AgentWorkflowTmuxSubmission.rejection)
         #expect(try Data(contentsOf: received) == expected)
     }
+
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")))
+    func startupSkipSendsOnlyEscapeAndRejectsAVisibleComposer() async throws {
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("ctrlx-skip-update-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socket = root.appendingPathComponent("tmux.sock").path
+        let received = root.appendingPathComponent("received"), script = root.appendingPathComponent("receiver.py")
+        try """
+        import os, sys, tty
+        tty.setraw(0)
+        os.write(1, b'\u{1b}[?25l\u{1b}[2J\u{1b}[1;1H')
+        with open(sys.argv[1], 'ab', buffering=0) as output:
+            while True:
+                data = os.read(0, 65536)
+                if not data: break
+                output.write(data)
+                if b'v' in data: os.write(1, b'\u{1b}[?25h')
+        """.write(to: script, atomically: true, encoding: .utf8)
+        _ = try run(tmux, ["-S", socket, "-f", "/dev/null", "new-session", "-d", "-s", "test", "-x", "80", "-y", "20", "/usr/bin/python3", script.path, received.path])
+        defer { _ = try? run(tmux, ["-S", socket, "kill-server"]) }
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: received.path), try run(tmux, ["-S", socket, "display-message", "-p", "-t", "test", "#{cursor_flag}"]).trimmingCharacters(in: .whitespacesAndNewlines) == "0" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pane = try run(tmux, ["-S", socket, "display-message", "-p", "-t", "test", "#{pane_id}"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let command = try run(tmux, ["-S", socket, "display-message", "-p", "-t", pane, "#{pane_current_command}"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let capture = AgentWorkflowTerminalCapture(ansi: "", width: 80, height: 20, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: nil, inCopyMode: false, foregroundCommand: command)
+        let commands = try await AgentStartupUpdateSkipper.commands(paneID: pane, capture: capture)
+        _ = try run(tmux, ["-S", socket] + commands.flatMap { $0 })
+        for _ in 0..<100 {
+            if try Data(contentsOf: received) == Data([27]) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try Data(contentsOf: received) == Data([27]))
+        _ = try run(tmux, ["-S", socket, "send-keys", "-t", pane, "v"])
+        for _ in 0..<100 {
+            if try run(tmux, ["-S", socket, "display-message", "-p", "-t", pane, "#{cursor_flag}"]).trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let rejected = try run(tmux, ["-S", socket] + commands.flatMap { $0 })
+        #expect(rejected.trimmingCharacters(in: .whitespacesAndNewlines) == WorkspaceTerminalInputGuard.rejection)
+        #expect(try Data(contentsOf: received) == Data([27, 118]))
+    }
 }

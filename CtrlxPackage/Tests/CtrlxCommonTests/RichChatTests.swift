@@ -9,6 +9,35 @@
 
     @MainActor @Suite(.serialized)
     struct RichChatTests {
+        @Test(arguments: [390.0, 900.0], [false, true])
+        func automaticResumeUpdatesOneDistinctBubble(width: Double, dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID(), retryID = UUID()
+            func message(_ phase: RichChatMessage.Recovery.Phase) -> RichChatMessage {
+                .init(id: id, text: "Continue this task", answer: nil, issue: "Sign-in expired", recovery: .init(retryMessageID: retryID, phase: phase))
+            }
+            renderer.update(messages: [message(.restarting)], title: "Orbie", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 900))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.automatic-recovery')?.textContent.includes('Restoring this Agent')===true")
+            _ = try await web.evaluateJavaScript("window.recoveryBubble=document.querySelector('.automatic-recovery'); void 0")
+            #expect(try await bool(web, "getComputedStyle(recoveryBubble).backgroundColor!==getComputedStyle(document.querySelector('.reply:not(.automatic-recovery)')).backgroundColor"))
+            for phase in [RichChatMessage.Recovery.Phase.resending, .completed] {
+                renderer.update(messages: [message(phase)], title: "Orbie", dark: dark)
+                let text = phase == .completed ? "Recovery completed" : "Agent resumed"
+                try await wait(web, "recoveryBubble.textContent.includes('\(text)')")
+                #expect(try await bool(web, "document.querySelectorAll('.automatic-recovery:not([hidden])').length===1 && document.querySelector('.automatic-recovery')===recoveryBubble"))
+            }
+            renderer.update(messages: [message(.completed), .init(id: retryID, text: "", answer: "Here is the continued answer.")], title: "Orbie", dark: dark)
+            try await wait(web, "document.querySelectorAll('article').length===2")
+            #expect(try await bool(web, "[...document.querySelectorAll('.user')].filter(e=>getComputedStyle(e).display!=='none').length===1 && document.documentElement.scrollWidth<=innerWidth+1"))
+            try await saveEvidence(web, name: "automatic-resume-\(Int(width))-\(dark ? "dark" : "light").png")
+        }
+
         @Test(arguments: [390.0, 680.0, 1_000.0], [false, true])
         func bubbleLayoutAndPreviewMenusStayUsableWithoutRecreatingHTML(width: Double, dark: Bool) async throws {
             _ = NSApplication.shared

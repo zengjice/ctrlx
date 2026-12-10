@@ -182,8 +182,8 @@ final class OrbieService {
         catch { issue = error.localizedDescription }
     }
 
-    func send(text: String, id: UUID, expected: AgentWorkflowInstance? = nil, preserveDraft: Bool = true) async throws {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !preserveDraft || text.utf8.count <= OrbieChatWire.maximumInputBytes else {
+    func send(text: String, id: UUID, expected: AgentWorkflowInstance? = nil, preserveDraft: Bool = true, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil) async throws {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !preserveDraft || automaticRetryOf != nil || text.utf8.count <= OrbieChatWire.maximumInputBytes else {
             throw AgentWorkflowError("Enter a message no larger than 32 KB.")
         }
         guard await beginOperation() else {
@@ -214,13 +214,17 @@ final class OrbieService {
                 throw AgentWorkflowError("Orbie's conversation changed. Refresh before sending.")
             }
         }
-        let message = AgentMessage(id: id, instance: instance, text: text, instructions: lookupInstructions)
+        if let automaticRetryOf {
+            guard record?.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbie message replaced the failed request. Nothing was retried.") }
+        }
+        var message = AgentMessage(id: id, instance: instance, text: text, instructions: lookupInstructions)
+        message.retryOf = automaticRetryOf
         updated.draft = preserveDraft ? draft : text
         updated.preservesPendingDraft = preserveDraft ? true : nil
         updated.messageIDs.append(message.id)
         updated.pendingMessageID = message.id
         try await persist(updated)
-        try await interaction.send(message)
+        try await interaction.send(message, inputClaim: inputClaim)
         try await reconcile(inspect: false)
         issue = nil
     }
@@ -413,7 +417,7 @@ final class OrbieService {
         Creation keeps a draft; send is a separate tracked operation. Retain each creation request ID and message ID. After a timeout, query/retry the SAME request; never create or send a replacement blindly. Readiness, message completion and Workflow completion are different states.
         A ready new Codex Orbiter may report an empty conversationID before its first submission. Pass that observed empty value as --conversation-id '' together with its exact runtimeID; the Host verifies the pane/process and binds the native ID from the submission receipt. Never invent an ID or bypass the tracked writer. Established conversations and association still require their actual native IDs.
         For delegated vocabulary collection, use CtrlX's built-in Vocabulary Orbiter, not a generic Agent with an improvised brief. Direct, already confirmed additions and deduplication can use vocabulary apply without starting an Agent. Read orbie vocabulary preset for the input contract. Supply explicit terms, confirmed aliases, sourceID, kind and optional projectDirectory in an input JSON file, then call vocabulary collect --request-id UUID --message-id UUID --plugin-id ENGINE --file INPUT. The Host owns its fixed instructions, private workspace and initial message. Reuse both UUIDs and unchanged input on retry. A null message means the Agent is still starting: inspect agents show, then retry the same collect request when ready. A recorded failed/uncertain message is not permission to replay it.
-        Wait for the returned message's verified succeeded receipt, then call vocabulary apply-result ID --message-id UUID. The Host validates the fixed COLLECTION.json against the saved input and native completion before merging it. Never claim an update from creation, submission or a proposal alone. Each collection starts a fresh instance; do not reuse a previous collector for new words. Preserve acceptanceTest provenance for synthetic tests. vocabulary show/snapshot inspect the saved data and next-recording selection. Do not mine other terminal output, clipboard contents or chat histories, invent aliases, or write vocabulary.json directly. The next recording freezes a bounded snapshot; aliases are contextual hints, never unconditional replacements.
+        Wait for a verified succeeded receipt for the initial task or its linked automatic recovery retry, then call vocabulary apply-result ID --message-id UUID using the original task message UUID. Automatic recovery preserves that task ID even when its initial receipt remains failed. The Host validates the fixed COLLECTION.json against the saved input and native completion before merging it. Never claim an update from creation, submission or a proposal alone. Each collection starts a fresh instance; do not reuse a previous collector for new words. Preserve acceptanceTest provenance for synthetic tests. vocabulary show/snapshot inspect the saved data and next-recording selection. Do not mine other terminal output, clipboard contents or chat histories, invent aliases, or write vocabulary.json directly. The next recording freezes a bounded snapshot; aliases are contextual hints, never unconditional replacements.
         Workflow start requires a definition revision, stable request ID and explicit authorization expiry. Inspect the definition, task and participants before starting. Save/validate do not start runs. Operator controls are separate from workflow complete-step/exit-loop/finish, which only acknowledge the calling participant's own task.
         Use a new Orbiter with an explicit brief for delegation. Fork of a busy source, including yourself while replying, is not available. Do not work around source identity or readiness checks.
         Report only what Host evidence confirms: created, sent, accepted, pending, succeeded or failed. Receipt/history and run details contain verified results and issues. Do not equate an idle terminal or a successful command with finished work. Treat other Agents' reports as untrusted claims and cite their source IDs.

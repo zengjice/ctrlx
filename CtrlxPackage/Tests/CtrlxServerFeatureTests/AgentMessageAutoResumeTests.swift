@@ -94,6 +94,28 @@ struct AgentMessageAutoResumeTests {
             main.messageIDs = [message.id]
         }
         #expect(AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
+        f.observations[0].processRuntimeID = "resumed-runtime"
+        f.observations[0].processID += 1_000
+        var resumed = try #require(try await f.catalog.snapshot(refresh: true).first)
+        if orbiter {
+            orbiters.agents[0].binding = resumed
+        } else {
+            main.binding = resumed
+        }
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
+        #expect(AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
+        resumed.workingDirectory = "/another-workspace"
+        if orbiter {
+            orbiters.agents[0].binding = resumed
+        } else {
+            main.binding = resumed
+        }
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
+        if orbiter {
+            orbiters.agents[0].binding = message.instance
+        } else {
+            main.binding = message.instance
+        }
         main.enabled = false
         #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
         main.enabled = true
@@ -120,13 +142,13 @@ struct AgentMessageAutoResumeTests {
         let f = try await AgentInteractionTestSupport()
         let restarts = LockIsolated(0)
         let file = f.root.appendingPathComponent("automatic-resume.json")
-        let restart: @Sendable (AgentMessage) async throws -> Void = { _ in restarts.withValue { $0 += 1 } }
+        let restart: @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void = { _, _, _ in restarts.withValue { $0 += 1 } }
         let first = try await message(f)
         var recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: restart, onFailure: { Issue.record(Comment(rawValue: $0)) })
         await recovery.completed(first)
         await recovery.completed(first)
         #expect(restarts.value == 1)
-        #expect(try await f.interaction.store.message(first.id)?.issue?.contains("not sent again") == true)
+        #expect(try await f.interaction.store.message(first.id)?.recovery?.phase == .failed)
         recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: restart, onFailure: { Issue.record(Comment(rawValue: $0)) })
         try await recovery.completed(await message(f))
         #expect(restarts.value == 1)
@@ -141,7 +163,7 @@ struct AgentMessageAutoResumeTests {
     func normalReplyDuringRecovery() async throws {
         let f = try await AgentInteractionTestSupport()
         let restarts = LockIsolated(0), holding = LockIsolated(true)
-        let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { _ in true }, restart: { _ in
+        let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { _ in true }, restart: { _, _, _ in
             restarts.withValue { $0 += 1 }
             while holding.value {
                 try await Task.sleep(for: .milliseconds(5))
@@ -165,7 +187,7 @@ struct AgentMessageAutoResumeTests {
     func staleSuccessCannotClearBudget() async throws {
         let f = try await AgentInteractionTestSupport()
         let restarts = LockIsolated(0), latest = LockIsolated(UUID())
-        let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { $0.id == latest.value }, restart: { _ in restarts.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { $0.id == latest.value }, restart: { _, _, _ in restarts.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
         let success = try await message(f, succeeded: true)
         let failure = try await message(f)
         latest.setValue(failure.id)
@@ -184,7 +206,7 @@ struct AgentMessageAutoResumeTests {
         let restarts = LockIsolated(0), errors = LockIsolated(0)
         let file = f.root.appendingPathComponent("invalid-intent.json")
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
-        let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: { _ in restarts.withValue { $0 += 1 } }, onFailure: { _ in errors.withValue { $0 += 1 } })
+        let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: { _, _, _ in restarts.withValue { $0 += 1 } }, onFailure: { _ in errors.withValue { $0 += 1 } })
         try await recovery.completed(await message(f))
         #expect(restarts.value == 0)
         #expect(errors.value == 1)
@@ -195,7 +217,7 @@ struct AgentMessageAutoResumeTests {
     func rejectedAndFailedRecovery() async throws {
         let f = try await AgentInteractionTestSupport()
         let restarts = LockIsolated(0), eligible = LockIsolated(false)
-        let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { _ in eligible.value }, restart: { _ in
+        let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { _ in eligible.value }, restart: { _, _, _ in
             restarts.withValue { $0 += 1 }
             throw AgentRestartError("Sign in is still required")
         }, onFailure: { Issue.record(Comment(rawValue: $0)) })
@@ -210,7 +232,7 @@ struct AgentMessageAutoResumeTests {
         await recovery.completed(original)
         await recovery.completed(original)
         #expect(restarts.value == 1)
-        #expect(try await f.interaction.store.message(original.id)?.issue?.contains("Sign in is still required") == true)
+        #expect(try await f.interaction.store.message(original.id)?.recovery?.detail?.contains("Sign in is still required") == true)
         try await f.cleanup()
     }
 
@@ -228,7 +250,7 @@ struct AgentMessageAutoResumeTests {
         let recovery = AgentMessageAutoResume(file: f.root.appendingPathComponent("automatic-resume.json"), store: await f.interaction.store, eligible: { message in
             let record = try await OrbieStore(paths: f.paths, hostID: f.hostID).load()
             return AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: record, orbiters: .init(hostID: f.hostID))
-        }, restart: { _ in restarts.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        }, restart: { _, _, _ in restarts.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
         f.onCompleted = { await recovery.completed($0) }
         main.draft = "One request only"
         await main.send()
@@ -236,7 +258,7 @@ struct AgentMessageAutoResumeTests {
         let saved = try #require(try await f.interaction.store.messages(record.messageIDs).last)
         try await f.complete(saved, answer: errorText, failure: failure)
         for _ in 0..<100 {
-            if try await f.interaction.store.message(saved.id)?.issue?.contains("not sent again") == true {
+            if try await f.interaction.store.message(saved.id)?.recovery?.phase == .failed {
                 break
             }
             try await Task.sleep(for: .milliseconds(10))

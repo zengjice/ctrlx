@@ -63,6 +63,7 @@ actor AgentMessageService {
     }
 
     func start() async throws {
+        try await store.interruptAutomaticResumes()
         monitor = AgentReplyMonitor(state: { [weak self] context in
             guard let self else { throw CancellationError() }
             return try await self.replyState(context)
@@ -164,13 +165,18 @@ actor AgentMessageService {
         return try await occupied(agentID)
     }
 
-    func send(_ message: AgentMessage, validate: (@Sendable () async throws -> Void)? = nil) async throws {
+    func send(_ message: AgentMessage, inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
         guard !stopped else { throw AgentWorkflowError("Agent messaging is shutting down.") }
         if let issue = try await occupied(message.agentID) {
             throw AgentWorkflowError(issue)
         }
         try await AgentInputWriter.validate(message.prompt, instance: message.instance)
-        let claim = await writer.gate.claim(paneID: message.instance.paneID)
+        let claim = if let inputClaim {
+            inputClaim
+        } else {
+            await writer.gate.claim(paneID: message.instance.paneID)
+        }
+        guard claim.paneID == message.instance.paneID else { throw AgentWorkflowError("The original terminal changed. Nothing was sent.") }
         try await store.insert(message)
         let file: URL
         do { file = try await files.create(message.prompt) }

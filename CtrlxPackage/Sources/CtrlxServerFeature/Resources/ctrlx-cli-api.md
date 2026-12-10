@@ -1077,7 +1077,9 @@ Provider and input. A null `message` means the recorded Agent is not yet ready;
 query its state and repeat the same request. An existing message is returned
 without replaying terminal input. Agent summaries include optional `presetID`.
 
-After the original preset message succeeds through native verification,
+After the original preset message or its linked automatic recovery retry succeeds
+through native verification, use the original preset message ID for `apply-result`.
+The Host checks the retry's backlink, role, conversation, directory and unchanged task text.
 `apply-result` reads only the fixed regular `COLLECTION.json` (64 KiB maximum),
 requires a nonempty regular `RESULT.md` (64 KiB maximum), and validates the
 proposal against the persisted input. Source/kind/scope, original spellings and

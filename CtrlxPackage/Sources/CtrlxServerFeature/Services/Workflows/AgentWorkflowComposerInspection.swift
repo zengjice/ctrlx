@@ -3,7 +3,7 @@ import CtrlxPluginProtocol
 import Foundation
 import SwiftTerm
 
-struct AgentWorkflowTerminalCapture: Sendable {
+struct AgentWorkflowTerminalCapture: Equatable, Sendable {
     let ansi: String
     let width: Int
     let height: Int
@@ -33,7 +33,8 @@ struct AgentWorkflowTerminalCapture: Sendable {
     }
 
     var plainLines: [String] {
-        ansi.replacingOccurrences(of: "\u{1b}\\[[0-9;:]*m", with: "", options: .regularExpression)
+        ansi.replacingOccurrences(of: "\u{1b}\\]8;[^\r\n\u{1b}\u{7}]*(?:\u{1b}\\\\|\u{7})", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\u{1b}\\[[0-9;:]*m", with: "", options: .regularExpression)
             .replacingOccurrences(of: "\u{a0}", with: " ")
             .components(separatedBy: "\n")
     }

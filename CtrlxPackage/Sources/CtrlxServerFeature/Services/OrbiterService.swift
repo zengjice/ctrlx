@@ -263,7 +263,7 @@ final class OrbiterService {
         try await send(id, text: drafts[id] ?? "", messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
-    func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false) async throws {
+    func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil) async throws {
         try await begin()
         defer { finishOperation() }
         if let saved = try await interaction.store.message(messageID) {
@@ -292,16 +292,20 @@ final class OrbiterService {
         }
         guard let current = currentInstance(record) else { throw AgentWorkflowError("Orbiter not found.") }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard consumesDraft || text.utf8.count <= OrbieChatWire.maximumInputBytes else { throw AgentWorkflowError("Enter a message no larger than 32 KB.") }
+        guard consumesDraft || automaticRetryOf != nil || text.utf8.count <= OrbieChatWire.maximumInputBytes else { throw AgentWorkflowError("Enter a message no larger than 32 KB.") }
         if let expected {
             guard current.matchesConversation(expected) || current.matchesBinding(expected), current.workingDirectory == expected.workingDirectory else {
                 throw AgentWorkflowError("The Orbiter conversation changed. Refresh before sending.")
             }
         }
-        let message = AgentMessage(id: messageID, instance: current, text: text)
+        if let automaticRetryOf {
+            guard record.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbiter message replaced the failed request. Nothing was retried.") }
+        }
+        var message = AgentMessage(id: messageID, instance: current, text: text)
+        message.retryOf = automaticRetryOf
         record.messageIDs.append(message.id)
         try await replace(record)
-        try await interaction.send(message)
+        try await interaction.send(message, inputClaim: inputClaim)
         if consumesDraft, try await interaction.store.message(message.id)?.status != .failed, drafts[id] == text {
             drafts[id] = ""
         }
@@ -311,13 +315,21 @@ final class OrbiterService {
     func vocabularyResult(_ id: String, messageID: UUID) async throws -> VocabularyCollection {
         try await begin()
         defer { finishOperation() }
+        let notReady = AgentWorkflowError("Wait for this vocabulary preset's verified successful message before applying its result.")
         guard
             let record = record(forChatID: id), let creation = record.creation,
             creation.vocabularyTask?.messageID == messageID, record.messageIDs.contains(messageID),
-            let message = try await interaction.store.message(messageID),
-            message.status == .succeeded, message.nativeEvent != nil else {
-            throw AgentWorkflowError("Wait for this vocabulary preset's verified successful message before applying its result.")
+            var message = try await interaction.store.message(messageID) else { throw notReady }
+        // Automatic recovery keeps the preset's original request ID.
+        if let retryID = message.recovery?.retryMessageID {
+            guard
+                record.messageIDs.contains(retryID), let retry = try await interaction.store.message(retryID),
+                retry.retryOf == message.id, retry.text == message.text,
+                retry.instance.matchesConversation(message.instance),
+                retry.instance.workingDirectory == message.instance.workingDirectory else { throw notReady }
+            message = retry
         }
+        guard message.status == .succeeded, message.nativeEvent != nil else { throw notReady }
         return try await store.vocabularyProposal(creation)
     }
 
