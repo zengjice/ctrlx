@@ -133,7 +133,7 @@ Instead of relying on one agent to both write and judge its own code, save repea
 <ul>
 <li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
 <li><strong>Control quality and cost per step:</strong> Configure <code>Model / Effort</code> independently on each agent step (strong reasoning models for architecture and implementation, lighter tiers for routine checks or commits), and use zero-token <strong>content nodes</strong> to join and forward upstream outputs without invoking a model.</li>
-<li><strong>Reliable handoffs, never blind guesswork:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>explicit completion &amp; human acceptance gates</strong>, fan-out / join / bounded loops (requiring an explicit exit-loop command rather than prose), rule-based retries, mid-run human input, and <strong>recovery after a Host restart</strong>.</li>
+<li><strong>Reliable handoffs, never blind guesswork:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>explicit completion &amp; human acceptance gates</strong>, fan-out / join / bounded loops (requiring an explicit exit-loop command rather than prose), <strong>configurable per-agent automatic retry rules</strong>, one-click continuation banners for interrupted steps, mid-run human input, and <strong>recovery after a Host restart</strong>.</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
 </td>
@@ -150,10 +150,10 @@ Instead of relying on one agent to both write and judge its own code, save repea
 
 Beyond the core loop, CtrlX removes the everyday friction of running coding agents all day:
 
-- **⌘F Quick Fork + Git Worktree + Provider Switching:** Interrupted by another bug? Press `⌘F` to fork with full conversation context, spin up an isolated **Git worktree** right from the Fork menu, and optionally switch to another configured compatible API Provider (secrets stay in your Mac Keychain with per-process isolation).
+- **Cross-Agent Context Handoff & Quick Fork (Codex ↔ Claude Code ↔ Antigravity):** Want to plan with one agent and implement with another, or switch mid-task when a quota runs dry? Pick a different target agent right inside the unified **Fork panel** (Mac and iOS) to launch a new tab, directory, or **Git worktree** with verified native history while keeping the source session alive — **or return directly to a previous agent in the handoff chain and send only the new delta**. Preview and pin key items, add a continuation prompt, fit the handoff dynamically to the target model’s remaining context window, stay free of nested bloat across multi-hop handoffs, and let the target agent pull omitted details on demand via authenticated `ctrlx context read`. Same-agent forks (including `⌘F` Quick Fork) keep fast native forking plus compatible Provider / authentication switching with Keychain isolation.
 - **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice; correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
 - **Shared Room Notes:** Keep text and inline screenshots per project Room, synced incrementally across Mac, iPhone, and iPad with **Active / Pending Acceptance / Done** states — pasting a note into a terminal or Workflow preserves its images.
-- **Unified Dashboard & `ctrlx` CLI:** Monitor Host resources, OTLP session tokens/latency, and deduplicated Codex / Claude Code account quotas and reset timers in one view. The bundled `ctrlx` CLI lets scripts and agents control Rooms, Browser, Simulator, Notes, Workflows, and `--push` mobile notifications.
+- **Unified Dashboard & `ctrlx` CLI:** Monitor Host resources, OTLP session tokens/latency, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools in one view. The bundled `ctrlx` CLI lets scripts and agents control Rooms, Browser, Simulator, Notes, Workflows, on-demand handoff context reads, and `--push` mobile notifications.
 - **Restart Recovery & Flexible Windows:** Tear off any tab or entire Room into an independent Mac window (closing merges it back without killing `tmux`). Enable workspace recovery to restore tabs, splits, drafts, and verified native conversations after a Mac reboot.
 
 <table>
@@ -212,14 +212,14 @@ Choose matching light or dark presets for the Mac app and terminal while web pag
 
 CtrlX reuses your existing CLI logins and model provider setups on Mac and ships with **7 deep CLI agent integrations**. Exact capabilities vary by integration and CLI version:
 
-| Agent | Architecture | Status & Notifications | Workflows / Tracked Messages | Model & Reasoning Effort | Fork / Recovery | Guide |
+| Agent | Architecture | Status & Notifications | Workflows / Tracked Messages | Model & Reasoning Effort | Fork / Handoff & Recovery | Guide |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Codex** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Auto-resume | [Setup](docs/plugins/codex.md) |
-| **Claude Code** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Auto-resume | [Setup](docs/plugins/claude-code.md) |
+| **Codex** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Cross-Agent Handoff · Auto-resume | [Setup](docs/plugins/codex.md) |
+| **Claude Code** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Cross-Agent Handoff · Auto-resume | [Setup](docs/plugins/claude-code.md) |
 | **Traex** | Built-in Core | Native hooks · Question notifications | Text + images | Custom Providers · Native `/model` | Native Fork / Resume | [Setup](docs/plugins/traex.md) |
 | **OpenCode** | Core + Sidecar | Plugin bridge · Approval/question forms · OTLP | Text | Native model & variant switching | Same-dir Fork / Resume | [Setup](plugins/opencode/README.md) |
 | **pi** | Core + Sidecar | Extension bridge · OTLP telemetry | Text | Native model & thinking levels | Native Fork / Resume | [Setup](plugins/pi/README.md) |
-| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Question/permission forms · Token telemetry | Text + images | Separate Model & Effort · Native/Gemini authentication | Native Fork / Resume | [Setup](plugins/antigravity/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Question/permission forms · Token telemetry | Text + images | Separate Model & Effort · Native / Gemini Key / ADC auth | Native Fork · Cross-Agent Handoff · Resume | [Setup](plugins/antigravity/README.md) |
 | **omp** | Sidecar | Extension bridge · Approval/question forms · OTLP | Monitoring & forms | Native terminal control | Native terminal management | [Setup](plugins/omp/README.md) |
 
 > **Beyond these 7:** Any CLI running in `tmux` works as a plain terminal workspace in CtrlX Rooms, and you can build custom integrations using the [sidecar plugin contract](docs/plugins/sidecar-authoring.md). Check each guide above for supported CLI versions and Orbie compatibility.
@@ -317,27 +317,28 @@ Expand any area below for the complete capability checklist:
 </details>
 
 <details>
-<summary><strong>3. Agent control, quotas &amp; providers</strong> — Fork, worktrees, model bar, Keychain isolation &amp; Dashboard</summary>
+<summary><strong>3. Agent control, handoff, quotas &amp; providers</strong> — Cross-Agent Handoff, Fork, worktrees, Yolo &amp; Dashboard</summary>
 
 | Feature | What you can do |
 | --- | --- |
-| Quick Fork (`⌘F`) + Git worktrees | Fork a supported conversation with context preserved and optionally create a fresh Git worktree right from the Fork menu. |
-| Custom API Providers + Keychain | Configure multiple compatible API Providers for Codex, Claude Code, and Traex; credentials stay in Mac Keychain and inject per process without leaking to disk. |
-| Model &amp; reasoning effort bar | Pin favorite models and reasoning effort levels to the status bar and switch with one click when idle. |
-| Account switching &amp; CLI updates | Check, update, or repair Codex and Claude Code CLIs on Mac; sign out of shared official accounts cleanly to sign back in manually. |
-| Dashboard resources &amp; quotas | Inspect Host CPU/memory/disk, OTLP per-session token/latency metrics, and deduplicated Codex / Claude Code account quotas and reset times across Mac and iOS. |
+| Cross-Agent context handoff | Hand off verified conversation context 3×3 across Codex, Claude Code, and Antigravity inside the unified Fork panel: keep the source alive and launch a new tab/directory/worktree, or return to a previous agent in the chain with delta-only updates; adapts dynamically to the target model’s remaining context window with item preview &amp; pinning, multi-hop deduplication, authenticated `ctrlx context read`, and delivery retry banners. |
+| Quick Fork (`⌘F`) + Git worktrees | Fork a supported conversation natively with context preserved and optionally create a fresh Git worktree right from the Fork menu. |
+| Custom Providers, auth &amp; Keychain | Configure multiple compatible API Providers for Codex, Claude Code, and Traex, or pick native / Gemini API Key / ADC auth for Antigravity; secrets stay in Mac Keychain with per-process isolation. |
+| Model bar &amp; default Yolo Mode | Pin favorite models and reasoning effort levels to the status bar for one-click idle switching; configure per-agent-type default Yolo Mode (off by default) with per-pane overrides. |
+| Account switching &amp; CLI / plugin updates | Check, install, update, or repair Codex, Claude Code, and Antigravity CLIs and native plugins on Mac; sign out of shared official accounts cleanly to sign back in manually. |
+| Dashboard resources &amp; quotas | Inspect Host CPU/memory/disk, OTLP session token/latency metrics, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools across Mac and iOS. |
 
 </details>
 
 <details>
-<summary><strong>4. Multi-agent orchestration &amp; long runs</strong> — Orbie, Orbiters, Workflows &amp; notifications</summary>
+<summary><strong>4. Multi-agent orchestration &amp; long runs</strong> — Orbie, Orbiters, Workflows, auto-retry &amp; notifications</summary>
 
 | Feature | What you can do |
 | --- | --- |
-| Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; discover local agents, send tracked messages, inspect receipts/history, control Workflows, and open interactive HTML outputs. |
+| Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; run on Codex, Claude Code, or Antigravity to discover local agents, delegate tracked work, control Workflows, render interactive HTML outputs, and auto-resume once after recognized auth failures. |
 | Side-task Orbiters | Start an independent conversation or fork an idle conversation into an Orbiter with existing context. |
-| Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, fan out/join/loop, and use zero-model content nodes — with one unified visual map across editor, live runs, and history. |
-| Acceptance gates &amp; resume | Pause at explicit-completion steps for human verification, step in mid-run, pause/continue, inspect latest outputs, and resume runs after a Host restart. |
+| Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, fan out/join/loop, and use zero-model content nodes — with one unified visual map across editor, live runs, and history, accessible from the Agent list and tab toolbar. |
+| Acceptance gates, auto-retry &amp; resume | Pause at explicit-completion steps for human verification, configure per-agent automatic retry rules (connection/timeout/rate-limit), resume interrupted steps from the terminal banner, step in mid-run, and recover runs after a Host restart. |
 | Actionable notifications | Receive notifications only for approvals, questions, or completion; tap an iPhone lock-screen notification to land on the exact agent tab. |
 
 </details>
@@ -347,12 +348,12 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Files &amp; artifact previews | Browse, search, upload, and download Host files; preview images, PDFs, Markdown (with clickable links), Mermaid diagrams, and videos; click file links directly in terminal output. |
+| Files &amp; rich Markdown previews | Browse, search, upload, and download Host files; preview images, PDFs, videos, and rich Markdown (including static HTML tables, collapsible sections, Mermaid diagrams, and automatic image retry on reconnect); click file links directly in terminal output. |
 | Git diffs &amp; worktree counts | Review diffs in the Mac Git tab and see how many unmerged commits each worktree has relative to the local main branch. |
-| Host Chromium browser | Access Host `localhost` pages from any paired device with page audio, downloads, bookmarks, DevTools, and Chrome Web Store / CRX / ZIP extension support. |
+| Host Chromium browser | Access Host `localhost` pages from any paired device with page audio, downloads, bookmarks, DevTools, Chrome Web Store / CRX / ZIP extensions, and non-blocking `beforeunload` dialog handling. |
 | iOS Simulator &amp; shared control | View and operate the Mac’s simulator remotely, have agents record bug repros, and hand control back and forth cleanly. |
 | Local IPA install to iPhone | Pick a device-signed local `.ipa` on Mac and install it onto a USB-connected iPhone. |
-| `ctrlx` CLI &amp; Unix socket API | Auto-installed `~/.local/bin/ctrlx` for scripting Rooms, input, notifications (including `--push`), Browser, Simulator, Room Notes, Workflows, caches, and Relay speed tests. [CLI reference](docs/ctrlx-cli-api.md) |
+| `ctrlx` CLI &amp; Unix socket API | Auto-installed `~/.local/bin/ctrlx` for scripting Rooms, input, notifications (including `--push`), Browser, Simulator, Room Notes, Workflows, authorized handoff context reads (`ctrlx context read`), caches, and Relay speed tests. [CLI reference](docs/ctrlx-cli-api.md) |
 | Relay speed test &amp; cache tools | Measure Relay latency, jitter, upload, and download in settings; inspect and clean download/network caches. |
 
 </details>

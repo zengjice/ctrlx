@@ -133,7 +133,7 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 <ul>
 <li><strong>发挥不同 Agent 的长处</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——例如内置模板用 <strong>Codex</strong> 负责开发与修复、<strong>Claude Code</strong> 负责只读评审；同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
 <li><strong>按步骤选模型与推理强度，兼顾效果与成本</strong>：每个 Agent 步骤可独立配置 <code>Model / Effort</code>（架构与核心开发用强模型高推理，常规检查、汇总或提交切轻量档位）；多路汇总与模板转发还可交给零模型消耗的<strong>内容节点</strong>。</li>
-<li><strong>可靠的协作流转与明确交接</strong>：不靠脆弱的“猜终端输出”推进——Host 核验原生对话回执与最终回复后才触发下游，支持<strong>明确完成与人工验收门禁</strong>、分发 / 汇合 / 有界循环（评审通过才调用退出命令进入收尾）、规则自动重试、中途随时插话，以及 <strong>Host 重启后断点续跑</strong>。</li>
+<li><strong>可靠的协作流转与明确交接</strong>：不靠脆弱的“猜终端输出”推进——Host 核验原生对话回执与最终回复后才触发下游，支持<strong>明确完成与人工验收门禁</strong>、分发 / 汇合 / 有界循环（评审通过才调用退出命令进入收尾）、<strong>按 Agent 类型配置的自动重试规则</strong>、中断步骤顶部横幅一键续跑、中途随时插话，以及 <strong>Host 重启后断点续跑</strong>。</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a></p>
 </td>
@@ -150,10 +150,10 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 除了核心闭环，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
 
-- **⌘F 一键 Fork + Git Worktree + 切 Provider**：写到一半突然要修线上 Bug？按 `⌘F` 带着当前上下文分叉一个新对话，直接在面板里顺手建一个独立的 **Git Worktree** 隔离改动，还能切换同一 CLI 已配置的另一家兼容 API Provider（凭据仅存本机 Keychain，进程级隔离注入）。
+- **跨 Agent 上下文交接 & 一键 Fork（Codex ↔ Claude Code ↔ Antigravity）**：讨论方案想换另一款 Agent 落地，或某家额度告急？在 Mac / iOS 统一的 **Fork 面板**里直接选目标 Agent，即可保留源会话，带着经验证的原生历史在新标签页、指定目录或独立 **Git Worktree** 中无缝接力——**也能直接切回交接链里原有的旧 Agent 会话，只补发后续新增的增量上下文（Delta）**。交接前支持预览并勾选置顶关键记录、补充续接指令，按目标模型上下文窗口与剩余占用**动态计算预算裁剪**、多跳接力自动去重防嵌套，目标 Agent 还可通过受鉴权的 `ctrlx context read` 按需补读被省略的历史。同类型 Agent（含 `⌘F` 快捷 Fork）继续享受原生 Fork 与切换兼容 API Provider / 认证方式（凭据仅存本机 Keychain，进程级隔离注入）。
 - **上下文感知语音输入 + 个人词库**：对着麦克风口述需求，纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
 - **Room 图文便签（Room Notes）**：为每个项目 Room 保存文字与内联截图，在 Mac、iPhone、iPad 间实时增量同步，按 **进行中 / 待验收 / 已完成** 管理要点，粘贴进 Workflow 或终端时保留图片。
-- **统一 Dashboard & `ctrlx` CLI**：一屏掌握 Host 资源、OTLP 会话 Token/耗时，以及多台 Mac 自动去重的 Codex / Claude Code 账号额度与重置时间；自动安装的 `ctrlx` CLI 让脚本和 Agent 自身都能控制 Room、浏览器、模拟器、便签、Workflow 和 `--push` 手机推送。
+- **统一 Dashboard & `ctrlx` CLI**：一屏掌握 Host 资源、OTLP 会话 Token/耗时，以及多台 Mac 自动去重的 Codex / Claude Code 账号额度与 Antigravity 订阅额度池；自动安装的 `ctrlx` CLI 让脚本和 Agent 自身都能控制 Room、浏览器、模拟器、便签、Workflow、跨 Agent 历史补读与 `--push` 手机推送。
 - **重启无损恢复 & 灵活窗口**：支持把单个标签或整个 Room 拖出成独立 Mac 窗口；开启工作区恢复后，Mac 重启也能找回标签、分屏、编辑器草稿以及已核实的原生对话。
 
 <table>
@@ -212,14 +212,14 @@ Mac App 与终端可选用一致的浅色或深色主题；网页、HTML 报告�
 
 CtrlX 直接复用你 Mac 上现有的 CLI 账号与模型服务配置，目前已深度集成 **7 款主流 CLI Agent**。不同集成与 CLI 版本支持的操作范围如下：
 
-| Agent | 集成架构 | 状态监控与通知 | Workflow / 追踪消息 | 模型与推理强度 | Fork / 对话恢复 | 配置指南 |
+| Agent | 集成架构 | 状态监控与通知 | Workflow / 追踪消息 | 模型与推理强度 | Fork / 交接与恢复 | 配置指南 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Codex** | 内置 Core | 原生 Hook · 提问/审批通知 | 文本 + 图片 | 状态栏快切 · 自定义 Provider | `⌘F` · Worktree · 自动恢复 | [配置说明](docs/plugins/codex.md) |
-| **Claude Code** | 内置 Core | 原生 Hook · 提问/审批通知 | 文本 + 图片 | 状态栏快切 · 自定义 Provider | `⌘F` · Worktree · 自动恢复 | [配置说明](docs/plugins/claude-code.md) |
+| **Codex** | 内置 Core | 原生 Hook · 提问/审批通知 | 文本 + 图片 | 状态栏快切 · 自定义 Provider | `⌘F` · Worktree · 跨 Agent 交接 · 自动恢复 | [配置说明](docs/plugins/codex.md) |
+| **Claude Code** | 内置 Core | 原生 Hook · 提问/审批通知 | 文本 + 图片 | 状态栏快切 · 自定义 Provider | `⌘F` · Worktree · 跨 Agent 交接 · 自动恢复 | [配置说明](docs/plugins/claude-code.md) |
 | **Traex** | 内置 Core | 原生 Hook · 提问通知 | 文本 + 图片 | 自定义 Provider · 原生 `/model` | 原生 Fork / Resume | [配置说明](docs/plugins/traex.md) |
 | **OpenCode** | Core + Sidecar | 插件桥 · 审批/提问表单 · OTLP | 文本 | 原生模型与变体切换 | 同目录 Fork / Resume | [配置说明](plugins/opencode/README.md) |
 | **pi** | Core + Sidecar | 扩展桥 · OTLP 遥测 | 文本 | 原生模型与思考强度 | 原生 Fork / Resume | [配置说明](plugins/pi/README.md) |
-| **Antigravity (`agy`)** | Core + Sidecar | 原生 Hook · 提问/权限表单 · Token 遥测 | 文本 + 图片 | 独立 Model / Effort · 原生/Gemini 认证 | 原生 Fork / Resume | [配置说明](plugins/antigravity/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | 原生 Hook · 提问/权限表单 · Token 遥测 | 文本 + 图片 | 独立 Model / Effort · 原生 / Gemini Key / ADC 认证 | 原生 Fork · 跨 Agent 交接 · Resume | [配置说明](plugins/antigravity/README.md) |
 | **omp** | Sidecar | 扩展桥 · 审批/提问表单 · OTLP | 状态监控与交互 | 原生终端控制 | 原生终端管理 | [配置说明](plugins/omp/README.md) |
 
 > **不止这 7 个**：任何运行在 `tmux` 里的命令行工具都可以直接在 CtrlX Room 中作为普通终端工作区使用；你也可以基于 [Sidecar 插件规范](docs/plugins/sidecar-authoring.md) 接入自定义 Agent。Orbie 对话与各单项功能的具体版本要求请以上表对应指南为准。
@@ -317,27 +317,28 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 </details>
 
 <details>
-<summary><strong>3. Agent 操控、额度与多服务商</strong> — Fork、Worktree、模型快切、Keychain 隔离与 Dashboard</summary>
+<summary><strong>3. Agent 操控、交接、额度与多服务商</strong> — 跨 Agent Handoff、Fork、Worktree、Yolo 与 Dashboard</summary>
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| 快速 Fork（`⌘F`）+ Git Worktree | 从空闲且支持的对话保留上下文开启分支，并可在 Fork 菜单直接创建 Git Worktree 隔离代码改动。 |
-| 多 API Provider 与 Keychain 隔离 | 为 Codex、Claude Code、Traex 配置多套兼容 API 服务商，在新建或 Fork 时按需选择；凭据仅存本机 Keychain，进程级隔离不落盘。 |
-| 状态栏模型与推理强度快切 | 把常用模型与推理强度固定在状态栏，Agent 空闲时点一下即切换。 |
-| 官方账号切换与 CLI 维护 | 在 Mac 中检查、更新或修复 Codex / Claude Code CLI；支持登出共享的官方账号后回到终端手动重新登录。 |
-| Dashboard 资源与额度监控 | 在 Mac 与 iOS 一览 Host 资源占用、OTLP 采集的会话 Token/花费，以及 Codex / Claude Code 账号额度与重置倒计时（多机共用自动去重）。 |
+| 跨 Agent 上下文交接 | 在统一 Fork 面板中于 Codex、Claude Code、Antigravity 间 3×3 自由交接上下文：保留源会话，支持新标签/目录/Worktree，或切回交接链中的旧 Agent 会话仅补发增量（Delta）；按目标模型上下文窗口与剩余占用动态预算裁剪，支持预览置顶、多跳防嵌套、`ctrlx context read` 受权补读与待投递横幅重试。 |
+| 快速 Fork（`⌘F`）+ Git Worktree | 从空闲且支持的对话保留上下文开启原生分支，并可在 Fork 菜单直接创建 Git Worktree 隔离代码改动。 |
+| 多 API Provider、认证与 Keychain 隔离 | 为 Codex、Claude Code、Traex 配置多套兼容 API 服务商，为 Antigravity 选择原生配置、Gemini API Key 或 ADC 认证；密钥仅存本机 Keychain，进程级隔离不落盘。 |
+| 状态栏模型快切与默认 Yolo Mode | 把常用模型与推理强度固定在状态栏空闲时一键切换；可按 Agent 类型设置默认 Yolo Mode（默认关闭）并支持单标签独立开关。 |
+| 官方账号切换与 CLI / 插件维护 | 在 Mac 设置中检查、安装、更新或修复 Codex、Claude Code、Antigravity 的 CLI 与原生插件；支持登出共享官方账号后手动重登。 |
+| Dashboard 资源与额度监控 | 在 Mac 与 iOS 一览 Host 资源占用、OTLP 会话 Token/耗时，以及 Codex / Claude Code 账号额度（多机去重）与 Antigravity 订阅额度池。 |
 
 </details>
 
 <details>
-<summary><strong>4. 多 Agent 编排与长程任务</strong> — Orbie、Orbiter、Workflow 与精准推送</summary>
+<summary><strong>4. 多 Agent 编排与长程任务</strong> — Orbie、Orbiter、Workflow、自动重试与精准推送</summary>
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持发现本机 Agent、追踪委派、查回执历史、控 Workflow 及渲染交互式 HTML 结果。 |
+| 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持选用 Codex / Claude Code / Antigravity，发现本机 Agent、追踪委派、控 Workflow、渲染交互式 HTML 结果，并在认证失败时自动续接原对话一次。 |
 | 任务分身 Orbiter | 为独立调查或支线任务新建对话，或从空闲对话 Fork 上下文创建 Orbiter。 |
-| Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持分发、汇合、循环与无 Agent 内容节点；配置、运行与历史共用统一流程图。 |
-| 人工验收与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持随时插话、暂停、继续、查看最新输出，以及 Host 重启后断点续跑。 |
+| Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持分发、汇合、循环与无 Agent 内容节点；配置、运行与历史共用统一流程图，可从 Agent 列表与标签工具栏直接管理。 |
+| 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
 | 提问、审批与完成通知 | 仅在需要你决策或任务结束时推通知，点开 iPhone 锁屏通知直达对应 Agent 标签。 |
 
 </details>
@@ -347,12 +348,12 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| Files 文件浏览器与产物预览 | 跨端浏览、搜索、上传和下载 Host 文件；支持图片、PDF、Markdown（可点文内链接）、Mermaid 图与视频直接播放；终端中的文件路径点击即预览。 |
+| Files 文件浏览器与富 Markdown 预览 | 跨端浏览、搜索、上传和下载 Host 文件；支持图片、PDF、视频与富 Markdown 预览（含静态 HTML 表格、折叠区块、Mermaid 图与断线重连自动恢复图片）；终端文件路径点击即预览。 |
 | Git Diff 与 Worktree 进度 | 在 Mac 的 Git 标签直观审阅改动差异，在 Worktree 列表查看各分支尚未合入本地主分支的提交数。 |
-| Host Chromium 浏览器 | 跨端访问 Mac 上的 `localhost`、听网页音频、下载文件、管理书签与 DevTools；支持安装 Chrome Web Store / CRX / ZIP 扩展与原生 Chrome 窗口。 |
+| Host Chromium 浏览器 | 跨端访问 Mac 上的 `localhost`、听网页音频、下载文件、管理书签与 DevTools；支持 Chrome Web Store / CRX / ZIP 扩展与原生 Chrome 窗口，自动处理离开页面确认框不阻塞 Agent。 |
 | iOS 模拟器 & 控制权交接 | 跨端查看并操作 Mac 端私有模拟器，或让 Agent 录下复现步骤；人与 Agent 随时无缝交接控制权。 |
 | Mac 一键真机安装 IPA | 在 Mac 上选择已为设备签名的本地 `.ipa`，直接安装到 USB 连接的 iPhone。 |
-| 完整 `ctrlx` CLI & JSON-RPC | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket 控制 Room、输入、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes、Workflow、缓存与 Relay 测速。[CLI 参考](docs/ctrlx-cli-api.md) |
+| 完整 `ctrlx` CLI & JSON-RPC | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket 控制 Room、输入、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes、Workflow、跨 Agent 上下文补读（`ctrlx context read`）、缓存与 Relay 测速。[CLI 参考](docs/ctrlx-cli-api.md) |
 | Relay 连接测速与缓存管理 | 在设置中直接测试 Relay 的延迟、抖动与上下行带宽；查看并清理下载与网络缓存。 |
 
 </details>
