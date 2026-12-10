@@ -14,6 +14,93 @@ struct CodexContextExporterTests {
         try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url)
     }
 
+    @Test("Context occupancy uses the latest native sample and invalidates it on rollback")
+    func contextOccupancy() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("context-budget-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        var rows: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": id]],
+            ["type": "turn_context", "payload": ["model": "fixture-model", "turn_id": "turn1"]],
+            ["type": "event_msg", "payload": ["type": "token_count", "info": ["model_context_window": 32_000, "total_token_usage": ["total_tokens": 900_000], "last_token_usage": ["total_tokens": 7_000]]]],
+        ]
+        try writeJSONL(rows, to: file)
+        let usage = try #require(CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        #expect(usage.model == "fixture-model")
+        #expect(usage.windowTokens == 32_000)
+        #expect(usage.usedTokens == 7_000)
+        rows.append(["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "新任务"]]]])
+        try writeJSONL(rows, to: file)
+        let withTail = try #require(CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        #expect(try withTail.usedTokens == 7_000 + (JSONSerialization.data(withJSONObject: #require(rows.last), options: [.sortedKeys]).count))
+        #expect(withTail.usedTokensEstimated)
+        rows.append(["type": "event_msg", "payload": ["type": "thread_rolled_back", "num_turns": 1]])
+        try writeJSONL(rows, to: file)
+        #expect(try CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage == .init(model: "fixture-model", windowTokens: 32_000, usedTokens: 0, usedTokensEstimated: true))
+    }
+
+    @Test("Native tool results consume budget even when portable history filters them", arguments: ["function_call_output", "custom_tool_call_output"])
+    func nativeToolContext(outputType: String) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("native-tool-budget-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        var rows: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": id]],
+            ["type": "turn_context", "payload": ["model": "fixture-model"]],
+            ["type": "event_msg", "payload": ["type": "token_count", "info": ["model_context_window": 32_000, "last_token_usage": ["total_tokens": 12_000]]]],
+            ["type": "response_item", "payload": ["type": "function_call", "call_id": "mcp-1", "name": "mcp__docs__read", "arguments": "{}"]],
+            ["type": "response_item", "payload": ["type": outputType, "call_id": "mcp-1", "output": String(repeating: "x", count: 34_816)]],
+            ["type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Tool checked"]]]],
+        ]
+        try writeJSONL(rows, to: file)
+        let exported = try CodexContextExporter.export(sessionID: id, filePath: file.path)
+        #expect(exported.items.map(\.text) == ["Tool checked"])
+        let usage = try #require(exported.contextUsage)
+        #expect(usage.usedTokens ?? 0 >= 12_000 + 34_816)
+        #expect(usage.usedTokensEstimated)
+        #expect(AgentHandoffBudget(usage: usage, maximumInputBytes: 256_000).byteLimit == 0)
+
+        // A later native sample replaces the estimate, not adds to it.
+        rows.append(["type": "event_msg", "payload": ["type": "token_count", "info": ["model_context_window": 32_000, "last_token_usage": ["total_tokens": 8_000]]]])
+        try writeJSONL(rows, to: file)
+        #expect(try CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage == .init(model: "fixture-model", windowTokens: 32_000, usedTokens: 8_000))
+
+        // With no current usage sample, only active native context is estimated.
+        rows.append(["type": "compacted", "payload": ["message": "Compacted context"]])
+        try writeJSONL(rows, to: file)
+        let compacted = try #require(CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        #expect(compacted.usedTokensEstimated && (compacted.usedTokens ?? 0) < 34_816)
+        rows.append(["type": "response_item", "payload": ["type": outputType, "call_id": "mcp-2", "output": String(repeating: "x", count: 34_816)]])
+        try writeJSONL(rows, to: file)
+        let withTool = try #require(CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        #expect(withTool.usedTokens ?? 0 >= 34_816)
+        #expect(AgentHandoffBudget(usage: withTool, maximumInputBytes: 256_000).byteLimit == 0)
+    }
+
+    @Test("Rollback removes unsampled tool output from the estimate without restoring stale usage")
+    func nativeToolRollback() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("native-tool-rollback-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        let first: [String: Any] = ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Kept task"]]]]
+        try writeJSONL([
+            ["type": "session_meta", "payload": ["id": id]], first,
+            ["type": "event_msg", "payload": ["type": "token_count", "info": ["model_context_window": 32_000, "last_token_usage": ["total_tokens": 12_000]]]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Rewound task"]]]],
+            ["type": "response_item", "payload": ["type": "function_call_output", "call_id": "mcp-1", "output": String(repeating: "x", count: 34_816)]],
+            ["type": "event_msg", "payload": ["type": "thread_rolled_back", "num_turns": 1]],
+        ], to: file)
+        let usage = try #require(CodexContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        #expect(try usage.usedTokens == (JSONSerialization.data(withJSONObject: first, options: [.sortedKeys]).count))
+        #expect(usage.usedTokensEstimated && usage.windowTokens == 32_000)
+    }
+
+    @Test("Model catalogs preserve the effective native window instead of an expanded maximum")
+    func catalogContextWindow() throws {
+        let data = Data(#"{"models":[{"slug":"fixture","visibility":"list","supported_reasoning_levels":[],"context_window":100000,"max_context_window":1000000,"effective_context_window_percent":80}]}"#.utf8)
+        #expect(try CodexModelCatalog.parse(data).first?.contextWindowTokens == 80_000)
+    }
+
     @Test("Exports verified rollout, strips boilerplate and reasoning, pairs shell and apply_patch")
     func rolloutExportAndFiltering() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-export-\(UUID().uuidString)")

@@ -167,6 +167,8 @@ enum CodexModelCatalog {
             let visibility: String
             let default_reasoning_level: String?
             let supported_reasoning_levels: [Effort]
+            let context_window: Int?
+            let effective_context_window_percent: Int?
         }
 
         struct Effort: Decodable { let effort: String }
@@ -175,11 +177,18 @@ enum CodexModelCatalog {
     static func parse(_ data: Data) throws -> [AgentModelOption] {
         let catalog = try JSONDecoder().decode(Catalog.self, from: data)
         let models = catalog.models.filter { $0.visibility == "list" }.map {
-            AgentModelOption(id: $0.slug, name: $0.display_name ?? $0.slug, efforts: $0.supported_reasoning_levels.map(\.effort), defaultEffort: $0.default_reasoning_level)
+            AgentModelOption(id: $0.slug, name: $0.display_name ?? $0.slug, efforts: $0.supported_reasoning_levels.map(\.effort), defaultEffort: $0.default_reasoning_level, contextWindowTokens: effectiveWindow($0.context_window, percent: $0.effective_context_window_percent))
         }
         guard !models.isEmpty, models.count <= 100, Set(models.map(\.id)).count == models.count else {
             throw AgentModelError("Codex returned an empty or ambiguous model catalog.")
         }
         return models
+    }
+
+    private static func effectiveWindow(_ window: Int?, percent: Int?) -> Int? {
+        guard let window, window > 0 else { return nil }
+        let percent = percent ?? 100
+        guard (1...100).contains(percent) else { return nil }
+        return window / 100 * percent + window % 100 * percent / 100
     }
 }

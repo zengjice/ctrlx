@@ -1,3 +1,4 @@
+import ClaudeCodePluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -86,6 +87,7 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
     var items: [AgentHandoffItem]
     var preCompactionUserDigests: [AgentHandoffUserDigest] = []
     var exportError: (any Error)?
+    var contextUsage: AgentContextUsage?
 
     init(
         pluginID: String,
@@ -104,6 +106,10 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
         self.preCompactionUserDigests = preCompactionUserDigests
     }
 
+    func setContextUsage(_ usage: AgentContextUsage) {
+        contextUsage = usage
+    }
+
     func exportHandoffHistory(
         sessionID: String,
         projectPath _: String,
@@ -117,9 +123,10 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
             pluginID: pluginID,
             conversationID: sessionID,
             items: items,
-            evidence: AgentHandoffFileEvidence(path: "/tmp/\(sessionID).jsonl", byteCount: 256, modifiedAt: Date(), contentSHA256: "sha-\(sessionID)"),
+            evidence: AgentHandoffFileEvidence(path: "/tmp/\(sessionID).jsonl", byteCount: 256, modifiedAt: Date(), contentSHA256: AgentHandoffBuilder.sha256Hex(items.map { $0.deduplicationKey + $0.text }.joined(separator: "\n"))),
             omittedAtSource: 0,
-            preCompactionUserDigests: preCompactionUserDigests
+            preCompactionUserDigests: preCompactionUserDigests,
+            contextUsage: contextUsage
         )
     }
 
@@ -216,6 +223,265 @@ struct AgentHandoffServiceTests {
         )
     }
 
+    @Test("A Claude SessionStart without a transcript accepts its first handoff")
+    func firstClaudeHandoffWithoutHistory() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = try makeSource()
+        let target = try makeSource(paneID: "%2", pluginID: "claude-code")
+        let targetCore = ClaudeCodePluginCore()
+        let started = try await targetCore.handleIngress(.init(pluginID: "claude-code", context: ["TMUX_PANE": "%2"], payload: JSONSerialization.data(withJSONObject: ["hook_event_name": "SessionStart", "session_id": target.sessionID, "source": "startup"])))
+        #expect(started?.conversationStarted == true && started?.state == .idle)
+        let sourceCore = FakeHandoffCore(pluginID: "codex", items: [.init(id: "task", sequence: 1, kind: .userMessage, role: .user, text: "Continue this task")])
+        let box = TestMessageBox()
+        let store = AgentHandoffStore(directory: dir.appendingPathComponent("journal"))
+        let config = dir.appendingPathComponent("claude-config")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        let service = AgentHandoffService(store: store, inspectSource: { expected, _, _ in
+            .init(identity: .init(source: expected, processID: "1", runtimeID: "source"), exporter: sourceCore, invocation: nil, displayName: "Codex", unavailableReason: nil)
+        }, targetPlugins: {
+            [.init(pluginID: "claude-code", displayName: "Claude Code", core: targetCore, providers: [], defaultProviderID: nil)]
+        }, launchTarget: { _, _, _, _, _ in .init(paneID: target.paneID, workspacePane: target.workspaceIdentity) }, paneExists: { _, _ in true }, discoverTarget: { _, _, _ in
+            .init(instance: makeTargetInstance(pluginID: "claude-code", paneID: target.paneID, workspacePane: target.workspaceIdentity!, conversationID: target.sessionID), issue: nil)
+        }, sendMessage: { message, validate in
+            try await validate()
+            await box.recordSendAttempt()
+            var accepted = message
+            accepted.nativeEvent = .init(kind: .submitted, nativeTurnID: "first", transcriptPath: "/fixture", text: message.text)
+            accepted.status = .running
+            await box.store(accepted)
+            return accepted
+        }, lookupMessage: { await box.message($0) }, authorizeReader: { _, _ in true }, readContext: { instance, allowsUnrecorded in
+            #expect(allowsUnrecorded && !instance.conversationID.isEmpty)
+            let exported = try await AgentHandoffService.targetHistory(pluginID: instance.pluginID, allowsUnrecordedConversation: allowsUnrecorded) {
+                try await targetCore.exportHandoffHistory(sessionID: instance.conversationID, projectPath: instance.workingDirectory, invocation: .init(executable: "claude", arguments: [], configurationRoots: ["CLAUDE_CONFIG_DIR": config.path]))
+            }
+            #expect(exported == nil)
+            return .init(usedTokens: 0, usedTokensEstimated: true)
+        })
+        try await withDependencies { $0[AgentForkHistoryClient.self] = .liveValue
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+        } operation: {
+            _ = try await service.execute(.init(source: source, targetPluginID: "claude-code"))
+            let record = try #require(try await store.records().first)
+            await service.waitForDelivery(record.id)
+            #expect(try await store.record(id: record.id)?.stage == .accepted)
+        }
+        #expect(await box.sendAttempts == 1)
+        #expect(!FileManager.default.fileExists(atPath: config.appendingPathComponent("projects").path))
+        await service.shutdown()
+    }
+
+    @Test("Only missing new-Claude history can be empty; existing history stays readable and invalid history still fails", arguments: ["new", "old", "existing", "malformed", "ambiguous", "unreadable", "escaped"])
+    func missingTargetHistoryBoundary(mode: String) async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = UUID().uuidString.lowercased()
+        let core = ClaudeCodePluginCore()
+        let first = dir.appendingPathComponent("projects/repo/\(id).jsonl")
+        if mode == "escaped" {
+            try FileManager.default.createSymbolicLink(atPath: dir.appendingPathComponent("projects").path, withDestinationPath: FileManager.default.temporaryDirectory.path)
+        }
+        if mode == "malformed" || mode == "ambiguous" {
+            try FileManager.default.createDirectory(at: first.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}\n".utf8).write(to: first)
+        }
+        if mode == "existing" {
+            try FileManager.default.createDirectory(at: first.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var data = try JSONSerialization.data(withJSONObject: ["sessionId": id, "uuid": "u1", "type": "user", "message": ["content": "Existing task"]])
+            data.append(0x0A)
+            try data.write(to: first)
+        }
+        if mode == "ambiguous" {
+            let second = dir.appendingPathComponent("projects/other/\(id).jsonl")
+            try FileManager.default.createDirectory(at: second.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}\n".utf8).write(to: second)
+        }
+        try await withDependencies {
+            $0[AgentForkHistoryClient.self] = .liveValue
+            if mode == "unreadable" {
+                $0[AgentForkHistoryClient.self].locate = { _, _, _ in throw CocoaError(.fileReadNoPermission) }
+            }
+        } operation: {
+            let read = {
+                try await AgentHandoffService.targetHistory(pluginID: "claude-code", allowsUnrecordedConversation: mode != "old" && mode != "existing") {
+                    try await core.exportHandoffHistory(sessionID: id, projectPath: "/repo", invocation: .init(executable: "claude", arguments: [], configurationRoots: ["CLAUDE_CONFIG_DIR": dir.path]))
+                }
+            }
+            if mode == "new" {
+                let exported = try await read()
+                #expect(exported == nil)
+            } else if mode == "existing" {
+                let exported = try #require(try await read())
+                #expect(exported.items.map(\.text) == ["Existing task"])
+            } else {
+                await #expect(throws: AgentHandoffExportError.self) { try await read() }
+            }
+        }
+        await #expect(throws: AgentHandoffExportError.self) {
+            try await AgentHandoffService.targetHistory(pluginID: "codex", allowsUnrecordedConversation: true) { throw AgentHandoffExportError("Missing", reason: .historyMissing) }
+        }
+    }
+
+    @Test("A → B → A reuses the native conversation, sends a delta and remains idempotent")
+    func incrementalRoundTrip() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AgentHandoffStore(directory: dir)
+        let a = try makeSource(paneID: "%1", pluginID: "codex")
+        let b = try makeSource(paneID: "%2", pluginID: "antigravity")
+        let original = AgentHandoffItem(id: "item-1", sequence: 1, kind: .userMessage, role: .user, text: "Original task A", sourcePluginID: a.pluginID, sourceConversationID: a.sessionID)
+        let coreA = FakeHandoffCore(pluginID: a.pluginID, items: [original], maxInputBytes: 12_000)
+        let coreB = FakeHandoffCore(pluginID: b.pluginID)
+        await coreA.setContextUsage(.init(model: "model-a", windowTokens: 128_000, usedTokens: 10_000))
+        let box = TestMessageBox()
+        var launches = 0
+        var contextModes: [Bool] = []
+        var targetBusy = false
+        let service = AgentHandoffService(store: store, inspectSource: { expected, _, _ in
+            .init(
+                identity: .init(source: expected, processID: expected.paneID == a.paneID ? "1" : "2", runtimeID: expected.paneID == a.paneID ? "a" : "b"),
+                exporter: expected.paneID == a.paneID ? coreA : coreB,
+                invocation: nil,
+                displayName: expected.pluginID,
+                unavailableReason: expected.paneID == a.paneID && targetBusy ? "Target busy" : nil
+            )
+        }, targetPlugins: {
+            [
+                .init(pluginID: a.pluginID, displayName: "A", core: coreA, providers: [], defaultProviderID: nil),
+                .init(pluginID: b.pluginID, displayName: "B", core: coreB, providers: [], defaultProviderID: nil),
+            ]
+        }, launchTarget: { _, _, _, _, _ in
+            launches += 1
+            return .init(paneID: b.paneID, workspacePane: b.workspaceIdentity)
+        }, paneExists: { _, _ in true }, discoverTarget: { pane, _, _ in
+            let target = pane == a.paneID ? a : b
+            return .init(instance: makeTargetInstance(
+                pluginID: target.pluginID,
+                paneID: target.paneID,
+                workspacePane: target.workspaceIdentity!,
+                processID: target.paneID == a.paneID ? 1 : 2,
+                runtimeID: target.paneID == a.paneID ? "a" : "b",
+                conversationID: target.sessionID
+            ), issue: nil)
+        }, sendMessage: { message, validate in
+            try await validate()
+            await box.recordSendAttempt()
+            var accepted = message
+            accepted.nativeEvent = .init(kind: .submitted, nativeTurnID: "delivery", transcriptPath: "/fixture", text: message.text)
+            accepted.status = .running
+            await box.store(accepted)
+            return accepted
+        }, lookupMessage: { await box.message($0) }, authorizeReader: { _, _ in true }, readContext: { _, allowsUnrecorded in
+            contextModes.append(allowsUnrecorded)
+            return nil
+        })
+        let firstPane = try await withDependencies { $0[RoomDirectoryClient.self].resolve = { $0 } } operation: {
+            try await service.execute(.init(source: a, targetPluginID: b.pluginID, continuationPrompt: "Continue in B"))
+        }
+        #expect(firstPane == b.paneID)
+        let first = try #require(try await store.records().first)
+        await service.waitForDelivery(first.id)
+        let delivered = try #require(try await store.record(id: first.id))
+        #expect(delivered.stage == .accepted)
+        #expect(!contextModes.isEmpty && contextModes.allSatisfy { $0 })
+        contextModes.removeAll()
+        let imported = AgentHandoffItem(id: "import", sequence: 1, kind: .userMessage, role: .user, text: delivered.renderedPrompt, nativeTurnID: "delivery", sourcePluginID: b.pluginID, sourceConversationID: b.sessionID)
+        // Both native formats may reuse local item IDs. Their original source identity must survive merging.
+        let newWork = AgentHandoffItem(id: "item-1", sequence: 2, kind: .assistantMessage, role: .assistant, text: "New work from B", sourcePluginID: b.pluginID, sourceConversationID: b.sessionID)
+        await coreB.setItems([imported, newWork])
+        let preview = await service.prepare(b)
+        #expect(preview?.returnTargets.map(\.id) == [first.id])
+        let request = ForkAgentSession(source: b, targetPluginID: a.pluginID, continuationPrompt: "Continue in A", returnToHandoffID: first.id)
+        targetBusy = true
+        await #expect(throws: AgentForkError.self) { try await service.execute(request) }
+        targetBusy = false
+        let returnedPane = try await service.execute(request)
+        #expect(returnedPane == a.paneID)
+        let records = try await store.records()
+        let returning = try #require(records.first { $0.returnToHandoffID != nil })
+        await service.waitForDelivery(returning.id)
+        let accepted = try #require(try await store.record(id: returning.id))
+        #expect(accepted.stage == .accepted)
+        #expect(accepted.contextBudget?.byteLimit == 12_000)
+        #expect(!contextModes.isEmpty && contextModes.allSatisfy { !$0 })
+        #expect(!accepted.renderedPrompt.contains("Original task A"))
+        #expect(accepted.renderedPrompt.contains("New work from B"))
+        #expect(accepted.renderedPrompt.contains("Incremental continuation"))
+        #expect(launches == 1)
+        #expect(try await service.execute(request) == a.paneID)
+        #expect(await box.sendAttempts == 2)
+        let snapshot = try #require(try await store.snapshot(id: returning.snapshotID))
+        #expect(snapshot.items.contains { $0.text == "Original task A" })
+        #expect(snapshot.items.first { $0.text == "New work from B" }?.deduplicationKey == newWork.deduplicationKey)
+        // A stale or unrelated record cannot redirect a continuation into an arbitrary pane.
+        await #expect(throws: AgentForkError.self) {
+            try await service.execute(.init(source: b, targetPluginID: a.pluginID, returnToHandoffID: UUID()))
+        }
+        await coreA.setItems([])
+        await #expect(throws: AgentHandoffExportError.self) {
+            try await service.execute(.init(source: b, targetPluginID: a.pluginID, returnToHandoffID: first.id))
+        }
+        await coreA.setItems([
+            original,
+            .init(id: "return-import", sequence: 2, kind: .userMessage, role: .user, text: accepted.renderedPrompt, nativeTurnID: "delivery", sourcePluginID: a.pluginID, sourceConversationID: a.sessionID),
+            .init(id: "a-new", sequence: 3, kind: .assistantMessage, role: .assistant, text: "New work after returning to A", sourcePluginID: a.pluginID, sourceConversationID: a.sessionID),
+        ])
+        let nextPreview = await service.prepare(a)
+        #expect(nextPreview?.returnTargets.map(\.id) == [returning.id])
+        _ = try await service.execute(.init(source: a, targetPluginID: b.pluginID, continuationPrompt: "Continue in B again", returnToHandoffID: returning.id))
+        let third = try #require(try await store.records().first { $0.returnToHandoffID == returning.id })
+        await service.waitForDelivery(third.id)
+        let thirdAccepted = try #require(try await store.record(id: third.id))
+        #expect(thirdAccepted.stage == .accepted)
+        #expect(thirdAccepted.renderedPrompt.contains("New work after returning to A"))
+        #expect(!thirdAccepted.renderedPrompt.contains("New work from B"))
+        #expect(!thirdAccepted.renderedPrompt.contains("Original task A"))
+        #expect(await box.sendAttempts == 3)
+        #expect(launches == 1)
+    }
+
+    @Test("Live model-window changes at the queued write boundary prevent sending stale budgets")
+    func queuedBudgetRevalidation() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = try makeSource(pluginID: "claude-code")
+        let core = FakeHandoffCore(pluginID: source.pluginID, items: [.init(id: "u", sequence: 1, kind: .userMessage, role: .user, text: "Task")])
+        let target = try makeSource(paneID: "%2", pluginID: "codex")
+        let targetCore = FakeHandoffCore(pluginID: "codex")
+        let store = AgentHandoffStore(directory: dir)
+        let box = TestMessageBox()
+        var reads = 0
+        let service = AgentHandoffService(
+            store: store,
+            inspectSource: { expected, _, _ in
+                .init(identity: .init(source: expected, processID: "1", runtimeID: "a"), exporter: core, invocation: nil, displayName: "A", unavailableReason: nil)
+            },
+            targetPlugins: { [.init(pluginID: "codex", displayName: "Codex", core: targetCore, providers: [], defaultProviderID: nil)] },
+            launchTarget: { _, _, _, _, _ in .init(paneID: target.paneID, workspacePane: target.workspaceIdentity) },
+            paneExists: { _, _ in true },
+            discoverTarget: { _, _, _ in .init(instance: makeTargetInstance(pluginID: "codex", paneID: target.paneID, workspacePane: target.workspaceIdentity!), issue: nil) },
+            sendMessage: { message, validate in
+                try await validate()
+                await box.recordSendAttempt()
+                return message
+            },
+            lookupMessage: { await box.message($0) },
+            authorizeReader: { _, _ in true },
+            readContext: { _, _ in
+                reads += 1
+                return .init(model: reads == 1 ? "large" : "small", windowTokens: reads == 1 ? 128_000 : 4_096, usedTokens: 0)
+            }
+        )
+        _ = try await withDependencies { $0[RoomDirectoryClient.self].resolve = { $0 } } operation: {
+            try await service.execute(.init(source: source, targetPluginID: "codex"))
+        }
+        let record = try #require(try await store.records().first)
+        await service.waitForDelivery(record.id)
+        #expect(await box.sendAttempts == 0)
+        #expect(try await store.record(id: record.id)?.stage == .awaitingDelivery)
+    }
+
     @Test("Happy path persists snapshot before launch, binds target process, accepts receipt, and clears banner")
     func endToEndCrossAgentHandoffAndFirstSubmissionBinding() async throws {
         let dir = try makeTempDir()
@@ -272,7 +538,8 @@ struct AgentHandoffServiceTests {
                     issue: readiness == .ready ? nil : "Starting Codex..."
                 )
             },
-            sendMessage: { message in
+            sendMessage: { message, validate in
+                try await validate()
                 var stored = message
                 stored.status = .awaitingAcceptance
                 await box.store(stored)
@@ -375,7 +642,8 @@ struct AgentHandoffServiceTests {
                     issue: nil
                 )
             },
-            sendMessage: { message in
+            sendMessage: { message, validate in
+                try await validate()
                 await box.recordSendAttempt()
                 var stored = message
                 stored.status = .uncertain
@@ -448,7 +716,7 @@ struct AgentHandoffServiceTests {
             },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { _, _ in false }
         )
@@ -545,7 +813,7 @@ struct AgentHandoffServiceTests {
             launchTarget: { _, _, _, _, _ in throw AgentForkError("unused") },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { rec, peer in
                 guard let pid = rec.targetProcessID, let runtime = rec.targetProcessRuntimeID else { return false }
@@ -686,7 +954,7 @@ struct AgentHandoffServiceTests {
             },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { _, _ in true },
             readinessTimeout: .milliseconds(20),
@@ -796,7 +1064,8 @@ struct AgentHandoffServiceTests {
                     issue: nil
                 )
             },
-            sendMessage: { message in
+            sendMessage: { message, validate in
+                try await validate()
                 var accepted = message
                 accepted.status = .running
                 accepted.nativeEvent = .init(kind: .submitted, nativeTurnID: "turn-1", transcriptPath: "/tmp/t.jsonl", text: message.prompt)
@@ -909,7 +1178,7 @@ struct AgentHandoffServiceTests {
             launchTarget: { _, _, _, _, _ in throw AgentForkError("unused") },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { await box.message($0) },
             authorizeReader: { _, _ in false }
         )
@@ -979,6 +1248,17 @@ struct AgentHandoffServiceTests {
             createdAt: Date(),
             updatedAt: Date()
         )
+        try await store.saveSnapshot(.init(
+            id: record.snapshotID,
+            createdAt: Date(),
+            sourcePluginID: source.pluginID,
+            sourceConversationID: source.sessionID,
+            sourceWorkingDirectory: source.workingDirectory,
+            parentSnapshotID: nil,
+            evidence: .init(path: "/fixture", byteCount: 1, modifiedAt: nil, contentSHA256: "fixture"),
+            omittedAtSource: 0,
+            items: [.init(id: "u", sequence: 1, kind: .userMessage, role: .user, text: "Task")]
+        ))
         try await store.insertRecord(record)
 
         let barrier = AsyncBarrier()
@@ -995,7 +1275,8 @@ struct AgentHandoffServiceTests {
             discoverTarget: { paneID, _, pluginID in
                 .init(instance: makeTargetInstance(pluginID: pluginID, paneID: paneID, workspacePane: targetWorkspace, conversationID: UUID().uuidString, readiness: .ready), issue: nil)
             },
-            sendMessage: { message in
+            sendMessage: { message, validate in
+                try await validate()
                 await box.recordSendAttempt()
                 var done = message
                 done.status = .running
@@ -1063,7 +1344,8 @@ struct AgentHandoffServiceTests {
             discoverTarget: { paneID, _, pluginID in
                 .init(instance: makeTargetInstance(pluginID: pluginID, paneID: paneID, workspacePane: targetWorkspace, conversationID: UUID().uuidString, readiness: .ready), issue: nil)
             },
-            sendMessage: { message in
+            sendMessage: { message, validate in
+                try await validate()
                 switch await modeBox.mode {
                 case .preWriteNotWritten:
                     throw AgentWorkflowInputNotWritten(reason: "Pane left composer before paste.")
@@ -1127,7 +1409,7 @@ struct AgentHandoffServiceTests {
             },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { _, _ in false },
             readinessTimeout: .milliseconds(20),
@@ -1187,7 +1469,7 @@ struct AgentHandoffServiceTests {
             },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { _, _ in false }
         )
@@ -1262,7 +1544,8 @@ struct AgentHandoffServiceTests {
                     issue: nil
                 )
             },
-            sendMessage: { message in
+            sendMessage: { message, validate in
+                try await validate()
                 var accepted = message
                 accepted.status = .running
                 accepted.nativeEvent = .init(kind: .submitted, nativeTurnID: "turn-1", transcriptPath: "/tmp/t.jsonl", text: message.prompt)
@@ -1369,7 +1652,7 @@ struct AgentHandoffServiceTests {
             },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { _, _ in false }
         )
@@ -1424,7 +1707,7 @@ struct AgentHandoffServiceTests {
             launchTarget: { _, _, _, _, _ in .init(paneID: "%2", workspacePane: nil) },
             paneExists: { _, _ in true },
             discoverTarget: { _, _, _ in .init(instance: nil, issue: "Waiting") },
-            sendMessage: { _ in nil },
+            sendMessage: { _, _ in nil },
             lookupMessage: { _ in nil },
             authorizeReader: { _, _ in false },
             readinessTimeout: .milliseconds(10),

@@ -133,6 +133,7 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
     public let handoffTargets: [AgentHandoffTargetOption]?
     public let handoffPreview: AgentHandoffPreview?
     public let handoffUnavailableReason: String?
+    public let handoffReturnTargets: [AgentHandoffReturnTarget]?
 
     public init(
         source: AgentForkSource,
@@ -142,7 +143,8 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
         sourceSettings: SourceSettings? = nil,
         handoffTargets: [AgentHandoffTargetOption]? = nil,
         handoffPreview: AgentHandoffPreview? = nil,
-        handoffUnavailableReason: String? = nil
+        handoffUnavailableReason: String? = nil,
+        handoffReturnTargets: [AgentHandoffReturnTarget]? = nil
     ) {
         self.source = source
         self.worktree = worktree
@@ -152,6 +154,7 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
         self.handoffTargets = handoffTargets
         self.handoffPreview = handoffPreview
         self.handoffUnavailableReason = handoffUnavailableReason
+        self.handoffReturnTargets = handoffReturnTargets
     }
 }
 
@@ -200,10 +203,11 @@ public struct ForkAgentSession: CommandSpec, Equatable {
     public let continuationPrompt: String?
     /// Historical item IDs explicitly pinned by the user into the handoff budget.
     public let pinnedItemIDs: [String]?
+    public let returnToHandoffID: UUID?
 
     public var isCrossAgentHandoff: Bool {
         guard let targetPluginID else { return false }
-        return targetPluginID != source.pluginID || !source.supportsFork
+        return returnToHandoffID != nil || targetPluginID != source.pluginID || !source.supportsFork
     }
 
     public init(
@@ -216,7 +220,8 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         inheritsSourceConfiguration: Bool? = nil,
         targetPluginID: String? = nil,
         continuationPrompt: String? = nil,
-        pinnedItemIDs: [String]? = nil
+        pinnedItemIDs: [String]? = nil,
+        returnToHandoffID: UUID? = nil
     ) {
         self.requestID = requestID
         self.source = source
@@ -228,9 +233,17 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         self.targetPluginID = targetPluginID
         self.continuationPrompt = continuationPrompt
         self.pinnedItemIDs = pinnedItemIDs
+        self.returnToHandoffID = returnToHandoffID
     }
 
     public func validateName() throws {
+        if returnToHandoffID != nil {
+            guard
+                targetPluginID != nil, windowName == nil, worktree == nil, workingDirectory == nil,
+                targetProviderID == nil, inheritsSourceConfiguration != true else {
+                throw AgentForkError("Continuing a previous Agent keeps its tab, directory and configuration.")
+            }
+        }
         if isCrossAgentHandoff {
             if inheritsSourceConfiguration == true {
                 throw AgentForkError("Cross-Agent handoff cannot inherit the source Agent's runtime configuration.")
@@ -298,9 +311,12 @@ public struct ForkAgentSession: CommandSpec, Equatable {
 }
 
 public struct AgentForkError: Error, LocalizedError, Sendable {
+    public enum Reason: Equatable, Sendable { case historyMissing }
     public let message: String
-    public init(_ message: String) {
+    public let reason: Reason?
+    public init(_ message: String, reason: Reason? = nil) {
         self.message = message
+        self.reason = reason
     }
 
     public var errorDescription: String? {

@@ -39,6 +39,11 @@ public enum CodexContextExporter {
         let item: AgentHandoffItem
     }
 
+    private struct ContextRecord {
+        let lineNumber: Int
+        let bytes: Int
+    }
+
     private struct UserTurnRecord: Sendable {
         let lineNumber: Int
         let emittedOrder: Int?
@@ -85,6 +90,9 @@ public enum CodexContextExporter {
         var sawSessionMeta = false
         var malformedLines = 0
         var omittedPreCompaction = 0
+        var contextUsage: AgentContextUsage?
+        var contextSampleLine: Int?
+        var contextRecords: [ContextRecord] = []
 
         var currentTurnID: String?
         var emitted: [EmittedItem] = []
@@ -159,6 +167,7 @@ public enum CodexContextExporter {
                 pendingCalls.removeAll(keepingCapacity: true)
                 pendingPatches.removeAll(keepingCapacity: true)
                 emittedCallIDs.removeAll(keepingCapacity: true)
+                contextRecords.removeAll(keepingCapacity: true)
                 return
             }
 
@@ -191,6 +200,7 @@ public enum CodexContextExporter {
             activeOversizedLines.removeAll { $0 >= cutoffTurn.lineNumber }
             pendingCalls = pendingCalls.filter { $0.value.lineNumber < cutoffTurn.lineNumber }
             pendingPatches = pendingPatches.filter { $0.value.lineNumber < cutoffTurn.lineNumber }
+            contextRecords.removeAll { $0.lineNumber >= cutoffTurn.lineNumber }
         }
 
         let readResult = try AgentHandoffJSONLReader.read(
@@ -198,6 +208,9 @@ public enum CodexContextExporter {
             onOversizedLine: { lineNumber, fields in
                 guard sessionMatches else { return }
                 activeOversizedLines.append(lineNumber)
+                // An omitted native row cannot be measured safely. A later
+                // usage sample or verified compaction may supersede it.
+                contextRecords.append(.init(lineNumber: lineNumber, bytes: Int.max))
                 guard let fields else { return }
                 let type = fields["type"]
                 if type == "compacted" {
@@ -228,6 +241,9 @@ public enum CodexContextExporter {
         ) { lineNumber, lineData in
             guard let record = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                 malformedLines += 1
+                if sessionMatches {
+                    contextRecords.append(.init(lineNumber: lineNumber, bytes: Int.max))
+                }
                 return
             }
             guard let type = record["type"] as? String else { return }
@@ -241,13 +257,27 @@ public enum CodexContextExporter {
             }
             guard sessionMatches else { return }
 
+            if type == "response_item" {
+                // Budget native context independently of portable-history filters:
+                // MCP/custom tool arguments, results and other native content all
+                // occupy the target window even when they are not exported.
+                contextRecords.append(.init(lineNumber: lineNumber, bytes: lineData.count))
+            }
+
             switch type {
             case "turn_context":
+                let model = payload["model"] as? String
+                if model != contextUsage?.model {
+                    contextUsage = AgentContextUsage(model: model)
+                    contextSampleLine = nil
+                }
                 if let turnID = payload["turn_id"] as? String, !turnID.isEmpty {
                     currentTurnID = turnID
                 }
 
             case "compacted":
+                contextUsage = AgentContextUsage(model: contextUsage?.model, windowTokens: contextUsage?.windowTokens)
+                contextSampleLine = nil
                 let summary = (payload["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let replacement = payload["replacement_history"] as? [[String: Any]] ?? []
                 let extractedReplacements = replacement.enumerated().compactMap { index, item -> (index: Int, nativeID: String?, role: AgentHandoffItem.Role, text: String)? in
@@ -258,6 +288,7 @@ public enum CodexContextExporter {
                 // Only discard prior items when compaction yields a non-empty summary
                 // or at least one user/assistant replacement message.
                 if (summary?.isEmpty == false) || !extractedReplacements.isEmpty {
+                    contextRecords = [.init(lineNumber: lineNumber, bytes: lineData.count)]
                     // Match retained replacement user messages back to their original
                     // pre-compaction turns so message identity (`itemID`), original
                     // `nativeTurnID`, and original pre-truncation prompt digest stay
@@ -525,7 +556,20 @@ public enum CodexContextExporter {
                     currentTurnID = turnID
                 }
                 switch payload["type"] as? String {
+                case "token_count":
+                    if let info = payload["info"] as? [String: Any] {
+                        let usage = info["last_token_usage"] as? [String: Any]
+                        contextUsage = AgentContextUsage(
+                            model: contextUsage?.model,
+                            windowTokens: info["model_context_window"] as? Int,
+                            usedTokens: usage?["total_tokens"] as? Int
+                        )
+                        contextSampleLine = contextUsage?.usedTokens == nil ? nil : lineNumber
+                    }
+
                 case "thread_rolled_back":
+                    contextUsage = AgentContextUsage(model: contextUsage?.model, windowTokens: contextUsage?.windowTokens)
+                    contextSampleLine = nil
                     guard let numTurns = parseRollbackTurnCount(payload["num_turns"]) else {
                         throw AgentHandoffExportError("The Codex rollout contains an invalid thread_rolled_back event and cannot be safely handed off.")
                     }
@@ -659,6 +703,13 @@ public enum CodexContextExporter {
             .enumerated()
             .map { $1.item.withSequence($0 + 1) }
 
+        let unsampled = contextRecords.filter { $0.lineNumber > (contextSampleLine ?? 0) }
+        var used = contextSampleLine == nil ? 0 : (contextUsage?.usedTokens ?? 0)
+        for record in unsampled {
+            used = used > Int.max - record.bytes ? Int.max : used + record.bytes
+        }
+        contextUsage = AgentContextUsage(model: contextUsage?.model, windowTokens: contextUsage?.windowTokens, usedTokens: used, usedTokensEstimated: contextSampleLine == nil || !unsampled.isEmpty)
+
         let filteredItemIDs = Set(filteredItems.map(\.id))
         var exportedDigests = preCompactionUserTurns.compactMap(\.digest)
         // For surviving active turns whose body was truncated during compaction
@@ -687,7 +738,8 @@ public enum CodexContextExporter {
             items: filteredItems,
             evidence: readResult.evidence,
             omittedAtSource: activeOversizedLines.count + malformedLines + omittedPreCompaction,
-            preCompactionUserDigests: exportedDigests
+            preCompactionUserDigests: exportedDigests,
+            contextUsage: contextUsage
         )
     }
 

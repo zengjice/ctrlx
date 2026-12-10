@@ -1,5 +1,18 @@
 import Foundation
 
+/// A previous conversation in this verified handoff chain, not an arbitrary pane.
+public struct AgentHandoffReturnTarget: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let source: AgentForkSource
+    public let unavailableReason: String?
+
+    public init(id: UUID, source: AgentForkSource, unavailableReason: String? = nil) {
+        self.id = id
+        self.source = source
+        self.unavailableReason = unavailableReason
+    }
+}
+
 /// Selectable target Agent engine presented inside the unified Fork / Hand Off panel.
 public struct AgentHandoffTargetOption: Codable, Sendable, Equatable, Identifiable {
     public let pluginID: String

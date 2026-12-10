@@ -62,8 +62,13 @@ struct AgentHandoffRecord: Codable, Equatable, Sendable, Identifiable {
     let windowName: String
     let continuationPrompt: String
     let pinnedItemIDs: [String]
-    let renderedPrompt: String
-    let renderedSHA256: String
+    var renderedPrompt: String
+    var renderedSHA256: String
+    var returnToHandoffID: UUID? = nil
+    var returningTo: AgentForkSource? = nil
+    var knownItemKeys: [String]? = nil
+    var targetMaximumInputBytes: Int? = nil
+    var contextBudget: AgentHandoffBudget? = nil
     var targetPaneID: String?
     var targetWorkspacePane: WorkspacePaneIdentity?
     var targetAgentID: AgentID?
@@ -159,6 +164,7 @@ struct AgentHandoffRecord: Codable, Equatable, Sendable, Identifiable {
             && worktree == request.worktree
             && continuationPrompt == normalizedContinuation
             && pinnedItemIDs == normalizedPinnedIDs
+            && returnToHandoffID == request.returnToHandoffID
     }
 }
 
@@ -390,6 +396,26 @@ actor AgentHandoffStore {
             priorContinuationPrompt: record.continuationPrompt
         )
         return (record.id, snap.id, verified)
+    }
+
+    func ancestors(pluginID: String, conversationID: String) throws -> [AgentHandoffRecord] {
+        guard let parent = try verifiedParent(forPluginID: pluginID, conversationID: conversationID) else { return [] }
+        var next: UUID? = parent.parentHandoffID
+        var visited: Set<UUID> = []
+        var conversations: Set<String> = []
+        var result: [AgentHandoffRecord] = []
+        while
+            let id = next, visited.insert(id).inserted, result.count < 16,
+            let record = recordsByID[id], record.stage == .accepted {
+            let key = record.source.pluginID + ":" + record.source.sessionID
+            if
+                conversations.insert(key).inserted,
+                record.source.pluginID != pluginID || record.source.sessionID != conversationID {
+                result.append(record)
+            }
+            next = record.parentHandoffID
+        }
+        return result
     }
 
     func panePresentations() throws -> [WorkspacePaneIdentity: AgentHandoffPaneStatus] {

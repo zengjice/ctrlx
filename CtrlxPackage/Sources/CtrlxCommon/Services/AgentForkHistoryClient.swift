@@ -50,14 +50,32 @@ private actor AgentForkHistoryResolver {
         var matchedRoots: Set<String> = []
         var matchedFiles: [String: String] = [:]
         var seenRoots: Set<String> = []
+        var canConfirmMissingHistory = true
         for root in roots {
             let trimmedRoot = root.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedRoot.isEmpty, trimmedRoot.hasPrefix("/") else { continue }
             let rootURL = URL(fileURLWithPath: trimmedRoot).resolvingSymlinksInPath()
             guard seenRoots.insert(rootURL.path).inserted else { continue }
             let storage = rootURL.appendingPathComponent(layout.directory).resolvingSymlinksInPath()
-            guard storage.path.hasPrefix(rootURL.path + "/") else { continue }
-            guard let entries = files.enumerator(at: storage, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { continue }
+            guard storage.path.hasPrefix(rootURL.path + "/") else {
+                canConfirmMissingHistory = false
+                continue
+            }
+            do { _ = try files.attributesOfItem(atPath: storage.path) }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { continue }
+            catch { throw AgentForkError("The Agent history directory cannot be inspected: \(error.localizedDescription)") }
+            var scanError: (any Error)?
+            guard
+                let entries = files.enumerator(at: storage, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles], errorHandler: { _, error in
+                    let error = error as NSError
+                    if error.domain == NSCocoaErrorDomain, error.code == NSFileReadNoSuchFileError {
+                        return true
+                    }
+                    scanError = error
+                    return false
+                }) else {
+                throw AgentForkError("The Agent history directory cannot be inspected.")
+            }
             for case let url as URL in entries {
                 try Task.checkCancellation()
                 let name = url.lastPathComponent.lowercased()
@@ -66,18 +84,27 @@ private actor AgentForkHistoryResolver {
                 let resolved = url.resolvingSymlinksInPath()
                 guard
                     resolved.path.hasPrefix(storage.path + "/"),
-                    (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                    (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                    canConfirmMissingHistory = false
+                    continue
+                }
                 matchedRoots.insert(rootURL.path)
                 if let existing = matchedFiles[resolved.path], existing != rootURL.path {
                     throw AgentForkError("The conversation exists in multiple Agent config directories. Resolve the ambiguity before forking.")
                 }
                 matchedFiles[resolved.path] = rootURL.path
             }
+            if let scanError {
+                throw AgentForkError("The Agent history directory cannot be inspected: \(scanError.localizedDescription)")
+            }
         }
         guard matchedRoots.count == 1, matchedFiles.count == 1, let match = matchedFiles.first else {
-            throw AgentForkError(matchedFiles.isEmpty
-                ? "The source conversation history is unavailable. Check this Agent's config directory in Host Settings."
-                : "The conversation exists in multiple Agent config files or directories. Resolve the ambiguity before continuing.")
+            throw AgentForkError(
+                matchedFiles.isEmpty
+                    ? "The source conversation history is unavailable. Check this Agent's config directory in Host Settings."
+                    : "The conversation exists in multiple Agent config files or directories. Resolve the ambiguity before continuing.",
+                reason: matchedFiles.isEmpty && canConfirmMissingHistory ? .historyMissing : nil
+            )
         }
         return AgentForkHistoryLocation(root: match.value, filePath: match.key)
     }

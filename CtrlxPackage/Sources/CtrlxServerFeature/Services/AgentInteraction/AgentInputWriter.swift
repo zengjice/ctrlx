@@ -31,6 +31,7 @@ final class AgentInputWriter {
         images: [URL],
         claim: AgentWorkflowInputGate.Claim,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
+        validate: (@Sendable () async throws -> Void)? = nil,
         configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)? = nil,
         imagesReady: @escaping @MainActor @Sendable ([Int]) async throws -> Void = { _ in }
     ) async throws {
@@ -42,6 +43,13 @@ final class AgentInputWriter {
                     throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
                 }
                 let authorization = try await authorize()
+                if let validate {
+                    try await validate()
+                    let current = try await self.inspect(instance)
+                    guard current.matchesBinding(instance), current.capabilityIssue == nil, current.readiness == .ready else {
+                        throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
+                    }
+                }
                 if let configure {
                     try authorization.beginConfiguration()
                     do {

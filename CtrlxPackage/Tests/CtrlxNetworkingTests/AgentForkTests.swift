@@ -3,6 +3,19 @@ import Testing
 @testable import CtrlxNetworking
 
 struct AgentForkTests {
+    @Test("Incremental continuation round-trips and cannot change the previous tab's configuration")
+    func continuationWire() throws {
+        let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString)))
+        let request = ForkAgentSession(source: source, targetPluginID: "codex", continuationPrompt: "Continue", returnToHandoffID: UUID())
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(request)) == request)
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(ForkAgentSession(source: source))).returnToHandoffID == nil)
+        try request.validateName()
+        #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, windowName: "replacement", targetPluginID: "codex", returnToHandoffID: UUID()).validateName() }
+        #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, workingDirectory: "/other", targetPluginID: "codex", returnToHandoffID: UUID()).validateName() }
+        let preparation = AgentForkPreparation(source: source, worktree: nil)
+        #expect(try JSONDecoder().decode(AgentForkPreparation.self, from: JSONEncoder().encode(preparation)).handoffReturnTargets == nil)
+    }
+
     @Test("Inherited Fork can change destination while retaining the source Provider")
     func inheritedConfiguration() throws {
         let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/source", agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString)))

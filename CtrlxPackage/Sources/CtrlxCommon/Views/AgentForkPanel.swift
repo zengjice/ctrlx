@@ -83,9 +83,35 @@ public struct AgentForkConfiguration: Identifiable {
         targetProviderID: String?,
         targetPluginID: String? = nil,
         continuationPrompt: String? = nil,
-        pinnedItemIDs: [String] = []
+        pinnedItemIDs: [String] = [],
+        returnToHandoffID: UUID? = nil
     ) throws -> ForkAgentSession {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let returnToHandoffID {
+            guard
+                hostSupportsHandoff, sources.contains(source), preparation?.source == source,
+                let target = preparation?.handoffReturnTargets?.first(where: { $0.id == returnToHandoffID }),
+                target.source.pluginID == targetPluginID else {
+                throw AgentForkError("Choose a previous conversation offered by this Host.")
+            }
+            if let issue = target.unavailableReason {
+                throw AgentForkError(issue)
+            }
+            if let issue = preparation?.handoffUnavailableReason {
+                throw AgentForkError(issue)
+            }
+            let instruction = continuationPrompt?.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let request = ForkAgentSession(
+                source: source,
+                targetPluginID: target.source.pluginID,
+                continuationPrompt: instruction?.isEmpty == false ? instruction : nil,
+                pinnedItemIDs: pinnedItemIDs.isEmpty ? nil : pinnedItemIDs,
+                returnToHandoffID: returnToHandoffID
+            )
+            try request.validateName()
+            return request
+        }
+
         let worktree = try worktreeRequest(
             source: source, preparation: preparation, destination: destination, name: name, allowUncommittedChanges: allowUncommittedChanges
         )
@@ -208,6 +234,7 @@ public struct AgentForkPanel: View {
     @State private var sourceID: String
     @State private var preparation: AgentForkPreparation?
     @State private var targetPluginID: String
+    @State private var returnToHandoffID: UUID?
     @State private var forkName = ""
     @State private var destination = AgentForkDestination.currentDirectory
     @State private var draftDirectory = ""
@@ -245,7 +272,7 @@ public struct AgentForkPanel: View {
 
     private var isCrossAgentHandoff: Bool {
         guard let source, configuration.hostSupportsHandoff else { return false }
-        return targetPluginID != source.pluginID || !source.supportsFork
+        return returnToHandoffID != nil || targetPluginID != source.pluginID || !source.supportsFork
     }
 
     private var isPortableSameAgentFork: Bool {
@@ -258,6 +285,9 @@ public struct AgentForkPanel: View {
     }
 
     private var title: String {
+        if returnToHandoffID != nil {
+            return "Continue with \(targetDisplayName)"
+        }
         if isPortableSameAgentFork {
             switch destination {
             case .currentDirectory: return "Context Fork in Current Directory"
@@ -285,6 +315,9 @@ public struct AgentForkPanel: View {
     private var submitTitle: String {
         if request != nil {
             return "Retry Same Request"
+        }
+        if returnToHandoffID != nil {
+            return "Continue"
         }
         if isPortableSameAgentFork {
             return "Context Fork"
@@ -331,6 +364,7 @@ public struct AgentForkPanel: View {
             showsDirectoryBrowser = false
             isCreatingDirectory = false
             targetProviderID = nil
+            returnToHandoffID = nil
             continuationPrompt = ""
             pinnedItemIDs = []
             showsContextPreview = false
@@ -360,6 +394,7 @@ public struct AgentForkPanel: View {
         }
         .onChange(of: targetPluginID) { _, next in
             request = nil
+            returnToHandoffID = nil
             // Only clear errors and reapply provider defaults after preparation for the
             // active source has loaded, so programmatic resets during `sourceID` switches
             // never wipe an immediate preparation error.
@@ -382,6 +417,11 @@ public struct AgentForkPanel: View {
         .onChange(of: targetProviderID) { request = nil }
         .onChange(of: continuationPrompt) { request = nil }
         .onChange(of: pinnedItemIDs) { request = nil }
+        .onChange(of: returnToHandoffID) {
+            request = nil
+            errorMessage = nil
+            destination = .currentDirectory
+        }
     }
 
     private func applyDefaultProvider(for pluginID: String, source: AgentForkSource, preparation: AgentForkPreparation) {
@@ -407,30 +447,35 @@ public struct AgentForkPanel: View {
                 .accessibilityIdentifier("agentFork.source")
             }
             targetAgentFields
+            returnConversationFields
             if let source {
-                destinationFields(source)
+                if returnToHandoffID == nil {
+                    destinationFields(source)
+                }
                 modeDescription
             }
             if isCrossAgentHandoff {
                 handoffFields
             }
-            providerFields
-            VStack(alignment: .leading, spacing: 8) {
-                #if os(iOS)
-                    Text(destination == .worktree ? "Window / Worktree Name" : "Window Name")
-                        .font(.subheadline.weight(.semibold))
-                #endif
-                TextField("Name", text: $forkName, prompt: destination == .worktree ? Text("Branch name (required)") : Text("Window name (required)"))
-                    .disabled(isLaunching)
-                    .autocorrectionDisabled()
-                #if os(iOS)
-                    .textFieldStyle(.roundedBorder)
-                    .textInputAutocapitalization(.never)
-                #endif
-                    .accessibilityLabel("Fork Name")
-                    .accessibilityIdentifier("agentFork.name")
-                Text(destination == .worktree ? "Used for the window, branch and worktree directory." : "Used for the new window.")
-                    .font(.caption).foregroundStyle(.secondary)
+            if returnToHandoffID == nil {
+                providerFields
+                VStack(alignment: .leading, spacing: 8) {
+                    #if os(iOS)
+                        Text(destination == .worktree ? "Window / Worktree Name" : "Window Name")
+                            .font(.subheadline.weight(.semibold))
+                    #endif
+                    TextField("Name", text: $forkName, prompt: destination == .worktree ? Text("Branch name (required)") : Text("Window name (required)"))
+                        .disabled(isLaunching)
+                        .autocorrectionDisabled()
+                    #if os(iOS)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                    #endif
+                        .accessibilityLabel("Fork Name")
+                        .accessibilityIdentifier("agentFork.name")
+                    Text(destination == .worktree ? "Used for the window, branch and worktree directory." : "Used for the new window.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             if destination == .worktree {
                 worktreeFields
@@ -466,6 +511,26 @@ public struct AgentForkPanel: View {
         }
     }
 
+    @ViewBuilder
+    private var returnConversationFields: some View {
+        let targets = preparation?.handoffReturnTargets?.filter { $0.source.pluginID == targetPluginID } ?? []
+        if !targets.isEmpty {
+            Picker("Conversation", selection: $returnToHandoffID) {
+                Text("New conversation").tag(UUID?.none)
+                ForEach(targets) { target in
+                    Text("Previous conversation · pane \(target.source.paneID)" + (target.unavailableReason == nil ? "" : " (Unavailable)"))
+                        .tag(Optional(target.id))
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(isLaunching)
+            .accessibilityIdentifier("agentFork.returnConversation")
+            if let target = targets.first(where: { $0.id == returnToHandoffID }), let issue = target.unavailableReason {
+                Text(issue).font(.caption).foregroundStyle(.orange)
+            }
+        }
+    }
+
     private func targetOptionLabel(_ option: AgentHandoffTargetOption, source: AgentForkSource) -> String {
         if option.unavailableReason != nil {
             return "\(option.displayName) (Unavailable)"
@@ -481,7 +546,10 @@ public struct AgentForkPanel: View {
 
     @ViewBuilder
     private var modeDescription: some View {
-        if isPortableSameAgentFork {
+        if returnToHandoffID != nil {
+            Text("Continues the previous Agent in its existing tab. Only new history is sent; pinned items are included explicitly. Its directory, model and Provider stay in place.")
+                .font(.callout)
+        } else if isPortableSameAgentFork {
             Label(
                 "Portable context handoff (not native /fork). Exports verified context into a fresh \(targetDisplayName) conversation and delivers it automatically while the original keeps running.",
                 symbol: .infoCircle
@@ -517,7 +585,7 @@ public struct AgentForkPanel: View {
                     HStack(spacing: 6) {
                         Symbols.infoCircle.image
                             .foregroundStyle(.secondary)
-                        Text(handoffSummaryText(preview))
+                        Text(returnToHandoffID == nil ? handoffSummaryText(preview) : "Source history: \(preview.totalItemCount) items. The Host checks the previous conversation and its available context before sending the delta.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -773,7 +841,8 @@ public struct AgentForkPanel: View {
             targetProviderID: targetProviderID,
             targetPluginID: isCrossAgentHandoff ? targetPluginID : nil,
             continuationPrompt: isCrossAgentHandoff ? continuationPrompt : nil,
-            pinnedItemIDs: isCrossAgentHandoff ? orderedPinned : []
+            pinnedItemIDs: isCrossAgentHandoff ? orderedPinned : [],
+            returnToHandoffID: returnToHandoffID
         )
     }
 

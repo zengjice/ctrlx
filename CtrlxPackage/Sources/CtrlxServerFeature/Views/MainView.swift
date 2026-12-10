@@ -7956,7 +7956,7 @@ public struct MainView: View {
                     let window = coordinator.remoteRoomStore?.windows(for: hostID).first(where: {
                         $0.sessionName == request.source.sessionName && $0.panes.contains(where: { $0.paneId == paneID })
                     }) {
-                    presentAgentFork(windowID: window.stableId, source: request.source, hostID: hostID, besideSource: besideSource)
+                    presentAgentFork(windowID: window.stableId, source: request.source, hostID: hostID, besideSource: besideSource, existingPaneID: request.returnToHandoffID == nil ? nil : paneID)
                     return
                 }
                 try await Task.sleep(for: PaneSurfaceRetry.delay)
@@ -7969,14 +7969,22 @@ public struct MainView: View {
                     window.panes.contains(where: { $0.workspaceIdentity?.isSameSession(as: identity) == true }) else {
                     throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
                 }
-                presentAgentFork(windowID: window.stableId, source: request.source, hostID: nil, besideSource: besideSource)
+                presentAgentFork(windowID: window.stableId, source: request.source, hostID: nil, besideSource: besideSource, existingPaneID: request.returnToHandoffID == nil ? nil : paneID)
                 return
             }
         }
         attachError = "Fork created but not visible yet. Select its tab when it appears; do not create another Fork."
     }
 
-    private func presentAgentFork(windowID: String, source: AgentForkSource, hostID: String?, besideSource: Bool) {
+    private func presentAgentFork(windowID: String, source: AgentForkSource, hostID: String?, besideSource: Bool, existingPaneID: String? = nil) {
+        if let existingPaneID {
+            let pane = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: existingPaneID, hostId: $0) }
+                ?? (hostID == nil ? windowManager.paneStates[existingPaneID] : nil)
+            if let pane {
+                showSourcePane(pane, hostID: hostID)
+            }
+            return
+        }
         // A whole-window selection callback would replace the split's left source.
         adoptCreatedWindow(hostID: hostID, windowID: windowID, select: !besideSource)
         guard

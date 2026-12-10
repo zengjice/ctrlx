@@ -6,12 +6,25 @@
 
 ---
 
+## 当前增补（2026-12-10）
+
+- [x] 按目标原生模型窗口和最新上下文占用动态核算预算；未知数据明确采用保守估算。
+- [x] 统一 Fork 面板增加交接链中的旧会话选择，保留原标签和配置，只投递增量。
+- [x] 写入队列内再次校验历史／预算，并重新检查原生输入就绪状态；不确定写入不自动重发。
+- [x] 146 项定向回归通过；Mac 原生面板的旧版本／旧会话入口辅助功能检查通过，Mac 与 iOS 设备目标编译通过。
+- [ ] 系统下拉菜单完整点击链、真实 Agent 交接及 iOS 真机跨端验收仍待补齐；单元夹具未能可靠驱动系统菜单，未将其计为通过。
+- [x] P1-13：仅允许新建 Claude 首次交接缺少历史文件；旧会话和不可验证历史继续拒绝。
+- [x] P2-14：Codex 原生上下文计量独立于便携历史过滤，包含 MCP／自定义工具结果；回退和压缩重建估算。
+- [x] 本轮 Repair：104 项定向回归与补充历史边界用例通过，Mac／iOS 设备编译及格式、边界检查通过；未做真实 Agent／真机完整端到端验收。
+- 范围：复用仍保留且身份可核验的旧标签；关闭旧标签后自动重建／恢复原生进程、同 pane 替换不在本次实现内。旧会话历史回退或压缩导致边界不可证明时，明确阻止增量续接。
+- 当前实现契约见 `docs/services-reference.md` 的 Cross-Agent context handoff and incremental continuation。
+
 ## 1. 核心决策与范围
 
 ### 1.1 Phase 1 范围（本次交付）
 
 - **UI 入口合并进现有 Fork 面板**（[AgentForkPanel.swift](../../../CtrlxPackage/Sources/CtrlxCommon/Views/AgentForkPanel.swift)）：不新增顶层独立菜单项。面板增加 `Target Agent` 选择器，Mac Host、Mac Viewer 与 iOS 共用同一交互与协议。
-- **承载方式仅做新开目标（不关闭源 Agent）**：支持当前目录、其他目录与新建 Git Worktree，复用 [AgentForkService.swift](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/AgentForkService.swift) 的校验与 Worktree 安全确认。**原地替换当前标签页（含同 `AgentID` 切回旧会话 + Delta 增量）留到 Phase 2**。
+- **承载方式仅做新开目标（不关闭源 Agent）**：支持当前目录、其他目录与新建 Git Worktree，复用 [AgentForkService.swift](../../../CtrlxPackage/Sources/CtrlxServerFeature/Services/AgentForkService.swift) 的校验与 Worktree 安全确认。**原地替换当前标签页留到 Phase 2**；2026-12-10 增补支持切回仍保留的旧标签／会话并仅补 Delta。
 - **Phase 1 覆盖三方 3×3 互通**：`codex`、`claude-code`、`antigravity`（`agy 1.5.x`）。
   - `codex → codex`、`claude-code → claude-code`：保持现有原生 CLI Fork（`codex fork` / `claude --resume --fork-session`），不自动发 prompt。
   - 任意异构方向（如 `codex ↔ claude-code`、`codex ↔ antigravity`、`claude-code ↔ antigravity`）：走便携式上下文交接（Portable Context Handoff）。
@@ -28,7 +41,7 @@
 | 注入方式 | Codex 走 App Server `thread/inject_items`；其余内联前置 | 统一复用 `workflowComposer` 就绪检测 + `AgentInputWriter` + `AgentMessageService`（首轮可靠投递 + 原生回执），启动弹窗超时时降级为“待发送 Banner”；预留原生注入协议位 |
 | 被省略历史补读 | per-thread MCP `t3_thread_read` | 新增 `ctrlx context read --handoff <id>`，走 `$CTRLX_SOCKET` Local API + `PluginIngressPeer` 内核进程树鉴权 |
 | 多跳去重 | `alreadyDeliveredItemIds` | 仅当某条用户输入同时匹配已保存交接正文 SHA-256 与原生接收回执时，替换为父快照条目并按稳定来源键去重，避免文本套娃 |
-| 切回旧 Agent | 恢复原 `ProviderThread` + `delta_since_target_last_seen` | Phase 2 原地交接时结合 `AgentID` + `AgentSessionResuming` 落地 |
+| 切回旧 Agent | 恢复原 `ProviderThread` + `delta_since_target_last_seen` | 已支持仍保留的旧标签 + Delta；关闭后的进程恢复留待后续 |
 
 ---
 
@@ -65,4 +78,4 @@
 - **Stage 1（本阶段）**：[STAGE1_TODO.md](STAGE1_TODO.md) — `CtrlxPluginProtocol` 交接契约、安全流式 JSONL 读取器、`AgentHandoffBuilder` 确定性裁剪与防套娃引擎，以及 Codex / Claude Code / Antigravity 三端原生导出器与全面单元测试。
 - **Stage 2**：[STAGE2_TODO.md](STAGE2_TODO.md) — `CtrlxNetworking` 扩展、Host `AgentHandoffStore` & `AgentHandoffService`（新 Tab / Worktree 跨 Agent 启动、就绪投递与弹窗降级状态机）、`ctrlx context read` CLI / Local API 及鉴权单测。
 - **Stage 3**：[STAGE3_TODO.md](STAGE3_TODO.md) — Mac Host / Mac Viewer / iOS 统一 `AgentForkPanel` 升级、待投递 Banner、版本兼容测试及隔离签名环境端到端验收。
-- **Phase 2（后续版本）**：原地替换同 Pane 交接、同 `AgentID` 交接链（`AgentHandoffChain`）、切回旧 Agent 时通过 `AgentSessionResuming` 恢复原会话并仅补增量 Delta、扩展 Pi / OpenCode / Sidecar 导出能力。
+- **Phase 2（后续版本）**：原地替换同 Pane 交接、同 `AgentID` 交接链（`AgentHandoffChain`）、关闭旧标签后通过 `AgentSessionResuming` 重建原会话（活体旧标签的 Delta 续接已实现）、扩展 Pi / OpenCode / Sidecar 导出能力。

@@ -2066,7 +2066,7 @@
             automaticTabFit.cancel()
             initialSessionFit?.cancel(hostID: hostId, sessionName: sessionName)
             let sessionBinding = inputState.sessionBinding(name: sessionName)
-            let revision = windowCreation.begin(hostID: hostId, automaticFit: settings.newSessionAutoFit, sessionBinding: sessionBinding)
+            let revision = windowCreation.begin(hostID: hostId, automaticFit: request.returnToHandoffID == nil && settings.newSessionAutoFit, sessionBinding: sessionBinding)
             defer {
                 isCreatingWindow = false
                 if windowCreation.revision == revision, windowCreation.paneID == nil {
@@ -2076,7 +2076,7 @@
             let response = try await connectionManager.sendCommand(request, paneId: "", hostId: hostId, timeout: 180, inputBinding: inputState.binding(paneID: request.source.paneID)).get()
             _ = try sessionBinding.expectedPane(current: relayClient.workspaceInputState.sessionBinding(name: sessionName))
             guard let paneId = response.paneId else {
-                throw AgentForkError("Host returned no new pane. Check its windows before retrying.")
+                throw AgentForkError("Host returned no target pane. Check its windows before retrying.")
             }
             if windowCreation.receivePaneID(paneId, revision: revision) {
                 fileWorkspace.selectedID = nil

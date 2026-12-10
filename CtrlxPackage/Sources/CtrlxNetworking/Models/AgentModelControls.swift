@@ -6,13 +6,15 @@ public struct AgentModelOption: Codable, Equatable, Identifiable, Sendable {
     public let efforts: [String]
     public let defaultEffort: String?
     public let screenNames: [String]
+    public let contextWindowTokens: Int?
 
-    public init(id: String, name: String, efforts: [String], defaultEffort: String?, screenNames: [String] = []) {
+    public init(id: String, name: String, efforts: [String], defaultEffort: String?, screenNames: [String] = [], contextWindowTokens: Int? = nil) {
         self.id = id
         self.name = name
         self.efforts = efforts
         self.defaultEffort = defaultEffort
         self.screenNames = screenNames
+        self.contextWindowTokens = contextWindowTokens
     }
 }
 

@@ -31,6 +31,8 @@ public struct AgentHandoffItem: Codable, Equatable, Identifiable, Sendable {
     public let exitCode: Int?
     public let filePaths: [String]?
     public let status: String?
+    /// Preserve the native identity when a merged chain renames a display ID.
+    public let nativeItemID: String?
 
     public init(
         id: String,
@@ -44,7 +46,8 @@ public struct AgentHandoffItem: Codable, Equatable, Identifiable, Sendable {
         sourceConversationID: String? = nil,
         exitCode: Int? = nil,
         filePaths: [String]? = nil,
-        status: String? = nil
+        status: String? = nil,
+        nativeItemID: String? = nil
     ) {
         self.id = id
         self.sequence = sequence
@@ -58,11 +61,12 @@ public struct AgentHandoffItem: Codable, Equatable, Identifiable, Sendable {
         self.exitCode = exitCode
         self.filePaths = filePaths
         self.status = status
+        self.nativeItemID = nativeItemID
     }
 
     /// Stable cross-hop identity key used to deduplicate merged handoff chains.
     public var deduplicationKey: String {
-        "\(sourcePluginID ?? "")\u{1F}\(sourceConversationID ?? "")\u{1F}\(id)"
+        "\(sourcePluginID ?? "")\u{1F}\(sourceConversationID ?? "")\u{1F}\(nativeItemID ?? id)"
     }
 
     public func withID(_ newID: String) -> Self {
@@ -78,7 +82,8 @@ public struct AgentHandoffItem: Codable, Equatable, Identifiable, Sendable {
             sourceConversationID: sourceConversationID,
             exitCode: exitCode,
             filePaths: filePaths,
-            status: status
+            status: status,
+            nativeItemID: nativeItemID ?? id
         )
     }
 
@@ -95,7 +100,8 @@ public struct AgentHandoffItem: Codable, Equatable, Identifiable, Sendable {
             sourceConversationID: sourceConversationID,
             exitCode: exitCode,
             filePaths: filePaths,
-            status: status
+            status: status,
+            nativeItemID: nativeItemID
         )
     }
 
@@ -112,7 +118,8 @@ public struct AgentHandoffItem: Codable, Equatable, Identifiable, Sendable {
             sourceConversationID: sourceConversationID,
             exitCode: exitCode,
             filePaths: filePaths,
-            status: status
+            status: status,
+            nativeItemID: nativeItemID
         )
     }
 
@@ -194,6 +201,7 @@ public struct AgentHandoffExport: Equatable, Sendable {
     public let evidence: AgentHandoffFileEvidence
     public let omittedAtSource: Int
     public let preCompactionUserDigests: [AgentHandoffUserDigest]
+    public let contextUsage: AgentContextUsage?
 
     public init(
         pluginID: String,
@@ -201,7 +209,8 @@ public struct AgentHandoffExport: Equatable, Sendable {
         items: [AgentHandoffItem],
         evidence: AgentHandoffFileEvidence,
         omittedAtSource: Int = 0,
-        preCompactionUserDigests: [AgentHandoffUserDigest] = []
+        preCompactionUserDigests: [AgentHandoffUserDigest] = [],
+        contextUsage: AgentContextUsage? = nil
     ) {
         self.pluginID = pluginID
         self.conversationID = conversationID
@@ -209,6 +218,7 @@ public struct AgentHandoffExport: Equatable, Sendable {
         self.evidence = evidence
         self.omittedAtSource = omittedAtSource
         self.preCompactionUserDigests = preCompactionUserDigests
+        self.contextUsage = contextUsage
     }
 }
 
@@ -239,10 +249,13 @@ public extension AgentContextExporting {
 }
 
 public struct AgentHandoffExportError: Error, LocalizedError, Equatable, Sendable {
+    public enum Reason: Equatable, Sendable { case historyMissing }
     public let message: String
+    public let reason: Reason?
 
-    public init(_ message: String) {
+    public init(_ message: String, reason: Reason? = nil) {
         self.message = message
+        self.reason = reason
     }
 
     public var errorDescription: String? {

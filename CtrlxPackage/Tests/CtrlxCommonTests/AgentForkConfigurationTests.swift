@@ -16,7 +16,79 @@ private actor ForkPanelBackgroundCaller {
 }
 
 @MainActor
+@Suite(.serialized)
 struct AgentForkConfigurationTests {
+    #if os(macOS)
+        @Test("Native Fork panel exposes previous-conversation control only when offered by the Host", arguments: [false, true])
+        func nativeContinuationPicker(hasPrevious: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))
+            let old = try #require(AgentForkSource(pane: pane("%2", index: 2)))
+            let returnID = UUID()
+            let prepared = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffReturnTargets: hasPrevious ? [.init(id: returnID, source: old)] : nil
+            )
+            let config = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsHandoff: true,
+                prepare: { _ in prepared },
+                fork: { _ in }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: config).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: 100, y: 100, width: 560, height: 700), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.title = "CtrlX handoff fixture"
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            NSApp.setActivationPolicy(.accessory)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            defer { window.close() }
+            func attribute(_ name: String, _ node: NSObject) -> Any? {
+                let selector = NSSelectorFromString(name)
+                return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+            }
+            func nodes(_ node: NSObject) -> [NSObject] {
+                let children = (attribute("accessibilityChildren", node) as? [NSObject] ?? []) + ((node as? NSView)?.subviews ?? [])
+                return [node] + children.flatMap(nodes)
+            }
+            for _ in 0..<100 {
+                host.layoutSubtreeIfNeeded()
+                if nodes(host).contains(where: { attribute("accessibilityValue", $0) as? String == "Codex (Native Fork)" }) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(nodes(host).contains { attribute("accessibilityValue", $0) as? String == "Codex (Native Fork)" })
+            #expect(nodes(host).contains { attribute("accessibilityValue", $0) as? String == "New conversation" } == hasPrevious)
+            #expect(nodes(host).contains { attribute("accessibilityLabel", $0) as? String == "Fork Name" })
+        }
+    #endif
+
+    @Test("Returning to an offered conversation preserves its tab and rejects legacy or unrelated targets")
+    func incrementalContinuationRequest() throws {
+        let source = try #require(AgentForkSource(pane: pane("%1", index: 1, agent: "antigravity")))
+        let target = try #require(AgentForkSource(pane: pane("%2", index: 2)))
+        let id = UUID()
+        let config = AgentForkConfiguration(sources: [source], hostSupportsHandoff: true, prepare: { _ in .init(source: source, worktree: nil) }, fork: { _ in })
+        let prepared = AgentForkPreparation(source: source, worktree: nil, handoffReturnTargets: [.init(id: id, source: target)])
+        let request = try config.forkRequest(source: source, preparation: prepared, name: "", allowUncommittedChanges: false, targetProviderID: "ignored-new-default", targetPluginID: "codex", continuationPrompt: "Continue tests", returnToHandoffID: id)
+        #expect(request.returnToHandoffID == id)
+        #expect(request.windowName == nil && request.targetProviderID == nil)
+        #expect(request.isCrossAgentHandoff)
+        try request.validateName()
+        #expect(throws: AgentForkError.self) {
+            try config.forkRequest(source: source, preparation: .init(source: source, worktree: nil), name: "", allowUncommittedChanges: false, targetProviderID: nil, targetPluginID: "codex", returnToHandoffID: id)
+        }
+        #expect(throws: AgentForkError.self) {
+            try config.forkRequest(source: source, preparation: prepared, name: "", allowUncommittedChanges: false, targetProviderID: nil, targetPluginID: "claude-code", returnToHandoffID: id)
+        }
+    }
+
     @Test("Shared Mac/iOS panel callbacks retain MainActor isolation across suspension")
     func callbackIsolation() async throws {
         let source = try #require(AgentForkSource(pane: pane("%1", index: 1)))

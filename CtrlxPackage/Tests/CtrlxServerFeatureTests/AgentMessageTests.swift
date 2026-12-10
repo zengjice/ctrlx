@@ -10,6 +10,39 @@ import Testing
 
 @MainActor
 struct AgentMessageTests {
+    @Test
+    func targetBecomingBusyDuringHandoffValidationIsNotWritten() async throws {
+        let f = try await AgentInteractionTestSupport()
+        _ = try f.create(UUID(), pluginID: "codex", title: "Target", directory: "/fixture")
+        let instance = try #require(try await f.catalog.snapshot(refresh: true).first)
+        let message = AgentMessage(instance: instance, text: "Context handoff")
+        try await f.interaction.send(message) {
+            await MainActor.run { f.observations[0].readiness = .busy }
+        }
+        #expect(f.writes.isEmpty)
+        #expect(try await f.interaction.store.message(message.id)?.status == .failed)
+        try await f.cleanup()
+    }
+
+    @Test(arguments: [false, true])
+    func handoffValidationRunsInsideFinalWriteBoundary(reject: Bool) async throws {
+        let f = try await AgentInteractionTestSupport()
+        _ = try f.create(UUID(), pluginID: "codex", title: "Target", directory: "/fixture")
+        let instance = try #require(try await f.catalog.snapshot(refresh: true).first)
+        let message = AgentMessage(instance: instance, text: "Context handoff")
+        let calls = LockIsolated(0)
+        try await f.interaction.send(message) {
+            calls.withValue { $0 += 1 }
+            if reject {
+                throw AgentForkError("Target context changed")
+            }
+        }
+        #expect(calls.value == 1)
+        #expect(f.writes.count == (reject ? 0 : 1))
+        #expect(try await f.interaction.store.message(message.id)?.status == (reject ? .failed : .awaitingAcceptance))
+        try await f.cleanup()
+    }
+
     @Test(arguments: ["tmux", "ps"])
     func productionSnapshotFailureRetriesUntilCommandsRecover(command: String) async throws {
         let unavailable = LockIsolated(true)

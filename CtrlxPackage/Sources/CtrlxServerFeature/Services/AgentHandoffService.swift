@@ -33,6 +33,7 @@ final class AgentHandoffService {
         let targets: [AgentHandoffTargetOption]
         let preview: AgentHandoffPreview?
         let unavailableReason: String?
+        var returnTargets: [AgentHandoffReturnTarget] = []
     }
 
     struct TargetDiscovery: Sendable {
@@ -51,7 +52,8 @@ final class AgentHandoffService {
     private let launchTarget: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?) async throws -> LaunchedTarget
     private let paneExists: @MainActor (String, WorkspacePaneIdentity?) async -> Bool
     private let discoverTarget: @MainActor (String, WorkspacePaneIdentity?, String) async throws -> TargetDiscovery
-    private let sendMessage: @Sendable (AgentMessage) async throws -> AgentMessage?
+    private let sendMessage: @Sendable (AgentMessage, @escaping @Sendable () async throws -> Void) async throws -> AgentMessage?
+    private let readContext: @MainActor (AgentWorkflowInstance, Bool) async throws -> AgentContextUsage?
     private let lookupMessage: @Sendable (UUID) async throws -> AgentMessage?
     private let authorizeReader: @MainActor (AgentHandoffRecord, PluginIngressPeer) async -> Bool
     private let isMessagingReady: @MainActor () -> Bool
@@ -72,10 +74,11 @@ final class AgentHandoffService {
         launchTarget: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?) async throws -> LaunchedTarget,
         paneExists: @escaping @MainActor (String, WorkspacePaneIdentity?) async -> Bool,
         discoverTarget: @escaping @MainActor (String, WorkspacePaneIdentity?, String) async throws -> TargetDiscovery,
-        sendMessage: @escaping @Sendable (AgentMessage) async throws -> AgentMessage?,
+        sendMessage: @escaping @Sendable (AgentMessage, @escaping @Sendable () async throws -> Void) async throws -> AgentMessage?,
         lookupMessage: @escaping @Sendable (UUID) async throws -> AgentMessage?,
         authorizeReader: @escaping @MainActor (AgentHandoffRecord, PluginIngressPeer) async -> Bool,
         isMessagingReady: @escaping @MainActor () -> Bool = { true },
+        readContext: @escaping @MainActor (AgentWorkflowInstance, Bool) async throws -> AgentContextUsage? = { _, _ in nil },
         readinessTimeout: Duration = .seconds(20),
         readinessPollInterval: Duration = .milliseconds(300),
         now: @escaping @Sendable () -> Date = { Date() }
@@ -86,6 +89,7 @@ final class AgentHandoffService {
         self.launchTarget = launchTarget
         self.paneExists = paneExists
         self.discoverTarget = discoverTarget
+        self.readContext = readContext
         self.sendMessage = sendMessage
         self.lookupMessage = lookupMessage
         self.authorizeReader = authorizeReader
@@ -114,6 +118,154 @@ final class AgentHandoffService {
 
     func waitForDelivery(_ handoffID: UUID) async {
         await deliveryTasks[handoffID]?.task.value
+    }
+
+    private struct DeliveryPreparation: Sendable {
+        let build: AgentHandoffBuildResult
+        let knownKeys: Set<String>
+        let budget: AgentHandoffBudget
+        let targetEvidence: String?
+    }
+
+    /// Only a newly launched target can lack its first transcript. The caller
+    /// verifies its native identity before and after this read, including on retry.
+    static func targetHistory(
+        pluginID: String, allowsUnrecordedConversation: Bool,
+        export: () async throws -> AgentHandoffExport
+    ) async throws -> AgentHandoffExport? {
+        do { return try await export() }
+        catch let error as AgentHandoffExportError where pluginID == "claude-code" && allowsUnrecordedConversation && error.reason == .historyMissing {
+            return nil
+        }
+    }
+
+    private func performReturn(
+        _ request: ForkAgentSession, returnID: UUID, inspection: SourceInspection,
+        exported: AgentHandoffExport, mergedItems: [AgentHandoffItem],
+        parentSnapshotID: UUID?, parentHandoffID: UUID?, maximumInputBytes: Int
+    ) async throws -> String {
+        let ancestors = try await store.ancestors(pluginID: inspection.identity.source.pluginID, conversationID: inspection.identity.source.sessionID)
+        guard
+            let previous = ancestors.first(where: { $0.id == returnID }),
+            previous.source.pluginID == request.targetPluginID,
+            previous.source.workspaceIdentity != nil else {
+            throw AgentForkError("Choose a previous conversation from this handoff chain.")
+        }
+        let target = try await inspectSource(previous.source, previous.source.workspaceIdentity, nil)
+        if let issue = target.unavailableReason {
+            throw AgentForkError(issue)
+        }
+        let snapshot = AgentContextSnapshot(
+            id: UUID(), createdAt: now(), sourcePluginID: exported.pluginID,
+            sourceConversationID: exported.conversationID, sourceWorkingDirectory: inspection.identity.source.workingDirectory,
+            parentSnapshotID: parentSnapshotID, evidence: exported.evidence,
+            omittedAtSource: exported.omittedAtSource, items: mergedItems
+        )
+        var record = AgentHandoffRecord(
+            id: UUID(), requestID: request.requestID, snapshotID: snapshot.id, parentHandoffID: parentHandoffID,
+            source: inspection.identity.source, targetPluginID: previous.source.pluginID,
+            targetProviderID: nil, requestedWorkingDirectory: nil,
+            targetWorkingDirectory: previous.source.workingDirectory, worktree: nil, windowName: previous.source.windowID,
+            continuationPrompt: normalizedContinuationPrompt(request.continuationPrompt),
+            pinnedItemIDs: normalizedPinnedItemIDs(request.pinnedItemIDs), renderedPrompt: "", renderedSHA256: "",
+            returnToHandoffID: returnID, returningTo: previous.source,
+            targetMaximumInputBytes: maximumInputBytes,
+            targetPaneID: previous.source.paneID, targetWorkspacePane: previous.source.workspaceIdentity,
+            stage: .launchingTarget, createdAt: now(), updatedAt: now()
+        )
+        // Persist only after the target branch and minimum instruction budget are verified.
+        try await store.saveSnapshot(snapshot)
+        guard
+            let instance = try await discoverTarget(previous.source.paneID, previous.source.workspaceIdentity, previous.source.pluginID).instance,
+            instance.conversationID == previous.source.sessionID, instance.readiness == .ready else {
+            throw AgentForkError("The previous Agent is not ready to continue.")
+        }
+        let prepared = try await prepareDelivery(record, instance: instance)
+        record.renderedPrompt = prepared.build.renderedPrompt
+        record.renderedSHA256 = prepared.build.renderedSHA256
+        try await store.insertRecord(record)
+        scheduleDelivery(handoffID: record.id)
+        return previous.source.paneID
+    }
+
+    private func prepareDelivery(_ record: AgentHandoffRecord, instance: AgentWorkflowInstance) async throws -> DeliveryPreparation {
+        guard let snapshot = try await store.snapshot(id: record.snapshotID) else {
+            throw AgentForkError("The saved handoff history is unavailable.")
+        }
+        var items = snapshot.items
+        var knownKeys: Set<String> = []
+        var targetEvidence: String?
+        var estimatedUsed = 0
+        var nativeUsage: AgentContextUsage?
+        if let target = record.returningTo {
+            guard
+                instance.conversationID == target.sessionID,
+                instance.pluginID == target.pluginID,
+                target.workspaceIdentity?.isSamePane(as: instance.workspacePane) == true,
+                let previousID = record.returnToHandoffID,
+                let previous = try await store.record(id: previousID),
+                let baseline = try await store.snapshot(id: previous.snapshotID) else {
+                throw AgentForkError("The previous Agent conversation is no longer available.")
+            }
+            let inspected = try await inspectSource(target, target.workspaceIdentity, instance.processRuntimeID)
+            guard inspected.identity.processID == String(instance.processID) else {
+                throw AgentForkError("The previous Agent process changed.")
+            }
+            let exported = try await exportAndVerify(inspection: inspected, source: target, expectedWorkspacePane: target.workspaceIdentity, requiresAvailability: false)
+            nativeUsage = exported.contextUsage
+            targetEvidence = exported.evidence.contentSHA256
+            estimatedUsed = exported.items.reduce(0) { total, item in
+                let bytes = item.text.utf8.count
+                return total > Int.max - bytes ? Int.max : total + bytes
+            }
+            var previouslyKnown: Set<String> = []
+            if
+                let parent = try await store.verifiedParent(forPluginID: target.pluginID, conversationID: target.sessionID),
+                AgentHandoffBuilder.mergeChainResult(currentItems: exported.items, preCompactionUserDigests: exported.preCompactionUserDigests, verifiedParent: parent.verified).didMergeParent,
+                let received = try await store.record(id: parent.parentHandoffID) {
+                previouslyKnown = Set(received.knownItemKeys ?? [])
+            }
+            let delta = try AgentHandoffDelta.select(
+                items: items,
+                baseline: baseline.items,
+                targetItems: exported.items,
+                targetPluginID: target.pluginID,
+                targetConversationID: target.sessionID,
+                previouslyKnownKeys: previouslyKnown,
+                pinnedItemIDs: Set(record.pinnedItemIDs)
+            )
+            items = delta.items
+            knownKeys = delta.knownKeys
+        }
+        let observed = try await readContext(instance, record.returningTo == nil)
+        let sameModel = observed?.model == nil || nativeUsage?.model == nil || observed?.model == nativeUsage?.model
+        let window = [observed?.windowTokens, sameModel ? nativeUsage?.windowTokens : nil].compactMap { $0 }.min()
+        let usage = AgentContextUsage(
+            model: observed?.model ?? nativeUsage?.model,
+            windowTokens: window,
+            usedTokens: observed?.usedTokens ?? (sameModel ? nativeUsage?.usedTokens : nil),
+            usedTokensEstimated: observed?.usedTokensEstimated ?? (nativeUsage?.usedTokensEstimated == true || nativeUsage?.usedTokens == nil)
+        )
+        let inputLimit = min(instance.capabilities?.maximumInputBytes ?? 0, record.targetMaximumInputBytes ?? Int.max)
+        let budget = AgentHandoffBudget(usage: usage, estimatedUsedBytes: estimatedUsed, maximumInputBytes: inputLimit)
+        let build = try AgentHandoffBuilder.build(.init(
+            handoffID: record.id, sourcePluginID: record.source.pluginID, targetPluginID: record.targetPluginID,
+            sourceWorkingDirectory: record.source.workingDirectory, targetWorkingDirectory: record.targetWorkingDirectory,
+            isNewWorktree: record.worktree != nil, isIncrementalContinuation: record.returningTo != nil,
+            items: items, pinnedItemIDs: Set(record.pinnedItemIDs), continuationPrompt: record.continuationPrompt,
+            byteBudget: budget.byteLimit, targetMaximumInputBytes: instance.capabilities?.maximumInputBytes,
+            priorOmittedCount: snapshot.omittedAtSource
+        ))
+        return .init(build: build, knownKeys: knownKeys, budget: budget, targetEvidence: targetEvidence)
+    }
+
+    private func validateDelivery(_ record: AgentHandoffRecord, instance: AgentWorkflowInstance, expected: DeliveryPreparation) async throws {
+        let current = try await prepareDelivery(record, instance: instance)
+        guard
+            current.build.renderedSHA256 == expected.build.renderedSHA256,
+            current.budget == expected.budget, current.targetEvidence == expected.targetEvidence else {
+            throw AgentForkError("The target history, model or context budget changed while waiting to send. Refresh and retry delivery.")
+        }
     }
 
     // MARK: - Preparation
@@ -145,11 +297,12 @@ final class AgentHandoffService {
                 forPluginID: inspection.identity.source.pluginID,
                 conversationID: inspection.identity.source.sessionID
             )
-            let mergedItems = AgentHandoffBuilder.mergeChain(
+            let merged = AgentHandoffBuilder.mergeChainResult(
                 currentItems: exported.items,
                 preCompactionUserDigests: exported.preCompactionUserDigests,
                 verifiedParent: parent?.verified
             )
+            let mergedItems = merged.items
             let previewBuild = try AgentHandoffBuilder.build(AgentHandoffBuildInput(
                 sourcePluginID: inspection.identity.source.pluginID,
                 targetPluginID: targets.first(where: { !$0.isNativeFork && $0.unavailableReason == nil })?.pluginID ?? source.pluginID,
@@ -163,7 +316,7 @@ final class AgentHandoffService {
             ))
 
             let selectedIDs = Set(previewBuild.selectedItems.map(\.id))
-            var warnings: [String] = []
+            var warnings = ["The final budget is checked against the target Agent’s live model and context before delivery. Unknown capacities use a conservative estimate."]
             if exported.omittedAtSource > 0 {
                 let recordNoun = exported.omittedAtSource == 1 ? "record was" : "records were"
                 warnings.append("\(exported.omittedAtSource) oversized transcript \(recordNoun) skipped at export.")
@@ -194,7 +347,16 @@ final class AgentHandoffService {
                 warnings: warnings,
                 recentItems: recentItems
             )
-            return PreparationResult(targets: targets, preview: preview, unavailableReason: nil)
+            var result = PreparationResult(targets: targets, preview: preview, unavailableReason: nil)
+            if merged.didMergeParent {
+                for record in try await store.ancestors(pluginID: source.pluginID, conversationID: source.sessionID) {
+                    let issue: String?
+                    do { issue = try await inspectSource(record.source, record.source.workspaceIdentity, nil).unavailableReason }
+                    catch { issue = error.localizedDescription }
+                    result.returnTargets.append(.init(id: record.id, source: record.source, unavailableReason: issue))
+                }
+            }
+            return result
         } catch is CancellationError {
             return PreparationResult(targets: targets, preview: nil, unavailableReason: "Handoff preparation was cancelled.")
         } catch {
@@ -298,6 +460,13 @@ final class AgentHandoffService {
         let verifiedParentSnapshotID = merged.didMergeParent ? parent?.parentSnapshotID : nil
         let verifiedParentHandoffID = merged.didMergeParent ? parent?.parentHandoffID : nil
 
+        if let returnID = request.returnToHandoffID {
+            guard merged.didMergeParent else {
+                throw AgentForkError("The source no longer contains its verified handoff. Create a new conversation instead.")
+            }
+            return try await performReturn(request, returnID: returnID, inspection: inspection, exported: exported, mergedItems: mergedItems, parentSnapshotID: verifiedParentSnapshotID, parentHandoffID: verifiedParentHandoffID, maximumInputBytes: targetWorkflow.workflowCapabilities.maximumInputBytes)
+        }
+
         // 2. Resolve destination directory and validate handoff budget BEFORE creating worktree/tab.
         @Dependency(RoomDirectoryClient.self) var directories
         let resolvedSourceDir: String
@@ -382,7 +551,7 @@ final class AgentHandoffService {
                 omittedAtSource: exported.omittedAtSource,
                 items: mergedItems
             )
-            let record = AgentHandoffRecord(
+            var record = AgentHandoffRecord(
                 id: handoffID,
                 requestID: request.requestID,
                 snapshotID: snapshot.id,
@@ -402,6 +571,7 @@ final class AgentHandoffService {
                 createdAt: createdAt,
                 updatedAt: createdAt
             )
+            record.targetMaximumInputBytes = targetMaxInputBytes
             try await store.saveSnapshot(snapshot)
             try await store.insertRecord(record)
         } catch {
@@ -565,9 +735,17 @@ final class AgentHandoffService {
                 return
             }
 
+            if let target = record.returningTo {
+                guard
+                    instance.pluginID == target.pluginID, instance.conversationID == target.sessionID,
+                    target.workspaceIdentity?.isSamePane(as: instance.workspacePane) == true else {
+                    throw AgentForkError("The previous Agent conversation changed. No incremental context was sent.")
+                }
+            }
+            let prepared = try await prepareDelivery(record, instance: instance)
             // Bind target process identity BEFORE writing so immediate `ctrlx context read`
             // tool calls from the target Agent are already authorized.
-            let message = AgentMessage(instance: instance, text: record.renderedPrompt, now: now())
+            let message = AgentMessage(instance: instance, text: prepared.build.renderedPrompt, now: now())
             _ = try await store.updateRecord(handoffID) {
                 $0.targetWorkspacePane = instance.workspacePane
                 $0.targetAgentID = instance.agentID
@@ -576,6 +754,10 @@ final class AgentHandoffService {
                 if !instance.conversationID.isEmpty {
                     $0.targetConversationID = instance.conversationID
                 }
+                $0.renderedPrompt = prepared.build.renderedPrompt
+                $0.renderedSHA256 = prepared.build.renderedSHA256
+                $0.knownItemKeys = Array(prepared.knownKeys.union(prepared.build.selectedItems.map(\.deduplicationKey))).sorted()
+                $0.contextBudget = prepared.budget
                 $0.messageID = message.id
                 $0.stage = .submitting
                 $0.errorMessage = nil
@@ -583,7 +765,10 @@ final class AgentHandoffService {
 
             let outcome: AgentMessage?
             do {
-                outcome = try await sendMessage(message)
+                outcome = try await sendMessage(message) { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    try await self.validateDelivery(record, instance: instance, expected: prepared)
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -819,7 +1004,8 @@ final class AgentHandoffService {
     private func exportAndVerify(
         inspection: SourceInspection,
         source: AgentForkSource,
-        expectedWorkspacePane: WorkspacePaneIdentity?
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        requiresAvailability: Bool = true
     ) async throws -> AgentHandoffExport {
         let exported = try await inspection.exporter.exportHandoffHistory(
             sessionID: inspection.identity.source.sessionID,
@@ -831,7 +1017,7 @@ final class AgentHandoffService {
         guard postInspection.identity.processID == inspection.identity.processID else {
             throw AgentForkError("The source Agent changed while exporting context. Reopen Fork and try again.")
         }
-        if let reason = postInspection.unavailableReason {
+        if requiresAvailability, let reason = postInspection.unavailableReason {
             throw AgentForkError(reason)
         }
         return exported

@@ -53,11 +53,11 @@ extension AppCoordinator {
                     targetPluginID: targetPluginID
                 )
             },
-            sendMessage: { [weak self] message in
+            sendMessage: { [weak self] message, validate in
                 guard let messages = await self?.agentMessages else {
                     throw AgentForkError("Agent messaging is unavailable on this Host.")
                 }
-                try await messages.send(message)
+                try await messages.send(message, validate: validate)
                 return try await messages.store.message(message.id)
             },
             lookupMessage: { [weak self] id in
@@ -70,6 +70,10 @@ extension AppCoordinator {
             },
             isMessagingReady: { [weak self] in
                 self?.agentMessages != nil && self?.agentRuntimeCatalog != nil
+            },
+            readContext: { [weak self] instance, allowsUnrecordedConversation in
+                guard let self else { throw CancellationError() }
+                return try await self.handoffContextUsage(instance, allowsUnrecordedConversation: allowsUnrecordedConversation)
             }
         )
         agentHandoffService = service
@@ -199,6 +203,49 @@ extension AppCoordinator {
             }
         }
         return nil
+    }
+
+    private func handoffContextUsage(_ instance: AgentWorkflowInstance, allowsUnrecordedConversation: Bool) async throws -> AgentContextUsage? {
+        @Dependency(WorkspaceAgentProcessClient.self) var processes
+        let context = try await processes.modelContext(String(instance.processID), instance.processRuntimeID, instance.workingDirectory, nil)
+        let snapshot = try? await handleAgentModels(
+            .init(workspacePane: instance.workspacePane), paneID: instance.paneID,
+            expectedConversationID: instance.conversationID.isEmpty ? nil : instance.conversationID
+        )
+        try Task.checkCancellation()
+        var native: AgentContextUsage?
+        var estimatedUsed = 0
+        if !instance.conversationID.isEmpty {
+            guard
+                let pane = windowManager.paneStates[instance.paneID], let source = AgentForkSource(pane: pane),
+                source.sessionID == instance.conversationID, source.pluginID == instance.pluginID else {
+                throw AgentForkError("The target conversation changed while reading its context budget.")
+            }
+            let identity = try await captureAgentForkIdentity(source, runtimeID: instance.processRuntimeID)
+            guard
+                identity.processID == String(instance.processID),
+                let exporter = pluginRegistry?.core(instance.pluginID) as? any AgentContextExporting else {
+                throw AgentForkError("The target context cannot be verified.")
+            }
+            let exported = try await AgentHandoffService.targetHistory(pluginID: instance.pluginID, allowsUnrecordedConversation: allowsUnrecordedConversation) {
+                try await exporter.exportHandoffHistory(sessionID: source.sessionID, projectPath: source.workingDirectory, invocation: context.invocation)
+            }
+            let after = try await captureAgentForkIdentity(source, runtimeID: instance.processRuntimeID)
+            guard after.processID == identity.processID else { throw AgentForkError("The target Agent changed.") }
+            native = exported?.contextUsage
+            estimatedUsed = (exported?.items ?? []).reduce(0) { total, item in
+                let bytes = item.text.utf8.count
+                return total > Int.max - bytes ? Int.max : total + bytes
+            }
+        }
+        let selection = snapshot?.runtimeID == instance.processRuntimeID ? snapshot?.selection?.model : nil
+        let sameModel = selection == nil || native?.model == nil || selection == native?.model
+        let model = selection ?? native?.model
+        let catalogWindow = snapshot?.models.first(where: { $0.id == model })?.contextWindowTokens
+        let configuredWindow = instance.pluginID == "claude-code" ? context.environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"].flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil } : nil
+        let window = [catalogWindow, configuredWindow, sameModel ? native?.windowTokens : nil].compactMap { $0 }.min()
+        let used = sameModel ? native?.usedTokens : nil
+        return AgentContextUsage(model: model, windowTokens: window, usedTokens: used ?? estimatedUsed, usedTokensEstimated: used == nil || native?.usedTokensEstimated == true)
     }
 
     private func handoffTargetPlugins() async -> [AgentHandoffService.TargetPluginInfo] {

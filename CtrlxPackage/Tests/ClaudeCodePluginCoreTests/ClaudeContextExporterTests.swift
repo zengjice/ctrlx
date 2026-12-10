@@ -15,6 +15,43 @@ struct ClaudeContextExporterTests {
         try Data(body.utf8).write(to: url)
     }
 
+    @Test("Context usage is the latest active-branch request including cache, not cumulative telemetry")
+    func latestBranchContextUsage() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("claude-context-budget-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        try writeJSONL([
+            ["uuid": "u1", "sessionId": id, "type": "user", "message": ["content": "Task"]],
+            ["uuid": "a1", "parentUuid": "u1", "sessionId": id, "type": "assistant", "message": ["model": "model-a", "content": [["type": "text", "text": "First"]], "usage": ["input_tokens": 100, "cache_read_input_tokens": 200, "output_tokens": 60]]],
+            ["uuid": "abandoned", "parentUuid": "u1", "sessionId": id, "type": "assistant", "message": ["model": "other", "content": [["type": "text", "text": "Abandoned"]], "usage": ["input_tokens": 900_000]]],
+            ["uuid": "u2", "parentUuid": "a1", "sessionId": id, "type": "user", "message": ["content": "Continue"]],
+            ["uuid": "a2", "parentUuid": "u2", "sessionId": id, "type": "assistant", "message": ["model": "model-a", "content": [["type": "text", "text": "Latest"]], "usage": ["input_tokens": 20, "cache_read_input_tokens": 60, "cache_creation_input_tokens": 10, "output_tokens": 10]]],
+        ], to: file)
+        let usage = try #require(ClaudeContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        #expect(usage.usedTokens == 100)
+        #expect(usage.model == "model-a")
+    }
+
+    @Test("Synthetic errors cannot reset occupancy; unsampled user and tool content consume budget")
+    func unsampledContextTail() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("claude-budget-tail-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        let tail: [[String: Any]] = [
+            ["uuid": "u2", "parentUuid": "a1", "sessionId": id, "type": "user", "message": ["content": "New task"]],
+            ["uuid": "e1", "parentUuid": "u2", "sessionId": id, "type": "assistant", "isApiErrorMessage": true, "message": ["model": "<synthetic>", "content": [["type": "text", "text": "API error"]], "usage": ["input_tokens": 0]]],
+        ]
+        try writeJSONL([
+            ["uuid": "u1", "sessionId": id, "type": "user", "message": ["content": "Task"]],
+            ["uuid": "a1", "parentUuid": "u1", "sessionId": id, "type": "assistant", "message": ["model": "real-model", "content": [["type": "text", "text": "Answer"]], "usage": ["input_tokens": 100]]],
+        ] + tail, to: file)
+        let usage = try #require(ClaudeContextExporter.export(sessionID: id, filePath: file.path).contextUsage)
+        let tailBytes = try tail.reduce(0) { try $0 + JSONSerialization.data(withJSONObject: $1, options: [.sortedKeys]).count }
+        #expect(usage.model == "real-model")
+        #expect(usage.usedTokens == 100 + tailBytes)
+        #expect(usage.usedTokensEstimated)
+    }
+
     @Test("Exports active parentUuid branch, pairs tools, and filters sidechains, thinking, and meta")
     func activeBranchAndTools() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-claude-export-\(UUID().uuidString)")

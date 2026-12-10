@@ -49,6 +49,8 @@ public enum ClaudeContextExporter {
         let promptID: String?
         let timestamp: Date?
         let payload: Payload
+        var contextUsage: AgentContextUsage? = nil
+        var contextBytes = 0
     }
 
     private struct PendingToolUse: Sendable {
@@ -114,7 +116,8 @@ public enum ClaudeContextExporter {
                     isApiErrorMessage: false,
                     promptID: fields["promptId"],
                     timestamp: AgentTurnActivity.parseTimestamp(fields["timestamp"]),
-                    payload: .structural
+                    payload: .structural,
+                    contextBytes: Int.max
                 ))
             }
         ) { lineNumber, lineData in
@@ -165,7 +168,9 @@ public enum ClaudeContextExporter {
                 isApiErrorMessage: isApiErrorMessage,
                 promptID: json["promptId"] as? String,
                 timestamp: AgentTurnActivity.parseTimestamp(json["timestamp"] as? String),
-                payload: payload
+                payload: payload,
+                contextUsage: Self.contextUsage(json),
+                contextBytes: lineData.count
             ))
         }
 
@@ -184,14 +189,39 @@ public enum ClaudeContextExporter {
             sessionID: sessionID,
             minLine: minLine
         )
+        var contextUsage: AgentContextUsage?
+        if let index = branch.records.lastIndex(where: { $0.contextUsage != nil }), let usage = branch.records[index].contextUsage, var used = usage.usedTokens {
+            let tail = branch.records.dropFirst(index + 1)
+            for record in tail {
+                used = used > Int.max - record.contextBytes ? Int.max : used + record.contextBytes
+            }
+            contextUsage = AgentContextUsage(model: usage.model, windowTokens: usage.windowTokens, usedTokens: used, usedTokensEstimated: !tail.isEmpty)
+        }
         return AgentHandoffExport(
             pluginID: ClaudeCodePluginCore.pluginID,
             conversationID: sessionID,
             items: items,
             evidence: readResult.evidence,
             omittedAtSource: readResult.omittedOversizedLines + malformedLines + branch.omittedPreCompact,
-            preCompactionUserDigests: branch.preCompactionUserDigests
+            preCompactionUserDigests: branch.preCompactionUserDigests,
+            contextUsage: contextUsage
         )
+    }
+
+    private static func contextUsage(_ json: [String: Any]) -> AgentContextUsage? {
+        guard
+            json["type"] as? String == "assistant", json["isMeta"] as? Bool != true,
+            json["isApiErrorMessage"] as? Bool != true, json["preventContinuation"] as? Bool != true,
+            let message = json["message"] as? [String: Any], let usage = message["usage"] as? [String: Any],
+            message["model"] as? String != "<synthetic>",
+            let input = usage["input_tokens"] as? Int, input >= 0 else { return nil }
+        var total = input
+        for key in ["cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] {
+            let value = usage[key] as? Int ?? 0
+            guard value >= 0, total <= Int.max - value else { return nil }
+            total += value
+        }
+        return AgentContextUsage(model: message["model"] as? String, usedTokens: total)
     }
 
     private static func compactPayload(
@@ -758,6 +788,8 @@ extension ClaudeCodePluginCore: AgentContextExporting {
         let located: AgentForkHistoryLocation
         do {
             located = try await history.locate(sessionID, roots, .claude)
+        } catch let error as AgentForkError {
+            throw AgentHandoffExportError(error.localizedDescription, reason: error.reason == .historyMissing ? .historyMissing : nil)
         } catch {
             throw AgentHandoffExportError(error.localizedDescription)
         }

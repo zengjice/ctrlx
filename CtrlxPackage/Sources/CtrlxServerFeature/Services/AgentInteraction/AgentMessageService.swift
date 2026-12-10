@@ -164,7 +164,7 @@ actor AgentMessageService {
         return try await occupied(agentID)
     }
 
-    func send(_ message: AgentMessage) async throws {
+    func send(_ message: AgentMessage, validate: (@Sendable () async throws -> Void)? = nil) async throws {
         guard !stopped else { throw AgentWorkflowError("Agent messaging is shutting down.") }
         if let issue = try await occupied(message.agentID) {
             throw AgentWorkflowError(issue)
@@ -187,7 +187,7 @@ actor AgentMessageService {
                     throw AgentWorkflowError(issue)
                 }
                 return try await store.authorize(message.id)
-            })
+            }, validate: validate)
             try await store.update(message.id) {
                 if $0.status == .writing {
                     $0.status = .awaitingAcceptance

@@ -34,6 +34,7 @@ public struct AgentHandoffBuildInput: Sendable {
     public let targetWorkingDirectory: String
     public let isNewWorktree: Bool
     public let isPortableSameAgentFork: Bool
+    public let isIncrementalContinuation: Bool
     public let items: [AgentHandoffItem]
     public let pinnedItemIDs: Set<String>
     public let continuationPrompt: String
@@ -51,6 +52,7 @@ public struct AgentHandoffBuildInput: Sendable {
         targetWorkingDirectory: String,
         isNewWorktree: Bool = false,
         isPortableSameAgentFork: Bool = false,
+        isIncrementalContinuation: Bool = false,
         items: [AgentHandoffItem],
         pinnedItemIDs: Set<String> = [],
         continuationPrompt: String,
@@ -67,6 +69,7 @@ public struct AgentHandoffBuildInput: Sendable {
         self.targetWorkingDirectory = targetWorkingDirectory
         self.isNewWorktree = isNewWorktree
         self.isPortableSameAgentFork = isPortableSameAgentFork
+        self.isIncrementalContinuation = isIncrementalContinuation
         self.items = items
         self.pinnedItemIDs = pinnedItemIDs
         self.continuationPrompt = continuationPrompt
@@ -466,7 +469,8 @@ public enum AgentHandoffBuilder {
                 sourceConversationID: limited.sourceConversationID,
                 exitCode: limited.exitCode,
                 filePaths: limited.filePaths,
-                status: limited.status.map(sanitizeMetadata).flatMap { $0.isEmpty ? nil : $0 }
+                status: limited.status.map(sanitizeMetadata).flatMap { $0.isEmpty ? nil : $0 },
+                nativeItemID: limited.nativeItemID ?? (normalizedID != limited.id ? limited.id : nil)
             )
         }
 
@@ -636,6 +640,9 @@ public enum AgentHandoffBuilder {
             ? "Portable context fork (\(safeSourcePlugin) -> \(safeTargetPlugin); fresh native session)."
             : "Context handoff (\(safeSourcePlugin) -> \(safeTargetPlugin))."
         var lines = [modeNote]
+        if input.isIncrementalContinuation {
+            lines.append("Incremental continuation in the existing native conversation. Previously received items are excluded; do not repeat completed work.")
+        }
 
         let sourceDir = sanitizeMetadata(input.sourceWorkingDirectory)
         let targetDir = sanitizeMetadata(input.targetWorkingDirectory)

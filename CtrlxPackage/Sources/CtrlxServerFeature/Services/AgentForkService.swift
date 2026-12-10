@@ -103,7 +103,8 @@ final class AgentForkService {
             sourceSettings: settings,
             handoffTargets: handoff?.targets,
             handoffPreview: handoff?.preview,
-            handoffUnavailableReason: handoff?.unavailableReason
+            handoffUnavailableReason: handoff?.unavailableReason,
+            handoffReturnTargets: handoff?.returnTargets
         )
     }
 

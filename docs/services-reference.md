@@ -1334,6 +1334,71 @@ deduplicates concurrent/repeated delivery (including partial failures; last 128
 completed requests per Host process). The Host and Viewer (Mac/iOS) need the
 feature; the opaque Relay needs no update.
 
+### Cross-Agent context handoff and incremental continuation
+
+The shared Mac/iOS **Fork** panel offers Codex, Claude Code and Antigravity in
+**Target Agent**. New-conversation handoffs preserve the source tab and deliver
+verified, attributed history followed by the continuation instruction. Existing
+same-Agent native Fork and Quick Fork remain unchanged.
+
+A newly launched Claude target can report SessionStart before creating its first
+transcript. Only a confirmed missing-history result may be treated as empty for
+that first handoff; native pane/process/conversation identity is still verified
+before and after the read. Existing-conversation continuation remains strict.
+Unreadable, ambiguous, malformed or escaping history never becomes empty.
+
+For a source carrying a verified accepted handoff, **Conversation** additionally
+lists previous conversations from that chain (up to 16 distinct ancestors).
+Selecting one continues its existing tab and native conversation. It does not
+create a tab/worktree, change its directory, switch its model/Provider, or close
+the source. Only unseen source items are sent; explicit pins may resend known
+items. The source preview describes the exported history; final delta selection
+and budget are checked against the selected live target before delivery.
+Older Hosts omit the return-target list and retain their original Fork UI.
+
+Return targets must still have their original persistent pane and verified
+native conversation, be idle, and have no conflicting message, question or
+Workflow. The original exported frontier must remain on the active native
+branch. Closed tabs, changed conversations, rewinds and compactions that make
+this frontier unverifiable are refused; they never silently become a fresh
+conversation. Use a new-conversation handoff for those cases. Accepted native
+receipts and stable source item keys track delivered history across returns;
+renaming a display item ID during chain merging preserves its native identity.
+The full exported snapshot remains available to authenticated cold reads even
+when only a delta was delivered. Old records without a delivered-item ledger
+can only exclude history proven by the verified native baseline and live export.
+
+`AgentHandoffBudget` caps the complete message at the lower of 64,000 UTF-8 bytes,
+the plugin input limit, and the target's available context allowance. It reserves
+at least 16,000 tokens or one quarter of the window for instructions/tools/work,
+bounded to half of a small window. Remaining room is conservatively budgeted at
+one UTF-8 byte per token, including headers, pins, the continuation instruction
+and receipt reservation. Oversized fixed content is refused, never shortened.
+
+Codex model discovery retains the native effective context window; verified
+rollout `last_token_usage` supplies current occupancy. Every unsampled native
+`response_item` is conservatively charged by its UTF-8 record size, including
+MCP/custom tool calls and results omitted from portable history. Without a valid
+usage sample, active native records supply an explicitly estimated occupancy.
+Rollback and compaction rebuild that estimate while retaining the known window;
+a model change invalidates the window too. Claude exports
+only the latest active-branch request usage, including input-cache reads and
+creation, and honors the actual process's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
+Content added after a native usage sample is conservatively charged by UTF-8
+bytes and marked estimated; synthetic API errors cannot reset occupancy to zero.
+Session-wide billing telemetry is never treated as occupancy. Missing windows
+use an explicitly estimated 128,000-token fallback; other missing occupancy uses
+the verified exported text size. AGY currently uses this conservative fallback
+where its native format does not expose window/occupancy metadata.
+
+The Host recomputes the payload and persists its actual budget before submitting.
+It revalidates history, model and budget inside `AgentInputWriter`'s human-input
+queue, then rechecks native readiness before writing. A changed target or exhausted
+window remains unsent and retryable. Ambiguous post-write delivery remains
+uncertain and is never automatically replayed. Durable records retain the budget,
+known item keys and receipt digest; source snapshots and credentials stay private
+to the Host.
+
 ### Start a session in an arbitrary directory
 
 Mac (local and Viewer) and iOS expose **New Session → Start in Directory…**.
