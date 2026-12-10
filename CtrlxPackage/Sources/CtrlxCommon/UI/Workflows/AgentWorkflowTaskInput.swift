@@ -18,12 +18,15 @@ struct AgentWorkflowTaskInput: View {
     let error: String?
     var thumbnails: [UUID: Data] = [:]
     var pasteError: (String) -> Void = { _ in }
+    @Environment(\.isEnabled) private var isEnabled
     @Dependency(ClipboardClient.self) private var clipboard
     @State private var targeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AgentWorkflowTextInput(title: title, text: $text, receive: receive, pasteError: pasteError)
+            AgentWorkflowTextInput(title: title, text: $text, isEditable: isEnabled, receive: receive, pasteError: pasteError)
+                // A locked task still allows selection and copying.
+                .environment(\.isEnabled, true)
                 .overlay(alignment: .topLeading) {
                     if text.isEmpty {
                         Text(title).foregroundStyle(.tertiary).padding(.top, 8).allowsHitTesting(false)
@@ -64,7 +67,7 @@ struct AgentWorkflowTaskInput: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onDrop(of: AgentWorkflowImageSource.contentTypes, isTargeted: $targeted) { providers in
-            guard !providers.isEmpty else { return false }
+            guard isEnabled, !providers.isEmpty else { return false }
             receiveProviders(providers)
             return true
         }
