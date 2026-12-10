@@ -135,6 +135,7 @@ struct TitlebarFixture: View {
         try capture(root, label: "toolbar")
         try await checkQuotaPopover(window, root: root)
         try await checkUnsupportedAccounts(window, root: root)
+        try await checkUnverifiedProviders(window, root: root)
         // AppKit's left titlebar area is the oracle for the user's native double-click action.
         try await doubleClick(window, at: NSPoint(x: 90, y: 575))
         let expectedFrame = window.frame
@@ -219,6 +220,55 @@ struct TitlebarFixture: View {
         try await click(other, in: popupWindow)
         try require(popup("detail-Account 4") != nil, "overflow account did not open details")
         try await postClick(window, at: .init(x: 600, y: 300))
+    }
+
+    @MainActor private func checkUnverifiedProviders(_ window: NSWindow, root: NSView) async throws {
+        let saved = state.dashboard.hosts
+        let now = Date()
+        let sources: [DashboardHost] = ["Office", "HK", "Home"].enumerated().map { index, name in
+            let account = DashboardAccount(id: "default", pluginID: "antigravity", providerName: "Antigravity", label: "Default", configurationLabel: "Default",
+                                           authentication: .signedIn, availability: index == 0 ? .available : .failed, detail: index == 0 ? nil : "Could not refresh quotas", quotaObservedAt: now,
+                                           windows: index == 0 ? [.init(id: "models", title: "Models", usedPercent: 25)] : [])
+            return .init(id: name, name: name, isConnected: true, isSupported: true,
+                         snapshot: .init(hostID: UUID(), generatedAt: now, timeZoneIdentifier: "UTC", accounts: [account]),
+                         requestedAt: now, receivedAt: now)
+        }
+        state.dashboard.hosts = sources
+        try await settle()
+        try require(find("quota-antigravity", in: root) != nil, "unverified AGY entry missing")
+        try require(find("quota-overflow", in: root) == nil, "unverified Hosts added duplicate toolbar entries")
+        try capture(root, label: "unverified-toolbar")
+        guard let icon = find("quota-antigravity", in: root) else { throw failure("AGY entry missing") }
+        try await click(icon, in: window)
+        try require(popup("detail-antigravity") != nil, "AGY click did not open grouped details")
+        for name in ["Office", "HK", "Home"] {
+            try require(popup("source-" + name) != nil, "Host configuration missing from grouped details: \(name)")
+        }
+        if let last = popup("source-Office") {
+            last.scrollToVisible(last.bounds)
+            try await settle()
+            try require(!last.visibleRect.isEmpty, "last Host configuration could not be scrolled into view")
+        }
+        if let card = popup("detail-antigravity")?.window?.contentView {
+            try capture(card, label: "unverified-sources")
+        }
+        state.dashboard.hosts.removeFirst()
+        try await settle()
+        try require(popup("detail-antigravity") != nil, "removing the first Host changed provider entry identity")
+        try require(popup("source-Office") == nil && popup("source-HK") != nil, "provider details retained stale Host sources")
+        try await postClick(window, at: .init(x: 600, y: 300))
+
+        let wide = window.frame
+        state.dashboard.hosts += saved
+        try await reset(window, to: .init(x: 100, y: 100, width: 600, height: 400))
+        guard let overflow = find("quota-overflow", in: root) else { throw failure("narrow provider entry missing") }
+        try await click(overflow, in: window)
+        guard let row = popup("list-antigravity"), let popupWindow = row.window else { throw failure("unverified provider missing from overflow") }
+        try await click(row, in: popupWindow)
+        try require(popup("detail-antigravity") != nil, "overflow provider did not open details")
+        try await postClick(window, at: .init(x: 300, y: 200))
+        state.dashboard.hosts = saved
+        try await reset(window, to: wide)
     }
 
     @MainActor private func checkUnsupportedAccounts(_ window: NSWindow, root: NSView) async throws {

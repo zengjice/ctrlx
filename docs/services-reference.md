@@ -729,6 +729,12 @@ input, and do not rebroadcast `SessionStateMessage`.
 - `DashboardView` is shared by the reusable Mac window and iOS Sessions status
   sheet. Selecting a Host only changes the Dashboard; opening a session is an
   explicit navigation action.
+- The Mac titlebar quota strip groups configurations without a verified account
+  identity into one entry per plugin. Its popover lists each Host configuration
+  and observation separately; it never merges their quota pools. This includes
+  Antigravity usage reports, which do not supply a stable account identity.
+  Verified accounts retain their individual entries and existing identity-based
+  deduplication. Unsupported quota sources remain Dashboard-only.
 - iOS Sessions has separate toolbar buttons for Dashboard and Needs Attention.
   The Dashboard button shows the current Host connection status and low quota.
   The bell counts pending panes with the same rule as the app badge, including

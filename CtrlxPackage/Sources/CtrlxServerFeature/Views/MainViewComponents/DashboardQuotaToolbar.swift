@@ -9,12 +9,12 @@ struct DashboardQuotaToolbar: View {
     let openDashboard: () -> Void
 
     @State private var windowWidth: CGFloat = 0
-    @State private var hoveredID: DashboardAccountGroup.ID?
+    @State private var hoveredID: DashboardToolbarItem.ID?
     @State private var presentation: Presentation?
 
     private enum Presentation {
-        case summary(DashboardAccountGroup.ID)
-        case account(DashboardAccountGroup.ID)
+        case summary(DashboardToolbarItem.ID)
+        case account(DashboardToolbarItem.ID)
         case overflow(Int)
     }
 
@@ -22,7 +22,7 @@ struct DashboardQuotaToolbar: View {
         TimelineView(.periodic(from: .now, by: 15)) { _ in
             // Store updates can arrive between timer ticks; judge them against now.
             let now = Date()
-            let accounts = DashboardToolbarAccount.accounts(in: store.hosts, at: now)
+            let accounts = DashboardToolbarItem.items(in: store.hosts, at: now)
             if !accounts.isEmpty {
                 ViewThatFits(in: .horizontal) {
                     ForEach((0...min(4, accounts.count)).reversed(), id: \.self) { count in
@@ -72,18 +72,18 @@ struct DashboardQuotaToolbar: View {
         CGFloat(max(1, min(total, 4) + (total > 4 ? 1 : 0)) * 38 - 6)
     }
 
-    private func strip(accounts: [DashboardToolbarAccount], count: Int) -> some View {
+    private func strip(accounts: [DashboardToolbarItem], count: Int) -> some View {
         HStack(spacing: 6) {
             ForEach(accounts.prefix(count)) { item in
                 Button { presentation = .account(item.id) } label: {
-                    DashboardQuotaRing(item: item)
+                    DashboardQuotaRing(item: item.representative)
                         .frame(width: 32, height: 32)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.title)
-                .accessibilityValue(item.remaining.map { "\(Int($0))% remaining" } ?? "Quota unavailable")
-                .accessibilityIdentifier("dashboard-quota-\(item.account.id)")
+                .accessibilityValue(item.representative.remaining.map { "\(Int($0))% remaining" } ?? "Quota unavailable")
+                .accessibilityIdentifier("dashboard-quota-\(item.isProviderGroup ? item.representative.account.pluginID : item.representative.account.id)")
                 .onHover { inside in
                     if inside {
                         hoveredID = item.id
@@ -113,14 +113,20 @@ struct DashboardQuotaToolbar: View {
     }
 
     @ViewBuilder
-    private func popover(accounts: [DashboardToolbarAccount], at now: Date) -> some View {
+    private func popover(accounts: [DashboardToolbarItem], at now: Date) -> some View {
         switch presentation {
         case let .summary(id),
              let .account(id):
             if let item = accounts.first(where: { $0.id == id }) {
-                DashboardQuotaCard(item: item, at: now, compact: isSummary) {
-                    presentation = nil
-                    openDashboard()
+                Group {
+                    if item.isProviderGroup {
+                        providerCard(item: item, at: now)
+                    } else {
+                        DashboardQuotaCard(item: item.representative, at: now, compact: isSummary) {
+                            presentation = nil
+                            openDashboard()
+                        }
+                    }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(isSummary ? "dashboard-quota-summary" : "dashboard-quota-detail")
@@ -139,19 +145,20 @@ struct DashboardQuotaToolbar: View {
                         ForEach(accounts.dropFirst(min(start, accounts.count))) { item in
                             Button { presentation = .account(item.id) } label: {
                                 HStack(spacing: 10) {
-                                    DashboardQuotaRing(item: item)
+                                    DashboardQuotaRing(item: item.representative)
                                     VStack(alignment: .leading) {
-                                        Text(item.account.providerName).font(.headline)
-                                        Text(item.account.label).font(.caption).foregroundStyle(.secondary)
+                                        Text(item.representative.account.providerName).font(.headline)
+                                        Text(item.isProviderGroup ? "Account identity unverified" : item.representative.account.label)
+                                            .font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text(item.remaining.map { "\(Int($0))%" } ?? "—").monospacedDigit()
+                                    Text(item.representative.remaining.map { "\(Int($0))%" } ?? "—").monospacedDigit()
                                 }
                                 .padding(6)
                                 .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityIdentifier("dashboard-quota-list-\(item.account.id)")
+                            .accessibilityIdentifier("dashboard-quota-list-\(item.isProviderGroup ? item.representative.account.pluginID : item.representative.account.id)")
                         }
                     }
                 }
@@ -162,6 +169,31 @@ struct DashboardQuotaToolbar: View {
             }
         case nil:
             EmptyView()
+        }
+    }
+
+    private func providerCard(item: DashboardToolbarItem, at now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(item.representative.account.providerName).font(.headline)
+            Text("Account identity unverified. Quotas are shown separately for each Host configuration.")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(item.accounts) { account in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(account.group.sources.map(\.host.name).joined(separator: ", ")).font(.subheadline.bold())
+                            DashboardQuotaCard(item: account, at: now, compact: isSummary, standalone: false) { }
+                            Divider()
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: isSummary ? 220 : 380)
+            if !isSummary {
+                Button("Open Dashboard") { presentation = nil
+                    openDashboard()
+                }
+            }
         }
     }
 
@@ -206,6 +238,7 @@ private struct DashboardQuotaCard: View {
     let item: DashboardToolbarAccount
     let at: Date
     let compact: Bool
+    var standalone = true
     let openDashboard: () -> Void
 
     var body: some View {
@@ -247,22 +280,24 @@ private struct DashboardQuotaCard: View {
                     Text(credits.unlimited ? "Extra credits: unlimited" : "Extra credits: \(credits.balance ?? "unavailable")")
                         .font(.caption)
                 }
-                Divider()
-                ForEach(item.group.sources.indices, id: \.self) { index in
-                    let source = item.group.sources[index]
-                    HStack {
-                        Text(source.host.name)
-                        Spacer()
-                        Text(source.host.isConnected ? "Online" : "Offline")
+                if standalone {
+                    Divider()
+                    ForEach(item.group.sources.indices, id: \.self) { index in
+                        let source = item.group.sources[index]
+                        HStack {
+                            Text(source.host.name)
+                            Spacer()
+                            Text(source.host.isConnected ? "Online" : "Offline")
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
                     }
-                    .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if let date = item.observedAt {
                 Text("Last observed \(date.formatted(.relative(presentation: .named)))")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if !compact {
+            if !compact, standalone {
                 Button("Open Dashboard", action: openDashboard)
             }
         }

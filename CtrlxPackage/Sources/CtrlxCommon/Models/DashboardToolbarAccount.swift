@@ -74,3 +74,48 @@ public struct DashboardToolbarAccount: Identifiable, Sendable {
         }
     }
 }
+
+/// Unverified configurations share a toolbar entry, never an account or quota pool.
+public struct DashboardToolbarItem: Identifiable, Sendable {
+    public enum ID: Hashable, Sendable {
+        case account(DashboardAccountGroup.ID)
+        case unverifiedProvider(String)
+    }
+
+    public let id: ID
+    public private(set) var accounts: [DashboardToolbarAccount]
+
+    public var representative: DashboardToolbarAccount {
+        accounts[0]
+    }
+
+    public var isProviderGroup: Bool {
+        if case .unverifiedProvider = id {
+            return true
+        }
+        return false
+    }
+
+    public var title: String {
+        isProviderGroup ? "\(representative.account.providerName) · Account identity unverified" : representative.title
+    }
+
+    public static func items(in hosts: [DashboardHost], at now: Date) -> [Self] {
+        var items: [Self] = []
+        var positions: [ID: Int] = [:]
+        for account in DashboardToolbarAccount.accounts(in: hosts, at: now) {
+            let id: ID
+            switch account.id {
+            case .verified: id = .account(account.id)
+            case .source: id = .unverifiedProvider(account.account.pluginID)
+            }
+            if let index = positions[id] {
+                items[index].accounts.append(account)
+            } else {
+                positions[id] = items.count
+                items.append(Self(id: id, accounts: [account]))
+            }
+        }
+        return items
+    }
+}

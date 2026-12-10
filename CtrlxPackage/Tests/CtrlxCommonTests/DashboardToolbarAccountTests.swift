@@ -109,4 +109,71 @@ struct DashboardToolbarAccountTests {
         #expect(expired.remaining == nil)
         #expect(expired.account.windows[0].usedPercent == 100)
     }
+
+    private func unverifiedHost(name: String, pluginID: String = "antigravity", configuration: String = "Default", used: Double = 50) -> DashboardHost {
+        var sample = host(name: name, used: used)
+        sample.snapshot?.accounts[0].id = configuration
+        sample.snapshot?.accounts[0].pluginID = pluginID
+        sample.snapshot?.accounts[0].providerName = pluginID
+        sample.snapshot?.accounts[0].label = configuration
+        sample.snapshot?.accounts[0].identity = nil
+        return sample
+    }
+
+    @Test
+    func unverifiedHostsShareOneEntryWithoutMergingTheirAccounts() {
+        let hosts = [unverifiedHost(name: "office", used: 10), unverifiedHost(name: "home", used: 90), unverifiedHost(name: "laptop", used: 40)]
+        let items = DashboardToolbarItem.items(in: hosts, at: now)
+        #expect(items.count == 1)
+        #expect(items.first?.id == .unverifiedProvider("antigravity"))
+        #expect(items.first?.title.contains("Account identity unverified") == true)
+        #expect(items.first?.accounts.count == 3)
+        #expect(items.first?.accounts.map { $0.group.sources.count } == [1, 1, 1])
+        #expect(Set(items.first?.accounts.compactMap { $0.account.windows.first?.usedPercent } ?? []) == [10, 90, 40])
+        #expect(items.first?.accounts.allSatisfy { $0.remaining == nil && $0.level == .unknown } == true)
+        #expect(DashboardOverview.accounts(in: hosts).count == 3)
+    }
+
+    @Test
+    func toolbarKeepsVerifiedAccountsAndUnverifiedProvidersSeparate() {
+        let hosts = [
+            unverifiedHost(name: "office"), unverifiedHost(name: "home"), unverifiedHost(name: "laptop"),
+            unverifiedHost(name: "claude", pluginID: "claude-code"),
+            host(name: "codex-A", user: "A"), host(name: "codex-A-copy", user: "A"), host(name: "codex-B", user: "B"),
+        ]
+        let items = DashboardToolbarItem.items(in: hosts, at: now)
+        #expect(items.count == 4)
+        #expect(items.filter(\.isProviderGroup).count == 2)
+        #expect(items.filter { !$0.isProviderGroup }.count == 2)
+        #expect(items.first { $0.representative.account.label == "A" }?.accounts.first?.group.sources.count == 2)
+        #expect(items.filter { !$0.isProviderGroup }.allSatisfy { $0.representative.remaining == 50 })
+    }
+
+    @Test
+    func unverifiedEntryIdentityAndOrderSurviveHostAndQuotaChanges() throws {
+        var a = unverifiedHost(name: "a", used: 90)
+        let b = unverifiedHost(name: "b", used: 10)
+        let other = host()
+        let initial = DashboardToolbarItem.items(in: [b, other, a], at: now)
+        a.snapshot?.accounts[0].windows[0].usedPercent = 40
+        let reordered = DashboardToolbarItem.items(in: [a, other, b], at: now)
+        #expect(initial.map(\.id) == reordered.map(\.id))
+        #expect(initial.first?.accounts.map(\.id) == reordered.first?.accounts.map(\.id))
+        let removed = DashboardToolbarItem.items(in: [other, b], at: now)
+        #expect(initial.map(\.id) == removed.map(\.id))
+        let group = try #require(removed.first { $0.isProviderGroup })
+        #expect(group.accounts.count == 1)
+    }
+
+    @Test
+    func unsupportedConfigurationsDoNotCreateToolbarEntries() {
+        var unsupported = unverifiedHost(name: "unsupported")
+        unsupported.snapshot?.accounts[0].availability = .unsupported
+        var failed = unverifiedHost(name: "failed")
+        failed.snapshot?.accounts[0].availability = .failed
+        failed.snapshot?.accounts[0].windows = []
+        #expect(DashboardToolbarItem.items(in: [], at: now).isEmpty)
+        #expect(DashboardToolbarItem.items(in: [unsupported], at: now).isEmpty)
+        #expect(DashboardToolbarItem.items(in: [unsupported, failed], at: now).first?.accounts.count == 1)
+    }
 }
