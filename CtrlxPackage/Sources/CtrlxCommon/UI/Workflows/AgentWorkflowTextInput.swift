@@ -9,9 +9,9 @@ import UniformTypeIdentifiers
     struct AgentWorkflowTextInput: NSViewRepresentable {
         let title: String
         @Binding var text: String
+        let isEditable: Bool
         let receive: ([AgentWorkflowImageSource]) -> Void
         var pasteError: (String) -> Void = { _ in }
-        @Environment(\.isEnabled) private var isEnabled
 
         func makeNSView(context: Context) -> NSScrollView {
             let scroll = NSScrollView()
@@ -41,7 +41,8 @@ import UniformTypeIdentifiers
             if view.string != text {
                 view.string = text
             }
-            view.isEditable = isEnabled
+            view.isEditable = isEditable
+            view.isSelectable = true
             view.receive = receive
             view.pasteError = pasteError
             view.setAccessibilityLabel(title)
@@ -123,9 +124,9 @@ import UniformTypeIdentifiers
     struct AgentWorkflowTextInput: UIViewRepresentable {
         let title: String
         @Binding var text: String
+        let isEditable: Bool
         let receive: ([AgentWorkflowImageSource]) -> Void
         var pasteError: (String) -> Void = { _ in }
-        @Environment(\.isEnabled) private var isEnabled
 
         func makeUIView(context: Context) -> TextView {
             let view = TextView()
@@ -145,7 +146,8 @@ import UniformTypeIdentifiers
                 view.text = text
             }
             view.accessibilityLabel = title
-            view.isEditable = isEnabled
+            view.isEditable = isEditable
+            view.isSelectable = true
             view.receive = receive
             view.pasteError = pasteError
         }
