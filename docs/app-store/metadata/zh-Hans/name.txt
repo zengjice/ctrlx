@@ -1,1 +1,1 @@
-CtrlX-Control Agents Workspace
+CtrlX - AI Agent Workbench

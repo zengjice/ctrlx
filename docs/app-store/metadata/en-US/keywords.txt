@@ -1,1 +1,1 @@
-terminal,tmux,remote,coding,workflow,files,agent,developer
+tmux,cli,shell,console,workflow,files,browser,notes,voice,developer,dev,code,workspace,session,chat
