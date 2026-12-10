@@ -6,9 +6,9 @@
 
 **One AI Agent Workbench for your terminal, browser, and iOS Simulator — run on Mac, take over from anywhere.**
 
-Native Swift · Real `tmux` terminal (not a chat wrapper) · End-to-end encrypted · Open source (AGPL-3.0)
+Native Swift · Real `tmux` terminal (not a chat wrapper) · **Cross-Agent Handoff** · End-to-end encrypted · Open source (AGPL-3.0)
 
-[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Supported Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
+[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Cross-Agent Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Supported Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
 
 <sub>**Requirements:** Mac Host needs **Apple Silicon · macOS 26+ · tmux** ｜ Mobile Viewer needs **iOS / iPadOS 18+**. Uses your existing CLI logins or model providers — works completely standalone on a single Mac.</sub>
 
@@ -22,7 +22,7 @@ Start however fits the task — directly from a project terminal, via the global
 
 | How to start | Best for | Entry point |
 | --- | --- | --- |
-| **New Room / Agent terminal** | Day-to-day coding, repo changes, multi-tab & split-tool work | Open a project directory as a **Room** (or pick up an existing `tmux` session) and launch Codex, Claude Code, or other CLI agents |
+| **New Room / Agent terminal** | Day-to-day coding, repo changes, multi-tab & split-tool work | Open a project directory as a **Room** (or pick up an existing `tmux` session) to launch Codex, Claude Code, or Antigravity — and hand off context across agents mid-task anytime |
 | **Summon Orbie globally** | Quick delegation from any Mac app, status checks, rich reports | Press your hotkey from any Mac app (or open on iOS) to chat with **Orbie** and inspect interactive HTML results |
 | **Start an Agent Workflow** | Dev + review + repair with explicit roles and acceptance gates | Launch a saved **Workflow** or built-in template with per-step roles, models, and verified handoffs |
 
@@ -52,7 +52,7 @@ This **66-second walkthrough** starts from an **Orbie** conversation and follows
 
 Most AI coding tools either trap you inside a chat box or scatter your work across a dozen bare terminal tabs. Once you run multiple agents, want to inspect live web or mobile builds, or step away from your desk, context switching breaks down fast.
 
-CtrlX connects the entire loop in four core capabilities:
+CtrlX connects the entire loop in five core capabilities:
 
 ### 1. Beyond bare terminals: agents test what they build, and you take over anytime
 
@@ -81,7 +81,22 @@ Instead of just claiming “fixed,” an agent can directly operate CtrlX’s bu
 
 ---
 
-### 2. Step away from your Mac without stopping the work
+### 2. Hand off context across agents: never get locked into one CLI
+
+Finished designing an architecture in Claude Code and want Codex to implement it? Hit a rate limit mid-task, or want to jump back into your original agent after a detour? With CtrlX, you never have to copy-paste summaries by hand.
+
+- **3×3 handoff across Codex ↔ Claude Code ↔ Antigravity:** Pick a different target agent right inside the unified **Fork panel** (Mac and iOS). Your source session stays alive while the target launches in a new tab, directory, or isolated **Git worktree** with verified native history.
+- **Return to a previous agent with delta-only updates:** Ready to hand work back to an earlier session in the chain? Return directly to that original tab and memory — the Host sends only the new delta since the last handoff, saving tokens and keeping context crisp.
+- **Model-window-aware dynamic budget & item pinning:** No black-box LLM summarization. The Host streams directly from verified native logs and sizes the payload dynamically to the target model’s remaining context window; before confirming, preview items, pin critical turns, and add a continuation prompt.
+- **Multi-hop deduplication + on-demand cold reads:** Multi-hop chains (`Codex → Claude → agy → Codex`) deduplicate automatically with zero nested-envelope bloat. Omitted history remains in a private Host snapshot that the target agent can query on demand via process-authenticated `ctrlx context read`, with a one-click retry/copy banner if startup pauses on a trust or login dialog.
+
+<p align="center">
+  <img src="docs/assets/ctrlx-handoff-en.svg" alt="CtrlX cross-agent context handoff flow: export verified native history from the source agent, apply model-window-aware dynamic budgeting and item pinning in the unified Fork panel, launch a new target agent or return to a previous agent with delta-only updates, and pull omitted history on demand via ctrlx context read" width="100%" />
+</p>
+
+---
+
+### 3. Step away from your Mac without stopping the work
 
 Your agents, source files, browser, and simulator stay running in `tmux` on your **Host Mac**. Pick up the exact same workspace over an end-to-end encrypted connection from your **iPhone, iPad, or another Mac**:
 
@@ -97,7 +112,7 @@ Your agents, source files, browser, and simulator stay running in `tmux` on your
 
 ---
 
-### 3. From solo sessions to coordinated teams: Orbie + Multi-Agent Workflows
+### 4. From solo sessions to coordinated teams: Orbie + Multi-Agent Workflows
 
 When you’re juggling multiple streams — or want development and code review cleanly separated — CtrlX gives you two layers of orchestration:
 
@@ -146,11 +161,11 @@ Instead of relying on one agent to both write and judge its own code, save repea
 
 ---
 
-### 4. Thoughtful details built for heavy daily agent use
+### 5. Thoughtful details built for heavy daily agent use
 
 Beyond the core loop, CtrlX removes the everyday friction of running coding agents all day:
 
-- **Cross-Agent Context Handoff & Quick Fork (Codex ↔ Claude Code ↔ Antigravity):** Want to plan with one agent and implement with another, or switch mid-task when a quota runs dry? Pick a different target agent right inside the unified **Fork panel** (Mac and iOS) to launch a new tab, directory, or **Git worktree** with verified native history while keeping the source session alive — **or return directly to a previous agent in the handoff chain and send only the new delta**. Preview and pin key items, add a continuation prompt, fit the handoff dynamically to the target model’s remaining context window, stay free of nested bloat across multi-hop handoffs, and let the target agent pull omitted details on demand via authenticated `ctrlx context read`. Same-agent forks (including `⌘F` Quick Fork) keep fast native forking plus compatible Provider / authentication switching with Keychain isolation.
+- **⌘F Native Quick Fork + Git Worktree + Isolated Providers:** Interrupted by another bug? Press `⌘F` on a supported agent for a fast native fork, spin up an isolated **Git worktree** right from the Fork menu, and switch compatible API Providers or authentication modes with per-process Mac Keychain isolation.
 - **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice; correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
 - **Shared Room Notes:** Keep text and inline screenshots per project Room, synced incrementally across Mac, iPhone, and iPad with **Active / Pending Acceptance / Done** states — pasting a note into a terminal or Workflow preserves its images.
 - **Unified Dashboard & `ctrlx` CLI:** Monitor Host resources, OTLP session tokens/latency, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools in one view. The bundled `ctrlx` CLI lets scripts and agents control Rooms, Browser, Simulator, Notes, Workflows, on-demand handoff context reads, and `--push` mobile notifications.

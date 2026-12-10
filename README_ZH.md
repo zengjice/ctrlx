@@ -6,9 +6,9 @@
 
 **把终端、浏览器和 iOS 模拟器装进同一个 AI Agent 工作台——Mac 全力跑，手机随时接手。**
 
-原生 Swift · 真实 `tmux` 终端（非聊天套壳） · 端到端加密 · 全栈开源（AGPL-3.0）
+原生 Swift · 真实 `tmux` 终端（非聊天套壳） · **跨 Agent 上下文交接** · 端到端加密 · 开源（AGPL-3.0）
 
-[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
+[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
 
 <sub>**系统要求**：Mac（Host）需 **Apple Silicon · macOS 26+ · tmux** ｜ 移动端（Viewer）需 **iOS / iPadOS 18+**。使用你已有的 CLI 账号或模型服务，单台 Mac 即可完整使用。</sub>
 
@@ -22,7 +22,7 @@
 
 | 开工方式 | 适合场景 | 怎么开始 |
 | --- | --- | --- |
-| **新建 Room / Agent 终端** | 日常编码、改仓库、需要多标签与工具分屏 | 打开项目目录建 **Room**（或接管已有 `tmux`），直接启动 Codex、Claude Code 等真实终端 Agent |
+| **新建 Room / Agent 终端** | 日常编码、改仓库、需要多标签与工具分屏 | 打开项目目录建 **Room**（或接管已有 `tmux`），启动 Codex / Claude Code / Antigravity 等真实终端 Agent，中途可随时跨 Agent 交接上下文 |
 | **唤起全局助理 Orbie** | 随时一句话派活、跨项目查进度、看交互式报告 | 在任意 Mac App 按快捷键（或在手机上）打开 **Orbie** 对话，安排任务、查阅彩色 HTML 结果 |
 | **启动多 Agent Workflow** | 开发 + 评审 + 修复、需要明确分工与验收关口 | 选择模板或已保存的 **Workflow**，一键按角色、模型档位和交接条件启动协作流 |
 
@@ -52,7 +52,7 @@
 
 大多数 AI 编程工具要么把你锁在聊天框里，要么只给你一堆黑框终端标签。当你同时跑着多个 Agent、想亲眼看网页/App 的运行效果、或者离开工位想用手机接着验收时，来回切窗口就会迅速失控。
 
-CtrlX 用四个核心体验把整条开发闭环串在了一起：
+CtrlX 用五个核心体验把整条开发闭环串在了一起：
 
 ### 1. 不止是黑框：让 Agent 亲自验收，你随时接管
 
@@ -81,7 +81,22 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 ---
 
-### 2. 离开电脑不中断：从手机、平板或另一台 Mac 随时接手
+### 2. 跨 Agent 自由接力：告别绑定单一模型，上下文无缝交接
+
+用 Claude Code 理清了复杂架构想换 Codex 落地编码？写到一半某家额度告急，或者想切回原来的 Agent 继续改？在 CtrlX 里，再也不用手动复制粘贴总结前情。
+
+- **3×3 自由互通（Codex ↔ Claude Code ↔ Antigravity）**：在 Mac 与 iOS 统一的 **Fork 面板**中直接选择目标 Agent，保留源会话继续存活，带着经验证的原生历史在新标签页、指定目录或独立 **Git Worktree** 中无缝接力。
+- **切回旧 Agent，只补发增量（Delta）**：多轮切换后再切回交接链里原有的旧会话，保留原标签页与既有记忆，Host 只补发自上次交接以来的新增进展，不重复灌历史、不浪费 Token。
+- **模型窗口感知的动态预算 & 预览置顶**：不靠黑盒二次调模型瞎总结——Host 从源 Agent 原生日志直接流式导出，按目标模型上下文窗口与剩余占用**动态计算预算裁剪**；交接前可展开预览、勾选置顶关键记录并补充续接指令。
+- **多跳防嵌套 + 按需冷回查**：`Codex → Claude → agy → Codex` 多跳接力自动去重杜绝文本套娃；被预算省略的更早记录保存在 Host 私有快照中，目标 Agent 可通过进程树鉴权的 `ctrlx context read` 按需补读，启动遇弹窗阻塞时顶部横幅一键重试或复制。
+
+<p align="center">
+  <img src="docs/assets/ctrlx-handoff-zh.svg" alt="CtrlX 跨 Agent 上下文交接流程：从源 Agent 导出原生历史，经 Fork 面板预览与模型窗口动态预算引擎，无缝接力到新目标 Agent 或切回旧 Agent 仅发增量，并支持 ctrlx context read 按需冷回查" width="100%" />
+</p>
+
+---
+
+### 3. 离开电脑不中断：从手机、平板或另一台 Mac 随时接手
 
 所有 Agent 进程、项目文件、浏览器和模拟器都持续运行在你的 **Host Mac** 的 `tmux` 会话中。你可以放心地离开工位，用 **iPhone、iPad 或另一台 Mac** 加密连回同一个工作现场：
 
@@ -97,7 +112,7 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 ---
 
-### 3. 从单兵到编队：全局助理 Orbie + 可复用多 Agent Workflow
+### 4. 从单兵到编队：全局助理 Orbie + 可复用多 Agent Workflow
 
 当你同时推进多个任务，或者希望把“开发、评审、修复、提交”固定成靠谱的协作机制，CtrlX 提供了两层编排能力：
 
@@ -146,11 +161,11 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 ---
 
-### 4. 为每天重度跑 Agent 打磨的顺手细节
+### 5. 为每天重度跑 Agent 打磨的顺手细节
 
 除了核心闭环，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
 
-- **跨 Agent 上下文交接 & 一键 Fork（Codex ↔ Claude Code ↔ Antigravity）**：讨论方案想换另一款 Agent 落地，或某家额度告急？在 Mac / iOS 统一的 **Fork 面板**里直接选目标 Agent，即可保留源会话，带着经验证的原生历史在新标签页、指定目录或独立 **Git Worktree** 中无缝接力——**也能直接切回交接链里原有的旧 Agent 会话，只补发后续新增的增量上下文（Delta）**。交接前支持预览并勾选置顶关键记录、补充续接指令，按目标模型上下文窗口与剩余占用**动态计算预算裁剪**、多跳接力自动去重防嵌套，目标 Agent 还可通过受鉴权的 `ctrlx context read` 按需补读被省略的历史。同类型 Agent（含 `⌘F` 快捷 Fork）继续享受原生 Fork 与切换兼容 API Provider / 认证方式（凭据仅存本机 Keychain，进程级隔离注入）。
+- **⌘F 原生快捷 Fork + Git Worktree + 多 Provider 隔离**：写到一半临时要修线上 Bug？同类型 Agent 按 `⌘F` 极速原生 Fork，顺手在面板新建独立 **Git Worktree** 隔离改动，还可切换兼容 API Provider 或认证方式（凭据仅存本机 Keychain，进程级隔离注入）。
 - **上下文感知语音输入 + 个人词库**：对着麦克风口述需求，纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
 - **Room 图文便签（Room Notes）**：为每个项目 Room 保存文字与内联截图，在 Mac、iPhone、iPad 间实时增量同步，按 **进行中 / 待验收 / 已完成** 管理要点，粘贴进 Workflow 或终端时保留图片。
 - **统一 Dashboard & `ctrlx` CLI**：一屏掌握 Host 资源、OTLP 会话 Token/耗时，以及多台 Mac 自动去重的 Codex / Claude Code 账号额度与 Antigravity 订阅额度池；自动安装的 `ctrlx` CLI 让脚本和 Agent 自身都能控制 Room、浏览器、模拟器、便签、Workflow、跨 Agent 历史补读与 `--push` 手机推送。

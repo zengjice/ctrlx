@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="296" viewBox="0 0 1140 296" role="img" aria-labelledby="title desc">
+  <title id="title">跨 Agent 上下文交接：Codex、Claude Code 与 Antigravity 之间无缝接力</title>
+  <desc id="desc">三步流程展示 CtrlX 跨 Agent 上下文交接：第一步从保持活体的源 Agent（Codex、Claude Code 或 Antigravity）校验并流式导出原生日志、多跳自动去重；第二步在 Mac 与 iOS 统一的 Fork 面板中按目标模型上下文窗口动态计算预算、支持预览勾选置顶关键记录与续接指令，并保存 Host 私有快照；第三步既可新开目标 Agent（新标签、目录或 Git Worktree），也可切回交接链中的旧 Agent 仅补发新增增量（Delta）。被预算省略的历史可通过进程树鉴权的 ctrlx context read 按需补读。</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1520"/>
+      <stop offset="100%" stop-color="#090E16"/>
+    </linearGradient>
+    <radialGradient id="midGlow" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#8B7AE8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#8B7AE8" stop-opacity="0"/>
+    </radialGradient>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#6EE2B4"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#6ECBF5"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1138.5" height="294.5" rx="18" fill="url(#bg)" stroke="#223042" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1138" height="294" rx="18" fill="url(#midGlow)"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', sans-serif" fill="#F2F6FC">
+
+    <!-- Header -->
+    <text x="28" y="38" font-size="18" font-weight="700" letter-spacing="0.2">跨 Agent 上下文交接：Codex ↔ Claude Code ↔ Antigravity</text>
+
+    <g transform="translate(822 18)">
+      <rect width="290" height="26" rx="13" fill="#132B24" stroke="#2D6D58" stroke-width="1.2"/>
+      <circle cx="15" cy="13" r="3.2" fill="#6EE2B4"/>
+      <text x="26" y="17.2" font-size="11.8" font-weight="600" fill="#8CEBC4">保留源会话 · 支持新标签 / 目录 / Worktree</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- STAGE 1: SOURCE AGENT (x=28..288, w=260)                  -->
+    <!-- ========================================================= -->
+    <g id="stage-source">
+      <rect x="28" y="60" width="260" height="162" rx="13" fill="#112122" stroke="#396B5D" stroke-width="1.3"/>
+      <text x="44" y="86" font-size="14.5" font-weight="700" fill="#8CEBC4">1. 源 Agent 会话</text>
+      <rect x="208" y="69" width="66" height="21" rx="10.5" fill="#17322E" stroke="#306053"/>
+      <text x="241" y="83" text-anchor="middle" font-size="10.8" font-weight="600" fill="#9EEFD0">保持活体</text>
+
+      <!-- Agent pills -->
+      <g font-size="11.5" font-weight="600" fill="#E8F7F0" text-anchor="middle">
+        <rect x="44" y="102" width="62" height="25" rx="6.5" fill="#1C3936" stroke="#457B6C"/>
+        <text x="75" y="118.5">Codex</text>
+
+        <rect x="113" y="102" width="90" height="25" rx="6.5" fill="#1C3936" stroke="#457B6C"/>
+        <text x="158" y="118.5">Claude Code</text>
+
+        <rect x="210" y="102" width="62" height="25" rx="6.5" fill="#1C3936" stroke="#457B6C"/>
+        <text x="241" y="118.5">agy</text>
+      </g>
+
+      <g font-size="11.8" fill="#CBE7DC">
+        <circle cx="50" cy="149" r="2.2" fill="#6EE2B4"/>
+        <text x="60" y="153">核验原生会话日志与空闲态</text>
+
+        <circle cx="50" cy="175" r="2.2" fill="#6EE2B4"/>
+        <text x="60" y="179">按需流式导出 · 不依赖黑盒总结</text>
+
+        <circle cx="50" cy="201" r="2.2" fill="#6EE2B4"/>
+        <text x="60" y="205">多跳接力自动去重，杜绝嵌套套娃</text>
+      </g>
+    </g>
+
+    <!-- Arrow 1 -> 2 -->
+    <g id="arrow-1-2">
+      <path d="M292 141 H340" fill="none" stroke="#6EE2B4" stroke-width="2.2" marker-end="url(#arr-green)"/>
+      <text x="315" y="129" text-anchor="middle" font-size="11" font-weight="600" fill="#8CEBC4">导出</text>
+      <text x="315" y="158" text-anchor="middle" font-size="10.5" fill="#77B89F">原生事实</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- STAGE 2: HOST BUDGET & PREVIEW ENGINE (x=344..726, w=382) -->
+    <!-- ========================================================= -->
+    <g id="stage-engine">
+      <rect x="344" y="60" width="382" height="162" rx="13" fill="#1C1A2F" stroke="#635791" stroke-width="1.4"/>
+      <text x="360" y="86" font-size="14.5" font-weight="700" fill="#D5C8FF">2. Fork 面板预览 · Host 动态预算引擎</text>
+
+      <!-- Row A -->
+      <rect x="358" y="99" width="354" height="34" rx="8" fill="#25223D" stroke="#4D4378"/>
+      <text x="371" y="120" font-size="12" font-weight="700" fill="#EDE7FF">模型窗口感知预算</text>
+      <text x="480" y="120" font-size="11.5" fill="#BFB3E6">按目标窗口与剩余占用动态裁剪</text>
+
+      <!-- Row B -->
+      <rect x="358" y="140" width="354" height="34" rx="8" fill="#25223D" stroke="#4D4378"/>
+      <text x="371" y="161" font-size="12" font-weight="700" fill="#EDE7FF">预览置顶 + 续接指令</text>
+      <text x="498" y="161" font-size="11.5" fill="#BFB3E6">勾选关键记录，自主控制重点</text>
+
+      <!-- Row C -->
+      <rect x="358" y="181" width="354" height="30" rx="8" fill="#211F36" stroke="#453C6B"/>
+      <text x="371" y="200" font-size="11.5" font-weight="600" fill="#CFC4F5">不越权继承凭据 / 权限 · 阻塞时顶部横幅一键重试或复制</text>
+    </g>
+
+    <!-- Arrow 2 -> 3 -->
+    <g id="arrow-2-3">
+      <path d="M730 141 H778" fill="none" stroke="#6ECBF5" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+      <text x="753" y="129" text-anchor="middle" font-size="11" font-weight="600" fill="#8ED7FA">投递</text>
+      <text x="753" y="158" text-anchor="middle" font-size="10.5" fill="#7EAEC8">回执确认</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- STAGE 3: TARGET AGENT CONTINUATION (x=782..1112, w=330)   -->
+    <!-- ========================================================= -->
+    <g id="stage-target">
+      <rect x="782" y="60" width="330" height="162" rx="13" fill="#142332" stroke="#467391" stroke-width="1.4"/>
+      <text x="798" y="86" font-size="14.5" font-weight="700" fill="#92DDFC">3. 目标 Agent 无缝接力</text>
+
+      <!-- Option A: New target -->
+      <rect x="796" y="99" width="302" height="53" rx="9" fill="#1B3044" stroke="#487899"/>
+      <text x="810" y="120" font-size="13" font-weight="700" fill="#F2F6FC">新开目标 Agent（3×3 任意切换）</text>
+      <text x="810" y="140" font-size="11.3" fill="#BBD8EB">新标签 / 目录 / Worktree · 独立 Provider 与认证</text>
+
+      <!-- Option B: Return to previous with delta -->
+      <rect x="796" y="159" width="302" height="53" rx="9" fill="#182D3B" stroke="#3D758F"/>
+      <text x="810" y="180" font-size="13" font-weight="700" fill="#A6E8FF">切回交接链中的旧 Agent（仅发 Delta）</text>
+      <text x="810" y="200" font-size="11.3" fill="#BBD8EB">保留原标签与既有记忆 · 只补发后续新增进展</text>
+    </g>
+
+    <!-- ========================================================= -->
+    <!-- BOTTOM COLD-READ BAR (x=28..1112, y=238..278)             -->
+    <!-- ========================================================= -->
+    <g id="cold-read">
+      <rect x="28" y="238" width="1084" height="40" rx="10" fill="#121C27" stroke="#2D465E" stroke-width="1.2"/>
+
+      <rect x="40" y="247" width="84" height="22" rx="11" fill="#193447" stroke="#3D6B8A"/>
+      <text x="82" y="262" text-anchor="middle" font-size="11.2" font-weight="700" fill="#96DDFA">按需冷回查</text>
+
+      <text x="136" y="262.5" font-size="12" fill="#D0E3F2">被预算省略的更早记录保存在 Host 私有快照中，目标 Agent 可通过进程树鉴权的</text>
+      <rect x="582" y="247" width="138" height="22" rx="5" fill="#1B2A38" stroke="#3B5C78"/>
+      <text x="651" y="262" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#9AE4C6">ctrlx context read</text>
+      <text x="729" y="262.5" font-size="12" fill="#D0E3F2">按需补读</text>
+
+      <text x="1096" y="262.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#89B1CC">Mac · iOS 统一可用</text>
+    </g>
+  </g>
+</svg>
