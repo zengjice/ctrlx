@@ -394,6 +394,11 @@ pane with no local selection, it forwards Command-C unchanged as CSI-u so Codex
 can copy its own composer/transcript selection through the existing clipboard
 path. This applies to local and remote Mac terminals, only in the focused pane;
 it never substitutes Control-C or forwards copy to an ordinary shell.
+Antigravity mouse drags and double/triple clicks also establish a local text
+selection, including inside its prompt box. Command-C copies that selection;
+CtrlX's automatic copying on release follows its copy-on-select setting. Native
+mouse events still reach Antigravity. A plain click keeps its normal cursor/menu
+behavior and does not copy.
 Terminal copy/paste handles plain Command-C and Command-V. Combinations with
 additional Control, Option or Shift modifiers continue to application shortcuts,
 including custom bindings such as Command-Option-V.

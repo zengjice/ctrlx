@@ -189,6 +189,8 @@
         /// Last terminal cell that generated a drag SGR sequence.
         /// Used to suppress redundant events when the cursor stays in the same cell.
         private var lastDragPosition: (col: Int, row: Int)?
+        private var applicationSelectionOrigin: NSEvent?
+        private var mirrorsApplicationSelection = false
 
         private var linkGesture = TerminalLinkGestureState()
         private var linkOwnsMouseSequence = false
@@ -375,6 +377,8 @@
 
         private func forwardMouseDown(_ event: NSEvent) {
             lastDragPosition = nil
+            applicationSelectionOrigin = nil
+            mirrorsApplicationSelection = false
             linkOwnsMouseSequence = false
             if linkGesture.mouseDown(clickCount: event.clickCount) {
                 cancelPendingLinkActivation()
@@ -394,13 +398,25 @@
                 linkOwnsMouseSequence = true
             }
             forwardTerminalMouseEvent(event)
+            if
+                !linkOwnsMouseSequence,
+                let interactive = interactiveView,
+                interactive.scrollingAgentID == "antigravity",
+                interactive.shouldReportMouseEvent(event),
+                event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty {
+                applicationSelectionOrigin = event
+                if event.clickCount > 1 {
+                    forwardTerminalMouseEvent(event, localSelection: true)
+                    mirrorsApplicationSelection = true
+                }
+            }
             onMouseDown?()
         }
 
-        private func forwardTerminalMouseEvent(_ event: NSEvent) {
+        private func forwardTerminalMouseEvent(_ event: NSEvent, localSelection: Bool = false) {
             guard let terminalView else { return }
             let reporting = terminalView.allowMouseReporting
-            if linkOwnsMouseSequence {
+            if linkOwnsMouseSequence || localSelection {
                 terminalView.allowMouseReporting = false
             }
             defer { terminalView.allowMouseReporting = reporting }
@@ -412,6 +428,29 @@
             }
         }
 
+        private func mirrorApplicationSelection(_ event: NSEvent) {
+            guard
+                let origin = applicationSelectionOrigin,
+                let interactive = interactiveView, interactive.scrollingAgentID == "antigravity",
+                interactive.shouldReportMouseEvent(event) else { return }
+            if !mirrorsApplicationSelection {
+                guard
+                    let anchor = NSEvent.mouseEvent(
+                        with: .leftMouseDragged, location: origin.locationInWindow,
+                        modifierFlags: origin.modifierFlags, timestamp: origin.timestamp,
+                        windowNumber: origin.windowNumber, context: nil, eventNumber: origin.eventNumber,
+                        clickCount: origin.clickCount, pressure: origin.pressure
+                    ) else { return }
+                // AGY's composer paints its own selection without copying it.
+                // Keep native mouse delivery, and anchor a local copy selection
+                // at the original press rather than the first crossed cell.
+                forwardTerminalMouseEvent(origin, localSelection: true)
+                forwardTerminalMouseEvent(anchor, localSelection: true)
+                mirrorsApplicationSelection = true
+            }
+            forwardTerminalMouseEvent(event, localSelection: true)
+        }
+
         override func mouseDragged(with event: NSEvent) {
             cancelContentClick()
             if voiceOwnsMouseSequence {
@@ -421,6 +460,7 @@
             }
             linkGesture.mouseDragged()
             cancelPendingLinkActivation()
+            mirrorApplicationSelection(event)
 
             // Only synthesize app-owned drags. Shift bypass and disabled reporting
             // must reach SwiftTerm's local selection path, just like down/up.
@@ -471,6 +511,8 @@
             let shouldActivateLink = linkGesture.mouseUp(clickCount: event.clickCount)
             defer {
                 lastDragPosition = nil
+                applicationSelectionOrigin = nil
+                mirrorsApplicationSelection = false
                 linkOwnsMouseSequence = false
                 interactiveView?.scheduleQuestionCheck()
             }
@@ -504,14 +546,14 @@
                 }
             }
 
-            // Mouse tracking owns the complete press/release and skips auto-copy.
-            // A completed click can still reclaim the viewport after release.
+            // Mouse tracking keeps the complete press/release. AGY's mirrored
+            // local selection can still auto-copy without sending a copy key.
             let reportsMouse = !linkOwnsMouseSequence && interactiveView?.shouldReportMouseEvent(event) == true
             forwardTerminalMouseEvent(event)
 
             // Auto-copy selection to clipboard when mouse is released
             if
-                !reportsMouse,
+                !reportsMouse || mirrorsApplicationSelection,
                 let interactive = interactiveView,
                 interactive.autoCopyOnSelect,
                 interactive.getSelectedTextTrimmed() != nil {

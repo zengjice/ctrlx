@@ -680,6 +680,110 @@
             }
         }
 
+        @Test("Antigravity native drags also provide a local copy selection", arguments: [0, 1], [false, true])
+        func antigravityPromptCopy(paneIndex: Int, automatic: Bool) throws {
+            let clipboard = ClipboardClient.previewValue
+            try withDependencies {
+                $0[ClipboardClient.self] = clipboard
+            } operation: {
+                let (window, panes) = makeTerminalWindow(key: true)
+                defer { withExtendedLifetime(window) { } }
+                let view = panes[paneIndex]
+                view.scrollingAgentID = "antigravity"
+                view.autoCopyOnSelect = automatic
+                enableMouseMode(1_003, in: view)
+                var raw: [Data] = []
+                var keys: [TmuxKey] = []
+                view.onRawInput = { raw.append($0) }
+                view.onInput = { keys += $0 }
+                clipboard.setString("previous clipboard")
+
+                try gesture(
+                    in: view,
+                    steps: [(.leftMouseDown, 1), (.leftMouseDragged, 2), (.leftMouseDragged, 8), (.leftMouseUp, 8)],
+                    modifiers: [], afterStep: { step in
+                        if step == 2 {
+                            view.feed(byteArray: Array("\u{1b}[1;1Halpha \u{1b}[97;44mbravo\u{1b}[0m charlie".utf8)[...])
+                        }
+                    }
+                )
+
+                #expect(view.getSelectedTextTrimmed() == "lpha br")
+                #expect(clipboard.getString() == (automatic ? "lpha br" : "previous clipboard"))
+                #expect(try window.performKeyEquivalent(with: copyEvent(in: window)))
+                #expect(clipboard.getString() == "lpha br")
+                #expect(mouseButtons(raw) == [0, 32, 32, 0])
+                #expect(keys.isEmpty)
+            }
+        }
+
+        @Test("Antigravity native multi-clicks copy words and rows", arguments: [2, 3])
+        func antigravityMultiClickCopy(clickCount: Int) throws {
+            let clipboard = ClipboardClient.previewValue
+            try withDependencies {
+                $0[ClipboardClient.self] = clipboard
+            } operation: {
+                let (window, panes) = makeTerminalWindow()
+                defer { withExtendedLifetime(window) { } }
+                let view = panes[0]
+                view.scrollingAgentID = "antigravity"
+                view.autoCopyOnSelect = true
+                enableMouseMode(1_003, in: view)
+                var raw: [Data] = []
+                view.onRawInput = { raw.append($0) }
+
+                try gesture(in: view, steps: [(.leftMouseDown, 2), (.leftMouseUp, 2)], modifiers: [], clickCount: clickCount)
+
+                #expect(clipboard.getString() == (clickCount == 2 ? "alpha" : "alpha bravo charlie"))
+                #expect(mouseButtons(raw) == [0, 0])
+            }
+        }
+
+        @Test("Antigravity selection copies wide characters in either direction", arguments: [false, true])
+        func antigravityWideSelection(backward: Bool) throws {
+            let clipboard = ClipboardClient.previewValue
+            try withDependencies {
+                $0[ClipboardClient.self] = clipboard
+            } operation: {
+                let (window, panes) = makeTerminalWindow()
+                defer { withExtendedLifetime(window) { } }
+                let view = panes[0]
+                view.scrollingAgentID = "antigravity"
+                view.autoCopyOnSelect = true
+                enableMouseMode(1_003, in: view)
+                view.feed(byteArray: Array("\u{1b}[1;1H\u{1b}[2K甲乙丙 abc".utf8)[...])
+                let start: CGFloat = backward ? 6 : 0
+                let end: CGFloat = backward ? 0 : 6
+                try gesture(in: view, steps: [(.leftMouseDown, start), (.leftMouseDragged, 2), (.leftMouseDragged, end), (.leftMouseUp, end)], modifiers: [])
+
+                #expect(clipboard.getString() == "甲乙丙")
+            }
+        }
+
+        @Test("Antigravity simple clicks keep native input and do not copy")
+        func antigravityClickDoesNotCopy() throws {
+            let clipboard = ClipboardClient.previewValue
+            try withDependencies {
+                $0[ClipboardClient.self] = clipboard
+            } operation: {
+                let (window, panes) = makeTerminalWindow()
+                defer { withExtendedLifetime(window) { } }
+                let view = panes[0]
+                view.scrollingAgentID = "antigravity"
+                view.autoCopyOnSelect = true
+                enableMouseMode(1_003, in: view)
+                var raw: [Data] = []
+                view.onRawInput = { raw.append($0) }
+                clipboard.setString("previous clipboard")
+
+                try gesture(in: view, steps: [(.leftMouseDown, 2), (.leftMouseUp, 2)], modifiers: [])
+
+                #expect(view.getSelectedTextTrimmed() == nil)
+                #expect(clipboard.getString() == "previous clipboard")
+                #expect(mouseButtons(raw) == [0, 0])
+            }
+        }
+
         @Test("Window copy dispatch targets only the focused Codex pane", arguments: [0, 1], [false, true])
         func codexCopy(paneIndex: Int, localSelection: Bool) throws {
             let clipboard = ClipboardClient.previewValue
