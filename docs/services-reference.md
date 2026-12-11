@@ -1187,6 +1187,13 @@ worktree mode and clears the alternate directory. Confirming a directory clears
 the worktree choice. Enter a branch name to preview the new worktree under the
 repository's primary checkout. The branch name also names the new window.
 Window names for existing directories may contain spaces or Unicode.
+For a supported same-type target (Codex, Claude Code or Antigravity), **Use Context
+Fork** sits to the right of **Target Agent**: a native checkbox on Mac and switch
+on iOS. It starts off each time the panel opens. Enabling it creates a fresh
+conversation through the existing context delivery flow and exposes the context
+preview, pinned items and continuation instruction. Turning it off restores native
+Fork. Changing the source or target resets it to off. Older Hosts do not advertise
+`supportsSameAgentContextFork`; Viewers hide the control and reject such requests.
 Multiple Agent panes require a source choice, defaulting to native focus or the active pane.
 Detection without a native conversation UUID is not enough to enable Fork.
 Unavailable Fork actions show whether the Host is offline/outdated, the native

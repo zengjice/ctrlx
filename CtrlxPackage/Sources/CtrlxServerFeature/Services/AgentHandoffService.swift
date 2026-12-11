@@ -482,7 +482,7 @@ final class AgentHandoffService {
         }
 
         let handoffID = UUID()
-        let isPortableSameAgent = targetPluginID == inspection.identity.source.pluginID && !inspection.identity.source.supportsFork
+        let isPortableSameAgent = targetPluginID == inspection.identity.source.pluginID
         let targetMaxInputBytes = targetWorkflow.workflowCapabilities.maximumInputBytes
 
         // Dry-run budget check before creating any git worktree or tmux window.

@@ -18,6 +18,32 @@ private actor ForkPanelBackgroundCaller {
 @MainActor
 @Suite(.serialized)
 struct AgentForkConfigurationTests {
+    @Test("Context Fork keeps Native Fork as the default and requires an updated Host", arguments: ["codex", "claude-code", "antigravity"])
+    func sameAgentContextForkRequest(pluginID: String) throws {
+        let source = try #require(AgentForkSource(pane: pane("%1", index: 1, agent: pluginID)))
+        let prepared = AgentForkPreparation(
+            source: source, worktree: nil,
+            sourceSettings: .init(providerID: "source", modelSelection: nil),
+            handoffTargets: [.init(pluginID: pluginID, displayName: "Agent", isNativeFork: true)]
+        )
+        let config = AgentForkConfiguration(sources: [source], hostSupportsHandoff: true, hostSupportsSameAgentContextFork: true, prepare: { _ in prepared }, fork: { _ in })
+        let native = try config.forkRequest(source: source, preparation: prepared, name: "native", allowUncommittedChanges: false, targetProviderID: "source", targetPluginID: pluginID)
+        #expect(!native.isCrossAgentHandoff && native.useContextFork == nil && native.inheritsSourceConfiguration == true)
+        let context = try config.forkRequest(source: source, preparation: prepared, name: "context", allowUncommittedChanges: false, targetProviderID: "target", targetPluginID: pluginID, useContextFork: true, continuationPrompt: "  Continue work  ", pinnedItemIDs: ["task"])
+        #expect(context.isCrossAgentHandoff && context.useContextFork == true)
+        #expect(context.inheritsSourceConfiguration == nil && context.targetProviderID == "target")
+        #expect(context.continuationPrompt == "Continue work" && context.pinnedItemIDs == ["task"])
+        let oldHost = AgentForkConfiguration(sources: [source], hostSupportsHandoff: true, prepare: { _ in prepared }, fork: { _ in })
+        #expect(throws: AgentForkError.self) {
+            try oldHost.forkRequest(source: source, preparation: prepared, name: "context", allowUncommittedChanges: false, targetProviderID: nil, targetPluginID: pluginID, useContextFork: true)
+        }
+        let busy = AgentForkPreparation(source: source, worktree: nil, handoffTargets: prepared.handoffTargets, handoffUnavailableReason: "Wait for the source Agent to finish.")
+        #expect(throws: AgentForkError.self) {
+            try config.forkRequest(source: source, preparation: busy, name: "context", allowUncommittedChanges: false, targetProviderID: nil, targetPluginID: pluginID, useContextFork: true)
+        }
+        #expect(try config.forkRequest(source: source, preparation: busy, name: "native", allowUncommittedChanges: false, targetProviderID: nil, targetPluginID: pluginID).useContextFork == nil)
+    }
+
     #if os(macOS)
         @Test("Fork displays the native family name and separate effort, falling back for older Hosts", arguments: [nil, "Gemini 4 Neon"] as [String?])
         func nativeSourceModelName(modelName: String?) async throws {
@@ -648,11 +674,16 @@ struct AgentForkConfigurationTests {
         #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true) == nil)
         #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresHandoff: true)?.contains("Update") == true)
 
-        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true, supportsAgentHandoff: true))
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true, supportsAgentHandoff: true, supportsSameAgentContextFork: true))
         #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresHandoff: true) == nil)
+        #expect(store.hostsSupportingSameAgentContextFork.contains("mac"))
 
         store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true))
         #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresHandoff: true)?.contains("Update") == true)
+        #expect(!store.hostsSupportingSameAgentContextFork.contains("mac"))
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsSameAgentContextFork: true))
+        store.clearRooms(for: "mac")
+        #expect(!store.hostsSupportingSameAgentContextFork.contains("mac"))
     }
 
     #if os(macOS)

@@ -13,6 +13,7 @@ public struct AgentForkConfiguration: Identifiable {
     let sources: [AgentForkSource]
     let directorySource: RoomDirectorySource?
     let hostSupportsHandoff: Bool
+    let hostSupportsSameAgentContextFork: Bool
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
@@ -20,12 +21,14 @@ public struct AgentForkConfiguration: Identifiable {
         sources: [AgentForkSource],
         directorySource: RoomDirectorySource? = nil,
         hostSupportsHandoff: Bool = false,
+        hostSupportsSameAgentContextFork: Bool = false,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
         self.sources = sources
         self.directorySource = directorySource
         self.hostSupportsHandoff = hostSupportsHandoff
+        self.hostSupportsSameAgentContextFork = hostSupportsSameAgentContextFork
         self.prepare = prepare
         self.fork = fork
     }
@@ -82,11 +85,19 @@ public struct AgentForkConfiguration: Identifiable {
         allowUncommittedChanges: Bool,
         targetProviderID: String?,
         targetPluginID: String? = nil,
+        useContextFork: Bool = false,
         continuationPrompt: String? = nil,
         pinnedItemIDs: [String] = [],
         returnToHandoffID: UUID? = nil
     ) throws -> ForkAgentSession {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if useContextFork {
+            guard
+                hostSupportsHandoff, hostSupportsSameAgentContextFork,
+                source.supportsHandoff, targetPluginID == source.pluginID, returnToHandoffID == nil else {
+                throw AgentForkError("Context Fork for this Agent is unavailable on this Host.")
+            }
+        }
         if let returnToHandoffID {
             guard
                 hostSupportsHandoff, sources.contains(source), preparation?.source == source,
@@ -131,7 +142,7 @@ public struct AgentForkConfiguration: Identifiable {
         }
 
         let resolvedTargetPluginID = targetPluginID ?? source.pluginID
-        let isCrossAgentHandoff = resolvedTargetPluginID != source.pluginID || !source.supportsFork
+        let isCrossAgentHandoff = useContextFork || resolvedTargetPluginID != source.pluginID || !source.supportsFork
 
         if isCrossAgentHandoff {
             guard hostSupportsHandoff else {
@@ -164,6 +175,7 @@ public struct AgentForkConfiguration: Identifiable {
                 targetProviderID: targetProviderID,
                 inheritsSourceConfiguration: nil,
                 targetPluginID: resolvedTargetPluginID,
+                useContextFork: useContextFork ? true : nil,
                 continuationPrompt: normalizedPrompt,
                 pinnedItemIDs: pinnedItemIDs.isEmpty ? nil : pinnedItemIDs
             )
@@ -234,6 +246,7 @@ public struct AgentForkPanel: View {
     @State private var sourceID: String
     @State private var preparation: AgentForkPreparation?
     @State private var targetPluginID: String
+    @State private var useContextFork = false
     @State private var returnToHandoffID: UUID?
     @State private var forkName = ""
     @State private var destination = AgentForkDestination.currentDirectory
@@ -272,7 +285,7 @@ public struct AgentForkPanel: View {
 
     private var isCrossAgentHandoff: Bool {
         guard let source, configuration.hostSupportsHandoff else { return false }
-        return returnToHandoffID != nil || targetPluginID != source.pluginID || !source.supportsFork
+        return useContextFork || returnToHandoffID != nil || targetPluginID != source.pluginID || !source.supportsFork
     }
 
     private var isPortableSameAgentFork: Bool {
@@ -364,6 +377,7 @@ public struct AgentForkPanel: View {
             showsDirectoryBrowser = false
             isCreatingDirectory = false
             targetProviderID = nil
+            useContextFork = false
             returnToHandoffID = nil
             continuationPrompt = ""
             pinnedItemIDs = []
@@ -394,6 +408,7 @@ public struct AgentForkPanel: View {
         }
         .onChange(of: targetPluginID) { _, next in
             request = nil
+            useContextFork = false
             returnToHandoffID = nil
             // Only clear errors and reapply provider defaults after preparation for the
             // active source has loaded, so programmatic resets during `sourceID` switches
@@ -421,11 +436,21 @@ public struct AgentForkPanel: View {
             request = nil
             errorMessage = nil
             destination = .currentDirectory
+            if returnToHandoffID != nil {
+                useContextFork = false
+            }
+        }
+        .onChange(of: useContextFork) {
+            request = nil
+            errorMessage = nil
+            if let source, let preparation, preparation.source == source {
+                applyDefaultProvider(for: targetPluginID, source: source, preparation: preparation)
+            }
         }
     }
 
     private func applyDefaultProvider(for pluginID: String, source: AgentForkSource, preparation: AgentForkPreparation) {
-        let isHandoff = configuration.hostSupportsHandoff && (pluginID != source.pluginID || !source.supportsFork)
+        let isHandoff = configuration.hostSupportsHandoff && (useContextFork || pluginID != source.pluginID || !source.supportsFork)
         if isHandoff {
             let option = preparation.handoffTargets?.first { $0.pluginID == pluginID }
             targetProviderID = option?.defaultProviderID
@@ -494,14 +519,32 @@ public struct AgentForkPanel: View {
     private var targetAgentFields: some View {
         if let source, !handoffTargets.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Picker("Target Agent", selection: $targetPluginID) {
-                    ForEach(handoffTargets) { option in
-                        Text(targetOptionLabel(option, source: source)).tag(option.pluginID)
+                HStack(spacing: 12) {
+                    Picker("Target Agent", selection: $targetPluginID) {
+                        ForEach(handoffTargets) { option in
+                            Text(targetOptionLabel(option, source: source)).tag(option.pluginID)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(isLaunching)
+                    .accessibilityIdentifier("agentFork.targetAgent")
+                    if
+                        configuration.hostSupportsSameAgentContextFork, source.supportsHandoff,
+                        targetPluginID == source.pluginID, returnToHandoffID == nil {
+                        Toggle("Use Context Fork", isOn: $useContextFork)
+                            .font(.caption)
+                            .fixedSize()
+                        #if os(macOS)
+                            .toggleStyle(.checkbox)
+                        #else
+                            .toggleStyle(.switch)
+                        #endif
+                            .disabled(isLaunching)
+                            .accessibilityIdentifier("agentFork.contextFork")
                     }
                 }
-                .pickerStyle(.menu)
-                .disabled(isLaunching)
-                .accessibilityIdentifier("agentFork.targetAgent")
                 if let reason = selectedTargetOption?.unavailableReason {
                     Label(reason, symbol: .exclamationmarkTriangle)
                         .font(.caption)
@@ -536,7 +579,7 @@ public struct AgentForkPanel: View {
             return "\(option.displayName) (Unavailable)"
         }
         if option.isNativeFork {
-            return "\(option.displayName) (Native Fork)"
+            return "\(option.displayName) (\(useContextFork ? "Context Fork" : "Native Fork"))"
         }
         if option.pluginID == source.pluginID {
             return "\(option.displayName) (Context Handoff)"
@@ -840,6 +883,7 @@ public struct AgentForkPanel: View {
             allowUncommittedChanges: acceptsCleanWorktree,
             targetProviderID: targetProviderID,
             targetPluginID: isCrossAgentHandoff ? targetPluginID : nil,
+            useContextFork: useContextFork,
             continuationPrompt: isCrossAgentHandoff ? continuationPrompt : nil,
             pinnedItemIDs: isCrossAgentHandoff ? orderedPinned : [],
             returnToHandoffID: returnToHandoffID

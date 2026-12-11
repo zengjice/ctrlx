@@ -125,6 +125,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsPaneSplitSizing = false
     public private(set) var hostSupportsAgentForkInheritance = false
     public private(set) var hostSupportsAgentHandoff = false
+    public private(set) var hostSupportsSameAgentContextFork = false
     public private(set) var hostSupportsWorkspaceClipboard = false
     public private(set) var hostSupportsBrowserAudio = false
     public private(set) var hostSupportsBrowserSharing = false
@@ -672,6 +673,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use independent resource tabs."))
         case let .forkAgentSession(spec) where spec.inheritsSourceConfiguration == true && !hostSupportsAgentForkInheritance:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to Fork with the source configuration."))
+        case let .forkAgentSession(spec) where spec.useContextFork == true && !hostSupportsSameAgentContextFork:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Context Fork for the same Agent type."))
         case let .forkAgentSession(spec) where spec.isCrossAgentHandoff && !hostSupportsAgentHandoff:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to hand off conversations across Agents."))
         case .retryAgentHandoffDelivery where !hostSupportsAgentHandoff:
@@ -1565,6 +1568,7 @@ final public class ViewerRelayClient {
             hostSupportsPaneSplitSizing = sessionState.supportsPaneSplitSizing == true
             hostSupportsAgentForkInheritance = sessionState.supportsAgentForkInheritance == true
             hostSupportsAgentHandoff = sessionState.supportsAgentHandoff == true
+            hostSupportsSameAgentContextFork = sessionState.supportsSameAgentContextFork == true
             hostSupportsCtrlXAppUpdate = sessionState.supportsCtrlXAppUpdate == true
             hostSupportsCtrlXAppUpdateCheck = sessionState.supportsCtrlXAppUpdateCheck == true
             ctrlXAppUpdateState = sessionState.ctrlXAppUpdate
@@ -1622,6 +1626,7 @@ final public class ViewerRelayClient {
             hostSupportsPaneSplitSizing = false
             hostSupportsAgentForkInheritance = false
             hostSupportsAgentHandoff = false
+            hostSupportsSameAgentContextFork = false
             logger.info("Host device connected")
             hostSubscriptionInactive = false
 
@@ -1682,6 +1687,7 @@ final public class ViewerRelayClient {
                 hostSupportsPaneSplitSizing = false
                 hostSupportsAgentForkInheritance = false
                 hostSupportsAgentHandoff = false
+                hostSupportsSameAgentContextFork = false
             }
             logger.info(
                 "Received peerHello from host",
@@ -1724,6 +1730,7 @@ final public class ViewerRelayClient {
             hostSupportsPaneSplitSizing = false
             hostSupportsAgentForkInheritance = false
             hostSupportsAgentHandoff = false
+            hostSupportsSameAgentContextFork = false
             quickPhraseSync?.reset()
             logger.info("Host device disconnected")
             isHostConnected = false
@@ -1746,6 +1753,7 @@ final public class ViewerRelayClient {
             hostSupportsPaneSplitSizing = false
             hostSupportsAgentForkInheritance = false
             hostSupportsAgentHandoff = false
+            hostSupportsSameAgentContextFork = false
             quickPhraseSync?.reset()
             logger.info("Host blocked: subscription inactive")
             hostSubscriptionInactive = true
@@ -2136,6 +2144,7 @@ final public class ViewerRelayClient {
         hostSupportsPaneSplitSizing = false
         hostSupportsAgentForkInheritance = false
         hostSupportsAgentHandoff = false
+        hostSupportsSameAgentContextFork = false
         quickPhraseSync?.reset()
         connectionGeneration.invalidate()
         awaitingPong = false

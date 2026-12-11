@@ -200,8 +200,11 @@ public struct ForkAgentSession: CommandSpec, Equatable {
     /// Keep the verified source Provider and invocation instead of launch defaults.
     public let inheritsSourceConfiguration: Bool?
     /// Target Agent plugin ID for cross-Agent handoff or portable same-Agent context fork.
-    /// `nil` (or equal to `source.pluginID` when native Fork is supported) runs native Fork.
+    /// `nil` (or equal to `source.pluginID` without `useContextFork`) runs native Fork.
     public let targetPluginID: String?
+    /// Explicitly use portable context delivery for a same-type Agent.
+    /// Older Hosts ignore this field; Viewers must gate it by Host capability.
+    public let useContextFork: Bool?
     /// Continuation instruction appended to the rendered handoff context.
     public let continuationPrompt: String?
     /// Historical item IDs explicitly pinned by the user into the handoff budget.
@@ -210,7 +213,7 @@ public struct ForkAgentSession: CommandSpec, Equatable {
 
     public var isCrossAgentHandoff: Bool {
         guard let targetPluginID else { return false }
-        return returnToHandoffID != nil || targetPluginID != source.pluginID || !source.supportsFork
+        return useContextFork == true || returnToHandoffID != nil || targetPluginID != source.pluginID || !source.supportsFork
     }
 
     public init(
@@ -222,6 +225,7 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         targetProviderID: String? = nil,
         inheritsSourceConfiguration: Bool? = nil,
         targetPluginID: String? = nil,
+        useContextFork: Bool? = nil,
         continuationPrompt: String? = nil,
         pinnedItemIDs: [String]? = nil,
         returnToHandoffID: UUID? = nil
@@ -234,12 +238,18 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         self.targetProviderID = targetProviderID
         self.inheritsSourceConfiguration = inheritsSourceConfiguration
         self.targetPluginID = targetPluginID
+        self.useContextFork = useContextFork
         self.continuationPrompt = continuationPrompt
         self.pinnedItemIDs = pinnedItemIDs
         self.returnToHandoffID = returnToHandoffID
     }
 
     public func validateName() throws {
+        if useContextFork == true {
+            guard source.supportsHandoff, targetPluginID == source.pluginID, returnToHandoffID == nil else {
+                throw AgentForkError("Context Fork requires a supported same-type Agent and a new conversation.")
+            }
+        }
         if returnToHandoffID != nil {
             guard
                 targetPluginID != nil, windowName == nil, worktree == nil, workingDirectory == nil,

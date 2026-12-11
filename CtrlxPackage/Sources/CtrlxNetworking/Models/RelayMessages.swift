@@ -92,6 +92,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsAgentFork: Bool?
     public let supportsAgentForkInheritance: Bool?
     public let supportsAgentHandoff: Bool?
+    public let supportsSameAgentContextFork: Bool?
     public let supportsAgentRestart: Bool?
     public let supportsAgentLogout: Bool?
     /// Older Hosts ignore a Fork's target directory, so Viewers only expose it
@@ -189,6 +190,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsAgentFork
         case supportsAgentForkInheritance
         case supportsAgentHandoff
+        case supportsSameAgentContextFork
         case supportsAgentRestart
         case supportsAgentLogout
         case supportsAgentForkDirectory
@@ -239,6 +241,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsAgentFork: Bool? = nil,
         supportsAgentForkInheritance: Bool? = nil,
         supportsAgentHandoff: Bool? = nil,
+        supportsSameAgentContextFork: Bool? = nil,
         supportsAgentRestart: Bool? = nil,
         supportsAgentLogout: Bool? = nil,
         supportsAgentForkDirectory: Bool? = nil,
@@ -330,6 +333,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsAgentFork = supportsAgentFork
         self.supportsAgentForkInheritance = supportsAgentForkInheritance
         self.supportsAgentHandoff = supportsAgentHandoff
+        self.supportsSameAgentContextFork = supportsSameAgentContextFork
         self.supportsAgentRestart = supportsAgentRestart
         self.supportsAgentLogout = supportsAgentLogout
         self.supportsAgentForkDirectory = supportsAgentForkDirectory
@@ -385,6 +389,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsAgentFork: supportsAgentFork,
             supportsAgentForkInheritance: supportsAgentForkInheritance,
             supportsAgentHandoff: supportsAgentHandoff,
+            supportsSameAgentContextFork: supportsSameAgentContextFork,
             supportsAgentRestart: supportsAgentRestart,
             supportsAgentLogout: supportsAgentLogout,
             supportsAgentForkDirectory: supportsAgentForkDirectory,

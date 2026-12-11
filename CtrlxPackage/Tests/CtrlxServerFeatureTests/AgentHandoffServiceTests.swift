@@ -223,16 +223,16 @@ struct AgentHandoffServiceTests {
         )
     }
 
-    @Test("A Claude SessionStart without a transcript accepts its first handoff")
-    func firstClaudeHandoffWithoutHistory() async throws {
+    @Test("A fresh Claude conversation accepts cross-type handoff and same-type Context Fork", arguments: ["codex", "claude-code"])
+    func firstClaudeHandoffWithoutHistory(sourcePluginID: String) async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let source = try makeSource()
+        let source = try makeSource(pluginID: sourcePluginID)
         let target = try makeSource(paneID: "%2", pluginID: "claude-code")
         let targetCore = ClaudeCodePluginCore()
         let started = try await targetCore.handleIngress(.init(pluginID: "claude-code", context: ["TMUX_PANE": "%2"], payload: JSONSerialization.data(withJSONObject: ["hook_event_name": "SessionStart", "session_id": target.sessionID, "source": "startup"])))
         #expect(started?.conversationStarted == true && started?.state == .idle)
-        let sourceCore = FakeHandoffCore(pluginID: "codex", items: [.init(id: "task", sequence: 1, kind: .userMessage, role: .user, text: "Continue this task")])
+        let sourceCore = FakeHandoffCore(pluginID: sourcePluginID, items: [.init(id: "task", sequence: 1, kind: .userMessage, role: .user, text: "Continue this task")])
         let box = TestMessageBox()
         let store = AgentHandoffStore(directory: dir.appendingPathComponent("journal"))
         let config = dir.appendingPathComponent("claude-config")
@@ -262,7 +262,7 @@ struct AgentHandoffServiceTests {
         try await withDependencies { $0[AgentForkHistoryClient.self] = .liveValue
             $0[RoomDirectoryClient.self].resolve = { $0 }
         } operation: {
-            _ = try await service.execute(.init(source: source, targetPluginID: "claude-code"))
+            _ = try await service.execute(.init(source: source, targetPluginID: "claude-code", useContextFork: sourcePluginID == "claude-code" ? true : nil))
             let record = try #require(try await store.records().first)
             await service.waitForDelivery(record.id)
             #expect(try await store.record(id: record.id)?.stage == .accepted)
@@ -874,7 +874,7 @@ struct AgentHandoffServiceTests {
         #expect(conflict.error?.code == "invalid_params")
     }
 
-    @Test("AgentForkService routes Antigravity same-Agent to native Fork without double ACP mutation on worktree, and cross-Agent to handoff")
+    @Test("AgentForkService routes native Fork, opted-in same-Agent Context Fork, and cross-Agent handoff separately")
     func antigravityNativeWorktreeForkAndCrossAgentHandoffThroughAgentForkService() async throws {
         actor SideEffectForkCore: AgentSourceSessionForking {
             nonisolated var forkHasSideEffects: Bool {
@@ -948,6 +948,10 @@ struct AgentHandoffServiceTests {
                 ]
             },
             launchTarget: { _, windowName, _, targetPluginID, _ in
+                if targetPluginID == "antigravity" {
+                    #expect(windowName == "Antigravity context fork")
+                    return .init(paneID: "%89", workspacePane: nil)
+                }
                 #expect(targetPluginID == "codex")
                 #expect(windowName == "Codex handoff")
                 return .init(paneID: "%88", workspacePane: nil)
@@ -1007,6 +1011,14 @@ struct AgentHandoffServiceTests {
             ))
             #expect(handoffPane == "%88")
             #expect(nativeLaunchDirs == ["/repo/.worktrees/feat-agy"])
+            let contextRequest = ForkAgentSession(source: agySource, windowName: "Antigravity context fork", targetPluginID: "antigravity", useContextFork: true)
+            let contextPane = try await forkService.fork(contextRequest)
+            #expect(contextPane == "%89")
+            #expect(try await forkService.fork(contextRequest) == "%89")
+            #expect(nativeLaunchDirs == ["/repo/.worktrees/feat-agy"])
+            #expect(await agyForkCore.forkCalls == ["/repo/.worktrees/feat-agy"])
+            let record = try #require(try await store.record(forRequestID: contextRequest.requestID))
+            #expect(record.renderedPrompt.contains("Portable context fork (antigravity -> antigravity"))
         }
         await handoffService.shutdown()
     }

@@ -7918,6 +7918,7 @@ public struct MainView: View {
             sources: sources,
             directorySource: directorySource,
             hostSupportsHandoff: supportsHandoff,
+            hostSupportsSameAgentContextFork: hostID.map { store?.hostsSupportingSameAgentContextFork.contains($0) == true } ?? true,
             prepare: { source in
                 if let hostID {
                     if let reason = agentForkUnavailableReason(hostID: hostID) {

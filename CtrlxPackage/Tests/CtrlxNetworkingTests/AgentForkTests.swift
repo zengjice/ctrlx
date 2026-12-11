@@ -3,6 +3,22 @@ import Testing
 @testable import CtrlxNetworking
 
 struct AgentForkTests {
+    @Test("Same-type Context Fork is explicit, validates its mode, and survives the wire", arguments: ["codex", "claude-code", "antigravity"])
+    func sameAgentContextFork(pluginID: String) throws {
+        let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: pluginID), claudeSessionID: UUID().uuidString)))
+        let native = ForkAgentSession(source: source, targetPluginID: pluginID)
+        #expect(!native.isCrossAgentHandoff && native.useContextFork == nil)
+        let legacy = try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(native))
+        #expect(legacy.useContextFork == nil)
+        let context = ForkAgentSession(source: source, windowName: "context", targetPluginID: pluginID, useContextFork: true, continuationPrompt: "Continue testing", pinnedItemIDs: ["task"])
+        try context.validateName()
+        #expect(context.isCrossAgentHandoff)
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(context)) == context)
+        #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, useContextFork: true).validateName() }
+        #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, inheritsSourceConfiguration: true, targetPluginID: pluginID, useContextFork: true).validateName() }
+        #expect(throws: AgentForkError.self) { try ForkAgentSession(source: source, targetPluginID: pluginID, useContextFork: true, returnToHandoffID: UUID()).validateName() }
+    }
+
     @Test("Fork model names round-trip without changing selection or breaking older peers")
     func sourceModelNameWire() throws {
         let selection = AgentModelSelection(model: "gemini-4-neon-low", effort: "xhigh")
@@ -258,6 +274,7 @@ struct AgentForkTests {
             from: Data(#"{"pairId":"old","paneStates":{},"homeDirectory":"/Host"}"#.utf8)
         )
         #expect(legacyState.supportsAgentHandoff == nil)
+        #expect(legacyState.supportsSameAgentContextFork == nil)
         let handoffStatus = AgentHandoffPaneStatus(
             handoffID: UUID(),
             sourcePluginID: "codex",
@@ -269,10 +286,12 @@ struct AgentForkTests {
         let newState = SessionStateMessage(
             pairId: "host",
             paneStates: ["%3": PaneState(paneId: "%3", sessionName: "work", handoff: handoffStatus)],
-            supportsAgentHandoff: true
+            supportsAgentHandoff: true,
+            supportsSameAgentContextFork: true
         )
         let relayedState = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(newState.withPairId("viewer")))
         #expect(relayedState.supportsAgentHandoff == true)
+        #expect(relayedState.supportsSameAgentContextFork == true)
         #expect(relayedState.paneStates["%3"]?.handoff == handoffStatus)
 
         // Cross-Agent request validation.

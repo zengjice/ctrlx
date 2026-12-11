@@ -4391,6 +4391,7 @@
                     supportsAgentFork: true,
                     supportsAgentForkInheritance: true,
                     supportsAgentHandoff: true,
+                    supportsSameAgentContextFork: true,
                     supportsAgentRestart: true,
                     supportsAgentLogout: true,
                     supportsAgentForkDirectory: true,
