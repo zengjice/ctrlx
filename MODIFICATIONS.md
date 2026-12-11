@@ -7,6 +7,23 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.30 — Context Fork, Agent resume and Mac shortcuts
+
+- Enable **Use Context Fork** to start a fresh conversation with selected
+  context when forking to the same Agent type in Codex, Claude Code or
+  Antigravity. The option is off by default.
+- Keep the live model and reasoning effort when resuming a supported Codex or
+  Claude Code session. Refresh the native conversation identity before
+  renaming an Agent tab.
+- On Mac, Command-N creates a Room note, Command-J toggles its notes panel,
+  and Command-Shift-N opens the New Room picker. Saved custom shortcuts take
+  precedence. The note editor confirms successful copies.
+- Opening an Agent notification on Mac gives keyboard focus to the terminal
+  that sent it. Workflow details wait for Host capabilities to arrive and
+  reload after reconnecting.
+- Read complete local CLI requests and verify Codex Workflow results even when
+  transcript records contain large archived context.
+
 ## 3.1.29 — Orbie and Workflow login recovery
 
 - Orbie and Orbiters show recovery progress in one chat message. After a
