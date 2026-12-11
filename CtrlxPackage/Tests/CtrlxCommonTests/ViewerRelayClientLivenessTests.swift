@@ -69,6 +69,34 @@ struct ViewerRelayClientLivenessTests {
         #expect(!client.hostSupportsSameAgentContextFork)
     }
 
+    @Test("Workflow capabilities remain unknown until the current Host snapshot arrives")
+    func workflowCapabilityReadiness() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient()
+        try await client.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), pairId: "workflow-pair", deviceId: "workflow-viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId, e2eeService: e2ee)
+        defer { Task { await client.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        #expect(!client.hasReceivedSessionState && client.hostAgentWorkflowVersion == nil)
+        try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:])))
+        try #require(await waitUntil { client.hasReceivedSessionState })
+        #expect(client.hostAgentWorkflowVersion == nil, "A received snapshot can confirm a genuinely old Host")
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version)))
+        try #require(await waitUntil { client.hasReceivedSessionState })
+        #expect(client.hostAgentWorkflowVersion == AgentWorkflowWire.version)
+    }
+
     @Test("Room notes are gated on Host capability and reset on disconnect")
     func roomNotesCapability() async throws {
         let upgrades = UpgradeCounter()

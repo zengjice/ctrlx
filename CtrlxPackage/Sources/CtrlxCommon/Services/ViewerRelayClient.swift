@@ -90,6 +90,8 @@ final public class ViewerRelayClient {
     /// Whether the host is currently connected to the relay
     public private(set) var isHostConnected = false
 
+    public private(set) var hasReceivedSessionState = false
+
     public private(set) var hostSupportsTerminalPaste = false
     public private(set) var workspaceInputState = ViewerWorkspaceInputState()
     public private(set) var hostSupportsCodexQuestionAcknowledgement = false
@@ -1572,6 +1574,7 @@ final public class ViewerRelayClient {
             hostSupportsCtrlXAppUpdate = sessionState.supportsCtrlXAppUpdate == true
             hostSupportsCtrlXAppUpdateCheck = sessionState.supportsCtrlXAppUpdateCheck == true
             ctrlXAppUpdateState = sessionState.ctrlXAppUpdate
+            hasReceivedSessionState = true
             onSessionState?(sessionState)
 
         case let .commandResponse(response):
@@ -2208,6 +2211,7 @@ final public class ViewerRelayClient {
     }
 
     private func resetBrowserState() {
+        hasReceivedSessionState = false
         hostSupportsBrowserAudio = false
         browserAudioHandlers.removeAll()
         hostSupportsWorkspaceClipboard = false

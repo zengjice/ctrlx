@@ -36,8 +36,17 @@ struct AgentWorkflowRunView: View {
 
     var body: some View {
         List {
-            AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh, definition: runDefinition)
-                .id("\(endpoint.id):\(hostID):\(runID)")
+            if !endpoint.isReady {
+                Section {
+                    ProgressView(endpoint.isConnected ? "Waiting for Host information…" : "Connecting to Host…")
+                        .accessibilityIdentifier("workflow-run-connecting")
+                    Text("This workflow will load automatically when the Host is ready.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if endpoint.isReady || state != nil {
+                AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh, definition: runDefinition)
+                    .id("\(endpoint.id):\(hostID):\(runID)")
+            }
             if let state {
                 if let output = latestOutput {
                     AgentWorkflowRunOutputView(
@@ -101,11 +110,11 @@ struct AgentWorkflowRunView: View {
                     } footer: {
                         Text("You can use the Agent terminals at any time. Pausing stops new task deliveries; current tasks can still finish. Continue resumes deliveries and retries failed steps, keeping completed results. Ending keeps the Agent tabs and current tasks open.")
                     }
-                    .disabled(changing || !endpoint.isConnected)
+                    .disabled(changing || !endpoint.isReady)
                 } else {
                     Section {
                         Button("Delete run", role: .destructive) { confirmingDelete = true }
-                            .disabled(changing || !endpoint.isConnected)
+                            .disabled(changing || !endpoint.isReady)
                     }
                 }
                 Section("Handoff history") {
@@ -124,10 +133,10 @@ struct AgentWorkflowRunView: View {
                         Text("No tasks have been sent yet.").foregroundStyle(.secondary)
                     }
                 }
-            } else if error == nil {
+            } else if error == nil, endpoint.isReady {
                 ProgressView("Loading workflow…")
             }
-            if let error {
+            if let error, endpoint.isReady {
                 Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             }
         }
@@ -146,14 +155,14 @@ struct AgentWorkflowRunView: View {
                     } label: {
                         Label(title, symbol: paused ? .play : .pause).labelStyle(.iconOnly)
                     }
-                    .disabled(changing || !endpoint.isConnected)
+                    .disabled(changing || !endpoint.isReady)
                     .help(title)
                     .accessibilityValue(state.summary.status.title)
                     .accessibilityIdentifier("workflow-run-control")
                     Button(role: .destructive) { confirmingEnd = true } label: {
                         Label("Stop workflow", symbol: .stopFill).labelStyle(.iconOnly)
                     }
-                    .disabled(changing || !endpoint.isConnected)
+                    .disabled(changing || !endpoint.isReady)
                     .help("End workflow")
                     .accessibilityIdentifier("workflow-run-stop")
                 }
@@ -161,7 +170,7 @@ struct AgentWorkflowRunView: View {
                     taskRefresh += 1
                     Task { await refresh() }
                 } label: { Label("Refresh", symbol: .arrowClockwise) }
-                    .disabled(changing || !endpoint.isConnected)
+                    .disabled(changing || !endpoint.isReady)
                     .accessibilityIdentifier("workflow-run-refresh")
             }
         }
@@ -172,7 +181,7 @@ struct AgentWorkflowRunView: View {
         .confirmationDialog("End this workflow?", isPresented: $confirmingEnd) {
             if let state, !state.summary.status.isTerminal {
                 Button("End workflow", role: .destructive) { change(.end(runID, expectedRevision: state.summary.revision)) }
-                    .disabled(changing || !endpoint.isConnected)
+                    .disabled(changing || !endpoint.isReady)
                     .accessibilityIdentifier("workflow-confirm-end")
             }
         } message: {
@@ -184,7 +193,7 @@ struct AgentWorkflowRunView: View {
             }
         } message: { Text("The configuration and Agent tabs stay available.") }
         .sheet(isPresented: $renewingAuthorization) {
-            AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isConnected, cancel: {
+            AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isReady, cancel: {
                 renewingAuthorization = false
             }, confirm: { expiresAt in
                 guard let state else { return }
@@ -192,8 +201,11 @@ struct AgentWorkflowRunView: View {
                 change(.renewAndResume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt))
             })
         }
-        .task(id: "\(endpoint.id):\(hostID):\(runID):\(scenePhase):\(endpoint.isConnected)") {
+        .task(id: "\(endpoint.id):\(hostID):\(runID):\(scenePhase):\(endpoint.isReady)") {
             guard scenePhase == .active else { return }
+            guard endpoint.isReady else { error = nil
+                return
+            }
             while !Task.isCancelled {
                 await refresh()
                 do { try await clock.sleep(for: .seconds(3)) } catch { return }
@@ -255,7 +267,7 @@ struct AgentWorkflowRunView: View {
     }
 
     private func refresh() async {
-        guard !changing else { return }
+        guard !changing, endpoint.isReady else { return }
         do {
             let response = try await endpoint.request(.run(runID), hostID: hostID)
             guard var updated = response.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
@@ -278,7 +290,7 @@ struct AgentWorkflowRunView: View {
         } catch is CancellationError {
             // Leaving this screen cancels its polling task.
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, endpoint.isReady {
                 self.error = error.localizedDescription
             }
         }
@@ -286,7 +298,7 @@ struct AgentWorkflowRunView: View {
 
     private var notificationToRead: AgentWorkflowNotification? {
         guard
-            detailVisible, scenePhase == .active, endpoint.isConnected, supportsNotificationRead,
+            detailVisible, scenePhase == .active, endpoint.isReady, supportsNotificationRead,
             let event = state?.notification, event.viewedAt == nil,
             event.target.hostID == hostID, event.target.runID == runID,
             event.approvalRequestID == nil, event.action == nil else { return nil }
@@ -384,24 +396,22 @@ private struct AgentWorkflowRunTaskView: View {
                             AgentWorkflowAttachmentLabel(attachment: attachment)
                         #endif
                     }
-                } else if !input.attachmentIDs.isEmpty, error == nil, endpoint.isConnected {
+                } else if !input.attachmentIDs.isEmpty, error == nil, endpoint.isReady {
                     ProgressView("Loading attachments…")
                 }
             }
-            if let error {
+            if let error, endpoint.isReady {
                 Text(error).foregroundStyle(.orange).textSelection(.enabled)
                 Button("Retry loading initial task") { retry += 1 }
-                    .disabled(!endpoint.isConnected)
+                    .disabled(!endpoint.isReady)
                     .accessibilityIdentifier("workflow-run-retry-task")
-            } else if !endpoint.isConnected, input == nil || attachments == nil {
-                Text("Connect to the Host to load the initial task and attachment information.").foregroundStyle(.secondary)
-            } else if input == nil {
+            } else if input == nil, endpoint.isReady {
                 ProgressView("Loading initial task…")
             }
         }
-        .task(id: "\(endpoint.isConnected):\(refresh):\(retry)") {
-            guard endpoint.isConnected, input == nil || attachments == nil else { return }
+        .task(id: "\(endpoint.isReady):\(refresh):\(retry)") {
             error = nil
+            guard endpoint.isReady, input == nil || attachments == nil else { return }
             do {
                 if input == nil {
                     let response = try await endpoint.request(.runDefinition(runID), hostID: hostID)
@@ -419,7 +429,7 @@ private struct AgentWorkflowRunTaskView: View {
             } catch is CancellationError {
                 // Leaving the run or reconnecting cancels the old read.
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, endpoint.isReady {
                     self.error = error.localizedDescription
                 }
             }

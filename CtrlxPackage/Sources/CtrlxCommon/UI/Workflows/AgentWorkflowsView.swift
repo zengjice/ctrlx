@@ -32,7 +32,7 @@ public struct AgentWorkflowsView: View {
                         NavigationLink(value: AgentWorkflowNavigation.Destination.host(endpoint.id)) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(endpoint.name)
-                                Text(endpoint.isConnected ? (endpoint.isSupported ? "Available" : "Update Host to use workflows") : "Offline")
+                                Text(endpoint.isReady ? (endpoint.isSupported ? "Available" : "Update Host to use workflows") : (endpoint.isConnected ? "Loading Host information…" : "Offline"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
