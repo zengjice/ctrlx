@@ -9,6 +9,10 @@ extension AppCoordinator {
         guard !name.isEmpty else { throw AgentWorkflowError("Tab name must not be empty.") }
 
         let active = try? await tmuxService.captureWorkspacePane(target: windowID, expectedServerID: expectedWorkspacePane?.serverID)
+        if let active, windowManager.paneStates[active.info.paneId].flatMap(AgentForkSource.init(pane:)) == nil {
+            windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
+            await refreshAgentCommandIdentity()
+        }
         let pane = active.flatMap { active -> PaneState? in
             guard
                 active.info.isActive, expectedWorkspacePane?.isSameWindow(as: active.identity) ?? true,

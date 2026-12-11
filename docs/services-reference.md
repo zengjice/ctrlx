@@ -425,8 +425,11 @@ older Hosts retain the optional-identity path.
 Saving an Agent tab title also asks the Host to rename the conversation in the
 window's active pane. The Host supports the native rename controls for Codex,
 Claude Code, Antigravity CLI, OpenCode, Pi and Traex on supported CLI versions.
-It verifies the conversation and checks for an idle, empty composer before
-sending input. If the session cannot be renamed, the tab title is saved and
+If the cached pane cannot identify a conversation, it first refreshes tmux
+metadata and restores process-verified identities. It then verifies the
+conversation and checks for an idle, empty composer before sending input.
+This Host path is shared by the main window, detached windows and Viewers.
+If the session cannot be renamed, the tab title is saved and
 current Viewers show the reason.
 
 Session-name editors capture the original session action on Mac and iOS, including
