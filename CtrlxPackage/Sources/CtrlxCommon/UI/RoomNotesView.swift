@@ -18,6 +18,7 @@ public struct RoomNotesView: View {
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
+    @Dependency(\.continuousClock) private var clock
     @State private var notes: [RoomNoteSummary] = []
     @State private var snapshotRevision: UUID?
     @State private var refreshBaseRevision: UUID?
@@ -58,6 +59,8 @@ public struct RoomNotesView: View {
     @State private var presented = true
     @State private var cardsPerPage = 1
     @State private var error: String?
+    @State private var copyError: String?
+    @State private var copyFeedbackID: UUID?
     @FocusState private var listFocused: Bool
 
     public init(
@@ -131,7 +134,7 @@ public struct RoomNotesView: View {
             }
             .buttonStyle(.borderless)
             .padding(20)
-            if let issue = error ?? loadError {
+            if let issue = error ?? copyError ?? loadError {
                 VStack(spacing: 8) {
                     Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
                     Button("Refresh Notes") { Task { await reload(force: true) } }
@@ -254,6 +257,21 @@ public struct RoomNotesView: View {
                 presented = false
                 close()
             }
+            .task(id: copyFeedbackID) {
+                guard let receipt = copyFeedbackID else { return }
+                do { try await clock.sleep(for: .seconds(2)) }
+                catch { return }
+                guard copyFeedbackID == receipt else { return }
+                copyFeedbackID = nil
+            }
+            .onChange(of: editorID) {
+                copyFeedbackID = nil
+                copyError = nil
+            }
+            .onChange(of: editing) {
+                copyFeedbackID = nil
+                copyError = nil
+            }
             .onChange(of: visibleNotes.count) { _, count in
                 selectedIndex = min(selectedIndex, max(0, count - 1))
                 page = selectedIndex / cardsPerPage
@@ -285,13 +303,27 @@ public struct RoomNotesView: View {
                         .help(nextStatus(for: note).actionTitle)
                         .accessibilityHint(nextStatus(for: note).actionTitle)
                         .accessibilityIdentifier("agent-note-editor-done")
-                    Button { copy(draft) } label: {
-                        Label("Copy", symbol: .docOnDoc).labelStyle(.iconOnly)
+                    Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
+                        Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
                             .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless).disabled(!hasContent)
-                    .help("Copy Note").accessibilityLabel("Copy Note")
+                    .help(copyFeedbackID == nil ? "Copy Note" : "Copied").accessibilityLabel("Copy Note")
+                    .accessibilityValue(copyFeedbackID == nil ? "" : "Copied")
                     .accessibilityIdentifier("agent-note-editor-copy")
+                    .overlay(alignment: .top) {
+                        if copyFeedbackID != nil {
+                            Label("Copied", symbol: .checkmark)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(.regularMaterial, in: Capsule())
+                                .fixedSize().offset(y: -36)
+                                .allowsHitTesting(false)
+                                .accessibilityIdentifier("agent-note-copy-feedback")
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copyFeedbackID)
                     Button(role: .destructive) { deleting = note } label: {
                         Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
@@ -490,9 +522,16 @@ public struct RoomNotesView: View {
         page = selection.page
     }
 
-    private func copy(_ content: RoomNoteContent) {
-        do { try clipboard.write(content) }
-        catch { self.error = error.localizedDescription }
+    @discardableResult
+    private func copy(_ content: RoomNoteContent) -> Bool {
+        do {
+            try clipboard.write(content)
+            copyError = nil
+            return true
+        } catch {
+            copyError = error.localizedDescription
+            return false
+        }
     }
 
     private func copySelectedNote() {
