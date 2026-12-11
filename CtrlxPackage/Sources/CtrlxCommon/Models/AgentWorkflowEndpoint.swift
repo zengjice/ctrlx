@@ -9,6 +9,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
     public let name: String
     private let connected: @MainActor @Sendable () -> Bool
     private let supported: @MainActor @Sendable () -> Bool
+    private let ready: @MainActor @Sendable () -> Bool
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
     public var isConnected: Bool {
@@ -19,21 +20,28 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supported()
     }
 
+    public var isReady: Bool {
+        isConnected && ready()
+    }
+
     public init(
         id: String, name: String,
         connected: @escaping @MainActor @Sendable () -> Bool,
         supported: @escaping @MainActor @Sendable () -> Bool,
+        ready: @escaping @MainActor @Sendable () -> Bool = { true },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
         self.id = id
         self.name = name
         self.connected = connected
         self.supported = supported
+        self.ready = ready
         self.perform = perform
     }
 
     public func request(_ operation: ManageAgentWorkflows.Operation, hostID: UUID? = nil) async throws -> AgentWorkflowResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Its workflows continue there.") }
+        guard isReady else { throw AgentWorkflowError("Waiting for the Host's workflow information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to manage Agent workflows.") }
         let command = ManageAgentWorkflows(operation, expectedHostID: hostID)
         guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
@@ -54,7 +62,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
         return Self(
             id: host.id, name: host.displayName,
             connected: { connection?.isHostConnected == true },
-            supported: { connection?.relayClient.hostAgentWorkflowVersion == AgentWorkflowWire.version }
+            supported: { connection?.relayClient.hostAgentWorkflowVersion == AgentWorkflowWire.version },
+            ready: { connection?.relayClient.hasReceivedSessionState == true }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }
             let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 30).get()

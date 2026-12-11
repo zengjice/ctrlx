@@ -30,20 +30,18 @@ struct AgentWorkflowRunOutputView: View {
             if let attachments {
                 ForEach(attachments) { AgentWorkflowAttachmentLabel(attachment: $0) }
             }
-            if let error {
+            if let error, endpoint.isReady {
                 Text(error).foregroundStyle(.orange).textSelection(.enabled)
                 Button("Retry loading output") { retry += 1 }
-                    .disabled(!endpoint.isConnected)
+                    .disabled(!endpoint.isReady)
                     .accessibilityIdentifier("workflow-run-retry-output")
-            } else if !endpoint.isConnected, text == nil || attachments == nil {
-                Text("Connect to the Host to load this output.").foregroundStyle(.secondary)
-            } else if text == nil || attachments == nil {
+            } else if endpoint.isReady, text == nil || attachments == nil {
                 ProgressView("Loading output…")
             }
         }
-        .task(id: "\(endpoint.isConnected):\(refresh):\(retry)") {
-            guard endpoint.isConnected, text == nil || attachments == nil else { return }
+        .task(id: "\(endpoint.isReady):\(refresh):\(retry)") {
             error = nil
+            guard endpoint.isReady, text == nil || attachments == nil else { return }
             do {
                 if text == nil {
                     let value = try await endpoint.text(runID: runID, invocationID: invocation.id, part: .result, hostID: hostID)
@@ -58,7 +56,7 @@ struct AgentWorkflowRunOutputView: View {
             } catch is CancellationError {
                 // A different output or connection cancels the old read.
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, endpoint.isReady {
                     self.error = error.localizedDescription
                 }
             }

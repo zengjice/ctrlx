@@ -9,12 +9,13 @@ struct AgentWorkflowEndpointTests {
     final private class Transport {
         var connected = true
         var supported = true
+        var ready = true
         var response = AgentWorkflowResponse(hostID: UUID())
         var replies: [AgentWorkflowResponse] = []
         var requests: [ManageAgentWorkflows] = []
 
         var endpoint: AgentWorkflowEndpoint {
-            .init(id: "route", name: "Host", connected: { self.connected }, supported: { self.supported }) { command in
+            .init(id: "route", name: "Host", connected: { self.connected }, supported: { self.supported }, ready: { self.ready }) { command in
                 self.requests.append(command)
                 return self.replies.isEmpty ? self.response : self.replies.removeFirst()
             }
@@ -49,6 +50,28 @@ struct AgentWorkflowEndpointTests {
         if !alreadyApplied {
             #expect(transport.requests[1].operation == (paused ? .pause(run.id, expectedRevision: run.revision) : .resume(run.id, expectedRevision: run.revision, roundLimit: nil)))
         }
+    }
+
+    @Test
+    func unknownHostCapabilitiesAreNotReportedAsAnOldHost() async throws {
+        let transport = Transport()
+        transport.ready = false
+        transport.supported = false
+        let endpoint = transport.endpoint
+        #expect(endpoint.isConnected && !endpoint.isReady)
+        do {
+            _ = try await endpoint.request(.run(UUID()))
+            Issue.record("Requests must wait for Host information")
+        } catch {
+            #expect(error.localizedDescription == "Waiting for the Host's workflow information.")
+        }
+        #expect(transport.requests.isEmpty)
+        transport.ready = true
+        #expect(endpoint.isReady)
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.request(.run(UUID())) }
+        #expect(transport.requests.isEmpty)
+        transport.supported = true
+        #expect(try await endpoint.request(.run(UUID())) == transport.response)
     }
 
     @Test

@@ -72,6 +72,7 @@ final public class RoomStore {
     public private(set) var hostsSupportingAgentWindowLaunch: Set<String> = []
     public private(set) var hostsSupportingAgentFork: Set<String> = []
     public private(set) var hostsSupportingAgentHandoff: Set<String> = []
+    public private(set) var hostsSupportingSameAgentContextFork: Set<String> = []
     public private(set) var hostsSupportingAgentRestart: Set<String> = []
     public private(set) var hostsSupportingAgentLogout: Set<String> = []
     public private(set) var hostsSupportingAgentForkDirectory: Set<String> = []
@@ -386,6 +387,11 @@ final public class RoomStore {
         } else {
             hostsSupportingAgentFork.remove(hostId)
         }
+        if state.supportsSameAgentContextFork == true {
+            hostsSupportingSameAgentContextFork.insert(hostId)
+        } else {
+            hostsSupportingSameAgentContextFork.remove(hostId)
+        }
         if state.supportsAgentHandoff == true {
             hostsSupportingAgentHandoff.insert(hostId)
         } else {
@@ -507,6 +513,7 @@ final public class RoomStore {
         hostsSupportingAgentWindowLaunch.remove(hostId)
         hostsSupportingAgentFork.remove(hostId)
         hostsSupportingAgentHandoff.remove(hostId)
+        hostsSupportingSameAgentContextFork.remove(hostId)
         hostsSupportingAgentRestart.remove(hostId)
         hostsSupportingAgentLogout.remove(hostId)
         hostsSupportingAgentForkDirectory.remove(hostId)

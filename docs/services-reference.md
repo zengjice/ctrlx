@@ -1190,6 +1190,13 @@ worktree mode and clears the alternate directory. Confirming a directory clears
 the worktree choice. Enter a branch name to preview the new worktree under the
 repository's primary checkout. The branch name also names the new window.
 Window names for existing directories may contain spaces or Unicode.
+For a supported same-type target (Codex, Claude Code or Antigravity), **Use Context
+Fork** sits to the right of **Target Agent**: a native checkbox on Mac and switch
+on iOS. It starts off each time the panel opens. Enabling it creates a fresh
+conversation through the existing context delivery flow and exposes the context
+preview, pinned items and continuation instruction. Turning it off restores native
+Fork. Changing the source or target resets it to off. Older Hosts do not advertise
+`supportsSameAgentContextFork`; Viewers hide the control and reject such requests.
 Multiple Agent panes require a source choice, defaulting to native focus or the active pane.
 Detection without a native conversation UUID is not enough to enable Fork.
 Unavailable Fork actions show whether the Host is offline/outdated, the native
@@ -2062,6 +2069,11 @@ formats the context before local delivery, encrypted live messages and APNs;
 Mac live receivers preserve the subtitle and can add context for older Hosts
 when pane metadata is available. Missing metadata preserves the original copy.
 Locally generated CLI notifications and terminal OSC copy keep their existing semantics.
+
+On Mac, opening an Agent notification selects its terminal and prepares its native
+first responder before activating the owning window. An already focused terminal
+in the other split must not retain keyboard focus when the window comes forward.
+Local Host and Mac Viewer use the same Host-scoped focus request.
 
 The Workflow editor's **Notify when individual Agents finish** switch is off by
 default, including for existing workflows. The Host sends a single **Workflow

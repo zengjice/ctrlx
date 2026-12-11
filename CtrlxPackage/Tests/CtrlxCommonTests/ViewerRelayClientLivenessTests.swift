@@ -32,6 +32,71 @@ import Vapor
 )
 @MainActor
 struct ViewerRelayClientLivenessTests {
+    @Test("Same-type Context Fork never reaches a Host without the explicit capability")
+    func sameAgentContextForkCapability() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(pairedDevice: .init(id: "context-pair", hostName: "Host", username: "test", partnerPublicKey: key.base64EncodedString(), partnerPublicKeyId: "host-key"), e2eeService: e2ee)
+        let client = connection.relayClient
+        try await connection.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), deviceId: "context-viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId)
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true)))
+        try #require(await waitUntil { client.isHostConnected && client.hostSupportsAgentHandoff })
+        let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString)))
+        let request = ForkAgentSession(source: source, targetPluginID: "codex", useContextFork: true)
+        let before = upgrades.inboundFrames
+        if
+            case let .failure(error as ViewerRelayClientError) = await client.sendCommand(request, paneId: "", timeout: 0.2),
+            case let .commandFailed(message) = error {
+            #expect(message.contains("Context Fork"))
+        } else {
+            Issue.record("Context Fork must be refused before transmission to an older Host")
+        }
+        #expect(upgrades.inboundFrames == before)
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true, supportsSameAgentContextFork: true)))
+        try #require(await waitUntil { client.hostSupportsSameAgentContextFork })
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true)))
+        try #require(await waitUntil { !client.hostSupportsSameAgentContextFork })
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsSameAgentContextFork: true)))
+        try #require(await waitUntil { client.hostSupportsSameAgentContextFork })
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hostSupportsSameAgentContextFork)
+    }
+
+    @Test("Workflow capabilities remain unknown until the current Host snapshot arrives")
+    func workflowCapabilityReadiness() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient()
+        try await client.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), pairId: "workflow-pair", deviceId: "workflow-viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId, e2eeService: e2ee)
+        defer { Task { await client.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        #expect(!client.hasReceivedSessionState && client.hostAgentWorkflowVersion == nil)
+        try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:])))
+        try #require(await waitUntil { client.hasReceivedSessionState })
+        #expect(client.hostAgentWorkflowVersion == nil, "A received snapshot can confirm a genuinely old Host")
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version)))
+        try #require(await waitUntil { client.hasReceivedSessionState })
+        #expect(client.hostAgentWorkflowVersion == AgentWorkflowWire.version)
+    }
+
     @Test("Room notes are gated on Host capability and reset on disconnect")
     func roomNotesCapability() async throws {
         let upgrades = UpgradeCounter()

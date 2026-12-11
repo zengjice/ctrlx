@@ -2034,6 +2034,7 @@
                 ),
                 directorySource: directorySource,
                 hostSupportsHandoff: supportsHandoff,
+                hostSupportsSameAgentContextFork: roomStore.hostsSupportingSameAgentContextFork.contains(hostId),
                 prepare: { source in
                     if let reason = agentForkUnavailableReason() {
                         throw AgentForkError(reason)

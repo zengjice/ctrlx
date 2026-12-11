@@ -298,6 +298,11 @@ to rewrite, preserving their contents after a downgrade.
 The editor's Copy and **Save & Close** actions are matching icon-only buttons:
 two documents for Copy and a downward arrow into a tray for saving and closing.
 They retain accessible labels and Mac tooltips.
+After the editor successfully copies a note, a **Copied** bubble appears above
+the Copy button and its icon briefly changes to a checkmark on Mac and iOS.
+The feedback clears after two seconds; another click restarts that interval.
+It does not intercept editing or other controls, and a failed copy shows the
+existing error without success feedback.
 Use **Save & Close** to finish;
 on Mac, **Escape** and **Command-Return** also save and close. **Command-S** saves
 without closing. **Command-N** saves the current draft before opening the next
