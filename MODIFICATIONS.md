@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.29 — Orbie and Workflow login recovery
+
+- Orbie and Orbiters show recovery progress in one chat message. After a
+  recognized login failure, they reopen the original conversation and retry
+  the last failed message once. New input gives control back to you.
+- Workflows can recover from a recognized login failure and retry the affected
+  step once per round. Completed steps keep their results and attachments.
+  If login fails again, sign in and choose **Continue**.
+- During automatic recovery, CtrlX can skip Codex's startup update prompt
+  once so the original conversation can reopen.
+
 ## 3.1.28 — Incremental Agent handoff and text selection
 
 - Return to a verified previous Agent conversation in its existing tab and
