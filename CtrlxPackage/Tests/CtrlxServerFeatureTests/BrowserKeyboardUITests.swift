@@ -80,6 +80,8 @@ struct BrowserKeyboardUITests {
             _ = anchor.handle(key)
         }
         #expect(left == 1 && right == 1)
+        #expect(BrowserKeyboardShortcut.reload(in: window))
+        #expect(left == 1 && right == 2)
         #expect(Set(anchors(in: root).map(ObjectIdentifier.init)) == Set(mounted.map(ObjectIdentifier.init)))
     }
 

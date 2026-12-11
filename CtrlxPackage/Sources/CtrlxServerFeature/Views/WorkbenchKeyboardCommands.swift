@@ -1,3 +1,4 @@
+import AppKit
 import CtrlxCommon
 import SwiftUI
 
@@ -15,7 +16,7 @@ public struct WorkbenchKeyboardCommands: Commands {
             Button("New Room") { actions?.newLocalRoom?() }
                 .macKeyboardShortcut(.newRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newLocalRoom == nil)
-            Button("New Terminal") { actions?.newTerminal?() }
+            Button("New Terminal Split") { actions?.newTerminal?() }
                 .macKeyboardShortcut(.newTerminal, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newTerminal == nil)
                 .help("Open a terminal below the focused pane (1:5)")
@@ -27,7 +28,7 @@ public struct WorkbenchKeyboardCommands: Commands {
             Button("New Room Note") { actions?.newAgentNote?() }
                 .macKeyboardShortcut(.newAgentNote, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newAgentNote == nil)
-            Button("Show Room Notes") { actions?.showAgentNotes?() }
+            Button("Show / Hide Room Notes") { actions?.showAgentNotes?() }
                 .macKeyboardShortcut(.showAgentNotes, settings: settings.keyboardShortcuts)
                 .disabled(actions?.showAgentNotes == nil)
         }
@@ -74,10 +75,14 @@ public struct WorkbenchKeyboardCommands: Commands {
             Button("Reset Font Size") { settings.resetFontSize() }
                 .macKeyboardShortcut(.resetFont, settings: settings.keyboardShortcuts)
             Divider()
-            Button("Refresh Rooms") {
+            Button(actions?.reloadsBrowser == true ? "Reload Page" : "Refresh Rooms") {
+                if let window = NSApp.keyWindow, BrowserKeyboardShortcut.reload(in: window) {
+                    return
+                }
                 NotificationCenter.default.post(name: .refreshPaneList, object: nil)
             }
             .macKeyboardShortcut(.refresh, settings: settings.keyboardShortcuts)
+            .disabled(actions == nil)
             Divider()
             Toggle("Show Status Bar", isOn: Bindable(settings).showStatusBar)
                 .macKeyboardShortcut(.showStatusBar, settings: settings.keyboardShortcuts)

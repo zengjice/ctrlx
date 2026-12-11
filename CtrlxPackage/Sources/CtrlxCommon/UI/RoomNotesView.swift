@@ -9,9 +9,12 @@ import SwiftUI
 
 @MainActor
 public struct RoomNotesView: View {
+    public enum PresentationAction: Sendable { case newNote, showList, toggleList }
+
     let access: RoomNotesAccess
     let title: String
     let registerClose: (@escaping (Bool) async -> Bool) -> Void
+    let registerPresentation: (@escaping @MainActor (PresentationAction) async -> Bool) -> Void
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
@@ -21,6 +24,7 @@ public struct RoomNotesView: View {
     private struct RefreshID: Equatable {
         let revision: UUID?
         let busy: Bool
+        let presented: Bool
     }
 
     private struct CardPageID: Hashable {
@@ -51,6 +55,8 @@ public struct RoomNotesView: View {
     @State private var page = 0
     @State private var expanded = false
     @State private var closing = false
+    @State private var presented = true
+    @State private var cardsPerPage = 1
     @State private var error: String?
     @FocusState private var listFocused: Bool
 
@@ -59,11 +65,13 @@ public struct RoomNotesView: View {
         title: String,
         newNote: Bool,
         registerClose: @escaping (@escaping (Bool) async -> Bool) -> Void = { _ in },
+        registerPresentation: @escaping (@escaping @MainActor (PresentationAction) async -> Bool) -> Void = { _ in },
         close: @escaping () -> Void
     ) {
         self.access = access
         self.title = title
         self.registerClose = registerClose
+        self.registerPresentation = registerPresentation
         self.close = close
         _editing = State(initialValue: newNote)
     }
@@ -99,7 +107,7 @@ public struct RoomNotesView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if showingDone, !editing {
-                    Button { showingDone = false } label: { Symbols.chevronLeft.image }
+                    Button { changeFilter(showingDone: false) } label: { Symbols.chevronLeft.image }
                         .help("Show active notes").accessibilityLabel("Show Active Notes")
                 }
                 Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
@@ -177,6 +185,21 @@ public struct RoomNotesView: View {
         #if os(macOS)
             .interactiveDismissDisabled(editing && hasContent || busy)
             .onExitCommand { Task { _ = await finish(animated: true) } }
+            .background {
+                if editing {
+                    Button("Save Note") { Task { await saveInPlace() } }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .hidden().accessibilityHidden(true)
+                } else {
+                    Button("Copy Note", action: copySelectedNote)
+                        .keyboardShortcut("c", modifiers: .command)
+                        .disabled(visibleNotes.isEmpty || contentRequest != nil)
+                        .hidden().accessibilityHidden(true)
+                    Button("Hide Notes") { Task { _ = await finish(animated: true) } }
+                        .noteKeyboardShortcut(.showAgentNotes)
+                        .hidden().accessibilityHidden(true)
+                }
+            }
         #else
             .background {
                 RoomNotesSheetDismissal(saveBeforeDismiss: editing && hasContent || busy) {
@@ -185,9 +208,25 @@ public struct RoomNotesView: View {
                 .frame(width: 0, height: 0)
             }
         #endif
-            .onAppear { registerClose { animated in await finish(animated: animated) } }
-            .task(id: RefreshID(revision: access.revision(), busy: busy)) {
-                guard !busy else { return }
+            .onAppear {
+                registerClose { animated in await finish(animated: animated) }
+                registerPresentation { action in
+                    if case .toggleList = action, !editing {
+                        _ = await finish(animated: true)
+                        return false
+                    }
+                    closing = false
+                    presented = true
+                    switch action {
+                    case .newNote: await beginNew()
+                    case .showList,
+                         .toggleList: await showList()
+                    }
+                    return true
+                }
+            }
+            .task(id: RefreshID(revision: access.revision(), busy: busy, presented: presented)) {
+                guard !busy, presented else { return }
                 await reload()
             }
             .task(id: contentRequest?.id) {
@@ -212,11 +251,12 @@ public struct RoomNotesView: View {
                 guard closing else { return }
                 do { try await Task.sleep(for: .milliseconds(reduceMotion ? 70 : 200)) }
                 catch { return }
+                presented = false
                 close()
             }
-            .onChange(of: visibleNotes.count) { _, count in selectedIndex = min(selectedIndex, max(0, count - 1)) }
-            .onChange(of: showingDone) { _, _ in page = 0
-                selectedIndex = 0
+            .onChange(of: visibleNotes.count) { _, count in
+                selectedIndex = min(selectedIndex, max(0, count - 1))
+                page = selectedIndex / cardsPerPage
             }
     }
 
@@ -378,7 +418,7 @@ public struct RoomNotesView: View {
                         } label: { Symbols.chevronRight.image }
                             .disabled(currentPage == pageCount - 1).accessibilityLabel("Next Notes")
                     }
-                    Button { showingDone.toggle() } label: {
+                    Button { changeFilter(showingDone: !showingDone) } label: {
                         Symbols.trash.image
                             .font(.system(size: 28, weight: .regular))
                             .symbolRenderingMode(.hierarchical)
@@ -413,9 +453,10 @@ public struct RoomNotesView: View {
                 open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
                 return .handled
             }
-            #if os(iOS)
-            .onChange(of: pageSize) { _, size in page = selectedIndex / size }
-            #endif
+            .onChange(of: pageSize, initial: true) { _, size in
+                cardsPerPage = size
+                page = selectedIndex / size
+            }
             .task(id: CardPageID(page: currentPage, showingDone: showingDone)) {
                 expanded = false
                 await Task.yield()
@@ -454,11 +495,29 @@ public struct RoomNotesView: View {
         catch { self.error = error.localizedDescription }
     }
 
+    private func copySelectedNote() {
+        guard !editing, !visibleNotes.isEmpty, !busy, !closing, contentRequest == nil else { return }
+        contentRequest = .init(note: visibleNotes[min(selectedIndex, visibleNotes.count - 1)], copy: true)
+    }
+
+    private func changeFilter(showingDone: Bool) {
+        self.showingDone = showingDone
+        selectedIndex = 0
+        page = 0
+    }
+
     private func updateNotes(_ operation: ManageRoomNotes.Operation) async throws {
         let observedRevision = access.revision()
         let loaded = try await access.load(operation)
         try Task.checkCancellation()
+        let selectedID = !editing && visibleNotes.indices.contains(selectedIndex) ? visibleNotes[selectedIndex].id : nil
         notes = loaded.notes
+        if let selectedID, let index = visibleNotes.firstIndex(where: { $0.id == selectedID }) {
+            selectedIndex = index
+        } else {
+            selectedIndex = min(selectedIndex, max(0, visibleNotes.count - 1))
+        }
+        page = selectedIndex / cardsPerPage
         snapshotRevision = loaded.revision
         refreshBaseRevision = observedRevision
     }
@@ -503,9 +562,17 @@ public struct RoomNotesView: View {
         if animated {
             withAnimation(.easeOut(duration: 0.18)) { closing = true }
         } else {
+            presented = false
             close()
         }
         return true
+    }
+
+    private func saveInPlace() async {
+        guard !busy, !closing else { return }
+        busy = true
+        defer { busy = false }
+        _ = await saveDraft()
     }
 
     private func beginNew() async {
@@ -528,10 +595,13 @@ public struct RoomNotesView: View {
         busy = true
         defer { busy = false }
         guard await saveDraft() else { return }
+        if editing, let note = notes.first(where: { $0.id == noteID }) {
+            showingDone = note.isCompleted
+            selectedIndex = visibleNotes.firstIndex(where: { $0.id == note.id }) ?? 0
+            page = selectedIndex / cardsPerPage
+        }
         editing = false
-        expanded = false
-        page = 0
-        selectedIndex = 0
+        listFocused = true
     }
 
     private func open(_ note: RoomNoteSummary) {
@@ -700,9 +770,9 @@ private extension View {
     func noteKeyboardShortcut(_ action: NoteShortcut) -> some View {
         #if os(macOS)
             switch action {
-            case .showAgentNotes: macKeyboardShortcut(.showAgentNotes)
-            case .newAgentNote: macKeyboardShortcut(.newAgentNote)
-            case .closeTab: macKeyboardShortcut(.closeTab)
+            case .showAgentNotes: macKeyboardShortcut(.showAgentNotes).macShortcutHelp("Show / Hide Notes", action: .showAgentNotes)
+            case .newAgentNote: macKeyboardShortcut(.newAgentNote).macShortcutHelp("New Note", action: .newAgentNote)
+            case .closeTab: macKeyboardShortcut(.closeTab).macShortcutHelp("Save and close", action: .closeTab)
             }
         #else
             self

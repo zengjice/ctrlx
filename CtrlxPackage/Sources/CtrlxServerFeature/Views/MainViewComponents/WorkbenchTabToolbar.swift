@@ -28,7 +28,7 @@ struct WorkbenchTabToolbar: View {
             }
             RoomNotesButton { showNotes?(false) }
                 .disabled(showNotes == nil)
-                .help("Show this Room's notes")
+                .macShortcutHelp("Show this Room's notes", action: .showAgentNotes)
                 .accessibilityIdentifier("agent-notes-open")
             Group {
                 if files.count > 1 {
@@ -61,6 +61,7 @@ struct WorkbenchTabToolbar: View {
                 }
                 Button { showNotes?(true) } label: { Label("New Note", symbol: .noteText) }
                     .disabled(showNotes == nil)
+                    .macShortcutHelp("New Note", action: .newAgentNote)
                     .accessibilityIdentifier("workbench-new-note")
             } label: { Label("New Tab", symbol: .plus) }
                 .help("Create an Agent, Terminal, resource tab or note")

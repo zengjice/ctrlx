@@ -1059,6 +1059,7 @@ public struct MainView: View {
     public var body: some View {
         paneLifecycle
             .environment(\.macKeyboardShortcuts, settings.keyboardShortcuts)
+            .background(AgentNotesWindowAnchor(controller: agentNotesPanel).frame(width: 0, height: 0))
             .modifier(RemoteRoomStructureModifier(
                 structure: RemoteRoomStructure(panes: coordinator.remoteRoomStore?.paneStates ?? [:], scopes: coordinator.remoteRoomStore?.workspaceCatalogsByHost.mapValues(\.scope) ?? [:]),
                 browserCatalogs: remoteBrowserCatalogs,
@@ -1219,8 +1220,8 @@ public struct MainView: View {
         let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !isPresentingRoomPicker ? openRoomSwitcher : nil
         let voice: (@MainActor () -> Void)? = settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
-        let newNote: (@MainActor () -> Void)? = roomNoteTarget == nil ? nil : { @MainActor in showRoomNotes(newNote: true) }
-        let showNotes: (@MainActor () -> Void)? = roomNoteTarget == nil ? nil : { @MainActor in showRoomNotes(newNote: false) }
+        let newNote: (@MainActor () -> Void)? = roomNoteTarget == nil || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: true) }
+        let showNotes: (@MainActor () -> Void)? = roomNoteTarget == nil || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: false, toggle: true) }
         return MenuCommandsModifier(
             onOpenContentSearch: { handleOpenContentSearch() },
             tabCount: navigableTabCount,
@@ -1239,7 +1240,8 @@ public struct MainView: View {
             onToggleVoiceInput: voice,
             allowsRoomNavigation: detachedWorkspace == nil && !isPresentingRoomPicker,
             onNewAgentNote: newNote,
-            onShowAgentNotes: showNotes
+            onShowAgentNotes: showNotes,
+            reloadsBrowser: menuBrowserIsSelected
         )
     }
 
@@ -3704,6 +3706,13 @@ public struct MainView: View {
         currentRoomTabs?.isSplit == true && currentRoomTabs?.isRightPaneFocused == true
     }
 
+    private var menuBrowserIsSelected: Bool {
+        guard let tabs = currentRoomTabs else { return false }
+        let selected = targetsRightPane ? tabs.selectedRight : tabs.selectedBrowserTabId.map(TabDragPayload.browser)
+        guard case let .browser(id) = selected else { return false }
+        return tabs.agentBrowserStates[id] != nil || tabs.remoteBrowserTabs[id] != nil || tabs.browserStates[id] != nil
+    }
+
     private var menuTerminalWindowID: String? {
         if targetsRightPane {
             return currentRoomTabs?.selectedRight?.windowId
@@ -3741,12 +3750,12 @@ public struct MainView: View {
         return (.init(hostID: nil, roomID: roomID), room.sessionName)
     }
 
-    private func showRoomNotes(newNote: Bool) {
+    private func showRoomNotes(newNote: Bool, toggle: Bool = false) {
         guard let target = roomNoteTarget else { return }
         let scope = target.scope
         let access = coordinator.roomNotesAccess(for: scope)
         Task {
-            await agentNotesPanel.show(access: access, title: target.title, newNote: newNote, shortcuts: settings.keyboardShortcuts)
+            await agentNotesPanel.show(scope: scope, access: access, title: target.title, newNote: newNote, toggle: toggle, shortcuts: settings.keyboardShortcuts)
         }
     }
 

@@ -8,6 +8,17 @@
         case back
         case forward
 
+        @MainActor
+        public static func reload(in window: NSWindow) -> Bool {
+            func reload(in view: NSView) -> Bool {
+                if let anchor = view as? BrowserKeyboardShortcutView, anchor.handle(.reload) {
+                    return true
+                }
+                return view.subviews.contains { reload(in: $0) }
+            }
+            return window.contentView.map { reload(in: $0) } ?? false
+        }
+
         private var action: MacShortcutAction {
             switch self {
             case .reload: .refresh
@@ -107,16 +118,22 @@
 
         func handle(_ event: NSEvent) -> NSEvent? {
             guard
-                let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil,
-                !isHiddenOrHasHiddenAncestor, isActive,
+                event.window === window,
                 let shortcut = BrowserKeyboardShortcut.matching(event, settings: settings) else { return event }
+            return handle(shortcut) ? nil : event
+        }
+
+        func handle(_ shortcut: BrowserKeyboardShortcut) -> Bool {
+            guard
+                let window, window.isKeyWindow, window.attachedSheet == nil,
+                !isHiddenOrHasHiddenAncestor, isActive else { return false }
             if isEnabled {
                 perform(shortcut)
                 if shortcut == .focusAddress, let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
                     editor.selectAll(nil)
                 }
             }
-            return nil
+            return true
         }
 
         func stop() {

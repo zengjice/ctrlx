@@ -109,10 +109,10 @@
         public var title: String {
             switch self {
             case .newRoom: "New Room"
-            case .newTerminal: "New Terminal"
+            case .newTerminal: "New Terminal Split"
             case .fork: "Fork in Place"
             case .newAgentNote: "New Room Note"
-            case .showAgentNotes: "Show Room Notes"
+            case .showAgentNotes: "Show / Hide Room Notes"
             case .switchRoom: "Switch Room"
             case .previousRoom: "Previous Room"
             case .nextRoom: "Next Room"
@@ -173,11 +173,11 @@
 
         public var defaultBinding: MacKeyBinding {
             switch self {
-            case .newRoom: .init("n")
+            case .newRoom: .init("n", modifiers: [.command, .shift])
             case .newTerminal: .init("t")
             case .fork: .init("f")
-            case .newAgentNote: .init("n", modifiers: [.command, .shift])
-            case .showAgentNotes: .init("n", modifiers: [.command, .option])
+            case .newAgentNote: .init("n")
+            case .showAgentNotes: .init("j")
             case .switchRoom: .init("p")
             case .previousRoom: .init("\u{f700}", modifiers: [.command, .option])
             case .nextRoom: .init("\u{f701}", modifiers: [.command, .option])
@@ -193,13 +193,13 @@
                  .tab8,
                  .tab9: .init(String(rawValue.suffix(1)))
             case .closeTab: .init("w")
-            case .findInFiles: .init("f", modifiers: [.command, .option])
-            case .voiceInput: .init("m", modifiers: [.command, .option])
+            case .findInFiles: .init("f", modifiers: [.command, .shift])
+            case .voiceInput: .init("m", modifiers: [.command, .shift])
             case .increaseFont: .init("+")
             case .decreaseFont: .init("-")
             case .resetFont: .init("0")
             case .refresh: .init("r")
-            case .showStatusBar: .init("s", modifiers: [.command, .option])
+            case .showStatusBar: .init("/")
             case .showRooms: .init("p", modifiers: [.command, .option])
             case .browserAddress: .init("l")
             case .browserBack: .init("[")
@@ -216,6 +216,7 @@
         @ObservationIgnored private let preferences: PreferencesService
         private var overrides: [String: Override]
         public var isRecording = false
+        public var globalBinding: MacKeyBinding?
 
         public init(preferences: PreferencesService? = nil) {
             @Dependency(PreferencesService.self) var service
@@ -228,7 +229,12 @@
             if let override = overrides[action.rawValue] {
                 return override.binding
             }
-            return action.defaultBinding
+            let binding = action.defaultBinding
+            guard
+                globalBinding != binding, !MacShortcutAction.allCases.contains(where: {
+                    $0 != action && overrides[$0.rawValue]?.binding == binding
+                }) else { return nil }
+            return binding
         }
 
         public func isCustomized(_ action: MacShortcutAction) -> Bool {
