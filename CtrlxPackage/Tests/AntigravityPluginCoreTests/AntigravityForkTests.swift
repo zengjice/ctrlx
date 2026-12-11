@@ -9,6 +9,30 @@ struct AntigravityForkTests {
     private let parent = "11111111-1111-4111-8111-111111111111"
     private let child = "22222222-2222-4222-8222-222222222222"
 
+    @Test("Fork preserves the effort read from the Gemini 4 Neon footer", arguments: ["low", "medium", "high", "xhigh"])
+    func forkInheritsLiveNeonModel(effort: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let models = try AntigravityPluginCore.parseModels("""
+        gemini-4-neon-high\tGemini 4 Neon (High)
+        gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+        gemini-4-neon-medium\tGemini 4 Neon (Medium)
+        gemini-4-neon-low\tGemini 4 Neon (Low)
+        """)
+        let selection = try #require(core.modelSelection(lines: ["? for shortcuts    auto · Gemini 4 Neon · \(effort)"], models: models))
+        #expect(models.first { $0.id == selection.model }?.name == "Gemini 4 Neon")
+        let parent = parent, child = child
+        try await withDependencies {
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.27\n".utf8), stderr: Data()) }
+            $0[AntigravitySessionClient.self].verify = { _, _ in }
+            $0[AntigravityACPClient.self].fork = { _, _, _, _ in child }
+        } operation: {
+            var invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "gemini-4-neon-low", "--effort", "low"], version: "1.5.27")
+            invocation.forkModelSelection = selection
+            let launch = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
+            #expect(launch.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--model", "gemini-4-neon-\(effort)", "--conversation", child])
+        }
+    }
+
     @Test
     func nativeForkInheritsSafetyAndModelWithoutReplayingInput() async throws {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())

@@ -795,7 +795,7 @@ public struct AgentForkPanel: View {
                     .accessibilityIdentifier("agentFork.provider")
                 }
                 if let settings, settings.providerID == targetProviderID {
-                    LabeledContent("Model", value: settings.modelSelection?.model ?? "Source settings")
+                    LabeledContent("Model", value: settings.modelName ?? settings.modelSelection?.model ?? "Source settings")
                     LabeledContent("Reasoning Effort", value: settings.modelSelection?.effort ?? "Source settings")
                 }
             }

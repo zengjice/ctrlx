@@ -3,6 +3,22 @@ import Testing
 @testable import CtrlxNetworking
 
 struct AgentForkTests {
+    @Test("Fork model names round-trip without changing selection or breaking older peers")
+    func sourceModelNameWire() throws {
+        let selection = AgentModelSelection(model: "gemini-4-neon-low", effort: "xhigh")
+        let settings = AgentForkPreparation.SourceSettings(providerID: "cli", modelSelection: selection, modelName: "Gemini 4 Neon")
+        let data = try JSONEncoder().encode(settings)
+        #expect(try JSONDecoder().decode(AgentForkPreparation.SourceSettings.self, from: data) == settings)
+        struct LegacySettings: Decodable {
+            let providerID: String?
+            let modelSelection: AgentModelSelection?
+        }
+        let oldReader = try JSONDecoder().decode(LegacySettings.self, from: data)
+        #expect(oldReader.providerID == "cli" && oldReader.modelSelection == selection)
+        let legacy = try JSONDecoder().decode(AgentForkPreparation.SourceSettings.self, from: Data(#"{"providerID":"cli","modelSelection":{"model":"gemini-4-neon-low","effort":"xhigh"}}"#.utf8))
+        #expect(legacy.modelName == nil && legacy.modelSelection == selection)
+    }
+
     @Test("Incremental continuation round-trips and cannot change the previous tab's configuration")
     func continuationWire() throws {
         let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString)))

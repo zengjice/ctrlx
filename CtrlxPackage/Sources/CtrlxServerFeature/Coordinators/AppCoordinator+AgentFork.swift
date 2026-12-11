@@ -16,13 +16,13 @@ extension AppCoordinator {
     }
 
     func prepareAgentForkSourceSettings(_ source: AgentForkSource) async throws -> AgentForkPreparation.SourceSettings {
-        let (identity, invocation) = try await forkSourceInvocation(source)
+        let (identity, invocation, modelName) = try await forkSourceInvocation(source)
         try await validateForkProcess(identity)
-        return .init(providerID: invocation.providerID, modelSelection: invocation.forkModelSelection)
+        return .init(providerID: invocation.providerID, modelSelection: invocation.forkModelSelection, modelName: modelName)
     }
 
     func inheritedAgentForkLaunch(_ source: AgentForkSource, projectPath: String) async throws -> AgentForkLaunch {
-        let (identity, invocation) = try await forkSourceInvocation(source)
+        let (identity, invocation, _) = try await forkSourceInvocation(source)
         guard
             let agent = pluginRegistry?.core(source.pluginID) as? any AgentSessionForking,
             identity.source.workspaceIdentity != nil else {
@@ -33,10 +33,11 @@ extension AppCoordinator {
         return launch
     }
 
-    private func forkSourceInvocation(_ source: AgentForkSource) async throws -> (AgentSessionIdentity, AgentResumeInvocation) {
+    private func forkSourceInvocation(_ source: AgentForkSource) async throws -> (identity: AgentSessionIdentity, invocation: AgentResumeInvocation, modelName: String?) {
         let identity = try await captureAgentForkIdentity(source)
         @Dependency(WorkspaceAgentProcessClient.self) var processes
         var invocation = try await processes.invocation(identity.processID, identity.runtimeID)
+        var modelName: String?
         if let workspace = identity.source.workspaceIdentity, pluginRegistry?.core(source.pluginID) is any AgentModelProviding {
             // A CLI can lack live model reporting. Its recorded startup options
             // remain available for the inherited launch.
@@ -47,9 +48,10 @@ extension AppCoordinator {
                     throw AgentForkError("The source Agent changed while reading its model.")
                 }
                 invocation.forkModelSelection = models.selection
+                modelName = models.models.first { $0.id == models.selection?.model }?.name
             }
         }
-        return (identity, invocation)
+        return (identity, invocation, modelName)
     }
 
     private func validateForkProcess(_ identity: AgentSessionIdentity) async throws {
