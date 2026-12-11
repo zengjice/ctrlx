@@ -4,7 +4,7 @@ TERMINALS AND AGENTS
 Open your Mac terminal sessions, send input, and follow the coding agents you run on your Host. Keep multiple sessions and tabs organized while your Mac continues the work.
 
 CONTEXT HANDOFF AND FORK
-Fork a conversation into a new tab, directory or Git worktree, or hand off verified conversation context to another supported coding agent without starting over. Preview and pin key items, fit the handoff dynamically to the target model's remaining context window, or return to a previous agent in the handoff chain with only the new delta.
+Fork a conversation into a new tab, directory or Git worktree, or hand off verified conversation context to another supported coding agent without starting over. Preview and pin key items, fit the handoff to a conservative context budget for the target model, or return to a previous agent in the handoff chain with only the new context.
 
 FILES AND BROWSER
 Browse files on your Host, preview rich Markdown documents (including static HTML tables, collapsible sections, diagrams and workspace images with automatic image recovery on reconnect), annotate previews and pages, transfer selected attachments, and view Host browser pages from your device.
@@ -28,5 +28,6 @@ CtrlX is free to download. It has no in-app account registration or purchases. A
 
 CtrlX is an independent open-source distribution based on Gallager.
 
+Source & Mac Host: https://github.com/zengjice/ctrlx
 Privacy: https://ctrlx.zengjice.com:7001/docs/privacy
 Support: https://github.com/zengjice/ctrlx/issues
