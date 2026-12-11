@@ -7,7 +7,7 @@ import Testing
 @testable import ClaudeCodePluginCore
 
 struct ClaudeResumeUpgradeTests {
-    @Test("Fork uses Claude's live or startup model and effort without probing fresh-launch defaults", arguments: [false, true])
+    @Test("Fork and Resume use Claude's live or startup model and effort without probing fresh-launch defaults", arguments: [false, true])
     func inheritedFork(hasLiveSelection: Bool) async throws {
         let id = UUID().uuidString
         let options = ["--model", "source-model", "--effort", "high", "--permission-mode", "plan"]
@@ -22,15 +22,19 @@ struct ClaudeResumeUpgradeTests {
                 throw CancellationError()
             }
         } operation: {
-            let core: any AgentSessionForking = ClaudeCodePluginCore()
-            let command = try await core.commandForFork(sessionID: id, projectPath: "/source/project", inheriting: .init(
+            let core = ClaudeCodePluginCore()
+            let invocation = AgentResumeInvocation(
                 executable: "/source/claude-cli", arguments: options, configurationRoots: ["CLAUDE_CONFIG_DIR": "/source/claude"],
-                forkModelSelection: hasLiveSelection ? .init(model: "active-model", effort: "low") : nil
-            )).command
+                modelSelection: hasLiveSelection ? .init(model: "active-model", effort: "low") : nil
+            )
+            let command = try await core.commandForFork(sessionID: id, projectPath: "/source/project", inheriting: invocation).command
             #expect(command.command == "/source/claude-cli")
             let expectedOptions = hasLiveSelection ? ["--permission-mode", "plan", "--model", "active-model", "--effort", "low"] : options
             #expect(command.args == ["--resume", id, "--fork-session"] + expectedOptions)
             #expect(command.env == ["CLAUDE_CONFIG_DIR": "/source/claude"])
+            let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/source/project", invocation: invocation)
+            let restored = try JSONDecoder().decode(AgentResumeDescriptor.self, from: JSONEncoder().encode(descriptor))
+            #expect(try await core.commandForResume(restored).command.args == ["--resume", id] + expectedOptions)
         }
     }
 

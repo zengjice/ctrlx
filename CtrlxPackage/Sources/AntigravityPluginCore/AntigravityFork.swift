@@ -58,11 +58,11 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         try await sessions.verify(descriptor.configurationRoot, sessionID)
         var arguments = inherit ? try Self.capture(source?.arguments ?? []) : Self.terminalLaunchArguments
         if inherit {
-            let modelOverrides = source?.forkModelSelection.map(Self.nativeModelArguments(for:)) ?? []
+            let modelOverrides = source?.modelSelection.map(Self.nativeModelArguments(for:)) ?? []
             // Combined variant IDs (e.g. `claude-sonnet-5-5-high`) conflict with a separate
             // `--effort` flag in agy 1.5.26; strip any inherited `--effort` when overriding
             // with a variant or fixed-effort model selection.
-            let stripsEffort = source?.forkModelSelection != nil && !modelOverrides.contains(where: { $0.0 == "--effort" })
+            let stripsEffort = source?.modelSelection != nil && !modelOverrides.contains(where: { $0.0 == "--effort" })
             let ignored: Set<String> = stripsEffort ? ["--project", "--effort"] : ["--project"]
             arguments = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: ["--sandbox", "--dangerously-skip-permissions"], ignoredValues: ignored, ignoredFlags: [], valueOverrides: modelOverrides)
         }

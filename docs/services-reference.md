@@ -1076,6 +1076,15 @@ unsupported startup options fail before signalling. Arbitrary shell environment
 from the active process and unsent drafts are not captured. Codex resumes with
 `--no-daemon`.
 
+Before Exit and Resume, the Host reads the verified process's live model and
+reasoning effort through the existing model controls. Codex and Claude Code
+encode that selection into their Resume options, so a session-only `/model`
+change survives the restart. If the CLI cannot expose its live selection,
+supported startup options remain the fallback. Codex Provider defaults fill only
+missing model/effort options; they do not overwrite the recorded selection.
+The process and conversation are revalidated before exit. This shared Host path
+also serves Mac/iOS Viewer requests and automatic authentication recovery.
+
 For plain Exit and Resume with native Codex and its default or built-in Provider,
 the Host checks `account/read` in the project's directory and the recorded Codex
 home before stopping the source process. An interactive login shell prepares the

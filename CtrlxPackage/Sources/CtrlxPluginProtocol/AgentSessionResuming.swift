@@ -66,8 +66,9 @@ public struct AgentResumeInvocation: Sendable {
     public let configurationRoots: [String: String]
     public let providerID: String?
     public let version: String?
-    /// Verified model selection for a native Fork, never persisted for Resume.
-    public var forkModelSelection: AgentModelSelection?
+    /// Verified live model selection for native Fork or Resume. Plugins encode
+    /// only supported model/effort options into the recovery descriptor.
+    public var modelSelection: AgentModelSelection?
 
     public init(
         executable: String,
@@ -75,14 +76,14 @@ public struct AgentResumeInvocation: Sendable {
         configurationRoots: [String: String] = [:],
         providerID: String? = nil,
         version: String? = nil,
-        forkModelSelection: AgentModelSelection? = nil
+        modelSelection: AgentModelSelection? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
         self.configurationRoots = configurationRoots
         self.providerID = providerID
         self.version = version
-        self.forkModelSelection = forkModelSelection
+        self.modelSelection = modelSelection
     }
 }
 

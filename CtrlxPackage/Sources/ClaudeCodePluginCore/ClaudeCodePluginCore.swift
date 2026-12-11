@@ -324,7 +324,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         guard captured.settings == nil || invocation?.providerID != nil else {
             throw AgentResumeConfigurationError("Inline model settings require the original Provider for recovery.")
         }
-        let arguments = try Self.resumeArguments(captured.arguments)
+        let arguments = try Self.resumeArguments(captured.arguments, selection: invocation?.modelSelection)
         return AgentResumeDescriptor(
             pluginID: Self.pluginID,
             sessionID: sessionID,
@@ -367,7 +367,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
 
     public func commandForFork(sessionID: String, projectPath: String, inheriting invocation: AgentResumeInvocation) async throws -> AgentForkLaunch {
         let descriptor = try await recoveryDescriptor(sessionID: sessionID, projectPath: projectPath, invocation: invocation)
-        return try await commandForRestore(descriptor, isFork: true, selection: invocation.forkModelSelection)
+        return try await commandForRestore(descriptor, isFork: true, selection: invocation.modelSelection)
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
