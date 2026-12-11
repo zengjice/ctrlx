@@ -2070,6 +2070,11 @@ Mac live receivers preserve the subtitle and can add context for older Hosts
 when pane metadata is available. Missing metadata preserves the original copy.
 Locally generated CLI notifications and terminal OSC copy keep their existing semantics.
 
+On Mac, opening an Agent notification selects its terminal and prepares its native
+first responder before activating the owning window. An already focused terminal
+in the other split must not retain keyboard focus when the window comes forward.
+Local Host and Mac Viewer use the same Host-scoped focus request.
+
 The Workflow editor's **Notify when individual Agents finish** switch is off by
 default, including for existing workflows. The Host sends a single **Workflow
 completed** alert after recording successful completion. Turn completion alerts

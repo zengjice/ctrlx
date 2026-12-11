@@ -91,6 +91,7 @@ final class TerminalQuickActionRouter {
         let hostID: String?
         let paneID: String
     }
+
     private(set) var requestedFocus: FocusRequest?
 
     func requestFocus(hostID: String?, paneID: String) {
@@ -98,13 +99,18 @@ final class TerminalQuickActionRouter {
     }
 
     func applyRequestedFocus(to view: InteractiveTerminalView, hostID: String?, paneID: String, autoFocus: Bool) {
-        guard let request = requestedFocus else { view.autoFocusEnabled = autoFocus; return }
+        guard let request = requestedFocus else { view.autoFocusEnabled = autoFocus
+            return
+        }
         let matches = request.hostID == hostID && request.paneID == paneID
         view.autoFocusEnabled = matches
         guard matches else { return }
         Task { @MainActor [weak self, weak view] in
-            guard self?.requestedFocus == request, let view, view.window?.isKeyWindow == true,
-                  !view.isHiddenOrHasHiddenAncestor, !view.isEditorActive else { return }
+            // Notifications select a pane before activating its native window.
+            // Set its responder now so activation cannot retain a sibling terminal.
+            guard
+                self?.requestedFocus == request, let view, view.window != nil,
+                !view.isHiddenOrHasHiddenAncestor, !view.isEditorActive else { return }
             view.focusTerminal()
         }
     }
@@ -120,8 +126,11 @@ final class TerminalQuickActionRouter {
 
     var token: Token? {
         guard let active else { return nil }
-        return Token(endpointID: active.id, focusRevision: focusRevision,
-                     inputRevision: active.inputRevision)
+        return Token(
+            endpointID: active.id,
+            focusRevision: focusRevision,
+            inputRevision: active.inputRevision
+        )
     }
 
     func containsFocus(hostID: String?, paneIDs: [String]) -> Bool {
