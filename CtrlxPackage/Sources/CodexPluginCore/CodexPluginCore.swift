@@ -550,7 +550,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
             invocation?.arguments ?? [],
             allowsProviderOverrides: invocation?.providerID != nil,
             preservesSourceOptions: preservesSourceOptions, distribution: distribution,
-            selection: preservesSourceOptions ? invocation?.forkModelSelection : nil
+            selection: invocation?.modelSelection
         )
         return AgentResumeDescriptor(
             pluginID: distribution.pluginID,
@@ -644,7 +644,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
         let executable = try await executables.resolve(descriptor.executable, settings.commandPath)
         let provider = try await providerConfiguration(
             descriptor.providerID,
-            catalogCommand: executable, includesModelDefaults: !isFork, configurationRoot: root
+            catalogCommand: executable, includesModelDefaults: !isFork, overridingArguments: descriptor.arguments, configurationRoot: root
         )
         var arguments = descriptor.providerID == nil || isFork ? descriptor.arguments : Self.removingProviderOverrides(descriptor.arguments)
         if !arguments.contains(Self.bypassHookTrustArgument) {
@@ -682,7 +682,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
 
     private func providerConfiguration(
         _ requestedID: String?,
-        catalogCommand: String? = nil, includesModelDefaults: Bool = true, configurationRoot: String? = nil
+        catalogCommand: String? = nil, includesModelDefaults: Bool = true, overridingArguments: [String] = [], configurationRoot: String? = nil
     ) async throws -> CodexProviderLaunch {
         guard let providerID = requestedID else { return CodexProviderLaunch(arguments: [], environment: [:]) }
         guard await providerOptions().contains(where: { $0.id == providerID }) else {
@@ -723,7 +723,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
             "-c", #"\#(prefix).wire_api="responses""#,
             "-c", "\(prefix).requires_openai_auth=false",
         ]
-        if includesModelDefaults, let reasoningEffort = profile.reasoningEffort {
+        if includesModelDefaults, !Self.hasModelOption("model_reasoning_effort", in: overridingArguments), let reasoningEffort = profile.reasoningEffort {
             arguments += ["-c", "model_reasoning_effort=\(Self.tomlString(reasoningEffort.rawValue))"]
         }
         let catalogURL = try await providerModelCatalogURL(
@@ -731,7 +731,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
             command: catalogCommand ?? settings.commandPath
         )
         arguments += ["-c", "model_catalog_json=\(Self.tomlString(catalogURL.path))"]
-        if includesModelDefaults {
+        if includesModelDefaults, !Self.hasModelOption("model", in: overridingArguments) {
             arguments += ["--model", profile.model]
         }
         return CodexProviderLaunch(
@@ -817,6 +817,13 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
             index += 1
         }
         return result
+    }
+
+    private static func hasModelOption(_ name: String, in arguments: [String]) -> Bool {
+        // Resume descriptors contain canonical, whitelisted option/value pairs.
+        zip(arguments, arguments.dropFirst()).contains { option, value in
+            (name == "model" && option == "--model") || (option == "--config" && value.hasPrefix("\(name)="))
+        }
     }
 
     private static func inlineConfigValue(_ value: String) -> String? {

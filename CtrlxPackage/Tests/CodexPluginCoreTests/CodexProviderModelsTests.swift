@@ -53,8 +53,8 @@ struct CodexProviderModelsTests {
         #expect(!AgentProviderModels.isValid(defaultModel: "model-a", models: (0..<100).map { "model-\($0)" }))
     }
 
-    @Test("Codex and Traex launch, Fork and resume use all Provider models and separate credentials", arguments: [CodexDistribution.codex, .traex])
-    func launches(distribution: CodexDistribution) async throws {
+    @Test("Codex and Traex launch, Fork and resume use all Provider models and separate credentials", arguments: [CodexDistribution.codex, .traex], [false, true])
+    func launches(distribution: CodexDistribution, hasLiveSelection: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-provider-models-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let secrets = SecretsService.inMemory()
@@ -90,9 +90,14 @@ struct CodexProviderModelsTests {
             let fork = try await core.commandForFork(sessionID: id, projectPath: "/project", targetProviderID: "team")
             #expect(fork.command.env[distribution == .codex ? "CODEX_HOME" : "TRAE_HOME"] == "/source/config")
             #expect(fork.command.args.contains("model-a"))
-            let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: .init(executable: "/tools/\(distribution.command)", arguments: launch.args, providerID: "team"))
+            let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: .init(
+                executable: "/tools/\(distribution.command)", arguments: launch.args, providerID: "team",
+                modelSelection: hasLiveSelection ? .init(model: "vendor/model@revision", effort: "low") : nil
+            ))
             #expect(!descriptor.arguments.joined().contains("-key"))
-            profile.models = ["model-a", "model-c"]
+            profile.model = "model-c"
+            profile.models = ["model-a", "model-c", "vendor/model@revision"]
+            profile.reasoningEffort = .max
             _ = try await core.applySettings(encoded())
             let sourceOptions = launch.args.map { $0 == "model-a" ? "source-model" : ($0 == "model_reasoning_effort=\"high\"" ? "model_reasoning_effort=\"low\"" : $0) }
             let inherited = try await core.commandForFork(sessionID: id, projectPath: "/project", inheriting: .init(executable: "/tools/agent", arguments: sourceOptions, providerID: "team"))
@@ -103,7 +108,16 @@ struct CodexProviderModelsTests {
             #expect(inherited.command.env["API_KEY"] == "\(distribution.pluginID)-key")
             let resumed = try await core.commandForResume(descriptor)
             #expect(resumed.command.env["API_KEY"] == "\(distribution.pluginID)-key")
-            #expect(try CodexModelCatalog.parse(Data(contentsOf: catalog)).map(\.id) == ["model-a", "model-c"])
+            #expect(resumed.command.args.contains("model-c") == !hasLiveSelection)
+            #expect(!resumed.command.args.contains(#"model_reasoning_effort="max""#))
+            #expect(resumed.command.args.contains(hasLiveSelection ? #"model="vendor/model@revision""# : "model-c"))
+            #expect(resumed.command.args.contains(hasLiveSelection ? #"model_reasoning_effort="low""# : #"model_reasoning_effort="high""#))
+            // Older descriptors without a recorded selection still get Provider defaults.
+            let legacy = AgentResumeDescriptor(pluginID: distribution.pluginID, sessionID: id, projectPath: "/project", configurationRoot: "/source/config", usesDefaultConfiguration: false, providerID: "team")
+            let fallback = try await core.commandForResume(legacy)
+            #expect(fallback.command.args.contains("model-c"))
+            #expect(fallback.command.args.contains(#"model_reasoning_effort="max""#))
+            #expect(try CodexModelCatalog.parse(Data(contentsOf: catalog)).map(\.id) == profile.modelIDs)
             await core.shutdown()
         }
     }

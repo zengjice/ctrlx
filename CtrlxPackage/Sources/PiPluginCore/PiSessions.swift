@@ -160,7 +160,7 @@ extension PiPluginCore: AgentSourceSessionForking, AgentSessionResuming {
         guard projectPath.hasPrefix("/") else { throw AgentResumeConfigurationError("Choose an absolute directory for pi Fork.") }
         let executable = try validatedExecutable(invocation?.executable ?? command)
         let session = try await session(sessionID, invocation: source ?? invocation)
-        guard let arguments = try startupArguments(session, invocation: invocation, selection: invocation?.forkModelSelection) else { throw AgentResumeConfigurationError("Reload the CtrlX pi extension before Fork; the original startup options have not been confirmed.") }
+        guard let arguments = try startupArguments(session, invocation: invocation, selection: invocation?.modelSelection) else { throw AgentResumeConfigurationError("Reload the CtrlX pi extension before Fork; the original startup options have not been confirmed.") }
         return .init(command: .init(command: executable, args: arguments + ["--fork", session.path], env: ["PI_CODING_AGENT_DIR": root(invocation)]))
     }
 

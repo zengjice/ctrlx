@@ -11,6 +11,16 @@ extension AppCoordinator {
                 return try await captureAgentRestartIdentity(request, workspace: workspace)
             },
             core: { [weak self] in self?.pluginRegistry?.core($0) as? any AgentSessionResuming },
+            models: { [weak self] proof in
+                guard let self else { throw AgentRestartError("Host is shutting down.") }
+                guard
+                    let workspace = proof.source.workspaceIdentity,
+                    pluginRegistry?.core(proof.source.pluginID) is any AgentModelProviding else { return nil }
+                // CLIs with no readable live model retain their recorded startup options.
+                let snapshot = try? await handleAgentModels(.init(workspacePane: workspace), paneID: proof.source.paneID, expectedConversationID: proof.source.sessionID)
+                try Task.checkCancellation()
+                return snapshot
+            },
             resume: { [weak self] proof, command in
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
                 try await tmuxService.restartAgent(proof, command: command, inputClaim: inputClaim) { [weak self] in

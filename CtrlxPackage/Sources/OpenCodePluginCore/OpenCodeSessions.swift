@@ -62,7 +62,7 @@ extension OpenCodePluginCore: AgentSourceSessionForking, AgentSessionResuming {
         guard URL(fileURLWithPath: sourceDirectory).standardizedFileURL == URL(fileURLWithPath: projectPath).standardizedFileURL else {
             throw AgentResumeConfigurationError("OpenCode 1.18 Fork keeps the source conversation directory. Use current-directory Fork; other-directory and worktree Fork are not supported by this CLI.")
         }
-        let options = try inherit ? Self.capture(source?.arguments ?? [], model: source?.forkModelSelection?.model) : []
+        let options = try inherit ? Self.capture(source?.arguments ?? [], model: source?.modelSelection?.model) : []
         return .init(command: .init(command: executable, args: options + ["--session", sessionID, "--fork"], env: environment))
     }
 

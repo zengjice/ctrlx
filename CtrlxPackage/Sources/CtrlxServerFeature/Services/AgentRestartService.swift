@@ -8,6 +8,7 @@ import Foundation
 final class AgentRestartService {
     private let capture: @MainActor (RestartAgentSession, WorkspacePaneIdentity?) async throws -> AgentSessionIdentity
     private let core: @MainActor (String) -> (any AgentSessionResuming)?
+    private let models: @MainActor (AgentSessionIdentity) async throws -> AgentModelSnapshot?
     private let resume: @MainActor (AgentSessionIdentity, AgentRestartLaunch) async throws -> Void
     private var operations: [UUID: (request: RestartAgentSession, task: Task<Void, Error>)] = [:]
     private var completed: [UUID] = []
@@ -16,10 +17,12 @@ final class AgentRestartService {
     init(
         capture: @escaping @MainActor (RestartAgentSession, WorkspacePaneIdentity?) async throws -> AgentSessionIdentity,
         core: @escaping @MainActor (String) -> (any AgentSessionResuming)?,
+        models: @escaping @MainActor (AgentSessionIdentity) async throws -> AgentModelSnapshot? = { _ in nil },
         resume: @escaping @MainActor (AgentSessionIdentity, AgentRestartLaunch) async throws -> Void
     ) {
         self.capture = capture
         self.core = core
+        self.models = models
         self.resume = resume
     }
 
@@ -50,7 +53,13 @@ final class AgentRestartService {
         @Dependency(WorkspaceAgentProcessClient.self) var processes
         @Dependency(RoomDirectoryClient.self) var directories
         _ = try await directories.resolve(proof.source.workingDirectory)
-        let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
+        var invocation = try await processes.invocation(proof.processID, proof.runtimeID)
+        if let snapshot = try await models(proof) {
+            guard snapshot.runtimeID == proof.runtimeID else {
+                throw AgentRestartError("The Agent process changed while reading its model. Reopen its tab's menu.")
+            }
+            invocation.modelSelection = snapshot.selection
+        }
         let descriptor = try await agent.recoveryDescriptor(sessionID: proof.source.sessionID, projectPath: proof.source.workingDirectory, invocation: invocation)
         // Resolve history, configuration and executable before asking the Agent to exit.
         let command = try await request.logoutBeforeResume

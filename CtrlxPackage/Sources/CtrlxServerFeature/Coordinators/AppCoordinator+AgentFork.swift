@@ -18,7 +18,7 @@ extension AppCoordinator {
     func prepareAgentForkSourceSettings(_ source: AgentForkSource) async throws -> AgentForkPreparation.SourceSettings {
         let (identity, invocation, modelName) = try await forkSourceInvocation(source)
         try await validateForkProcess(identity)
-        return .init(providerID: invocation.providerID, modelSelection: invocation.forkModelSelection, modelName: modelName)
+        return .init(providerID: invocation.providerID, modelSelection: invocation.modelSelection, modelName: modelName)
     }
 
     func inheritedAgentForkLaunch(_ source: AgentForkSource, projectPath: String) async throws -> AgentForkLaunch {
@@ -47,7 +47,7 @@ extension AppCoordinator {
                 guard models.runtimeID == identity.runtimeID else {
                     throw AgentForkError("The source Agent changed while reading its model.")
                 }
-                invocation.forkModelSelection = models.selection
+                invocation.modelSelection = models.selection
                 modelName = models.models.first { $0.id == models.selection?.model }?.name
             }
         }

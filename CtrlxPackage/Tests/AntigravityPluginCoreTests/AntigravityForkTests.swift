@@ -27,7 +27,7 @@ struct AntigravityForkTests {
             $0[AntigravityACPClient.self].fork = { _, _, _, _ in child }
         } operation: {
             var invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "gemini-4-neon-low", "--effort", "low"], version: "1.5.27")
-            invocation.forkModelSelection = selection
+            invocation.modelSelection = selection
             let launch = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
             #expect(launch.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--model", "gemini-4-neon-\(effort)", "--conversation", child])
         }
@@ -84,19 +84,19 @@ struct AntigravityForkTests {
                 arguments: ["--model", "claude-sonnet-5-5-low", "--effort", "low", "--mode", "auto"],
                 version: "1.5.26"
             )
-            invocation.forkModelSelection = .init(model: "claude-sonnet-5-5-low", effort: "high")
+            invocation.modelSelection = .init(model: "claude-sonnet-5-5-low", effort: "high")
             let variantFork = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
             #expect(variantFork.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--mode", "auto", "--model", "claude-sonnet-5-5-high", "--conversation", child])
             #expect(!variantFork.command.args.contains("--effort"))
 
             // 2. Fixed-effort model (`effort == nil`) strips stale `--effort`.
-            invocation.forkModelSelection = .init(model: "gemini-pro-orchestrator", effort: nil)
+            invocation.modelSelection = .init(model: "gemini-pro-orchestrator", effort: nil)
             let fixedFork = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
             #expect(fixedFork.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--mode", "auto", "--model", "gemini-pro-orchestrator", "--conversation", child])
             #expect(!fixedFork.command.args.contains("--effort"))
 
             // 3. Un-suffixed base model retains explicit `--effort`.
-            invocation.forkModelSelection = .init(model: "custom-base-model", effort: "xhigh")
+            invocation.modelSelection = .init(model: "custom-base-model", effort: "xhigh")
             let customFork = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
             #expect(customFork.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--mode", "auto", "--model", "custom-base-model", "--effort", "xhigh", "--conversation", child])
         }

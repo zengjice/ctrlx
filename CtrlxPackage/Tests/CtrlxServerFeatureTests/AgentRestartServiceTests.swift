@@ -70,6 +70,59 @@ struct AgentRestartServiceTests {
         return .init(source: source, processID: "123", runtimeID: "original")
     }
 
+    @Test("Exit and Resume retains the model and effort changed inside the running Codex", arguments: [false, true])
+    func liveModelSelection(logout: Bool) async throws {
+        let identity = try proof(plugin: "codex")
+        let core = CodexPluginCore()
+        let catalog = [AgentModelOption(id: "gpt-6.1-sol", name: "GPT-6.1-Sol", efforts: ["high", "xhigh", "max"], defaultEffort: "high")]
+        let live = try #require(core.modelSelection(lines: [
+            "• Model changed to gpt-6.1-sol max for this session only",
+            "• Model changed to gpt-6.1-sol xhigh for this session only",
+            "› Ask Codex to do anything",
+            "GPT-6.1-Sol xhigh fast · ~ · ops",
+        ], models: catalog))
+        var resumed = false
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/agent", arguments: ["--model", "gpt-6.2-astra", "-c", "model_reasoning_effort=max", "-c", #"service_tier="fast""#])
+            }
+            $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
+            $0[AgentResumeExecutableClient.self].resolve = { _, _ in "/agent" }
+        } operation: {
+            let service = AgentRestartService(capture: { _, _ in identity }, core: { _ in core }, models: { proof in
+                #expect(proof == identity)
+                return .init(runtimeID: proof.runtimeID, models: catalog, selection: live, unavailableReason: nil)
+            }, resume: { _, launch in
+                let text = launch.resume.command.args.joined(separator: " ")
+                #expect(text.contains(#"model="gpt-6.1-sol""#))
+                #expect(text.contains(#"model_reasoning_effort="xhigh""#))
+                #expect(text.contains(#"service_tier="fast""#))
+                #expect(!text.contains("gpt-6.2-astra") && !text.contains("max"))
+                #expect(text.contains(identity.source.sessionID))
+                resumed = true
+            })
+            try await service.restart(.init(source: identity.source, runtimeID: identity.runtimeID, logoutBeforeResume: logout))
+            #expect(resumed)
+        }
+    }
+
+    @Test("A model snapshot from a replacement process cannot restart the source")
+    func staleModelSnapshot() async throws {
+        let identity = try proof(plugin: "codex")
+        var stopped = false
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/agent", arguments: []) }
+        } operation: {
+            let service = AgentRestartService(capture: { _, _ in identity }, core: { _ in CodexPluginCore() }, models: { _ in
+                .init(runtimeID: "replacement", models: [], selection: .init(model: "wrong-model", effort: "max"), unavailableReason: nil)
+            }, resume: { _, _ in stopped = true })
+            await #expect(throws: AgentRestartError.self) { try await service.restart(.init(source: identity.source, runtimeID: identity.runtimeID)) }
+            #expect(!stopped)
+        }
+    }
+
     @Test("Restart refreshes a verified conversation switch and distinguishes an unavailable writer", arguments: [false, true], [false, true])
     func liveConversationVerification(switched: Bool, hookOwned: Bool) async throws {
         let old = try proof(plugin: "codex")

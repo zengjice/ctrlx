@@ -7,8 +7,8 @@ import Testing
 @testable import CodexPluginCore
 
 struct CodexResumeUpgradeTests {
-    @Test("Fork preserves source options and applies a verified live selection when available", arguments: [CodexDistribution.codex, .traex], [false, true])
-    func inheritedFork(distribution: CodexDistribution, hasLiveSelection: Bool) async throws {
+    @Test("Fork and Resume preserve source options and apply a verified live selection when available", arguments: [CodexDistribution.codex, .traex], [false, true])
+    func inheritedSelection(distribution: CodexDistribution, hasLiveSelection: Bool) async throws {
         let id = UUID().uuidString
         let options = ["--model", "source-model", "--config", "model_reasoning_effort=high", "--sandbox", "workspace-write", "--ask-for-approval", "never"]
         try await withDependencies {
@@ -18,10 +18,10 @@ struct CodexResumeUpgradeTests {
             }
             $0[AgentResumeExecutableClient.self].resolve = { executable, _ in try #require(executable) }
         } operation: {
-            let core: any AgentSessionForking = CodexPluginCore(distribution: distribution)
+            let core = CodexPluginCore(distribution: distribution)
             let invocation = AgentResumeInvocation(
                 executable: "/source/agent", arguments: options, configurationRoots: [distribution.homeVariable: "/source/config"],
-                forkModelSelection: hasLiveSelection ? .init(model: "active-model", effort: "medium") : nil
+                modelSelection: hasLiveSelection ? .init(model: "active-model", effort: "medium") : nil
             )
             let command = try await core.commandForFork(sessionID: id, projectPath: "/source/project", inheriting: invocation).command
             #expect(command.command == "/source/agent")
@@ -30,6 +30,11 @@ struct CodexResumeUpgradeTests {
                 : options
             #expect(command.args.starts(with: ["fork", id, "-C", "/source/project"] + expectedOptions))
             #expect(command.env[distribution.homeVariable] == "/source/config")
+            let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/source/project", invocation: invocation)
+            let restored = try JSONDecoder().decode(AgentResumeDescriptor.self, from: JSONEncoder().encode(descriptor))
+            let resumed = try await core.commandForResume(restored).command
+            #expect(resumed.args.starts(with: ["resume", id, "-C", "/source/project"] + expectedOptions))
+            #expect(resumed.env[distribution.homeVariable] == "/source/config")
         }
     }
 
