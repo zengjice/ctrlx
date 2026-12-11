@@ -243,21 +243,23 @@
 
             // Read messages in a loop (persistent connection)
             while true {
-                let data = await withCheckedContinuation { continuation in
-                    DispatchQueue.global().async {
-                        var data = Data()
-                        var byte: UInt8 = 0
-                        while Darwin.read(fd, &byte, 1) == 1 {
-                            if byte == UInt8(ascii: "\n") {
-                                break
+                let data: Data?
+                do {
+                    data = try await withCheckedThrowingContinuation { continuation in
+                        DispatchQueue.global().async {
+                            do {
+                                try continuation.resume(returning: readRequest(fd))
+                            } catch {
+                                continuation.resume(throwing: error)
                             }
-                            data.append(byte)
                         }
-                        continuation.resume(returning: data)
                     }
+                } catch {
+                    logger.error("Failed to read API request: \(error)")
+                    break
                 }
 
-                guard !data.isEmpty else {
+                guard let data else {
                     // Client disconnected
                     break
                 }
@@ -304,6 +306,41 @@
             }
         }
 
+        nonisolated static func readRequest(_ fd: Int32) throws -> Data? {
+            var data = Data()
+            var byte: UInt8 = 0
+            while true {
+                let count = Darwin.read(fd, &byte, 1)
+                if count == 1 {
+                    if byte == UInt8(ascii: "\n") {
+                        return data.isEmpty ? nil : data
+                    }
+                    data.append(byte)
+                    continue
+                }
+                if count == 0 {
+                    guard data.isEmpty else { throw APISocketError.incompleteRequest }
+                    return nil
+                }
+                let failure = errno
+                if failure == EINTR {
+                    continue
+                }
+                if failure == EAGAIN {
+                    // A temporary empty read is not the end of a JSON-RPC frame.
+                    var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    while poll(&descriptor, 1, -1) < 0 {
+                        let failure = errno
+                        guard failure == EINTR else {
+                            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+                        }
+                    }
+                    continue
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+            }
+        }
+
         nonisolated static func configureConnection(_ fd: Int32) throws {
             // A client may close after reaching its response limit or cancelling a request.
             var noSIGPIPE: Int32 = 1
@@ -334,6 +371,7 @@
         case bindFailed
         case listenFailed
         case pathTooLong
+        case incompleteRequest
 
         var errorDescription: String? {
             switch self {
@@ -341,6 +379,7 @@
             case .bindFailed: "Failed to bind API socket"
             case .listenFailed: "Failed to listen on socket"
             case .pathTooLong: "Socket path exceeds maximum length"
+            case .incompleteRequest: "Client disconnected before the API request newline"
             }
         }
     }
