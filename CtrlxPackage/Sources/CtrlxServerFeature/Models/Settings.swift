@@ -206,7 +206,10 @@ final public class AppSettings {
     public var selectedSettingsTab: SettingsTab = .general
 
     var orbieShortcutRaw: String? {
-        didSet { preferences.setString(orbieShortcutRaw, Keys.orbieShortcut) }
+        didSet {
+            preferences.setString(orbieShortcutRaw, Keys.orbieShortcut)
+            keyboardShortcuts.globalBinding = orbieShortcutRaw.flatMap(OrbieShortcut.init(rawValue:))?.keyBinding
+        }
     }
 
     // MARK: - Terminal Settings
@@ -593,6 +596,7 @@ final public class AppSettings {
             self.workflowRetryRuleOverrides = saved
         }
         self.orbieShortcutRaw = preferences.string(Keys.orbieShortcut)
+        keyboardShortcuts.globalBinding = orbieShortcutRaw.flatMap(OrbieShortcut.init(rawValue:))?.keyBinding
         self.yoloModeDefaultPluginIDs = Set(Self.loadCodable(from: preferences, key: Keys.yoloModeDefaultPluginIDs))
         self.debugModeEnabled = preferences.optionalBool(Keys.debugModeEnabled) ?? false
         self.fontName = preferences.string(Keys.fontName) ?? Defaults.fontName

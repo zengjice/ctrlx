@@ -116,10 +116,13 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
     public struct SourceSettings: Codable, Sendable, Equatable {
         public let providerID: String?
         public let modelSelection: AgentModelSelection?
+        /// Native catalog name for display; the selection retains its canonical ID.
+        public let modelName: String?
 
-        public init(providerID: String?, modelSelection: AgentModelSelection?) {
+        public init(providerID: String?, modelSelection: AgentModelSelection?, modelName: String? = nil) {
             self.providerID = providerID
             self.modelSelection = modelSelection
+            self.modelName = modelName
         }
     }
 

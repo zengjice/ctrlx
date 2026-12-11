@@ -122,11 +122,11 @@ public enum WorkbenchKeyboardScenario {
         Shortcut.macOnlySetup
         TestStep.macClickButton(titled: "keys123")
         TestStep.macClickButton(titled: "Hide Sidebar")
-        TestStep.macPressKey(.character("n"), modifiers: .command)
+        TestStep.macPressKey(.character("n"), modifiers: [.command, .shift])
         TestStep.macWaitForElementQuery(.identifier("new-session-custom-directory"), timeout: 5)
         TestStep.macPressKey(.escape)
         TestStep.macWaitForElementQueryToDisappear(.identifier("new-session-custom-directory"), timeout: 5)
-        TestStep.macPressKey(.character("n"), modifiers: .command)
+        TestStep.macPressKey(.character("n"), modifiers: [.command, .shift])
         TestStep.macWaitForElementQuery(.identifier("new-session-custom-directory"), timeout: 5)
         TestStep.macPressKey(.character("w"), modifiers: .command)
         TestStep.macWaitForElementQueryToDisappear(.identifier("new-session-custom-directory"), timeout: 5)

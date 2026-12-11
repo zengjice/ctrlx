@@ -20,6 +20,7 @@ struct MenuCommandsModifier: ViewModifier {
     let allowsRoomNavigation: Bool
     var onNewAgentNote: (@MainActor () -> Void)? = nil
     var onShowAgentNotes: (@MainActor () -> Void)? = nil
+    var reloadsBrowser = false
 
     func body(content: Content) -> some View {
         content
@@ -38,7 +39,8 @@ struct MenuCommandsModifier: ViewModifier {
                 switchRoom: onSwitchRoom,
                 toggleVoiceInput: onToggleVoiceInput,
                 newAgentNote: onNewAgentNote,
-                showAgentNotes: onShowAgentNotes
+                showAgentNotes: onShowAgentNotes,
+                reloadsBrowser: reloadsBrowser
             ))
     }
 }

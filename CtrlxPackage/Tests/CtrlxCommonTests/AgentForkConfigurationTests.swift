@@ -19,6 +19,45 @@ private actor ForkPanelBackgroundCaller {
 @Suite(.serialized)
 struct AgentForkConfigurationTests {
     #if os(macOS)
+        @Test("Fork displays the native family name and separate effort, falling back for older Hosts", arguments: [nil, "Gemini 4 Neon"] as [String?])
+        func nativeSourceModelName(modelName: String?) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: pane("%1", index: 1, agent: "antigravity")))
+            let prepared = AgentForkPreparation(source: source, worktree: nil, sourceSettings: .init(
+                providerID: "cli", modelSelection: .init(model: "gemini-4-neon-low", effort: "xhigh"), modelName: modelName
+            ))
+            let config = AgentForkConfiguration(sources: [source], prepare: { _ in prepared }, fork: { _ in })
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: config).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            func attribute(_ name: String, _ node: NSObject) -> Any? {
+                let selector = NSSelectorFromString(name)
+                return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+            }
+            func values(_ node: NSObject) -> [String] {
+                let children = (attribute("accessibilityChildren", node) as? [NSObject] ?? []) + ((node as? NSView)?.subviews ?? [])
+                return [attribute("accessibilityValue", node), attribute("accessibilityLabel", node)].compactMap { $0 as? String } + children.flatMap(values)
+            }
+            let expected = modelName ?? "gemini-4-neon-low"
+            for _ in 0..<100 {
+                host.layoutSubtreeIfNeeded()
+                if values(host).contains(expected) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(values(host).contains(expected))
+            #expect(values(host).contains("xhigh"))
+            if modelName != nil {
+                #expect(!values(host).contains("gemini-4-neon-low"))
+            }
+        }
+
         @Test("Native Fork panel exposes previous-conversation control only when offered by the Host", arguments: [false, true])
         func nativeContinuationPicker(hasPrevious: Bool) async throws {
             _ = NSApplication.shared

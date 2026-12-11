@@ -173,6 +173,10 @@ to menus, Host/Viewer browsers and detached workspaces. Application bindings req
 Command. Conflicting CtrlX bindings and standard macOS editing/window shortcuts
 are rejected without replacing the old binding. Orbie's existing optional global
 shortcut is configured on this page and retains its previous saved value.
+Updated defaults apply directly to actions without an override. Saved custom or
+disabled bindings are retained. If a new default conflicts with a saved custom
+binding or the Orbie global shortcut, the custom binding wins and that default
+stays unassigned until the user chooses another key.
 
 The File, Edit, View and Window menus show the current shortcuts. New-session,
 new-terminal, session-search and voice buttons also show them in their help text.
@@ -185,11 +189,11 @@ Git directory, then the home directory, without taking the other side's Files pa
 
 | Default shortcut | Action |
 |---|---|
-| Command-N | Open the local New Session picker |
+| Command-Shift-N | Open the local New Room picker |
 | Command-T | Create a shell below the focused terminal pane in the same tab; bottom : top starts at 1:5 |
 | Command-F | Fork in place with source settings; show source left and Fork right at 1:1 |
-| Command-Shift-N | Create a note for the current Room, ready to paste |
-| Command-Option-N | Open the current Room's note cards |
+| Command-N | Create a note for the current Room, ready to paste |
+| Command-J | Show / hide the current Room's note cards; in the editor, save and return to the list |
 | Command-P | Search local and paired-Host sessions, then switch with Return |
 | Command-R | Reload the Browser in the focused split; otherwise refresh sessions |
 | Command-L | Focus and select the active Browser's address |
@@ -198,15 +202,15 @@ Git directory, then the home directory, without taking the other side's Files pa
 | Command-Option-Left / Right | Select the previous / next tab within that split |
 | Command-Option-Up / Down | Select the previous / next session in sidebar order |
 | Command-W | Close the focused tab; the final terminal tab asks to close its session |
-| Command-Option-M | Start / stop voice input; stop inserts without submitting |
-| Command-Option-F | Find in Files |
-| Command-Option-S | Toggle the status bar |
+| Command-Shift-M | Start / stop voice input; stop inserts without submitting |
+| Command-Shift-F | Find in Files |
+| Command-/ | Toggle the status bar |
 | Command-Option-P | Show Sessions from the menu bar menu |
 | Command-+ / - / 0 | Increase / decrease / reset terminal font size |
 
 Tab shortcuts include terminals, Git, Files and Browser tabs, follow drag-reordered
 positions, and wrap within the focused split. Command-Shift-[ / ] is no longer
-bound. Extended actions use the same Command-Option modifiers as navigation.
+bound. Navigation keeps Command-Option; file search and voice use Command-Shift.
 Terminal arrows remain navigation keys in both normal and application-cursor
 mode, including after Exit and Resume; they do not become literal A/B/C/D text.
 Command-T inherits the focused terminal's directory and focuses the new bottom
@@ -295,7 +299,13 @@ The editor's Copy and **Save & Close** actions are matching icon-only buttons:
 two documents for Copy and a downward arrow into a tray for saving and closing.
 They retain accessible labels and Mac tooltips.
 Use **Save & Close** to finish;
-on Mac, **Escape** and **Command-Return** also save and close. On iOS, pulling the
+on Mac, **Escape** and **Command-Return** also save and close. **Command-S** saves
+without closing. **Command-N** saves the current draft before opening the next
+blank note, and **Command-J** saves and returns to the list with that note
+selected. A list's **Command-C** copies the selected note, including its images.
+**Command-J** on the list hides it and returns focus to the original content.
+Reopening the same Room reuses its panel, filter, page and selected card; switching
+Rooms saves and releases the old panel. On iOS, pulling the
 sheet down uses the same save-and-close flow, including image notes. A failed save
 keeps the editor and its draft open for retry. An empty draft is skipped.
 Closing only the notes panel preserves saved notes. The list fans out colored
@@ -381,7 +391,7 @@ Session search follows the sidebar order and matches session names, displayed
 titles and Host names. Up/Down choose a result, Return switches, and Escape
 cancels. Offline Hosts are shown but cannot be selected. The main workspace owns
 session creation/switching; detached workspaces retain their session ownership.
-Command-N opens the existing local session picker in a dialog, including when
+Command-Shift-N opens the existing local Room picker in a dialog, including when
 the sidebar is collapsed. Escape or Command-W closes either session picker
 without closing a terminal underneath it.
 Voice input is available with a visible status bar and a usable terminal target.

@@ -16,6 +16,12 @@
             }
             #expect(settings.binding(for: .newTerminal) == MacKeyBinding("t"))
             #expect(settings.binding(for: .fork) == MacKeyBinding("f"))
+            #expect(settings.binding(for: .newAgentNote) == MacKeyBinding("n"))
+            #expect(settings.binding(for: .showAgentNotes) == MacKeyBinding("j"))
+            #expect(settings.binding(for: .newRoom) == MacKeyBinding("n", modifiers: [.command, .shift]))
+            #expect(settings.binding(for: .findInFiles) == MacKeyBinding("f", modifiers: [.command, .shift]))
+            #expect(settings.binding(for: .voiceInput) == MacKeyBinding("m", modifiers: [.command, .shift]))
+            #expect(settings.binding(for: .showStatusBar) == MacKeyBinding("/"))
             #expect(MacShortcutAction.tabActions.count == 9)
         }
 
@@ -47,6 +53,24 @@
             let settings = MacKeyboardShortcuts(preferences: preferences)
             #expect(settings.binding(for: .newRoom) == MacKeyBinding("j"))
             #expect(settings.isCustomized(.newRoom))
+            #expect(settings.binding(for: .showAgentNotes) == nil)
+        }
+
+        @Test("Saved custom shortcuts and the Orbie global shortcut take precedence over new defaults")
+        func defaultConflictsWithCustomBindings() throws {
+            let preferences = PreferencesService.inMemory()
+            try preferences.setData(JSONSerialization.data(withJSONObject: [
+                "newTerminal": ["binding": ["key": "n", "modifiers": NSEvent.ModifierFlags.command.rawValue]],
+                "newSession": [:],
+            ]), "macKeyboardShortcuts.v1")
+            let settings = MacKeyboardShortcuts(preferences: preferences)
+            #expect(settings.binding(for: .newTerminal) == MacKeyBinding("n"))
+            #expect(settings.binding(for: .newAgentNote) == nil)
+            try settings.resetAll()
+            settings.globalBinding = MacKeyBinding("j")
+            #expect(settings.binding(for: .showAgentNotes) == nil)
+            settings.globalBinding = nil
+            #expect(settings.binding(for: .showAgentNotes) == MacKeyBinding("j"))
         }
 
         @Test("Conflicts and standard editing shortcuts are rejected without replacing the old value")
@@ -71,12 +95,12 @@
             ]), "macKeyboardShortcuts.v1")
             let settings = MacKeyboardShortcuts(preferences: preferences)
             #expect(!MacShortcutAction.allCases.contains { $0.rawValue == "orbieFullConversation" })
-            #expect(settings.conflict(for: MacKeyBinding("j")) == nil)
+            #expect(settings.conflict(for: MacKeyBinding("g")) == nil)
             #expect(settings.binding(for: .orbieActions) == MacKeyBinding("k"))
-            try settings.set(MacKeyBinding("j"), for: .orbieActions)
+            try settings.set(MacKeyBinding("g"), for: .orbieActions)
             let loaded = MacKeyboardShortcuts(preferences: preferences)
-            #expect(loaded.binding(for: .orbieActions) == MacKeyBinding("j"))
-            #expect(loaded.help("Conversation options", for: .orbieActions) == "Conversation options (⌘J)")
+            #expect(loaded.binding(for: .orbieActions) == MacKeyBinding("g"))
+            #expect(loaded.help("Conversation options", for: .orbieActions) == "Conversation options (⌘G)")
         }
 
         @Test("Shifted symbols use one canonical combination for menus, capture and conflict checks")

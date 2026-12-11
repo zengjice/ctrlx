@@ -314,12 +314,6 @@
             Form {
                 Section("Status") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("CtrlX Plugin").font(.headline)
-                        configFolderRow(path: defaultConfigRoot, removable: false)
-                    }
-                    .accessibilityIdentifier("agentPluginStatus-\(pluginID)")
-
-                    VStack(alignment: .leading, spacing: 8) {
                         Text("CLI").font(.headline)
                         LabeledContent("Status") {
                             if !isLoaded {
@@ -342,6 +336,12 @@
                     }
                     .accessibilityIdentifier("agentCLIStatus-\(pluginID)")
                     .settingsAnchor(.agentCLI)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("CtrlX Plugin").font(.headline)
+                        configFolderRow(path: defaultConfigRoot, removable: false)
+                    }
+                    .accessibilityIdentifier("agentPluginStatus-\(pluginID)")
                 }
                 .settingsAnchor(.agentStatus)
 

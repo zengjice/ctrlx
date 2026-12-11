@@ -44,6 +44,10 @@ Older native versions may require a restart at a safe task boundary.
   waits for both fields to match; no prompt or `/effort` command is injected.
   Fixed-effort models have no Effort buttons. Model IDs, names and available
   efforts come from the native catalog.
+  The Mac/iOS Fork panel displays the native model family name (for example,
+  `Gemini 4 Neon`) alongside the source effort. Its internal canonical `-low`
+  family ID does not select low effort: Fork resolves the source effort to the
+  exact native variant (for example, `gemini-4-neon-xhigh`).
   Existing workflow variant IDs remain valid: an omitted effort preserves the
   ID's native variant, while an explicit effort takes precedence.
 - Exit and Resume / workspace recovery using `agy --conversation`, preserving
