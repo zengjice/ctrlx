@@ -945,6 +945,11 @@ ctrlx identify
 
 `ctrlx` communicates with the app using newline-delimited JSON-RPC over a Unix domain socket (`AF_UNIX, SOCK_STREAM`). Each message is a single JSON object followed by `\n`. Connections are persistent — multiple requests can be sent over a single connection.
 
+Requests may arrive in multiple writes, including after a delay following
+connection. The Host waits for the terminating newline before decoding or
+dispatching a request. Disconnecting before that newline discards the incomplete
+request without executing it.
+
 ### Request
 
 ```json
