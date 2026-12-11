@@ -8,7 +8,7 @@ import Testing
 struct AgentAutoResumeRetryTests {
     private let authError = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
 
-    @Test(arguments: [false, true], ["success", "human-input", "newer-message", "lost-reply"])
+    @Test(arguments: [false, true], ["success", "startup-race", "human-input", "newer-message", "lost-reply"])
     func recoveryUpdatesOneNoticeAndRetriesOnce(orbiter: Bool, mode: String) async throws {
         let f = try await AgentInteractionTestSupport()
         let main = await f.orbie()
@@ -37,7 +37,43 @@ struct AgentAutoResumeRetryTests {
                 let index = try #require(f.observations.firstIndex { $0.matchesProcess(message.instance) })
                 f.observations[index].processID += 1_000
                 f.observations[index].processRuntimeID = "501:\(f.observations[index].processID):100:0"
-                let live = try #require(try await f.catalog.snapshot(refresh: true).first { $0.agentID == message.agentID })
+                let live: AgentWorkflowInstance
+                if mode == "startup-race" {
+                    f.observations[index].conversationID = ""
+                    f.observations[index].readiness = .unavailable
+                    if role != nil {
+                        await satellites.refresh()
+                    } else {
+                        await main.refresh()
+                    }
+                    let paths = f.paths, hostID = f.hostID
+                    let binding = if role != nil {
+                        try await OrbiterStore(paths: paths, hostID: hostID).load().agents.first { $0.agentID == message.agentID }?.binding
+                    } else {
+                        try await OrbieStore(paths: paths, hostID: hostID).load().binding
+                    }
+                    #expect(binding?.conversationID == "" && binding?.matchesProcess(message.instance) == false)
+                    var scans = 0
+                    f.beforeScan = {
+                        scans += 1
+                        if scans == 2 {
+                            f.observations[index].conversationID = message.instance.conversationID
+                            f.observations[index].readiness = .ready
+                        }
+                    }
+                    let catalog = try #require(f.catalog)
+                    live = try await AgentMessageAutoResume.waitForReady(message.instance, timeout: .seconds(2), validate: {
+                        let orbie = try await OrbieStore(paths: paths, hostID: hostID).load()
+                        let orbiters = try await OrbiterStore(paths: paths, hostID: hostID).load()
+                        guard AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: orbie, orbiters: orbiters, afterResume: true) else {
+                            throw AgentRestartError("The Orbie or Orbiter message changed. Nothing was retried.")
+                        }
+                    }, snapshot: { try await catalog.snapshot(refresh: true) }, inspect: { $0 })
+                    f.beforeScan = nil
+                    #expect(scans >= 2)
+                } else {
+                    live = try #require(try await f.catalog.snapshot(refresh: true).first { $0.agentID == message.agentID })
+                }
                 try await resumed()
                 #expect(try await f.interaction.store.message(message.id)?.recovery?.phase == .resending)
                 if mode == "human-input" {
@@ -67,16 +103,17 @@ struct AgentAutoResumeRetryTests {
         let saved = try #require(try await f.interaction.store.message(original.id))
         #expect(calls.value == 1)
         #expect(saved.issue == authError && saved.nativeEvent == failed.nativeEvent)
-        #expect(saved.recovery?.phase == (mode == "success" ? .completed : .failed))
+        let succeeds = mode == "success" || mode == "startup-race"
+        #expect(saved.recovery?.phase == (succeeds ? .completed : .failed))
         let retryID = try #require(saved.recovery?.retryMessageID)
         let retry = try await f.interaction.store.message(retryID)
-        if mode == "success" || mode == "lost-reply" {
+        if succeeds || mode == "lost-reply" {
             #expect(f.writes.count == 2)
             #expect(retry?.text == original.text && retry?.retryOf == original.id)
             #expect(retry?.instance.matchesConversation(original.instance) == true)
             #expect(retry?.instance.matchesBinding(original.instance) == false)
             #expect(try AgentMessagePresentation.make(#require(retry), agentTitles: [:], offersGiveToOrbie: false).text.isEmpty)
-            if mode == "success" {
+            if succeeds {
                 try await f.complete(#require(retry), answer: authError, failure: true)
                 try await recovery.completed(#require(try await f.interaction.store.message(retryID)))
                 #expect(calls.value == 1 && f.writes.count == 2)

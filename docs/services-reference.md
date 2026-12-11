@@ -2690,6 +2690,11 @@ conversation, provider and configuration are resumed through the existing restar
 service without logging out. Before exit, a separate blue chat bubble announces
 recovery; that same bubble updates when the original conversation's new process
 is verified idle, and after submitting one retry of the failed last message.
+Role refresh can temporarily record the resumed process before its native
+conversation ID is known. Recovery keeps waiting while the role's latest message,
+Host, plugin, pane and directory still match; an empty startup ID is not a changed
+message. Retrying still requires the verified original conversation and idle
+composer, and a confirmed different conversation cancels recovery.
 Both Mac and iOS render this saved status. The failed delivery keeps its original
 runtime evidence; the retry has its own durable message ID and reply, without
 duplicating the user bubble. A newer message, changed role/conversation, terminal

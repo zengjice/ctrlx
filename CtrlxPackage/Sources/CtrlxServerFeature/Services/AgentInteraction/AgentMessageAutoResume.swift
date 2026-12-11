@@ -52,8 +52,16 @@ actor AgentMessageAutoResume {
         guard orbie.enabled else { return false }
         let matches: (AgentWorkflowInstance?) -> Bool = { binding in
             guard let binding else { return false }
-            return (afterResume && binding.matchesConversation(message.instance) && binding.workingDirectory == message.instance.workingDirectory)
-                || binding.matchesBinding(message.instance)
+            if
+                afterResume,
+                binding.hostID == message.instance.hostID, binding.pluginID == message.instance.pluginID,
+                binding.workspacePane.isSamePane(as: message.instance.workspacePane),
+                binding.workingDirectory == message.instance.workingDirectory {
+                // Role refresh can see the new process before its native conversation.
+                // This permits waiting; waitForReady still verifies the original conversation.
+                return binding.conversationID.isEmpty || binding.matchesConversation(message.instance)
+            }
+            return binding.matchesBinding(message.instance)
                 || (binding.conversationID.isEmpty && binding.matchesProcess(message.instance))
         }
         if orbie.messageIDs.last == message.id, matches(orbie.binding) {

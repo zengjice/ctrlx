@@ -104,6 +104,22 @@ struct AgentMessageAutoResumeTests {
         }
         #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
         #expect(AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
+        resumed.conversationID = ""
+        if orbiter {
+            orbiters.agents[0].binding = resumed
+        } else {
+            main.binding = resumed
+        }
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
+        #expect(AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
+        resumed.workspacePane = .init(serverID: "replacement-server", sessionID: resumed.workspacePane.sessionID, windowID: resumed.workspacePane.windowID, paneID: resumed.workspacePane.paneID)
+        if orbiter {
+            orbiters.agents[0].binding = resumed
+        } else {
+            main.binding = resumed
+        }
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
+        resumed.workspacePane = message.instance.workspacePane
         resumed.workingDirectory = "/another-workspace"
         if orbiter {
             orbiters.agents[0].binding = resumed
@@ -118,6 +134,7 @@ struct AgentMessageAutoResumeTests {
         }
         main.enabled = false
         #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
         main.enabled = true
         if orbiter {
             orbiters.agents[0].messageIDs.append(UUID())
@@ -125,6 +142,7 @@ struct AgentMessageAutoResumeTests {
             main.messageIDs.append(UUID())
         }
         #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
         if orbiter {
             orbiters.agents[0].messageIDs = [message.id]
             _ = try f.create(UUID(), pluginID: "codex", title: "Replacement", directory: f.root.path)
@@ -134,6 +152,7 @@ struct AgentMessageAutoResumeTests {
             main.binding?.conversationID = "replacement"
         }
         #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters))
+        #expect(!AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: main, orbiters: orbiters, afterResume: true))
         try await f.cleanup()
     }
 
