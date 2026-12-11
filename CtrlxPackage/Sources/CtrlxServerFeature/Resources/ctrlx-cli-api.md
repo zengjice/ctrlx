@@ -53,6 +53,14 @@ ctrlx edit /tmp/prompt.txt
 
 Inside CtrlX-managed tmux sessions, `$CTRLX_SOCKET` is set automatically. Scripts running in those sessions do not need any additional configuration.
 
+When a request cannot be written, the CLI reports the native `errno`, its system
+description, and the number of bytes sent versus the total request size. It does
+not print the request body or automatically replay the request. For diagnosis,
+run `ctrlx ping --json` in the same Agent execution environment that failed;
+success in a separate terminal does not establish that the Agent's CLI can send.
+A partially sent request has an uncertain outcome; do not replay workflow
+completion from a different Agent or process identity.
+
 ### Output Format
 
 By default, commands print human-readable output. Pass `--json` to receive raw JSON-RPC response objects, which is useful for scripting and piping into `jq`.

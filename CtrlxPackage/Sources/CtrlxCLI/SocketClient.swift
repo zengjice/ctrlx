@@ -144,10 +144,13 @@ enum SocketClient {
             while offset < bytes.count {
                 let remaining = UnsafeRawBufferPointer(rebasing: bytes[offset...])
                 let count = try write(remaining)
-                if count < 0, errno == EINTR {
+                let failure = count < 0 ? errno : EIO
+                if count < 0, failure == EINTR {
                     continue
                 }
-                guard count > 0, count <= remaining.count else { throw CLIError.writeFailed }
+                guard count > 0, count <= remaining.count else {
+                    throw CLIError.writeFailed(code: failure, sent: offset, total: bytes.count)
+                }
                 offset += count
             }
         }
@@ -157,7 +160,7 @@ enum SocketClient {
 enum CLIError: Error, CustomStringConvertible {
     case socketCreationFailed
     case connectionFailed
-    case writeFailed
+    case writeFailed(code: Int32, sent: Int, total: Int)
     case emptyResponse
     case pathTooLong
     case responseTimeout
@@ -167,7 +170,8 @@ enum CLIError: Error, CustomStringConvertible {
         switch self {
         case .socketCreationFailed: "Failed to create socket"
         case .connectionFailed: "Failed to connect to CtrlX (is it running?)"
-        case .writeFailed: "Failed to send request"
+        case let .writeFailed(code, sent, total):
+            "Failed to send request (errno \(code): \(String(cString: strerror(code))); sent \(sent)/\(total) bytes). Request was not retried."
         case .emptyResponse: "Empty response from server"
         case .pathTooLong: "Socket path exceeds maximum length"
         case .responseTimeout: "Response timed out or disconnected. Action outcome is unknown; no retry was performed"

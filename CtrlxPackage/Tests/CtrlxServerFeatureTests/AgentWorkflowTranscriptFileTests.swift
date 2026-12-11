@@ -10,6 +10,91 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct AgentWorkflowTranscriptFileTests {
+    @Test(arguments: ["guardian_history", "replacement_history", "retained_context"], [false, true])
+    func archivedCodexContextIsStreamedWithoutRetainingText(field: String, metadataOnly: Bool) throws {
+        var record = AgentWorkflowTranscriptRecord(turnMetadataOnly: metadataOnly, retainSubmissionText: metadataOnly)
+        // Payload precedes type, and archived text crosses many chunk boundaries.
+        try record.append(Data((#"{"payload":{""# + field + #"":[{"text":""#).utf8)[...])
+        let chunk = Data(String(repeating: "历史 output \\n", count: 4_096).utf8)
+        for _ in 0..<64 {
+            try record.append(chunk[...])
+            #expect(record.retained.count < 1_024)
+        }
+        try record.append(Data(#""}]},"type":"compacted"}"#.utf8)[...])
+        let value = try #require(JSONSerialization.jsonObject(with: record.finish()) as? [String: Any])
+        #expect(value["type"] as? String == "compacted")
+        let payload = try #require(value["payload"] as? [String: Any])
+        #expect((payload[field] as? [[String: String]])?.first?["text"] == "")
+    }
+
+    @Test(arguments: [false, true])
+    func codexCompactionDoesNotBlockSubmissionOrFinalReply(payloadFirst: Bool) async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-compaction-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let submittedAt = Date(timeIntervalSince1970: 1_800_000_001)
+        let prompt = "Verify this task"
+        let answer = "最终回答\nKeep the complete output, including  two spaces."
+        let payload: [String: Any] = [
+            "message": "Context compacted",
+            "guardian_history": [["type": "event_msg", "payload": ["type": "task_complete", "turn_id": "current", "last_agent_message": String(repeating: "Obsolete answer ", count: 300_000)]]],
+            "replacement_history": [["role": "user", "content": prompt]],
+            "retained_context": ["text": "Old context"],
+        ]
+        var compaction = Data((payloadFirst ? #"{"payload":"# : #"{"type":"compacted","payload":"#).utf8)
+        try compaction.append(JSONSerialization.data(withJSONObject: payload))
+        compaction.append(Data((payloadFirst ? #", "type":"compacted"}"# : "}").utf8))
+        #expect(compaction.count > 4 * 1_024 * 1_024)
+        var bytes = Data()
+        for record: [String: Any] in [
+            ["type": "session_meta", "payload": ["id": "session"]],
+            ["type": "event_msg", "timestamp": submittedAt.formatted(.iso8601), "payload": ["type": "task_started", "turn_id": "current"]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": prompt]]]],
+        ] {
+            try bytes.append(JSONSerialization.data(withJSONObject: record) + Data([10]))
+        }
+        bytes.append(compaction + Data([10]))
+        try bytes.append(JSONSerialization.data(withJSONObject: ["type": "event_msg", "payload": ["type": "task_complete", "turn_id": "current", "last_agent_message": answer]]) + Data([10]))
+        try bytes.write(to: path)
+        let parser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "current")
+        #expect(try await outcome(path, parser: parser) == .succeeded(answer))
+        let reader = try AgentWorkflowTranscriptFile(path: path.path, parser: parser)
+        let proof = try #require(await reader.findSubmission(prompt: prompt, notBefore: submittedAt.addingTimeInterval(-1), path: path.path))
+        #expect(proof.turn.nativeTurnID == "current")
+        // Recovery uses an independent result reader after submission discovery.
+        let recovery = try AgentWorkflowTranscriptFile(path: path.path, parser: parser)
+        let result = try #require(await recovery.verifiedOutcome(for: proof, hasStop: true))
+        #expect(result.0 == .succeeded(answer))
+        #expect(result.1.isCurrent && !result.1.hasPartialRecord)
+    }
+
+    @Test
+    func archivedContextStillValidatesStringsAndPreservesOtherFields() throws {
+        let input = Data(#"{"payload":{"guardian_history":[{"text":"old"}],"last_agent_message":"Current  answer","content":[{"text":"Current input"}]},"guardian_history":"Ordinary field"}"#.utf8)
+        var record = AgentWorkflowTranscriptRecord()
+        try record.append(input[...])
+        let value = try #require(JSONSerialization.jsonObject(with: record.finish()) as? [String: Any])
+        let payload = try #require(value["payload"] as? [String: Any])
+        #expect(payload["last_agent_message"] as? String == "Current  answer")
+        #expect((payload["content"] as? [[String: String]])?.first?["text"] == "Current input")
+        #expect(value["guardian_history"] as? String == "Ordinary field")
+        for invalid in [Data(#"bad\x"#.utf8), Data([0xC0, 0xAF]), Data([0xF0, 0x28, 0x8C, 0xBC]), Data([1])] {
+            #expect(throws: (any Error).self) {
+                var invalidRecord = AgentWorkflowTranscriptRecord()
+                try invalidRecord.append(Data(#"{"payload":{"guardian_history":""#.utf8)[...])
+                for byte in invalid {
+                    try invalidRecord.append(Data([byte])[...])
+                }
+                try invalidRecord.append(Data(#""},"type":"compacted"}"#.utf8)[...])
+                _ = try JSONSerialization.jsonObject(with: invalidRecord.finish())
+            }
+        }
+        #expect(throws: AgentWorkflowError.self) {
+            var oversized = AgentWorkflowTranscriptRecord()
+            try oversized.append(Data(#"{"payload":{"last_agent_message":""#.utf8)[...])
+            try oversized.append(Data(repeating: 65, count: 2 * 1_024 * 1_024)[...])
+        }
+    }
+
     @Test
     func nativeTreeSubmissionMetadataRetainsIdentityAndMessageRole() throws {
         var record = AgentWorkflowTranscriptRecord(turnMetadataOnly: true, retainSubmissionText: true)
