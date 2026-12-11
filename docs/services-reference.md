@@ -2628,6 +2628,15 @@ final answer and fresh process/conversation evidence must verify it. Ordinary
 messages and Workflow use those shared boundaries; Workflow retains graph,
 step completion, explicit continuation, loop and handoff rules in its adapters.
 
+The incremental reader streams away image data and string bodies under Codex's
+`payload.guardian_history`, `payload.replacement_history` and
+`payload.retained_context`. Those compaction archives do not supply submission
+or final-result evidence. This works regardless of the JSON field order and
+retains current input and final-answer text. Discarded strings still undergo
+escape/control/UTF-8 validation; JSON structure, nesting, raw-record and 2 MiB
+retained-record limits remain enforced. Archived string bodies therefore do not
+consume the retained-record budget.
+
 `AgentMessageService` writes ordinary message intent and evidence through
 `AgentMessageStore` in `<stateRoot>/AgentInteraction/messages/`.
 Hook evidence is persisted once by the shared runtime catalog, independently of

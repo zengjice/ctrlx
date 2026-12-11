@@ -1,8 +1,8 @@
 import CtrlxNetworking
 import Foundation
 
-/// Streams away image strings while retaining the message envelope. The
-/// turn-metadata mode also drops strings unrelated to native turn verification.
+/// Streams away images and archived Codex context while retaining the message
+/// envelope. Turn-metadata mode also drops unrelated strings.
 struct AgentWorkflowTranscriptRecord {
     private struct Container {
         let object: Bool
@@ -103,7 +103,15 @@ struct AgentWorkflowTranscriptRecord {
                     } else {
                         let key = containers.last?.key
                         let parentKey = containers.dropLast().last?.key
-                        if turnMetadataOnly {
+                        // Compaction archives can contain several MiB of old
+                        // tools and messages. Neither submission nor result
+                        // verification reads them. Match their path rather than
+                        // the record type, which may follow payload in JSON.
+                        let isArchivedContext = containers.count >= 2 && containers[0].key == "payload"
+                            && ["guardian_history", "replacement_history", "retained_context"].contains(containers[1].key ?? "")
+                        if isArchivedContext {
+                            stringKind = .discardedText
+                        } else if turnMetadataOnly {
                             let isRecordField = containers.count == 1 && (key == "type" || key == "id" || key == "parentId" || key == "sessionId" || key == "promptId" || key == "timestamp" || key == "uuid" || key == "parentUuid" || key == "source" || key == "status" || key == "created_at")
                             let isTurnField = containers.count == 2 && parentKey == "payload" && (key == "type" || key == "turn_id" || key == "id" || key == "role")
                             let isMessageRole = containers.count == 2 && parentKey == "message" && key == "role"
