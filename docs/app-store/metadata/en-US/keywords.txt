@@ -1,1 +1,1 @@
-tmux,cli,shell,console,workflow,files,browser,notes,voice,developer,dev,code,workspace,session,chat
+tmux,cli,shell,handoff,workflow,files,browser,notes,voice,developer,dev,code,workspace,session,chat

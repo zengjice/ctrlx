@@ -1,0 +1,5 @@
+- Hand off verified conversation context across supported coding agents from the unified Fork panel, with item preview and pinning, model-window-aware context budgeting, and delta-only return to a previous agent in the chain.
+- Preview rich Markdown documents directly in Files, including static HTML tables, collapsible sections, diagrams, and workspace images that automatically retry after a reconnect.
+- Configure automatic Workflow retry rules by Agent type, resume interrupted steps from the terminal banner, and read multi-line task previews in the run list.
+- Enjoy expanded native question and permission forms, configurable default Yolo Mode per Agent type, and stable terminal text selection during new output and scrolling.
+- Handle browser leave-page confirmation dialogs without blocking active Agents, and auto-resume Orbie conversations once after recognized authentication failures.

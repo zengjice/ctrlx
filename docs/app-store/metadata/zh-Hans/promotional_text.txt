@@ -1,1 +1,1 @@
-在 iPhone 或 iPad 上连接自己的 Mac 工作区，查看终端与 Agent 任务，处理问题提醒，跟进工作流进展。
+在 iPhone 或 iPad 上接管 Mac 终端工作区：跨 Agent 交接上下文、管理多步工作流、浏览图文便签与富 Markdown 预览，随时处理提问与审批。
