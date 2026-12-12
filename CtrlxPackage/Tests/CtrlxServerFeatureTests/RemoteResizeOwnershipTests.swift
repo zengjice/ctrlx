@@ -32,14 +32,17 @@
             #expect(response.error == "Terminal resize requires explicit user action")
         }
 
-        @Test("Host executes an explicitly user-initiated resize")
-        func hostExecutesManualViewerResize() async {
+        @Test("Host executes an explicitly user-initiated resize with legacy and tmux 3.8 layouts", arguments: [
+            "160x60,0,0,5",
+            #"{"V":2,"L":{"t":"p","w":160,"h":60,"x":0,"y":0,"i":1,"I":"%5","a":true}}"#,
+        ])
+        func hostExecutesManualViewerResize(layout: String) async {
             let resizeArguments = LockIsolated<[String]?>(nil)
 
             await withDependencies {
                 $0[ProcessRunner.self].run = { @Sendable _, arguments, _, _ in
                     if arguments.contains("display-message") {
-                        return ProcessResult(exitCode: 0, stdout: Data("@1\t160x60,0,0,5\n".utf8), stderr: Data())
+                        return ProcessResult(exitCode: 0, stdout: Data("@1\t\(layout)\n".utf8), stderr: Data())
                     }
                     if arguments.contains("resize-window") {
                         resizeArguments.withValue { $0 = arguments }

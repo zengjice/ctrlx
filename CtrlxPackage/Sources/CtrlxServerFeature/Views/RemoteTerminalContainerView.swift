@@ -637,6 +637,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
 
         // Configure auto-focus before starting (must be set before viewDidMoveToWindow fires).
         coordinator.terminalView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
+        coordinator.updateVisibility(isPresented: agentChatTerminalVisible)
         coordinator.terminalView.showsFocusIndicator = showsFocusIndicator
         coordinator.terminalView.scrollingAgentID = scrollingAgentID
         coordinator.terminalView.codexQuestionID = codexQuestionID
@@ -688,9 +689,9 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     func updateNSView(_ nsView: InteractiveTerminalView, context: Context) {
         let wasHidden = nsView.isHidden
         nsView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
-        nsView.isHidden = !agentChatTerminalVisible
-        if wasHidden, agentChatTerminalVisible, autoFocus, nsView.window?.isKeyWindow == true {
-            nsView.focusTerminal()
+        context.coordinator.updateVisibility(isPresented: agentChatTerminalVisible)
+        if wasHidden, !nsView.isHidden, autoFocus, nsView.window?.isKeyWindow == true {
+            nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: true)
         }
         let coordinator = context.coordinator
         nsView.showsFocusIndicator = showsFocusIndicator
@@ -734,7 +735,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         let wasEditorActive = nsView.isEditorActive
         nsView.isEditorActive = isEditorActive
         if wasEditorActive, !isEditorActive, !nsView.isHidden {
-            nsView.focusTerminal()
+            nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: false)
         }
         quickActions?.applyRequestedFocus(to: nsView, hostID: connection.id, paneID: paneId, autoFocus: autoFocus && agentChatTerminalVisible)
         nsView.autoFocusEnabled = nsView.autoFocusEnabled && agentChatTerminalVisible
@@ -759,6 +760,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         private var streamAttemptId: UUID?
         private var activeLeaseId: UUID?
         private var streamState: RemoteStreamState = .connecting
+        private var isTerminalPresented = true
         private var columns = 80
         private var rows = 24
         private var fontName: String?
@@ -916,6 +918,11 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 }
                 onFocus?()
             }
+        }
+
+        func updateVisibility(isPresented: Bool) {
+            isTerminalPresented = isPresented
+            terminalView.isHidden = !isPresented || streamState != .streaming
         }
 
         func stop() {
@@ -1349,7 +1356,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             }
             terminalView.scroll(toPosition: 1)
             terminalView.preserveUserScroll = true
-            terminalView.isHidden = false
+            terminalView.isHidden = !isTerminalPresented
             terminalView.needsDisplay = true
             notifyStateChange()
         }
@@ -1382,7 +1389,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
 
             terminalView.scroll(toPosition: 1)
             terminalView.preserveUserScroll = true
-            terminalView.isHidden = false
+            terminalView.isHidden = !isTerminalPresented
             terminalView.needsDisplay = true
             updateState(.streaming)
             terminalView.completePendingFocusRestoration()
