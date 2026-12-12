@@ -7,6 +7,22 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.31 — Agent Chat and Room note reminders
+
+- Switch supported Agent panes between Terminal and Chat while keeping the
+  same session. Chat shows native conversation history and the verified model
+  and reasoning effort, with tools for attachments, voice and saved phrases.
+  Update both the Host and Viewer to use Chat remotely.
+- On Mac, right-click terminal or chat content to manage the Agent in that
+  pane. Chat also supports copying the selected reply text.
+- Add photos or image files to Room notes and set a reminder date. Active and
+  pending notes are highlighted when due or overdue. The date is shown on the
+  note card and does not send notifications.
+- Hand off conversations with larger native transcripts. Automatic recovery
+  waits for the restarted Agent to rediscover the original conversation.
+- On iOS, voice input explains when a call or another app is using the
+  microphone.
+
 ## 3.1.30 — Context Fork, Agent resume and Mac shortcuts
 
 - Enable **Use Context Fork** to start a fresh conversation with selected
