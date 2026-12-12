@@ -23,6 +23,9 @@ public enum AgentHandoffJSONLReader {
         public let omittedOversizedLines: Int
     }
 
+    /// The caller must discard its parser checkpoint and perform a full read.
+    public struct PrefixChanged: Error, Sendable { }
+
     private struct FileStamp: Equatable {
         let device: UInt64
         let inode: UInt64
@@ -61,8 +64,11 @@ public enum AgentHandoffJSONLReader {
     /// File size is not a context budget. Consumers retaining parsed history
     /// can bound that state with `validateRetainedState`, called periodically
     /// while scanning (including skipped rows) and once at EOF.
+    /// Resuming verifies every byte of the old prefix, then delivers only new
+    /// lines. Callers must retain parser state and use the same parsing limits.
     public static func read(
         path: String,
+        resuming: Result? = nil,
         maxLineBytes: Int = defaultMaxLineBytes,
         maxFileBytes: UInt64? = nil,
         onOversizedLine: ((_ lineNumber: Int, _ topLevelFields: [String: String]?) throws -> Void)? = nil,
@@ -105,6 +111,40 @@ public enum AgentHandoffJSONLReader {
         var totalBytesRead: UInt64 = 0
         var lastValidationBytes: UInt64 = 0
         var lastByte: UInt8?
+
+        if let resuming {
+            guard resuming.evidence.path == path, resuming.evidence.byteCount <= before.size else {
+                throw PrefixChanged()
+            }
+            var bytes = [UInt8](repeating: 0, count: chunkBytes)
+            while totalBytesRead < resuming.evidence.byteCount {
+                try Task.checkCancellation()
+                let wanted = Int(min(UInt64(chunkBytes), resuming.evidence.byteCount - totalBytesRead))
+                let count = bytes.withUnsafeMutableBytes { buffer in
+                    #if canImport(Darwin)
+                        Darwin.read(fd, buffer.baseAddress, wanted)
+                    #elseif canImport(Glibc)
+                        Glibc.read(fd, buffer.baseAddress, wanted)
+                    #endif
+                }
+                if count < 0, errno == EINTR {
+                    continue
+                }
+                guard count > 0 else { throw PrefixChanged() }
+                hasher.update(data: Data(bytes[..<count]))
+                lastByte = bytes[count - 1]
+                totalBytesRead += UInt64(count)
+            }
+            var prefixHasher = hasher
+            guard
+                prefixHasher.finalize().map({ String(format: "%02x", $0) }).joined() == resuming.evidence.contentSHA256,
+                totalBytesRead == 0 || lastByte == 0x0A else {
+                throw PrefixChanged()
+            }
+            lineNumber = resuming.totalLines
+            omittedOversized = resuming.omittedOversizedLines
+            lastValidationBytes = totalBytesRead
+        }
 
         var rawChunk = [UInt8](repeating: 0, count: chunkBytes)
         while true {

@@ -229,18 +229,60 @@ public enum AntigravityContextExporter {
         return SummaryStamp(stepCount: stepCount, lastModifiedTime: lastModifiedTime)
     }
 
-    private struct TruncationRequest {
+    private struct TruncationRequest: Sendable {
         let stepIndex: Int?
         let type: String
         let fields: Set<String>
     }
 
-    private struct TranscriptPassResult {
+    private struct TranscriptPassResult: Sendable {
         let readResult: AgentHandoffJSONLReader.Result
         let items: [AgentHandoffItem]
         let malformedLines: Int
         let maxStepIndex: Int64
         let truncationRequests: [Int: TruncationRequest]
+        let checkpoint: Parser
+    }
+
+    /// Owns display checkpoints separately from the plugin's hooks and forms.
+    actor ChatHistory {
+        private struct Entry {
+            let pass: TranscriptPassResult
+            let used: ContinuousClock.Instant
+        }
+
+        private var entries: [String: Entry] = [:]
+
+        func export(sessionID: String, filePath: String) throws -> AgentHandoffExport {
+            guard UUID(uuidString: sessionID) != nil else {
+                throw AgentHandoffExportError("Invalid Antigravity conversation ID.")
+            }
+            let key = sessionID.lowercased() + ":" + filePath
+            let previous = entries[key]?.pass
+            let pass: TranscriptPassResult
+            do {
+                pass = try parseTranscript(sessionID: sessionID, filePath: filePath, minLine: 0, overrides: [:], unrecoveredLines: [], budget: .init(), resuming: previous)
+            } catch is AgentHandoffJSONLReader.PrefixChanged {
+                entries[key] = nil
+                pass = try parseTranscript(sessionID: sessionID, filePath: filePath, minLine: 0, overrides: [:], unrecoveredLines: [], budget: .init())
+            }
+            let exported = try finishExport(pass, sessionID: sessionID, filePath: filePath, minLine: 0, verifiedSummary: nil, budget: .init())
+            // Recovery depends on a second native file. Do not reuse partial or
+            // recovered parser state as an append-only checkpoint.
+            if pass.truncationRequests.isEmpty, pass.malformedLines == 0, pass.readResult.omittedOversizedLines == 0 {
+                entries[key] = Entry(pass: pass, used: .now)
+                while entries.count > 3, let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key {
+                    entries[oldest] = nil
+                }
+            } else {
+                entries[key] = nil
+            }
+            return exported
+        }
+
+        func clear() {
+            entries.removeAll()
+        }
     }
 
     public static func export(
@@ -263,6 +305,10 @@ public enum AntigravityContextExporter {
             budget: budget
         )
 
+        return try finishExport(firstPass, sessionID: sessionID, filePath: filePath, minLine: minLine, verifiedSummary: verifiedSummary, budget: budget)
+    }
+
+    private static func finishExport(_ firstPass: TranscriptPassResult, sessionID: String, filePath: String, minLine: Int, verifiedSummary: AntigravityVerifiedTranscript?, budget: AgentHandoffExportBudget) throws -> AgentHandoffExport {
         let finalPass: TranscriptPassResult
         let unrecoveredCount: Int
         if firstPass.truncationRequests.isEmpty {
@@ -316,8 +362,26 @@ public enum AntigravityContextExporter {
         minLine: Int,
         overrides: [Int: [String: Any]],
         unrecoveredLines: Set<Int>,
-        budget: AgentHandoffExportBudget
+        budget: AgentHandoffExportBudget,
+        resuming: TranscriptPassResult? = nil
     ) throws -> TranscriptPassResult {
+        var parser = resuming?.checkpoint ?? Parser(sessionID: sessionID, minLine: minLine, unrecoveredLines: unrecoveredLines, budget: budget, collectTruncations: overrides.isEmpty && unrecoveredLines.isEmpty)
+        let readResult = try AgentHandoffJSONLReader.read(path: filePath, resuming: resuming?.readResult, validateRetainedState: { try parser.validateRetainedState() }) { lineNumber, lineData in
+            try parser.consume(lineNumber: lineNumber, lineData: lineData, overrideRecord: overrides[lineNumber])
+        }
+        // Unfinished tools are presentation entries, not committed parser state.
+        // Their later result must replace them rather than leave a duplicate.
+        let checkpoint = parser
+        let items = try parser.finish()
+        return TranscriptPassResult(readResult: readResult, items: items, malformedLines: parser.malformedLines, maxStepIndex: parser.maxStepIndex, truncationRequests: parser.truncationRequests, checkpoint: checkpoint)
+    }
+
+    private struct Parser: Sendable {
+        let sessionID: String
+        let minLine: Int
+        let unrecoveredLines: Set<Int>
+        let budget: AgentHandoffExportBudget
+        let collectTruncations: Bool
         var emitted: [EmittedItem] = []
         var nextOrder = 0
         var malformedLines = 0
@@ -331,7 +395,6 @@ public enum AntigravityContextExporter {
         var batchHasTruncatedToolCalls = false
         var maxStepIndex: Int64 = -1
         var truncationRequests: [Int: TruncationRequest] = [:]
-        let collectTruncations = overrides.isEmpty && unrecoveredLines.isEmpty
 
         func validateRetainedState() throws {
             var retained = budget
@@ -383,7 +446,7 @@ public enum AntigravityContextExporter {
             return (markedText, markedStatus)
         }
 
-        func appendItem(
+        mutating func appendItem(
             lineNumber: Int,
             id: String,
             kind: AgentHandoffItem.Kind,
@@ -420,12 +483,12 @@ public enum AntigravityContextExporter {
             ))
         }
 
-        let readResult = try AgentHandoffJSONLReader.read(path: filePath, validateRetainedState: validateRetainedState) { lineNumber, lineData in
+        mutating func consume(lineNumber: Int, lineData: Data, overrideRecord: [String: Any]?) throws {
             guard let compactRecord = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                 malformedLines += 1
                 return
             }
-            let record = overrides[lineNumber] ?? compactRecord
+            let record = overrideRecord ?? compactRecord
             guard let type = record["type"] as? String else { return }
             let stepIndex = record["step_index"] as? Int
             if let stepIndex, Int64(stepIndex) > maxStepIndex {
@@ -433,7 +496,7 @@ public enum AntigravityContextExporter {
             }
             let stepLabel = stepIndex.map { "step-\($0)" } ?? "line-\(lineNumber)"
             let timestamp = AgentTurnActivity.parseTimestamp(record["created_at"] as? String)
-            let truncatedFields = collectTruncations ? extractTruncatedFields(from: compactRecord) : []
+            let truncatedFields = collectTruncations ? AntigravityContextExporter.extractTruncatedFields(from: compactRecord) : []
 
             switch type {
             case "USER_INPUT":
@@ -457,7 +520,7 @@ public enum AntigravityContextExporter {
                     truncationRequests[lineNumber] = TruncationRequest(stepIndex: stepIndex, type: type, fields: ["content"])
                 }
                 let rawContent = record["content"] as? String ?? ""
-                let text = unwrapUserRequest(rawContent)
+                let text = AntigravityContextExporter.unwrapUserRequest(rawContent)
                 appendItem(
                     lineNumber: lineNumber,
                     id: "step-\(index)",
@@ -514,11 +577,11 @@ public enum AntigravityContextExporter {
                         pendingBatchToolCalls.append(.other)
                         continue
                     }
-                    let args = toolArguments(from: tool)
+                    let args = AntigravityContextExporter.toolArguments(from: tool)
                     let toolItemID = "\(stepLabel)-tool-\(index)"
                     let callID = (tool["id"] as? String) ?? (tool["call_id"] as? String)
                     if fileEditTools.contains(name) {
-                        if let path = extractFilePath(from: args) {
+                        if let path = AntigravityContextExporter.extractFilePath(from: args) {
                             pendingEdits.append(PendingFileEdit(
                                 id: toolItemID,
                                 callID: callID,
@@ -556,14 +619,14 @@ public enum AntigravityContextExporter {
                 guard inExplicitTurn else { return }
                 let toolName = (record["tool_name"] as? String) ?? (record["name"] as? String)
                 let callID = (record["tool_call_id"] as? String) ?? (record["call_id"] as? String)
-                var matchedCommandIndex = matchPendingCommand(
+                var matchedCommandIndex = AntigravityContextExporter.matchPendingCommand(
                     pendingCommands,
                     callID: callID,
                     toolName: toolName,
                     currentTurnID: currentTurnID,
                     resolved: resolvedCommandIDs
                 )
-                var matchedEditIndex = matchedCommandIndex == nil ? matchPendingEdit(
+                var matchedEditIndex = matchedCommandIndex == nil ? AntigravityContextExporter.matchPendingEdit(
                     pendingEdits,
                     callID: callID,
                     toolName: toolName,
@@ -592,7 +655,7 @@ public enum AntigravityContextExporter {
                     let output = (record["content"] as? String) ?? (record["output"] as? String)
                     let exitCode = (record["exit_code"] as? Int)
                         ?? (record["exitCode"] as? Int)
-                        ?? parseExitCode(in: output)
+                        ?? AntigravityContextExporter.parseExitCode(in: output)
                     let recordStatus = record["status"] as? String
                     let itemStatus: String? = if let exitCode {
                         exitCode == 0 ? "completed" : "failed"
@@ -692,48 +755,44 @@ public enum AntigravityContextExporter {
             }
         }
 
-        // Preserve unresolved commands and edits at their original chronological position.
-        for pending in pendingCommands where !resolvedCommandIDs.contains(pending.id) {
-            appendItem(
-                lineNumber: pending.lineNumber,
-                id: pending.id,
-                kind: .commandExecution,
-                role: .assistant,
-                text: AgentHandoffItem.commandExecutionText(command: pending.command, exitCode: nil, output: nil),
-                timestamp: pending.timestamp,
-                turnID: pending.turnID,
-                status: "incomplete"
-            )
-        }
-        for pending in pendingEdits where !resolvedEditIDs.contains(pending.id) {
-            appendItem(
-                lineNumber: pending.lineNumber,
-                id: pending.id,
-                kind: .fileChange,
-                role: .assistant,
-                text: AgentHandoffItem.fileChangeText(paths: [pending.path]),
-                timestamp: pending.timestamp,
-                turnID: pending.turnID,
-                filePaths: [pending.path],
-                status: "incomplete"
-            )
-        }
-
-        try validateRetainedState()
-        emitted.sort { lhs, rhs in
-            if lhs.lineNumber != rhs.lineNumber {
-                return lhs.lineNumber < rhs.lineNumber
+        mutating func finish() throws -> [AgentHandoffItem] {
+            // Preserve unresolved commands and edits at their original chronological position.
+            for pending in pendingCommands where !resolvedCommandIDs.contains(pending.id) {
+                appendItem(
+                    lineNumber: pending.lineNumber,
+                    id: pending.id,
+                    kind: .commandExecution,
+                    role: .assistant,
+                    text: AgentHandoffItem.commandExecutionText(command: pending.command, exitCode: nil, output: nil),
+                    timestamp: pending.timestamp,
+                    turnID: pending.turnID,
+                    status: "incomplete"
+                )
             }
-            return lhs.order < rhs.order
-        }
+            for pending in pendingEdits where !resolvedEditIDs.contains(pending.id) {
+                appendItem(
+                    lineNumber: pending.lineNumber,
+                    id: pending.id,
+                    kind: .fileChange,
+                    role: .assistant,
+                    text: AgentHandoffItem.fileChangeText(paths: [pending.path]),
+                    timestamp: pending.timestamp,
+                    turnID: pending.turnID,
+                    filePaths: [pending.path],
+                    status: "incomplete"
+                )
+            }
 
-        return TranscriptPassResult(
-            readResult: readResult,
-            items: emitted.enumerated().map { $1.item.withSequence($0 + 1) },
-            malformedLines: malformedLines,
-            maxStepIndex: maxStepIndex,
-            truncationRequests: truncationRequests
-        )
+            try validateRetainedState()
+            emitted.sort { lhs, rhs in
+                if lhs.lineNumber != rhs.lineNumber {
+                    return lhs.lineNumber < rhs.lineNumber
+                }
+                return lhs.order < rhs.order
+            }
+
+            return emitted.enumerated().map { $1.item.withSequence($0 + 1) }
+        }
     }
 
     private static func extractTruncatedFields(from record: [String: Any]) -> Set<String> {
@@ -880,7 +939,7 @@ extension AntigravityPluginCore: AgentContextExporting {
         let located = try await transcripts.locateLiveTranscript(root, sessionID)
         // This snapshot is display-only. Supplying an idle summary here would
         // incorrectly prevent reading public output while the Agent works.
-        return try AntigravityContextExporter.export(sessionID: sessionID, filePath: located.transcriptPath)
+        return try await chatHistory.export(sessionID: sessionID, filePath: located.transcriptPath)
     }
 
     public func exportHandoffHistory(
@@ -901,11 +960,12 @@ extension AntigravityPluginCore: AgentContextExporting {
             : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
         @Dependency(AntigravityTranscriptClient.self) var transcripts
         let verified = try await transcripts.locateIdleTranscript(root, sessionID)
-        return try AntigravityContextExporter.export(
-            sessionID: sessionID,
-            filePath: verified.transcriptPath,
-            afterCursor: afterCursor,
-            verifiedSummary: verified
-        )
+        return try await Self.readHandoffHistory(sessionID: sessionID, verified: verified, afterCursor: afterCursor)
+    }
+
+    @concurrent
+    private nonisolated static func readHandoffHistory(sessionID: String, verified: AntigravityVerifiedTranscript, afterCursor: String?) async throws -> AgentHandoffExport {
+        try Task.checkCancellation()
+        return try AntigravityContextExporter.export(sessionID: sessionID, filePath: verified.transcriptPath, afterCursor: afterCursor, verifiedSummary: verified)
     }
 }

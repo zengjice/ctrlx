@@ -2644,6 +2644,25 @@ composer. Compacted native context is labeled; unavailable or source-truncated
 records are reported. The read-only Antigravity path may read a live transcript;
 it does not weaken the idle checks for handoff or completion verification.
 
+Antigravity chat parsing uses a separate history actor, so long transcript reads
+cannot occupy the plugin actor that handles Hooks and forms. Append checkpoints
+retain parser state before unfinished-tool presentation entries are added. The
+reader hashes and verifies the complete old byte prefix before parsing only the
+new records; changed or shortened prefixes trigger a full parse. File ownership,
+symlink, trailing-record and pre/post read stability checks remain in force.
+Truncated or malformed sources use the full recovery path without checkpoint
+reuse. Handoff exports remain independent and retain their idle-summary checks.
+
+The Host also caches converted chat messages and native-message bindings, keyed
+by Host, workspace pane, plugin, conversation, process incarnation and directory.
+Source changes invalidate the conversion; readiness and verified completion changes
+refresh its presentation. Cache metadata uses the same timestamp conversion as
+the native reader, avoiding false invalidation from Foundation date rounding.
+Message-ledger status is still read on every response.
+Only actual native-message bindings are inspected on the main actor, rather than
+scanning all historical input text on every poll. These caches retain at most
+three conversations each and are not persisted to disk.
+
 The encrypted `ManageAgentChat` endpoint is advertised by `SessionState.agentChatVersion`.
 Old Hosts keep Terminal mode. Every request identifies the stable workspace pane
 and plugin, with a native conversation when known. Mutations additionally require

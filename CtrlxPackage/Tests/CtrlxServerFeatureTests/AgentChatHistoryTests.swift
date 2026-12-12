@@ -3,6 +3,7 @@ import CryptoKit
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Darwin
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -10,6 +11,84 @@ import Testing
 struct AgentChatHistoryTests {
     private func instance() -> AgentWorkflowInstance {
         .init(hostID: UUID(), pluginID: "codex", processID: 123, processRuntimeID: "runtime", workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: UUID().uuidString, displayName: "dev", workingDirectory: "/repo", capabilities: .init(maximumInputBytes: 32_000), readiness: .ready)
+    }
+
+    @Test
+    func nativeTimestampKeepsUnchangedCacheAndInvalidatesSameSizeRewrite() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("chat-native-stamp-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = instance(), history = AgentChatHistory(), calls = LockIsolated(0)
+        func write(_ text: String, seconds: Int) throws {
+            try Data("{\"text\":\"\(text)\"}\n".utf8).write(to: file)
+            let times = [timespec(tv_sec: seconds, tv_nsec: 123_456_789), timespec(tv_sec: seconds, tv_nsec: 123_456_789)]
+            #expect(utimensat(AT_FDCWD, file.path, times, 0) == 0)
+        }
+        let load: @Sendable () async throws -> AgentHandoffExport = {
+            calls.withValue { $0 += 1 }
+            var items: [AgentHandoffItem] = []
+            let read = try AgentHandoffJSONLReader.read(path: file.path) { _, data in
+                items.append(.init(id: "user", sequence: 1, kind: .userMessage, role: .user, text: String(decoding: data, as: UTF8.self)))
+            }
+            return .init(pluginID: source.pluginID, conversationID: source.conversationID, items: items, evidence: read.evidence)
+        }
+        try write("old", seconds: 1_797_033_600)
+        let first = try await history.snapshot(for: source, completion: nil, load: load)
+        try await Task.sleep(for: .milliseconds(1_050))
+        #expect(try await history.snapshot(for: source, completion: nil, load: load).messages == first.messages)
+        #expect(calls.value == 1)
+        try write("new", seconds: 1_797_033_601)
+        try await Task.sleep(for: .milliseconds(1_050))
+        #expect(try await history.snapshot(for: source, completion: nil, load: load).messages.first?.text == "{\"text\":\"new\"}")
+        #expect(calls.value == 2)
+    }
+
+    @Test
+    func cachedPresentationRefreshesReadinessCompletionAndMessageBindings() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("chat-presentation-\(UUID())")
+        try Data("history".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var source = instance()
+        let original = source, messageID = UUID(), history = AgentChatHistory(), calls = LockIsolated(0)
+        let items = [
+            AgentHandoffItem(id: "user", sequence: 1, kind: .userMessage, role: .user, text: "Task\n[CtrlX message: \(messageID)]", nativeTurnID: "turn"),
+            AgentHandoffItem(id: "answer", sequence: 2, kind: .assistantMessage, role: .assistant, text: "Answer", nativeTurnID: "turn"),
+        ]
+        let load: @Sendable () async throws -> AgentHandoffExport = {
+            calls.withValue { $0 += 1 }
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            return .init(pluginID: original.pluginID, conversationID: original.conversationID, items: items, evidence: .init(path: file.path, byteCount: 7, modifiedAt: attributes[.modificationDate] as? Date, contentSHA256: "fixture", cursor: nil))
+        }
+        let first = try await history.snapshot(for: source, completion: nil, load: load)
+        let cached = try await history.snapshot(for: source, completion: nil, load: load)
+        #expect(first.messages == cached.messages && calls.value == 1)
+        #expect(first.bindings.count == 1 && first.bindings.first?.index == 0 && first.bindings.first?.id == messageID)
+        source.readiness = .busy
+        let busy = try await history.snapshot(for: source, completion: nil, load: load)
+        #expect(busy.messages.last?.pending == true && calls.value == 1)
+        source.readiness = .ready
+        let completion = PluginWorkflowTurn(nativeTurnID: "turn", transcriptPath: file.path)
+        let finished = try await history.snapshot(for: source, completion: completion, load: load)
+        #expect(finished.messages.last?.pending == false && finished.messages.last?.completionTurn == completion)
+        let other = try await history.snapshot(for: source, completion: .init(nativeTurnID: "turn", transcriptPath: "/another-file"), load: load)
+        #expect(other.messages.last?.completionTurn == nil)
+        #expect(calls.value == 1)
+    }
+
+    @Test
+    func sourceAppendInvalidatesConvertedPresentation() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("chat-presentation-append-\(UUID())")
+        try Data("first".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = instance(), history = AgentChatHistory()
+        let load: @Sendable () async throws -> AgentHandoffExport = {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            return .init(pluginID: source.pluginID, conversationID: source.conversationID, items: [.init(id: "user", sequence: 1, kind: .userMessage, role: .user, text: text)], evidence: .init(path: file.path, byteCount: UInt64(text.utf8.count), modifiedAt: attributes[.modificationDate] as? Date, contentSHA256: text, cursor: nil))
+        }
+        #expect(try await history.snapshot(for: source, completion: nil, load: load).messages.first?.text == "first")
+        try Data("first and appended".utf8).write(to: file)
+        try await Task.sleep(for: .milliseconds(1_050))
+        #expect(try await history.snapshot(for: source, completion: nil, load: load).messages.first?.text == "first and appended")
     }
 
     @Test

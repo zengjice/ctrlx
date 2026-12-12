@@ -10,6 +10,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
+    let chatHistory = AntigravityContextExporter.ChatHistory()
     var knownDefaultConversations: Set<String> = []
     var nativeStateTask: Task<Void, Never>?
     var nativeStateNeedsPaneRefresh = false
@@ -181,6 +182,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             pending.task.cancel()
         }
         pendingStops.removeAll()
+        await chatHistory.clear()
         await sidecar.shutdown()
     }
 

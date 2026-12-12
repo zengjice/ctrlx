@@ -234,20 +234,17 @@ extension AppCoordinator {
         }
         @Dependency(WorkspaceAgentProcessClient.self) var processes
         let invocation = try await processes.invocation(String(current.processID), current.processRuntimeID)
-        let exported = try await agentChatHistory.items(for: current) {
+        let completion = windowManager.paneStates[current.paneID]?.agentSession?.completionTurn
+        let history = try await agentChatHistory.snapshot(for: current, completion: completion) {
             try await core.exportChatHistory(sessionID: current.conversationID, projectPath: current.workingDirectory, invocation: invocation)
         }
-        let completion = windowManager.paneStates[current.paneID]?.agentSession?.completionTurn
-        var result = await Task.detached(priority: .userInitiated) {
-            AgentChatHistory.messages(exported.items, instance: current, completion: completion?.transcriptPath == exported.evidence.path ? completion : nil)
-        }.value
+        var result = history.messages
         try Task.checkCancellation()
-        for index in result.indices {
+        for binding in history.bindings {
+            let index = binding.index
             let row = result[index]
             guard
-                let start = row.text.range(of: "[CtrlX message: ", options: .backwards), row.text.hasSuffix("]"),
-                let id = UUID(uuidString: String(row.text[start.upperBound..<row.text.index(before: row.text.endIndex)])),
-                let saved = try await messages.store.message(id),
+                let saved = try await messages.store.message(binding.id),
                 saved.instance.matchesConversation(current), saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == row.text else { continue }
             result[index] = .init(id: saved.id, text: saved.retryOf == nil ? saved.text : "", answer: row.answer ?? saved.answer, activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue, actions: row.actions, activityIDs: row.activityIDs, source: .init(current), completionTurn: saved.completionTurn, recovery: saved.recovery)
         }
@@ -255,7 +252,7 @@ extension AppCoordinator {
             guard !result.contains(where: { $0.id == pending.id }) else { continue }
             result.append(AgentMessagePresentation.make(pending, agentTitles: [:], offersGiveToOrbie: false))
         }
-        let notice = exported.omittedAtSource > 0 ? "Some native records are unavailable or truncated at the source (\(exported.omittedAtSource)). Open the terminal for the current view." : nil
+        let notice = history.omittedAtSource > 0 ? "Some native records are unavailable or truncated at the source (\(history.omittedAtSource)). Open the terminal for the current view." : nil
         return (result, notice)
     }
 

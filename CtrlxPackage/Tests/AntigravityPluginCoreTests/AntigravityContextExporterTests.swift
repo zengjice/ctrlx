@@ -6,6 +6,78 @@ import Testing
 @testable import AntigravityPluginCore
 
 struct AntigravityContextExporterTests {
+    @Test
+    func incrementalChatMatchesFullExportAcrossTurnsAndPendingTools() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("agy-chat-incremental-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        let history = AntigravityContextExporter.ChatHistory()
+        let records: [[String: Any]] = [
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Request"],
+            ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                ["id": "command", "name": "run_command", "args": ["CommandLine": "echo test"]],
+                ["id": "edit", "name": "edit_file", "args": ["Path": "/fixture/file"]],
+            ]],
+            ["step_index": 2, "type": "GENERIC", "content": "test", "exit_code": 0],
+            ["step_index": 3, "type": "GENERIC", "content": "Edited"],
+            ["step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Done", "tool_calls": []],
+            ["step_index": 5, "type": "USER_INPUT", "source": "USER_IMPLICIT", "content": "Private subtask"],
+            ["step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Private answer", "tool_calls": []],
+            ["step_index": 7, "type": "USER_INPUT", "source": "SYSTEM_SDK", "content": "Hook"],
+            ["step_index": 8, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Next task"],
+            ["step_index": 9, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Next answer", "tool_calls": []],
+        ]
+        for count in 1...records.count {
+            try writeJSONL(Array(records.prefix(count)), to: file)
+            let incremental = try await history.export(sessionID: id, filePath: file.path)
+            let full = try AntigravityContextExporter.export(sessionID: id, filePath: file.path)
+            #expect(incremental == full)
+            #expect(Set(incremental.items.map(\.id)).count == incremental.items.count)
+        }
+        // A changed prefix followed by an append is not an append-only update.
+        var rewritten = records
+        rewritten[0]["content"] = "Changed"
+        rewritten.append(["step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "After rewrite", "tool_calls": []])
+        try writeJSONL(rewritten, to: file)
+        #expect(try await history.export(sessionID: id, filePath: file.path) == AntigravityContextExporter.export(sessionID: id, filePath: file.path))
+        try writeJSONL(Array(records.prefix(1)), to: file)
+        #expect(try await history.export(sessionID: id, filePath: file.path).items.map(\.text) == ["Request"])
+    }
+
+    @Test
+    func failedAppendDoesNotPoisonChatCheckpoint() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("agy-chat-partial-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased(), history = AntigravityContextExporter.ChatHistory()
+        let input: [String: Any] = ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Task"]
+        let answer: [String: Any] = ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply", "tool_calls": []]
+        try writeJSONL([input], to: file)
+        _ = try await history.export(sessionID: id, filePath: file.path)
+        let prefix = try Data(contentsOf: file)
+        try (prefix + Data("{".utf8)).write(to: file)
+        await #expect(throws: AgentHandoffExportError.self) { try await history.export(sessionID: id, filePath: file.path) }
+        try writeJSONL([input, answer], to: file)
+        #expect(try await history.export(sessionID: id, filePath: file.path) == AntigravityContextExporter.export(sessionID: id, filePath: file.path))
+    }
+
+    @Test
+    func incrementalChatRetainsFullTranscriptRecovery() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agy-chat-recovery-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("transcript.jsonl"), id = UUID().uuidString.lowercased()
+        let history = AntigravityContextExporter.ChatHistory()
+        let input: [String: Any] = ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Task"]
+        try writeJSONL([input], to: file)
+        _ = try await history.export(sessionID: id, filePath: file.path)
+        try writeJSONL([input, ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Stub", "truncated_fields": ["content"], "tool_calls": []]], to: file)
+        let full = dir.appendingPathComponent("transcript_full.jsonl")
+        for text in ["Full answer", "Updated full answer"] {
+            try writeJSONL([input, ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": text, "tool_calls": []]], to: full)
+            #expect(try await history.export(sessionID: id, filePath: file.path).items.last?.text == text)
+        }
+    }
+
     @Test("A native transcript larger than 256 MiB exports first and latest messages without retaining thinking")
     func largeTranscript() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("agy-large-handoff-\(UUID()).jsonl")

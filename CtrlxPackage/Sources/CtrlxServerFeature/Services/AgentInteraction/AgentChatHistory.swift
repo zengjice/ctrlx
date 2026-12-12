@@ -2,6 +2,7 @@ import CryptoKit
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Darwin
 import Foundation
 
 /// The export is the verified native history, before handoff budgeting or
@@ -14,6 +15,15 @@ actor AgentChatHistory {
         let conversation: String
         let runtime: String
         let directory: String
+
+        init(_ instance: AgentWorkflowInstance) {
+            self.host = instance.hostID
+            self.pane = instance.workspacePane.paneID
+            self.plugin = instance.pluginID
+            self.conversation = instance.conversationID
+            self.runtime = instance.processRuntimeID
+            self.directory = instance.workingDirectory
+        }
     }
 
     private struct Stamp: Equatable {
@@ -21,9 +31,14 @@ actor AgentChatHistory {
         let modified: Date?
 
         init(path: String) throws {
-            let values = try FileManager.default.attributesOfItem(atPath: path)
-            self.size = (values[.size] as? NSNumber)?.uint64Value ?? 0
-            self.modified = values[.modificationDate] as? Date
+            var value = stat()
+            guard lstat(path, &value) == 0, (value.st_mode & S_IFMT) == S_IFREG else {
+                throw AgentWorkflowError("Could not inspect the native conversation history.")
+            }
+            self.size = UInt64(max(0, value.st_size))
+            // Match the JSONL reader's epoch conversion. Foundation attributes
+            // can round the same nanosecond timestamp to a different Date.
+            self.modified = Date(timeIntervalSince1970: TimeInterval(value.st_mtimespec.tv_sec) + TimeInterval(value.st_mtimespec.tv_nsec) / 1_000_000_000)
         }
 
         init(evidence: AgentHandoffFileEvidence) {
@@ -37,13 +52,36 @@ actor AgentChatHistory {
         let stamp: Stamp
         var checked: ContinuousClock.Instant
         var used: ContinuousClock.Instant
+        var presentation: Presentation?
+    }
+
+    struct Snapshot: Sendable {
+        struct MessageBinding: Sendable {
+            let index: Int
+            let id: UUID
+        }
+
+        let messages: [RichChatMessage]
+        let bindings: [MessageBinding]
+        let omittedAtSource: Int
+    }
+
+    private struct Presentation {
+        let readiness: AgentWorkflowReadiness
+        let completion: PluginWorkflowTurn?
+        let snapshot: Snapshot
+    }
+
+    private struct Read {
+        let id = UUID()
+        let task: Task<AgentHandoffExport, Error>
     }
 
     private var cache: [Key: Cache] = [:]
-    private var reads: [Key: Task<AgentHandoffExport, Error>] = [:]
+    private var reads: [Key: Read] = [:]
 
     func items(for instance: AgentWorkflowInstance, load: @escaping @Sendable () async throws -> AgentHandoffExport) async throws -> AgentHandoffExport {
-        let key = Key(host: instance.hostID, pane: instance.workspacePane.paneID, plugin: instance.pluginID, conversation: instance.conversationID, runtime: instance.processRuntimeID, directory: instance.workingDirectory)
+        let key = Key(instance)
         if var saved = cache[key] {
             let now = ContinuousClock.now
             if now - saved.checked < .seconds(1) {
@@ -58,25 +96,56 @@ actor AgentChatHistory {
                 return saved.export
             }
         }
-        let work: Task<AgentHandoffExport, Error>
+        let work: Read
         if let existing = reads[key] {
             work = existing
         } else {
-            work = Task { try await load() }
+            work = Read(task: Task { try await load() })
             reads[key] = work
         }
-        defer { reads[key] = nil }
-        let exported = try await work.value
+        defer {
+            if reads[key]?.id == work.id {
+                reads[key] = nil
+            }
+        }
+        let exported = try await work.task.value
         guard exported.pluginID == instance.pluginID, exported.conversationID.caseInsensitiveCompare(instance.conversationID) == .orderedSame else {
             throw AgentWorkflowError("The native history belongs to another Agent conversation.")
         }
         // A live append after export must invalidate this cache on the next scan.
-        let stamp = Stamp(evidence: exported.evidence)
-        cache[key] = .init(export: exported, stamp: stamp, checked: .now, used: .now)
+        if reads[key]?.id == work.id {
+            let stamp = Stamp(evidence: exported.evidence)
+            cache[key] = .init(export: exported, stamp: stamp, checked: .now, used: .now)
+        }
         while cache.count > 3, let oldest = cache.min(by: { $0.value.used < $1.value.used })?.key {
             cache[oldest] = nil
         }
         return exported
+    }
+
+    func snapshot(for instance: AgentWorkflowInstance, completion: PluginWorkflowTurn?, load: @escaping @Sendable () async throws -> AgentHandoffExport) async throws -> Snapshot {
+        let exported = try await items(for: instance, load: load)
+        try Task.checkCancellation()
+        let key = Key(instance)
+        let completion = completion?.transcriptPath == exported.evidence.path ? completion : nil
+        if
+            let saved = cache[key], saved.export.evidence == exported.evidence,
+            let presentation = saved.presentation, presentation.readiness == instance.readiness, presentation.completion == completion {
+            return presentation.snapshot
+        }
+        // This runs on the history actor, never the AppCoordinator's main actor.
+        let messages = Self.messages(exported.items, instance: instance, completion: completion)
+        let bindings: [Snapshot.MessageBinding] = messages.enumerated().compactMap { index, row in
+            guard
+                let start = row.text.range(of: "[CtrlX message: ", options: .backwards), row.text.hasSuffix("]"),
+                let id = UUID(uuidString: String(row.text[start.upperBound..<row.text.index(before: row.text.endIndex)])) else { return nil }
+            return .init(index: index, id: id)
+        }
+        let snapshot = Snapshot(messages: messages, bindings: bindings, omittedAtSource: exported.omittedAtSource)
+        if cache[key]?.export.evidence == exported.evidence {
+            cache[key]?.presentation = .init(readiness: instance.readiness, completion: completion, snapshot: snapshot)
+        }
+        return snapshot
     }
 
     static func identifier(_ nativeID: String, instance: AgentWorkflowInstance) -> UUID {
