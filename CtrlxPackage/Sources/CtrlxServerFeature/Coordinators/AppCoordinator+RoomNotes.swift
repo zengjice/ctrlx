@@ -57,6 +57,8 @@ extension AppCoordinator {
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteCompletion == true
         }, supportsStatus: { [weak self] in
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus == true
+        }, supportsDates: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteDates == true
         }, update: update, load: load, content: { summary in
             try await remote().content(summary)
         }, thumbnail: { summary in

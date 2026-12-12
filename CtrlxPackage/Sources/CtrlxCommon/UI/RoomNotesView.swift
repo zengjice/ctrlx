@@ -20,6 +20,7 @@ public struct RoomNotesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
     @Dependency(\.continuousClock) private var clock
+    @Dependency(\.date.now) private var now
     @State private var notes: [RoomNoteSummary] = []
     @State private var snapshotRevision: UUID?
     @State private var refreshBaseRevision: UUID?
@@ -47,6 +48,8 @@ public struct RoomNotesView: View {
     @State private var loadError: String?
     @State private var busy = false
     @State private var originalContent: RoomNoteContent?
+    @State private var originalReminderDate: RoomNoteDate?
+    @State private var draftReminderDate: RoomNoteDate?
     @State private var pendingID = UUID()
     @State private var editing: Bool
     @State private var showingDone = false
@@ -89,6 +92,9 @@ public struct RoomNotesView: View {
     }
 
     private var noteColor: Color {
+        if draftReminderDate?.isDue(at: now) == true, notes.first(where: { $0.id == noteID })?.isCompleted != true {
+            return .red
+        }
         if notes.first(where: { $0.id == noteID })?.status == .pendingAcceptance {
             return .gray
         }
@@ -158,6 +164,7 @@ public struct RoomNotesView: View {
                         Button("Save as New Note") {
                             noteID = nil
                             originalContent = nil
+                            originalReminderDate = nil
                             pendingID = UUID()
                             Task { _ = await finish(animated: true) }
                         }
@@ -348,6 +355,8 @@ public struct RoomNotesView: View {
             .background(AgentNotePaper(color: noteColor))
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
+            RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
+                .disabled(!didLoad || loading || importingImages || choosingImages)
             if importingImages {
                 HStack {
                     ProgressView("Adding images…")
@@ -482,7 +491,7 @@ public struct RoomNotesView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Note \(start + index + 1): \(String(note.preview.prefix(100)))")
                             .accessibilityHint("Open and select all text")
-                            .accessibilityValue(note.status.title + (selectedIndex == start + index ? ", Selected" : ""))
+                            .accessibilityValue(noteAccessibilityValue(note, selected: selectedIndex == start + index))
                             .accessibilityIdentifier("agent-note-open-\(note.id)")
                             .overlay(alignment: .bottomTrailing) {
                                 Button { Task { await advanceStatus(note) } } label: {
@@ -603,6 +612,17 @@ public struct RoomNotesView: View {
         }
     }
 
+    private func noteAccessibilityValue(_ note: RoomNoteSummary, selected: Bool) -> String {
+        var value = note.status.title
+        if let date = note.reminderDate {
+            value += ", Reminder date: \(date.description)"
+        }
+        if selected {
+            value += ", Selected"
+        }
+        return value
+    }
+
     private func reload(force: Bool = false) async {
         if
             !force, didLoad, snapshotRevision != nil, error == nil, loadError == nil,
@@ -670,22 +690,37 @@ public struct RoomNotesView: View {
         guard access.isAvailable() else { close()
             return false
         }
-        guard editing, hasContent, draft != originalContent else { return true }
+        guard editing, hasContent else { return true }
+        let dateChanged = draftReminderDate != originalReminderDate
+        guard draft != originalContent || dateChanged else { return true }
         do {
             let id = noteID ?? pendingID
             let content = draft
-            let operation: ManageRoomNotes.Operation
-            if content.images.isEmpty, originalContent?.images.isEmpty != false {
-                operation = .save(id: id, text: content.plainText, expectedText: originalContent?.plainText)
-            } else {
-                guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
-                operation = .saveContent(id: id, content: content, expectedContent: originalContent)
+            let reminderDate = draftReminderDate
+            guard !dateChanged || access.supportsDates() else { throw RoomNotesWire.Failure("Update the Host Mac to set Room note reminder dates.") }
+            if content != originalContent {
+                let operation: ManageRoomNotes.Operation
+                if content.images.isEmpty, originalContent?.images.isEmpty != false {
+                    operation = .save(id: id, text: content.plainText, expectedText: originalContent?.plainText)
+                } else {
+                    guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    operation = .saveContent(id: id, content: content, expectedContent: originalContent)
+                }
+                try await updateNotes(operation)
+                noteID = id
+                originalContent = content
             }
-            try await updateNotes(operation)
-            noteID = id
-            originalContent = content
+            if dateChanged {
+                try await updateNotes(.setReminderDate(id: id, date: reminderDate, expectedDate: originalReminderDate))
+                originalReminderDate = reminderDate
+            }
+            let dateUnchanged = draftReminderDate == reminderDate
+            if !dateChanged, dateUnchanged {
+                originalReminderDate = notes.first(where: { $0.id == id })?.reminderDate
+                draftReminderDate = originalReminderDate
+            }
             error = nil
-            return draft == content
+            return draft == content && dateUnchanged
         } catch { self.error = error.localizedDescription
             return false
         }
@@ -727,6 +762,8 @@ public struct RoomNotesView: View {
         guard await saveDraft() else { return }
         noteID = nil
         originalContent = nil
+        originalReminderDate = nil
+        draftReminderDate = nil
         pendingID = UUID()
         draft = RoomNoteContent()
         showingDone = false
@@ -754,6 +791,8 @@ public struct RoomNotesView: View {
 
     private func openContent(_ note: RoomNote) {
         originalContent = note.content
+        originalReminderDate = note.reminderDate
+        draftReminderDate = note.reminderDate
         noteID = note.id
         draft = note.content
         editorID = UUID()
@@ -769,6 +808,8 @@ public struct RoomNotesView: View {
             if noteID == note.id {
                 noteID = nil
                 originalContent = nil
+                originalReminderDate = nil
+                draftReminderDate = nil
                 draft = .init()
                 pendingID = UUID()
                 editing = false
@@ -792,6 +833,8 @@ public struct RoomNotesView: View {
             try await updateNotes(operation)
             noteID = nil
             originalContent = nil
+            originalReminderDate = nil
+            draftReminderDate = nil
             pendingID = UUID()
             draft = RoomNoteContent()
             editing = false
@@ -806,12 +849,21 @@ struct AgentNoteCard: View {
     var selected = false
     let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
 
-    private var color: Color {
-        note.status == .pendingAcceptance ? .gray : AgentNotePalette.color(at: colorIndex)
-    }
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            card(at: context.date)
+        }
+    }
+
+    private func card(at now: Date) -> some View {
+        var calendar = calendar
+        calendar.timeZone = timeZone
+        let due = note.isReminderDue(at: now, calendar: calendar)
+        let color: Color = due ? .red : note.status == .pendingAcceptance ? .gray : AgentNotePalette.color(at: colorIndex)
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.65)).frame(width: 32, height: 4)
                 Spacer()
@@ -825,14 +877,26 @@ struct AgentNoteCard: View {
             Text(note.preview).font(.system(size: 14)).foregroundStyle(.primary)
                 .strikethrough(note.isCompleted)
                 .lineLimit(note.imageID == nil ? 9 : 4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if let date = note.reminderDate {
+                HStack(spacing: 5) {
+                    Label(date.description, symbol: .calendar)
+                    if due {
+                        Text("Due").fontWeight(.semibold)
+                    }
+                }
+                .font(.caption2).foregroundStyle(due ? Color.primary : .secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Reminder date: \(date.description)\(due ? ", Due" : "")")
+                .accessibilityIdentifier("agent-note-card-reminder")
+            }
             Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary)
                 .padding(.trailing, 34)
         }
         .padding(18)
         .frame(width: AgentNoteFanPosition.cardSize.width, height: AgentNoteFanPosition.cardSize.height)
-        .background(AgentNotePaper(color: color))
+        .background(AgentNotePaper(color: color, highlighted: due))
         .clipShape(RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(selected ? color.opacity(0.7) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(selected ? color.opacity(0.7) : due ? color.opacity(0.5) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5))
         .shadow(color: .black.opacity(selected ? 0.2 : 0.1), radius: selected ? 16 : 8, x: 0, y: 6)
     }
 }
@@ -902,9 +966,10 @@ private enum AgentNotePalette {
 
 private struct AgentNotePaper: View {
     let color: Color
+    var highlighted = false
 
     var body: some View {
-        Rectangle().fill(.background).overlay(color.opacity(0.12))
+        Rectangle().fill(.background).overlay(color.opacity(highlighted ? 0.22 : 0.12))
     }
 }
 

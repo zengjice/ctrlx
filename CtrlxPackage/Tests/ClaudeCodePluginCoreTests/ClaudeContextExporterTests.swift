@@ -6,6 +6,26 @@ import Testing
 @testable import ClaudeCodePluginCore
 
 struct ClaudeContextExporterTests {
+    @Test("Thinking payloads do not consume the decoded budget; parent links and retained text remain bounded")
+    func decodedHistoryBudget() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("claude-retention-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        try writeJSONL([
+            ["uuid": "u1", "sessionId": id, "type": "user", "message": ["content": "Original request"]],
+            ["uuid": "a1", "parentUuid": "u1", "sessionId": id, "type": "assistant", "message": ["content": [["type": "thinking", "thinking": String(repeating: "x", count: 16_384)]]]],
+            ["uuid": "a2", "parentUuid": "a1", "sessionId": id, "type": "assistant", "message": ["content": [["type": "text", "text": "Latest reply"]]]],
+        ], to: file)
+        let exported = try ClaudeContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 1_024))
+        #expect(exported.items.map(\.text) == ["Original request", "Latest reply"])
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try ClaudeContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 8))
+        }
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try ClaudeContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumRecords: 1))
+        }
+    }
+
     private func writeJSONL(_ objects: [[String: Any]], to url: URL) throws {
         let lines = try objects.map { object -> String in
             let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])

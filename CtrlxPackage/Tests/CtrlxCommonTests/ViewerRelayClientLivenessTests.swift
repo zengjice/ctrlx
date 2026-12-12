@@ -128,6 +128,14 @@ struct ViewerRelayClientLivenessTests {
         try #require(await waitUntil { client.hostSupportsRoomNotes })
         #expect(client.roomNotesAccess(roomID: request.roomID).revision() == revision)
         #expect(!client.hostSupportsRoomNoteStatus)
+        #expect(!client.hostSupportsRoomNoteDates && !client.roomNotesAccess(roomID: request.roomID).supportsDates())
+        let reminderRequest = ManageRoomNotes(roomID: request.roomID, operation: .setReminderDate(id: UUID(), date: RoomNoteDate(year: 2_026, month: 12, day: 12), expectedDate: nil))
+        let beforeReminder = upgrades.inboundFrames
+        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(reminderRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Reminder writes must not reach an old Host")
+        }
+        #expect(upgrades.inboundFrames == beforeReminder)
         let statusRequest = ManageRoomNotes(roomID: request.roomID, operation: .setStatus(id: UUID(), status: .pendingAcceptance))
         let beforeStatus = upgrades.inboundFrames
         if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
@@ -149,8 +157,13 @@ struct ViewerRelayClientLivenessTests {
             Issue.record("Lazy reads must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeStatus)
-        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true)))
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true, supportsRoomNoteDates: true)))
         try #require(await waitUntil { client.hostSupportsRoomNoteStatus })
+        #expect(client.hostSupportsRoomNoteDates && client.roomNotesAccess(roomID: request.roomID).supportsDates())
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(reminderRequest, paneId: "", timeout: 0.2) { }
+        else {
+            Issue.record("Capable Hosts should receive reminder writes")
+        }
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
         else {
             Issue.record("Capable Hosts should receive status commands")
@@ -174,6 +187,7 @@ struct ViewerRelayClientLivenessTests {
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsRoomNotes)
+        #expect(!client.hostSupportsRoomNoteDates)
         #expect(!client.hostSupportsRoomNoteStatus)
         #expect(!client.hostSupportsRoomNoteSync)
         #expect(!client.hostSupportsRoomNoteCatalog && client.roomNotesCache.epoch != cacheEpoch)

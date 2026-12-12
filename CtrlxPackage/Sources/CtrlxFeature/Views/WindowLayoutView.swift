@@ -2049,7 +2049,7 @@
                         throw AgentForkError(reason)
                     }
                     let response = try await connectionManager.sendCommand(
-                        PrepareAgentFork(source: source), paneId: "", hostId: hostId, timeout: 30, inputBinding: inputState.binding(paneID: source.paneID)
+                        PrepareAgentFork(source: source), paneId: "", hostId: hostId, timeout: PrepareAgentFork.commandTimeout, inputBinding: inputState.binding(paneID: source.paneID)
                     ).get()
                     guard let preparation = response.forkPreparation else {
                         throw AgentForkError("Host returned no Fork preparation.")
@@ -2083,7 +2083,7 @@
                     windowCreation.cancel()
                 }
             }
-            let response = try await connectionManager.sendCommand(request, paneId: "", hostId: hostId, timeout: 180, inputBinding: inputState.binding(paneID: request.source.paneID)).get()
+            let response = try await connectionManager.sendCommand(request, paneId: "", hostId: hostId, timeout: ForkAgentSession.commandTimeout, inputBinding: inputState.binding(paneID: request.source.paneID)).get()
             _ = try sessionBinding.expectedPane(current: relayClient.workspaceInputState.sessionBinding(name: sessionName))
             guard let paneId = response.paneId else {
                 throw AgentForkError("Host returned no target pane. Check its windows before retrying.")

@@ -247,7 +247,8 @@ public enum AntigravityContextExporter {
         sessionID: String,
         filePath: String,
         afterCursor: String? = nil,
-        verifiedSummary: AntigravityVerifiedTranscript? = nil
+        verifiedSummary: AntigravityVerifiedTranscript? = nil,
+        budget: AgentHandoffExportBudget = .init()
     ) throws -> AgentHandoffExport {
         guard UUID(uuidString: sessionID) != nil else {
             throw AgentHandoffExportError("Invalid Antigravity conversation ID.")
@@ -258,7 +259,8 @@ public enum AntigravityContextExporter {
             filePath: filePath,
             minLine: minLine,
             overrides: [:],
-            unrecoveredLines: []
+            unrecoveredLines: [],
+            budget: budget
         )
 
         let finalPass: TranscriptPassResult
@@ -270,14 +272,16 @@ public enum AntigravityContextExporter {
             let recovery = try loadFullTranscriptOverrides(
                 compactFilePath: filePath,
                 requests: firstPass.truncationRequests,
-                verifiedSummary: verifiedSummary
+                verifiedSummary: verifiedSummary,
+                budget: budget
             )
             let secondPass = try parseTranscript(
                 sessionID: sessionID,
                 filePath: filePath,
                 minLine: minLine,
                 overrides: recovery.overrides,
-                unrecoveredLines: recovery.unrecovered
+                unrecoveredLines: recovery.unrecovered,
+                budget: budget
             )
             guard secondPass.readResult.evidence == firstPass.readResult.evidence else {
                 throw AgentHandoffExportError("The Antigravity transcript changed while recovering truncated records. Try again once idle.")
@@ -311,7 +315,8 @@ public enum AntigravityContextExporter {
         filePath: String,
         minLine: Int,
         overrides: [Int: [String: Any]],
-        unrecoveredLines: Set<Int>
+        unrecoveredLines: Set<Int>,
+        budget: AgentHandoffExportBudget
     ) throws -> TranscriptPassResult {
         var emitted: [EmittedItem] = []
         var nextOrder = 0
@@ -327,6 +332,48 @@ public enum AntigravityContextExporter {
         var maxStepIndex: Int64 = -1
         var truncationRequests: [Int: TruncationRequest] = [:]
         let collectTruncations = overrides.isEmpty && unrecoveredLines.isEmpty
+
+        func validateRetainedState() throws {
+            var retained = budget
+            for entry in emitted {
+                try retained.add(entry.item)
+            }
+            try retained.addRecords(pendingCommands.count + pendingEdits.count + pendingBatchToolCalls.count)
+            try retained.addRecords(resolvedCommandIDs.count + resolvedEditIDs.count + truncationRequests.count)
+            for command in pendingCommands {
+                try retained.add(command.id)
+                try retained.add(command.callID)
+                try retained.add(command.command)
+                try retained.add(command.turnID)
+            }
+            for edit in pendingEdits {
+                try retained.add(edit.id)
+                try retained.add(edit.callID)
+                try retained.add(edit.toolName)
+                try retained.add(edit.path)
+                try retained.add(edit.turnID)
+            }
+            for call in pendingBatchToolCalls {
+                switch call {
+                case let .command(id),
+                     let .fileEdit(id): try retained.add(id)
+                case .other: break
+                }
+            }
+            for id in resolvedCommandIDs {
+                try retained.add(id)
+            }
+            for id in resolvedEditIDs {
+                try retained.add(id)
+            }
+            for request in truncationRequests.values {
+                try retained.add(request.type)
+                try retained.addRecords(request.fields.count)
+                for field in request.fields {
+                    try retained.add(field)
+                }
+            }
+        }
 
         func annotateIfUnrecovered(lineNumber: Int, text: String, status: String?) -> (String, String?) {
             guard unrecoveredLines.contains(lineNumber) else { return (text, status) }
@@ -373,7 +420,7 @@ public enum AntigravityContextExporter {
             ))
         }
 
-        let readResult = try AgentHandoffJSONLReader.read(path: filePath) { lineNumber, lineData in
+        let readResult = try AgentHandoffJSONLReader.read(path: filePath, validateRetainedState: validateRetainedState) { lineNumber, lineData in
             guard let compactRecord = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                 malformedLines += 1
                 return
@@ -672,6 +719,7 @@ public enum AntigravityContextExporter {
             )
         }
 
+        try validateRetainedState()
         emitted.sort { lhs, rhs in
             if lhs.lineNumber != rhs.lineNumber {
                 return lhs.lineNumber < rhs.lineNumber
@@ -698,7 +746,8 @@ public enum AntigravityContextExporter {
     private static func loadFullTranscriptOverrides(
         compactFilePath: String,
         requests: [Int: TruncationRequest],
-        verifiedSummary: AntigravityVerifiedTranscript?
+        verifiedSummary: AntigravityVerifiedTranscript?,
+        budget: AgentHandoffExportBudget
     ) throws -> (overrides: [Int: [String: Any]], unrecovered: Set<Int>) {
         let fullURL = URL(fileURLWithPath: compactFilePath)
             .deletingLastPathComponent()
@@ -723,6 +772,7 @@ public enum AntigravityContextExporter {
         }
 
         var overrides: [Int: [String: Any]] = [:]
+        var retained = budget
         _ = try AgentHandoffJSONLReader.read(path: fullPath) { lineNumber, lineData in
             guard let request = requests[lineNumber] else { return }
             guard let record = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { return }
@@ -733,6 +783,7 @@ public enum AntigravityContextExporter {
             guard extractTruncatedFields(from: record).intersection(request.fields).isEmpty else {
                 return
             }
+            try retained.addJSON(record)
             overrides[lineNumber] = record
         }
 

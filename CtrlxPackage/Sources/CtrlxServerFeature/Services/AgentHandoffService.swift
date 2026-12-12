@@ -317,6 +317,9 @@ final class AgentHandoffService {
 
             let selectedIDs = Set(previewBuild.selectedItems.map(\.id))
             var warnings = ["The final budget is checked against the target Agent’s live model and context before delivery. Unknown capacities use a conservative estimate."]
+            if exported.evidence.byteCount > 256 * 1_024 * 1_024 {
+                warnings.append("This conversation has a large native history. Key context will be selected within the target Agent’s budget; exported history remains available via ctrlx context read.")
+            }
             if exported.omittedAtSource > 0 {
                 let recordNoun = exported.omittedAtSource == 1 ? "record was" : "records were"
                 warnings.append("\(exported.omittedAtSource) oversized transcript \(recordNoun) skipped at export.")

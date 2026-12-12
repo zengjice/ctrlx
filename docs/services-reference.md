@@ -1387,6 +1387,21 @@ The full exported snapshot remains available to authenticated cold reads even
 when only a delta was delivered. Old records without a delivered-item ledger
 can only exclude history proven by the verified native baseline and live export.
 
+Native JSONL size alone does not disable handoff: the Host scans in 128 KiB
+chunks, discards oversized rows under the existing per-record rules, and budgets
+the decoded retained history separately from images, thinking and other ignored
+payloads. Exports above 256 MiB show an informational preview warning and use the
+same context selection and authenticated snapshot reads as smaller exports.
+Retained text/metadata and structural records have independent safety bounds
+(256 MiB of counted UTF-8 data and 262,144 retained records per working set),
+checked during scanning and at completion, including AGY full-log recovery.
+If these decoded-state bounds are exhausted, compact the source conversation;
+raising the outgoing prompt budget does not bypass the memory guard. File
+ownership, conversation/branch identity, idle checks, full-file SHA-256, trailing
+record completeness and pre/post-read stability checks remain mandatory.
+Remote Mac/iOS preparation and execution use a 180-second command deadline so
+large-history scans are not cut off by the ordinary short command timeout.
+
 `AgentHandoffBudget` caps the complete message at the lower of 64,000 UTF-8 bytes,
 the plugin input limit, and the target's available context allowance. It reserves
 at least 16,000 tokens or one quarter of the window for instructions/tools/work,

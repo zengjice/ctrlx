@@ -14,8 +14,8 @@ import Foundation
 /// torn exports.
 public enum AgentHandoffJSONLReader {
     public static let defaultMaxLineBytes = 4 * 1_024 * 1_024
-    public static let defaultMaxFileBytes: UInt64 = 256 * 1_024 * 1_024
     private static let chunkBytes = 128 * 1_024
+    private static let validationIntervalBytes: UInt64 = 4 * 1_024 * 1_024
 
     public struct Result: Equatable, Sendable {
         public let evidence: AgentHandoffFileEvidence
@@ -58,11 +58,15 @@ public enum AgentHandoffJSONLReader {
     /// Empty lines are ignored; lines larger than `maxLineBytes` are skipped,
     /// counted in `omittedOversizedLines`, and optionally summarized via
     /// `onOversizedLine` using O(1)-memory top-level JSON metadata extraction.
+    /// File size is not a context budget. Consumers retaining parsed history
+    /// can bound that state with `validateRetainedState`, called periodically
+    /// while scanning (including skipped rows) and once at EOF.
     public static func read(
         path: String,
         maxLineBytes: Int = defaultMaxLineBytes,
-        maxFileBytes: UInt64 = defaultMaxFileBytes,
+        maxFileBytes: UInt64? = nil,
         onOversizedLine: ((_ lineNumber: Int, _ topLevelFields: [String: String]?) throws -> Void)? = nil,
+        validateRetainedState: (() throws -> Void)? = nil,
         consume: (_ lineNumber: Int, _ lineData: Data) throws -> Void
     ) throws -> Result {
         guard path.hasPrefix("/") else {
@@ -88,7 +92,7 @@ public enum AgentHandoffJSONLReader {
             throw AgentHandoffExportError("The source conversation history is not owned by the current user.")
         }
         let before = FileStamp(initialStat)
-        guard before.size <= maxFileBytes else {
+        if let maxFileBytes, before.size > maxFileBytes {
             throw AgentHandoffExportError("The source conversation history exceeds the maximum supported size (\(maxFileBytes / (1_024 * 1_024)) MiB).")
         }
 
@@ -99,6 +103,7 @@ public enum AgentHandoffJSONLReader {
         var lineNumber = 0
         var omittedOversized = 0
         var totalBytesRead: UInt64 = 0
+        var lastValidationBytes: UInt64 = 0
         var lastByte: UInt8?
 
         var rawChunk = [UInt8](repeating: 0, count: chunkBytes)
@@ -122,8 +127,11 @@ public enum AgentHandoffJSONLReader {
                 break
             }
             totalBytesRead += UInt64(count)
-            guard totalBytesRead <= maxFileBytes else {
+            if let maxFileBytes, totalBytesRead > maxFileBytes {
                 throw AgentHandoffExportError("The source conversation history grew beyond the maximum supported size while reading.")
+            }
+            guard totalBytesRead <= before.size else {
+                throw AgentHandoffExportError("The source conversation changed while reading its history. Wait for the Agent to become idle and try again.")
             }
             let slice = rawChunk[..<count]
             lastByte = slice.last
@@ -167,7 +175,14 @@ public enum AgentHandoffJSONLReader {
                             lineBuffer.removeLast()
                         }
                         if !lineBuffer.isEmpty {
-                            try consume(lineNumber, lineBuffer)
+                            // JSONSerialization can create autoreleased Foundation
+                            // objects. Release discarded payloads per row, not after
+                            // an arbitrarily large transcript finishes scanning.
+                            #if canImport(ObjectiveC)
+                                try autoreleasepool { try consume(lineNumber, lineBuffer) }
+                            #else
+                                try consume(lineNumber, lineBuffer)
+                            #endif
                         }
                         lineBuffer.removeAll(keepingCapacity: true)
                     }
@@ -193,7 +208,12 @@ public enum AgentHandoffJSONLReader {
                     break
                 }
             }
+            if totalBytesRead - lastValidationBytes >= validationIntervalBytes {
+                try validateRetainedState?()
+                lastValidationBytes = totalBytesRead
+            }
         }
+        try validateRetainedState?()
 
         if totalBytesRead > 0, lastByte != 0x0A || !lineBuffer.isEmpty || droppingLine {
             throw AgentHandoffExportError("The source conversation transcript has an incomplete trailing record. Wait for the Agent to finish writing and try again.")

@@ -6,6 +6,64 @@ import Testing
 @testable import AntigravityPluginCore
 
 struct AntigravityContextExporterTests {
+    @Test("A native transcript larger than 256 MiB exports first and latest messages without retaining thinking")
+    func largeTranscript() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("agy-large-handoff-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        try writeJSONL([["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Original request"]], to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        try writer.seekToEnd()
+        let thinking = try JSONSerialization.data(withJSONObject: ["type": "PLANNER_RESPONSE", "status": "DONE", "thinking": String(repeating: "x", count: 1_024 * 1_024), "content": "", "tool_calls": []]) + Data([0x0A])
+        for _ in 0..<257 {
+            try writer.write(contentsOf: thinking)
+        }
+        try writer.write(contentsOf: JSONSerialization.data(withJSONObject: ["step_index": 258, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Latest verified result", "tool_calls": []]) + Data([0x0A]))
+        try writer.close()
+
+        // Keep the decoded budget tiny to prove discarded raw bytes are not
+        // charged as retained context. This uses a real >256 MiB file.
+        let exported = try AntigravityContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 1_024))
+        #expect(exported.evidence.byteCount > 256 * 1_024 * 1_024)
+        #expect(exported.evidence.contentSHA256.count == 64)
+        #expect(exported.evidence.cursor == "line:259")
+        #expect(exported.items.map(\.text) == ["Original request", "Latest verified result"])
+        #expect(exported.omittedAtSource == 0)
+    }
+
+    @Test("Decoded text, pending tools, and full-transcript recovery are bounded")
+    func decodedHistoryBudget() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agy-retention-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("transcript.jsonl")
+        let id = UUID().uuidString.lowercased()
+        try writeJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Request"],
+            ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [["id": "cmd", "name": "run_command", "args": ["CommandLine": String(repeating: "x", count: 2_048)]]]],
+        ], to: file)
+        let pendingExport = try AntigravityContextExporter.export(sessionID: id, filePath: file.path)
+        #expect(pendingExport.items.last?.kind == .commandExecution)
+        #expect(pendingExport.items.last?.status == "incomplete")
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try AntigravityContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 1_024))
+        }
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try AntigravityContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumRecords: 1))
+        }
+        try writeJSONL([["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Stub", "truncated_fields": ["content"]]], to: file)
+        try writeJSONL([["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": String(repeating: "x", count: 2_048)]], to: dir.appendingPathComponent("transcript_full.jsonl"))
+        let recovered = try AntigravityContextExporter.export(sessionID: id, filePath: file.path)
+        #expect(recovered.items.first?.text == String(repeating: "x", count: 2_048))
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try AntigravityContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 1_024))
+        }
+        try writeJSONL([["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Recovered", "metadata": Array(repeating: "", count: 200)]], to: dir.appendingPathComponent("transcript_full.jsonl"))
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try AntigravityContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumRecords: 100))
+        }
+    }
+
     private func createSummaryDB(
         at path: String,
         conversationID: String?,

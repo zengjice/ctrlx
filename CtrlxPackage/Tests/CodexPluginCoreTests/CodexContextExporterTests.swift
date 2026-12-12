@@ -6,6 +6,26 @@ import Testing
 @testable import CodexPluginCore
 
 struct CodexContextExporterTests {
+    @Test("Ignored reasoning does not consume the decoded history budget; retained text and metadata do")
+    func decodedHistoryBudget() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("codex-retention-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        try writeJSONL([
+            ["type": "session_meta", "payload": ["id": id]],
+            ["type": "response_item", "payload": ["type": "reasoning", "encrypted_content": String(repeating: "x", count: 16_384)]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Original request"]]]],
+        ], to: file)
+        let exported = try CodexContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 1_024))
+        #expect(exported.items.map(\.text) == ["Original request"])
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try CodexContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumBytes: 8))
+        }
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try CodexContextExporter.export(sessionID: id, filePath: file.path, budget: .init(maximumRecords: 1))
+        }
+    }
+
     private func writeJSONL(_ objects: [[String: Any]], to url: URL) throws {
         let lines = try objects.map { object -> String in
             let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])

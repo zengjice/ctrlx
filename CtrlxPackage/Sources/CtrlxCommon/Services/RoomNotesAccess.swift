@@ -10,6 +10,7 @@ public struct RoomNotesAccess {
     public let supportsImages: () -> Bool
     public let supportsCompletion: () -> Bool
     public let supportsStatus: () -> Bool
+    public let supportsDates: () -> Bool
     public typealias LoadedNotes = (notes: [RoomNote], revision: UUID?)
     public typealias LoadedCatalog = (notes: [RoomNoteSummary], revision: UUID?)
     public let load: (ManageRoomNotes.Operation) async throws -> LoadedCatalog
@@ -18,7 +19,7 @@ public struct RoomNotesAccess {
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
     public let update: (ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
         self.perform = perform
@@ -50,6 +51,7 @@ public struct RoomNotesAccess {
         self.supportsImages = supportsImages
         self.supportsCompletion = supportsCompletion
         self.supportsStatus = supportsStatus
+        self.supportsDates = supportsDates
     }
 }
 
@@ -60,6 +62,7 @@ public extension RoomNotesAccess {
         supportsImages: @escaping () -> Bool = { true },
         supportsCompletion: @escaping () -> Bool = { true },
         supportsStatus: @escaping () -> Bool = { false },
+        supportsDates: @escaping () -> Bool = { false },
         supportsSync: @escaping () -> Bool = { false },
         supportsCatalog: @escaping () -> Bool = { false },
         cache: RoomNotesMemoryCache? = nil,
@@ -116,6 +119,9 @@ public extension RoomNotesAccess {
             if case .setStatus = operation, !supportsStatus() {
                 throw RoomNotesWire.Failure("Update the Host Mac to use pending acceptance for Room notes.")
             }
+            if case .setReminderDate = operation, !supportsDates() {
+                throw RoomNotesWire.Failure("Update the Host Mac to set Room note reminder dates.")
+            }
             if case .setCompleted = operation, !supportsCompletion() {
                 throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
             }
@@ -137,6 +143,9 @@ public extension RoomNotesAccess {
                     offset = end
                 }
             case let .importLegacy(notes):
+                guard supportsDates() || notes.allSatisfy({ $0.reminderDate == nil }) else {
+                    throw RoomNotesWire.Failure("Update the Host Mac to import notes with reminder dates. Local notes have been kept.")
+                }
                 guard supportsStatus() || notes.allSatisfy({ $0.pendingAcceptanceAt == nil }) else {
                     throw RoomNotesWire.Failure("Update the Host Mac to import notes pending acceptance. Local notes have been kept.")
                 }
@@ -153,6 +162,7 @@ public extension RoomNotesAccess {
             case .save,
                  .setCompleted,
                  .setStatus,
+                 .setReminderDate,
                  .delete:
                 guard case .acknowledged = try await writeSend(operation) else {
                     throw RoomNotesWire.Failure("The Host did not confirm the note change.")
@@ -250,7 +260,7 @@ public extension RoomNotesAccess {
             cache.rememberPreview(image, summary: summary, roomID: roomID)
             return image
         }
-        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus, update: process, load: load, content: content, thumbnail: thumbnail) { operation in
+        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus, supportsDates: supportsDates, update: process, load: load, content: content, thumbnail: thumbnail) { operation in
             try await process(operation, []).notes
         }
     }
@@ -258,7 +268,7 @@ public extension RoomNotesAccess {
 
 public extension ViewerRelayClient {
     func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
-        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, cache: roomNotesCache) { request in
+        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsDates: { self.hostSupportsRoomNoteDates }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, cache: roomNotesCache) { request in
             let response = try await self.sendCommand(request, paneId: "").get()
             guard response.success, let reply = response.roomNotes else {
                 throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return Room notes.")
