@@ -8,6 +8,36 @@ import Testing
 @MainActor
 @Suite("Voice input preparation and interruption")
 struct VoiceInputReliabilityTests {
+    @Test("Audio owned by a call or Siri produces an actionable error and permits retry", arguments: [561_017_449, 1_936_290_409])
+    func audioInUseAtStartup(code: Int) async {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let recorder = Recorder()
+        recorder.startupError = NSError(domain: NSOSStatusErrorDomain, code: code)
+        let ownership = VoiceInputRecordingOwnership()
+        await withDependencies {
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            let voice = VoiceInputController(ownership: ownership, makeSession: { _, _ in recorder })
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            await wait { voice.phase == .idle }
+            #expect(voice.errorMessage == "The microphone is in use by another app or a call. End the call or stop the other app's recording, then try voice input again.")
+            #expect(!recorder.startedAudio)
+            #expect(recorder.cancelled)
+            #expect(voice.takeCompletedTranscript() == nil)
+
+            recorder.startupError = nil
+            recorder.cancelled = false
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            await wait { voice.phase == .recording }
+            #expect(voice.errorMessage == nil)
+            #expect(recorder.startedAudio)
+            voice.cancel()
+            await wait { recorder.cancelled }
+            #expect(ownership.acquire() != nil)
+        }
+    }
+
     @Test("Revalidate the target after asynchronous preparation, before starting audio")
     func preparationTargetChanged() async {
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
@@ -33,8 +63,22 @@ struct VoiceInputReliabilityTests {
         }
     }
 
-    @Test("Runtime audio or recognition failure cancels and cannot deliver partial input")
-    func interruptedRecording() async {
+    @Test("Unrelated startup errors keep their original explanation", arguments: [
+        NSError(domain: NSOSStatusErrorDomain, code: 561_145_203, userInfo: [NSLocalizedDescriptionKey: "No audio input is available"]),
+        NSError(domain: NSOSStatusErrorDomain, code: 560_557_684, userInfo: [NSLocalizedDescriptionKey: "Cannot activate audio in the background"]),
+        NSError(domain: NSOSStatusErrorDomain, code: 560_030_580, userInfo: [NSLocalizedDescriptionKey: "Audio is still stopping"]),
+        NSError(domain: "SpeechRecognition", code: 561_017_449, userInfo: [NSLocalizedDescriptionKey: "Recognizer unavailable"]),
+    ])
+    func unrelatedStartupError(error: NSError) {
+        #expect(VoiceInputStartError.message(for: error) == error.localizedDescription)
+        #expect(VoiceInputStartError.message(for: VoiceInputStartError.targetChanged) == VoiceInputStartError.targetChanged.localizedDescription)
+    }
+
+    @Test("Runtime audio or recognition failure cancels and cannot deliver partial input", arguments: [
+        "Microphone disconnected",
+        "Voice input was interrupted. A call or another app may be using audio. End the call or stop the other audio activity, then try again.",
+    ])
+    func interruptedRecording(message: String) async {
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
         let recorder = Recorder()
         let ownership = VoiceInputRecordingOwnership()
@@ -45,14 +89,14 @@ struct VoiceInputReliabilityTests {
             let voice = VoiceInputController(ownership: ownership, makeSession: { _, _ in recorder })
             voice.toggleRecording(context: nil, correctionSelection: nil)
             await wait { voice.phase == .recording }
-            recorder.onFailure?("Microphone disconnected")
+            recorder.onFailure?(message)
             await wait { recorder.cancelled }
             #expect(voice.phase == .idle)
-            #expect(voice.errorMessage == "Microphone disconnected")
+            #expect(voice.errorMessage == message)
             #expect(voice.takeCompletedTranscript() == nil)
             #expect(ownership.acquire() != nil)
             recorder.onFailure?("Stale failure")
-            #expect(voice.errorMessage == "Microphone disconnected")
+            #expect(voice.errorMessage == message)
         }
     }
 
@@ -117,6 +161,7 @@ struct VoiceInputReliabilityTests {
         var startedAudio = false
         var cancelled = false
         var locale: String?
+        var startupError: (any Error)?
         var onFailure: (@MainActor @Sendable (String) -> Void)?
 
         func start(
@@ -133,6 +178,9 @@ struct VoiceInputReliabilityTests {
             }
             try Task.checkCancellation()
             guard canStart() else { throw VoiceInputStartError.targetChanged }
+            if let startupError {
+                throw startupError
+            }
             startedAudio = true
             onUpdate("只检查，不要提交。")
         }

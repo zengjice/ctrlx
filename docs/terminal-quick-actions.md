@@ -854,6 +854,14 @@ download is not an authorization wait. The captured native window, app foregroun
 and input target are revalidated immediately before starting microphone audio.
 Audio engine configuration changes that stop the engine, iOS audio interruptions,
 and live recognition errors end recording with an explicit error and no insertion.
+If iOS rejects microphone activation because a call or Siri owns the audio session,
+both recognition paths show an actionable **Voice Input** alert: end the call or
+stop the other app's recording, then try again. Recording interruptions also explain
+that a call or another app may be using audio. The failed recording is cancelled;
+retry is an explicit tap after the microphone becomes available. Other startup
+errors retain their original description. Audio playback alone does not trigger
+an occupied-microphone warning. See Apple's
+[audio-session activation contract](https://developer.apple.com/documentation/avfaudio/avaudiosession/setactive(_:options:)).
 Observers are removed before normal stop; queued notifications from a previous
 recording cannot cancel a new one.
 iOS toolbar/hardware Escape cancels active dictation before forwarding terminal

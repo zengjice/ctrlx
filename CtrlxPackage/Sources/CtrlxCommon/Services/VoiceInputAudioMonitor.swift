@@ -22,7 +22,11 @@
                 Task { @MainActor in
                     guard let self, self.generation == id, let engine, !engine.isRunning else { return }
                     self.stop()
-                    onFailure("The audio device changed and recording stopped. Please record again.")
+                    #if os(iOS)
+                        onFailure("The audio input changed and recording stopped. If a call or another app is using audio, stop it before trying voice input again.")
+                    #else
+                        onFailure("The audio device changed and recording stopped. Please record again.")
+                    #endif
                 }
             })
             #if os(iOS)
@@ -33,7 +37,7 @@
                     Task { @MainActor in
                         guard let self, self.generation == id else { return }
                         self.stop()
-                        onFailure("Recording was interrupted. Please record again.")
+                        onFailure("Voice input was interrupted. A call or another app may be using audio. End the call or stop the other audio activity, then try again.")
                     }
                 })
             #endif

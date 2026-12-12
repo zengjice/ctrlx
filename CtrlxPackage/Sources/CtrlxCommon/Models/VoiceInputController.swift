@@ -172,7 +172,7 @@
                     try await startRecognition()
                 } catch {
                     guard !Task.isCancelled else { return }
-                    finishPermissionRequest(message: error.localizedDescription)
+                    finishPermissionRequest(message: VoiceInputStartError.message(for: error))
                 }
             }
         }
