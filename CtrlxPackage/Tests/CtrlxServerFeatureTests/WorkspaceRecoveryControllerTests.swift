@@ -670,6 +670,98 @@ struct WorkspaceRecoveryControllerTests {
         #expect(merged[0].windows[1] == second)
     }
 
+    @Test("Partial checkpoints keep live indices unique while retaining unresolved windows", arguments: [false, true])
+    func partialIndexCollision(incompleteWindow: Bool) throws {
+        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var pending = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        pending.index = 1
+        source.sessions[0].windows.append(pending)
+        var live = source.sessions[0]
+        live.windows.removeLast()
+        live.windows[0].index = 1
+        var added = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        added.index = 0
+        live.windows.append(added)
+        let state = WorkspaceTmuxState(serverID: "new", sessions: [live], incompleteSessionIDs: [live.id], incompleteWindowIDs: incompleteWindow ? [live.windows[0].id] : [])
+        source.sessions = WorkspaceRecoveryController.mergingPartial(source: source.sessions, live: state)
+        try source.validate()
+        #expect(source.sessions[0].windows.first { $0.id == live.windows[0].id }?.index == 1)
+        #expect(source.sessions[0].windows.first { $0.id == added.id }?.index == 0)
+        #expect(source.sessions[0].windows.first { $0.id == pending.id }?.panes == pending.panes)
+        #expect(source.sessions[0].windows.first { $0.id == pending.id }?.index == 2)
+    }
+
+    @Test("Recovery persists relocated window indices before presenting and saving progress")
+    func relocatedRecoveryWindow() async throws {
+        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let backend = Backend(store: .inMemory(original))
+        var live = original.sessions[0]
+        live.windows[0].index = 1
+        live.windows.append(WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0])
+        backend.restoreResult = .init(state: .init(serverID: "new", sessions: [live]), failures: [], createdPaneIDs: [])
+        let recovery = controller(backend, boot: "new-boot", present: { source, _ in
+            #expect(source.sessions[0].windows[0].index == 1)
+        })
+        await recovery.start(periodic: false)
+        #expect(recovery.phase == .ready)
+        #expect(recovery.error == nil)
+        #expect(try await backend.store.load()?.sessions[0].windows.count == 2)
+        await recovery.stop()
+    }
+
+    @Test("Checkpoints clear recovered structure errors while retaining genuinely missing windows", arguments: [false, true])
+    func resolvedStructureFailures(linked: Bool) async throws {
+        var original = WorkspaceRecoveryStoreTests.snapshot()
+        for index in 1...2 {
+            var window = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+            window.index = index
+            original.sessions[0].windows.append(window)
+        }
+        let session = original.sessions[0]
+        if linked {
+            var other = session
+            other.id = UUID()
+            other.name = "linked"
+            original.sessions.append(other)
+        }
+        let backend = Backend(store: .inMemory(original))
+        var live = session
+        live.windows.removeLast(2)
+        var state = WorkspaceTmuxState(serverID: "new", sessions: [live], incompleteSessionIDs: [live.id])
+        if linked {
+            var other = original.sessions[1]
+            other.windows.removeLast(2)
+            state.sessions.append(other)
+            state.incompleteSessionIDs.insert(other.id)
+        }
+        backend.restoreResult = .init(
+            state: state,
+            failures: session.windows.dropFirst().map { .init(id: $0.id, name: $0.name, reason: "index in use") }, createdPaneIDs: []
+        )
+        let recovery = controller(backend, boot: "new-boot")
+        await recovery.start(periodic: false)
+        #expect(recovery.failures.count == 2)
+        backend.state.sessions[0].windows.append(session.windows[1])
+        await recovery.checkpoint()
+        if linked {
+            #expect(recovery.failures.count == 2)
+            backend.state.sessions[1].windows.append(session.windows[1])
+            await recovery.checkpoint()
+        }
+        #expect(recovery.phase == .needsRecovery)
+        #expect(recovery.failures.map(\.id) == [session.windows[2].id])
+        backend.state.sessions[0].windows.append(session.windows[2])
+        if linked {
+            backend.state.sessions[1].windows.append(session.windows[2])
+        }
+        backend.state.incompleteSessionIDs = []
+        await recovery.checkpoint()
+        #expect(recovery.phase == .ready)
+        #expect(recovery.failures.isEmpty)
+        #expect(try await backend.store.load()?.recovery == nil)
+        await recovery.stop()
+    }
+
     @Test("Partial checkpoints keep linked window contents consistent even while one session is missing", arguments: [false, true])
     func sharedPartialEdits(incomplete: Bool) throws {
         var source = WorkspaceRecoveryStoreTests.snapshot()

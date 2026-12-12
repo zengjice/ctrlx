@@ -759,7 +759,8 @@ struct WorkspaceTmuxRecoveryTests {
         let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent("ctrlx-recovery-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let socket = directory.appendingPathComponent("tmux.sock").path
-        let executable = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        let executable = ProcessInfo.processInfo.environment["CTRLX_TEST_TMUX_PATH"]
+            ?? ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"].first { FileManager.default.isExecutableFile(atPath: $0) }
         let path = try #require(executable, "tmux is required for recovery integration tests")
         let runner = ProcessRunner.liveValue
         let run: @Sendable ([String]) async throws -> ProcessResult = { args in
@@ -1120,6 +1121,55 @@ struct WorkspaceTmuxRecoveryTests {
             #expect(Set(retried.state.sessions.flatMap(\.windows).map(\.runtimeID)).count == 1)
             #expect(retried.state.sessions.flatMap(\.windows).allSatisfy { $0.layout == alpha.windows[0].layout })
             #expect(try await run(["display-message", "-p", "-t", "linked:7.0", "#{pane_pid}"]).stdoutString == pid)
+        }
+    }
+
+    @Test("Retry keeps new terminals and restores missing windows at free indices", arguments: [false, true], [false, true])
+    func occupiedWindowIndices(linked: Bool, renumber: Bool) async throws {
+        try await withTmux { _, run, directory in
+            let blocked = LockIsolated(true)
+            let recovery = WorkspaceTmuxRecovery(run: { args in
+                if blocked.value, args.joined(separator: " ").contains("new-window") {
+                    throw WorkspaceRecoveryError("Fixture interrupted window creation")
+                }
+                return try await run(args)
+            }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
+            var saved = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            for index in 1...2 {
+                var window = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+                window.index = index
+                saved.windows.append(window)
+            }
+            var sources = [saved]
+            if linked {
+                var other = saved
+                other.id = UUID()
+                other.name = "linked"
+                sources.append(other)
+            }
+            let failed = try await recovery.restore(sources)
+            #expect(failed.failures.count == 2)
+            #expect(try await run(["new-window", "-d", "-t", "project:1", "-n", "new-work", "-c", directory.path, "/bin/sh"]).isSuccess)
+            if renumber {
+                #expect(try await run(["set-option", "-g", "base-index", "1", ";", "set-option", "-t", "project", "renumber-windows", "on", ";", "move-window", "-r", "-t", "project"]).isSuccess)
+            }
+            let current = try await recovery.capture()
+            let added = try #require(current.sessions.first { $0.id == saved.id }?.windows.first { $0.name == "new-work" })
+            let pid = try await run(["display-message", "-p", "-t", added.runtimeID, "#{pane_pid}"]).stdoutString
+            blocked.setValue(false)
+            let restored = try await recovery.restore(sources)
+            #expect(restored.failures.isEmpty)
+            let room = try #require(restored.state.sessions.first { $0.id == saved.id })
+            #expect(room.windows.count == 4)
+            #expect(Set(room.windows.map(\.id)) == Set(saved.windows.map(\.id) + [added.id]))
+            #expect(room.windows.first { $0.id == added.id } == added)
+            #expect(try await run(["display-message", "-p", "-t", added.runtimeID, "#{pane_pid}"]).stdoutString == pid)
+            var snapshot = WorkspaceRecoveryStoreTests.snapshot()
+            snapshot.sessions = WorkspaceRecoveryController.mergingPartial(source: sources, live: restored.state)
+            try snapshot.validate()
+            let retried = try await recovery.restore(snapshot.sessions)
+            #expect(retried.failures.isEmpty && retried.createdPaneIDs.isEmpty)
+            #expect(retried.state == restored.state)
         }
     }
 

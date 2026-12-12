@@ -272,12 +272,13 @@ actor WorkspaceTmuxRecovery {
         return result
     }
 
-    func restore(_ sessions: [WorkspaceRecoverySession]) async throws -> WorkspaceTmuxRestoreResult {
+    func restore(_ source: [WorkspaceRecoverySession]) async throws -> WorkspaceTmuxRestoreResult {
         guard !operationInProgress else { throw WorkspaceRecoveryError("Workspace recovery is already in progress.") }
         operationInProgress = true
         defer { operationInProgress = false }
-        try WorkspaceRecoverySnapshot(hostID: UUID(), bootID: "validation", sessions: sessions).validate()
+        try WorkspaceRecoverySnapshot(hostID: UUID(), bootID: "validation", sessions: source).validate()
         var state = try await captureCurrent()
+        let sessions = WorkspaceRecoveryPolicy.reconcilingWindowIndices(source, live: state)
         var serverID = state.serverID
         let previousPaneIDs = Set(state.sessions.flatMap(\.windows).flatMap(\.panes).map(\.id))
         var failures: [WorkspaceRecoveryFailure] = []
@@ -469,17 +470,20 @@ actor WorkspaceTmuxRecovery {
         guard let first = saved.panes.first else { throw WorkspaceRecoveryError("The saved window is empty.") }
         var live = state.sessions.first { $0.id == session.id }?.windows.first { $0.id == saved.id }
         var incomplete = state.incompleteWindowIDs.contains(saved.id)
+        let windows = state.sessions.first { $0.id == session.id }?.windows ?? []
+        let occupied = windows.contains { $0.index == saved.index && $0.id != saved.id }
+        let destination = occupied ? max(windows.map(\.index).max() ?? 0, saved.index) + 1 : saved.index
         if live == nil, var linked = state.sessions.flatMap(\.windows).first(where: { $0.id == saved.id }) {
-            _ = try await checked(["link-window", "-d", "-s", linked.runtimeID, "-t", "\(session.runtimeID):\(saved.index)"], serverID: serverID, targets: [
+            _ = try await checked(["link-window", "-d", "-s", linked.runtimeID, "-t", "\(session.runtimeID):\(destination)"], serverID: serverID, targets: [
                 sessionTarget, RestoreTarget(linked.runtimeID, key: Self.windowKey, id: linked.id),
             ])
-            linked.index = saved.index
+            linked.index = destination
             live = linked
         }
         if live == nil {
             let directoryAvailable = system.directoryExists(first.directory)
             let placeholder = !directoryAvailable || first.agent != nil || first.unavailableAgentReason != nil
-            let target = "\(session.runtimeID):\(saved.index)"
+            let target = "\(session.runtimeID):\(destination)"
             var args = ["new-window", "-d", "-t", target, "-n", saved.name, "-c", directoryAvailable ? first.directory : "/"]
             args += config.environment.flatMap { ["-e", $0] }
             args += [
@@ -516,7 +520,7 @@ actor WorkspaceTmuxRecovery {
         guard let live else { throw WorkspaceRecoveryError("The new window could not be identified.") }
         let windowTarget = RestoreTarget(live.runtimeID, key: Self.windowKey, id: live.id)
         let windowTargets = [sessionTarget, windowTarget]
-        if live.index != saved.index {
+        if live.index != saved.index, !occupied {
             let source = "\(session.runtimeID):\(live.index)"
             _ = try await checked(["move-window", "-s", source, "-t", "\(session.runtimeID):\(saved.index)"], serverID: serverID, targets: [
                 sessionTarget, RestoreTarget(source, key: Self.windowKey, id: live.id),

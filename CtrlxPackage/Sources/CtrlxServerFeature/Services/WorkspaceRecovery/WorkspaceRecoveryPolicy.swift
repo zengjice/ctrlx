@@ -28,16 +28,45 @@ enum WorkspaceRecoveryPolicy {
     }
 
     static func containsSavedStructure(_ sessions: [WorkspaceRecoverySession], live: WorkspaceTmuxState) -> Bool {
-        guard live.incompleteSessionIDs.isEmpty, live.incompleteWindowIDs.isEmpty else { return false }
         return sessions.allSatisfy { saved in
-            guard let session = live.sessions.first(where: { $0.id == saved.id }) else { return false }
+            guard !live.incompleteSessionIDs.contains(saved.id), let session = live.sessions.first(where: { $0.id == saved.id }) else { return false }
             if let owner = saved.orbieHostID, session.orbieHostID != owner {
                 return false
             }
             return saved.windows.allSatisfy { window in
-                guard let current = session.windows.first(where: { $0.id == window.id && $0.index == window.index }) else { return false }
-                return Set(window.panes.map(\.id)).isSubset(of: Set(current.panes.map(\.id)))
+                containsSavedWindow(window, sessionID: saved.id, live: live)
             }
+        }
+    }
+
+    static func containsSavedWindow(_ window: WorkspaceRecoveryWindow, sessionID: UUID, live: WorkspaceTmuxState) -> Bool {
+        guard
+            !live.incompleteWindowIDs.contains(window.id),
+            let session = live.sessions.first(where: { $0.id == sessionID }),
+            let current = session.windows.first(where: { $0.id == window.id && $0.index == window.index }) else { return false }
+        return Set(window.panes.map(\.id)).isSubset(of: Set(current.panes.map(\.id)))
+    }
+
+    /// Live identities own their current positions. Reserve a different slot for
+    /// missing windows rather than moving or replacing work started during recovery.
+    static func reconcilingWindowIndices(_ sessions: [WorkspaceRecoverySession], live: WorkspaceTmuxState) -> [WorkspaceRecoverySession] {
+        sessions.map { saved in
+            guard let current = live.sessions.first(where: { $0.id == saved.id }) else { return saved }
+            var session = saved
+            var occupied = Set(current.windows.map(\.index))
+            var nextIndex = (occupied.union(saved.windows.map(\.index)).max() ?? -1) + 1
+            for index in session.windows.indices {
+                if let window = current.windows.first(where: { $0.id == session.windows[index].id }) {
+                    session.windows[index].index = window.index
+                } else {
+                    if occupied.contains(session.windows[index].index) {
+                        session.windows[index].index = nextIndex
+                        nextIndex += 1
+                    }
+                    occupied.insert(session.windows[index].index)
+                }
+            }
+            return session
         }
     }
 }
