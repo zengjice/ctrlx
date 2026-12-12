@@ -2796,9 +2796,10 @@ final public class TmuxService {
             "display-message", "-p", "-t", target, "#{window_id}\t#{window_layout}",
         ]], target: target, identity: expectedWorkspacePane, scope: .window)
         let fields = snapshot.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-        guard
-            fields.count == 2, let layout = TmuxLayoutParser.parse(fields[1]),
-            let fitted = TmuxWindowFitLayout.layoutString(layout, width: width, height: height) else {
+        guard fields.count == 2, let layout = TmuxLayoutParser.parse(fields[1]) else {
+            throw TmuxError.commandFailed(message: "Cannot read the current tmux window layout. The layout format may be unsupported.")
+        }
+        guard let fitted = TmuxWindowFitLayout.layoutString(layout, width: width, height: height) else {
             throw TmuxError.commandFailed(message: "Terminal size cannot fit the current pane layout")
         }
         var commands: [[String]] = []

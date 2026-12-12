@@ -7,6 +7,37 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct WorkspaceTmuxRecoveryTests {
+    @Test("tmux 3.8 capture keeps every window and recognizes stopped recovery placeholders")
+    func jsonLayoutCapture() async throws {
+        let sessionID = UUID(), firstWindow = UUID(), secondWindow = UUID()
+        let firstPane = UUID(), secondPane = UUID()
+        let layouts = [
+            #"{"V":2,"L":{"t":"p","w":184,"h":59,"x":0,"y":0,"a":true,"i":1,"I":"%0"}}"#,
+            #"{"V":2,"L":{"t":"p","w":69,"h":49,"x":0,"y":0,"a":true,"i":1,"I":"%2"}}"#,
+        ]
+        let lines = [(firstWindow, firstPane, "@0", "%0"), (secondWindow, secondPane, "@2", "%2")].enumerated().map { index, target in
+            [
+                "123:456", "$0", "project", sessionID.uuidString, "", "", "",
+                target.2, String(index), "agent-\(index)", "1", layouts[index], target.0.uuidString,
+                target.3, "/tmp", "1", target.1.uuidString, "", "", target.1.uuidString, "1", "/tmp", "", "",
+            ].joined(separator: "\u{1f}")
+        }.joined(separator: "\n")
+        let recovery = WorkspaceTmuxRecovery(run: { args in
+            #expect(args.first == "list-panes")
+            return ProcessResult(exitCode: 0, stdout: Data((lines + "\n").utf8), stderr: Data())
+        }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
+
+        let state = try await recovery.capture()
+        #expect(state.sessions.count == 1)
+        let windows = try #require(state.sessions.first).windows
+        #expect(windows.map(\.id) == [firstWindow, secondWindow])
+        #expect(windows.flatMap(\.panes).map(\.id) == [firstPane, secondPane])
+        #expect(windows[0].layout == .pane(firstPane, width: 184, height: 59))
+        #expect(windows[1].layout == .pane(secondPane, width: 69, height: 49))
+        #expect(state.placeholderPaneIDs == [firstPane, secondPane])
+        #expect(state.deadPaneIDs == [firstPane, secondPane])
+    }
+
     @MainActor
     @Test("Recovery cannot reclaim a Host already owned by a new Orbie session", arguments: [false, true], [false, true])
     func orbieOwnerInAnotherSessionBlocksRestore(existingTarget: Bool, racing: Bool) async throws {

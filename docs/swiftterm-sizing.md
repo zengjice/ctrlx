@@ -397,6 +397,12 @@ another pane; its Fit must pass the completed-click checks below. Mouse focus al
 any deferred focus Fit. If a remote terminal gains programmatic focus while bootstrap
 hides it, deliver that pending Fit when bootstrap reveals it, provided it still owns
 keyboard focus and no mouse gesture has superseded the request.
+Focus restoration requested by `updateNSView` runs on a later main-actor turn:
+its selection and automatic Fit callbacks must not mutate SwiftUI state during
+a view update. The deferred request rechecks visibility, editor state, window
+activation and automatic-focus eligibility. Remote terminal visibility also
+requires completed stream bootstrap; receiving a reset or snapshot while Chat
+is shown must not reveal or refocus the terminal underneath it.
 Moving a tab does not directly resize an unfocused terminal. Manual and
 automatic Fit invalidate the planned targets' previous baselines, then record each
 target only after its resize succeeds. Failed and unattempted targets remain retryable

@@ -190,6 +190,69 @@
             #expect(restorations == 1)
         }
 
+        @Test("View updates defer focus routing and Fit until SwiftUI has finished", arguments: [false, true])
+        func focusAfterViewUpdate(requiresAutoFocus: Bool) async {
+            let (window, panes) = makeTerminalWindow(key: true)
+            let view = panes[0]
+            defer { view.stopQuestionChecks()
+                withExtendedLifetime(window) { }
+            }
+            window.makeFirstResponder(nil)
+            view.autoFocusEnabled = requiresAutoFocus
+            var restorations = 0
+            var notifications = 0
+            view.onFocusRestored = { restorations += 1 }
+            view.onBecomeFirstResponder = { notifications += 1 }
+
+            view.restoreFocusAfterViewUpdate(requiresAutoFocus: requiresAutoFocus)
+            #expect(restorations == 0 && notifications == 0)
+            #expect(window.firstResponder !== view.terminalView)
+            await Task.megaYield()
+            #expect(window.firstResponder === view.terminalView)
+            #expect(restorations == 1 && notifications == 1)
+        }
+
+        @Test("A deferred focus cannot steal input after Chat, editor, pane or window changes", arguments: ["chat", "editor", "pane", "window", "detached"])
+        func staleFocusAfterViewUpdate(change: String) async {
+            let (window, panes) = makeTerminalWindow(key: true)
+            let view = panes[0]
+            defer { withExtendedLifetime(window) { } }
+            window.makeFirstResponder(nil)
+            view.autoFocusEnabled = true
+            var callbacks = 0
+            view.onFocusRestored = { callbacks += 1 }
+            view.onBecomeFirstResponder = { callbacks += 1 }
+            view.restoreFocusAfterViewUpdate(requiresAutoFocus: true)
+            switch change {
+            case "chat": view.isHidden = true
+            case "editor": view.isEditorActive = true
+            case "pane": view.autoFocusEnabled = false
+            case "window": (window as? TerminalMouseTestWindow)?.keyForTesting = false
+            default: view.removeFromSuperview()
+            }
+            await Task.megaYield()
+            #expect(callbacks == 0)
+            #expect(window.firstResponder !== view.terminalView)
+        }
+
+        @Test("Initial terminal focus rechecks Chat visibility after attachment")
+        func initialFocusDoesNotStealChatInput() async {
+            let (window, panes) = makeTerminalWindow(key: true)
+            let view = panes[0]
+            defer { withExtendedLifetime(window) { } }
+            view.removeFromSuperview()
+            view.autoFocusEnabled = true
+            window.contentView?.addSubview(view)
+            view.autoFocusEnabled = false
+            view.isHidden = true
+            window.makeFirstResponder(nil)
+            var callbacks = 0
+            view.onBecomeFirstResponder = { callbacks += 1 }
+            await Task.megaYield()
+            #expect(callbacks == 0)
+            #expect(window.firstResponder !== view.terminalView)
+        }
+
         @Test("Mouse focus never becomes a deferred bootstrap Fit", arguments: [false, true])
         func hiddenMouseFocus(previousProgrammaticFocus: Bool) {
             let (window, panes) = makeTerminalWindow(key: true)

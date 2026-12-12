@@ -121,7 +121,7 @@ struct TerminalContainerView: NSViewRepresentable {
         nsView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
         nsView.isHidden = !agentChatTerminalVisible
         if wasHidden, agentChatTerminalVisible, autoFocus, nsView.window?.isKeyWindow == true {
-            nsView.focusTerminal()
+            nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: true)
         }
         let coordinator = context.coordinator
 
@@ -134,7 +134,7 @@ struct TerminalContainerView: NSViewRepresentable {
 
         // When editor just closed, restore focus to the terminal
         if wasEditorActive, !editorActive, agentChatTerminalVisible {
-            nsView.focusTerminal()
+            nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: false)
         }
 
         // Update pane state — tmux rearranges pane indices when panes are

@@ -28,13 +28,18 @@ public enum LayoutNode: Sendable, Hashable {
 
 /// Parses tmux layout strings into a `LayoutNode` tree.
 ///
-/// Tmux layout format: `checksum,WxH,X,Y[,paneId | {children} | [children]]`
+/// Accepts tmux 3.8's JSON layout and the older checksum-prefixed format:
+/// `checksum,WxH,X,Y[,paneId | {children} | [children]]`
 /// - `{...}` = horizontal split (children side by side)
 /// - `[...]` = vertical split (children stacked)
 public enum TmuxLayoutParser {
     /// Parse a tmux layout string into a layout tree.
     /// Returns nil if the string cannot be parsed.
     public static func parse(_ layoutString: String) -> LayoutNode? {
+        if layoutString.first == "{" {
+            guard let layout = try? JSONDecoder().decode(JSONLayout.self, from: Data(layoutString.utf8)), layout.version == 2 else { return nil }
+            return layout.root.node
+        }
         // Strip the checksum prefix (e.g., "d0c6,")
         let stripped = stripChecksum(layoutString)
         var scanner = LayoutScanner(stripped)
@@ -42,6 +47,54 @@ public enum TmuxLayoutParser {
     }
 
     // MARK: - Private
+
+    private struct JSONLayout: Decodable {
+        let version: Int
+        let root: JSONCell
+
+        enum CodingKeys: String, CodingKey {
+            case version = "V"
+            case root = "L"
+        }
+    }
+
+    private struct JSONCell: Decodable {
+        let type: String
+        let width: Int
+        let height: Int
+        let paneID: String?
+        let children: [JSONCell]?
+        let zIndex: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "t"
+            case width = "w"
+            case height = "h"
+            case paneID = "I"
+            case children = "c"
+            case zIndex = "z"
+        }
+
+        var node: LayoutNode? {
+            // A floating pane cannot be represented by our tiled layout tree.
+            // Reject it rather than fitting/restoring it as an ordinary split.
+            guard width > 0, height > 0, zIndex == nil else { return nil }
+            switch type {
+            case "p":
+                guard let paneID, paneID.first == "%", let id = Int(paneID.dropFirst()), id >= 0 else { return nil }
+                return .pane(id: id, width: width, height: height)
+            case "h",
+                 "v":
+                guard let children, !children.isEmpty else { return nil }
+                let nodes = children.compactMap(\.node)
+                guard nodes.count == children.count else { return nil }
+                return type == "h" ? .horizontal(children: nodes, width: width, height: height)
+                    : .vertical(children: nodes, width: width, height: height)
+            default:
+                return nil
+            }
+        }
+    }
 
     private static func stripChecksum(_ string: String) -> String {
         // Checksum is a 4-hex-digit prefix followed by comma
@@ -74,7 +127,9 @@ public enum TmuxLayoutParser {
             // Horizontal split (children side by side)
             var children: [LayoutNode] = []
             while !scanner.scan("}") {
-                if scanner.isAtEnd { return nil }
+                if scanner.isAtEnd {
+                    return nil
+                }
                 if !children.isEmpty {
                     _ = scanner.scan(",")
                 }
@@ -86,7 +141,9 @@ public enum TmuxLayoutParser {
             // Vertical split (children stacked)
             var children: [LayoutNode] = []
             while !scanner.scan("]") {
-                if scanner.isAtEnd { return nil }
+                if scanner.isAtEnd {
+                    return nil
+                }
                 if !children.isEmpty {
                     _ = scanner.scan(",")
                 }
@@ -117,7 +174,9 @@ private struct LayoutScanner {
         self.index = string.startIndex
     }
 
-    var isAtEnd: Bool { index >= string.endIndex }
+    var isAtEnd: Bool {
+        index >= string.endIndex
+    }
 
     /// Try to scan and consume a specific character
     @discardableResult

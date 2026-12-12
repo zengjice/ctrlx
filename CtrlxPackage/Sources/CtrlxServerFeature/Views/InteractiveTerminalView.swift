@@ -1062,6 +1062,18 @@
             case mouse
         }
 
+        /// Responder callbacks update SwiftUI selection and automatic Fit state.
+        /// They must run after, not inside, NSViewRepresentable.updateNSView.
+        func restoreFocusAfterViewUpdate(requiresAutoFocus: Bool) {
+            Task { @MainActor [weak self] in
+                guard
+                    let self, self.window?.isKeyWindow == true,
+                    !self.isHiddenOrHasHiddenAncestor, !self.isEditorActive,
+                    !requiresAutoFocus || self.autoFocusEnabled else { return }
+                self.focusTerminal()
+            }
+        }
+
         @discardableResult
         func focusTerminal(source: FocusSource = .programmatic) -> Bool {
             // Mouse focus must wait for the completed-click gesture checks, including
@@ -1188,7 +1200,7 @@
             // and when the prompt editor overlay is active)
             if autoFocusEnabled, !isEditorActive {
                 Task { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.autoFocusEnabled, !self.isEditorActive, !self.isHiddenOrHasHiddenAncestor else { return }
                     self.focusTerminal()
                 }
             }
@@ -1201,7 +1213,7 @@
             ) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, let window = self.window else { return }
-                    if self.autoFocusEnabled, !self.isEditorActive {
+                    if self.autoFocusEnabled, !self.isEditorActive, !self.isHiddenOrHasHiddenAncestor {
                         // In a multi-pane window every pane registers this
                         // observer; if a sibling terminal already holds first
                         // responder we must not steal it. The observers run
