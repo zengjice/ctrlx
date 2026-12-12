@@ -79,12 +79,12 @@
     <!-- ========================================================= -->
     <g id="stage-engine">
       <rect x="344" y="60" width="382" height="162" rx="13" fill="#1C1A2F" stroke="#635791" stroke-width="1.4"/>
-      <text x="360" y="86" font-size="14.5" font-weight="700" fill="#D5C8FF">2. Fork 面板预览 · Host 动态预算引擎</text>
+      <text x="360" y="86" font-size="14.5" font-weight="700" fill="#D5C8FF">2. Fork 面板预览 · Host 保守预算引擎</text>
 
       <!-- Row A -->
       <rect x="358" y="99" width="354" height="34" rx="8" fill="#25223D" stroke="#4D4378"/>
-      <text x="371" y="120" font-size="12" font-weight="700" fill="#EDE7FF">模型窗口感知预算</text>
-      <text x="480" y="120" font-size="11.5" fill="#BFB3E6">按目标窗口与剩余占用动态裁剪</text>
+      <text x="371" y="120" font-size="12" font-weight="700" fill="#EDE7FF">目标模型容量预算</text>
+      <text x="480" y="120" font-size="11.5" fill="#BFB3E6">按目标模型容量保守估算并裁剪</text>
 
       <!-- Row B -->
       <rect x="358" y="140" width="354" height="34" rx="8" fill="#25223D" stroke="#4D4378"/>

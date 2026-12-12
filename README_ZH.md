@@ -6,9 +6,9 @@
 
 **把终端、浏览器和 iOS 模拟器装进同一个 AI Agent 工作台——Mac 全力跑，手机随时接手。**
 
-原生 Swift · 真实 `tmux` 终端（非聊天套壳） · **跨 Agent 上下文交接** · 端到端加密 · 开源（AGPL-3.0）
+原生 Swift · **基于 `tmux` 的跨 Agent 控制协议** · **跨 Agent 上下文交接** · 开放 `ctrlx` CLI · 端到端加密 · 开源（AGPL-3.0）
 
-[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
+[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [控制协议与 CLI](#5-基于-tmux-的跨-agent-控制协议与开放-ctrlx-cli) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
 
 <sub>**系统要求**：Mac（Host）需 **Apple Silicon · macOS 26+ · tmux** ｜ 移动端（Viewer）需 **iOS / iPadOS 18+**。使用你已有的 CLI 账号或模型服务，单台 Mac 即可完整使用。</sub>
 
@@ -50,9 +50,9 @@
 
 ## 为什么是 CtrlX？
 
-大多数 AI 编程工具要么把你锁在聊天框里，要么只给你一堆黑框终端标签。当你同时跑着多个 Agent、想亲眼看网页/App 的运行效果、或者离开工位想用手机接着验收时，来回切窗口就会迅速失控。
+大多数 AI 编程工具要么把你锁在封闭聊天框里（丢掉原生 CLI 能力与交互体验），要么只给你一堆互不相通的黑框终端标签。当你同时跑着多个 Agent、想亲眼验收网页或原生 App、需要中途换模型接力，或者离开工位想用手机接着拍板时，工具割裂就会迅速失控。
 
-CtrlX 用五个核心体验把整条开发闭环串在了一起：
+CtrlX **不做封闭聊天套壳**，而是在真实 `tmux` 之上构建了一套**跨 Agent 控制协议与开放 CLI 工作台**，用六个核心能力把整条开发闭环串在一起：
 
 ### 1. 不止是黑框：让 Agent 亲自验收，你随时接管
 
@@ -87,11 +87,11 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 - **3×3 自由互通（Codex ↔ Claude Code ↔ Antigravity）**：在 Mac 与 iOS 统一的 **Fork 面板**中直接选择目标 Agent，保留源会话继续存活，带着经验证的原生历史在新标签页、指定目录或独立 **Git Worktree** 中无缝接力。
 - **切回旧 Agent，只补发增量（Delta）**：多轮切换后再切回交接链里原有的旧会话，保留原标签页与既有记忆，Host 只补发自上次交接以来的新增进展，不重复灌历史、不浪费 Token。
-- **模型窗口感知的动态预算 & 预览置顶**：不靠黑盒二次调模型瞎总结——Host 从源 Agent 原生日志直接流式导出，按目标模型上下文窗口与剩余占用**动态计算预算裁剪**；交接前可展开预览、勾选置顶关键记录并补充续接指令。
+- **按目标模型容量保守估算预算 & 预览置顶**：不靠黑盒二次调模型瞎总结——Host 从源 Agent 原生日志直接流式导出，参考目标模型最新上下文占用**保守估算交接预算并自动裁剪**；交接前可展开预览、勾选置顶关键记录并补充续接指令。
 - **多跳防嵌套 + 按需冷回查**：`Codex → Claude → agy → Codex` 多跳接力自动去重杜绝文本套娃；被预算省略的更早记录保存在 Host 私有快照中，目标 Agent 可通过进程树鉴权的 `ctrlx context read` 按需补读，启动遇弹窗阻塞时顶部横幅一键重试或复制。
 
 <p align="center">
-  <img src="docs/assets/ctrlx-handoff-zh.svg" alt="CtrlX 跨 Agent 上下文交接流程：从源 Agent 导出原生历史，经 Fork 面板预览与模型窗口动态预算引擎，无缝接力到新目标 Agent 或切回旧 Agent 仅发增量，并支持 ctrlx context read 按需冷回查" width="100%" />
+  <img src="docs/assets/ctrlx-handoff-zh.svg" alt="CtrlX 跨 Agent 上下文交接流程：从源 Agent 导出原生历史，经 Fork 面板预览与保守预算引擎，无缝接力到新目标 Agent 或切回旧 Agent 仅发增量，并支持 ctrlx context read 按需冷回查" width="100%" />
 </p>
 
 ---
@@ -148,7 +148,7 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 <ul>
 <li><strong>发挥不同 Agent 的长处</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——例如内置模板用 <strong>Codex</strong> 负责开发与修复、<strong>Claude Code</strong> 负责只读评审；同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
 <li><strong>按步骤选模型与推理强度，兼顾效果与成本</strong>：每个 Agent 步骤可独立配置 <code>Model / Effort</code>（架构与核心开发用强模型高推理，常规检查、汇总或提交切轻量档位）；多路汇总与模板转发还可交给零模型消耗的<strong>内容节点</strong>。</li>
-<li><strong>可靠的协作流转与明确交接</strong>：不靠脆弱的“猜终端输出”推进——Host 核验原生对话回执与最终回复后才触发下游，支持<strong>明确完成与人工验收门禁</strong>、分发 / 汇合 / 有界循环（评审通过才调用退出命令进入收尾）、<strong>按 Agent 类型配置的自动重试规则</strong>、中断步骤顶部横幅一键续跑、中途随时插话，以及 <strong>Host 重启后断点续跑</strong>。</li>
+<li><strong>可靠的协作流转与自动恢复</strong>：不靠脆弱的“猜终端输出”推进——Host 核验原生对话回执与最终回复后才触发下游，支持<strong>明确完成与人工验收门禁</strong>、分发 / 汇合 / 有界循环（评审通过才调用退出命令进入收尾）、<strong>按 Agent 类型配置的自动重试规则</strong>、<strong>登录过期自动退出恢复原对话并重试失败步骤</strong>、中断步骤顶部横幅一键续跑、中途随时插话，以及 <strong>Host 重启后断点续跑</strong>。</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a></p>
 </td>
@@ -161,15 +161,43 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 ---
 
-### 5. 为每天重度跑 Agent 打磨的顺手细节
+### 5. 基于 `tmux` 的跨 Agent 控制协议与开放 `ctrlx` CLI
 
-除了核心闭环，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
+大多数多 Agent 工具在「封闭聊天外壳」和「原始终端窗口」之间二选一：前者阉割了原生 CLI 体验，后者只能靠盲抓终端文字猜 Agent 在干嘛。CtrlX 在真实 `tmux` 之上建立了一套**结构化、可鉴权、可扩展的跨 Agent 控制平面**，并把全部能力通过开放的 `ctrlx` CLI 暴露给脚本与 Agent 本身：
 
-- **⌘F 原生快捷 Fork + Git Worktree + 多 Provider 隔离**：写到一半临时要修线上 Bug？同类型 Agent 按 `⌘F` 极速原生 Fork，顺手在面板新建独立 **Git Worktree** 隔离改动，还可切换兼容 API Provider 或认证方式（凭据仅存本机 Keychain，进程级隔离注入）。
+- **真实 `tmux` 传输层 + 零锁定**：底层采用 `tmux` 控制模式（`%output` 与有序快照边界）承载全真 PTY，所有 Agent 原生运行、保留各自完整交互与账号配置；随时可脱离 UI 直接 `tmux attach`，断连或重启都不丢现场。
+- **Unix Socket 接入 + 统一插件契约（Core / Sidecar）**：各 CLI 的原生 Hook / 扩展桥经本机 Unix Socket 上报结构化事件，由内置 Swift Core 与受监管的 stdio JSON-RPC Sidecar 翻译为统一的跨 Agent 语义状态（运行中 / 待审批 / 提问 / 已完成）与远程表单回复投递（`deliverResponse`）——不靠正则猜屏幕，也不为新 Agent 改主界面。
+- **进程树级身份核验（`AgentProcessBinding`）**：Host 通过 Unix Socket 内核对端与进程树血缘核验每个 `tmux` Pane 里的真实 Agent 实例与原生对话身份。**跨 Agent 交接冷回查、Workflow 附件/完成门禁、内置 Browser 与 iOS 模拟器归属权**全部基于这套协议鉴权，第三方 Agent 遵循 [Sidecar 插件规范](docs/plugins/sidecar-authoring.md) 即可平等接入。
+- **开放化的 `ctrlx` CLI & 本机 JSON-RPC API**：首次启动自动安装 `~/.local/bin/ctrlx`，在 CtrlX 管理的 `tmux` 会话内自动注入 `$CTRLX_SOCKET`，全命令支持 `--json`——既是给人写工作流脚本的自动化接口，也是给 Agent 调用的开放工具面：
+
+```bash
+# 1. 脚本与自动化：编排 Room / 分屏 / 终端采集 / 状态进度条 / iPhone 锁屏推送
+ctrlx new-room --name api --path ~/work/api
+ctrlx split-pane right --shell "codex"
+ctrlx capture-pane --scrollback                                  # 读取终端历史供脚本或断言消费
+ctrlx set-progress 80                                            # 同步进度条到 Mac 与 iOS 侧边栏
+ctrlx notify --title "CI" --body "Tests passed" --push           # 直接推送到已配对的 iPhone 锁屏
+
+# 2. Agent 在自身 Pane 内调用工作台开放能力（Host 按进程树自动鉴权，无需传密钥）
+ctrlx browser action open --url http://localhost:3000            # 打开并操控归属该 Agent 的 Chromium 标签
+ctrlx ios action open                                            # 拉起私有 iOS 模拟器，继续点击/截图/录屏
+ctrlx context read --handoff <UUID>                              # 按需补读跨 Agent 交接中被省略的历史
+ctrlx workflow complete-step --invocation <UUID>                 # 提交经核验的 Workflow 步骤完成信号
+ctrlx list-rooms --json | jq '.result.sessions[].name'           # 全命令支持 JSON-RPC 机器输出
+```
+
+<sub>深入了解：[完整 `ctrlx` CLI & JSON-RPC 参考](docs/ctrlx-cli-api.md) · [编写自定义 Sidecar Agent 插件](docs/plugins/sidecar-authoring.md) · [系统架构与身份核验契约](docs/architecture.md)</sub>
+
+---
+
+### 6. 为每天重度跑 Agent 打磨的顺手细节
+
+除了核心闭环与开放控制面，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
+
+- **⌘F 原生快捷 Fork + Git Worktree + 多 Provider Keychain 隔离**：写到一半临时要修线上 Bug？同类型 Agent 按 `⌘F` 极速原生 Fork，顺手在面板新建独立 **Git Worktree** 隔离改动，还可切换兼容 API Provider 或认证方式（凭据仅存本机 Keychain，进程级隔离不落盘）。
 - **上下文感知语音输入 + 个人词库**：对着麦克风口述需求，纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
 - **Room 图文便签（Room Notes）**：为每个项目 Room 保存文字与内联截图，在 Mac、iPhone、iPad 间实时增量同步，按 **进行中 / 待验收 / 已完成** 管理要点，粘贴进 Workflow 或终端时保留图片。
-- **统一 Dashboard & `ctrlx` CLI**：一屏掌握 Host 资源、OTLP 会话 Token/耗时，以及多台 Mac 自动去重的 Codex / Claude Code 账号额度与 Antigravity 订阅额度池；自动安装的 `ctrlx` CLI 让脚本和 Agent 自身都能控制 Room、浏览器、模拟器、便签、Workflow、跨 Agent 历史补读与 `--push` 手机推送。
-- **重启无损恢复 & 灵活窗口**：支持把单个标签或整个 Room 拖出成独立 Mac 窗口；开启工作区恢复后，Mac 重启也能找回标签、分屏、编辑器草稿以及已核实的原生对话。
+- **统一 Dashboard 额度监控 & 重启无损恢复**：一屏掌握 Host 资源、OTLP 会话 Token/耗时，以及多台 Mac 自动去重的 Codex / Claude Code 账号额度与 Antigravity 订阅额度池；支持拖出独立原生窗口，开启工作区恢复后 Mac 重启也能找回标签、分屏、草稿与已核实的原生对话。
 
 <table>
 <tr>
@@ -336,7 +364,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| 跨 Agent 上下文交接 | 在统一 Fork 面板中于 Codex、Claude Code、Antigravity 间 3×3 自由交接上下文：保留源会话，支持新标签/目录/Worktree，或切回交接链中的旧 Agent 会话仅补发增量（Delta）；按目标模型上下文窗口与剩余占用动态预算裁剪，支持预览置顶、多跳防嵌套、`ctrlx context read` 受权补读与待投递横幅重试。 |
+| 跨 Agent 上下文交接 | 在统一 Fork 面板中于 Codex、Claude Code、Antigravity 间 3×3 自由交接上下文：保留源会话，支持新标签/目录/Worktree，或切回交接链中的旧 Agent 会话仅补发增量（Delta）；按目标模型上下文容量保守估算预算裁剪，支持预览置顶、多跳防嵌套、`ctrlx context read` 受权补读与待投递横幅重试。 |
 | 快速 Fork（`⌘F`）+ Git Worktree | 从空闲且支持的对话保留上下文开启原生分支，并可在 Fork 菜单直接创建 Git Worktree 隔离代码改动。 |
 | 多 API Provider、认证与 Keychain 隔离 | 为 Codex、Claude Code、Traex 配置多套兼容 API 服务商，为 Antigravity 选择原生配置、Gemini API Key 或 ADC 认证；密钥仅存本机 Keychain，进程级隔离不落盘。 |
 | 状态栏模型快切与默认 Yolo Mode | 把常用模型与推理强度固定在状态栏空闲时一键切换；可按 Agent 类型设置默认 Yolo Mode（默认关闭）并支持单标签独立开关。 |
@@ -350,10 +378,10 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持选用 Codex / Claude Code / Antigravity，发现本机 Agent、追踪委派、控 Workflow、渲染交互式 HTML 结果，并在认证失败时自动续接原对话一次。 |
+| 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持选用 Codex / Claude Code / Antigravity，发现本机 Agent、追踪委派、控 Workflow、渲染交互式 HTML 结果，并在登录/认证失败时展示恢复进度并自动续接原对话重试一次。 |
 | 任务分身 Orbiter | 为独立调查或支线任务新建对话，或从空闲对话 Fork 上下文创建 Orbiter。 |
 | Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持分发、汇合、循环与无 Agent 内容节点；配置、运行与历史共用统一流程图，可从 Agent 列表与标签工具栏直接管理。 |
-| 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
+| 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、登录过期自动退出恢复原对话并重试失败步骤、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
 | 提问、审批与完成通知 | 仅在需要你决策或任务结束时推通知，点开 iPhone 锁屏通知直达对应 Agent 标签。 |
 
 </details>
@@ -368,7 +396,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | Host Chromium 浏览器 | 跨端访问 Mac 上的 `localhost`、听网页音频、下载文件、管理书签与 DevTools；支持 Chrome Web Store / CRX / ZIP 扩展与原生 Chrome 窗口，自动处理离开页面确认框不阻塞 Agent。 |
 | iOS 模拟器 & 控制权交接 | 跨端查看并操作 Mac 端私有模拟器，或让 Agent 录下复现步骤；人与 Agent 随时无缝交接控制权。 |
 | Mac 一键真机安装 IPA | 在 Mac 上选择已为设备签名的本地 `.ipa`，直接安装到 USB 连接的 iPhone。 |
-| 完整 `ctrlx` CLI & JSON-RPC | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket 控制 Room、输入、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes、Workflow、跨 Agent 上下文补读（`ctrlx context read`）、缓存与 Relay 测速。[CLI 参考](docs/ctrlx-cli-api.md) |
+| 完整 `ctrlx` CLI & 跨 Agent 控制协议 | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket JSON-RPC 与内核进程树鉴权控制 Room、分屏、终端采集、进度条、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes、Workflow、Orbie、插件管理与跨 Agent 历史补读（`ctrlx context read`）；开放 Sidecar 协议接入自定义 Agent。[CLI 参考](docs/ctrlx-cli-api.md) · [Sidecar 规范](docs/plugins/sidecar-authoring.md) |
 | Relay 连接测速与缓存管理 | 在设置中直接测试 Relay 的延迟、抖动与上下行带宽；查看并清理下载与网络缓存。 |
 
 </details>

@@ -79,12 +79,12 @@
     <!-- ========================================================= -->
     <g id="stage-engine">
       <rect x="344" y="60" width="382" height="162" rx="13" fill="#1C1A2F" stroke="#635791" stroke-width="1.4"/>
-      <text x="360" y="86" font-size="14.5" font-weight="700" fill="#D5C8FF">2. Unified Fork Panel · Dynamic Budget</text>
+      <text x="360" y="86" font-size="14.5" font-weight="700" fill="#D5C8FF">2. Unified Fork Panel · Conservative Budget</text>
 
       <!-- Row A -->
       <rect x="358" y="99" width="354" height="34" rx="8" fill="#25223D" stroke="#4D4378"/>
-      <text x="371" y="120" font-size="11.8" font-weight="700" fill="#EDE7FF">Window-aware budget</text>
-      <text x="506" y="120" font-size="11.2" fill="#BFB3E6">Fits target remaining window</text>
+      <text x="371" y="120" font-size="11.8" font-weight="700" fill="#EDE7FF">Conservative budget</text>
+      <text x="506" y="120" font-size="11.2" fill="#BFB3E6">Sized to target model capacity</text>
 
       <!-- Row B -->
       <rect x="358" y="140" width="354" height="34" rx="8" fill="#25223D" stroke="#4D4378"/>

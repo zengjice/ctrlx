@@ -6,9 +6,9 @@
 
 **One AI Agent Workbench for your terminal, browser, and iOS Simulator — run on Mac, take over from anywhere.**
 
-Native Swift · Real `tmux` terminal (not a chat wrapper) · **Cross-Agent Handoff** · End-to-end encrypted · Open source (AGPL-3.0)
+Native Swift · **tmux-backed Cross-Agent Control Protocol** · **Cross-Agent Handoff** · Open `ctrlx` CLI · End-to-end encrypted · Open source (AGPL-3.0)
 
-[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Cross-Agent Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Supported Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
+[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Cross-Agent Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#5-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Supported Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
 
 <sub>**Requirements:** Mac Host needs **Apple Silicon · macOS 26+ · tmux** ｜ Mobile Viewer needs **iOS / iPadOS 18+**. Uses your existing CLI logins or model providers — works completely standalone on a single Mac.</sub>
 
@@ -50,9 +50,9 @@ This **66-second walkthrough** starts from an **Orbie** conversation and follows
 
 ## Why CtrlX?
 
-Most AI coding tools either trap you inside a chat box or scatter your work across a dozen bare terminal tabs. Once you run multiple agents, want to inspect live web or mobile builds, or step away from your desk, context switching breaks down fast.
+Most AI coding tools either lock you inside a closed chat box (stripping away native CLI workflows) or scatter your work across a dozen disconnected bare terminal tabs. Once you run multiple agents, want to inspect live web or mobile builds, need to switch models mid-task, or step away from your desk, tool sprawl breaks down fast.
 
-CtrlX connects the entire loop in five core capabilities:
+CtrlX **never wraps agents in a proprietary chat box**. Instead, it builds a **cross-agent control protocol and open CLI workbench on top of real `tmux`**, connecting the entire loop in six core capabilities:
 
 ### 1. Beyond bare terminals: agents test what they build, and you take over anytime
 
@@ -87,11 +87,11 @@ Finished designing an architecture in Claude Code and want Codex to implement it
 
 - **3×3 handoff across Codex ↔ Claude Code ↔ Antigravity:** Pick a different target agent right inside the unified **Fork panel** (Mac and iOS). Your source session stays alive while the target launches in a new tab, directory, or isolated **Git worktree** with verified native history.
 - **Return to a previous agent with delta-only updates:** Ready to hand work back to an earlier session in the chain? Return directly to that original tab and memory — the Host sends only the new delta since the last handoff, saving tokens and keeping context crisp.
-- **Model-window-aware dynamic budget & item pinning:** No black-box LLM summarization. The Host streams directly from verified native logs and sizes the payload dynamically to the target model’s remaining context window; before confirming, preview items, pin critical turns, and add a continuation prompt.
+- **Conservative target-model budget & item pinning:** No black-box LLM summarization. The Host streams directly from verified native logs and computes a **conservative budget sized to the target model’s latest context capacity**; before confirming, preview items, pin critical turns, and add a continuation prompt.
 - **Multi-hop deduplication + on-demand cold reads:** Multi-hop chains (`Codex → Claude → agy → Codex`) deduplicate automatically with zero nested-envelope bloat. Omitted history remains in a private Host snapshot that the target agent can query on demand via process-authenticated `ctrlx context read`, with a one-click retry/copy banner if startup pauses on a trust or login dialog.
 
 <p align="center">
-  <img src="docs/assets/ctrlx-handoff-en.svg" alt="CtrlX cross-agent context handoff flow: export verified native history from the source agent, apply model-window-aware dynamic budgeting and item pinning in the unified Fork panel, launch a new target agent or return to a previous agent with delta-only updates, and pull omitted history on demand via ctrlx context read" width="100%" />
+  <img src="docs/assets/ctrlx-handoff-en.svg" alt="CtrlX cross-agent context handoff flow: export verified native history from the source agent, apply conservative target-model budgeting and item pinning in the unified Fork panel, launch a new target agent or return to a previous agent with delta-only updates, and pull omitted history on demand via ctrlx context read" width="100%" />
 </p>
 
 ---
@@ -148,7 +148,7 @@ Instead of relying on one agent to both write and judge its own code, save repea
 <ul>
 <li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
 <li><strong>Control quality and cost per step:</strong> Configure <code>Model / Effort</code> independently on each agent step (strong reasoning models for architecture and implementation, lighter tiers for routine checks or commits), and use zero-token <strong>content nodes</strong> to join and forward upstream outputs without invoking a model.</li>
-<li><strong>Reliable handoffs, never blind guesswork:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>explicit completion &amp; human acceptance gates</strong>, fan-out / join / bounded loops (requiring an explicit exit-loop command rather than prose), <strong>configurable per-agent automatic retry rules</strong>, one-click continuation banners for interrupted steps, mid-run human input, and <strong>recovery after a Host restart</strong>.</li>
+<li><strong>Reliable handoffs &amp; automatic recovery:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>explicit completion &amp; human acceptance gates</strong>, fan-out / join / bounded loops (requiring an explicit exit-loop command rather than prose), <strong>configurable per-agent automatic retry rules</strong>, <strong>automatic Exit &amp; Resume recovery with one-time retry on login expiry</strong>, one-click continuation banners for interrupted steps, mid-run human input, and <strong>recovery after a Host restart</strong>.</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
 </td>
@@ -161,15 +161,43 @@ Instead of relying on one agent to both write and judge its own code, save repea
 
 ---
 
-### 5. Thoughtful details built for heavy daily agent use
+### 5. tmux-backed Cross-Agent Control Protocol & Open `ctrlx` CLI
 
-Beyond the core loop, CtrlX removes the everyday friction of running coding agents all day:
+Most multi-agent tools force a trade-off between a **closed chat wrapper** (losing native CLI power) and **raw terminal tabs** (reduced to brittle screen scraping). CtrlX builds a **structured, authenticated, extensible cross-agent control plane on top of real `tmux`**, and exposes the entire workbench through an open `ctrlx` CLI for both humans and agents:
 
-- **⌘F Native Quick Fork + Git Worktree + Isolated Providers:** Interrupted by another bug? Press `⌘F` on a supported agent for a fast native fork, spin up an isolated **Git worktree** right from the Fork menu, and switch compatible API Providers or authentication modes with per-process Mac Keychain isolation.
+- **Real `tmux` transport with zero lock-in:** Runs native CLIs inside `tmux` control mode (`%output` + ordered capture boundaries) with full PTY fidelity and your existing logins. Detach, reconnect, restart, or `tmux attach` directly from any shell without losing live sessions.
+- **Unix-socket hook ingress + unified plugin contract (Core / Sidecar):** Each agent’s native hook or extension bridge emits structured events over a local Unix socket; built-in Swift cores and supervised stdio JSON-RPC sidecars translate them into one cross-agent state model (`Working`, `Needs Approval`, `Question`, `Done`) and structured remote response delivery (`deliverResponse`) — no brittle regex scraping and no UI forks per agent.
+- **Process-tree identity verification (`AgentProcessBinding`):** The Host verifies kernel socket peer credentials and process-tree ancestry to bind each `tmux` pane to its live agent instance and native conversation ID. **Cross-agent cold context reads, Workflow receipts & completion gates, and Browser / iOS Simulator ownership** all build on this verified control protocol — and any third-party agent can join on equal footing via the open [Sidecar plugin contract](docs/plugins/sidecar-authoring.md).
+- **Open `ctrlx` CLI & local JSON-RPC API:** Auto-installed to `~/.local/bin/ctrlx` on first launch with `$CTRLX_SOCKET` injected inside CtrlX-managed `tmux` sessions and `--json` output across commands — scriptable by humans and callable directly by agents:
+
+```bash
+# 1. Script & automate Rooms, splits, terminal capture, sidebar progress, and iPhone push
+ctrlx new-room --name api --path ~/work/api
+ctrlx split-pane right --shell "codex"
+ctrlx capture-pane --scrollback                                  # Read pane scrollback for scripts/assertions
+ctrlx set-progress 80                                            # Sync progress bar across Mac & iOS sidebars
+ctrlx notify --title "CI" --body "Tests passed" --push           # Push straight to paired iPhone lock screen
+
+# 2. Agent-callable workbench tools inside its own pane (process-tree authenticated by Host)
+ctrlx browser action open --url http://localhost:3000            # Open & drive this agent's Host Chromium tab
+ctrlx ios action open                                            # Boot private iOS Simulator for tap/screenshot/video
+ctrlx context read --handoff <UUID>                              # Pull omitted cross-agent handoff history on demand
+ctrlx workflow complete-step --invocation <UUID>                 # Submit a verified Workflow step completion signal
+ctrlx list-rooms --json | jq '.result.sessions[].name'           # Machine-readable JSON-RPC output everywhere
+```
+
+<sub>Go deeper: [Full `ctrlx` CLI & JSON-RPC reference](docs/ctrlx-cli-api.md) · [Write a custom Sidecar agent plugin](docs/plugins/sidecar-authoring.md) · [Architecture & identity contract](docs/architecture.md)</sub>
+
+---
+
+### 6. Thoughtful details built for heavy daily agent use
+
+Beyond the core loop and open control plane, CtrlX removes the everyday friction of running coding agents all day:
+
+- **⌘F Native Quick Fork + Git Worktree + Keychain-Isolated Providers:** Interrupted by another bug? Press `⌘F` on a supported agent for a fast native fork, spin up an isolated **Git worktree** right from the Fork menu, and switch compatible API Providers or authentication modes with per-process Mac Keychain isolation.
 - **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice; correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
 - **Shared Room Notes:** Keep text and inline screenshots per project Room, synced incrementally across Mac, iPhone, and iPad with **Active / Pending Acceptance / Done** states — pasting a note into a terminal or Workflow preserves its images.
-- **Unified Dashboard & `ctrlx` CLI:** Monitor Host resources, OTLP session tokens/latency, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools in one view. The bundled `ctrlx` CLI lets scripts and agents control Rooms, Browser, Simulator, Notes, Workflows, on-demand handoff context reads, and `--push` mobile notifications.
-- **Restart Recovery & Flexible Windows:** Tear off any tab or entire Room into an independent Mac window (closing merges it back without killing `tmux`). Enable workspace recovery to restore tabs, splits, drafts, and verified native conversations after a Mac reboot.
+- **Unified Quota Dashboard & Restart Recovery:** Monitor Host resources, OTLP session tokens/latency, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools in one view; tear off tabs or Rooms into independent Mac windows and restore tabs, splits, drafts, and verified native conversations after a Mac reboot.
 
 <table>
 <tr>
@@ -336,7 +364,7 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Cross-Agent context handoff | Hand off verified conversation context 3×3 across Codex, Claude Code, and Antigravity inside the unified Fork panel: keep the source alive and launch a new tab/directory/worktree, or return to a previous agent in the chain with delta-only updates; adapts dynamically to the target model’s remaining context window with item preview &amp; pinning, multi-hop deduplication, authenticated `ctrlx context read`, and delivery retry banners. |
+| Cross-Agent context handoff | Hand off verified conversation context 3×3 across Codex, Claude Code, and Antigravity inside the unified Fork panel: keep the source alive and launch a new tab/directory/worktree, or return to a previous agent in the chain with delta-only updates; uses a conservative budget sized to the target model’s latest context capacity with item preview &amp; pinning, multi-hop deduplication, authenticated `ctrlx context read`, and delivery retry banners. |
 | Quick Fork (`⌘F`) + Git worktrees | Fork a supported conversation natively with context preserved and optionally create a fresh Git worktree right from the Fork menu. |
 | Custom Providers, auth &amp; Keychain | Configure multiple compatible API Providers for Codex, Claude Code, and Traex, or pick native / Gemini API Key / ADC auth for Antigravity; secrets stay in Mac Keychain with per-process isolation. |
 | Model bar &amp; default Yolo Mode | Pin favorite models and reasoning effort levels to the status bar for one-click idle switching; configure per-agent-type default Yolo Mode (off by default) with per-pane overrides. |
@@ -350,10 +378,10 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; run on Codex, Claude Code, or Antigravity to discover local agents, delegate tracked work, control Workflows, render interactive HTML outputs, and auto-resume once after recognized auth failures. |
+| Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; run on Codex, Claude Code, or Antigravity to discover local agents, delegate tracked work, control Workflows, render interactive HTML outputs, and show live recovery progress while auto-resuming and retrying once after recognized auth failures. |
 | Side-task Orbiters | Start an independent conversation or fork an idle conversation into an Orbiter with existing context. |
 | Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, fan out/join/loop, and use zero-model content nodes — with one unified visual map across editor, live runs, and history, accessible from the Agent list and tab toolbar. |
-| Acceptance gates, auto-retry &amp; resume | Pause at explicit-completion steps for human verification, configure per-agent automatic retry rules (connection/timeout/rate-limit), resume interrupted steps from the terminal banner, step in mid-run, and recover runs after a Host restart. |
+| Acceptance gates, auto-retry &amp; resume | Pause at explicit-completion steps for human verification, configure per-agent automatic retry rules (connection/timeout/rate-limit), automatically Exit &amp; Resume workflow agents once per round on login expiry, resume interrupted steps from the terminal banner, step in mid-run, and recover runs after a Host restart. |
 | Actionable notifications | Receive notifications only for approvals, questions, or completion; tap an iPhone lock-screen notification to land on the exact agent tab. |
 
 </details>
@@ -368,7 +396,7 @@ Expand any area below for the complete capability checklist:
 | Host Chromium browser | Access Host `localhost` pages from any paired device with page audio, downloads, bookmarks, DevTools, Chrome Web Store / CRX / ZIP extensions, and non-blocking `beforeunload` dialog handling. |
 | iOS Simulator &amp; shared control | View and operate the Mac’s simulator remotely, have agents record bug repros, and hand control back and forth cleanly. |
 | Local IPA install to iPhone | Pick a device-signed local `.ipa` on Mac and install it onto a USB-connected iPhone. |
-| `ctrlx` CLI &amp; Unix socket API | Auto-installed `~/.local/bin/ctrlx` for scripting Rooms, input, notifications (including `--push`), Browser, Simulator, Room Notes, Workflows, authorized handoff context reads (`ctrlx context read`), caches, and Relay speed tests. [CLI reference](docs/ctrlx-cli-api.md) |
+| Open `ctrlx` CLI &amp; cross-agent control protocol | Auto-installed `~/.local/bin/ctrlx` over local Unix-socket JSON-RPC with kernel process-tree verification for Rooms, splits, pane capture, progress bars, notifications (including `--push`), Browser, Simulator, Room Notes, Workflows, Orbie, plugin management, and authorized handoff reads (`ctrlx context read`); open Sidecar contract for custom agents. [CLI reference](docs/ctrlx-cli-api.md) · [Sidecar guide](docs/plugins/sidecar-authoring.md) |
 | Relay speed test &amp; cache tools | Measure Relay latency, jitter, upload, and download in settings; inspect and clean download/network caches. |
 
 </details>
