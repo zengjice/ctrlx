@@ -22,8 +22,9 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
     public var richContent: RoomNoteContent?
     public var completedAt: Date?
     public var pendingAcceptanceAt: Date?
+    public var reminderDate: RoomNoteDate?
 
-    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil, pendingAcceptanceAt: Date? = nil) {
+    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil, pendingAcceptanceAt: Date? = nil, reminderDate: RoomNoteDate? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
@@ -31,6 +32,7 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
         self.richContent = richContent
         self.completedAt = completedAt
         self.pendingAcceptanceAt = pendingAcceptanceAt
+        self.reminderDate = reminderDate
     }
 
     public var isCompleted: Bool {
@@ -39,6 +41,10 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
 
     public var status: RoomNoteStatus {
         isCompleted ? .done : pendingAcceptanceAt == nil ? .active : .pendingAcceptance
+    }
+
+    public func isReminderDue(at now: Date, calendar: Calendar = .current) -> Bool {
+        !isCompleted && reminderDate?.isDue(at: now, calendar: calendar) == true
     }
 
     public var content: RoomNoteContent {
@@ -71,6 +77,7 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case writeChunk(transferID: UUID, offset: Int, total: Int, data: Data)
         case setCompleted(id: UUID, completed: Bool)
         case setStatus(id: UUID, status: RoomNoteStatus)
+        case setReminderDate(id: UUID, date: RoomNoteDate?, expectedDate: RoomNoteDate?)
         case delete(id: UUID)
         case importLegacy([RoomNote])
     }
@@ -168,6 +175,7 @@ public extension CommandType {
             case .writeChunk: "writeChunk"
             case .setCompleted: "setCompleted"
             case .setStatus: "setStatus"
+            case .setReminderDate: "setReminderDate"
             case .delete: "delete"
             case .importLegacy: "importLegacy"
             case .importChunk: "importChunk"

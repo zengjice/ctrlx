@@ -104,6 +104,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsRoomNoteImages = false
     public private(set) var hostSupportsRoomNoteCompletion = false
     public private(set) var hostSupportsRoomNoteStatus = false
+    public private(set) var hostSupportsRoomNoteDates = false
     public private(set) var hostSupportsRoomNoteSync = false
     public private(set) var hostSupportsRoomNoteCatalog = false
     let roomNotesCache = RoomNotesMemoryCache()
@@ -434,6 +435,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteImages = false
             hostSupportsRoomNoteCompletion = false
             hostSupportsRoomNoteStatus = false
+            hostSupportsRoomNoteDates = false
             hostSupportsRoomNoteSync = false
             hostSupportsRoomNoteCatalog = false
             roomNotesCache.reset()
@@ -670,6 +672,10 @@ final public class ViewerRelayClient {
                 guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete Room notes.")) }
             case .setStatus:
                 guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for Room notes.")) }
+            case .setReminderDate:
+                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set Room note reminder dates.")) }
+            case let .importLegacy(notes) where notes.contains(where: { $0.reminderDate != nil }):
+                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import notes with reminder dates.")) }
             default: break
             }
         case .resourceTab where !hostSupportsIndependentResources:
@@ -1542,6 +1548,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteImages = sessionState.supportsRoomNoteImages == true
             hostSupportsRoomNoteCompletion = sessionState.supportsRoomNoteCompletion == true
             hostSupportsRoomNoteStatus = sessionState.supportsRoomNoteStatus == true
+            hostSupportsRoomNoteDates = sessionState.supportsRoomNoteDates == true
             hostSupportsRoomNoteSync = sessionState.supportsRoomNoteSync == true
             hostSupportsRoomNoteCatalog = sessionState.supportsRoomNoteCatalog == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
@@ -2199,6 +2206,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteImages = false
             hostSupportsRoomNoteCompletion = false
             hostSupportsRoomNoteStatus = false
+            hostSupportsRoomNoteDates = false
             hostSupportsRoomNoteSync = false
             hostSupportsRoomNoteCatalog = false
             roomNotesCache.reset()

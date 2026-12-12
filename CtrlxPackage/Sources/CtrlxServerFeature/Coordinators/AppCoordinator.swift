@@ -4451,6 +4451,7 @@
                     supportsRoomNoteImages: true,
                     supportsRoomNoteCompletion: true,
                     supportsRoomNoteStatus: true,
+                    supportsRoomNoteDates: true,
                     supportsRoomNoteSync: true,
                     supportsRoomNoteCatalog: true
                 )

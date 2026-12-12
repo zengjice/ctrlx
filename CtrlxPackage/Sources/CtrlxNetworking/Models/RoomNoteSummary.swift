@@ -8,6 +8,7 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
     public let updatedAt: Date
     public let completedAt: Date?
     public let pendingAcceptanceAt: Date?
+    public let reminderDate: RoomNoteDate?
     public let contentID: String
     public let imageID: String?
 
@@ -18,6 +19,7 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
         self.updatedAt = note.updatedAt
         self.completedAt = note.completedAt
         self.pendingAcceptanceAt = note.pendingAcceptanceAt
+        self.reminderDate = note.reminderDate
         self.contentID = note.content.contentID
         self.imageID = note.content.images.first?.contentID
     }
@@ -30,6 +32,10 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
         isCompleted ? .done : pendingAcceptanceAt == nil ? .active : .pendingAcceptance
     }
 
+    public func isReminderDue(at now: Date, calendar: Calendar = .current) -> Bool {
+        !isCompleted && reminderDate?.isDue(at: now, calendar: calendar) == true
+    }
+
     public func restoring(_ content: RoomNoteContent) -> RoomNote {
         let text = content.plainText
         return .init(
@@ -39,7 +45,8 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
             updatedAt: updatedAt,
             richContent: content == RoomNoteContent(text: text) ? nil : content,
             completedAt: completedAt,
-            pendingAcceptanceAt: pendingAcceptanceAt
+            pendingAcceptanceAt: pendingAcceptanceAt,
+            reminderDate: reminderDate
         )
     }
 }

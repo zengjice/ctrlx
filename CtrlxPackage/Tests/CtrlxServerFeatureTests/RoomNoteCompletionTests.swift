@@ -11,6 +11,108 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct RoomNoteCompletionTests {
+    @Test("Reminder controls save new/date-only edits, clear dates, and keep failed drafts for retry", arguments: ["new", "date-only", "clear", "date-failure", "old-host"])
+    func reminderEditor(entry: String) async throws {
+        try await withMainSerialExecutor {
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0.date.now = now
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+                let isNew = ["new", "date-failure", "old-host"].contains(entry)
+                let expectedDate = try #require(RoomNoteDate(now))
+                var savedID: UUID?
+                if !isNew {
+                    savedID = try store.save("Saved note", for: scope)
+                    if entry == "clear", let savedID {
+                        _ = try store.apply(.setReminderDate(id: savedID, date: expectedDate, expectedDate: nil), for: scope)
+                    }
+                }
+                var reject = entry == "date-failure"
+                var operations: [ManageRoomNotes.Operation] = []
+                let access = RoomNotesAccess(revision: { store.revision }, supportsDates: { entry != "old-host" }) { operation in
+                    operations.append(operation)
+                    if reject, case .setReminderDate = operation {
+                        throw RoomNotesWire.Failure("Date save unavailable")
+                    }
+                    return try store.apply(operation, for: scope)
+                }
+                var closed = false
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 520), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: RoomNotesView(access: access, title: "Reminder Fixture", newNote: isNew, close: { closed = true }).transaction { $0.disablesAnimations = true })
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                if let savedID {
+                    try await press("agent-note-open-\(savedID)", in: window)
+                }
+                _ = try await waitFor("agent-note-editor-save", in: window)
+                func editor(_ view: NSView) -> AgentNoteNativeTextView? {
+                    (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor($0) }.first
+                }
+                let text = try #require(editor(host))
+                if isNew {
+                    text.insertText("Dated draft", replacementRange: .init(location: 0, length: 0))
+                    await Task.megaYield()
+                }
+                if entry == "clear" {
+                    try await press("agent-note-reminder-clear", in: window)
+                    _ = try await waitFor("agent-note-reminder-add", in: window)
+                } else if entry == "old-host" {
+                    let control = try await waitFor("agent-note-reminder-add", in: window)
+                    let selector = NSSelectorFromString("isAccessibilityEnabled")
+                    let method = try #require(control.method(for: selector))
+                    #expect(!unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(control, selector))
+                } else {
+                    try await press("agent-note-reminder-add", in: window)
+                    _ = try await waitFor("agent-note-reminder-date", in: window)
+                }
+                try await press("agent-note-editor-save", in: window)
+                if reject {
+                    for _ in 0..<100 where !operations.contains(where: {
+                        if case .setReminderDate = $0 {
+                            return true
+                        }
+                        return false
+                    }) {
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    #expect(!closed && text.string == "Dated draft")
+                    #expect(store.notes(for: scope).count == 1)
+                    savedID = store.notes(for: scope).first?.id
+                    #expect(store.notes(for: scope).first?.reminderDate == nil)
+                    reject = false
+                    try await press("agent-note-editor-save", in: window)
+                }
+                for _ in 0..<100 where !closed {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(closed)
+                let note = try #require(store.notes(for: scope).first)
+                #expect(store.notes(for: scope).count == 1)
+                #expect(note.reminderDate == (["clear", "old-host"].contains(entry) ? nil : expectedDate))
+                if let savedID {
+                    #expect(note.id == savedID)
+                }
+                #expect(note.text == (isNew ? "Dated draft" : "Saved note"))
+                if entry == "date-only" || entry == "clear" {
+                    #expect(!operations.contains(where: {
+                        if case .save = $0 {
+                            return true
+                        }
+                        return false
+                    }))
+                }
+            }
+        }
+    }
+
     @Test("New notes expose Active beside Save and save before advancing status", arguments: ["new", "legacy", "save-only", "save-failure", "status-failure"])
     func newNoteStatus(entry: String) async throws {
         try await withMainSerialExecutor {

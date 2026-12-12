@@ -71,6 +71,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsRoomNoteImages: Bool?
     public let supportsRoomNoteCompletion: Bool?
     public let supportsRoomNoteStatus: Bool?
+    public let supportsRoomNoteDates: Bool?
     public let supportsRoomNoteSync: Bool?
     public let supportsRoomNoteCatalog: Bool?
     /// nil on older Hosts; published once per repository, rather than per pane.
@@ -174,6 +175,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsRoomNoteImages
         case supportsRoomNoteCompletion
         case supportsRoomNoteStatus
+        case supportsRoomNoteDates
         case supportsRoomNoteSync
         case supportsRoomNoteCatalog
         case worktreeRepositories
@@ -296,6 +298,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRoomNoteImages: Bool? = nil,
         supportsRoomNoteCompletion: Bool? = nil,
         supportsRoomNoteStatus: Bool? = nil,
+        supportsRoomNoteDates: Bool? = nil,
         supportsRoomNoteSync: Bool? = nil,
         supportsRoomNoteCatalog: Bool? = nil
     ) {
@@ -318,6 +321,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsRoomNoteImages = supportsRoomNoteImages
         self.supportsRoomNoteCompletion = supportsRoomNoteCompletion
         self.supportsRoomNoteStatus = supportsRoomNoteStatus
+        self.supportsRoomNoteDates = supportsRoomNoteDates
         self.supportsRoomNoteSync = supportsRoomNoteSync
         self.supportsRoomNoteCatalog = supportsRoomNoteCatalog
         self.sessionTabLayouts = sessionTabLayouts
@@ -446,6 +450,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRoomNoteImages: supportsRoomNoteImages,
             supportsRoomNoteCompletion: supportsRoomNoteCompletion,
             supportsRoomNoteStatus: supportsRoomNoteStatus,
+            supportsRoomNoteDates: supportsRoomNoteDates,
             supportsRoomNoteSync: supportsRoomNoteSync,
             supportsRoomNoteCatalog: supportsRoomNoteCatalog
         )

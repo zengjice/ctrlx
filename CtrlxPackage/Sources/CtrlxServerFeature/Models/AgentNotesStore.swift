@@ -98,7 +98,8 @@ final class AgentNotesStore {
             case 2,
                  3,
                  4,
-                 5:
+                 5,
+                 6:
                 archive = try decoder.decode(Archive.self, from: data)
             default:
                 throw NoteError("These notes were saved by a newer version of CtrlX.")
@@ -344,6 +345,7 @@ final class AgentNotesStore {
              .savePatch,
              .setCompleted,
              .setStatus,
+             .setReminderDate,
              .delete,
              .importLegacy:
             _ = try apply(request.operation, for: scope)
@@ -468,6 +470,16 @@ final class AgentNotesStore {
             var updated = collections
             updated[scope] = notes
             try commit(updated)
+        case let .setReminderDate(id, date, expectedDate):
+            var notes = notes(for: scope)
+            guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
+            guard notes[index].reminderDate != date else { return notes }
+            guard notes[index].reminderDate == expectedDate else { throw NoteError("This note’s reminder date changed on another device. Reopen it from the notes list before editing.") }
+            notes[index].reminderDate = date
+            notes[index].updatedAt = now
+            var updated = collections
+            updated[scope] = notes
+            try commit(updated)
         case let .delete(id): try delete(id, for: scope)
         case let .importLegacy(legacy):
             var notes = notes(for: scope)
@@ -519,7 +531,9 @@ final class AgentNotesStore {
             || legacy.contains { $0.notes.contains(where: \.isCompleted) }
         let hasPendingAcceptance = entries.contains { $0.notes.contains { $0.pendingAcceptanceAt != nil } }
             || legacy.contains { $0.notes.contains { $0.pendingAcceptanceAt != nil } }
-        let data = try JSONEncoder().encode(Archive(version: hasPendingAcceptance ? 5 : hasCompleted ? 4 : hasImages ? 3 : 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
+        let hasReminderDates = entries.contains { $0.notes.contains { $0.reminderDate != nil } }
+            || legacy.contains { $0.notes.contains { $0.reminderDate != nil } }
+        let data = try JSONEncoder().encode(Archive(version: hasReminderDates ? 6 : hasPendingAcceptance ? 5 : hasCompleted ? 4 : hasImages ? 3 : 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
         preferences.setData(entries.isEmpty && legacy.isEmpty ? nil : data, Self.storageKey)
         collections = updated
         pendingPaneNotes = pending

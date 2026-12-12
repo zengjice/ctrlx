@@ -325,6 +325,21 @@ Closing only the notes panel preserves saved notes. The list fans out colored
 cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
 start with the leading card's pink. Both surfaces adapt to light and dark mode.
+
+On Mac and iOS, **Remind on → Add date** in the editor starts with today; use the
+native date picker to choose another day, or the clear button to remove it.
+The date saves with the normal save/close shortcuts. It is a calendar day rather
+than a timestamp, so its displayed day stays the same across time zones.
+On that local day, active and pending-acceptance cards use distinct red paper,
+a red border and a **Due** date label. They stay highlighted when overdue; Done
+cards are not highlighted, and restoring one makes its date apply again. Visible
+cards recheck the day every minute. There are no system, push or in-app reminder
+notifications. Changing only the date preserves the body, images and status;
+concurrent date edits are rejected and a failed save keeps the draft for retry.
+Hosts advertise date support separately. Older Hosts keep the date control
+disabled and receive no unsupported date writes/imports. Archives containing
+dates use version 6 so older Hosts refuse to overwrite metadata they cannot read.
+
 Use Left/Right to choose a card and Return to open it, or click it. Existing text
 starts selected for Command-C. On iOS, swipe left in the card area to select the
 next card or right for the previous card. Each swipe advances one card and crosses
@@ -338,7 +353,7 @@ keeps that card selected even when the paper overlaps another card.
 Notes advance from **Active** to **Pending Acceptance** to **Done**. The gray
 lower-right button shows a hollow circle, clock, or filled checkmark for the
 current state. The first click keeps the note in the active list with a
-**Pending Acceptance** label and gray paper; the second moves it to Done. The editor and card
+**Pending Acceptance** label and gray paper (red while its reminder is due); the second moves it to Done. The editor and card
 context menu offer the same next-state action alongside Copy.
 New notes show the same **Active** status button immediately left of **Save & Close**.
 It is disabled for an empty draft. Clicking it saves the new note and advances to
