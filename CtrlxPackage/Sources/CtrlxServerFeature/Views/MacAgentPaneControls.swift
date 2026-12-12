@@ -8,7 +8,6 @@ struct MacAgentPaneControls: View {
     var showsMode = true
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.agentChatPresentation) private var presentation
-    @Environment(\.agentManagementMenu) private var menu
 
     private var endpoint: AgentChatEndpoint? {
         if let hostID, let connection = coordinator.viewerConnectionManager?.connection(for: hostID) {
@@ -18,13 +17,9 @@ struct MacAgentPaneControls: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            if showsMode, let endpoint, endpoint.isSupported, let presentation {
-                AgentChatDisplayModePicker(endpoint: endpoint, presentation: presentation)
-            }
-            if pane.agentSession != nil, let menu {
-                StableContextMenuButton { menu(hostID, pane.paneId) }.frame(width: 28, height: 28)
-            }
-        }.padding(.horizontal, 8)
+        if showsMode, let endpoint, endpoint.isSupported, let presentation {
+            AgentChatDisplayModePicker(endpoint: endpoint, presentation: presentation)
+                .padding(.horizontal, 8)
+        }
     }
 }

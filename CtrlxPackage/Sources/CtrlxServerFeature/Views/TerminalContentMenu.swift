@@ -42,20 +42,11 @@ struct TerminalContentMenuTarget: Equatable, Sendable {
     }
 }
 
-private struct AgentManagementMenuKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (String?, String) -> [ContextMenuItem])? = nil
-}
-
 private struct TerminalContentMenuKey: EnvironmentKey {
     static let defaultValue: (@MainActor (String?, String) -> [ContextMenuItem])? = nil
 }
 
 extension EnvironmentValues {
-    var agentManagementMenu: (@MainActor (String?, String) -> [ContextMenuItem])? {
-        get { self[AgentManagementMenuKey.self] }
-        set { self[AgentManagementMenuKey.self] = newValue }
-    }
-
     var terminalContentMenu: (@MainActor (String?, String) -> [ContextMenuItem])? {
         get { self[TerminalContentMenuKey.self] }
         set { self[TerminalContentMenuKey.self] = newValue }

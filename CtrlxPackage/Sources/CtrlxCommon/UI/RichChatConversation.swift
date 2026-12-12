@@ -25,6 +25,15 @@
         let onLoadEarlier: (@MainActor () async -> Void)?
         @Environment(\.colorScheme) private var colorScheme
         @State private var renderer = RichChatRenderer()
+        #if os(macOS)
+            private var agentMenu: (@MainActor () -> [ContextMenuItem])?
+
+            func agentContextMenu(_ items: @escaping @MainActor () -> [ContextMenuItem]) -> Self {
+                var view = self
+                view.agentMenu = items
+                return view
+            }
+        #endif
 
         public init(
             messages: [RichChatMessage], title: String,
@@ -79,7 +88,7 @@
                         #endif
                     }.padding()
                 } else if let webView = renderer.webView {
-                    RichChatWebView(webView: webView, onLoadEarlier: onLoadEarlier)
+                    conversationWebView(webView)
                         .overlay {
                             if !renderer.ready {
                                 ProgressView("Preparing replies…").controlSize(.small)
@@ -118,6 +127,22 @@
                 }
             }
             .onDisappear { renderer.stop() }
+        }
+
+        @ViewBuilder
+        private func conversationWebView(_ webView: WKWebView) -> some View {
+            let content = RichChatWebView(webView: webView, onLoadEarlier: onLoadEarlier)
+            #if os(macOS)
+                if let agentMenu {
+                    content.stableContextMenu {
+                        [.button(title: "Copy", symbol: .docOnClipboard, action: renderer.copySelection), .divider] + agentMenu()
+                    }
+                } else {
+                    content
+                }
+            #else
+                content
+            #endif
         }
     }
 
@@ -342,6 +367,21 @@
                 #else
                     UIApplication.shared.open(url)
                 #endif
+            }
+        }
+
+        func copySelection() {
+            guard let webView else { return }
+            let token = generation
+            Task { [weak self] in
+                do {
+                    let result = try await webView.evaluateJavaScript("window.getSelection().toString()")
+                    guard let self, generation == token, let text = result as? String, !text.isEmpty else { return }
+                    clipboard.setString(text)
+                } catch {
+                    guard let self, generation == token else { return }
+                    fail("The selection could not be copied. Select the text again.")
+                }
             }
         }
 

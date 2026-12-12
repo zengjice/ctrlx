@@ -109,6 +109,9 @@ struct AgentChatConversationView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.agentWorkflowNavigation) private var workflowNavigation
+    #if os(macOS)
+        @Environment(\.agentManagementMenu) private var managementMenu
+    #endif
     @State private var drafts: ChatDrafts
     @State private var snapshot: AgentChatSnapshot?
     @State private var loadedTarget: AgentChatTarget?
@@ -184,10 +187,7 @@ struct AgentChatConversationView: View {
                         }
                     }.padding(8)
                 }
-                RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
-                    guard let instance = snapshot?.instance else { return }
-                    openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
-                }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true)
+                conversation(state)
                     .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
                 if let form = state.form {
                     ScrollView {
@@ -273,6 +273,23 @@ struct AgentChatConversationView: View {
         return source.id
     }
 
+    @ViewBuilder
+    private func conversation(_ state: AgentChatSnapshot) -> some View {
+        let content = RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
+            guard let instance = snapshot?.instance else { return }
+            openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
+        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true)
+        #if os(macOS)
+            if let managementMenu {
+                content.agentContextMenu { managementMenu(remoteHostID, state.instance.paneID) }
+            } else {
+                content
+            }
+        #else
+            content
+        #endif
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let attempt = draft.attempt {
@@ -330,13 +347,13 @@ struct AgentChatConversationView: View {
                 )
                 Spacer(minLength: 4)
                 Button { showsModels = true } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Text(modelTitle).lineLimit(1).truncationMode(.middle)
-                        Symbols.chevronDown.image
-                    }.font(.caption)
+                        Symbols.chevronDown.image.font(.caption2)
+                    }
                 }
                 .frame(minHeight: 44)
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel("Model and reasoning: \(modelTitle)")
                 .accessibilityIdentifier("agent-chat-model")
                 .disabled(!canOperate || snapshot?.instance.readiness != .ready || snapshot?.workflowID != nil)
@@ -358,7 +375,7 @@ struct AgentChatConversationView: View {
     }
 
     private var modelTitle: String {
-        guard let binding = modelBinding, modelScope == binding, let selection = modelSnapshot?.selection else { return "Choose model" }
+        guard let binding = modelBinding, modelScope == binding, let selection = modelSnapshot?.selection else { return "Model & Effort" }
         let name = modelSnapshot?.models.first { $0.id == selection.model }?.name ?? selection.model
         return [name, selection.effort?.capitalized].compactMap { $0 }.joined(separator: " · ")
     }

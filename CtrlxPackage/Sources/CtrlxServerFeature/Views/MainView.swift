@@ -4346,7 +4346,7 @@ public struct MainView: View {
         let binding = terminalMenuBinding(for: target)
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
-        var items: [ContextMenuItem] = []
+        var items = pane.agentSession == nil ? [] : agentManagementMenuItems(hostID: hostID, paneID: paneID)
         items.append(.divider)
         items.append(.button(title: "Add Photos…", isEnabled: available) {
             performTerminalMenuAction(target, binding: binding, windowBinding: windowBinding) {

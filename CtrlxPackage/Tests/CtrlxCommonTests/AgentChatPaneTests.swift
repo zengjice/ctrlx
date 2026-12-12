@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import ConcurrencyExtras
     import CtrlxNetworking
     import Dependencies
     import SwiftUI
@@ -26,6 +27,7 @@
             var receiptIDs: Set<UUID> = []
             var holdNextModelRead = false
             var modelName = "Native Test Model"
+            var modelSelection: AgentModelSelection? = .init(model: "test-model", effort: "high")
             var heldModels: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var requests: [ManageAgentChat] = []
 
@@ -86,7 +88,7 @@
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.state
                     if case .models = request.operation {
-                        response.models = .init(runtimeID: self.instance.processRuntimeID, models: [.init(id: "test-model", name: self.modelName, efforts: ["high"], defaultEffort: "high")], selection: .init(model: "test-model", effort: "high"), unavailableReason: nil)
+                        response.models = .init(runtimeID: self.instance.processRuntimeID, models: [.init(id: "test-model", name: self.modelName, efforts: ["low", "high", "xhigh"], defaultEffort: "high")], selection: self.modelSelection, unavailableReason: nil)
                     }
                     if case .models = request.operation, self.holdNextModelRead {
                         self.holdNextModelRead = false
@@ -197,6 +199,84 @@
                 #expect(try await web.evaluateJavaScript("window.scrollY") as? Double == 180)
                 #expect(editor.string == "Keep this local draft" && fixture.sends == 0)
                 #expect(window.firstResponder !== editor)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"])
+        func modelButtonTracksConfirmedSelectionWithoutOpeningPicker(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                _ = try await webView(in: host)
+                for (selection, title) in [
+                    (AgentModelSelection(model: "test-model", effort: "xhigh"), "Native Test Model · Xhigh"),
+                    (.init(model: "test-model", effort: nil), "Native Test Model"),
+                    (.init(model: "native-id", effort: "low"), "native-id · Low"),
+                    (nil, "Model & Effort"),
+                ] as [(AgentModelSelection?, String)] {
+                    fixture.modelSelection = selection
+                    try await wait("refresh control") { self.accessible("Refresh chat", in: host, attribute: "accessibilityLabel") != nil }
+                    try press(#require(accessible("Refresh chat", in: host, attribute: "accessibilityLabel")))
+                    try await wait("confirmed model label: \(title)") { self.accessible("Model and reasoning: \(title)", in: host, attribute: "accessibilityLabel") != nil }
+                }
+                #expect(fixture.requests.allSatisfy { !$0.operation.isMutation })
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func contentMenuUsesClickedHostAndPaneWithoutCoveringComposer(remote: Bool) async throws {
+            let fixture = Fixture(plugin: "antigravity")
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            var targets: [String] = []
+            var actions = 0
+            let copied = LockIsolated("")
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[ClipboardClient.self].setString = { copied.setValue($0) }
+            } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, fileSource: { instance in
+                    .remote(hostID: remote ? "paired-host" : "local", paneID: instance.paneID, connection: nil)
+                }) { _ in TerminalProbe(fixture: fixture) }
+                    .environment(\.scenePhase, .active)
+                    .environment(\.agentManagementMenu) { host, pane in
+                        targets.append("\(host ?? "local"):\(pane)")
+                        return [.button(title: "Agent Info", action: { actions += 1 })]
+                    })
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait { (try? await web.evaluateJavaScript("document.body.innerText.includes('Original native answer')")) as? Bool == true }
+                @MainActor
+                func catchers(_ view: NSView) -> [NSView] {
+                    (String(describing: type(of: view)).contains("StableContextMenuCatcherView") ? [view] : []) + view.subviews.flatMap(catchers)
+                }
+                let found = catchers(host)
+                try #require(found.count == 1)
+                let catcher = try #require(found.first)
+                let editor = try #require(editor(in: host))
+                #expect(!catcher.convert(catcher.bounds, to: host).intersects(editor.convert(editor.bounds, to: host)))
+                _ = try await web.evaluateJavaScript("const text = document.createTextNode('Selected chat reply'); document.body.append(text); const range = document.createRange(); range.selectNodeContents(text); window.getSelection().removeAllRanges(); window.getSelection().addRange(range); void 0")
+                window.makeFirstResponder(editor)
+                let event = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: web.convert(.init(x: 10, y: 10), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                let menu = try #require(catcher.menu(for: event))
+                #expect(menu.items.map(\.title) == ["Copy", "", "Agent Info"])
+                let copy = try #require(menu.item(withTitle: "Copy"))
+                let copyTarget = try #require(copy.target as? NSObject)
+                copyTarget.perform(copy.action, with: copy)
+                try await wait("copy from clicked chat, despite composer focus") { copied.value == "Selected chat reply" }
+                #expect(try await web.evaluateJavaScript("window.getSelection().toString()") as? String == "Selected chat reply")
+                let item = try #require(menu.item(withTitle: "Agent Info"))
+                let target = try #require(item.target as? NSObject)
+                target.perform(item.action, with: item)
+                #expect(actions == 1 && targets == ["\(remote ? "paired-host" : "local"):%1"])
+                #expect(fixture.sends == 0 && fixture.terminalCreations == 1)
             }
         }
 

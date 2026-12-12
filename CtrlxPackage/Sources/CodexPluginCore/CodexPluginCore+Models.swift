@@ -67,14 +67,23 @@ extension CodexPluginCore: AgentModelProviding {
     public nonisolated func modelSelection(lines: [String], models: [AgentModelOption]) -> AgentModelSelection? {
         for line in lines.reversed() {
             let text = line.trimmingCharacters(in: .whitespaces)
+            guard text.contains(" · ") else { continue }
+            var matches: [AgentModelSelection] = []
             for model in models {
-                guard text.hasPrefix(model.name + " "), text.contains(" · ") else { continue }
-                let value = text.dropFirst(model.name.count + 1).split(separator: " ").first.map(String.init)
+                guard let name = [model.name, model.id].first(where: { text.hasPrefix($0 + " ") }) else { continue }
+                let value = text.dropFirst(name.count + 1).split(separator: " ").first.map(String.init)
                 if value == "default" {
-                    return .init(model: model.id, effort: model.defaultEffort)
+                    matches.append(.init(model: model.id, effort: model.defaultEffort))
+                    continue
                 }
                 guard let value, model.efforts.contains(value) else { continue }
-                return .init(model: model.id, effort: value)
+                matches.append(.init(model: model.id, effort: value))
+            }
+            if matches.count == 1 {
+                return matches[0]
+            }
+            if !matches.isEmpty {
+                return nil
             }
         }
         return nil

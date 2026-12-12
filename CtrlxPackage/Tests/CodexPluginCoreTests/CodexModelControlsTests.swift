@@ -137,6 +137,23 @@ struct CodexModelControlsTests {
         #expect(core.modelSelection(lines: ["  Test Model default · ~/project"], models: models)?.effort == "low")
     }
 
+    @Test(arguments: ["GPT-6.1-Sol", "gpt-6.1-sol"], ["xhigh", "default"])
+    func footerAcceptsDisplayNameAndModelID(name: String, effort: String) {
+        let options = [AgentModelOption(id: "gpt-6.1-sol", name: "GPT-6.1-Sol", efforts: ["high", "xhigh"], defaultEffort: "high")]
+        #expect(CodexPluginCore().modelSelection(lines: ["  \(name) \(effort) · ~/project"], models: options) == .init(model: "gpt-6.1-sol", effort: effort == "default" ? "high" : effort))
+    }
+
+    @Test(arguments: ["test-model-other high · ~/project", "test-model ultra · ~/project", "• Model changed to test-model high · ~/project"])
+    func footerDoesNotGuessFromPrefixesOrHistory(line: String) {
+        #expect(CodexPluginCore().modelSelection(lines: [line], models: models) == nil)
+    }
+
+    @Test
+    func ambiguousFooterDoesNotSelectAnotherModel() {
+        let options = models + [.init(id: "other", name: "test-model", efforts: ["low", "high"], defaultEffort: "low")]
+        #expect(CodexPluginCore().modelSelection(lines: ["test-model high · ~/project"], models: options) == nil)
+    }
+
     @Test
     func unsupportedChoiceNeverSendsInput() async throws {
         let core = CodexPluginCore()
