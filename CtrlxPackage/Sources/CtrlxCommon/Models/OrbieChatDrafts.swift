@@ -19,13 +19,15 @@ public struct OrbieChatDraft: Codable, Equatable, Sendable {
 
 /// Device-local drafts are independent of the Host's unsent composer text.
 @MainActor @Observable
-final public class OrbieChatDrafts {
+final public class ChatDrafts {
     private var entries: [String: OrbieChatDraft] = [:]
     @ObservationIgnored private let preferences: PreferencesService
+    @ObservationIgnored private let namespace: String
 
-    public init(preferences: PreferencesService? = nil) {
+    public init(preferences: PreferencesService? = nil, namespace: String = "orbie.chat.draft.") {
         @Dependency(PreferencesService.self) var defaults
         self.preferences = preferences ?? defaults
+        self.namespace = namespace
     }
 
     public func draft(host: String, conversation: String) -> OrbieChatDraft {
@@ -43,17 +45,21 @@ final public class OrbieChatDrafts {
     }
 
     public func beginSend(host: String, snapshot: OrbieChatSnapshot) throws -> OrbieChatSendAttempt {
-        var draft = draft(host: host, conversation: snapshot.conversationID)
+        guard let instance = snapshot.instance else { throw AgentWorkflowError("Wait for the Agent to be ready.") }
+        return try beginSend(host: host, conversation: snapshot.conversationID, hostID: snapshot.hostID, instance: instance, creationID: snapshot.creationID)
+    }
+
+    public func beginSend(host: String, conversation: String, hostID: UUID, instance: AgentWorkflowInstance, creationID: UUID? = nil) throws -> OrbieChatSendAttempt {
+        var draft = draft(host: host, conversation: conversation)
         guard draft.attempt == nil else { throw AgentWorkflowError("Check or retry the previous message before sending another one.") }
         guard
-            let instance = snapshot.instance,
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             draft.text.utf8.count <= OrbieChatWire.maximumInputBytes else {
             throw AgentWorkflowError("Enter a message no larger than 32 KB and wait for the Agent to be ready.")
         }
-        let attempt = OrbieChatSendAttempt(id: UUID(), text: draft.text, hostID: snapshot.hostID, creationID: snapshot.creationID, instance: instance)
+        let attempt = OrbieChatSendAttempt(id: UUID(), text: draft.text, hostID: hostID, creationID: creationID, instance: instance)
         draft.attempt = attempt
-        save(draft, host: host, conversation: snapshot.conversationID)
+        save(draft, host: host, conversation: conversation)
         return attempt
     }
 
@@ -108,7 +114,7 @@ final public class OrbieChatDrafts {
     }
 
     private func key(_ host: String, _ conversation: String) -> String {
-        "orbie.chat.draft." + Data((host + "\0" + conversation).utf8).base64EncodedString()
+        namespace + Data((host + "\0" + conversation).utf8).base64EncodedString()
     }
 
     private func save(_ draft: OrbieChatDraft, host: String, conversation: String) {
@@ -119,3 +125,5 @@ final public class OrbieChatDrafts {
         preferences.setData(value: data, forKey: key)
     }
 }
+
+public typealias OrbieChatDrafts = ChatDrafts

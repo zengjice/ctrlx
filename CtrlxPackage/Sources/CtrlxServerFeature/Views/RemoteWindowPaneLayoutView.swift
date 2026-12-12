@@ -136,6 +136,9 @@ struct RemoteWindowPaneLayoutView: View {
             )
         }
         .modifier(VisiblePaneAttentionModifier(paneId: pane.paneId, connection: connection))
+        .agentChat(endpoint: .remote(pane: pane, connection: connection), fileSource: { instance in
+            .remote(hostID: connection.id, paneID: instance.paneID, connection: connection)
+        })
         .overlay(alignment: .top) {
             if let status = pane.workflow, status.canContinueInterruptedStep == true {
                 AgentWorkflowContinuationBanner(status: status, endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager))
@@ -214,6 +217,11 @@ struct RemoteWindowPaneLayoutView: View {
                 }
             }
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId, connection: connection))
+            .agentChat(endpoint: .remote(pane: paneState, connection: connection), isActive: isSingle || isActiveInTmux, onActivate: {
+                Task { _ = await connection.sendCommand(SelectTmuxPane(), paneId: paneState.paneId, inputBinding: binding) }
+            }, fileSource: { instance in
+                .remote(hostID: connection.id, paneID: instance.paneID, connection: connection)
+            })
             .overlay {
                 if !isSingle {
                     Rectangle()

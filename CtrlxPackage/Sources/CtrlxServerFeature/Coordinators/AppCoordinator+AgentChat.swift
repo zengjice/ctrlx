@@ -1,0 +1,231 @@
+import CtrlxCommon
+import CtrlxNetworking
+import CtrlxPluginProtocol
+import Dependencies
+import Foundation
+
+extension AppCoordinator {
+    func agentChatEndpoint(for pane: PaneState) -> AgentChatEndpoint? {
+        guard let target = AgentChatEndpoint.target(pane: pane), let hostID = agentRuntimeCatalog?.hostID else { return nil }
+        return .init(id: "local:\(hostID):\(target.workspacePane.serverID):\(target.workspacePane.paneID)", title: pane.customDescription ?? pane.windowName, workflowRoute: "local", pane: { [weak self] in self?.windowManager.paneStates[pane.paneId] }, acknowledge: { [weak self] completion in
+            guard let self, let current = windowManager.paneStates[pane.paneId], completion.matches(current), windowManager.markRoomHandled(paneId: pane.paneId, completion: completion) else { return }
+            Task {
+                await connectedViewerManager?.pushSessionStateToAll()
+                await broadcastBadgeDecreaseIfNeeded()
+            }
+        }, target: target, connected: { true }, supported: { true }) { [weak self] request in
+            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            return try await handleAgentChat(request)
+        }
+    }
+
+    func handleAgentChat(_ request: ManageAgentChat, commandID: UUID = UUID(), senderKeyID: String = "00000000-0000-0000-0000-000000000000") async throws -> AgentChatResponse {
+        guard request.version == AgentChatWire.version, let catalog = agentRuntimeCatalog, let messages = agentMessages else {
+            throw AgentWorkflowError("Agent chat is still starting on this Host.")
+        }
+        guard
+            request.expectedHostID == nil || request.expectedHostID == catalog.hostID,
+            !request.operation.isMutation || request.expectedHostID == catalog.hostID else {
+            throw AgentWorkflowError("The Host changed. Refresh before continuing.")
+        }
+        guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else {
+            throw AgentWorkflowError("The Agent chat request is too large.")
+        }
+        let current = try await agentChatInstance(request.target)
+        if let expected = request.expectedInstance {
+            guard
+                expected.matchesConversation(current) || expected.matchesBinding(current)
+                || (expected.conversationID.isEmpty && expected.matchesProcess(current)) else {
+                throw AgentWorkflowError("The Agent conversation changed. Open its current chat before continuing.")
+            }
+        }
+        if request.operation.isMutation {
+            guard let expected = request.expectedInstance, expected.matchesBinding(current), expected.workingDirectory == current.workingDirectory else {
+                throw AgentWorkflowError("The Agent process or conversation changed. Refresh before sending.")
+            }
+        }
+        var response = AgentChatResponse(hostID: catalog.hostID)
+        switch request.operation {
+        case let .send(id, text):
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= AgentChatWire.maximumInputBytes else {
+                throw AgentWorkflowError("Enter a message no larger than 32 KB.")
+            }
+            try await messages.send(.init(id: id, instance: current, text: text))
+            let saved = try await messages.store.message(id)
+            response.acceptedMessageID = saved?.id
+            response.acceptedMessageFailed = saved?.status == .failed || saved?.status == .cancelled
+        case let .receipt(id):
+            if let saved = try await messages.store.message(id), saved.instance.matchesConversation(current) || saved.instance.matchesBinding(current) {
+                response.acceptedMessageID = saved.id
+                response.acceptedMessageFailed = saved.status == .failed || saved.status == .cancelled
+            }
+        case let .stopWaiting(pending):
+            try await messages.stopWaiting(pending, for: current)
+            let saved = try await messages.store.message(pending.id)
+            response.acceptedMessageID = saved?.id
+            response.acceptedMessageFailed = saved?.status == .failed || saved?.status == .cancelled
+        case let .respond(requestID, value):
+            guard
+                let pane = windowManager.paneStates[current.paneID],
+                let form = pane.agentSession?.state.openForm, form.requestID == requestID, AgentChatForm.accepts(value, for: form.request),
+                pane.agentSession?.pluginID == current.pluginID else {
+                throw AgentWorkflowError("This question or approval is no longer active. Refresh before answering.")
+            }
+            try PluginResponseContext(pluginID: current.pluginID, pane: pane, requestID: requestID, expectedWorkspacePane: current.workspacePane)
+                .validate(pluginID: current.pluginID, paneID: current.paneID, pane: pane)
+            await deliverPluginResponse(pluginID: current.pluginID, sessionID: current.paneID, requestID: requestID, response: value, expectedWorkspacePane: current.workspacePane)
+        case .interrupt:
+            if let store = agentWorkflowStore, try await store.snapshot().runs.contains(where: { !$0.status.isTerminal && $0.instances.contains { $0.agentID == current.agentID } }) {
+                throw AgentWorkflowError("Use the Workflow controls or its terminal to interrupt this Agent.")
+            }
+            guard current.readiness == .busy, windowManager.paneStates[current.paneID]?.agentSession?.state.openForm == nil else {
+                throw AgentWorkflowError("The Agent is no longer working. Refresh before interrupting.")
+            }
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            try await tmuxService.sendKeys(current.paneID, keys: "Escape", expectedWorkspacePane: current.workspacePane) { launch in
+                guard identities.runtimeID(String(current.processID)) == current.processRuntimeID else {
+                    throw AgentWorkflowError("The Agent process changed. Nothing was sent.")
+                }
+                try launch()
+            }
+        case let .models(refresh, selection, expectedSelection, runtimeID):
+            guard let expected = request.expectedInstance, expected.matchesBinding(current) else {
+                throw AgentWorkflowError("Refresh the Agent before choosing a model.")
+            }
+            if selection != nil, let issue = try await messages.availability(current.agentID) {
+                throw AgentWorkflowError(issue)
+            }
+            response.models = try await handleAgentModels(.init(workspacePane: current.workspacePane, runtimeID: runtimeID, selection: selection, expectedSelection: expectedSelection, refresh: refresh), paneID: current.paneID, expectedConversationID: current.conversationID)
+        case .snapshot,
+             .text: break
+        }
+        if case let .models(_, selection, _, _) = request.operation, selection == nil {
+            return response
+        }
+        let endingBefore: UUID?
+        if case let .snapshot(cursor) = request.operation {
+            endingBefore = cursor
+        } else {
+            endingBefore = nil
+        }
+        var historyIssue: String?
+        let rows: [RichChatMessage]
+        do {
+            let history = try await agentChatMessages(current)
+            rows = history.messages
+            historyIssue = history.issue
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            historyIssue = error.localizedDescription
+            rows = try await messages.store.pending().filter { $0.instance.matchesConversation(current) || $0.instance.matchesBinding(current) }.map {
+                AgentMessagePresentation.make($0, agentTitles: [:], offersGiveToOrbie: false)
+            }
+        }
+        let latest = try await agentChatInstance(request.target)
+        guard current.matchesBinding(latest) else { throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.") }
+        if case let .text(reference, offset) = request.operation {
+            response.text = try await Task.detached(priority: .userInitiated) {
+                try AgentChatHistory.text(reference, offset: offset, messages: rows)
+            }.value
+        } else {
+            let end: Int
+            if let endingBefore {
+                guard let index = rows.firstIndex(where: { $0.id == endingBefore }) else {
+                    throw AgentWorkflowError("The native history changed. Return to the latest messages.")
+                }
+                end = index
+            } else {
+                end = rows.count
+            }
+            let start = max(0, end - AgentChatWire.pageSize)
+            let page = Array(rows[start..<end])
+            let bounded = await Task.detached(priority: .userInitiated) {
+                AgentChatHistory.bounded(page)
+            }.value
+            var snapshot = AgentChatSnapshot(hostID: catalog.hostID, instance: latest)
+            snapshot.messages = bounded.messages
+            snapshot.textReferences = bounded.references
+            snapshot.olderPageBeforeID = start > 0 ? rows[start].id : nil
+            snapshot.historyIssue = historyIssue
+            snapshot.inputIssue = try await messages.availability(latest.agentID) ?? latest.inputIssue ?? latest.capabilityIssue
+            snapshot.pendingMessage = try await messages.pendingChatMessage(for: latest.agentID)
+            if latest.readiness != .ready, snapshot.inputIssue == nil {
+                snapshot.inputIssue = "The Agent is working, waiting for input, or has a terminal draft. Your chat draft is kept."
+            }
+            if let store = agentWorkflowStore {
+                snapshot.workflowID = try await store.snapshot().runs.first { !$0.status.isTerminal && $0.instances.contains { $0.agentID == latest.agentID } }?.id
+            }
+            if let form = windowManager.paneStates[latest.paneID]?.agentSession?.state.openForm {
+                snapshot.form = .init(requestID: form.requestID, request: form.request)
+            }
+            snapshot.fileContext = windowManager.paneStates[latest.paneID].flatMap(RepositoryFileContext.init(pane:))
+            response.snapshot = snapshot
+        }
+        return try fitAgentChatResponse(response, commandID: commandID, senderKeyID: senderKeyID)
+    }
+
+    func agentChatInstance(_ target: AgentChatTarget) async throws -> AgentWorkflowInstance {
+        guard
+            AgentChatWire.engineIDs.contains(target.pluginID), let catalog = agentRuntimeCatalog,
+            let candidate = try await catalog.snapshot(refresh: true).first(where: {
+                $0.pluginID == target.pluginID && $0.workspacePane.isSamePane(as: target.workspacePane)
+            }), target.conversationID == nil || candidate.conversationID == target.conversationID else {
+            throw AgentWorkflowError("The selected Agent conversation is unavailable or changed.")
+        }
+        return try await inspectWorkflowInstance(candidate)
+    }
+
+    func agentChatMessages(_ current: AgentWorkflowInstance) async throws -> (messages: [RichChatMessage], issue: String?) {
+        guard let core = pluginRegistry?.core(current.pluginID) as? any AgentContextExporting, let messages = agentMessages else {
+            throw AgentWorkflowError("This Agent does not provide native chat history.")
+        }
+        if current.conversationID.isEmpty {
+            return ([], nil)
+        }
+        @Dependency(WorkspaceAgentProcessClient.self) var processes
+        let invocation = try await processes.invocation(String(current.processID), current.processRuntimeID)
+        let exported = try await agentChatHistory.items(for: current) {
+            try await core.exportChatHistory(sessionID: current.conversationID, projectPath: current.workingDirectory, invocation: invocation)
+        }
+        let completion = windowManager.paneStates[current.paneID]?.agentSession?.completionTurn
+        var result = await Task.detached(priority: .userInitiated) {
+            AgentChatHistory.messages(exported.items, instance: current, completion: completion?.transcriptPath == exported.evidence.path ? completion : nil)
+        }.value
+        try Task.checkCancellation()
+        for index in result.indices {
+            let row = result[index]
+            guard
+                let start = row.text.range(of: "[CtrlX message: ", options: .backwards), row.text.hasSuffix("]"),
+                let id = UUID(uuidString: String(row.text[start.upperBound..<row.text.index(before: row.text.endIndex)])),
+                let saved = try await messages.store.message(id),
+                saved.instance.matchesConversation(current), saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == row.text else { continue }
+            result[index] = .init(id: saved.id, text: saved.retryOf == nil ? saved.text : "", answer: row.answer ?? saved.answer, activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue, actions: row.actions, activityIDs: row.activityIDs, source: .init(current), completionTurn: saved.completionTurn, recovery: saved.recovery)
+        }
+        for pending in try await messages.store.pending() where pending.instance.matchesConversation(current) || pending.instance.matchesBinding(current) {
+            guard !result.contains(where: { $0.id == pending.id }) else { continue }
+            result.append(AgentMessagePresentation.make(pending, agentTitles: [:], offersGiveToOrbie: false))
+        }
+        let notice = exported.omittedAtSource > 0 ? "Some native records are unavailable or truncated at the source (\(exported.omittedAtSource)). Open the terminal for the current view." : nil
+        return (result, notice)
+    }
+
+    private func fitAgentChatResponse(_ response: AgentChatResponse, commandID: UUID, senderKeyID: String) throws -> AgentChatResponse {
+        var response = response
+        while try RelayPayloadLimits.encryptedFrameBytes(.commandResponse(.init(commandId: commandID, success: true, agentChat: response)), senderKeyID: senderKeyID) > RelayPayloadLimits.maxWebSocketFrameBytes {
+            guard var page = response.snapshot else { throw AgentWorkflowError("This Agent chat response exceeds the transport limit.") }
+            if page.messages.count > 1 {
+                page.messages.removeFirst()
+                page.olderPageBeforeID = page.messages.first?.id
+                let ids = Set(page.messages.map(\.id))
+                page.textReferences.removeAll { !ids.contains($0.messageID) }
+            } else if page.form != nil {
+                page.form = nil
+                page.inputIssue = "Open the terminal to answer this large question or approval."
+            } else {
+                throw AgentWorkflowError("This Agent message exceeds the transport limit. Open the terminal to view it.")
+            }
+            response.snapshot = page
+        }
+        return response
+    }
+}

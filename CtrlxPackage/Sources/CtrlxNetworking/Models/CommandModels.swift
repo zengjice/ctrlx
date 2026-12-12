@@ -1240,6 +1240,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     case installCtrlXAppUpdate(InstallCtrlXAppUpdate)
     case manageAgentWorkflows(ManageAgentWorkflows)
     case manageOrbieChat(ManageOrbieChat)
+    case manageAgentChat(ManageAgentChat)
     /// Send keystrokes to a tmux pane
     case sendKeystroke(SendKeystroke)
     /// Paste one complete clipboard payload without synthesizing Enter keys.
@@ -1496,6 +1497,7 @@ public extension CommandType {
              .manageAgentWorkflows,
              .manageRoomNotes,
              .manageOrbieChat,
+             .manageAgentChat,
              .browseFiles,
              .createSessionDirectory,
              .prepareSessionWorktree: true
@@ -1601,6 +1603,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
     public let agentWorkflow: AgentWorkflowResponse?
     public let orbieChat: OrbieChatResponse?
+    public let agentChat: AgentChatResponse?
     public let agentModels: AgentModelSnapshot?
     public let agentModelShortcuts: AgentModelShortcutInitialization?
     public let agentModelShortcutPreferences: AgentModelShortcutPreferences?
@@ -1637,6 +1640,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
         orbieChat: OrbieChatResponse? = nil,
+        agentChat: AgentChatResponse? = nil,
         agentModels: AgentModelSnapshot? = nil,
         agentModelShortcuts: AgentModelShortcutInitialization? = nil,
         agentModelShortcutPreferences: AgentModelShortcutPreferences? = nil,
@@ -1671,6 +1675,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.ctrlXAppUpdate = ctrlXAppUpdate
         self.agentWorkflow = agentWorkflow
         self.orbieChat = orbieChat
+        self.agentChat = agentChat
         self.agentModels = agentModels
         self.agentModelShortcuts = agentModelShortcuts
         self.agentModelShortcutPreferences = agentModelShortcutPreferences

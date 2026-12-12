@@ -602,6 +602,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
     @Environment(\.terminalContentMenu) private var contextMenu
+    @Environment(\.agentChatTerminalVisible) private var agentChatTerminalVisible
 
     private var openPathAction: (@MainActor (String, NSEvent.ModifierFlags) -> Void)? {
         guard let openFileLink else { return nil }
@@ -635,7 +636,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         let coordinator = context.coordinator
 
         // Configure auto-focus before starting (must be set before viewDidMoveToWindow fires).
-        coordinator.terminalView.autoFocusEnabled = autoFocus
+        coordinator.terminalView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
         coordinator.terminalView.showsFocusIndicator = showsFocusIndicator
         coordinator.terminalView.scrollingAgentID = scrollingAgentID
         coordinator.terminalView.codexQuestionID = codexQuestionID
@@ -679,11 +680,18 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             onFileDrop(urls)
         }
 
-        quickActions?.applyRequestedFocus(to: coordinator.terminalView, hostID: connection.id, paneID: paneId, autoFocus: autoFocus)
+        quickActions?.applyRequestedFocus(to: coordinator.terminalView, hostID: connection.id, paneID: paneId, autoFocus: autoFocus && agentChatTerminalVisible)
+        coordinator.terminalView.autoFocusEnabled = coordinator.terminalView.autoFocusEnabled && agentChatTerminalVisible
         return coordinator.terminalView
     }
 
     func updateNSView(_ nsView: InteractiveTerminalView, context: Context) {
+        let wasHidden = nsView.isHidden
+        nsView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
+        nsView.isHidden = !agentChatTerminalVisible
+        if wasHidden, agentChatTerminalVisible, autoFocus, nsView.window?.isKeyWindow == true {
+            nsView.focusTerminal()
+        }
         let coordinator = context.coordinator
         nsView.showsFocusIndicator = showsFocusIndicator
         nsView.scrollingAgentID = scrollingAgentID
@@ -728,7 +736,8 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         if wasEditorActive, !isEditorActive, !nsView.isHidden {
             nsView.focusTerminal()
         }
-        quickActions?.applyRequestedFocus(to: nsView, hostID: connection.id, paneID: paneId, autoFocus: autoFocus)
+        quickActions?.applyRequestedFocus(to: nsView, hostID: connection.id, paneID: paneId, autoFocus: autoFocus && agentChatTerminalVisible)
+        nsView.autoFocusEnabled = nsView.autoFocusEnabled && agentChatTerminalVisible
     }
 
     static func dismantleNSView(_ nsView: InteractiveTerminalView, coordinator: Coordinator) {

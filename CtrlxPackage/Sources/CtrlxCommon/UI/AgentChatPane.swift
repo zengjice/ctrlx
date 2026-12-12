@@ -1,0 +1,545 @@
+import CtrlxNetworking
+import Dependencies
+import SwiftUI
+
+/// A pane keeps its terminal and, once opened, chat renderer mounted. Switching
+/// presentation does not replace the native Agent or its terminal stream.
+@MainActor
+public struct AgentChatPane<Terminal: View>: View {
+    let endpoint: AgentChatEndpoint?
+    let fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)?
+    let terminal: (Bool) -> Terminal
+    let onModeChange: (Bool) -> Void
+    let isActive: Bool
+    let onActivate: () -> Void
+    @State private var showsChat = false
+    @State private var openedChat = false
+    @Dependency(PreferencesService.self) private var preferences
+    private var canPresentChat: Bool {
+        endpoint.map { $0.isSupported || (openedChat && !$0.isReady) } ?? false
+    }
+
+    public init(endpoint: AgentChatEndpoint?, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }, @ViewBuilder terminal: @escaping (Bool) -> Terminal) {
+        self.endpoint = endpoint
+        self.isActive = isActive
+        self.onActivate = onActivate
+        self.fileSource = fileSource
+        self.onModeChange = onModeChange
+        self.terminal = terminal
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if let endpoint, canPresentChat {
+                HStack {
+                    Text(endpoint.title).font(.caption.weight(.medium)).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Picker("Display mode", selection: $showsChat) {
+                        Label("Terminal", symbol: .terminal).tag(false)
+                        Label("Chat", symbol: .textBubbleFill).tag(true)
+                    }
+                    .labelStyle(.iconOnly).pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .accessibilityIdentifier("agent-display-mode")
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                Divider()
+            }
+            ZStack {
+                terminal(!showsChat || !canPresentChat)
+                    .environment(\.agentChatTerminalVisible, !showsChat || !canPresentChat)
+                    .opacity(showsChat && canPresentChat ? 0 : 1)
+                    .allowsHitTesting(!showsChat || !canPresentChat)
+                    .accessibilityHidden(showsChat && canPresentChat)
+                if openedChat, let endpoint {
+                    AgentChatConversationView(endpoint: endpoint, isVisible: showsChat && canPresentChat, isActive: isActive, onActivate: onActivate, fileSource: fileSource, openTerminal: { showsChat = false }, preferences: preferences)
+                        .opacity(showsChat && canPresentChat ? 1 : 0)
+                        .allowsHitTesting(showsChat && canPresentChat)
+                        .accessibilityHidden(!showsChat || !canPresentChat)
+                }
+            }
+        }
+        .task(id: endpoint?.preferenceKey) {
+            showsChat = endpoint.map { preferences.optionalBool(forKey: $0.preferenceKey) == true } ?? false
+            openedChat = openedChat || showsChat
+            onModeChange(showsChat && canPresentChat)
+        }
+        .onChange(of: canPresentChat) { onModeChange(showsChat && canPresentChat) }
+        .onChange(of: showsChat) {
+            openedChat = openedChat || showsChat
+            if let endpoint {
+                preferences.setBool(value: showsChat, forKey: endpoint.preferenceKey)
+            }
+            onModeChange(showsChat && canPresentChat)
+        }
+    }
+}
+
+private struct AgentChatTerminalVisibilityKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+public extension EnvironmentValues {
+    var agentChatTerminalVisible: Bool {
+        get { self[AgentChatTerminalVisibilityKey.self] }
+        set { self[AgentChatTerminalVisibilityKey.self] = newValue }
+    }
+}
+
+public extension View {
+    func agentChat(endpoint: AgentChatEndpoint?, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }) -> some View {
+        AgentChatPane(endpoint: endpoint, isActive: isActive, onActivate: onActivate, fileSource: fileSource, onModeChange: onModeChange) { _ in self }
+    }
+}
+
+@MainActor
+struct AgentChatConversationView: View {
+    let endpoint: AgentChatEndpoint
+    let isVisible: Bool
+    var isActive = true
+    var onActivate: () -> Void = { }
+    let fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)?
+    let openTerminal: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openTerminalFileLink) private var openFileLink
+    @Environment(\.agentWorkflowNavigation) private var workflowNavigation
+    @State private var drafts: ChatDrafts
+    @State private var snapshot: AgentChatSnapshot?
+    @State private var loadedTarget: AgentChatTarget?
+    @State private var endingBefore: UUID?
+    @State private var expanded: [String: String] = [:]
+    @State private var issue: String?
+    @State private var working = false
+    @State private var refreshToken: UUID?
+    @State private var refreshRevision = 0
+    @State private var showsModels = false
+    @State private var confirmsInterrupt = false
+    @State private var confirmsDiscard = false
+    @State private var confirmsStopWaiting = false
+    @State private var pendingStop: AgentChatPendingMessage?
+    @State private var latestRequestID: UUID?
+    @FocusState private var editorFocused: Bool
+    @Dependency(ClipboardClient.self) private var clipboard
+
+    init(endpoint: AgentChatEndpoint, isVisible: Bool, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)?, openTerminal: @escaping () -> Void, preferences: PreferencesService) {
+        self.endpoint = endpoint
+        self.isVisible = isVisible
+        self.isActive = isActive
+        self.onActivate = onActivate
+        self.fileSource = fileSource
+        self.openTerminal = openTerminal
+        self._drafts = State(initialValue: ChatDrafts(preferences: preferences, namespace: "agent.chat.draft."))
+    }
+
+    private var scope: String {
+        if let instance = snapshot?.instance {
+            return instance.conversationID.isEmpty ? "process:\(instance.processRuntimeID)" : "conversation:\(instance.pluginID):\(instance.conversationID)"
+        }
+        return endpoint.target.conversationID.map { "conversation:\(endpoint.target.pluginID):\($0)" } ?? "unresolved"
+    }
+
+    private var draft: OrbieChatDraft {
+        drafts.draft(host: endpoint.id, conversation: scope)
+    }
+
+    private var canOperate: Bool {
+        endpoint.isReady && endpoint.isSupported && !working
+    }
+
+    private var canSend: Bool {
+        canOperate && snapshot?.instance.readiness == .ready && snapshot?.inputIssue == nil && snapshot?.pendingMessage == nil && draft.attempt == nil
+            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.text.utf8.count <= AgentChatWire.maximumInputBytes
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let state = snapshot {
+                if let workflow = state.workflowID {
+                    HStack {
+                        Label("Workflow is using this Agent", symbol: .flowchart).font(.caption)
+                        Spacer()
+                        if let workflowNavigation, let route = endpoint.workflowRoute {
+                            Button("View Workflow") {
+                                workflowNavigation.open(.init(hostID: state.hostID, runID: workflow, eventID: UUID()), route: route)
+                            }
+                        }
+                        Button("Terminal", action: openTerminal)
+                    }.padding(8)
+                }
+                if endingBefore != nil {
+                    HStack {
+                        Text("Earlier messages").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Latest") { endingBefore = nil
+                            latestRequestID = UUID()
+                            refreshRevision += 1
+                        }
+                    }.padding(8)
+                }
+                RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
+                    guard let instance = snapshot?.instance else { return }
+                    openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
+                }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance))
+                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
+                if let form = state.form {
+                    ScrollView {
+                        AgentChatFormView(form: form, enabled: canOperate) { value in
+                            mutate(.respond(requestID: form.requestID, response: value))
+                        }
+                    }.frame(maxHeight: 320).id(form.requestID)
+                }
+                if let historyIssue = state.historyIssue {
+                    Text(historyIssue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
+                }
+            } else if let issue {
+                ContentUnavailableView("Chat unavailable", symbol: .textBubbleFill, description: issue)
+            } else {
+                ProgressView("Reading native conversation…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if let issue, snapshot != nil {
+                Text(issue).font(.caption).foregroundStyle(.red).textSelection(.enabled).padding(8)
+            }
+            if !endpoint.isConnected {
+                Text("Host offline · Your draft is kept on this device").font(.caption).padding(8)
+            }
+            composer
+        }
+        .background(.background)
+        .onChange(of: isVisible) {
+            if !isVisible {
+                editorFocused = false
+            }
+        }
+        .task(id: "\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.conversationID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase):\(refreshRevision)") {
+            guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported else { return }
+            refreshToken = nil
+            if loadedTarget != endpoint.target {
+                // SessionStart can arrive after a new Agent's first chat send.
+                // Keep its process-bound draft until the Host verifies the new
+                // conversation; adopt() migrates it only for the same runtime.
+                let discovering = snapshot.map {
+                    $0.instance.conversationID.isEmpty && $0.instance.pluginID == endpoint.target.pluginID
+                        && $0.instance.workspacePane.isSamePane(as: endpoint.target.workspacePane)
+                } == true
+                if !discovering {
+                    snapshot = nil
+                }
+                expanded = [:]
+                endingBefore = nil
+                loadedTarget = endpoint.target
+            }
+            while !Task.isCancelled {
+                await refresh()
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+        .sheet(isPresented: $showsModels) {
+            if let instance = snapshot?.instance {
+                ChatModelPicker(instance: instance) { request in
+                    let response = try await endpoint.request(.models(refresh: request.refresh, selection: request.selection, expectedSelection: request.expectedSelection, runtimeID: request.runtimeID), instance: instance)
+                    guard let models = response.models else { throw AgentWorkflowError("The Host returned no model controls.") }
+                    return models
+                }
+            }
+        }
+        .confirmationDialog("Interrupt the current Agent turn?", isPresented: $confirmsInterrupt) {
+            Button("Interrupt", role: .destructive) { mutate(.interrupt) }
+        } message: { Text("Your chat draft is kept. The Agent remains in its current terminal session.") }
+        .confirmationDialog("Discard the unconfirmed send?", isPresented: $confirmsDiscard) {
+            Button("Keep Draft and Discard Retry", role: .destructive) { drafts.discardAttempt(host: endpoint.id, conversation: scope) }
+        } message: { Text("The Host may already have received it. Check the conversation before submitting it as a new message.") }
+        .confirmationDialog("Stop waiting for this message?", isPresented: $confirmsStopWaiting, presenting: pendingStop) { pending in
+            Button("Stop Waiting", role: .destructive) { mutate(.stopWaiting(pending)) }
+        } message: { _ in Text("This only releases the saved wait. It does not interrupt the Agent, undo its work, or resend the message. Your draft is kept.") }
+    }
+
+    private var remoteHostID: String? {
+        // FileBrowserSource uses the pair ID for remote Hosts and "local" locally.
+        guard let state = snapshot, let fileSource, let source = try? fileSource(state.instance), source.id != "local" else { return nil }
+        return source.id
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let attempt = draft.attempt {
+                HStack {
+                    Text("Previous send is unconfirmed.").font(.caption)
+                    Button("Check") { checkReceipt(attempt) }.disabled(!canOperate)
+                    Button("Discard…") { confirmsDiscard = true }.disabled(working)
+                }
+            }
+            if let reason = snapshot?.inputIssue {
+                HStack {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("Terminal", action: openTerminal)
+                }
+            }
+            if let pending = snapshot?.pendingMessage {
+                HStack {
+                    Text("A saved message is still waiting, possibly from an earlier Agent process.").font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("Stop Waiting…") { confirmStopWaiting(pending) }
+                        .disabled(!canOperate).accessibilityIdentifier("agent-chat-stop-waiting")
+                }
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                #if os(macOS)
+                    ChatTextComposer(text: text, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
+                        .frame(minHeight: 44)
+                #else
+                    TextField("Message \(endpoint.title)…", text: text, axis: .vertical)
+                        .lineLimit(1...6).frame(minHeight: 44).focused($editorFocused).accessibilityIdentifier("agent-chat-draft")
+                        .onChange(of: editorFocused) {
+                            if editorFocused {
+                                onActivate()
+                            }
+                        }
+                #endif
+                if snapshot?.instance.readiness == .busy, snapshot?.workflowID == nil {
+                    Button { confirmsInterrupt = true } label: { Symbols.stopFill.image.frame(width: 44, height: 44) }
+                        .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
+                } else {
+                    OrbieSendButton(enabled: canSend, send: send).accessibilityIdentifier("agent-chat-send")
+                }
+            }.orbieComposerSurface()
+            HStack {
+                Button { showsModels = true } label: { Label("Model and reasoning", symbol: .sliderHorizontal3).font(.caption) }
+                    .disabled(!canOperate || snapshot?.instance.readiness != .ready || snapshot?.workflowID != nil)
+                Spacer()
+                if working {
+                    ProgressView().controlSize(.small).accessibilityLabel("Agent operation in progress")
+                }
+                Button { refreshRevision += 1 } label: { Symbols.arrowClockwise.image }
+                    .disabled(!endpoint.isConnected || working).accessibilityLabel("Refresh chat")
+            }
+        }.padding(12)
+    }
+
+    private var text: Binding<String> {
+        .init(get: { draft.text }, set: { drafts.setText($0, host: endpoint.id, conversation: scope) })
+    }
+
+    private func refresh() async {
+        guard !working, refreshToken == nil else { return }
+        let token = UUID()
+        refreshToken = token
+        defer {
+            if refreshToken == token {
+                refreshToken = nil
+            }
+        }
+        let target = endpoint.target
+        do {
+            // Discovery follows the current pane, including a replacement process
+            // before SessionStart. Mutations still require the exact binding.
+            let response = try await endpoint.request(.snapshot(endingBefore: endingBefore), hostID: snapshot?.hostID)
+            try Task.checkCancellation()
+            guard target == loadedTarget, let state = response.snapshot else { return }
+            try adopt(state)
+            issue = nil
+            // Read receipts only for the discovered scope. An old process's
+            // unconfirmed send must neither block discovery nor follow its replacement.
+            if let attempt = draft.attempt {
+                let conversation = scope
+                let receipt = try await endpoint.request(.receipt(attempt.id), instance: attempt.instance)
+                try Task.checkCancellation()
+                acknowledge(receipt, conversation: conversation)
+            }
+        } catch is CancellationError { return }
+        catch {
+            if !Task.isCancelled, loadedTarget == target {
+                issue = error.localizedDescription
+            }
+        }
+    }
+
+    private func adopt(_ incoming: AgentChatSnapshot) throws {
+        var state = incoming
+        if
+            state.historyIssue != nil, state.messages.isEmpty, let previous = snapshot,
+            previous.instance.matchesConversation(state.instance), previous.instance.workingDirectory == state.instance.workingDirectory {
+            state.messages = previous.messages
+            state.textReferences = previous.textReferences
+            state.olderPageBeforeID = previous.olderPageBeforeID
+        }
+        if let previous = snapshot?.instance, previous.conversationID.isEmpty, previous.matchesProcess(state.instance), !state.instance.conversationID.isEmpty {
+            try drafts.migrate(host: endpoint.id, from: scope, to: "conversation:\(state.instance.pluginID):\(state.instance.conversationID)")
+        } else if snapshot == nil {
+            let destination = state.instance.conversationID.isEmpty ? "process:\(state.instance.processRuntimeID)" : "conversation:\(state.instance.pluginID):\(state.instance.conversationID)"
+            try drafts.migrate(host: endpoint.id, from: scope, to: destination)
+        }
+        snapshot = state
+    }
+
+    private func send() {
+        guard canSend, let state = snapshot else { return }
+        do {
+            let attempt = try drafts.beginSend(host: endpoint.id, conversation: scope, hostID: state.hostID, instance: state.instance)
+            submit(attempt)
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func submit(_ attempt: OrbieChatSendAttempt) {
+        let conversation = scope
+        let target = endpoint.target
+        working = true
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                let response = try await endpoint.request(.send(id: attempt.id, text: attempt.text), instance: attempt.instance)
+                acknowledge(response, conversation: conversation)
+                guard loadedTarget == target else { return }
+                endingBefore = nil
+                latestRequestID = UUID()
+                if loadedTarget == endpoint.target, let state = response.snapshot {
+                    try adopt(state)
+                }
+                issue = nil
+            } catch {
+                if loadedTarget == target {
+                    issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func acknowledge(_ response: AgentChatResponse, conversation: String) {
+        if let id = response.acceptedMessageID {
+            drafts.acknowledge(id, failed: response.acceptedMessageFailed == true, host: endpoint.id, conversation: conversation)
+        }
+    }
+
+    private func checkReceipt(_ attempt: OrbieChatSendAttempt) {
+        let conversation = scope
+        let target = endpoint.target
+        working = true
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                let response = try await endpoint.request(.receipt(attempt.id), instance: attempt.instance)
+                acknowledge(response, conversation: conversation)
+                guard loadedTarget == target else { return }
+                issue = response.acceptedMessageID == nil ? "No saved receipt yet. Check the terminal before sending again." : nil
+            } catch {
+                if loadedTarget == target {
+                    issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func mutate(_ operation: ManageAgentChat.Operation) {
+        guard canOperate, let instance = snapshot?.instance else { return }
+        let target = endpoint.target
+        let conversation = scope
+        working = true
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                let response = try await endpoint.request(operation, instance: instance)
+                if case let .stopWaiting(pending) = operation, response.acceptedMessageID == pending.id {
+                    let original = pending.instance
+                    let scopes = Set([conversation, "process:\(original.processRuntimeID)", "conversation:\(original.pluginID):\(original.conversationID)"])
+                    for conversation in scopes {
+                        drafts.acknowledge(pending.id, failed: true, host: endpoint.id, conversation: conversation)
+                    }
+                }
+                guard loadedTarget == target else { return }
+                if loadedTarget == endpoint.target, let state = response.snapshot {
+                    try adopt(state)
+                }
+                issue = nil
+            } catch {
+                if loadedTarget == target {
+                    issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func key(_ reference: AgentChatTextReference) -> String {
+        "\(reference.messageID):\(reference.part.rawValue):\(reference.activityID ?? ""):\(reference.sha256)"
+    }
+
+    private func earlierAction(_ state: AgentChatSnapshot) -> (@MainActor @Sendable () async -> Void)? {
+        guard let cursor = state.olderPageBeforeID else { return nil }
+        return {
+            endingBefore = cursor
+            refreshRevision += 1
+        }
+    }
+
+    private func presentedMessages(_ state: AgentChatSnapshot) -> [RichChatMessage] {
+        state.messages.map { message in
+            @MainActor
+            func value(_ part: AgentChatTextPart, _ original: String, activityID: String? = nil) -> String {
+                guard let reference = state.textReferences.first(where: { $0.messageID == message.id && $0.part == part && $0.activityID == activityID }) else { return original }
+                return expanded[key(reference)] ?? original
+            }
+            return .init(id: message.id, text: value(.input, message.text), answer: message.answer.map { value(.answer, $0) }, activity: message.activity.enumerated().map { value(.activity, $0.element, activityID: message.activityIDs?[$0.offset]) }, pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: message.actions, activityIDs: message.activityIDs, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery)
+        }
+    }
+
+    private func action(_ id: UUID, _ action: String) {
+        guard !working, let state = snapshot, state.messages.contains(where: { $0.id == id }) else { return }
+        if action == "stop" {
+            if let pending = state.pendingMessage, pending.id == id {
+                confirmStopWaiting(pending)
+            }
+            return
+        }
+        let target = endpoint.target
+        working = true
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                if action == "load-text" || action == "copy" {
+                    for reference in state.textReferences where reference.messageID == id && (action != "copy" || reference.part == .answer) {
+                        var text = ""
+                        var offset = 0
+                        repeat {
+                            try Task.checkCancellation()
+                            let response = try await endpoint.request(.text(reference, offset: offset), instance: state.instance)
+                            guard loadedTarget == target else { return }
+                            guard let page = response.text, page.reference == reference, page.offset == offset else { throw AgentWorkflowError("The Host returned another text page.") }
+                            text += page.text
+                            guard let next = page.nextOffset else { break }
+                            guard next == text.utf8.count, next > offset else { throw AgentWorkflowError("The Host returned an invalid text cursor.") }
+                            offset = next
+                        } while true
+                        expanded[key(reference)] = text
+                    }
+                    if action == "copy", let message = presentedMessages(state).first(where: { $0.id == id }), let answer = message.answer {
+                        clipboard.setString(answer)
+                    }
+                }
+                issue = nil
+            } catch {
+                if loadedTarget == target {
+                    issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func confirmStopWaiting(_ pending: AgentChatPendingMessage) {
+        guard canOperate else { return }
+        pendingStop = pending
+        confirmsStopWaiting = true
+    }
+
+    private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
+        guard let state = snapshot, state.messages.contains(where: { $0.id == id }), let context = state.fileContext, let fileSource else {
+            throw AgentWorkflowError("The original Agent workspace is unavailable.")
+        }
+        let ext = (path as NSString).pathExtension.lowercased()
+        guard html ? (["html", "htm"].contains(ext) || RichChatHTMLResource.supports(path: path)) : (TerminalArtifactPreview.isImage(path: path) || ext == "svg") else {
+            throw AgentWorkflowError("This file cannot be loaded inside the conversation.")
+        }
+        let source = try fileSource(state.instance)
+        let destination = try await TerminalFileDestination.resolve(path: path, context: context, source: source)
+        guard let resolved = destination.file else { throw AgentWorkflowError("The link points to a folder.") }
+        let link = TerminalFileLinkRequest(path: path, paneID: state.instance.paneID, hostID: source.id == "local" ? nil : source.id)
+        return try await TerminalArtifactPreview(link: link, context: context, path: resolved, currentSource: { try fileSource(state.instance) }).load()
+    }
+}

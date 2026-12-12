@@ -1,0 +1,97 @@
+import CtrlxNetworking
+import Foundation
+
+@MainActor
+public struct AgentChatEndpoint {
+    public let id: String
+    public let title: String
+    public let workflowRoute: String?
+    public let target: AgentChatTarget
+    private let connectionGeneration: @MainActor () -> UUID?
+    public var generation: UUID? {
+        connectionGeneration()
+    }
+
+    private let currentPane: @MainActor () -> PaneState?
+    public let acknowledge: @MainActor (MarkHandled) -> Void
+    public var pane: PaneState? {
+        currentPane()
+    }
+
+    private let connected: @MainActor () -> Bool
+    private let supported: @MainActor () -> Bool
+    private let ready: @MainActor () -> Bool
+    private let perform: @MainActor (ManageAgentChat) async throws -> AgentChatResponse
+
+    public var isConnected: Bool {
+        connected()
+    }
+
+    public var isSupported: Bool {
+        supported()
+    }
+
+    public var isReady: Bool {
+        isConnected && ready()
+    }
+
+    public var preferenceKey: String {
+        "agent.chat.mode." + id
+    }
+
+    public init(id: String, title: String, workflowRoute: String? = nil, pane: @escaping @MainActor () -> PaneState? = { nil }, acknowledge: @escaping @MainActor (MarkHandled) -> Void = { _ in }, target: AgentChatTarget, connected: @escaping @MainActor () -> Bool, supported: @escaping @MainActor () -> Bool, ready: @escaping @MainActor () -> Bool = { true }, generation: @escaping @MainActor () -> UUID? = { nil }, perform: @escaping @MainActor (ManageAgentChat) async throws -> AgentChatResponse) {
+        self.id = id
+        self.title = title
+        self.workflowRoute = workflowRoute
+        self.currentPane = pane
+        self.acknowledge = acknowledge
+        self.target = target
+        self.connected = connected
+        self.supported = supported
+        self.ready = ready
+        self.connectionGeneration = generation
+        self.perform = perform
+    }
+
+    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil) async throws -> AgentChatResponse {
+        guard isConnected else { throw AgentWorkflowError("The Host is offline. Your chat draft is kept on this device.") }
+        guard isReady else { throw AgentWorkflowError("Waiting for the Host's Agent chat information.") }
+        guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Agent chat.") }
+        let expectedHostID = hostID ?? instance?.hostID
+        let request = ManageAgentChat(operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance)
+        guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else { throw AgentWorkflowError("The Agent chat request is too large.") }
+        let response = try await perform(request)
+        guard
+            response.version == AgentChatWire.version, expectedHostID == nil || response.hostID == expectedHostID,
+            response.snapshot.map({ $0.hostID == response.hostID && $0.instance.hostID == response.hostID && $0.instance.pluginID == target.pluginID && $0.instance.workspacePane.isSamePane(as: target.workspacePane) && (target.conversationID == nil || $0.instance.conversationID == target.conversationID) }) != false else {
+            throw AgentWorkflowError("The Host returned another Agent conversation. Refresh before continuing.")
+        }
+        return response
+    }
+
+    public static func target(pane: PaneState) -> AgentChatTarget? {
+        guard let identity = pane.workspaceIdentity, let pluginID = pane.agentSession?.pluginID, AgentChatWire.engineIDs.contains(pluginID) else { return nil }
+        return .init(workspacePane: identity, pluginID: pluginID, conversationID: pane.claudeSessionID)
+    }
+
+    public static func remote(pane: PaneState, connection: ViewerConnection) -> Self? {
+        guard let target = target(pane: pane) else { return nil }
+        return Self(id: "\(connection.id):\(target.workspacePane.serverID):\(target.workspacePane.paneID)", title: pane.customDescription ?? pane.windowName, workflowRoute: connection.id, pane: { pane }, acknowledge: { completion in
+            guard completion.matches(pane), connection.isHostConnected else { return }
+            let binding = connection.relayClient.workspaceInputState.binding(paneID: pane.paneId)
+            Task {
+                if case let .failure(error) = await connection.sendCommand(completion, paneId: pane.paneId, inputBinding: binding) {
+                    print("Could not synchronize the viewed Agent reply: \(error)")
+                }
+            }
+        }, target: target, connected: { connection.isHostConnected }, supported: { connection.relayClient.hostAgentChatVersion == AgentChatWire.version }, ready: { connection.relayClient.hasReceivedSessionState }, generation: { connection.relayClient.fileTransferEpoch }) { request in
+            let epoch = connection.relayClient.fileTransferEpoch
+            let response = try await connection.relayClient.sendCommand(request, paneId: pane.paneId, timeout: 60).get()
+            guard epoch == connection.relayClient.fileTransferEpoch, connection.isHostConnected else {
+                throw AgentWorkflowError("The Host connection changed. Check the saved message before retrying.")
+            }
+            guard response.success, let chat = response.agentChat else { throw AgentWorkflowError(response.error ?? "The Host returned no Agent chat data.") }
+            return chat
+        }
+    }
+}

@@ -225,6 +225,12 @@ public struct AgentHandoffExport: Equatable, Sendable {
 /// Optional native capability for exporting a verified conversation into
 /// normalized handoff records. Sidecars keep the existing PluginCore contract.
 public protocol AgentContextExporting: PluginCore {
+    /// Read-only display may follow a live transcript. It must never relax the
+    /// idle/finality checks used by handoff or Workflow completion verification.
+    func exportChatHistory(
+        sessionID: String, projectPath: String, invocation: AgentResumeInvocation?
+    ) async throws -> AgentHandoffExport
+
     func exportHandoffHistory(
         sessionID: String,
         projectPath: String,
@@ -234,6 +240,12 @@ public protocol AgentContextExporting: PluginCore {
 }
 
 public extension AgentContextExporting {
+    func exportChatHistory(
+        sessionID: String, projectPath: String, invocation: AgentResumeInvocation?
+    ) async throws -> AgentHandoffExport {
+        try await exportHandoffHistory(sessionID: sessionID, projectPath: projectPath, invocation: invocation, afterCursor: nil)
+    }
+
     func exportHandoffHistory(
         sessionID: String,
         projectPath: String,

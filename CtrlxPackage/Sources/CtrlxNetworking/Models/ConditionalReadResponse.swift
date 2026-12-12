@@ -27,6 +27,13 @@ public extension CommandMessage {
     var conditionalReadKey: String? {
         let allowed = switch command {
         case .readDashboard: true
+        case let .manageAgentChat(request):
+            switch request.operation {
+            case .snapshot,
+                 .receipt,
+                 .text: true
+            default: false
+            }
         case let .manageOrbieChat(request):
             switch request.operation {
             case .snapshot,
@@ -61,23 +68,25 @@ public extension CommandMessage {
     }
 }
 
-/// The three polling APIs carry one complete typed result. This does not cache
+/// The polling APIs carry one complete typed result. This does not cache
 /// mutations, failures, authorization decisions, or arbitrary command responses.
 public struct ConditionalReadResponse: Codable, Sendable {
     public let paneID: String?
     public var dashboard: DashboardSnapshot?
     public let workflow: AgentWorkflowResponse?
     public let chat: OrbieChatResponse?
+    public let agentChat: AgentChatResponse?
 
     public init?(_ response: CommandResponseMessage) {
         guard
             response.success, response.unchangedResponseID == nil,
-            [response.dashboard != nil, response.agentWorkflow != nil, response.orbieChat != nil].filter({ $0 }).count == 1
+            [response.dashboard != nil, response.agentWorkflow != nil, response.orbieChat != nil, response.agentChat != nil].filter({ $0 }).count == 1
         else { return nil }
         self.paneID = response.paneId
         self.dashboard = response.dashboard
         self.workflow = response.agentWorkflow
         self.chat = response.orbieChat
+        self.agentChat = response.agentChat
     }
 
     public var contentID: String? {
@@ -97,7 +106,8 @@ public struct ConditionalReadResponse: Codable, Sendable {
             paneId: paneID,
             dashboard: dashboard,
             agentWorkflow: workflow,
-            orbieChat: chat
+            orbieChat: chat,
+            agentChat: agentChat
         )
     }
 }
@@ -114,7 +124,7 @@ public extension CommandResponseMessage {
         guard let unchangedResponseID else { return self }
         guard
             success, let base, unchangedResponseID == requestedID, base.contentID == unchangedResponseID,
-            dashboard == nil, agentWorkflow == nil, orbieChat == nil else { throw RelayTransportError.missingBase }
+            dashboard == nil, agentWorkflow == nil, orbieChat == nil, agentChat == nil else { throw RelayTransportError.missingBase }
         return base.response(commandID: commandId, generatedAt: responseGeneratedAt)
     }
 }

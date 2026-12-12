@@ -37,11 +37,14 @@ public struct AntigravityVerifiedTranscript: Equatable, Sendable {
 /// transcript and verifies idle status from `conversation_summaries.db`.
 @DependencyClient
 public struct AntigravityTranscriptClient: Sendable {
+    public var locateLiveTranscript: @Sendable (_ geminiRoot: String, _ sessionID: String) async throws -> AntigravityVerifiedTranscript
     public var locateIdleTranscript: @Sendable (_ geminiRoot: String, _ sessionID: String) async throws -> AntigravityVerifiedTranscript
 }
 
 extension AntigravityTranscriptClient: DependencyKey {
-    public static let liveValue = Self(locateIdleTranscript: { root, sessionID in
+    public static let liveValue = Self(locateLiveTranscript: { root, sessionID in
+        try AntigravityContextExporter.locateTranscript(geminiRoot: root, sessionID: sessionID, requiresIdle: false)
+    }, locateIdleTranscript: { root, sessionID in
         try AntigravityContextExporter.verifyIdleAndLocateTranscript(geminiRoot: root, sessionID: sessionID)
     })
 }
@@ -98,6 +101,10 @@ public enum AntigravityContextExporter {
     }
 
     public static func verifyIdleAndLocateTranscript(geminiRoot: String, sessionID: String) throws -> AntigravityVerifiedTranscript {
+        try locateTranscript(geminiRoot: geminiRoot, sessionID: sessionID, requiresIdle: true)
+    }
+
+    static func locateTranscript(geminiRoot: String, sessionID: String, requiresIdle: Bool) throws -> AntigravityVerifiedTranscript {
         guard let uuid = UUID(uuidString: sessionID), geminiRoot.hasPrefix("/") else {
             throw AgentHandoffExportError("Invalid Antigravity conversation identity or Gemini configuration directory.")
         }
@@ -136,7 +143,7 @@ public enum AntigravityContextExporter {
         guard FileManager.default.fileExists(atPath: summariesDB.path) else {
             throw AgentHandoffExportError("The Antigravity conversation summary database is unavailable. Wait for the conversation to settle and try again.")
         }
-        let summaryStamp = try verifySummaryIsIdle(databasePath: summariesDB.path, conversationID: normalizedID)
+        let summaryStamp = requiresIdle ? try verifySummaryIsIdle(databasePath: summariesDB.path, conversationID: normalizedID) : nil
 
         let brainRoot = base.appendingPathComponent("brain").resolvingSymlinksInPath()
         guard brainRoot.path.hasPrefix(basePrefix) else {
@@ -157,8 +164,8 @@ public enum AntigravityContextExporter {
         return AntigravityVerifiedTranscript(
             transcriptPath: transcript.path,
             summaryDatabasePath: summariesDB.path,
-            stepCount: summaryStamp.stepCount,
-            lastModifiedTime: summaryStamp.lastModifiedTime,
+            stepCount: summaryStamp?.stepCount,
+            lastModifiedTime: summaryStamp?.lastModifiedTime,
             baseRootPath: base.path
         )
     }
@@ -813,6 +820,18 @@ public enum AntigravityContextExporter {
 }
 
 extension AntigravityPluginCore: AgentContextExporting {
+    public func exportChatHistory(sessionID: String, projectPath _: String, invocation: AgentResumeInvocation?) async throws -> AgentHandoffExport {
+        guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else {
+            throw AgentHandoffExportError("Custom Antigravity app-data directories are not supported for native chat.")
+        }
+        let root = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
+        @Dependency(AntigravityTranscriptClient.self) var transcripts
+        let located = try await transcripts.locateLiveTranscript(root, sessionID)
+        // This snapshot is display-only. Supplying an idle summary here would
+        // incorrectly prevent reading public output while the Agent works.
+        return try AntigravityContextExporter.export(sessionID: sessionID, filePath: located.transcriptPath)
+    }
+
     public func exportHandoffHistory(
         sessionID: String,
         projectPath _: String,

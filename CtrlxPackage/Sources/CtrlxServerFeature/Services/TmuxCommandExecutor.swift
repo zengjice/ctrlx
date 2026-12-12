@@ -150,6 +150,7 @@ public actor TmuxCommandExecutor {
                  .installCtrlXAppUpdate,
                  .manageAgentWorkflows,
                  .manageOrbieChat,
+                 .manageAgentChat,
                  .browseFiles,
                  .browseBrowser,
                  .browseSimulator,

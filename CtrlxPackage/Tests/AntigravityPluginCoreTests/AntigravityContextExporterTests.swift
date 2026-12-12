@@ -74,6 +74,22 @@ struct AntigravityContextExporterTests {
             _ = try AntigravityContextExporter.verifyIdleAndLocateTranscript(geminiRoot: root.path, sessionID: sessionID)
         }
 
+        // Chat may inspect public output while running; handoff remains idle-only.
+        do {
+            let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+            let invocation = AgentResumeInvocation(executable: "/bin/agy", arguments: [], configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": root.path])
+            try await withDependencies {
+                $0[AntigravityTranscriptClient.self] = .liveValue
+            } operation: {
+                let live = try await core.exportChatHistory(sessionID: sessionID, projectPath: "/repo", invocation: invocation)
+                #expect(live.items.last?.text == "Exporter implemented and tested.")
+                #expect(!live.items.contains { $0.text.contains("Subagent") || $0.text.contains("Injected hook") })
+                await #expect(throws: AgentHandoffExportError.self) {
+                    try await core.exportHandoffHistory(sessionID: sessionID, projectPath: "/repo", invocation: invocation)
+                }
+            }
+        }
+
         // Mark idle and re-test full export + plugin core integration.
         try FileManager.default.removeItem(atPath: summaryPath)
         try createSummaryDB(at: summaryPath, conversationID: sessionID, status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: 0, stepCount: 8)

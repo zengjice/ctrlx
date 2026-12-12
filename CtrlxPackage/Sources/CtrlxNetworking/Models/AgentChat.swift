@@ -1,0 +1,175 @@
+import Foundation
+
+public enum AgentChatWire {
+    public static let version = 1
+    public static let engineIDs: Set = ["codex", "traex", "claude-code", "antigravity"]
+    public static let maximumInputBytes = OrbieChatWire.maximumInputBytes
+    public static let maximumRequestBytes = 256 * 1_024
+    public static let pageSize = 12
+    public static let previewBytes = 4_096
+    public static let textChunkBytes = 8_192
+}
+
+/// Pane identity locates the terminal; conversation identity prevents a reused
+/// pane from silently showing or writing another Agent conversation.
+public struct AgentChatTarget: Codable, Equatable, Sendable {
+    public let workspacePane: WorkspacePaneIdentity
+    public let pluginID: String
+    public let conversationID: String?
+
+    public init(workspacePane: WorkspacePaneIdentity, pluginID: String, conversationID: String?) {
+        self.workspacePane = workspacePane
+        self.pluginID = pluginID
+        self.conversationID = conversationID?.isEmpty == false ? conversationID : nil
+    }
+}
+
+public enum AgentChatTextPart: String, Codable, Sendable {
+    case input
+    case answer
+    case activity
+    case issue
+}
+
+public struct AgentChatTextReference: Codable, Equatable, Sendable {
+    public let messageID: UUID
+    public let part: AgentChatTextPart
+    public let byteCount: Int
+    public let sha256: String
+    public let activityID: String?
+
+    public init(messageID: UUID, part: AgentChatTextPart, byteCount: Int, sha256: String, activityID: String? = nil) {
+        self.messageID = messageID
+        self.part = part
+        self.byteCount = byteCount
+        self.sha256 = sha256
+        self.activityID = activityID
+    }
+}
+
+/// A saved delivery that reserves this pane, possibly from a replaced process.
+/// It is separate from the current conversation's history and file context.
+public struct AgentChatPendingMessage: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let instance: AgentWorkflowInstance
+
+    public init(id: UUID, instance: AgentWorkflowInstance) {
+        self.id = id
+        self.instance = instance
+    }
+}
+
+public struct ManageAgentChat: CommandSpec, Equatable {
+    public typealias Response = CommandResponseMessage
+
+    public enum Operation: Codable, Equatable, Sendable {
+        case snapshot(endingBefore: UUID?)
+        case send(id: UUID, text: String)
+        case receipt(UUID)
+        case stopWaiting(AgentChatPendingMessage)
+        case respond(requestID: String, response: AgentResponse)
+        case interrupt
+        case text(AgentChatTextReference, offset: Int)
+        case models(refresh: Bool, selection: AgentModelSelection?, expectedSelection: AgentModelSelection?, runtimeID: String?)
+
+        public var isMutation: Bool {
+            switch self {
+            case .send,
+                 .stopWaiting,
+                 .respond,
+                 .interrupt: true
+            case let .models(_, selection, _, _): selection != nil
+            default: false
+            }
+        }
+    }
+
+    public let version: Int
+    public let target: AgentChatTarget
+    public let expectedHostID: UUID?
+    public let expectedInstance: AgentWorkflowInstance?
+    public let operation: Operation
+
+    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version) {
+        self.version = version
+        self.target = target
+        self.expectedHostID = expectedHostID
+        self.expectedInstance = expectedInstance
+        self.operation = operation
+    }
+
+    public var commandType: CommandType {
+        .manageAgentChat(self)
+    }
+
+    public var maximumEncodedBytes: Int {
+        AgentChatWire.maximumRequestBytes
+    }
+}
+
+public struct AgentChatSnapshot: Codable, Equatable, Sendable {
+    public let hostID: UUID
+    public let instance: AgentWorkflowInstance
+    public var messages: [RichChatMessage] = []
+    public var textReferences: [AgentChatTextReference] = []
+    public var olderPageBeforeID: UUID?
+    public var historyIssue: String?
+    public var inputIssue: String?
+    public var pendingMessage: AgentChatPendingMessage?
+    public var workflowID: UUID?
+    public var form: AgentChatForm?
+    public var fileContext: RepositoryFileContext?
+
+    public init(hostID: UUID, instance: AgentWorkflowInstance) {
+        self.hostID = hostID
+        self.instance = instance
+    }
+}
+
+public struct AgentChatForm: Codable, Equatable, Sendable {
+    public let requestID: String
+    public let request: AgentResponseRequest
+
+    public static func accepts(_ response: AgentResponse, for request: AgentResponseRequest) -> Bool {
+        switch (request, response) {
+        case (.askUserQuestion, .askUserQuestion),
+             (.permission, .permission),
+             (.approvePlan, .approvePlan): true
+        default: false
+        }
+    }
+
+    public init(requestID: String, request: AgentResponseRequest) {
+        self.requestID = requestID
+        self.request = request
+    }
+}
+
+public struct AgentChatTextPage: Codable, Equatable, Sendable {
+    public let reference: AgentChatTextReference
+    public let offset: Int
+    public let text: String
+    public let nextOffset: Int?
+
+    public init(reference: AgentChatTextReference, offset: Int, text: String, nextOffset: Int?) {
+        self.reference = reference
+        self.offset = offset
+        self.text = text
+        self.nextOffset = nextOffset
+    }
+}
+
+public struct AgentChatResponse: Codable, Equatable, Sendable {
+    public let version: Int
+    public let hostID: UUID
+    public var snapshot: AgentChatSnapshot?
+    public var text: AgentChatTextPage?
+    public var acceptedMessageID: UUID?
+    public var acceptedMessageFailed: Bool?
+    public var models: AgentModelSnapshot?
+
+    public init(hostID: UUID) {
+        self.version = AgentChatWire.version
+        self.hostID = hostID
+    }
+}

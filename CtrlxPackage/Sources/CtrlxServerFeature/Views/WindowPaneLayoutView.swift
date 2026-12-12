@@ -221,6 +221,15 @@ struct WindowPaneLayoutView: View {
             }
             .id("\(paneInfo.tmuxServerID ?? ""):\(paneState.workspaceIdentity?.paneID.uuidString ?? paneState.paneId)")
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId))
+            .agentChat(endpoint: coordinator.agentChatEndpoint(for: paneState), isActive: isSingle || isActiveInTmux, onActivate: {
+                let target = paneState.paneId, identity = paneState.workspaceIdentity
+                Task {
+                    do { try await tmuxService.selectPane(target, expectedWorkspacePane: identity) }
+                    catch { print("Failed to select Agent chat pane: \(error)") }
+                }
+            }, fileSource: { instance in
+                .local(paneID: instance.paneID, tmux: coordinator.tmuxService, windows: windowManager, expectedWorkspacePane: instance.workspacePane)
+            })
             .overlay(alignment: .top) {
                 if let status = paneState.workflow, status.canContinueInterruptedStep == true {
                     AgentWorkflowContinuationBanner(status: status, endpoint: coordinator.localWorkflowEndpoint())

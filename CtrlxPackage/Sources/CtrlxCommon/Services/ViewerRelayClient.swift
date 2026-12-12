@@ -148,6 +148,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsDashboard = false
     public private(set) var hostAgentWorkflowVersion: Int?
     public private(set) var hostOrbieChatVersion: Int?
+    public private(set) var hostAgentChatVersion: Int?
     public private(set) var hostWorkflowAgentPluginIDs: Set<String> = []
     public private(set) var simulatorTabs: [RemoteSimulatorTab] = []
     /// Whether the Host can check and install a macOS CtrlX app update.
@@ -681,6 +682,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to hand off conversations across Agents."))
         case .retryAgentHandoffDelivery where !hostSupportsAgentHandoff:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to retry Agent handoff delivery."))
+        case .manageAgentChat where hostAgentChatVersion != AgentChatWire.version:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Agent chat."))
         case .manageOrbieChat where hostOrbieChatVersion != OrbieChatWire.version:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to chat with Orbie."))
         case .manageAgentWorkflows where hostAgentWorkflowVersion != AgentWorkflowWire.version:
@@ -1008,6 +1011,8 @@ final public class ViewerRelayClient {
         case let .resourceTab(spec):
             guard hostSupportsIndependentResources else { return false }
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
+        case let .manageAgentChat(spec):
+            return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
         case let .manageOrbieChat(spec):
             return (try? await sendCommand(spec, paneId: paneId).get()) != nil
         case let .manageAgentWorkflows(spec):
@@ -1564,6 +1569,7 @@ final public class ViewerRelayClient {
             hostSupportsDashboard = sessionState.supportsDashboard == true
             hostAgentWorkflowVersion = sessionState.agentWorkflowVersion
             hostOrbieChatVersion = sessionState.orbieChatVersion
+            hostAgentChatVersion = sessionState.agentChatVersion
             hostWorkflowAgentPluginIDs = Set(sessionState.workflowAgentPluginIDs ?? [])
             simulatorTabs = sessionState.simulatorTabs ?? []
             hostSupportsTerminalFit = sessionState.supportsTerminalFit == true
@@ -2229,6 +2235,7 @@ final public class ViewerRelayClient {
         hostSupportsDashboard = false
         hostAgentWorkflowVersion = nil
         hostOrbieChatVersion = nil
+        hostAgentChatVersion = nil
         hostWorkflowAgentPluginIDs = []
         hostSupportsPaneBrowser = false
         hostSupportsAgentImageInput = false

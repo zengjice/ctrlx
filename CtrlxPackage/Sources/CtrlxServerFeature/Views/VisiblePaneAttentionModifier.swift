@@ -9,6 +9,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
     let paneId: String
     var connection: ViewerConnection?
 
+    @Environment(\.agentChatTerminalVisible) private var terminalVisible
     @Environment(AppCoordinator.self) private var coordinator
     @State private var isVisible = false
 
@@ -38,6 +39,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
                 windowManager: coordinator.windowManager,
                 remoteStore: coordinator.remoteRoomStore
             )) { markHandledIfActive() }
+            .onChange(of: terminalVisible) { markHandledIfActive() }
             .onChange(of: canAcknowledge) { markHandledIfActive() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 markHandledIfActive()
@@ -46,7 +48,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
 
     private func markHandledIfActive() {
         guard
-            canAcknowledge, target.markHandledIfNeeded(
+            terminalVisible, canAcknowledge, target.markHandledIfNeeded(
                 isVisible: isVisible,
                 isAppActive: NSApp.isActive,
                 windowManager: coordinator.windowManager,

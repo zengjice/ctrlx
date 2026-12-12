@@ -72,7 +72,7 @@ public extension WebSocketMessage {
                 .preview
             } else if response.fileBrowser != nil {
                 .file
-            } else if response.dashboard != nil || response.orbieChat != nil || response.agentWorkflow != nil {
+            } else if response.dashboard != nil || response.orbieChat != nil || response.agentChat != nil || response.agentWorkflow != nil {
                 .background
             } else {
                 .interactive
@@ -84,6 +84,7 @@ public extension WebSocketMessage {
             case .browseFiles: .file
             case .readDashboard: .background
             case let .manageOrbieChat(request): request.operation.isMutation ? .interactive : .background
+            case let .manageAgentChat(request): request.operation.isMutation ? .interactive : .background
             case let .manageAgentWorkflows(request): request.operation.isMutation ? .interactive : .background
             default: .interactive
             }

@@ -127,6 +127,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsDashboard: Bool?
     public let agentWorkflowVersion: Int?
     public let orbieChatVersion: Int?
+    public let agentChatVersion: Int?
     public let orbieChatTargets: [OrbieChatTarget]?
     public let workflowAgentPluginIDs: [String]?
     private let legacySimulatorTabs: [RemoteSimulatorTab]?
@@ -217,6 +218,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsDashboard
         case agentWorkflowVersion
         case orbieChatVersion
+        case agentChatVersion
         case orbieChatTargets
         case workflowAgentPluginIDs
         case legacySimulatorTabs = "simulatorTabs"
@@ -273,6 +275,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsDashboard: Bool? = nil,
         agentWorkflowVersion: Int? = nil,
         orbieChatVersion: Int? = nil,
+        agentChatVersion: Int? = nil,
         orbieChatTargets: [OrbieChatTarget]? = nil,
         workflowAgentPluginIDs: [String]? = nil,
         simulatorTabs: [RemoteSimulatorTab]? = nil,
@@ -360,6 +363,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsDashboard = supportsDashboard
         self.agentWorkflowVersion = agentWorkflowVersion
         self.orbieChatVersion = orbieChatVersion
+        self.agentChatVersion = agentChatVersion
         self.orbieChatTargets = orbieChatTargets
         self.workflowAgentPluginIDs = workflowAgentPluginIDs
         self.legacySimulatorTabs = simulatorTabs
@@ -421,6 +425,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsDashboard: supportsDashboard,
             agentWorkflowVersion: agentWorkflowVersion,
             orbieChatVersion: orbieChatVersion,
+            agentChatVersion: agentChatVersion,
             orbieChatTargets: orbieChatTargets,
             workflowAgentPluginIDs: workflowAgentPluginIDs,
             simulatorTabs: legacySimulatorTabs,

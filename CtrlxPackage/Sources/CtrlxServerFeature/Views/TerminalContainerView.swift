@@ -65,6 +65,7 @@ struct TerminalContainerView: NSViewRepresentable {
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
     @Environment(\.terminalContentMenu) private var contextMenu
+    @Environment(\.agentChatTerminalVisible) private var agentChatTerminalVisible
 
     private var openPathAction: (@MainActor (String, NSEvent.ModifierFlags) -> Void)? {
         guard let openFileLink else { return nil }
@@ -84,7 +85,7 @@ struct TerminalContainerView: NSViewRepresentable {
         // Same applies to isEditorActive: if a pane tile is (re)created while an editor
         // session is already active on that pane (e.g., tab switch), viewDidMoveToWindow
         // would otherwise auto-grab focus before updateNSView flips the flag.
-        coordinator.terminalView.autoFocusEnabled = autoFocus
+        coordinator.terminalView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
         coordinator.terminalView.showsFocusIndicator = showsFocusIndicator
         coordinator.terminalView.isEditorActive =
             editorSessionManager.session(for: paneState.paneId) != nil
@@ -110,11 +111,18 @@ struct TerminalContainerView: NSViewRepresentable {
         coordinator.terminalView.onFocusRestored = { viewportInteraction?(nil, paneState.paneId, .focus) }
         coordinator.bindQuickActions(quickActions, onFocus: onFocus)
 
-        quickActions?.applyRequestedFocus(to: coordinator.terminalView, hostID: nil, paneID: paneState.paneId, autoFocus: autoFocus)
+        quickActions?.applyRequestedFocus(to: coordinator.terminalView, hostID: nil, paneID: paneState.paneId, autoFocus: autoFocus && agentChatTerminalVisible)
+        coordinator.terminalView.autoFocusEnabled = coordinator.terminalView.autoFocusEnabled && agentChatTerminalVisible
         return coordinator.terminalView
     }
 
     func updateNSView(_ nsView: InteractiveTerminalView, context: Context) {
+        let wasHidden = nsView.isHidden
+        nsView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
+        nsView.isHidden = !agentChatTerminalVisible
+        if wasHidden, agentChatTerminalVisible, autoFocus, nsView.window?.isKeyWindow == true {
+            nsView.focusTerminal()
+        }
         let coordinator = context.coordinator
 
         nsView.showsFocusIndicator = showsFocusIndicator
@@ -125,7 +133,7 @@ struct TerminalContainerView: NSViewRepresentable {
         nsView.isEditorActive = editorActive
 
         // When editor just closed, restore focus to the terminal
-        if wasEditorActive, !editorActive {
+        if wasEditorActive, !editorActive, agentChatTerminalVisible {
             nsView.focusTerminal()
         }
 
@@ -155,7 +163,8 @@ struct TerminalContainerView: NSViewRepresentable {
 
         // Check for dimension changes from pane state (updated after %layout-change)
         coordinator.handleExternalDimensionChange(width: paneState.width, height: paneState.height)
-        quickActions?.applyRequestedFocus(to: nsView, hostID: nil, paneID: paneState.paneId, autoFocus: autoFocus)
+        quickActions?.applyRequestedFocus(to: nsView, hostID: nil, paneID: paneState.paneId, autoFocus: autoFocus && agentChatTerminalVisible)
+        nsView.autoFocusEnabled = nsView.autoFocusEnabled && agentChatTerminalVisible
     }
 
     static func dismantleNSView(_ nsView: InteractiveTerminalView, coordinator: Coordinator) {

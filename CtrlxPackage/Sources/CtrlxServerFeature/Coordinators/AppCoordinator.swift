@@ -172,6 +172,7 @@
         @ObservationIgnored var agentRoleRecovery: AgentRoleRecovery?
         @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
+        @ObservationIgnored var agentChatHistory = AgentChatHistory()
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
         @ObservationIgnored var agentWorkflowPresentationTask: Task<Void, Never>?
@@ -2562,7 +2563,7 @@
 
         // MARK: - Plugin Runtime Host Send Sinks
 
-        private func deliverPluginResponse(
+        func deliverPluginResponse(
             pluginID: String,
             sessionID: String,
             requestID: String,
@@ -3821,6 +3822,12 @@
                         return try CommandResponseMessage(commandId: command.id, success: true, resourceTab: await self.handleResourceTab(spec))
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
+                if case let .manageAgentChat(spec) = command.command {
+                    guard let self, let senderKeyID = connectionManager?.connection(for: viewerId)?.e2eeService.keyId else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        return try await CommandResponseMessage(commandId: command.id, success: true, agentChat: self.handleAgentChat(spec, commandID: command.id, senderKeyID: senderKeyID))
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
                 if case let .manageOrbieChat(spec) = command.command {
                     guard let self, let senderKeyID = connectionManager?.connection(for: viewerId)?.e2eeService.keyId else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
@@ -4423,6 +4430,7 @@
                     supportsDashboard: true,
                     agentWorkflowVersion: AgentWorkflowWire.version,
                     orbieChatVersion: OrbieChatWire.version,
+                    agentChatVersion: AgentChatWire.version,
                     orbieChatTargets: await self?.orbieChatTargets,
                     workflowAgentPluginIDs: await self?.workflowAgentPluginIDs(),
                     simulatorTabs: await self?.agentSimulator.sharedSimulatorTabs.filter { $0.resourceSessionID == nil },

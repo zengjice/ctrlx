@@ -142,6 +142,7 @@
         @State private var creationSheetIsPresented = false
         @State private var isCreatingWindow = false
         @State private var restartingAgentPaneIDs: Set<String> = []
+        @State private var chatPaneIDs: Set<String> = []
         /// Follow and fit the returned pane independently of snapshot arrival order.
         @State private var windowCreation = NewRoomCreation()
 
@@ -565,11 +566,11 @@
             ))
             .modifier(TerminalVoiceInputOverlay(
                 session: voiceSession, context: activePhraseContext,
-                isSuspended: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil || quickActionPresentation.isPresented,
+                isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || notesPresentation != nil || quickActionPresentation.isPresented,
                 insert: insertVoiceTranscript
             ))
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if terminalIsVisible, window != nil {
+                if terminalIsVisible, window != nil, !chatPaneIDs.contains(activePaneId ?? "") {
                     TerminalKeyboardBar(
                         voiceSession: voiceSession,
                         relayClient: relayClient,
@@ -2199,7 +2200,7 @@
                 }
                 // Response view for active pane's Claude session (full width, above layout)
                 if
-                    terminalIsVisible,
+                    terminalIsVisible, !chatPaneIDs.contains(activePaneId ?? ""),
                     let activeService,
                     let responseState = activeService.responseState,
                     AgentInputPresentation.showsResponseForm(
@@ -2340,118 +2341,135 @@
         private func paneTerminal(pane: PaneState, windowName: String, windowID: String) -> some View {
             let preparationID = annotationHandoff.request?.id
             let fitWindowID = window?.stableId
-            return RemoteWorkspaceRecoveryView(pane: pane, client: relayClient) {
-                LiveTerminalView(
-                    paneId: pane.paneId,
-                    hostId: hostId,
-                    voiceInputPaneMetadata: VoiceInputPaneMetadata(pane: pane),
-                    scrollingAgentID: pane.agentSession?.pluginID,
-                    codexQuestionID: pane.codexQuestionID,
-                    responseState: .constant(nil),
-                    terminalTitle: Binding(
-                        get: { terminalTitles[pane.paneId] },
-                        set: { terminalTitles[pane.paneId] = $0 }
-                    ),
-                    clipboardContent: Binding(
-                        get: { clipboardContents[pane.paneId] },
-                        set: { clipboardContents[pane.paneId] = $0 }
-                    ),
-                    isConnected: relayClient.isHostConnected,
-                    hideNavigationBar: false,
-                    showsInputControls: false,
-                    showCopyButton: false,
-                    isActive: terminalIsVisible && pane.paneId == activePaneId,
-                    isInputSuspended: terminalInputSuspension.external,
-                    isQuickActionInputSuspended: terminalInputSuspension.quickActionEditor,
-                    isViewportMeasurementSuspended: terminalHeightWhileShowingTabPanel != nil,
-                    parentKeyboardRequested: isKeyboardActive,
-                    mouseReportingEnabled: mouseReportingPaneIDs.contains(pane.paneId),
-                    onKeyboardRequest: { requested in
-                        if requested {
-                            automaticTabFit.cancelKeyboardDismissal()
+            let connection = connectionManager.connection(for: hostId)
+            return AgentChatPane(endpoint: connection.flatMap { .remote(pane: pane, connection: $0) }, isActive: pane.paneId == activePaneId, onActivate: {
+                let binding = relayClient.workspaceInputState.binding(paneID: pane.paneId)
+                Task { _ = await relayClient.sendCommand(SelectTmuxPane(), paneId: pane.paneId, inputBinding: binding) }
+            }, fileSource: { instance in
+                guard let current = connectionManager.connection(for: hostId) else { throw AgentWorkflowError("The Host is offline.") }
+                return .remote(hostID: hostId, paneID: instance.paneID, connection: current)
+            }, onModeChange: { chat in
+                if chat {
+                    chatPaneIDs.insert(pane.paneId)
+                    isKeyboardActive = false
+                } else {
+                    chatPaneIDs.remove(pane.paneId)
+                }
+            }) { terminalVisible in
+                RemoteWorkspaceRecoveryView(pane: pane, client: relayClient) {
+                    LiveTerminalView(
+                        paneId: pane.paneId,
+                        hostId: hostId,
+                        voiceInputPaneMetadata: VoiceInputPaneMetadata(pane: pane),
+                        scrollingAgentID: pane.agentSession?.pluginID,
+                        codexQuestionID: pane.codexQuestionID,
+                        responseState: .constant(nil),
+                        terminalTitle: Binding(
+                            get: { terminalTitles[pane.paneId] },
+                            set: { terminalTitles[pane.paneId] = $0 }
+                        ),
+                        clipboardContent: Binding(
+                            get: { clipboardContents[pane.paneId] },
+                            set: { clipboardContents[pane.paneId] = $0 }
+                        ),
+                        isConnected: relayClient.isHostConnected,
+                        hideNavigationBar: false,
+                        showsInputControls: false,
+                        showCopyButton: false,
+                        isActive: terminalVisible && terminalIsVisible && pane.paneId == activePaneId,
+                        isInputSuspended: terminalInputSuspension.external,
+                        isQuickActionInputSuspended: terminalInputSuspension.quickActionEditor,
+                        isViewportMeasurementSuspended: !terminalVisible || terminalHeightWhileShowingTabPanel != nil,
+                        parentKeyboardRequested: terminalVisible && isKeyboardActive,
+                        mouseReportingEnabled: mouseReportingPaneIDs.contains(pane.paneId),
+                        onKeyboardRequest: { requested in
+                            guard terminalVisible else { return }
+                            if requested {
+                                automaticTabFit.cancelKeyboardDismissal()
+                            }
+                            isKeyboardActive = requested
+                        },
+                        settings: settings,
+                        telemetry: pane.telemetry,
+                        // Tiled panes pass `responseState: .constant(nil)`, so no response
+                        // form is shown here and the submit closure is never invoked.
+                        submitResponse: { _ in false },
+                        onTerminalInputQueued: { terminalInputRevision &+= 1 },
+                        onCancelVoiceInput: {
+                            guard terminalIsVisible, pane.paneId == activePaneId else { return false }
+                            return voiceSession.cancelIfPresented()
+                        },
+                        onPasteImage: { image in
+                            guard terminalIsVisible, activePaneId == pane.paneId else { return }
+                            clipboardImagePaste = TerminalImagePasteRequest(paneId: pane.paneId, image: image)
+                        },
+                        onVoiceInputContextProviderChange: { provider in
+                            if let provider {
+                                voiceInputContextProviders[pane.paneId] = provider
+                            } else {
+                                voiceInputContextProviders.removeValue(forKey: pane.paneId)
+                            }
+                        },
+                        onCursorNavigationCancellationChange: { cancellation in
+                            cursorNavigationCancellations[pane.paneId] = cancellation
+                        },
+                        onExternalInputSenderChange: { sender in
+                            externalInputSenders[pane.paneId] = sender
+                        },
+                        onTerminalInputReadinessChange: { readiness in
+                            terminalInputReadiness[pane.paneId] = readiness
+                        },
+                        onInputPresentationChange: { input in
+                            keyboardDismissalInputs.update(
+                                input, paneID: pane.paneId, activePaneID: activePaneId,
+                                fit: &automaticTabFit
+                            )
+                        },
+                        onCopyActionChange: { action in
+                            terminalCopyActions[pane.paneId] = action
+                        },
+                        onCopyPresentationChange: { presented in
+                            if presented {
+                                copySnapshotPaneID = pane.paneId
+                            } else if copySnapshotPaneID == pane.paneId {
+                                copySnapshotPaneID = nil
+                            }
+                        },
+                        onLinkOrAlertPresentationChange: { presented in
+                            if presented {
+                                terminalLinkOrAlertPaneIDs.insert(pane.paneId)
+                            } else {
+                                terminalLinkOrAlertPaneIDs.remove(pane.paneId)
+                            }
+                        },
+                        onViewportGridChange: { grid in
+                            if viewportGrids[pane.paneId] != grid {
+                                viewportGrids[pane.paneId] = grid
+                            }
+                        },
+                        onKeyboardDismissed: {
+                            guard
+                                canFitAfterKeyboardDismissal,
+                                activePaneId == pane.paneId, let fitWindowID,
+                                window?.stableId == fitWindowID else { return }
+                            requestAutomaticTabFit(windowID: fitWindowID, requiresHiddenKeyboard: true)
+                        },
+                        onSwitchWindow: { selectAdjacentWindow(from: windowID, direction: $0) },
+                        preparationID: preparationID,
+                        onPresentationChange: { status in
+                            if let preparationID {
+                                annotationHandoff.update(status, paneID: pane.paneId, requestID: preparationID)
+                            }
                         }
-                        isKeyboardActive = requested
-                    },
-                    settings: settings,
-                    telemetry: pane.telemetry,
-                    // Tiled panes pass `responseState: .constant(nil)`, so no response
-                    // form is shown here and the submit closure is never invoked.
-                    submitResponse: { _ in false },
-                    onTerminalInputQueued: { terminalInputRevision &+= 1 },
-                    onCancelVoiceInput: {
-                        guard terminalIsVisible, pane.paneId == activePaneId else { return false }
-                        return voiceSession.cancelIfPresented()
-                    },
-                    onPasteImage: { image in
-                        guard terminalIsVisible, activePaneId == pane.paneId else { return }
-                        clipboardImagePaste = TerminalImagePasteRequest(paneId: pane.paneId, image: image)
-                    },
-                    onVoiceInputContextProviderChange: { provider in
-                        if let provider {
-                            voiceInputContextProviders[pane.paneId] = provider
-                        } else {
-                            voiceInputContextProviders.removeValue(forKey: pane.paneId)
-                        }
-                    },
-                    onCursorNavigationCancellationChange: { cancellation in
-                        cursorNavigationCancellations[pane.paneId] = cancellation
-                    },
-                    onExternalInputSenderChange: { sender in
-                        externalInputSenders[pane.paneId] = sender
-                    },
-                    onTerminalInputReadinessChange: { readiness in
-                        terminalInputReadiness[pane.paneId] = readiness
-                    },
-                    onInputPresentationChange: { input in
-                        keyboardDismissalInputs.update(
-                            input, paneID: pane.paneId, activePaneID: activePaneId,
-                            fit: &automaticTabFit
-                        )
-                    },
-                    onCopyActionChange: { action in
-                        terminalCopyActions[pane.paneId] = action
-                    },
-                    onCopyPresentationChange: { presented in
-                        if presented {
-                            copySnapshotPaneID = pane.paneId
-                        } else if copySnapshotPaneID == pane.paneId {
-                            copySnapshotPaneID = nil
-                        }
-                    },
-                    onLinkOrAlertPresentationChange: { presented in
-                        if presented {
-                            terminalLinkOrAlertPaneIDs.insert(pane.paneId)
-                        } else {
-                            terminalLinkOrAlertPaneIDs.remove(pane.paneId)
-                        }
-                    },
-                    onViewportGridChange: { grid in
-                        if viewportGrids[pane.paneId] != grid {
-                            viewportGrids[pane.paneId] = grid
-                        }
-                    },
-                    onKeyboardDismissed: {
-                        guard
-                            canFitAfterKeyboardDismissal,
-                            activePaneId == pane.paneId, let fitWindowID,
-                            window?.stableId == fitWindowID else { return }
-                        requestAutomaticTabFit(windowID: fitWindowID, requiresHiddenKeyboard: true)
-                    },
-                    onSwitchWindow: { selectAdjacentWindow(from: windowID, direction: $0) },
-                    preparationID: preparationID,
-                    onPresentationChange: { status in
-                        if let preparationID {
-                            annotationHandoff.update(status, paneID: pane.paneId, requestID: preparationID)
-                        }
+                    )
+                    .environment(relayClient)
+                }
+                .overlay(alignment: .top) {
+                    if
+                        let status = pane.workflow, status.canContinueInterruptedStep == true,
+                        let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
+                        AgentWorkflowContinuationBanner(status: status, endpoint: .remote(host, manager: connectionManager))
                     }
-                )
-                .environment(relayClient)
-            }
-            .overlay(alignment: .top) {
-                if
-                    let status = pane.workflow, status.canContinueInterruptedStep == true,
-                    let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
-                    AgentWorkflowContinuationBanner(status: status, endpoint: .remote(host, manager: connectionManager))
                 }
             }
         }
@@ -2586,7 +2604,7 @@
         }
 
         private func markVisibleTerminalHandled() {
-            guard canAcknowledgeCompletion, let activeService, activeService.paneId == activePaneId else { return }
+            guard canAcknowledgeCompletion, !chatPaneIDs.contains(activePaneId ?? ""), let activeService, activeService.paneId == activePaneId else { return }
             activeService.markHandledIfNeeded()
         }
 
@@ -2655,7 +2673,7 @@
                 paneID: pane?.paneId,
                 inputRevision: terminalInputRevision,
                 isConnected: relayClient.isHostConnected,
-                isInputAvailable: scenePhase == .active
+                isInputAvailable: scenePhase == .active && !chatPaneIDs.contains(activePaneId ?? "")
                     && pane.map { terminalInputReadiness[$0.paneId]?() == true } == true,
                 hasExternalEditor: pane?.editorSession != nil,
                 hasBlockingForm: pane?.agentSession?.state.openForm?.request.isBlocking == true
@@ -2686,7 +2704,7 @@
                 paneID: activePaneId,
                 session: pane?.agentSession,
                 isConnected: relayClient.isHostConnected,
-                isInputAvailable: scenePhase == .active
+                isInputAvailable: scenePhase == .active && !chatPaneIDs.contains(activePaneId ?? "")
                     && pane.map { terminalInputReadiness[$0.paneId]?() == true } == true,
                 hasExternalEditor: pane?.editorSession != nil,
                 inputRevision: terminalInputRevision

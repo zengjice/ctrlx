@@ -35,10 +35,8 @@
         @State private var files: FilesPresentation?
         @State private var attachmentList: [OrbieChatAttachment]?
         @State private var pendingAttachment: OrbieChatAttachment?
-        @State private var models: AgentModelSnapshot?
         @State private var modelTarget: OrbieChatSnapshot?
         @State private var showsModels = false
-        @State private var modelsRevision = 0
         @State private var orbiterOptions: AgentWorkflowAgentCreation?
         @State private var orbiterTarget: OrbieChatSnapshot?
         @State private var showsOrbiters = false
@@ -655,92 +653,22 @@
         private func loadModels() {
             guard let captured = snapshot else { return }
             modelTarget = captured
-            models = nil
             error = nil
             showsModels = true
         }
 
+        @ViewBuilder
         private var modelSheet: some View {
-            NavigationStack {
-                List {
-                    if let models {
-                        if let reason = models.unavailableReason {
-                            Text(reason).foregroundStyle(.secondary)
-                        }
-                        if let warning = models.catalogWarning {
-                            Text(warning).font(.caption).foregroundStyle(.secondary)
-                        }
-                        ForEach(models.models) { model in
-                            Section(model.name) {
-                                if model.efforts.isEmpty {
-                                    Button(model.name) { chooseModel(.init(model: model.id, effort: nil), current: models) }
-                                        .disabled(working || models.unavailableReason != nil)
-                                } else {
-                                    ForEach(model.efforts, id: \.self) { effort in
-                                        Button {
-                                            chooseModel(.init(model: model.id, effort: effort), current: models)
-                                        } label: {
-                                            HStack {
-                                                Text(effort.capitalized)
-                                                Spacer()
-                                                if models.selection == .init(model: model.id, effort: effort) {
-                                                    Symbols.checkmark.image
-                                                }
-                                            }
-                                        }.disabled(working || models.unavailableReason != nil)
-                                    }
-                                }
-                            }
-                        }
-                    } else if error == nil {
-                        ProgressView("Reading Agent model…")
-                    }
-                    if let error {
-                        Text(error).foregroundStyle(.red)
-                    }
+            if let target = modelTarget, let instance = target.instance {
+                ChatModelPicker(instance: instance) { request in
+                    guard !working else { throw AgentWorkflowError("Another Agent operation is in progress.") }
+                    let response = try await endpoint.request(
+                        .models(conversationID: target.conversationID, refresh: request.refresh, selection: request.selection, expectedSelection: request.expectedSelection, runtimeID: request.runtimeID),
+                        hostID: target.hostID, instance: instance
+                    )
+                    guard let models = response.models else { throw AgentWorkflowError("The Host returned no model controls.") }
+                    return models
                 }
-                .navigationTitle("Model and Reasoning")
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showsModels = false } } }
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Refresh") { models = nil
-                            error = nil
-                            modelsRevision += 1
-                        }.disabled(working || !endpoint.isConnected)
-                    }
-                }
-                .task(id: modelsRevision) {
-                    guard let target = modelTarget else { return }
-                    do {
-                        models = try await endpoint.request(
-                            .models(conversationID: target.conversationID, refresh: true, selection: nil, expectedSelection: nil, runtimeID: nil),
-                            hostID: target.hostID,
-                            instance: target.instance
-                        ).models
-                    } catch { self.error = error.localizedDescription }
-                }
-            }
-        }
-
-        private func chooseModel(_ selection: AgentModelSelection, current: AgentModelSnapshot) {
-            guard let target = modelTarget, !working else { return }
-            working = true
-            Task {
-                defer { working = false }
-                do {
-                    models = try await endpoint.request(
-                        .models(
-                            conversationID: target.conversationID,
-                            refresh: false,
-                            selection: selection,
-                            expectedSelection: current.selection,
-                            runtimeID: current.runtimeID
-                        ),
-                        hostID: target.hostID,
-                        instance: target.instance
-                    ).models
-                    error = nil
-                } catch { self.error = error.localizedDescription }
             }
         }
     }

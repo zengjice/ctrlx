@@ -2613,6 +2613,60 @@ versions, and Host/Viewer/Relay wire compatibility are separate contracts, not
 additional copies of these CLI ranges. Range admission does not replace process,
 conversation, hook or input verification, or claim native testing of every version.
 
+### Agent Tab chat presentation (Mac Host, Mac Viewer and iOS)
+
+Each supported Agent pane has a Terminal/Chat selector. Terminal remains the
+initial presentation; the preference is local to this device and Host/pane.
+Both presentations use the same native process and conversation. The terminal
+stream remains mounted when Chat is visible. In a split window only the active
+pane may take initial editor focus. Switching presentation preserves the chat
+renderer, reading position and device-local draft.
+
+Codex, Traex, Claude Code and Antigravity provide normalized native conversation
+history through `AgentContextExporting.exportChatHistory`. This includes existing
+terminal-originated messages, rather than only messages submitted by the chat
+composer. Compacted native context is labeled; unavailable or source-truncated
+records are reported. The read-only Antigravity path may read a live transcript;
+it does not weaken the idle checks for handoff or completion verification.
+
+The encrypted `ManageAgentChat` endpoint is advertised by `SessionState.agentChatVersion`.
+Old Hosts keep Terminal mode. Every request identifies the stable workspace pane
+and plugin, with a native conversation when known. Mutations additionally require
+the expected Host, process incarnation, conversation and directory. Read-only
+snapshot discovery stays pinned to the Host and pane while allowing a replacement
+process to be discovered before its first conversation ID exists. Drafts and
+unconfirmed sends remain in their original process scope; only the same verified
+process may migrate them when its conversation ID first appears. Receipt checks
+follow discovery and cannot keep a replacement bound to its predecessor. Remote
+responses are rejected after a connection epoch change. History/model reads run
+outside the keyboard receive loop and support conditional response caching.
+
+History pages contain at most 12 messages. Large text fields are previewed on
+UTF-8 boundaries and can be loaded explicitly through SHA-256-pinned 8 KiB
+chunks; the original text is retained on the Host. Activity previews are bounded
+and remaining public activity is available through the same API. The Host checks
+the actual encrypted frame size before returning a page. Chat shares Orbie's
+rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
+composer, model picker and device-local draft store; Orbie role instructions and
+lifecycle are not part of ordinary Agent chat.
+
+Sending uses `AgentMessageService` and `AgentInputWriter`, including the existing
+empty-composer check and human-input generation guard. An uncertain send keeps
+its durable request ID and offers receipt checking; it is never automatically
+replayed. The chat draft is independent of a draft already in the native TUI.
+Snapshots separately expose the pending delivery that reserves the stable pane,
+even when its original process has been replaced and its history is not shown.
+Stop Waiting requires confirmation, the current Host/pane binding and the saved
+request ID/source binding. It releases only that delivery's wait through the
+shared message service; it never sends terminal bytes or interrupts the Agent.
+Draft text is retained, and sending again requires an explicit action and the
+usual current-process readiness checks. Old request IDs cannot stop newer waits.
+Workflow-reserved Agents, including paused runs, reject ordinary sends and model
+changes. Current questions/approvals remain answerable through the owning
+plugin's validated request ID. A large form that cannot fit the transport is
+answered in Terminal. Explicit interruption is confirmed and is unavailable
+while a Workflow reserves the Agent.
+
 ### Ordinary messages and shared Agent interaction
 
 `AgentRuntimeCatalog` coalesces the existing process/identity scan for both clients.

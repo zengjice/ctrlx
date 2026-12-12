@@ -600,6 +600,7 @@ struct OrbiePanelRedesignTests {
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[HostIdentityClient.self].load = { hostID }
+            $0[DeviceNameClient.self].current = { "Test Mac" }
         } operation: {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

@@ -231,13 +231,32 @@ actor AgentMessageService {
     }
 
     /// Stops watching; it cannot retract terminal bytes or terminate the Agent.
-    func stopWaiting(_ id: UUID) async throws {
+    func stopWaiting(_ id: UUID, expectedInstance: AgentWorkflowInstance? = nil) async throws {
         try await store.update(id) {
+            if let expectedInstance {
+                guard expectedInstance.matchesBinding($0.instance), expectedInstance.workingDirectory == $0.instance.workingDirectory else {
+                    throw AgentWorkflowError("The saved message changed. Refresh before stopping its wait.")
+                }
+            }
             guard $0.isPending, $0.nativeEvent?.kind != .failed, $0.nativeEvent?.kind != .interrupted else { return }
             $0.status = .cancelled
             $0.issue = "Stopped waiting here. The Agent may still be running; continue in its terminal."
         }
         acknowledgements.removeValue(forKey: id)?.cancel()
+    }
+
+    func pendingChatMessage(for agentID: AgentID) async throws -> AgentChatPendingMessage? {
+        try await store.pending().first { $0.agentID == agentID }.map { .init(id: $0.id, instance: $0.instance) }
+    }
+
+    func stopWaiting(_ pending: AgentChatPendingMessage, for current: AgentWorkflowInstance) async throws {
+        guard
+            current.hostID == catalog.hostID, pending.instance.agentID == current.agentID,
+            pending.instance.workspacePane.isSamePane(as: current.workspacePane) else {
+            throw AgentWorkflowError("This saved message belongs to another Host or Agent pane.")
+        }
+        // Validate the saved source, not its liveness: that process may be gone.
+        try await stopWaiting(pending.id, expectedInstance: pending.instance)
     }
 
     func receive(_ event: PluginEvent, peer: PluginIngressPeer) async throws {
