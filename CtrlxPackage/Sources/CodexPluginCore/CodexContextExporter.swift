@@ -79,7 +79,8 @@ public enum CodexContextExporter {
         sessionID: String,
         pluginID: String = CodexDistribution.codex.pluginID,
         filePath: String,
-        afterCursor: String? = nil
+        afterCursor: String? = nil,
+        budget: AgentHandoffExportBudget = .init()
     ) throws -> AgentHandoffExport {
         guard let parsedUUID = UUID(uuidString: sessionID) else {
             throw AgentHandoffExportError("Invalid Codex conversation ID.")
@@ -103,6 +104,41 @@ public enum CodexContextExporter {
         var activeUserTurns: [UserTurnRecord] = []
         var preCompactionUserTurns: [UserTurnRecord] = []
         var activeOversizedLines: [Int] = []
+
+        func validateRetainedState() throws {
+            var retained = budget
+            try retained.addRecords(contextRecords.count + activeOversizedLines.count)
+            for entry in emitted {
+                try retained.add(entry.item)
+            }
+            try retained.addRecords(pendingCalls.count + pendingPatches.count + emittedCallIDs.count)
+            for call in pendingCalls.values {
+                try retained.add(call.id)
+                try retained.add(call.command)
+                try retained.add(call.turnID)
+            }
+            for patch in pendingPatches.values {
+                try retained.add(patch.id)
+                try retained.add(patch.turnID)
+                try retained.addRecords(patch.paths.count)
+                for path in patch.paths {
+                    try retained.add(path)
+                }
+            }
+            for id in emittedCallIDs {
+                try retained.add(id)
+            }
+            for turns in [activeUserTurns, preCompactionUserTurns] {
+                try retained.addRecords(turns.count)
+                for turn in turns {
+                    try retained.add(turn.itemID)
+                    try retained.add(turn.nativeMessageID)
+                    try retained.add(turn.currentText)
+                    try retained.add(turn.currentSHA256)
+                    try retained.add(turn.digest)
+                }
+            }
+        }
 
         @discardableResult
         func appendItem(
@@ -237,7 +273,8 @@ public enum CodexContextExporter {
                         ))
                     }
                 }
-            }
+            },
+            validateRetainedState: validateRetainedState
         ) { lineNumber, lineData in
             guard let record = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                 malformedLines += 1
@@ -692,6 +729,7 @@ public enum CodexContextExporter {
             )
         }
 
+        try validateRetainedState()
         emitted.sort { lhs, rhs in
             if lhs.lineNumber != rhs.lineNumber {
                 return lhs.lineNumber < rhs.lineNumber

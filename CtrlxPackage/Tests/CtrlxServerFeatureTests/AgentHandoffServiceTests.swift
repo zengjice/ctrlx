@@ -88,17 +88,20 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
     var preCompactionUserDigests: [AgentHandoffUserDigest] = []
     var exportError: (any Error)?
     var contextUsage: AgentContextUsage?
+    let evidenceByteCount: UInt64
 
     init(
         pluginID: String,
         items: [AgentHandoffItem] = [],
         maxInputBytes: Int = 256 * 1_024,
-        launchCommand: LaunchCommand? = nil
+        launchCommand: LaunchCommand? = nil,
+        evidenceByteCount: UInt64 = 256
     ) {
         self.pluginID = pluginID
         self.items = items
         self.maxInputBytes = maxInputBytes
         self.launchCommand = launchCommand ?? LaunchCommand(command: pluginID, args: [])
+        self.evidenceByteCount = evidenceByteCount
     }
 
     func setItems(_ items: [AgentHandoffItem], preCompactionUserDigests: [AgentHandoffUserDigest] = []) {
@@ -123,7 +126,7 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
             pluginID: pluginID,
             conversationID: sessionID,
             items: items,
-            evidence: AgentHandoffFileEvidence(path: "/tmp/\(sessionID).jsonl", byteCount: 256, modifiedAt: Date(), contentSHA256: AgentHandoffBuilder.sha256Hex(items.map { $0.deduplicationKey + $0.text }.joined(separator: "\n"))),
+            evidence: AgentHandoffFileEvidence(path: "/tmp/\(sessionID).jsonl", byteCount: evidenceByteCount, modifiedAt: Date(), contentSHA256: AgentHandoffBuilder.sha256Hex(items.map { $0.deduplicationKey + $0.text }.joined(separator: "\n"))),
             omittedAtSource: 0,
             preCompactionUserDigests: preCompactionUserDigests,
             contextUsage: contextUsage
@@ -171,6 +174,43 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
 
 @MainActor
 struct AgentHandoffServiceTests {
+    @Test("Large native history remains available for handoff with a nonblocking budget warning")
+    func largeHistoryPreview() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = try makeSource()
+        let items = (0..<80).map { index in
+            AgentHandoffItem(id: "item-\(index)", sequence: index + 1, kind: index == 0 ? .userMessage : .assistantMessage, role: index == 0 ? .user : .assistant, text: "Message \(index): " + String(repeating: "x", count: 2_000))
+        }
+        let sourceCore = FakeHandoffCore(pluginID: "codex", items: items, evidenceByteCount: 257 * 1_024 * 1_024)
+        let targetCore = FakeHandoffCore(pluginID: "claude-code")
+        let service = AgentHandoffService(
+            store: AgentHandoffStore(directory: dir),
+            inspectSource: { expected, _, _ in
+                .init(identity: .init(source: expected, processID: "1001", runtimeID: "rt-1001"), exporter: sourceCore, invocation: nil, displayName: "Codex", unavailableReason: nil)
+            },
+            targetPlugins: {
+                [.init(pluginID: "claude-code", displayName: "Claude Code", core: targetCore, providers: [], defaultProviderID: nil)]
+            },
+            launchTarget: { _, _, _, _, _ in
+                Issue.record("Preview must not launch an Agent")
+                return .init(paneID: "%99", workspacePane: nil)
+            },
+            paneExists: { _, _ in true },
+            discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
+            sendMessage: { _, _ in nil },
+            lookupMessage: { _ in nil },
+            authorizeReader: { _, _ in false }
+        )
+        let prepared = try #require(await service.prepare(source))
+        let preview = try #require(prepared.preview)
+        #expect(prepared.unavailableReason == nil)
+        #expect(preview.truncated)
+        #expect(preview.warnings.contains { $0.contains("large native history") })
+        #expect(preview.warnings.contains { $0.contains("ctrlx context read") })
+        #expect(preview.estimatedBytes <= AgentHandoffBuilder.defaultByteBudget)
+    }
+
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ctrlx-handoff-service-\(UUID().uuidString)", isDirectory: true)
@@ -482,18 +522,26 @@ struct AgentHandoffServiceTests {
         #expect(try await store.record(id: record.id)?.stage == .awaitingDelivery)
     }
 
-    @Test("Happy path persists snapshot before launch, binds target process, accepts receipt, and clears banner")
-    func endToEndCrossAgentHandoffAndFirstSubmissionBinding() async throws {
+    @Test("Small and large histories persist snapshots, deliver bounded context, accept receipts, and retain cold reads", arguments: [false, true])
+    func endToEndCrossAgentHandoffAndFirstSubmissionBinding(largeHistory: Bool) async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = AgentHandoffStore(directory: dir)
         let source = try makeSource(pluginID: "claude-code")
         let targetWorkspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
-        let sourceCore = FakeHandoffCore(pluginID: "claude-code", items: [
+        var sourceItems = [
             AgentHandoffItem(id: "u-1", sequence: 1, kind: .userMessage, role: .user, text: "Refactor auth", sourcePluginID: "claude-code", sourceConversationID: source.sessionID),
             AgentHandoffItem(id: "a-1", sequence: 2, kind: .assistantMessage, role: .assistant, text: "Updated Auth.swift", sourcePluginID: "claude-code", sourceConversationID: source.sessionID),
-        ])
+        ]
+        if largeHistory {
+            let olderItems = (0..<80).map { index in
+                AgentHandoffItem(id: "older-\(index)", sequence: index + 2, kind: .assistantMessage, role: .assistant, text: "Old result \(index):\n" + String(repeating: "x", count: 2_000), sourcePluginID: "claude-code", sourceConversationID: source.sessionID)
+            }
+            sourceItems.insert(contentsOf: olderItems, at: 1)
+            sourceItems[sourceItems.count - 1] = sourceItems[sourceItems.count - 1].withSequence(sourceItems.count)
+        }
+        let sourceCore = FakeHandoffCore(pluginID: "claude-code", items: sourceItems, evidenceByteCount: largeHistory ? 257 * 1_024 * 1_024 : 256)
         let targetCore = FakeHandoffCore(pluginID: "codex")
 
         var launches = 0
@@ -600,6 +648,15 @@ struct AgentHandoffServiceTests {
         #expect(accepted.targetConversationID == newCodexConversationID)
         #expect(accepted.targetDeliveryTurnID == "turn-codex-001")
         #expect(try await store.panePresentations().isEmpty)
+        if largeHistory {
+            #expect(accepted.renderedPrompt.utf8.count <= AgentHandoffBuilder.defaultByteBudget)
+            let snapshot = try #require(await store.snapshot(id: accepted.snapshotID))
+            #expect(snapshot.items.count == sourceItems.count)
+            let deliveredKeys = Set(accepted.knownItemKeys ?? [])
+            let omitted = try #require(sourceItems.first { !deliveredKeys.contains($0.deduplicationKey) })
+            let coldRead = try await store.readContext(handoffID: accepted.id, itemID: omitted.id, afterSequence: nil, offset: nil, limit: nil, maxChars: 4_000)
+            #expect(coldRead["item"]?.objectValue?["text"]?.stringValue == omitted.text)
+        }
     }
 
     @Test("Readiness timeout enters awaitingDelivery without pasting; manual retry succeeds; uncertain refuses retry")

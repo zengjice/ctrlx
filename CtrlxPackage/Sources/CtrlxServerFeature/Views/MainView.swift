@@ -7927,7 +7927,7 @@ public struct MainView: View {
                     guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {
                         throw AgentForkError("Viewer connection is unavailable.")
                     }
-                    let response = try await connection.sendCommand(PrepareAgentFork(source: source), paneId: "", timeout: 30, inputBinding: inputState?.binding(paneID: source.paneID) ?? .unavailable).get()
+                    let response = try await connection.sendCommand(PrepareAgentFork(source: source), paneId: "", timeout: PrepareAgentFork.commandTimeout, inputBinding: inputState?.binding(paneID: source.paneID) ?? .unavailable).get()
                     guard let preparation = response.forkPreparation else { throw AgentForkError("Host returned no Fork preparation.") }
                     return preparation
                 }
@@ -7956,7 +7956,7 @@ public struct MainView: View {
                 throw AgentForkError("Viewer connection is unavailable.")
             }
             let sessionBinding = inputState?.sessionBinding(name: request.source.sessionName) ?? .unavailable
-            let response = try await connection.sendCommand(request, paneId: "", timeout: 180, inputBinding: inputState?.binding(paneID: request.source.paneID) ?? .unavailable).get()
+            let response = try await connection.sendCommand(request, paneId: "", timeout: ForkAgentSession.commandTimeout, inputBinding: inputState?.binding(paneID: request.source.paneID) ?? .unavailable).get()
             guard let newPane = response.paneId else { throw AgentForkError("Host returned no new pane. Check its tabs before retrying.") }
             paneID = newPane
             await connection.relayClient.requestSessionState()

@@ -163,6 +163,8 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
 
 public struct PrepareAgentFork: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
+    /// Large native transcripts require a complete streamed integrity check.
+    public static let commandTimeout: TimeInterval = 180
     public let source: AgentForkSource
     public init(source: AgentForkSource) {
         self.source = source
@@ -174,6 +176,7 @@ public struct PrepareAgentFork: CommandSpec, Equatable {
 }
 
 public struct ForkAgentSession: CommandSpec, Equatable {
+    public static let commandTimeout: TimeInterval = 180
     public typealias Response = CommandResponseMessage
     public struct Worktree: Codable, Sendable, Equatable {
         public let name: String

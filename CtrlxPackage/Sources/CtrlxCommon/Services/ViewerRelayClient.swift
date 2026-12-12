@@ -1100,11 +1100,11 @@ final public class ViewerRelayClient {
         case let .createTmuxWindow(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
         case let .prepareAgentFork(spec):
-            return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
+            return (try? await sendCommand(spec, paneId: "", timeout: PrepareAgentFork.commandTimeout, inputBinding: inputBinding).get()) != nil
         case let .prepareSessionWorktree(spec):
             return await (try? sendCommand(spec, paneId: "").get()) != nil
         case let .forkAgentSession(spec):
-            return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
+            return (try? await sendCommand(spec, paneId: "", timeout: ForkAgentSession.commandTimeout, inputBinding: inputBinding).get()) != nil
         case let .retryAgentHandoffDelivery(spec):
             return (try? await sendCommand(spec, paneId: spec.paneID, inputBinding: inputBinding).get()) != nil
         case let .restartAgentSession(spec):

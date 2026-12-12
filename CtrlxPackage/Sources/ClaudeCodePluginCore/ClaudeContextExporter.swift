@@ -69,7 +69,8 @@ public enum ClaudeContextExporter {
     public static func export(
         sessionID: String,
         filePath: String,
-        afterCursor: String? = nil
+        afterCursor: String? = nil,
+        budget: AgentHandoffExportBudget = .init()
     ) throws -> AgentHandoffExport {
         guard let parsedUUID = UUID(uuidString: sessionID) else {
             throw AgentHandoffExportError("Invalid Claude Code conversation ID.")
@@ -80,6 +81,47 @@ public enum ClaudeContextExporter {
         var sawSessionMatch = false
         var malformedLines = 0
         var unrecoveredOversizedLines = 0
+
+        func validateRetainedState() throws {
+            var retained = budget
+            try retained.addRecords(records.count)
+            for record in records {
+                try retained.add(record.uuid)
+                try retained.add(record.parentUUID)
+                try retained.add(record.logicalParentUUID)
+                try retained.add(record.type)
+                try retained.add(record.subtype)
+                try retained.add(record.promptID)
+                try retained.add(record.contextUsage?.model)
+                switch record.payload {
+                case let .summary(text),
+                     let .systemError(text):
+                    try retained.add(text)
+                case let .user(text, toolResults):
+                    try retained.add(text)
+                    try retained.addRecords(toolResults.count)
+                    for result in toolResults {
+                        try retained.add(result.toolUseID)
+                        try retained.add(result.output)
+                    }
+                case let .assistant(messageID, texts, toolUses):
+                    try retained.add(messageID)
+                    try retained.addRecords(texts.count + toolUses.count)
+                    for text in texts {
+                        try retained.add(text)
+                    }
+                    for use in toolUses {
+                        try retained.add(use.id)
+                        try retained.add(use.name)
+                        try retained.add(use.command)
+                        try retained.add(use.filePath)
+                        try retained.add(use.planText)
+                    }
+                case .structural:
+                    break
+                }
+            }
+        }
 
         let readResult = try AgentHandoffJSONLReader.read(
             path: filePath,
@@ -119,7 +161,8 @@ public enum ClaudeContextExporter {
                     payload: .structural,
                     contextBytes: Int.max
                 ))
-            }
+            },
+            validateRetainedState: validateRetainedState
         ) { lineNumber, lineData in
             guard let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                 malformedLines += 1
@@ -189,6 +232,10 @@ public enum ClaudeContextExporter {
             sessionID: sessionID,
             minLine: minLine
         )
+        var exportedBudget = budget
+        for item in items {
+            try exportedBudget.add(item)
+        }
         var contextUsage: AgentContextUsage?
         if let index = branch.records.lastIndex(where: { $0.contextUsage != nil }), let usage = branch.records[index].contextUsage, var used = usage.usedTokens {
             let tail = branch.records.dropFirst(index + 1)
