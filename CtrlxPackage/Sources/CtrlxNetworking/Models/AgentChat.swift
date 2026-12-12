@@ -93,13 +93,16 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     public let expectedHostID: UUID?
     public let expectedInstance: AgentWorkflowInstance?
     public let operation: Operation
+    /// Additive: old Hosts ignore this hint and return a normal snapshot.
+    public let controlsOnly: Bool?
 
-    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version) {
+    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil) {
         self.version = version
         self.target = target
         self.expectedHostID = expectedHostID
         self.expectedInstance = expectedInstance
         self.operation = operation
+        self.controlsOnly = controlsOnly
     }
 
     public var commandType: CommandType {
@@ -125,6 +128,7 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var pendingMessage: AgentChatPendingMessage?
     public var workflowID: UUID?
     public var form: AgentChatForm?
+    public var pendingQuestionCount: Int?
     public var fileContext: RepositoryFileContext?
 
     public init(hostID: UUID, instance: AgentWorkflowInstance) {

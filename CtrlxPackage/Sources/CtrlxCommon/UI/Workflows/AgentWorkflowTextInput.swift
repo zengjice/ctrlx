@@ -127,6 +127,11 @@ import UniformTypeIdentifiers
         let isEditable: Bool
         let receive: ([AgentWorkflowImageSource]) -> Void
         var pasteError: (String) -> Void = { _ in }
+        var lines = 3...12
+        var accessibilityID: String?
+        var onFocus: () -> Void = { }
+        var isVisible = true
+        var includesImageMarkers = true
 
         func makeUIView(context: Context) -> TextView {
             let view = TextView()
@@ -142,12 +147,18 @@ import UniformTypeIdentifiers
 
         func updateUIView(_ view: TextView, context: Context) {
             context.coordinator.parent = self
-            if view.text != text {
+            if view.text != text, view.markedTextRange == nil {
+                view.undoManager?.removeAllActions()
                 view.text = text
             }
             view.accessibilityLabel = title
+            view.accessibilityIdentifier = accessibilityID
+            if !isVisible, view.isFirstResponder {
+                view.resignFirstResponder()
+            }
             view.isEditable = isEditable
             view.isSelectable = true
+            view.includesImageMarkers = includesImageMarkers
             view.receive = receive
             view.pasteError = pasteError
         }
@@ -157,7 +168,7 @@ import UniformTypeIdentifiers
             let line = uiView.font?.lineHeight ?? 20
             let insets = uiView.textContainerInset.top + uiView.textContainerInset.bottom
             let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-            return CGSize(width: width, height: min(max(fitted.height, line * 3 + insets), line * 12 + insets))
+            return CGSize(width: width, height: min(max(fitted.height, line * CGFloat(lines.lowerBound) + insets), line * CGFloat(lines.upperBound) + insets))
         }
 
         func makeCoordinator() -> Coordinator {
@@ -170,12 +181,17 @@ import UniformTypeIdentifiers
                 self.parent = parent
             }
 
+            func textViewDidBeginEditing(_ textView: UITextView) {
+                parent.onFocus()
+            }
+
             func textViewDidChange(_ textView: UITextView) {
                 parent.text = textView.text
             }
         }
 
         final class TextView: UITextView {
+            var includesImageMarkers = true
             var receive: (([AgentWorkflowImageSource]) -> Void)?
             var pasteError: ((String) -> Void)?
             @Dependency(ClipboardClient.self) private var clipboard
@@ -184,7 +200,14 @@ import UniformTypeIdentifiers
                 guard isEditable else { return }
                 do {
                     if let note = try clipboard.imageNoteContent() {
-                        insertText(note.plainText)
+                        let content = includesImageMarkers ? note.plainText : note.blocks.compactMap {
+                            if case let .text(value) = $0 {
+                                value
+                            } else {
+                                nil
+                            }
+                        }.joined()
+                        insertText(content)
                         receive?(note.images.map { .image(.init(data: $0.data, format: $0.format == .png ? .png : .jpeg)) })
                         return
                     }

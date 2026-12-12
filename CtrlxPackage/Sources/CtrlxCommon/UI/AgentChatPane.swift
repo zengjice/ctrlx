@@ -114,6 +114,8 @@ struct AgentChatConversationView: View {
     #endif
     @State private var drafts: ChatDrafts
     @State private var snapshot: AgentChatSnapshot?
+    @State private var controls: AgentChatSnapshot?
+    @State private var controlsIssue: String?
     @State private var loadedTarget: AgentChatTarget?
     @State private var endingBefore: UUID?
     @State private var expanded: [String: String] = [:]
@@ -128,8 +130,9 @@ struct AgentChatConversationView: View {
     @State private var confirmsDiscard = false
     @State private var confirmsStopWaiting = false
     @State private var pendingStop: AgentChatPendingMessage?
+    @State private var imagePaste: AgentChatImagePaste?
+    @State private var uploading = false
     @State private var latestRequestID: UUID?
-    @FocusState private var editorFocused: Bool
     @Dependency(ClipboardClient.self) private var clipboard
 
     init(endpoint: AgentChatEndpoint, isVisible: Bool, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)?, openTerminal: @escaping () -> Void, preferences: PreferencesService) {
@@ -153,13 +156,21 @@ struct AgentChatConversationView: View {
         drafts.draft(host: endpoint.id, conversation: scope)
     }
 
+    private var interaction: AgentChatSnapshot? {
+        controls ?? snapshot
+    }
+
+    private var pendingQuestionCount: Int {
+        interaction?.pendingQuestionCount ?? endpoint.pane?.agentSession?.pendingQuestionIDs?.count ?? 0
+    }
+
     private var canOperate: Bool {
         endpoint.isReady && endpoint.isSupported && !working
     }
 
     private var canSend: Bool {
-        canOperate && snapshot?.instance.readiness == .ready && snapshot?.inputIssue == nil && snapshot?.pendingMessage == nil && draft.attempt == nil
-            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.text.utf8.count <= AgentChatWire.maximumInputBytes
+        canOperate && !uploading && snapshot?.instance.readiness == .ready && snapshot?.inputIssue == nil && snapshot?.pendingMessage == nil && draft.attempt == nil
+            && !draft.messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.messageText.utf8.count <= AgentChatWire.maximumInputBytes
     }
 
     var body: some View {
@@ -189,13 +200,6 @@ struct AgentChatConversationView: View {
                 }
                 conversation(state)
                     .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
-                if let form = state.form {
-                    ScrollView {
-                        AgentChatFormView(form: form, enabled: canOperate) { value in
-                            mutate(.respond(requestID: form.requestID, response: value))
-                        }
-                    }.frame(maxHeight: 320).id(form.requestID)
-                }
                 if let historyIssue = state.historyIssue {
                     Text(historyIssue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
                 }
@@ -203,6 +207,22 @@ struct AgentChatConversationView: View {
                 ContentUnavailableView("Chat unavailable", symbol: .textBubbleFill, description: issue)
             } else {
                 ProgressView("Reading native conversation…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if let form = interaction?.form {
+                ScrollView {
+                    AgentChatFormView(form: form, enabled: canOperate && controlsIssue == nil) { value in
+                        mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
+                    }
+                }.frame(maxHeight: 320).id(form.requestID)
+            } else if pendingQuestionCount > 0 {
+                HStack {
+                    Label("The Agent has questions for you.", symbol: .textBubbleFill).font(.callout)
+                    Spacer(minLength: 4)
+                    Button("Answer in Terminal", action: openTerminal)
+                }.padding(12).accessibilityIdentifier("agent-chat-native-question")
+            }
+            if let controlsIssue {
+                Text(controlsIssue).font(.caption).foregroundStyle(.secondary).padding(8)
             }
             if let issue, snapshot != nil {
                 Text(issue).font(.caption).foregroundStyle(.red).textSelection(.enabled).padding(8)
@@ -215,11 +235,6 @@ struct AgentChatConversationView: View {
                 .frame(maxWidth: .infinity)
         }
         .background(.background)
-        .onChange(of: isVisible) {
-            if !isVisible {
-                editorFocused = false
-            }
-        }
         .task(id: "\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.conversationID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase):\(refreshRevision)") {
             guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported else { return }
             refreshToken = nil
@@ -244,6 +259,24 @@ struct AgentChatConversationView: View {
             }
         }
         .task(id: modelReadID) { await refreshModels() }
+        .task(id: "controls:\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.conversationID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)") {
+            controls = nil
+            controlsIssue = nil
+            guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported else { return }
+            while !Task.isCancelled {
+                do {
+                    let response = try await endpoint.request(.snapshot(endingBefore: nil), controlsOnly: true)
+                    try Task.checkCancellation()
+                    controls = response.snapshot
+                    controlsIssue = nil
+                } catch is CancellationError { return }
+                catch {
+                    controls = nil
+                    controlsIssue = "Question controls could not be refreshed: " + error.localizedDescription
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
         .sheet(isPresented: $showsModels) {
             if let instance = snapshot?.instance {
                 ChatModelPicker(instance: instance) { request in
@@ -292,6 +325,25 @@ struct AgentChatConversationView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if !draft.attachments.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack {
+                        ForEach(draft.attachments) { attachment in
+                            HStack(spacing: 6) {
+                                Label(attachment.name, symbol: .paperclip).lineLimit(1)
+                                Button {
+                                    drafts.setAttachments(draft.attachments.filter { $0.id != attachment.id }, host: endpoint.id, conversation: scope)
+                                } label: { Symbols.xmark.image.frame(width: 28, height: 28) }
+                                    .accessibilityLabel("Remove \(attachment.name)")
+                                    .disabled(draft.attempt != nil)
+                            }
+                            .font(.caption).padding(8).background(.quaternary, in: .rect(cornerRadius: 8))
+                            .accessibilityIdentifier("agent-chat-attachment")
+                        }
+                    }
+                }
+                .frame(height: 44).scrollIndicators(.hidden)
+            }
             if let attempt = draft.attempt {
                 HStack {
                     Text("Previous send is unconfirmed.").font(.caption)
@@ -317,15 +369,12 @@ struct AgentChatConversationView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 #if os(macOS)
                     ChatTextComposer(text: text, autoFocus: false, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
+                        .onImagePaste(receive: pasteImages, error: { issue = $0 })
                         .frame(minHeight: 44)
                 #else
-                    TextField("Message \(endpoint.title)…", text: text, axis: .vertical)
-                        .lineLimit(1...6).frame(minHeight: 44).focused($editorFocused).accessibilityIdentifier("agent-chat-draft")
-                        .onChange(of: editorFocused) {
-                            if editorFocused {
-                                onActivate()
-                            }
-                        }
+                    AgentWorkflowTextInput(title: "Message \(endpoint.title)…", text: text, isEditable: true, receive: pasteImages, pasteError: { issue = $0 }, lines: 1...6, accessibilityID: "agent-chat-draft", onFocus: onActivate, isVisible: isVisible, includesImageMarkers: false)
+                        .id(endpoint.id + ":" + scope)
+                        .frame(minHeight: 44)
                 #endif
                 if snapshot?.instance.readiness == .busy, snapshot?.workflowID == nil {
                     Button { confirmsInterrupt = true } label: { Symbols.stopFill.image.frame(width: 44, height: 44) }
@@ -343,7 +392,15 @@ struct AgentChatConversationView: View {
                     isVisible: isVisible,
                     enabled: canOperate && snapshot?.instance != nil && draft.attempt == nil,
                     openTerminal: openTerminal,
-                    report: { issue = $0 }
+                    report: { issue = $0 },
+                    imagePaste: $imagePaste,
+                    uploading: $uploading,
+                    receiveAttachments: { captured, attachments in
+                        guard isVisible, captured.matches(snapshot?.instance, draftID: scope) else { return }
+                        let saved = drafts.draft(host: endpoint.id, conversation: captured.draftID)
+                        guard saved.attempt == nil else { return }
+                        drafts.setAttachments(saved.attachments + attachments, host: endpoint.id, conversation: captured.draftID)
+                    }
                 )
                 Spacer(minLength: 4)
                 Button { showsModels = true } label: {
@@ -374,6 +431,14 @@ struct AgentChatConversationView: View {
         }.padding(.horizontal, 16).padding(.vertical, 10)
     }
 
+    private func pasteImages(_ sources: [AgentWorkflowImageSource]) {
+        guard isVisible, canOperate, draft.attempt == nil, let instance = snapshot?.instance else {
+            issue = "Wait for the current Agent chat to be ready before pasting images."
+            return
+        }
+        imagePaste = .init(scope: .init(instance: instance, draftID: scope), sources: sources)
+    }
+
     private var modelTitle: String {
         guard let binding = modelBinding, modelScope == binding, let selection = modelSnapshot?.selection else { return "Model & Effort" }
         let name = modelSnapshot?.models.first { $0.id == selection.model }?.name ?? selection.model
@@ -381,7 +446,9 @@ struct AgentChatConversationView: View {
     }
 
     private var text: Binding<String> {
-        .init(get: { draft.text }, set: { drafts.setText($0, host: endpoint.id, conversation: scope) })
+        let host = endpoint.id, conversation = scope
+        // Native IME callbacks can outlive the editor's displayed conversation.
+        return .init(get: { drafts.draft(host: host, conversation: conversation).text }, set: { drafts.setText($0, host: host, conversation: conversation) })
     }
 
     private var modelBinding: String? {
@@ -526,15 +593,20 @@ struct AgentChatConversationView: View {
         }
     }
 
-    private func mutate(_ operation: ManageAgentChat.Operation) {
-        guard canOperate, let instance = snapshot?.instance else { return }
+    private func mutate(_ operation: ManageAgentChat.Operation, instance: AgentWorkflowInstance? = nil) {
+        guard canOperate, let instance = instance ?? snapshot?.instance else { return }
         let target = endpoint.target
         let conversation = scope
         working = true
         Task { @MainActor in
             defer { working = false }
             do {
-                let response = try await endpoint.request(operation, instance: instance)
+                let controlsOnly = if case .respond = operation {
+                    true
+                } else {
+                    false
+                }
+                let response = try await endpoint.request(operation, instance: instance, controlsOnly: controlsOnly)
                 if case let .stopWaiting(pending) = operation, response.acceptedMessageID == pending.id {
                     let original = pending.instance
                     let scopes = Set([conversation, "process:\(original.processRuntimeID)", "conversation:\(original.pluginID):\(original.conversationID)"])
@@ -544,7 +616,11 @@ struct AgentChatConversationView: View {
                 }
                 guard loadedTarget == target else { return }
                 if loadedTarget == endpoint.target, let state = response.snapshot {
-                    try adopt(state)
+                    if case .respond = operation {
+                        controls = state
+                    } else {
+                        try adopt(state)
+                    }
                 }
                 issue = nil
             } catch {

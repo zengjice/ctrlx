@@ -25,6 +25,8 @@
             var failSend = false
             var failReceipt = false
             var receiptIDs: Set<UUID> = []
+            var holdHistory = false
+            var heldHistory: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var holdNextModelRead = false
             var modelName = "Native Test Model"
             var modelSelection: AgentModelSelection? = .init(model: "test-model", effort: "high")
@@ -87,6 +89,13 @@
                     }
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.state
+                    if case let .stageAttachments(files) = request.operation {
+                        response.attachmentPaths = files.map { "/isolated/attachments/" + $0.name }
+                        return response
+                    }
+                    if case .snapshot = request.operation, request.controlsOnly != true, self.holdHistory {
+                        return try await withCheckedThrowingContinuation { self.heldHistory.append((response, $0)) }
+                    }
                     if case .models = request.operation {
                         response.models = .init(runtimeID: self.instance.processRuntimeID, models: [.init(id: "test-model", name: self.modelName, efforts: ["low", "high", "xhigh"], defaultEffort: "high")], selection: self.modelSelection, unavailableReason: nil)
                     }
@@ -124,6 +133,111 @@
 
             func updateNSView(_: NSView, context _: Context) {
                 fixture.terminalVisible = visible
+            }
+        }
+
+        @Test(arguments: ["claude-code", "antigravity"])
+        func questionsCanBeAnsweredWhileNativeHistoryIsBlocked(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.holdHistory = true
+            fixture.state.form = .init(requestID: "pending-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose a target", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer {
+                    fixture.holdHistory = false
+                    for (response, continuation) in fixture.heldHistory {
+                        continuation.resume(returning: response)
+                    }
+                    fixture.heldHistory = []
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("question before history completes") { !fixture.heldHistory.isEmpty && self.accessible("agent-chat-response-form", in: host) != nil }
+                try press(#require(accessible("Yes", in: host, attribute: "accessibilityLabel")))
+                try press(#require(accessible("Submit Answers", in: host, attribute: "accessibilityLabel")))
+                try await wait("bound structured response") { fixture.requests.contains {
+                    if case .respond = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                } }
+                let request = try #require(fixture.requests.first {
+                    if case .respond = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                })
+                #expect(request.expectedInstance?.matchesBinding(fixture.instance) == true)
+                #expect(request.operation == .respond(requestID: "pending-question", response: .askUserQuestion(answers: [.init(questionID: "one", selectedOptionIDs: ["yes"])])))
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        @Test
+        func codexNativeQuestionsHaveAnEntryAndClearWhenResolved() async throws {
+            let fixture = Fixture(plugin: "codex")
+            fixture.state.pendingQuestionCount = 1
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait("native question entry") { self.accessible("agent-chat-native-question", in: host) != nil }
+                fixture.state.pendingQuestionCount = nil
+                try await wait("resolved question disappears") { self.accessible("agent-chat-native-question", in: host) == nil }
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"])
+        func imagePasteStagesAChipWithoutPuttingThePathInTheEditor(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let note = try RoomNoteContent(blocks: [.image(RoomNoteRichText.image(png))])
+            let encoded = try JSONEncoder().encode(note)
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[ClipboardClient.self].getData = { type in type == RoomNoteClipboardClient.contentType ? encoded : nil }
+            } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait("native composer") { self.editor(in: host)?.receiveImages != nil && fixture.requests.contains {
+                    if case .snapshot = $0.operation {
+                        $0.controlsOnly != true
+                    } else {
+                        false
+                    }
+                } }
+                let editor = try #require(editor(in: host))
+                editor.paste(nil)
+                try await wait("attachment chip") { self.accessible("agent-chat-attachment", in: host) != nil }
+                #expect(!editor.string.contains("/isolated/attachments/"))
+                let web = try await webView(in: host)
+                #expect(web.bounds.height > host.bounds.height / 3, "Attachment chips must leave room for the conversation.")
+                let draft = fixture.storedDraft("conversation:\(plugin):\(fixture.instance.conversationID)")
+                #expect(draft.attachments.count == 1 && draft.text.isEmpty)
+                try press(#require(accessible("agent-chat-send", in: host)))
+                try await wait("attachment-only send") { fixture.sends == 1 }
+                let sent = try #require(fixture.requests.first {
+                    if case .send = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                })
+                if case let .send(_, text) = sent.operation {
+                    #expect(text.contains("</isolated/attachments/"))
+                }
             }
         }
 
@@ -479,6 +593,42 @@
                 #expect(sent.expectedInstance?.matchesBinding(replacement) == true)
                 #expect(fixture.storedDraft(previousScope).text == "Draft for the previous process")
                 #expect(fixture.storedDraft(previousScope).attempt == attempt)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"])
+        func delayedEditorCallbacksCannotOverwriteAnotherConversationDraft(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            let scopeA = "conversation:\(plugin):\(fixture.instance.conversationID)"
+            let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.")
+            drafts.setText("Draft A", host: fixture.endpoint.id, conversation: scopeA)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                @MainActor
+                func root() -> some View {
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root()), window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait("first draft") { self.editor(in: host)?.string == "Draft A" }
+                let input = try #require(editor(in: host))
+                let oldCoordinator = try #require(input.delegate as? ChatTextComposer.Coordinator)
+                let oldBinding = oldCoordinator.parent.$text
+                fixture.transition(replacingProcess: false, conversationID: UUID().uuidString)
+                let scopeB = "conversation:\(plugin):\(fixture.instance.conversationID)"
+                drafts.setText("Keep existing draft B", host: fixture.endpoint.id, conversation: scopeB)
+                host.rootView = root()
+                try await wait("target draft") { self.editor(in: host)?.string == "Keep existing draft B" }
+
+                // An old native editor can finish its IME callback after the
+                // conversation changed but before its Coordinator is updated.
+                oldBinding.wrappedValue = "Draft A 中文"
+                #expect(fixture.storedDraft(scopeA).text == "Draft A 中文")
+                #expect(fixture.storedDraft(scopeB).text == "Keep existing draft B")
+                #expect(oldBinding.wrappedValue == "Draft A 中文")
+                #expect(fixture.sends == 0)
             }
         }
 

@@ -108,6 +108,7 @@ public enum Symbols: String {
     case noteText = "note.text"
     case number
     case paintpalette
+    case paperclip
     case paperplaneFill = "paperplane.fill"
     case pause
     case pauseCircleFill = "pause.circle.fill"

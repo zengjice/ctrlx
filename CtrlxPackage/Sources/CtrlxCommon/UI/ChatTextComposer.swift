@@ -1,6 +1,8 @@
 #if os(macOS)
     import AppKit
+    import Dependencies
     import SwiftUI
+    import UniformTypeIdentifiers
 
     /// NSTextView owns IME composition; Return is intercepted only before composition starts.
     public struct ChatTextComposer: NSViewRepresentable {
@@ -11,6 +13,16 @@
         let onFocus: () -> Void
         let send: () -> Void
         let dismiss: () -> Void
+        var receiveImages: (([AgentWorkflowImageSource]) -> Void)?
+        var pasteError: ((String) -> Void)?
+
+        func onImagePaste(receive: @escaping ([AgentWorkflowImageSource]) -> Void, error: @escaping (String) -> Void) -> Self {
+            var copy = self
+            copy.receiveImages = receive
+            copy.pasteError = error
+            return copy
+        }
+
         var accessibilityID = "orbie-panel-draft"
         var accessibilityLabel = "Message to the selected Agent"
 
@@ -62,6 +74,8 @@
             }
             view.autoFocus = autoFocus
             view.onFocus = onFocus
+            view.receiveImages = receiveImages
+            view.pasteError = pasteError
             view.send = send
             view.dismiss = dismiss
             if view.focusID != focusID {
@@ -116,6 +130,51 @@
         }
 
         final public class TextView: NSTextView {
+            var receiveImages: (([AgentWorkflowImageSource]) -> Void)?
+            var pasteError: ((String) -> Void)?
+            @Dependency(ClipboardClient.self) private var clipboard
+
+            public override func paste(_ sender: Any?) {
+                guard isEditable else { return }
+                guard receiveImages != nil else { super.paste(sender)
+                    return
+                }
+                do {
+                    if let note = try clipboard.imageNoteContent() {
+                        let text = note.blocks.compactMap {
+                            if case let .text(value) = $0 {
+                                value
+                            } else {
+                                nil
+                            }
+                        }.joined()
+                        insertText(text, replacementRange: selectedRange())
+                        receiveImages?(note.images.map { .image(.init(data: $0.data, format: $0.format == .png ? .png : .jpeg)) })
+                        return
+                    }
+                } catch {
+                    pasteError?(error.localizedDescription)
+                    return
+                }
+                let files = NSPasteboard.general.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+                if !files.isEmpty {
+                    receiveImages?(files.map(AgentWorkflowImageSource.file))
+                } else if let image = clipboard.getImage() {
+                    receiveImages?([.image(image)])
+                } else {
+                    super.paste(sender)
+                }
+            }
+
+            public override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+                if
+                    item.action == #selector(paste(_:)), isEditable, receiveImages != nil,
+                    clipboard.hasImage() || clipboard.hasDataTypes([RoomNoteClipboardClient.contentType, UTType.flatRTFD.identifier]) || NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+                    return true
+                }
+                return super.validateUserInterfaceItem(item)
+            }
+
             private let editorUndoManager = UndoManager()
             private var draftScope: String?
             func applyDraftScope(_ scope: String?) {

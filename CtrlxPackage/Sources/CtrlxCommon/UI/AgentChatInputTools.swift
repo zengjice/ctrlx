@@ -36,6 +36,13 @@ struct AgentChatInputScope: Sendable {
     }
 }
 
+@MainActor
+struct AgentChatImagePaste {
+    let id = UUID()
+    let scope: AgentChatInputScope
+    let sources: [AgentWorkflowImageSource]
+}
+
 /// These controls edit the local draft; native commands explicitly return to TUI.
 @MainActor
 struct AgentChatInputTools: View {
@@ -47,6 +54,9 @@ struct AgentChatInputTools: View {
     let enabled: Bool
     let openTerminal: () -> Void
     let report: (String) -> Void
+    @Binding var imagePaste: AgentChatImagePaste?
+    @Binding var uploading: Bool
+    let receiveAttachments: (AgentChatInputScope, [ChatDraftAttachment]) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.agentChatQuickPhrases) private var sharedPhrases
     @Environment(\.agentChatVoiceCorrection) private var correction
@@ -61,7 +71,7 @@ struct AgentChatInputTools: View {
     @State private var operationID: UUID?
     @Dependency(FileBrowserUploadReader.self) private var reader
 
-    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, voice: VoiceInputController? = nil) {
+    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil) {
         self._text = text
         self.endpoint = endpoint
         self.instance = instance
@@ -70,6 +80,9 @@ struct AgentChatInputTools: View {
         self.enabled = enabled
         self.openTerminal = openTerminal
         self.report = report
+        self._imagePaste = imagePaste
+        self._uploading = uploading
+        self.receiveAttachments = receiveAttachments
         self._voice = State(initialValue: voice ?? VoiceInputController())
     }
 
@@ -145,6 +158,7 @@ struct AgentChatInputTools: View {
             }
         }
         .onChange(of: photos) { attachPhotos() }
+        .onChange(of: imagePaste?.id) { pasteImages() }
         .onChange(of: voice.completedTranscript) {
             guard let result = voice.completedTranscript, recordingScope?.matches(instance, draftID: draftID) == true, isVisible else { return }
             append(result)
@@ -197,6 +211,8 @@ struct AgentChatInputTools: View {
         task = nil
         operationID = nil
         busy = false
+        uploading = false
+        imagePaste = nil
         importing = false
         pickingPhotos = false
         pickerScope = nil
@@ -247,7 +263,7 @@ struct AgentChatInputTools: View {
                 }
                 await reader.close(file.id)
             }
-            try await stage(files, instance: instance)
+            try await stage(files, scope: .init(instance: instance, draftID: draftID))
         }
     }
 
@@ -271,7 +287,29 @@ struct AgentChatInputTools: View {
                 let images = await Task.detached(priority: .userInitiated, operation: {
                     RelayImagePreparer.prepareBatch(data, maxTotalBytes: SendDroppedFiles.maxRawBytes)
                 }).value else { throw AgentWorkflowError("Choose fewer photos to fit the transfer limit.") }
-            try await stage(images.enumerated().map { .init(name: "photo-\($0.offset + 1).\($0.element.format.fileExtension)", data: $0.element.data) }, instance: instance)
+            try await stage(images.enumerated().map { .init(name: "photo-\($0.offset + 1).\($0.element.format.fileExtension)", data: $0.element.data) }, scope: .init(instance: instance, draftID: draftID))
+        }
+    }
+
+    private func pasteImages() {
+        guard let paste = imagePaste else { return }
+        imagePaste = nil
+        guard isVisible, enabled, paste.scope.matches(instance, draftID: draftID) else { return }
+        guard !busy else { report("Wait for the current attachment to finish, then paste again.")
+            return
+        }
+        perform {
+            guard !paste.sources.isEmpty, paste.sources.count <= 16 else { throw AgentWorkflowError("Choose up to 16 images.") }
+            var files: [DroppedFile] = []
+            var total = 0
+            for source in paste.sources {
+                try Task.checkCancellation()
+                let image = try await source.load()
+                total += image.data.count
+                guard total <= SendDroppedFiles.maxRawBytes else { throw AgentWorkflowError("Images exceed the 512 KB transfer limit. Paste fewer images.") }
+                files.append(.init(name: image.name, data: image.data))
+            }
+            try await stage(files, scope: paste.scope)
         }
     }
 
@@ -279,11 +317,13 @@ struct AgentChatInputTools: View {
         let id = UUID()
         operationID = id
         busy = true
+        uploading = true
         task = Task { @MainActor in
             defer {
                 if operationID == id {
                     operationID = nil
                     busy = false
+                    uploading = false
                     task = nil
                 }
             }
@@ -297,11 +337,11 @@ struct AgentChatInputTools: View {
         }
     }
 
-    private func stage(_ files: [DroppedFile], instance: AgentWorkflowInstance) async throws {
+    private func stage(_ files: [DroppedFile], scope: AgentChatInputScope) async throws {
         try Task.checkCancellation()
-        let response = try await endpoint.request(.stageAttachments(files), instance: instance)
+        let response = try await endpoint.request(.stageAttachments(files), instance: scope.instance)
         try Task.checkCancellation()
         guard let paths = response.attachmentPaths, paths.count == files.count else { throw AgentWorkflowError("The Host did not confirm the attachments.") }
-        append(paths.map { "<\($0)>" }.joined(separator: " "))
+        receiveAttachments(scope, zip(files, paths).map { ChatDraftAttachment(name: $0.0.name, path: $0.1) })
     }
 }

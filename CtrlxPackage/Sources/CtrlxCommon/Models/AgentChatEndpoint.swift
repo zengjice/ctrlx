@@ -53,12 +53,12 @@ public struct AgentChatEndpoint {
         self.perform = perform
     }
 
-    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil) async throws -> AgentChatResponse {
+    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false) async throws -> AgentChatResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Your chat draft is kept on this device.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's Agent chat information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Agent chat.") }
         let expectedHostID = hostID ?? instance?.hostID
-        let request = ManageAgentChat(operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance)
+        let request = ManageAgentChat(operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance, controlsOnly: controlsOnly ? true : nil)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard try encoder.encode(request).count <= request.maximumEncodedBytes else { throw AgentWorkflowError("The Agent chat request is too large.") }

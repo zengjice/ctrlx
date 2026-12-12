@@ -151,9 +151,18 @@ extension AppCoordinator {
         var historyIssue: String?
         let rows: [RichChatMessage]
         do {
-            let history = try await agentChatMessages(current)
-            rows = history.messages
-            historyIssue = history.issue
+            let readsControlsOnly: Bool = switch request.operation {
+            case .snapshot: request.controlsOnly == true
+            case .respond: request.controlsOnly == true
+            default: false
+            }
+            if readsControlsOnly {
+                rows = []
+            } else {
+                let history = try await agentChatMessages(current)
+                rows = history.messages
+                historyIssue = history.issue
+            }
         } catch is CancellationError { throw CancellationError() }
         catch {
             historyIssue = error.localizedDescription
@@ -198,6 +207,7 @@ extension AppCoordinator {
             if let form = windowManager.paneStates[latest.paneID]?.agentSession?.state.openForm {
                 snapshot.form = .init(requestID: form.requestID, request: form.request)
             }
+            snapshot.pendingQuestionCount = windowManager.paneStates[latest.paneID]?.agentSession?.pendingQuestionIDs?.count ?? 0
             snapshot.fileContext = windowManager.paneStates[latest.paneID].flatMap(RepositoryFileContext.init(pane:))
             response.snapshot = snapshot
         }

@@ -1511,24 +1511,19 @@
         private func windowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
             if case .terminal = scope, let window {
                 HStack(spacing: 8) {
-                    RoomNotesButton { showRoomNotes(newNote: false) }
-                        .disabled(sharedTabSessionID == nil || !relayClient.isHostConnected)
-                        .accessibilityIdentifier("agent-notes-open")
-                        .frame(minWidth: 44, minHeight: 44)
-                    Menu {
-                        resourceActions(window)
-                    } label: { Label("Resources", symbol: .folder) }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityIdentifier("agent-resources-menu")
-                    Spacer(minLength: 0)
+                    ScrollView(.horizontal) {
+                        legacyWindowShortcutButtons(window, scope: scope)
+                    }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize)
                     if
                         window.isSinglePane, let pane = window.activePane,
                         let connection = connectionManager.connection(for: hostId),
                         let endpoint = AgentChatEndpoint.remote(pane: pane, connection: connection), endpoint.isSupported {
                         AgentChatDisplayModePicker(endpoint: endpoint, presentation: chatPresentation)
+                            .fixedSize()
                     }
                 }
-                .labelStyle(.iconOnly)
                 .frame(minHeight: 44).padding(.horizontal, 8)
             } else {
                 legacyWindowShortcutButtons(window, scope: scope)
@@ -1574,12 +1569,6 @@
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
             }
-        }
-
-        private func resourceActions(_ window: TmuxWindow) -> WindowTabActions {
-            var actions = windowActions(window)
-            actions.resourcesOnly = true
-            return actions
         }
 
         private func windowActions(

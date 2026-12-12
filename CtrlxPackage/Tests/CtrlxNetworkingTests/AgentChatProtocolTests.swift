@@ -6,6 +6,20 @@ struct AgentChatProtocolTests {
     private let target = AgentChatTarget(workspacePane: .init(serverID: "test", sessionID: UUID(), windowID: UUID(), paneID: UUID()), pluginID: "antigravity", conversationID: "native")
 
     @Test
+    func controlsOnlyHintIsOptionalAndCannotReuseAHistoryCacheEntry() throws {
+        let full = ManageAgentChat(.snapshot(endingBefore: nil), target: target)
+        let controls = ManageAgentChat(.snapshot(endingBefore: nil), target: target, controlsOnly: true)
+        let fullCommand = CommandMessage(paneId: "%1", command: full.commandType)
+        let controlsCommand = CommandMessage(paneId: "%1", command: controls.commandType)
+        #expect(fullCommand.conditionalReadKey != controlsCommand.conditionalReadKey)
+        #expect(try JSONDecoder().decode(ManageAgentChat.self, from: JSONEncoder().encode(full)).controlsOnly == nil)
+        #expect(try JSONDecoder().decode(ManageAgentChat.self, from: JSONEncoder().encode(controls)).controlsOnly == true)
+        var values = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(controls)) as? [String: Any])
+        values.removeValue(forKey: "controlsOnly")
+        #expect(try JSONDecoder().decode(ManageAgentChat.self, from: JSONSerialization.data(withJSONObject: values)).controlsOnly == nil)
+    }
+
+    @Test
     func capabilityIsAdditiveAndSurvivesPairRebinding() throws {
         let legacy = SessionStateMessage(pairId: "host", paneStates: [:])
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(legacy)).agentChatVersion == nil)

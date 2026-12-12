@@ -39,6 +39,10 @@ Codex, Claude Code and Antigravity panes can switch between Terminal and Chat
 without replacing the running process. The mode is saved per Host and workspace
 pane. Both renderers stay mounted after Chat first opens, retaining scroll position,
 text selection and local drafts; changing mode does not focus the Chat editor.
+On iOS, changing the draft's conversation identity recreates only the native
+composer, keeping the old IME composition and undo history out of the new editor.
+Text bindings retain their original draft key, so delayed callbacks cannot overwrite
+another conversation. Refreshing the same draft preserves its active composition.
 
 On Mac, the single-pane mode picker sits at the trailing edge of the tab strip.
 Split tmux panes retain compact individual mode headers. Agent management is
@@ -47,21 +51,35 @@ identity-checked actions work in detached windows and Mac Viewer. Chat hides the
 terminal status/shortcut bar. Its replies and composer share an 880-point maximum
 width; the plain assistant reply style is scoped to Agent Chat, preserving Orbie.
 
-On iOS, one shortcut row contains Notes, Resources and the mode picker. The native
-**More** menu groups Agent operations, creation, Fork and Close Tab. Terminal-only
-copy, touch-mode and Fit actions appear only in Terminal. Existing resource tabs
-are selected from Resources; creation remains in More → New Tab.
+On iOS, both modes retain the Notes, Files, Browser, Simulator, New Tab, Fork,
+Fit and Close Tab shortcuts, subject to their existing capability and connection
+checks. The tools scroll horizontally when needed; the mode picker stays pinned
+on the right. Agent management also remains in More. Mac retains the shared
+workbench toolbar and content context menu in both modes.
 
 The Chat composer includes files/photos, voice, saved quick phrases, native
 commands and the verified current model/effort. On Mac and iOS the model button
 shows the catalog display name and confirmed effort, like Orbie; an unverified
 selection displays **Model & Effort** rather than guessing a default. Files are staged as private
-Host temporary files and their absolute references are inserted into the local
-draft; the shared attachment budget is 512 KiB per batch. Voice and phrases also
+Host temporary files. The editor shows removable filename chips; absolute references
+are added only to the submitted message. Image-only messages are supported, and
+attachments survive local draft restoration and process-to-conversation migration.
+Native Paste supports clipboard images and rich note image content on Mac and iOS;
+regular text retains native text editing. The shared attachment budget is 512 KiB
+per batch. Uploads remain bound to the original process, directory and draft. Voice and phrases also
 only edit the draft. Native commands are inserted without Return into a verified
 empty, idle terminal, then switch to Terminal for the user to finish. Workflow
 ownership, pending sends and process/conversation changes still block unsafe
 native input. Switching scope or hiding the pane cancels pending input tools.
+
+Question and approval controls refresh independently of native history and model
+loading. Claude Code and Antigravity use the shared structured response form;
+request, process and conversation identity are checked on the Host when answering.
+Codex's notification-only questions show an **Answer in Terminal** entry: answering
+continues in its native question UI, with no inferred menu keystrokes or automatic
+reply. Clearing the pending question removes this entry. The optional controls-only
+snapshot hint and pending-question count extend wire version 2; older Hosts ignore
+the hint and return their usual snapshot.
 
 These additions use Agent Chat wire version 2. Older Hosts retain Terminal;
 update both the Host and viewing client to use this Chat presentation. The existing
