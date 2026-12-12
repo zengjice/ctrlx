@@ -15,6 +15,7 @@
         let title: String
         let originalRequestID: UUID?
         let latestRequestID: UUID?
+        let plainReplies: Bool
         let pendingStatus: RichChatPendingStatus
         let onAction: (UUID, String) -> Void
         let onReference: (UUID, String) -> Void
@@ -35,12 +36,14 @@
             onLoadEarlier: (@MainActor () async -> Void)? = nil,
             originalRequestID: UUID? = nil,
             latestRequestID: UUID? = nil,
-            pendingStatus: RichChatPendingStatus = .working
+            pendingStatus: RichChatPendingStatus = .working,
+            plainReplies: Bool = false
         ) {
             self.messages = messages
             self.title = title
             self.originalRequestID = originalRequestID
             self.latestRequestID = latestRequestID
+            self.plainReplies = plainReplies
             self.pendingStatus = pendingStatus
             self.onAction = onAction
             self.onReference = onReference
@@ -85,6 +88,7 @@
                 }
             }
             .task {
+                renderer.plainReplies = plainReplies
                 renderer.onAction = onAction
                 renderer.onReference = onReference
                 renderer.imageLoader = imageLoader
@@ -122,6 +126,7 @@
         private(set) var webView: WKWebView?
         private(set) var error: String?
         private(set) var ready = false
+        var plainReplies = false
         @ObservationIgnored @Dependency(ClipboardClient.self) private var clipboard
         @ObservationIgnored var onAction: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var onReference: (UUID, String) -> Void = { _, _ in }
@@ -223,8 +228,8 @@
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
                     _ = try await webView.callAsyncJavaScript(
-                        "window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices); if (showLatest) document.getElementById('latest')?.click();",
-                        arguments: ["messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "showLatest": latestRequest != nil],
+                        "document.documentElement.classList.toggle('agent-chat', plainReplies); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices); if (showLatest) document.getElementById('latest')?.click();",
+                        arguments: ["plainReplies": self.plainReplies, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "showLatest": latestRequest != nil],
                         in: nil, contentWorld: .page
                     )
                     if self.latestRequest == latestRequest {

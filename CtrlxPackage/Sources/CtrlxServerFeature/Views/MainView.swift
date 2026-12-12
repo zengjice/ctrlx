@@ -393,6 +393,7 @@ public struct MainView: View {
     @State private var selectedWindow: LocalTmuxWindow?
     @State private var selectedLocalRoomName: String?
     @State private var terminalQuickActions = TerminalQuickActionRouter()
+    @State private var chatPresentation = AgentChatPresentation()
     @State private var agentBrowserWorkspace = AgentBrowserWorkspace()
     @State private var simulatorWorkspace = SimulatorWorkspace()
     @State private var selectedRemoteRoom: RemoteRoomSelection?
@@ -585,8 +586,12 @@ public struct MainView: View {
             ))
             .environment(\.workbenchWindowID, detachedWorkspace?.id)
             .environment(\.terminalQuickActions, terminalQuickActions)
+            .environment(\.agentChatPresentation, chatPresentation)
+            .environment(\.agentChatQuickPhrases, settings.quickPhrases)
+            .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
             .environment(\.terminalViewportInteraction, fitTerminalOnInteraction)
             .environment(\.terminalContentMenu, terminalContentMenuItems)
+            .environment(\.agentManagementMenu, agentManagementMenuItems)
             .environment(\.openTerminalFileLink) { request in pendingFileLink = request }
             .terminalFileLinkTask($pendingFileLink) { request in
                 await openTerminalFile(request)
@@ -4207,37 +4212,6 @@ public struct MainView: View {
                 sourceTarget, binding: terminalMenuBinding(for: sourceTarget), windowBinding: windowBinding, action: action
             )
         }
-        let tabs = tabStore.tabs(hostID: hostID, session: target.sessionName)
-        func resourceItem(_ title: String, symbol: Symbols, choices: [(TabDragPayload, String)]) -> ContextMenuItem {
-            let children = choices.map { payload, name in
-                ContextMenuItem.button(title: name, isEnabled: available) {
-                    performFromSource {
-                        tabs.isRightPaneFocused = tabs.rightSide.contains(payload)
-                        switch payload {
-                        case let .file(id):
-                            guard tabs.directoryTabs[id] != nil else { return }
-                            if let hostID {
-                                selectRemoteFileTab(id, hostID: hostID, sessionName: target.sessionName)
-                            } else {
-                                selectFileTab(id, sessionName: target.sessionName, windowId: selectedWindow?.id)
-                            }
-                        case let .browser(id):
-                            guard tabs.openBrowserTabs.contains(where: { $0.id == id }) else { return }
-                            if let hostID {
-                                selectRemoteBrowserTab(id, hostId: hostID, sessionName: target.sessionName)
-                            } else {
-                                selectBrowserTab(id, sessionName: target.sessionName, windowId: selectedWindow?.id)
-                            }
-                        default: break
-                        }
-                    }
-                }
-            }
-            if children.count == 1, case let .button(_, _, _, _, action) = children[0] {
-                return .button(title: title, symbol: symbol, isEnabled: available, action: action)
-            }
-            return .submenu(title: title, symbol: symbol, isEnabled: available && !children.isEmpty, items: children)
-        }
         let items: [ContextMenuItem] = [
             .destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
                 performInWindow {
@@ -4248,11 +4222,6 @@ public struct MainView: View {
                     }
                 }
             }),
-            resourceItem("Open Files", symbol: .folder, choices: tabs.openFileTabs.compactMap { file in
-                tabs.directoryTabs[file.id].map { (.file(file.id), $0.title) }
-            }),
-            resourceItem("Open Browser", symbol: .globe, choices: tabs.openBrowserTabs.filter { !$0.isSimulator }.map { (.browser($0.id), $0.tabLabel) }),
-            resourceItem("Open iOS Simulator", symbol: .iphone, choices: tabs.openBrowserTabs.filter(\.isSimulator).map { (.browser($0.id), $0.tabLabel) }),
             AgentForkButton(
                 sources: AgentForkConfiguration.orderedSources(
                     panes: panes,
@@ -4314,7 +4283,7 @@ public struct MainView: View {
                 performOnAgent(pane) { roomInfoSheet = RoomInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
             })
         }
-        return hooks + restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + items
+        return hooks + restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + Array(items.dropFirst()) + [.divider] + Array(items.prefix(1))
     }
 
     private struct TerminalPhotoDestination: Identifiable {
@@ -4365,16 +4334,19 @@ public struct MainView: View {
         guard response.success else { throw AgentImageError.message(response.error ?? "Could not add the photos.") }
     }
 
+    private func agentManagementMenuItems(hostID: String?, paneID: String) -> [ContextMenuItem] {
+        guard let pane = terminalMenuPane(hostID: hostID, paneID: paneID) else { return [] }
+        let panes = hostID.map { coordinator.remoteRoomStore?.windows(for: $0).flatMap(\.panes) ?? [] }
+            ?? Array(windowManager.paneStates.values)
+        return terminalTabMenuItems(hostID: hostID, panes: panes.filter { $0.sessionName == pane.sessionName && $0.stableWindowId == pane.stableWindowId }, clickedPane: pane)
+    }
+
     private func terminalContentMenuItems(hostID: String?, paneID: String) -> [ContextMenuItem] {
         guard let pane = terminalMenuPane(hostID: hostID, paneID: paneID), let target = TerminalContentMenuTarget(hostID: hostID, pane: pane) else { return [] }
         let binding = terminalMenuBinding(for: target)
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
-        let windowPanes = hostID.map { coordinator.remoteRoomStore?.windows(for: $0).flatMap(\.panes) ?? [] }
-            ?? Array(windowManager.paneStates.values)
-        let panes = windowPanes.filter { $0.sessionName == target.sessionName && $0.stableWindowId == target.windowID }
-            .sorted { $0.paneIndex < $1.paneIndex }
-        var items = terminalTabMenuItems(hostID: hostID, panes: panes, clickedPane: pane)
+        var items: [ContextMenuItem] = []
         items.append(.divider)
         items.append(.button(title: "Add Photos…", isEnabled: available) {
             performTerminalMenuAction(target, binding: binding, windowBinding: windowBinding) {

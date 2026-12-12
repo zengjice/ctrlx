@@ -33,6 +33,38 @@ Host; an older Viewer still disables the action locally from cached Working stat
 See [Codex hook approval](plugins/codex.md#approving-changed-hooks-without-leaving-the-conversation)
 for input checks and compatibility limits.
 
+## Agent Terminal and Chat presentation
+
+Codex, Claude Code and Antigravity panes can switch between Terminal and Chat
+without replacing the running process. The mode is saved per Host and workspace
+pane. Both renderers stay mounted after Chat first opens, retaining scroll position,
+text selection and local drafts; changing mode does not focus the Chat editor.
+
+On Mac, the single-pane mode picker and **Agent Actions** button sit at the trailing
+edge of the tab strip. Split tmux panes retain compact individual mode headers.
+Agent management is also available by right-clicking a terminal tab; the same
+identity-checked actions work in detached windows and Mac Viewer. Chat hides the
+terminal status/shortcut bar. Its replies and composer share an 880-point maximum
+width; the plain assistant reply style is scoped to Agent Chat, preserving Orbie.
+
+On iOS, one shortcut row contains Notes, Resources and the mode picker. The native
+**More** menu groups Agent operations, creation, Fork and Close Tab. Terminal-only
+copy, touch-mode and Fit actions appear only in Terminal. Existing resource tabs
+are selected from Resources; creation remains in More → New Tab.
+
+The Chat composer includes files/photos, voice, saved quick phrases, native
+commands and the verified current model/effort. Files are staged as private
+Host temporary files and their absolute references are inserted into the local
+draft; the shared attachment budget is 512 KiB per batch. Voice and phrases also
+only edit the draft. Native commands are inserted without Return into a verified
+empty, idle terminal, then switch to Terminal for the user to finish. Workflow
+ownership, pending sends and process/conversation changes still block unsafe
+native input. Switching scope or hiding the pane cancels pending input tools.
+
+These additions use Agent Chat wire version 2. Older Hosts retain Terminal;
+update both the Host and viewing client to use this Chat presentation. The existing
+uncertain-send receipt and explicit Stop Waiting behavior is unchanged.
+
 ## Mac appearance
 
 Settings → Appearance uses one preset for the app and terminal: **Light** pairs
@@ -65,8 +97,9 @@ close the selected tab. These actions follow the focused side of a split and
 also work in detached workbenches. **Close Tab** uses the existing tab close
 confirmation, rather than closing the whole session.
 
-Terminal content right-click exposes Agent actions, workflow, copying terminal
-text and tab actions, following the iOS More menu. **Fit Screen** resizes the
+Terminal content right-click contains copying terminal text, adding photos and
+fitting the viewport. Agent management lives in the tab menu and **Agent Actions**;
+resource navigation stays in the workbench toolbar. **Fit Screen** resizes the
 right-clicked terminal window to its current Mac split/scene viewport, including
 in a detached workbench or Mac Viewer. It affects the Host and other Viewers, and
 is disabled when the remote Host does not support terminal Fit.
@@ -81,8 +114,9 @@ sending input. Inline Codex and other terminal applications keep their existing
 scroll routing. This behavior requires updating the Mac display client.
 
 Creation choices live in the toolbar and tab strip's **+** picker.
-Individual tab titles have no context menu;
-double-click rename, split buttons and dragging into another window remain.
+Terminal tab titles expose the same Agent management menu as the trailing
+**Agent Actions** button; it remains available in Terminal and Chat. Double-click
+rename, split buttons and dragging into another window remain.
 Opening Git from **+** places it at position 0, including an already open Git
 tab. Selecting its existing tab title preserves a later user drag. New human
 Files tabs form a block after Git, with a newly opened tab after the existing

@@ -20,13 +20,16 @@ struct WindowPaneLayoutView: View {
 
     @Environment(AppSettings.self) private var settings
     @Environment(MirrorWindowManager.self) private var windowManager
+    @Environment(AppCoordinator.self) private var coordinator
+
+    @Environment(\.agentChatPresentation) private var chatPresentation
 
     var body: some View {
         VStack(spacing: 0) {
             paneContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if settings.showStatusBar {
+            if settings.showStatusBar, !focusedChat {
                 statusBar
             }
         }
@@ -221,7 +224,7 @@ struct WindowPaneLayoutView: View {
             }
             .id("\(paneInfo.tmuxServerID ?? ""):\(paneState.workspaceIdentity?.paneID.uuidString ?? paneState.paneId)")
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId))
-            .agentChat(endpoint: coordinator.agentChatEndpoint(for: paneState), isActive: isSingle || isActiveInTmux, onActivate: {
+            .agentChat(endpoint: coordinator.agentChatEndpoint(for: paneState), isActive: isSingle || isActiveInTmux, showsHeader: !isSingle, onActivate: {
                 let target = paneState.paneId, identity = paneState.workspaceIdentity
                 Task {
                     do { try await tmuxService.selectPane(target, expectedWorkspacePane: identity) }
@@ -253,6 +256,10 @@ struct WindowPaneLayoutView: View {
 
     // MARK: - Status Bar
 
+    private var focusedChat: Bool {
+        focusedAgentPane.flatMap { coordinator.agentChatEndpoint(for: $0) }.map { $0.isSupported && chatPresentation?.showsChat(for: $0) == true } ?? false
+    }
+
     private var statusBar: some View {
         TerminalWindowStatusBar(
             hostID: nil,
@@ -271,6 +278,9 @@ struct WindowPaneLayoutView: View {
     /// observable window manager so it updates live as telemetry and permission-mode
     /// changes arrive.
     private var focusedAgentPane: PaneState? {
+        if let pane = window.activePane, let state = windowManager.paneStates[pane.paneId] {
+            return state
+        }
         for pane in window.panes {
             if let state = windowManager.paneStates[pane.paneId], state.agentSession != nil {
                 return state

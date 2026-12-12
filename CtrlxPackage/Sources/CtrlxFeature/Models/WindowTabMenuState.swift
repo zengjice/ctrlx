@@ -64,6 +64,8 @@ struct WindowTabMenuState: Equatable, Sendable {
     var sendsMouseEvents = false
     var hasActiveSession = false
     var isYoloModeEnabled = false
+    var isChat = false
+    var canFit = false
 
     @MainActor
     init(hostID: String, window: TmuxWindow?, focusedPaneID: String?, files: [FileBrowserTab], browsers: [RemoteBrowserTab], simulators: [RemoteSimulatorTab]) {

@@ -59,7 +59,9 @@ public struct AgentChatEndpoint {
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Agent chat.") }
         let expectedHostID = hostID ?? instance?.hostID
         let request = ManageAgentChat(operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance)
-        guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else { throw AgentWorkflowError("The Agent chat request is too large.") }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        guard try encoder.encode(request).count <= request.maximumEncodedBytes else { throw AgentWorkflowError("The Agent chat request is too large.") }
         let response = try await perform(request)
         guard
             response.version == AgentChatWire.version, expectedHostID == nil || response.hostID == expectedHostID,

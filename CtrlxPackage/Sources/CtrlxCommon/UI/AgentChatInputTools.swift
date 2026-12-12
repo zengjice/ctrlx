@@ -1,0 +1,307 @@
+import CtrlxNetworking
+import Dependencies
+import PhotosUI
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct AgentChatVoiceCorrectionKey: EnvironmentKey {
+    static let defaultValue: VoiceCorrectionSettings? = nil
+}
+
+private struct AgentChatQuickPhrasesKey: EnvironmentKey {
+    static let defaultValue: QuickPhraseStore? = nil
+}
+
+package extension EnvironmentValues {
+    var agentChatVoiceCorrection: VoiceCorrectionSettings? {
+        get { self[AgentChatVoiceCorrectionKey.self] }
+        set { self[AgentChatVoiceCorrectionKey.self] = newValue }
+    }
+
+    var agentChatQuickPhrases: QuickPhraseStore? {
+        get { self[AgentChatQuickPhrasesKey.self] }
+        set { self[AgentChatQuickPhrasesKey.self] = newValue }
+    }
+}
+
+/// Bind input collected by a system picker or recorder to its original draft.
+struct AgentChatInputScope: Sendable {
+    let instance: AgentWorkflowInstance
+    let draftID: String
+
+    func matches(_ current: AgentWorkflowInstance?, draftID: String) -> Bool {
+        guard let current else { return false }
+        return self.draftID == draftID && instance.matchesBinding(current)
+            && instance.workingDirectory == current.workingDirectory
+    }
+}
+
+/// These controls edit the local draft; native commands explicitly return to TUI.
+@MainActor
+struct AgentChatInputTools: View {
+    @Binding var text: String
+    let endpoint: AgentChatEndpoint
+    let instance: AgentWorkflowInstance?
+    let draftID: String
+    let isVisible: Bool
+    let enabled: Bool
+    let openTerminal: () -> Void
+    let report: (String) -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.agentChatQuickPhrases) private var sharedPhrases
+    @Environment(\.agentChatVoiceCorrection) private var correction
+    @State private var voice: VoiceInputController
+    @State private var recordingScope: AgentChatInputScope?
+    @State private var pickerScope: AgentChatInputScope?
+    @State private var pickingPhotos = false
+    @State private var importing = false
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var task: Task<Void, Never>?
+    @State private var busy = false
+    @State private var operationID: UUID?
+    @Dependency(FileBrowserUploadReader.self) private var reader
+
+    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, voice: VoiceInputController? = nil) {
+        self._text = text
+        self.endpoint = endpoint
+        self.instance = instance
+        self.draftID = draftID
+        self.isVisible = isVisible
+        self.enabled = enabled
+        self.openTerminal = openTerminal
+        self.report = report
+        self._voice = State(initialValue: voice ?? VoiceInputController())
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Menu {
+                Button("Choose Files…") { presentPicker(forPhotos: false) }
+                Button { presentPicker(forPhotos: true) } label: { Label("Choose Photos…", symbol: .photo) }
+            } label: {
+                Label("Attachments", symbol: .plus)
+                    .opacity(busy ? 0 : 1)
+                    .overlay {
+                        if busy {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+            }
+            .frame(width: toolSize, height: toolSize)
+            .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-attachments")
+            Button {
+                if voice.phase == .idle {
+                    guard let instance else { return }
+                    recordingScope = .init(instance: instance, draftID: draftID)
+                }
+                voice.toggleRecording(context: .init(paneMetadata: [endpoint.title], inputDraft: text), correctionSelection: correction?.selection) {
+                    isVisible && enabled && recordingScope?.matches(instance, draftID: draftID) == true
+                }
+            } label: {
+                Label(voice.isRecording ? "Finish Voice Input" : "Voice Input", symbol: .mic)
+                    .foregroundStyle(voice.isRecording ? Color.red : .primary)
+            }
+            .frame(width: toolSize, height: toolSize)
+            .disabled(!enabled && voice.phase == .idle)
+            .accessibilityIdentifier("agent-chat-voice")
+            Menu {
+                ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: endpoint.target.pluginID))) { section in
+                    Section(section.id == .sessionActions ? "Session Actions" : "Native Commands") {
+                        ForEach(section.commands) { command in
+                            Button(command.text) { insertCommand(command) }
+                                .accessibilityHint("Insert into Terminal, then run it there.")
+                        }
+                    }
+                }
+            } label: { Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands") }
+                .frame(width: toolSize, height: toolSize)
+                .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-commands")
+            Menu {
+                if let issue = sharedPhrases?.loadError {
+                    Text(issue)
+                }
+                if phrases.isEmpty {
+                    Text("No saved phrases")
+                }
+                ForEach(phrases) { phrase in
+                    Button(phrase.text) { append(phrase.text) }
+                }
+            } label: { Label("Quick Phrases", symbol: .textBubbleFill) }
+                .frame(width: toolSize, height: toolSize)
+                .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-phrases")
+        }
+        .labelStyle(.iconOnly).buttonStyle(.plain)
+        .controlSize(.small)
+        .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: 8, matching: .images)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .image], allowsMultipleSelection: true) { result in
+            guard pickerScope?.matches(instance, draftID: draftID) == true, isVisible else { return }
+            pickerScope = nil
+            switch result {
+            case let .success(urls):
+                if isVisible {
+                    attach(urls)
+                }
+            case let .failure(error): report(error.localizedDescription)
+            }
+        }
+        .onChange(of: photos) { attachPhotos() }
+        .onChange(of: voice.completedTranscript) {
+            guard let result = voice.completedTranscript, recordingScope?.matches(instance, draftID: draftID) == true, isVisible else { return }
+            append(result)
+            recordingScope = nil
+        }
+        .onChange(of: draftID) { cancel() }
+        .onChange(of: instance) { previous, current in
+            if let previous, let current, previous.matchesBinding(current), previous.workingDirectory == current.workingDirectory {
+                return
+            }
+            cancel()
+        }
+        .onChange(of: isVisible) {
+            if !isVisible {
+                cancel()
+            }
+        }
+        .onChange(of: scenePhase) {
+            if scenePhase != .active {
+                cancel()
+            }
+        }
+        .onDisappear { cancel() }
+        .modifier(VoiceInputErrorAlert(voice: voice))
+        .overlay(alignment: .bottomLeading) {
+            if voice.isFeedbackVisible {
+                VoiceInputPreview(voice: voice, cancel: { voice.cancel() }).offset(y: -44)
+            }
+        }
+    }
+
+    private var toolSize: CGFloat {
+        #if os(iOS)
+            44
+        #else
+            22
+        #endif
+    }
+
+    private var phrases: [QuickPhrase] {
+        sharedPhrases?.phrases ?? []
+    }
+
+    private func append(_ value: String) {
+        text += (text.isEmpty || text.last?.isWhitespace == true ? "" : " ") + value
+    }
+
+    private func cancel() {
+        task?.cancel()
+        task = nil
+        operationID = nil
+        busy = false
+        importing = false
+        pickingPhotos = false
+        pickerScope = nil
+        photos = []
+        recordingScope = nil
+        voice.cancel()
+    }
+
+    private func presentPicker(forPhotos: Bool) {
+        guard isVisible, enabled, !busy, let instance else { return }
+        pickerScope = .init(instance: instance, draftID: draftID)
+        pickingPhotos = forPhotos
+        importing = !forPhotos
+    }
+
+    private func insertCommand(_ command: AgentQuickCommand) {
+        guard isVisible, enabled, !busy, let instance else { return }
+        perform {
+            _ = try await endpoint.request(.insertCommand(command.text), instance: instance)
+            try Task.checkCancellation()
+            openTerminal()
+        }
+    }
+
+    private func attach(_ urls: [URL]) {
+        guard isVisible, enabled, !busy, let instance else { return }
+        perform {
+            guard !urls.isEmpty, urls.count <= 16 else { throw AgentWorkflowError("Choose up to 16 files.") }
+            var files: [DroppedFile] = []
+            var total = 0
+            for url in urls {
+                let file = try await reader.open(url)
+                do {
+                    guard file.size <= SendDroppedFiles.maxRawBytes - total else { throw AgentWorkflowError("Attachments exceed the 512 KB transfer limit. Choose fewer or smaller files.") }
+                    var data = Data()
+                    while data.count < file.size {
+                        try Task.checkCancellation()
+                        let chunk = try await reader.read(file.id)
+                        guard !chunk.isEmpty, chunk.count <= file.size - data.count else { throw AgentWorkflowError("The attachment changed while reading.") }
+                        data.append(chunk)
+                    }
+                    _ = try await reader.finish(file.id)
+                    files.append(.init(name: file.name, data: data))
+                    total += data.count
+                } catch {
+                    await reader.close(file.id)
+                    throw error
+                }
+                await reader.close(file.id)
+            }
+            try await stage(files, instance: instance)
+        }
+    }
+
+    private func attachPhotos() {
+        guard !photos.isEmpty else { return }
+        guard isVisible, enabled, !busy, let instance, pickerScope?.matches(instance, draftID: draftID) == true else {
+            photos = []
+            return
+        }
+        let selected = photos
+        photos = []
+        pickerScope = nil
+        perform {
+            var originals: [Data] = []
+            for photo in selected {
+                guard let data = try await photo.loadTransferable(type: Data.self) else { throw AgentWorkflowError("This photo could not be read.") }
+                originals.append(data)
+            }
+            let data = originals
+            guard
+                let images = await Task.detached(priority: .userInitiated, operation: {
+                    RelayImagePreparer.prepareBatch(data, maxTotalBytes: SendDroppedFiles.maxRawBytes)
+                }).value else { throw AgentWorkflowError("Choose fewer photos to fit the transfer limit.") }
+            try await stage(images.enumerated().map { .init(name: "photo-\($0.offset + 1).\($0.element.format.fileExtension)", data: $0.element.data) }, instance: instance)
+        }
+    }
+
+    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+        let id = UUID()
+        operationID = id
+        busy = true
+        task = Task { @MainActor in
+            defer {
+                if operationID == id {
+                    operationID = nil
+                    busy = false
+                    task = nil
+                }
+            }
+            do { try await operation() }
+            catch is CancellationError { return }
+            catch {
+                if operationID == id, !Task.isCancelled {
+                    report(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func stage(_ files: [DroppedFile], instance: AgentWorkflowInstance) async throws {
+        try Task.checkCancellation()
+        let response = try await endpoint.request(.stageAttachments(files), instance: instance)
+        try Task.checkCancellation()
+        guard let paths = response.attachmentPaths, paths.count == files.count else { throw AgentWorkflowError("The Host did not confirm the attachments.") }
+        append(paths.map { "<\($0)>" }.joined(separator: " "))
+    }
+}

@@ -28,7 +28,9 @@ extension AppCoordinator {
             !request.operation.isMutation || request.expectedHostID == catalog.hostID else {
             throw AgentWorkflowError("The Host changed. Refresh before continuing.")
         }
-        guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        guard try encoder.encode(request).count <= request.maximumEncodedBytes else {
             throw AgentWorkflowError("The Agent chat request is too large.")
         }
         let current = try await agentChatInstance(request.target)
@@ -46,6 +48,44 @@ extension AppCoordinator {
         }
         var response = AgentChatResponse(hostID: catalog.hostID)
         switch request.operation {
+        case let .stageAttachments(files):
+            @Dependency(AgentChatAttachmentStore.self) var attachments
+            response.attachmentPaths = try await attachments.stage(files)
+            let latest = try await agentChatInstance(request.target)
+            guard latest.matchesBinding(current) else { throw AgentWorkflowError("The Agent changed while attaching files. Choose them again in its current chat.") }
+            return response
+        case let .insertCommand(text):
+            guard
+                AgentQuickCommand.commands(for: current.pluginID).contains(where: { $0.text == text }),
+                current.readiness == .ready, try await messages.availability(current.agentID) == nil else {
+                throw AgentWorkflowError("Wait for an empty, ready Agent before inserting a native command.")
+            }
+            if let store = agentWorkflowStore, try await store.snapshot().runs.contains(where: { !$0.status.isTerminal && $0.instances.contains { $0.agentID == current.agentID } }) {
+                throw AgentWorkflowError("Use this Agent's terminal to run commands while a Workflow is active.")
+            }
+            guard let gate = tmuxService.workflowInputGate else { throw AgentWorkflowError("The terminal input queue is not ready.") }
+            try await gate.human(paneID: current.paneID) { @MainActor [self] in
+                let claim = gate.claim(paneID: current.paneID)
+                let live = try await agentChatInstance(request.target)
+                guard
+                    live.matchesBinding(current), live.readiness == .ready,
+                    try await messages.availability(live.agentID) == nil else {
+                    throw AgentWorkflowError("The Agent input changed. Nothing was inserted.")
+                }
+                if let store = agentWorkflowStore, try await store.snapshot().runs.contains(where: { !$0.status.isTerminal && $0.instances.contains { $0.agentID == live.agentID } }) {
+                    throw AgentWorkflowError("A Workflow now reserves this Agent. Nothing was inserted.")
+                }
+                @Dependency(AgentSessionIdentityClient.self) var identities
+                _ = try await tmuxService.runWorkspaceCommand([["send-keys", "-t", current.paneID, "-l", "--", text + " "]], target: current.paneID, identity: current.workspacePane) { launch in
+                    try gate.perform(claim) {
+                        guard identities.runtimeID(String(current.processID)) == current.processRuntimeID else {
+                            throw AgentWorkflowError("The Agent process changed. Nothing was inserted.")
+                        }
+                        try launch()
+                    }
+                }
+            }
+            return response
         case let .send(id, text):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= AgentChatWire.maximumInputBytes else {
                 throw AgentWorkflowError("Enter a message no larger than 32 KB.")

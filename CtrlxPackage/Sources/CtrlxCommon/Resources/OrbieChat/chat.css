@@ -100,3 +100,8 @@ summary { cursor:pointer; color:var(--muted); font-size:12px; padding:8px 12px; 
   #latest { width:44px; height:44px; }
   .markdown-body a.repo { font-size:13px; }
 }
+
+/* Agent tabs use one reading column for replies and the native composer. */
+.agent-chat main { max-width:880px; padding:20px 16px; }
+.agent-chat .reply:not(.automatic-recovery) { width:100%; padding:0; border-radius:0; background:transparent; }
+.agent-chat .user { border-radius:16px; }

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentChatWire {
-    public static let version = 1
+    public static let version = 2
     public static let engineIDs: Set = ["codex", "traex", "claude-code", "antigravity"]
     public static let maximumInputBytes = OrbieChatWire.maximumInputBytes
     public static let maximumRequestBytes = 256 * 1_024
@@ -69,6 +69,8 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         case stopWaiting(AgentChatPendingMessage)
         case respond(requestID: String, response: AgentResponse)
         case interrupt
+        case stageAttachments([DroppedFile])
+        case insertCommand(String)
         case text(AgentChatTextReference, offset: Int)
         case models(refresh: Bool, selection: AgentModelSelection?, expectedSelection: AgentModelSelection?, runtimeID: String?)
 
@@ -77,7 +79,9 @@ public struct ManageAgentChat: CommandSpec, Equatable {
             case .send,
                  .stopWaiting,
                  .respond,
-                 .interrupt: true
+                 .interrupt,
+                 .stageAttachments,
+                 .insertCommand: true
             case let .models(_, selection, _, _): selection != nil
             default: false
             }
@@ -103,7 +107,10 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     }
 
     public var maximumEncodedBytes: Int {
-        AgentChatWire.maximumRequestBytes
+        if case .stageAttachments = operation {
+            return 768 * 1_024
+        }
+        return AgentChatWire.maximumRequestBytes
     }
 }
 
@@ -167,6 +174,7 @@ public struct AgentChatResponse: Codable, Equatable, Sendable {
     public var acceptedMessageID: UUID?
     public var acceptedMessageFailed: Bool?
     public var models: AgentModelSnapshot?
+    public var attachmentPaths: [String]?
 
     public init(hostID: UUID) {
         self.version = AgentChatWire.version

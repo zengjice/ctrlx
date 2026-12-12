@@ -12,17 +12,33 @@ public struct AgentChatPane<Terminal: View>: View {
     let onModeChange: (Bool) -> Void
     let isActive: Bool
     let onActivate: () -> Void
-    @State private var showsChat = false
+    let showsHeader: Bool
+    @Environment(\.agentChatPresentation) private var sharedPresentation
+    @State private var localPresentation = AgentChatPresentation()
     @State private var openedChat = false
     @Dependency(PreferencesService.self) private var preferences
     private var canPresentChat: Bool {
         endpoint.map { $0.isSupported || (openedChat && !$0.isReady) } ?? false
     }
 
-    public init(endpoint: AgentChatEndpoint?, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }, @ViewBuilder terminal: @escaping (Bool) -> Terminal) {
+    private var presentation: AgentChatPresentation {
+        sharedPresentation ?? localPresentation
+    }
+
+    private var showsChat: Bool {
+        get { endpoint.map { presentation.showsChat(for: $0) } ?? false }
+        nonmutating set {
+            if let endpoint {
+                presentation.setChat(newValue, for: endpoint)
+            }
+        }
+    }
+
+    public init(endpoint: AgentChatEndpoint?, isActive: Bool = true, showsHeader: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }, @ViewBuilder terminal: @escaping (Bool) -> Terminal) {
         self.endpoint = endpoint
         self.isActive = isActive
         self.onActivate = onActivate
+        self.showsHeader = showsHeader
         self.fileSource = fileSource
         self.onModeChange = onModeChange
         self.terminal = terminal
@@ -30,16 +46,11 @@ public struct AgentChatPane<Terminal: View>: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            if let endpoint, canPresentChat {
+            if showsHeader, let endpoint, canPresentChat {
                 HStack {
                     Text(endpoint.title).font(.caption.weight(.medium)).lineLimit(1)
                     Spacer(minLength: 8)
-                    Picker("Display mode", selection: $showsChat) {
-                        Label("Terminal", symbol: .terminal).tag(false)
-                        Label("Chat", symbol: .textBubbleFill).tag(true)
-                    }
-                    .labelStyle(.iconOnly).pickerStyle(.segmented).labelsHidden().fixedSize()
-                    .accessibilityIdentifier("agent-display-mode")
+                    AgentChatDisplayModePicker(endpoint: endpoint, presentation: presentation)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 Divider()
@@ -59,16 +70,12 @@ public struct AgentChatPane<Terminal: View>: View {
             }
         }
         .task(id: endpoint?.preferenceKey) {
-            showsChat = endpoint.map { preferences.optionalBool(forKey: $0.preferenceKey) == true } ?? false
             openedChat = openedChat || showsChat
             onModeChange(showsChat && canPresentChat)
         }
         .onChange(of: canPresentChat) { onModeChange(showsChat && canPresentChat) }
         .onChange(of: showsChat) {
             openedChat = openedChat || showsChat
-            if let endpoint {
-                preferences.setBool(value: showsChat, forKey: endpoint.preferenceKey)
-            }
             onModeChange(showsChat && canPresentChat)
         }
     }
@@ -86,8 +93,8 @@ public extension EnvironmentValues {
 }
 
 public extension View {
-    func agentChat(endpoint: AgentChatEndpoint?, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }) -> some View {
-        AgentChatPane(endpoint: endpoint, isActive: isActive, onActivate: onActivate, fileSource: fileSource, onModeChange: onModeChange) { _ in self }
+    func agentChat(endpoint: AgentChatEndpoint?, isActive: Bool = true, showsHeader: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }) -> some View {
+        AgentChatPane(endpoint: endpoint, isActive: isActive, showsHeader: showsHeader, onActivate: onActivate, fileSource: fileSource, onModeChange: onModeChange) { _ in self }
     }
 }
 
@@ -112,6 +119,8 @@ struct AgentChatConversationView: View {
     @State private var refreshToken: UUID?
     @State private var refreshRevision = 0
     @State private var showsModels = false
+    @State private var modelSnapshot: AgentModelSnapshot?
+    @State private var modelScope: String?
     @State private var confirmsInterrupt = false
     @State private var confirmsDiscard = false
     @State private var confirmsStopWaiting = false
@@ -178,7 +187,7 @@ struct AgentChatConversationView: View {
                 RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
                     guard let instance = snapshot?.instance else { return }
                     openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
-                }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance))
+                }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true)
                     .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
                 if let form = state.form {
                     ScrollView {
@@ -202,6 +211,8 @@ struct AgentChatConversationView: View {
                 Text("Host offline · Your draft is kept on this device").font(.caption).padding(8)
             }
             composer
+                .frame(maxWidth: 880)
+                .frame(maxWidth: .infinity)
         }
         .background(.background)
         .onChange(of: isVisible) {
@@ -232,11 +243,15 @@ struct AgentChatConversationView: View {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
+        .task(id: modelReadID) { await refreshModels() }
         .sheet(isPresented: $showsModels) {
             if let instance = snapshot?.instance {
                 ChatModelPicker(instance: instance) { request in
                     let response = try await endpoint.request(.models(refresh: request.refresh, selection: request.selection, expectedSelection: request.expectedSelection, runtimeID: request.runtimeID), instance: instance)
                     guard let models = response.models else { throw AgentWorkflowError("The Host returned no model controls.") }
+                    guard snapshot?.instance.matchesBinding(instance) == true else { throw AgentWorkflowError("The Agent changed. Reopen the model picker.") }
+                    modelScope = modelBinding
+                    modelSnapshot = models
                     return models
                 }
             }
@@ -284,7 +299,7 @@ struct AgentChatConversationView: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 #if os(macOS)
-                    ChatTextComposer(text: text, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
+                    ChatTextComposer(text: text, autoFocus: false, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
                         .frame(minHeight: 44)
                 #else
                     TextField("Message \(endpoint.title)…", text: text, axis: .vertical)
@@ -302,21 +317,87 @@ struct AgentChatConversationView: View {
                     OrbieSendButton(enabled: canSend, send: send).accessibilityIdentifier("agent-chat-send")
                 }
             }.orbieComposerSurface()
-            HStack {
-                Button { showsModels = true } label: { Label("Model and reasoning", symbol: .sliderHorizontal3).font(.caption) }
-                    .disabled(!canOperate || snapshot?.instance.readiness != .ready || snapshot?.workflowID != nil)
-                Spacer()
-                if working {
-                    ProgressView().controlSize(.small).accessibilityLabel("Agent operation in progress")
+            HStack(spacing: 4) {
+                AgentChatInputTools(
+                    text: text,
+                    endpoint: endpoint,
+                    instance: snapshot?.instance,
+                    draftID: scope,
+                    isVisible: isVisible,
+                    enabled: canOperate && snapshot?.instance != nil && draft.attempt == nil,
+                    openTerminal: openTerminal,
+                    report: { issue = $0 }
+                )
+                Spacer(minLength: 4)
+                Button { showsModels = true } label: {
+                    HStack(spacing: 4) {
+                        Text(modelTitle).lineLimit(1).truncationMode(.middle)
+                        Symbols.chevronDown.image
+                    }.font(.caption)
                 }
-                Button { refreshRevision += 1 } label: { Symbols.arrowClockwise.image }
-                    .disabled(!endpoint.isConnected || working).accessibilityLabel("Refresh chat")
+                .frame(minHeight: 44)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Model and reasoning: \(modelTitle)")
+                .accessibilityIdentifier("agent-chat-model")
+                .disabled(!canOperate || snapshot?.instance.readiness != .ready || snapshot?.workflowID != nil)
+                Button { refreshRevision += 1
+                } label: {
+                    ZStack {
+                        if working {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Symbols.arrowClockwise.image
+                        }
+                    }.frame(minWidth: 28, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .disabled(!endpoint.isConnected || working)
+                .accessibilityLabel(working ? "Agent operation in progress" : "Refresh chat")
             }
-        }.padding(12)
+        }.padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    private var modelTitle: String {
+        guard let binding = modelBinding, modelScope == binding, let selection = modelSnapshot?.selection else { return "Choose model" }
+        let name = modelSnapshot?.models.first { $0.id == selection.model }?.name ?? selection.model
+        return [name, selection.effort?.capitalized].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var text: Binding<String> {
         .init(get: { draft.text }, set: { drafts.setText($0, host: endpoint.id, conversation: scope) })
+    }
+
+    private var modelBinding: String? {
+        guard loadedTarget == endpoint.target, let state = snapshot else { return nil }
+        let instance = state.instance
+        return "\(endpoint.id):\(state.hostID):\(instance.pluginID):\(instance.processRuntimeID):\(instance.conversationID):\(instance.workingDirectory)"
+    }
+
+    private var modelReadID: String? {
+        guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported, !working, !showsModels, let modelBinding else { return nil }
+        return "\(modelBinding):\(endpoint.generation?.uuidString ?? ""):\(refreshRevision)"
+    }
+
+    private func refreshModels() async {
+        guard !Task.isCancelled, let id = modelReadID, let binding = modelBinding, let instance = snapshot?.instance else { return }
+        if modelScope != binding {
+            modelSnapshot = nil
+            modelScope = binding
+        }
+        while !Task.isCancelled {
+            do {
+                let response = try await endpoint.request(.models(refresh: false, selection: nil, expectedSelection: nil, runtimeID: nil), instance: instance)
+                try Task.checkCancellation()
+                guard modelReadID == id, snapshot?.instance.matchesBinding(instance) == true else { return }
+                modelSnapshot = response.models
+            } catch is CancellationError { return }
+            catch {
+                guard !Task.isCancelled, modelReadID == id else { return }
+                // Optional metadata failure must not stop history, forms or receipts.
+                modelSnapshot = nil
+            }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        }
     }
 
     private func refresh() async {

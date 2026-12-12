@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
 /// - Trailing drop zone for "drop past the last tab".
 struct RemoteWindowTabBar: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(\.agentManagementMenu) private var agentMenu
     @Environment(\.workbenchTabContext) private var workbenchContext
 
     let windows: [TmuxWindow]
@@ -177,6 +178,7 @@ struct RemoteWindowTabBar: View {
             .padding(.horizontal, 8)
             .fixedSize(horizontal: false, vertical: true)
         }
+        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
     }
 
     private var leftSection: some View {
@@ -188,6 +190,7 @@ struct RemoteWindowTabBar: View {
             .padding(.leading, 8)
             .fixedSize(horizontal: false, vertical: true)
         }
+        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
     }
 
     private var rightSection: some View {
@@ -197,6 +200,16 @@ struct RemoteWindowTabBar: View {
             }
             .padding(.trailing, 8)
             .fixedSize(horizontal: false, vertical: true)
+        }
+        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: true) }
+    }
+
+    @ViewBuilder
+    private func paneControls(right: Bool) -> some View {
+        let id = right ? selectedRight?.windowId : (selectedBrowserTabId == nil && sessionTabs?.selectedFileTabId == nil ? selectedWindow?.stableId : nil)
+        if let hostID = workbenchContext?.hostID, let window = windows.first(where: { $0.stableId == id }), let pane = window.activePane {
+            MacAgentPaneControls(pane: pane, hostID: hostID, showsMode: window.isSinglePane)
+                .background(settings.theme.chromeBackgroundColor)
         }
     }
 
@@ -364,6 +377,10 @@ struct RemoteWindowTabBar: View {
         .tabStripItemStyle(isSelected: isSelected, isOnRightSplit: tabIsOnRight, isSplit: isSplit)
         .onHover { hovering in
             hoveredWindowId = hovering ? window.id : nil
+        }
+        .stableContextMenu {
+            guard let hostID = workbenchContext?.hostID, let paneID = window.activePane?.paneId else { return [] }
+            return agentMenu?(hostID, paneID) ?? []
         }
     }
 

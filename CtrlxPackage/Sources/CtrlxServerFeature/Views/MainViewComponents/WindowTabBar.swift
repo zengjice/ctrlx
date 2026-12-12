@@ -64,6 +64,7 @@ struct WindowTabBar: View {
     var onDetachWindow: ((LocalTmuxWindow, CGPoint?) -> Void)?
 
     @Environment(MirrorWindowManager.self) private var windowManager
+    @Environment(\.agentManagementMenu) private var agentMenu
     @Environment(MarkdownOpenSuggestionStore.self) private var openSuggestionStore
     @Environment(AppSettings.self) private var settings
 
@@ -208,6 +209,7 @@ struct WindowTabBar: View {
             // the same compact size it was before drag-and-drop landed.
             .fixedSize(horizontal: false, vertical: true)
         }
+        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
     }
 
     /// Left section of the split-aware tab strip: the "+" button plus every
@@ -221,6 +223,7 @@ struct WindowTabBar: View {
             .padding(.leading, 8)
             .fixedSize(horizontal: false, vertical: true)
         }
+        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
     }
 
     /// Right section of the split-aware tab strip: file / browser tabs that
@@ -232,6 +235,18 @@ struct WindowTabBar: View {
             }
             .padding(.trailing, 8)
             .fixedSize(horizontal: false, vertical: true)
+        }
+        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: true) }
+    }
+
+    @ViewBuilder
+    private func paneControls(right: Bool) -> some View {
+        let id = right ? selectedRight?.windowId : (!isAnyFileViewActive ? selectedWindow?.stableId : nil)
+        if
+            let window = session.windows.first(where: { $0.stableId == id }),
+            let info = window.activePane, let pane = windowManager.paneStates[info.paneId] {
+            MacAgentPaneControls(pane: pane, showsMode: window.isSinglePane)
+                .background(settings.theme.chromeBackgroundColor)
         }
     }
 
@@ -479,6 +494,10 @@ struct WindowTabBar: View {
         .tabStripItemStyle(isSelected: isSelected, isOnRightSplit: tabIsOnRight, isSplit: isSplit)
         .onHover { hovering in
             hoveredWindowId = hovering ? window.id : nil
+        }
+        .stableContextMenu {
+            guard let paneID = window.activePane?.paneId else { return [] }
+            return agentMenu?(nil, paneID) ?? []
         }
     }
 

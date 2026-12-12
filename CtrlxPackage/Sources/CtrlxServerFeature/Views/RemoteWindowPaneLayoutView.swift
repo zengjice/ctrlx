@@ -27,12 +27,14 @@ struct RemoteWindowPaneLayoutView: View {
     /// prompt as local sessions is honoured.
     var onOpenURL: TerminalOpenURLHandler?
 
+    @Environment(\.agentChatPresentation) private var chatPresentation
+
     var body: some View {
         VStack(spacing: 0) {
             paneContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if settings.showStatusBar {
+            if settings.showStatusBar, !focusedChat {
                 statusBar
             }
         }
@@ -136,7 +138,7 @@ struct RemoteWindowPaneLayoutView: View {
             )
         }
         .modifier(VisiblePaneAttentionModifier(paneId: pane.paneId, connection: connection))
-        .agentChat(endpoint: .remote(pane: pane, connection: connection), fileSource: { instance in
+        .agentChat(endpoint: .remote(pane: pane, connection: connection), showsHeader: !window.isSinglePane, fileSource: { instance in
             .remote(hostID: connection.id, paneID: instance.paneID, connection: connection)
         })
         .overlay(alignment: .top) {
@@ -217,7 +219,7 @@ struct RemoteWindowPaneLayoutView: View {
                 }
             }
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId, connection: connection))
-            .agentChat(endpoint: .remote(pane: paneState, connection: connection), isActive: isSingle || isActiveInTmux, onActivate: {
+            .agentChat(endpoint: .remote(pane: paneState, connection: connection), isActive: isSingle || isActiveInTmux, showsHeader: !isSingle, onActivate: {
                 Task { _ = await connection.sendCommand(SelectTmuxPane(), paneId: paneState.paneId, inputBinding: binding) }
             }, fileSource: { instance in
                 .remote(hostID: connection.id, paneID: instance.paneID, connection: connection)
@@ -253,6 +255,10 @@ struct RemoteWindowPaneLayoutView: View {
 
     // MARK: - Status Bar
 
+    private var focusedChat: Bool {
+        focusedAgentPane.flatMap { AgentChatEndpoint.remote(pane: $0, connection: connection) }.map { $0.isSupported && chatPresentation?.showsChat(for: $0) == true } ?? false
+    }
+
     private var statusBar: some View {
         TerminalWindowStatusBar(
             hostID: connection.id,
@@ -270,7 +276,7 @@ struct RemoteWindowPaneLayoutView: View {
     /// the source of the status-bar meter / model / permission chip. Read straight
     /// off the relay-delivered `PaneState`s.
     private var focusedAgentPane: PaneState? {
-        window.panes.first { $0.agentSession != nil }
+        window.activePane ?? window.panes.first { $0.agentSession != nil }
     }
 }
 

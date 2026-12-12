@@ -23,6 +23,10 @@
             var supported = true
             var failSend = false
             var failReceipt = false
+            var receiptIDs: Set<UUID> = []
+            var holdNextModelRead = false
+            var modelName = "Native Test Model"
+            var heldModels: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var requests: [ManageAgentChat] = []
 
             init(plugin: String, conversationID: String = UUID().uuidString) {
@@ -39,6 +43,18 @@
                 let old = instance
                 instance = .init(hostID: old.hostID, pluginID: old.pluginID, processID: replacingProcess ? old.processID + 1 : old.processID, processRuntimeID: replacingProcess ? UUID().uuidString : old.processRuntimeID, workspacePane: old.workspacePane, paneID: old.paneID, conversationID: conversationID, displayName: old.displayName, workingDirectory: old.workingDirectory, capabilities: old.capabilities, readiness: .ready)
                 state = .init(hostID: instance.hostID, instance: instance)
+            }
+
+            func releaseModels(failing: Bool = false) {
+                let held = heldModels
+                heldModels = []
+                for (response, continuation) in held {
+                    if failing {
+                        continuation.resume(throwing: AgentWorkflowError("Model discovery failed"))
+                    } else {
+                        continuation.resume(returning: response)
+                    }
+                }
             }
 
             var endpoint: AgentChatEndpoint {
@@ -69,6 +85,16 @@
                     }
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.state
+                    if case .models = request.operation {
+                        response.models = .init(runtimeID: self.instance.processRuntimeID, models: [.init(id: "test-model", name: self.modelName, efforts: ["high"], defaultEffort: "high")], selection: .init(model: "test-model", effort: "high"), unavailableReason: nil)
+                    }
+                    if case .models = request.operation, self.holdNextModelRead {
+                        self.holdNextModelRead = false
+                        return try await withCheckedThrowingContinuation { self.heldModels.append((response, $0)) }
+                    }
+                    if case let .receipt(id) = request.operation, self.receiptIDs.contains(id) {
+                        response.acceptedMessageID = id
+                    }
                     if case let .send(id, _) = request.operation {
                         response.acceptedMessageID = id
                     }
@@ -124,6 +150,135 @@
                 #expect(editor.string == "Unsent chat draft 中文")
                 #expect(try await webView(in: host) === web)
                 #expect(fixture.terminalCreations == 1)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"], [199.0, 390.0, 1_000.0])
+        func externalModeControlKeepsReadingPositionAndDoesNotFocusComposer(plugin: String, width: Double) async throws {
+            _ = NSApplication.shared
+            let fixture = Fixture(plugin: plugin)
+            let presentation = AgentChatPresentation(preferences: fixture.preferences)
+            presentation.setChat(true, for: fixture.endpoint)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let root = VStack(spacing: 0) {
+                    AgentChatDisplayModePicker(endpoint: fixture.endpoint, presentation: presentation)
+                    AgentChatPane(endpoint: fixture.endpoint, showsHeader: false) { _ in TerminalProbe(fixture: fixture) }
+                }.environment(\.agentChatPresentation, presentation).environment(\.scenePhase, .active)
+                let host = NSHostingView(rootView: root), window = mount(host)
+                window.setContentSize(.init(width: width, height: 800))
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("plain reply renderer") { (try? await web.evaluateJavaScript("document.documentElement.classList.contains('agent-chat') && document.body.innerText.includes('Original native answer')")) as? Bool == true }
+                let editor = try #require(editor(in: host))
+                #expect(!editor.autoFocus && window.firstResponder !== editor)
+                try await wait("current model title") {
+                    self.accessible("Model and reasoning: Native Test Model · High", in: host, attribute: "accessibilityLabel") != nil
+                }
+                let content = window.convertToScreen(host.convert(host.bounds, to: nil))
+                for id in ["agent-chat-attachments", "agent-chat-voice", "agent-chat-commands", "agent-chat-phrases", "agent-chat-model"] {
+                    let control = try #require(accessible(id, in: host))
+                    let selector = NSSelectorFromString("accessibilityFrame")
+                    try #require(control.responds(to: selector))
+                    let implementation = try #require(control.method(for: selector))
+                    let frame = unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(control, selector)
+                    #expect(frame.width > 0 && frame.minX >= content.minX - 1 && frame.maxX <= content.maxX + 1)
+                }
+                editor.insertText("Keep this local draft", replacementRange: .init(location: NSNotFound, length: 0))
+                _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-1})); window.scrollTo(0,180); void 0")
+                try await wait("manual reading position") { (try? await web.evaluateJavaScript("window.scrollY")) as? Double == 180 }
+                try switchDisplay(chat: false, in: host)
+                try await wait { fixture.terminalVisible }
+                #expect(!presentation.showsChat(for: fixture.endpoint))
+                try switchDisplay(chat: true, in: host)
+                try await wait { !fixture.terminalVisible }
+                #expect(try await webView(in: host) === web)
+                #expect(try await web.evaluateJavaScript("window.scrollY") as? Double == 180)
+                #expect(editor.string == "Keep this local draft" && fixture.sends == 0)
+                #expect(window.firstResponder !== editor)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"], [false, true])
+        func slowModelDiscoveryDoesNotDelayRepliesFormsOrReceipts(plugin: String, fails: Bool) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.holdNextModelRead = true
+            let scope = "conversation:\(plugin):\(fixture.instance.conversationID)"
+            let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.")
+            drafts.setText("Unconfirmed message", host: fixture.endpoint.id, conversation: scope)
+            let attempt = try drafts.beginSend(host: fixture.endpoint.id, conversation: scope, hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { fixture.releaseModels()
+                    window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("model discovery suspended") { !fixture.heldModels.isEmpty }
+                let old = try #require(fixture.state.messages.first)
+                fixture.state.messages = [.init(id: old.id, text: old.text, answer: "Reply while model discovery waits", source: .init(fixture.instance))]
+                fixture.state.form = .init(requestID: "question-while-loading", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Question during model discovery", header: "Question", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+                fixture.receiptIDs.insert(attempt.id)
+                try await wait("independent snapshot and receipt") {
+                    let visible = (try? await web.evaluateJavaScript("document.body.innerText.includes('Reply while model discovery waits')")) as? Bool == true
+                    return fixture.storedDraft(scope).attempt == nil && self.accessible("agent-chat-response-form", in: host) != nil && visible
+                }
+                #expect(fixture.heldModels.count == 1)
+                #expect(fixture.requests.filter {
+                    if case .snapshot = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                }.count >= 2)
+                fixture.releaseModels(failing: fails)
+                if !fails {
+                    try await wait("model name after discovery") { self.accessible("Model and reasoning: Native Test Model · High", in: host, attribute: "accessibilityLabel") != nil }
+                }
+                fixture.state.messages = [.init(id: old.id, text: old.text, answer: "Reply after model discovery completes", source: .init(fixture.instance))]
+                try await wait("polling after model completion or failure") {
+                    (try? await web.evaluateJavaScript("document.body.innerText.includes('Reply after model discovery completes')")) as? Bool == true
+                }
+                #expect(fixture.sends == 0 && fixture.terminalCreations == 1)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"], [false, true])
+        func lateModelResultCannotOverwriteAReplacementBinding(plugin: String, replacesProcess: Bool) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.modelName = "Obsolete Model"
+            fixture.holdNextModelRead = true
+            let original = fixture.instance
+            let scope = "conversation:\(plugin):\(original.conversationID)"
+            let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.")
+            drafts.setText("Original draft", host: fixture.endpoint.id, conversation: scope)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                @MainActor
+                func root() -> some View {
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root()), window = mount(host)
+                defer { fixture.releaseModels()
+                    window.contentView = nil
+                    window.close()
+                }
+                _ = try await webView(in: host)
+                try await wait("old model query suspended") { !fixture.heldModels.isEmpty }
+                fixture.transition(replacingProcess: replacesProcess, conversationID: replacesProcess ? original.conversationID : UUID().uuidString)
+                fixture.modelName = "Replacement Model"
+                host.rootView = root()
+                try await wait("replacement model query") { self.accessible("Model and reasoning: Replacement Model · High", in: host, attribute: "accessibilityLabel") != nil }
+                #expect(fixture.heldModels.count == 1)
+                fixture.releaseModels()
+                try await Task.sleep(for: .milliseconds(150))
+                #expect(accessible("Model and reasoning: Replacement Model · High", in: host, attribute: "accessibilityLabel") != nil)
+                #expect(accessible("Model and reasoning: Obsolete Model · High", in: host, attribute: "accessibilityLabel") == nil)
+                #expect(fixture.storedDraft(scope).text == "Original draft")
+                #expect(fixture.sends == 0 && fixture.terminalCreations == 1)
             }
         }
 
@@ -383,6 +538,78 @@
             }
         }
 
+        @Test(arguments: [false, true])
+        func voiceDraftSurvivesStatusRefreshButNeverFollowsAReplacement(replace: Bool) async throws {
+            guard #available(macOS 26.0, *) else { return }
+            let fixture = Fixture(plugin: "antigravity")
+            let recorder = VoiceRecorder()
+            var text = "Kept draft"
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) })
+                @MainActor
+                func root(_ instance: AgentWorkflowInstance) -> some View {
+                    AgentChatInputTools(text: .init(get: { text }, set: { text = $0 }), endpoint: fixture.endpoint, instance: instance, draftID: "scoped-draft", isVisible: true, enabled: true, openTerminal: { }, report: { Issue.record("\($0)") }, voice: voice)
+                        .environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root(fixture.instance)), window = mount(host)
+                defer { voice.cancel()
+                    recorder.result?.resume(returning: .init(primaryTranscript: ""))
+                    recorder.result = nil
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("voice control mounted") { self.accessible("agent-chat-voice", in: host) != nil }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("voice started") { voice.phase == .recording }
+                if replace {
+                    try press(#require(accessible("agent-chat-voice", in: host)))
+                    try await wait("pending transcript") { recorder.result != nil }
+                    fixture.transition(replacingProcess: true, conversationID: "replacement")
+                    host.rootView = root(fixture.instance)
+                    try await wait("replacement cancels recording") { voice.phase == .idle }
+                } else {
+                    // Runtime discovery assigns a fresh observation ID and status on each poll.
+                    var refreshed = fixture.instance
+                    refreshed.readiness = .busy
+                    let observation = AgentWorkflowInstance(hostID: refreshed.hostID, pluginID: refreshed.pluginID, processID: refreshed.processID, processRuntimeID: refreshed.processRuntimeID, workspacePane: refreshed.workspacePane, paneID: refreshed.paneID, conversationID: refreshed.conversationID, displayName: refreshed.displayName, workingDirectory: refreshed.workingDirectory, capabilities: refreshed.capabilities, readiness: refreshed.readiness)
+                    host.rootView = root(observation)
+                    try await Task.sleep(for: .milliseconds(120))
+                    #expect(voice.phase == .recording && !recorder.cancelled)
+                    try press(#require(accessible("agent-chat-voice", in: host)))
+                    try await wait("pending transcript") { recorder.result != nil }
+                }
+                recorder.result?.resume(returning: .init(primaryTranscript: "Fixture transcript"))
+                recorder.result = nil
+                try await wait("voice finished") { voice.phase == .idle }
+                try await Task.sleep(for: .milliseconds(120))
+                if replace {
+                    try await wait("cancelled analyzer released") { recorder.cancelled }
+                }
+                #expect(text == (replace ? "Kept draft" : "Kept draft Fixture transcript"))
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        final private class VoiceRecorder: VoiceInputRecognitionSession {
+            var result: CheckedContinuation<VoiceRecognitionResult, Never>?
+            var cancelled = false
+            func start(localeIdentifier: String, canStart: @escaping @MainActor @Sendable () -> Bool, onFailure: @escaping @MainActor @Sendable (String) -> Void, onUpdate: @escaping @MainActor @Sendable (String) -> Void) async throws {
+                guard canStart() else { throw VoiceInputStartError.targetChanged }
+                onUpdate("Fixture transcript")
+            }
+
+            func finish(onStage: (VoiceInputStage) -> Void) async throws -> VoiceRecognitionResult {
+                await withCheckedContinuation { result = $0 }
+            }
+
+            func cancel() async {
+                cancelled = true
+            }
+        }
+
         @Test
         func emptyDraftsCannotShareNativeUndoAcrossConversations() {
             _ = NSApplication.shared
@@ -405,6 +632,7 @@
 
         private func mount(_ host: NSView) -> NSWindow {
             _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 800), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host

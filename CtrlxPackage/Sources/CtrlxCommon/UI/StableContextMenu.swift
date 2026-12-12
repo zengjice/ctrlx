@@ -74,6 +74,44 @@
         }
     }
 
+    /// Builds at click time so an open menu retains its original guarded target.
+    public struct StableContextMenuButton: NSViewRepresentable {
+        let items: @MainActor () -> [ContextMenuItem]
+        public init(items: @escaping @MainActor () -> [ContextMenuItem]) {
+            self.items = items
+        }
+
+        public func makeNSView(context: Context) -> NSButton {
+            let button = NSButton(image: NSImage(systemSymbolName: Symbols.ellipsis.rawValue, accessibilityDescription: "Agent Actions") ?? NSImage(), target: context.coordinator, action: #selector(Coordinator.open(_:)))
+            button.isBordered = false
+            button.setAccessibilityLabel("Agent Actions")
+            button.setAccessibilityIdentifier("agent-actions-menu")
+            button.toolTip = "Agent Actions"
+            return button
+        }
+
+        public func updateNSView(_ button: NSButton, context: Context) {
+            context.coordinator.items = items
+        }
+
+        public func makeCoordinator() -> Coordinator {
+            Coordinator(items: items)
+        }
+
+        @MainActor
+        final public class Coordinator: NSObject {
+            var items: @MainActor () -> [ContextMenuItem]
+            init(items: @escaping @MainActor () -> [ContextMenuItem]) {
+                self.items = items
+            }
+
+            @objc
+            func open(_ sender: NSButton) {
+                makeNSMenu(items: items()).popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+            }
+        }
+    }
+
     private struct StableContextMenuCatcher: NSViewRepresentable {
         let items: @MainActor () -> [ContextMenuItem]
 

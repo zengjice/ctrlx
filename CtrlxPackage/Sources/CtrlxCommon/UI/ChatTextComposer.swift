@@ -5,6 +5,7 @@
     /// NSTextView owns IME composition; Return is intercepted only before composition starts.
     public struct ChatTextComposer: NSViewRepresentable {
         @Binding public var text: String
+        let autoFocus: Bool
         let focusID: String?
         let undoID: String?
         let onFocus: () -> Void
@@ -13,8 +14,9 @@
         var accessibilityID = "orbie-panel-draft"
         var accessibilityLabel = "Message to the selected Agent"
 
-        public init(text: Binding<String>, focusID: String?, undoID: String? = nil, onFocus: @escaping () -> Void = { }, send: @escaping () -> Void, dismiss: @escaping () -> Void, accessibilityID: String = "orbie-panel-draft", accessibilityLabel: String = "Message to the selected Agent") {
+        public init(text: Binding<String>, autoFocus: Bool = true, focusID: String?, undoID: String? = nil, onFocus: @escaping () -> Void = { }, send: @escaping () -> Void, dismiss: @escaping () -> Void, accessibilityID: String = "orbie-panel-draft", accessibilityLabel: String = "Message to the selected Agent") {
             self._text = text
+            self.autoFocus = autoFocus
             self.focusID = focusID
             self.undoID = undoID
             self.onFocus = onFocus
@@ -58,6 +60,7 @@
                 view.undoManager?.removeAllActions()
                 view.string = text
             }
+            view.autoFocus = autoFocus
             view.onFocus = onFocus
             view.send = send
             view.dismiss = dismiss
@@ -66,7 +69,7 @@
                     view.window?.makeFirstResponder(nil)
                 }
                 view.focusID = focusID
-                if focusID != nil, view.window?.isKeyWindow == true {
+                if autoFocus, focusID != nil, view.window?.isKeyWindow == true {
                     view.window?.makeFirstResponder(view)
                 }
             }
@@ -134,13 +137,14 @@
                 return accepted
             }
 
+            public var autoFocus = true
             public var focusID: String?
             public var send: (() -> Void)?
             public var dismiss: (() -> Void)?
 
             public override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
-                if focusID != nil, window?.isKeyWindow == true {
+                if autoFocus, focusID != nil, window?.isKeyWindow == true {
                     window?.makeFirstResponder(self)
                 }
             }

@@ -2,7 +2,7 @@
     import CtrlxCommon
     import SwiftUI
 
-    /// A scrollable list for the terminal actions, with native menus for short choices.
+    /// A compact native menu shared by Terminal and Chat.
     struct WindowActionsMenu: View, Equatable {
         let state: WindowTabMenuState
         let windowActions: WindowTabActions
@@ -12,35 +12,28 @@
         let setYoloMode: @MainActor (Bool) -> Void
         let showSessionInfo: @MainActor () -> Void
         let choose: @MainActor (@escaping @MainActor () -> Void) -> Void
-        @Environment(\.dismiss) private var dismiss
+        let fit: @MainActor () -> Void
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.state == rhs.state
         }
 
         var body: some View {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Tab Actions").font(.headline)
-                    Spacer()
-                    Button("Done") { dismiss() }
-                }
-                .padding()
-
-                List {
-                    if state.showsHookTrust || state.panes.contains(where: { $0.pluginID != nil }) {
-                        Section {
-                            if state.showsHookTrust {
-                                Button { choose(trustHooks) } label: {
-                                    Label(AgentHookTrustMenu.title, symbol: .shield)
-                                }
-                                .disabled(!state.canTrustHooks)
-                                .accessibilityHint(AgentHookTrustMenu.explanation)
-                                .accessibilityIdentifier("trust-all-pending-hooks")
+            Group {
+                if state.showsHookTrust || state.panes.contains(where: { $0.pluginID != nil }) {
+                    Section {
+                        if state.showsHookTrust {
+                            Button { choose(trustHooks) } label: {
+                                Label(AgentHookTrustMenu.title, symbol: .shield)
                             }
-                            windowActions.agentSessionActions
+                            .disabled(!state.canTrustHooks)
+                            .accessibilityHint(AgentHookTrustMenu.explanation)
+                            .accessibilityIdentifier("trust-all-pending-hooks")
                         }
+                        windowActions.agentSessionActions
                     }
+                }
+                if !state.isChat {
                     Section {
                         Button { choose(copyText) } label: {
                             Label("Copy Terminal Text", symbol: .docOnClipboard)
@@ -49,24 +42,24 @@
                         if state.focusedPaneID != nil {
                             touchModeMenu
                         }
+                        Button { choose(fit) } label: { Label("Fit Terminal to Screen", symbol: .arrowUpLeftAndArrowDownRight) }
+                            .disabled(!state.canFit)
                     }
-                    if state.hasActiveSession {
-                        Section {
-                            Button {
-                                let enabled = !state.isYoloModeEnabled
-                                choose { setYoloMode(enabled) }
-                            } label: {
-                                Label(state.isYoloModeEnabled ? "Disable Yolo Mode" : "Enable Yolo Mode", symbol: .bolt)
-                            }
-                            Button { choose(showSessionInfo) } label: {
-                                Label("Agent Info", symbol: .infoCircle)
-                            }
+                }
+                if state.hasActiveSession {
+                    Section {
+                        Button {
+                            let enabled = !state.isYoloModeEnabled
+                            choose { setYoloMode(enabled) }
+                        } label: {
+                            Label(state.isYoloModeEnabled ? "Disable Yolo Mode" : "Enable Yolo Mode", symbol: .bolt)
+                        }
+                        Button { choose(showSessionInfo) } label: {
+                            Label("Agent Info", symbol: .infoCircle)
                         }
                     }
-                    Section { windowActions }
                 }
-                .listStyle(.insetGrouped)
-                .scrollBounceBehavior(.basedOnSize)
+                Section { windowActions }
             }
             .accessibilityIdentifier("window-actions-panel")
         }

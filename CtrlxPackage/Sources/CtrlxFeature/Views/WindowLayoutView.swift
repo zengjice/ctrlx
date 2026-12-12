@@ -87,9 +87,6 @@
         @State private var showsWindowTabs = false
         @State private var windowTabsArePresented = false
         @State private var pendingWindowTabAction: WindowTabAction?
-        @State private var showsWindowActions = false
-        @State private var windowActionsSource: TmuxWindow?
-        @State private var pendingWindowMenuAction: (@MainActor () -> Void)?
         @State private var terminalContentHeight: CGFloat?
         @State private var terminalHeightWhileShowingTabPanel: CGFloat?
 
@@ -143,6 +140,7 @@
         @State private var isCreatingWindow = false
         @State private var restartingAgentPaneIDs: Set<String> = []
         @State private var chatPaneIDs: Set<String> = []
+        @State private var chatPresentation = AgentChatPresentation()
         /// Follow and fit the returned pane independently of snapshot arrival order.
         @State private var windowCreation = NewRoomCreation()
 
@@ -421,11 +419,6 @@
             roomInfoSource.map { containsVisiblePane($0.pane) } == true
         }
 
-        private var matchesWindowActionsSource: Bool {
-            guard let windowActionsSource else { return false }
-            return visibleTerminalWindow?.matchesActionSource(windowActionsSource) == true
-        }
-
         private var terminalInputSuspension: TerminalInputSuspension {
             .init(
                 external: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil,
@@ -434,7 +427,7 @@
         }
 
         private var showsTabPanel: Bool {
-            windowTabsArePresented || windowActionsSource != nil
+            windowTabsArePresented
         }
 
         private var canFitAfterKeyboardDismissal: Bool {
@@ -609,6 +602,9 @@
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { windowToolbar }
+            .environment(\.agentChatPresentation, chatPresentation)
+            .environment(\.agentChatQuickPhrases, settings.quickPhrases)
+            .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
         }
 
         private var fileWorkspaceContext: IOSFileBrowserWorkspace.Context? {
@@ -908,13 +904,6 @@
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                 }
-                .sheet(isPresented: $showsWindowActions, onDismiss: windowActionsDidDismiss) {
-                    if matchesWindowActionsSource, let window = visibleTerminalWindow {
-                        windowActionsMenu(window)
-                            .presentationDetents([.large])
-                            .presentationDragIndicator(.visible)
-                    }
-                }
                 .sheet(item: $newAgentConfiguration, onDismiss: creationSheetDidDismiss) { configuration in
                     NewAgentTabPanel(configuration: configuration)
                         .presentationDetents([.large])
@@ -1212,11 +1201,6 @@
                         automaticTabFit.cancel()
                     }
                 }
-                .onChange(of: matchesWindowActionsSource) { _, matches in
-                    guard windowActionsSource != nil, !matches else { return }
-                    pendingWindowMenuAction = nil
-                    showsWindowActions = false
-                }
                 .onChange(of: isSessionInfoSourceVisible) { _, isVisible in
                     if roomInfoSource != nil, !isVisible {
                         roomInfoSource = nil
@@ -1289,7 +1273,6 @@
                     wasBackgrounded = false
                     annotationHandoff.cancel()
                     pendingWindowTabAction = nil
-                    pendingWindowMenuAction = nil
                     pendingResourceRequest = nil
                     pendingBrowserLink = nil
                     pendingFileLink = nil
@@ -1298,8 +1281,6 @@
                     previewFilesLink = nil
                     showsWindowTabs = false
                     windowTabsArePresented = false
-                    showsWindowActions = false
-                    windowActionsSource = nil
                     copySnapshotPaneID = nil
                     terminalLinkOrAlertPaneIDs.removeAll()
                     roomInfoSource = nil
@@ -1404,8 +1385,10 @@
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: openWindowActions) {
-                        Label("More", symbol: .ellipsisCircle)
+                    Menu {
+                        windowActionsMenu(window)
+                    } label: {
+                        Label("More", symbol: .ellipsis)
                     }
                     .accessibilityIdentifier("window-actions-\(window.stableId)")
                     .tint(activeService?.isYoloModeEnabled == true ? .red : nil)
@@ -1417,15 +1400,31 @@
         }
 
         private func windowActionsMenu(_ window: TmuxWindow) -> some View {
-            let actions = windowActions(window, includesWindowManagement: true, choose: { action in
+            let sourcePane = window.panes.first(where: { $0.paneId == activePaneId }) ?? window.activePane
+            let sourceIdentity = sourcePane?.workspaceIdentity
+            let sourceRuntime = sourcePane?.agentSession?.processRuntimeID
+            let sourceConversation = sourcePane?.claudeSessionID
+            let choose: @MainActor (@escaping @MainActor () -> Void) -> Void = { action in
+                guard
+                    visibleTerminalWindow?.stableId == window.stableId,
+                    let current = visibleTerminalWindow?.panes.first(where: { $0.paneId == activePaneId }) ?? visibleTerminalWindow?.activePane,
+                    current.paneId == sourcePane?.paneId, current.workspaceIdentity == sourceIdentity,
+                    current.agentSession?.processRuntimeID == sourceRuntime,
+                    current.claudeSessionID == sourceConversation else { return }
+                action()
+            }
+            var actions = windowActions(window, includesWindowManagement: true, choose: { action in
                 let returnPane = activeResourceReturnPane
-                chooseWindowMenuAction { performWindowTabAction(action, closeSource: window, returnPane: returnPane) }
+                choose { performWindowTabAction(action, closeSource: window, returnPane: returnPane) }
             })
+            actions.showsExistingResources = false
             let pane = window.panes.first(where: { $0.paneId == activePaneId }) ?? window.activePane
             let service = activeService.flatMap { $0.paneId == pane?.paneId ? $0 : nil }
             var state = actions.menuState(hostID: hostId)
             state.showsHookTrust = relayClient.hostSupportsAgentHookTrust && pane?.agentSession?.pluginID == "codex"
             state.canTrustHooks = !isApprovingHooks && relayClient.isHostConnected && pane.map(AgentHookTrustMenu.isReady) == true
+            state.isChat = chatPaneIDs.contains(sourcePane?.paneId ?? "")
+            state.canFit = relayClient.isHostConnected && !isResizing && resizeToFitRequest != nil
             state.canCopy = pane.map { terminalCopyActions[$0.paneId] != nil } == true
             state.sendsMouseEvents = activePaneId.map(mouseReportingPaneIDs.contains) == true
             state.hasActiveSession = service?.session != nil
@@ -1461,7 +1460,8 @@
                     guard let pane, let service, containsVisiblePane(pane) else { return }
                     roomInfoSource = RoomInfoSource(pane: pane, service: service)
                 },
-                choose: chooseWindowMenuAction
+                choose: choose,
+                fit: resizeWindowToFit
             )
             .equatable()
         }
@@ -1507,7 +1507,35 @@
             .background(.bar)
         }
 
+        @ViewBuilder
         private func windowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
+            if case .terminal = scope, let window {
+                HStack(spacing: 8) {
+                    RoomNotesButton { showRoomNotes(newNote: false) }
+                        .disabled(sharedTabSessionID == nil || !relayClient.isHostConnected)
+                        .accessibilityIdentifier("agent-notes-open")
+                        .frame(minWidth: 44, minHeight: 44)
+                    Menu {
+                        resourceActions(window)
+                    } label: { Label("Resources", symbol: .folder) }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityIdentifier("agent-resources-menu")
+                    Spacer(minLength: 0)
+                    if
+                        window.isSinglePane, let pane = window.activePane,
+                        let connection = connectionManager.connection(for: hostId),
+                        let endpoint = AgentChatEndpoint.remote(pane: pane, connection: connection), endpoint.isSupported {
+                        AgentChatDisplayModePicker(endpoint: endpoint, presentation: chatPresentation)
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .frame(minHeight: 44).padding(.horizontal, 8)
+            } else {
+                legacyWindowShortcutButtons(window, scope: scope)
+            }
+        }
+
+        private func legacyWindowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
             HStack(spacing: 8) {
                 Group {
                     if case .linkedTab = scope, let selectedLinkedTab, let source = resourceReturnTarget(selectedLinkedTab) {
@@ -1546,6 +1574,12 @@
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
             }
+        }
+
+        private func resourceActions(_ window: TmuxWindow) -> WindowTabActions {
+            var actions = windowActions(window)
+            actions.resourcesOnly = true
+            return actions
         }
 
         private func windowActions(
@@ -1598,32 +1632,6 @@
             terminalHeightWhileShowingTabPanel = terminalIsVisible ? terminalContentHeight : nil
             windowTabsArePresented = true
             showsWindowTabs = true
-        }
-
-        private func openWindowActions() {
-            guard !showsTabPanel, let visibleTerminalWindow else { return }
-            pendingWindowMenuAction = nil
-            windowActionsSource = visibleTerminalWindow
-            terminalHeightWhileShowingTabPanel = terminalContentHeight
-            showsWindowActions = true
-        }
-
-        private func chooseWindowMenuAction(_ action: @escaping @MainActor () -> Void) {
-            guard showsWindowActions else { return }
-            pendingWindowMenuAction = action
-            showsWindowActions = false
-        }
-
-        private func windowActionsDidDismiss() {
-            releaseTabPanelViewport()
-            let action = matchesWindowActionsSource ? pendingWindowMenuAction : nil
-            pendingWindowMenuAction = nil
-            action?()
-            // The selected action may replace the terminal with a different tab or sheet.
-            windowActionsSource = nil
-            if action == nil {
-                fitTerminalIfReady()
-            }
         }
 
         private var resourceNavigationEnabled: Bool {
@@ -2342,7 +2350,7 @@
             let preparationID = annotationHandoff.request?.id
             let fitWindowID = window?.stableId
             let connection = connectionManager.connection(for: hostId)
-            return AgentChatPane(endpoint: connection.flatMap { .remote(pane: pane, connection: $0) }, isActive: pane.paneId == activePaneId, onActivate: {
+            return AgentChatPane(endpoint: connection.flatMap { .remote(pane: pane, connection: $0) }, isActive: pane.paneId == activePaneId, showsHeader: (window?.panes.count ?? 1) > 1, onActivate: {
                 let binding = relayClient.workspaceInputState.binding(paneID: pane.paneId)
                 Task { _ = await relayClient.sendCommand(SelectTmuxPane(), paneId: pane.paneId, inputBinding: binding) }
             }, fileSource: { instance in

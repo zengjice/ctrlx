@@ -22,6 +22,8 @@
         var onNewNote: (() -> Void)?
         var includesWindowManagement = false
         var includesFork = true
+        var resourcesOnly = false
+        var showsExistingResources = true
         var restartUnavailableReason: String?
         var logoutUnavailableReason: String?
         var restartingAgentPaneIDs: Set<String> = []
@@ -48,20 +50,21 @@
         }
 
         var body: some View {
-            if includesWindowManagement, let window {
-                Button(role: .destructive) { choose(.window(stableID: window.stableId, operation: .close)) } label: {
-                    Label("Close Tab", symbol: .rectangleBadgeMinus)
-                }
-                .disabled(!isConnected)
+            if showsExistingResources {
+                openFilesButton(window)
+                openBrowserButton(window)
+                openSimulatorButton(window)
             }
-            openFilesButton(window)
-            openBrowserButton(window)
-            openSimulatorButton(window)
-            if !includesWindowManagement {
+            if !resourcesOnly {
                 newTabMenu(window)
             }
-            if includesFork, let window {
+            if !resourcesOnly, includesFork, let window {
                 forkMenu(window)
+            }
+            if !resourcesOnly, includesWindowManagement, let window {
+                Button(role: .destructive) { choose(.window(stableID: window.stableId, operation: .close)) } label: {
+                    Label("Close Tab", symbol: .rectangleBadgeMinus)
+                }.disabled(!isConnected)
             }
         }
 

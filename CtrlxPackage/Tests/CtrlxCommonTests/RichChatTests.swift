@@ -9,6 +9,27 @@
 
     @MainActor @Suite(.serialized)
     struct RichChatTests {
+        @Test(arguments: [390.0, 1_000.0], [false, true])
+        func plainAgentRepliesDoNotChangeOrbieLayout(width: Double, plain: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = plain
+            renderer.update(messages: [.init(id: UUID(), text: "请检查这个修改。", answer: "已经完成检查。\n\n- 保留原生 Agent 会话\n- 草稿不会自动发送"), .init(id: UUID(), text: "Continue", answer: nil, issue: "Sign-in expired", recovery: .init(retryMessageID: UUID(), phase: .restarting))], title: "Development", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 700))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.reply') != null")
+            #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.reply')).backgroundColor === 'rgba(0, 0, 0, 0)'") == plain)
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.user')).borderRadius==='16px'") == plain)
+            #expect(try await bool(web, "document.querySelector('main').getBoundingClientRect().width<=880"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.automatic-recovery')).backgroundColor!==getComputedStyle(document.querySelector('.reply')).backgroundColor"))
+            try await saveEvidence(web, name: "agent-layout-\(Int(width))-\(plain ? "plain" : "orbie").png")
+        }
+
         @Test(arguments: [390.0, 900.0], [false, true])
         func automaticResumeUpdatesOneDistinctBubble(width: Double, dark: Bool) async throws {
             _ = NSApplication.shared
