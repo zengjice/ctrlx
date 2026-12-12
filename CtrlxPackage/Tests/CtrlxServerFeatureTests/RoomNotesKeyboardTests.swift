@@ -252,6 +252,8 @@ struct RoomNotesKeyboardTests {
             try await RoomNotesKeyboardTests.wait { parent.isKeyWindow }
             await controller.show(scope: scope, access: access ?? store.access(for: scope), title: "Keyboard Fixture", newNote: newNote, shortcuts: shortcuts)
             let panel = try #require(controller.window)
+            // Keyboard fixtures must not acquire hover selection from the real pointer.
+            panel.setFrameOrigin(.init(x: -10_000, y: -10_000))
             try await RoomNotesKeyboardTests.wait { panel.isKeyWindow }
             return panel
         }

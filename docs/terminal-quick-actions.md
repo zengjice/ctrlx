@@ -295,6 +295,14 @@ require an update to accept images. Older Viewers can read text summaries but
 cannot overwrite image notes. Image archives use a version older Hosts refuse
 to rewrite, preserving their contents after a downgrade.
 
+The Mac and iOS editors also offer **Add Images → Photo Library… / Choose image files…**,
+reusing the shared photo picker and image-file preparation, including format conversion
+and transfer-size optimization. Selected images are appended to the current draft in
+selection order and saved through the existing Host-backed note transfer. Preparing a
+batch shows progress and can be cancelled. A failed or cancelled batch leaves the
+original draft intact; saving and switching notes wait until the import finishes or
+is cancelled. Existing per-image and note-size limits still apply.
+
 The editor's Copy and **Save & Close** actions are matching icon-only buttons:
 two documents for Copy and a downward arrow into a tray for saving and closing.
 They retain accessible labels and Mac tooltips.
@@ -332,6 +340,11 @@ lower-right button shows a hollow circle, clock, or filled checkmark for the
 current state. The first click keeps the note in the active list with a
 **Pending Acceptance** label and gray paper; the second moves it to Done. The editor and card
 context menu offer the same next-state action alongside Copy.
+New notes show the same **Active** status button immediately left of **Save & Close**.
+It is disabled for an empty draft. Clicking it saves the new note and advances to
+**Pending Acceptance** (or **Done** on an older Host supporting only completion).
+Saving normally keeps the default **Active** status. A failed save or status change
+keeps the draft available for retry without creating a second note.
 Changing status saves any editor changes first. Done moves the note out of the active list;
 it never deletes text or images. **Delete Note** in the editor and **Delete** in
 the card context menu permanently remove a saved note, including its images,
@@ -854,6 +867,14 @@ download is not an authorization wait. The captured native window, app foregroun
 and input target are revalidated immediately before starting microphone audio.
 Audio engine configuration changes that stop the engine, iOS audio interruptions,
 and live recognition errors end recording with an explicit error and no insertion.
+If iOS rejects microphone activation because a call or Siri owns the audio session,
+both recognition paths show an actionable **Voice Input** alert: end the call or
+stop the other app's recording, then try again. Recording interruptions also explain
+that a call or another app may be using audio. The failed recording is cancelled;
+retry is an explicit tap after the microphone becomes available. Other startup
+errors retain their original description. Audio playback alone does not trigger
+an occupied-microphone warning. See Apple's
+[audio-session activation contract](https://developer.apple.com/documentation/avfaudio/avaudiosession/setactive(_:options:)).
 Observers are removed before normal stop; queued notifications from a previous
 recording cannot cancel a new one.
 iOS toolbar/hardware Escape cancels active dictation before forwarding terminal
