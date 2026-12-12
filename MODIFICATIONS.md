@@ -7,6 +7,14 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.33 — Partial workspace recovery
+
+- Keep the current positions of live tmux windows during a partial recovery.
+  If a saved window's index is already in use, restore it at a free index and
+  save that position for the next retry.
+- Clear recovery errors when the affected windows, panes and saved links have
+  been verified. Keep unresolved items visible for retry.
+
 ## 3.1.32 — Agent Chat input and tmux recovery
 
 - Agent Chat updates question and approval controls while loading history.
