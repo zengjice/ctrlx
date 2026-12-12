@@ -403,6 +403,7 @@ final class WorkspaceRecoveryController {
         } else {
             live = try await tmux.capture()
         }
+        source.sessions = WorkspaceRecoveryPolicy.reconcilingWindowIndices(source.sessions, live: live)
         if source.recovery == nil {
             source.recovery = WorkspaceRecoveryAttempt(
                 bootID: bootID,
@@ -423,6 +424,7 @@ final class WorkspaceRecoveryController {
         }
         liveState = result.state
         guard !stopping else { throw CancellationError() }
+        source.sessions = WorkspaceRecoveryPolicy.reconcilingWindowIndices(source.sessions, live: result.state)
         let shells = source.sessions.flatMap(\.windows).flatMap(\.panes)
             .filter { $0.agent == nil && $0.unavailableAgentReason == nil }.map(\.id)
         let pendingShells = result.state.placeholderPaneIDs.intersection(shells)
@@ -463,6 +465,21 @@ final class WorkspaceRecoveryController {
             failures.removeAll { pending.contains($0.id) }
             failures += agentFailures
         }
+        var structureIDs: Set<UUID> = []
+        var unresolved: Set<UUID> = []
+        for session in updated.sessions {
+            structureIDs.insert(session.id)
+            if !WorkspaceRecoveryPolicy.containsSavedStructure([session], live: live) {
+                unresolved.insert(session.id)
+            }
+            for window in session.windows {
+                structureIDs.insert(window.id)
+                if !WorkspaceRecoveryPolicy.containsSavedWindow(window, sessionID: session.id, live: live) {
+                    unresolved.insert(window.id)
+                }
+            }
+        }
+        failures.removeAll { structureIDs.contains($0.id) && !unresolved.contains($0.id) }
         let structuresPresent = WorkspaceRecoveryPolicy.containsSavedStructure(updated.sessions, live: live)
         if
             failures.isEmpty, updated.recovery?.pendingAgentPaneIDs.isEmpty == true,
@@ -590,6 +607,6 @@ final class WorkspaceRecoveryController {
                 return resolved
             }
         }
-        return merged
+        return WorkspaceRecoveryPolicy.reconcilingWindowIndices(merged, live: live)
     }
 }
