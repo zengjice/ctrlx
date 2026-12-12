@@ -64,6 +64,8 @@ public enum AgentHandoffJSONLReader {
     /// File size is not a context budget. Consumers retaining parsed history
     /// can bound that state with `validateRetainedState`, called periodically
     /// while scanning (including skipped rows) and once at EOF.
+    /// Image-heavy rows can optionally be recovered by bounded projection. The
+    /// callback reports their original size for conservative context accounting.
     /// Resuming verifies every byte of the old prefix, then delivers only new
     /// lines. Callers must retain parser state and use the same parsing limits.
     public static func read(
@@ -71,6 +73,8 @@ public enum AgentHandoffJSONLReader {
         resuming: Result? = nil,
         maxLineBytes: Int = defaultMaxLineBytes,
         maxFileBytes: UInt64? = nil,
+        recoverOversizedImages: Bool = false,
+        onRecoveredLine: ((_ lineNumber: Int, _ originalBytes: Int) throws -> Void)? = nil,
         onOversizedLine: ((_ lineNumber: Int, _ topLevelFields: [String: String]?) throws -> Void)? = nil,
         validateRetainedState: (() throws -> Void)? = nil,
         consume: (_ lineNumber: Int, _ lineData: Data) throws -> Void
@@ -106,11 +110,14 @@ public enum AgentHandoffJSONLReader {
         var lineBuffer = Data()
         var droppingLine = false
         var oversizedScanner: JSONTopLevelMetadataScanner?
+        var projection: AgentTranscriptJSONRecord?
+        var oversizedBytes = 0
         var lineNumber = 0
         var omittedOversized = 0
         var totalBytesRead: UInt64 = 0
         var lastValidationBytes: UInt64 = 0
         var lastByte: UInt8?
+        var lineStart: UInt64 = 0
 
         if let resuming {
             guard resuming.evidence.path == path, resuming.evidence.byteCount <= before.size else {
@@ -143,7 +150,96 @@ public enum AgentHandoffJSONLReader {
             }
             lineNumber = resuming.totalLines
             omittedOversized = resuming.omittedOversizedLines
+            lineStart = totalBytesRead
             lastValidationBytes = totalBytesRead
+        }
+
+        func oversizedMetadata() throws -> [String: String]? {
+            guard recoverOversizedImages else { return oversizedScanner?.finish() }
+            // Recovery normally succeeds. Only reread raw metadata on failure,
+            // rather than scanning every large image twice on the common path.
+            var scanner = JSONTopLevelMetadataScanner()
+            var bytes = [UInt8](repeating: 0, count: chunkBytes)
+            var offset = 0
+            while offset < oversizedBytes {
+                try Task.checkCancellation()
+                let wanted = min(chunkBytes, oversizedBytes - offset)
+                let count = bytes.withUnsafeMutableBytes { buffer -> Int in
+                    guard let base = buffer.baseAddress else { return -1 }
+                    #if canImport(Darwin)
+                        return Darwin.pread(fd, base, wanted, off_t(lineStart + UInt64(offset)))
+                    #elseif canImport(Glibc)
+                        return Glibc.pread(fd, base, wanted, off_t(lineStart + UInt64(offset)))
+                    #endif
+                }
+                if count < 0, errno == EINTR {
+                    continue
+                }
+                guard count > 0 else { throw AgentHandoffExportError("The source conversation changed while recovering an oversized record.") }
+                scanner.append(bytes[..<count])
+                offset += count
+            }
+            return scanner.finish()
+        }
+
+        func deliver(_ data: Data) throws {
+            #if canImport(ObjectiveC)
+                try autoreleasepool { try consume(lineNumber, data) }
+            #else
+                try consume(lineNumber, data)
+            #endif
+        }
+
+        func extendOversized(_ bytes: ArraySlice<UInt8>) {
+            oversizedBytes += bytes.count
+            oversizedScanner?.append(bytes)
+            if projection != nil {
+                do { try projection?.append(Data(bytes)[...]) }
+                catch { projection = nil }
+            }
+        }
+
+        func beginOversized(_ bytes: ArraySlice<UInt8>) {
+            droppingLine = true
+            oversizedBytes = lineBuffer.count
+            if !recoverOversizedImages, onOversizedLine != nil {
+                var scanner = JSONTopLevelMetadataScanner()
+                scanner.append(lineBuffer)
+                oversizedScanner = scanner
+            }
+            if recoverOversizedImages {
+                projection = AgentTranscriptJSONRecord(maximumRetainedBytes: maxLineBytes, retainArchivedContext: true)
+                do { try projection?.append(lineBuffer[...]) }
+                catch { projection = nil }
+            }
+            lineBuffer.removeAll(keepingCapacity: true)
+            extendOversized(bytes)
+        }
+
+        func finishOversized() throws {
+            defer {
+                projection = nil
+                oversizedScanner = nil
+                oversizedBytes = 0
+                droppingLine = false
+            }
+            if let data = try? projection?.finish() {
+                let isValid: Bool
+                #if canImport(ObjectiveC)
+                    isValid = autoreleasepool { (try? JSONSerialization.jsonObject(with: data)) != nil }
+                #else
+                    isValid = (try? JSONSerialization.jsonObject(with: data)) != nil
+                #endif
+                if isValid {
+                    try onRecoveredLine?(lineNumber, oversizedBytes)
+                    try deliver(data)
+                    return
+                }
+            }
+            if let onOversizedLine {
+                try onOversizedLine(lineNumber, oversizedMetadata())
+            }
+            omittedOversized += 1
         }
 
         var rawChunk = [UInt8](repeating: 0, count: chunkBytes)
@@ -183,30 +279,11 @@ public enum AgentHandoffJSONLReader {
                     lineNumber += 1
                     let segmentLength = newline - start
                     if droppingLine {
-                        if let onOversizedLine {
-                            if segmentLength > 0 {
-                                oversizedScanner?.append(slice[start..<newline])
-                            }
-                            let metadata = oversizedScanner?.finish()
-                            oversizedScanner = nil
-                            try onOversizedLine(lineNumber, metadata)
-                        }
-                        omittedOversized += 1
-                        droppingLine = false
-                        lineBuffer.removeAll(keepingCapacity: true)
+                        extendOversized(slice[start..<newline])
+                        try finishOversized()
                     } else if lineBuffer.count + segmentLength > maxLineBytes {
-                        if let onOversizedLine {
-                            var scanner = JSONTopLevelMetadataScanner()
-                            if !lineBuffer.isEmpty {
-                                scanner.append(lineBuffer)
-                            }
-                            if segmentLength > 0 {
-                                scanner.append(slice[start..<newline])
-                            }
-                            try onOversizedLine(lineNumber, scanner.finish())
-                        }
-                        omittedOversized += 1
-                        lineBuffer.removeAll(keepingCapacity: true)
+                        beginOversized(slice[start..<newline])
+                        try finishOversized()
                     } else {
                         if segmentLength > 0 {
                             lineBuffer.append(contentsOf: slice[start..<newline])
@@ -218,30 +295,18 @@ public enum AgentHandoffJSONLReader {
                             // JSONSerialization can create autoreleased Foundation
                             // objects. Release discarded payloads per row, not after
                             // an arbitrarily large transcript finishes scanning.
-                            #if canImport(ObjectiveC)
-                                try autoreleasepool { try consume(lineNumber, lineBuffer) }
-                            #else
-                                try consume(lineNumber, lineBuffer)
-                            #endif
+                            try deliver(lineBuffer)
                         }
                         lineBuffer.removeAll(keepingCapacity: true)
                     }
                     start = newline + 1
+                    lineStart = totalBytesRead - UInt64(count) + UInt64(start)
                 } else {
                     let segmentLength = count - start
                     if droppingLine {
-                        oversizedScanner?.append(slice[start..<count])
+                        extendOversized(slice[start..<count])
                     } else if lineBuffer.count + segmentLength > maxLineBytes {
-                        droppingLine = true
-                        if onOversizedLine != nil {
-                            var scanner = JSONTopLevelMetadataScanner()
-                            if !lineBuffer.isEmpty {
-                                scanner.append(lineBuffer)
-                            }
-                            scanner.append(slice[start..<count])
-                            oversizedScanner = scanner
-                        }
-                        lineBuffer.removeAll(keepingCapacity: true)
+                        beginOversized(slice[start..<count])
                     } else {
                         lineBuffer.append(contentsOf: slice[start..<count])
                     }

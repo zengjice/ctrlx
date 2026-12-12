@@ -6,6 +6,123 @@ import Testing
 @testable import CodexPluginCore
 
 struct CodexContextExporterTests {
+    @Test
+    func cancelledHistoryLookupRemainsCancellation() async {
+        await withDependencies {
+            $0[AgentForkHistoryClient.self].locate = { _, _, _ in throw CancellationError() }
+        } operation: {
+            await #expect(throws: CancellationError.self) {
+                try await CodexPluginCore().exportChatHistory(sessionID: UUID().uuidString, projectPath: "/repo", invocation: nil)
+            }
+        }
+    }
+
+    @Test
+    func cancellationAfterLocatingHistoryDoesNotStartFileParsing() async throws {
+        actor Gate {
+            let started: AsyncStream<Void>.Continuation
+            var continuation: CheckedContinuation<AgentForkHistoryLocation, Never>?
+            init(started: AsyncStream<Void>.Continuation) {
+                self.started = started
+            }
+
+            func locate() async -> AgentForkHistoryLocation {
+                await withCheckedContinuation {
+                    continuation = $0
+                    started.yield(())
+                }
+            }
+
+            func release() {
+                continuation?.resume(returning: .init(root: "/missing", filePath: "/missing/cancelled-rollout.jsonl"))
+                continuation = nil
+            }
+        }
+        let signal = AsyncStream<Void>.makeStream()
+        let gate = Gate(started: signal.continuation)
+        let task = Task {
+            try await withDependencies {
+                $0[AgentForkHistoryClient.self].locate = { _, _, _ in await gate.locate() }
+            } operation: {
+                try await CodexPluginCore().exportChatHistory(sessionID: UUID().uuidString, projectPath: "/repo", invocation: nil)
+            }
+        }
+        var started = signal.stream.makeAsyncIterator()
+        await started.next()
+        task.cancel()
+        await gate.release()
+        signal.continuation.finish()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    @Test(arguments: [false, true])
+    func largeImageCompactionLoadsChatHistoryWithoutUnderestimatingContext(nativeSample: Bool) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("codex-chat-compaction-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        let image = "data:image/jpeg;base64," + String(repeating: "A", count: 4_300_000)
+        let message: [String: Any] = ["id": "kept-user", "type": "message", "role": "user", "content": [["type": "input_text", "text": "Keep this  原始问题"], ["type": "input_image", "image_url": image]]]
+        var rows: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": id]],
+            ["type": "turn_context", "payload": ["model": "fixture-model"]],
+            ["type": "event_msg", "payload": ["type": "token_count", "info": ["model_context_window": 32_000, "last_token_usage": ["total_tokens": 12_000]]]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Superseded old input"]]]],
+            ["type": "compacted", "payload": ["message": "", "replacement_history": [message, ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Retained native context"]]]]]],
+            ["type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Latest reply"]]]],
+        ]
+        if nativeSample {
+            rows.append(["type": "event_msg", "payload": ["type": "token_count", "info": ["model_context_window": 32_000, "last_token_usage": ["total_tokens": 8_000]]]])
+        }
+        try writeJSONL(rows, to: file)
+        let exported = try await withDependencies {
+            $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: file.deletingLastPathComponent().path, filePath: file.path) }
+        } operation: {
+            try await CodexPluginCore().exportChatHistory(sessionID: id, projectPath: "/repo", invocation: nil)
+        }
+        #expect(exported.items.map(\.text) == ["Keep this  原始问题", "Retained native context", "Latest reply"])
+        #expect(exported.items.first?.id == "kept-user" && exported.omittedAtSource == 1)
+        let usage = try #require(exported.contextUsage)
+        if nativeSample {
+            #expect(usage.usedTokens == 8_000 && !usage.usedTokensEstimated)
+        } else {
+            #expect((usage.usedTokens ?? 0) >= image.utf8.count && usage.usedTokensEstimated)
+            #expect(AgentHandoffBudget(usage: usage, maximumInputBytes: 256_000).byteLimit == 0)
+        }
+        rows.append(["type": "event_msg", "payload": ["type": "thread_rolled_back", "num_turns": 1]])
+        try writeJSONL(rows, to: file)
+        #expect(try CodexContextExporter.export(sessionID: id, filePath: file.path).items.isEmpty)
+    }
+
+    @Test("Repeated image-heavy compactions preserve chat text, native IDs and raw evidence")
+    func repeatedImageCompactions() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("codex-repeated-compaction-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = UUID().uuidString.lowercased()
+        let image = "data:image/jpeg;base64," + String(repeating: "A", count: 4_300_000)
+        let original: [String: Any] = ["id": "original-user", "type": "message", "role": "user", "content": [["type": "input_text", "text": "First  原始提问"], ["type": "input_image", "image_url": image]]]
+        let answer: [String: Any] = ["id": "original-answer", "type": "message", "role": "assistant", "content": [["type": "output_text", "text": "First answer"]]]
+        let next: [String: Any] = ["id": "next-user", "type": "message", "role": "user", "content": [["type": "input_text", "text": "Second prompt"]]]
+        func compaction(_ messages: [[String: Any]]) -> [String: Any] {
+            ["type": "compacted", "payload": ["message": "", "replacement_history": messages, "retained_context": ["items": [original]], "replacement_history_metadata": messages.map { ["id": $0["id"] as? String ?? ""] }]]
+        }
+        try writeJSONL([
+            ["type": "session_meta", "payload": ["id": id]],
+            compaction([original, answer]),
+            ["type": "event_msg", "payload": ["type": "task_started", "turn_id": "next-turn"]],
+            ["type": "response_item", "payload": next],
+            compaction([original, answer, next]),
+            ["type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Latest answer"]]]],
+        ], to: file)
+        let bytes = try Data(contentsOf: file)
+        let exported = try CodexContextExporter.export(sessionID: id, filePath: file.path)
+        #expect(exported.items.map(\.text) == ["First  原始提问", "First answer", "Second prompt", "Latest answer"])
+        #expect(exported.items.filter { $0.kind == .userMessage }.map(\.id) == ["original-user", "next-user"])
+        #expect(exported.evidence.byteCount == bytes.count)
+        #expect(exported.evidence.contentSHA256 == AgentHandoffBuilder.sha256Hex(String(decoding: bytes, as: UTF8.self)))
+        let usage = try #require(exported.contextUsage)
+        #expect(usage.usedTokensEstimated && (usage.usedTokens ?? 0) > 8_600_000)
+    }
+
     @Test("Ignored reasoning does not consume the decoded history budget; retained text and metadata do")
     func decodedHistoryBudget() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("codex-retention-\(UUID()).jsonl")

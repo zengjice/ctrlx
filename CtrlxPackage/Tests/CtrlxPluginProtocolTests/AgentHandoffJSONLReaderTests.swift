@@ -46,6 +46,90 @@ struct AgentHandoffJSONLReaderTests {
         }
     }
 
+    @Test(arguments: [600, 140_000])
+    func recoversImageHeavyRowsAndKeepsRawEvidence(imageBytes: Int) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("handoff-image-projection-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let row = #"{"payload":{"replacement_history":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,"# + String(repeating: "A", count: imageBytes) + #""},{"type":"input_text","text":"保留  two spaces"}]}]},"type":"compacted"}"#
+        let bytes = Data((row + "\r\n{}\n").utf8)
+        try bytes.write(to: file)
+        var recovered: [Int] = []
+        var records: [Data] = []
+        let result = try AgentHandoffJSONLReader.read(path: file.path, maxLineBytes: 512, recoverOversizedImages: true, onRecoveredLine: { line, rawBytes in
+            #expect(line == 1)
+            recovered.append(rawBytes)
+        }, onOversizedLine: { _, _ in Issue.record("A recoverable image row was omitted") }) { _, data in records.append(data) }
+        #expect(result.omittedOversizedLines == 0 && result.totalLines == 2)
+        #expect(recovered == [row.utf8.count + 1])
+        #expect(records.count == 2 && records[0].count <= 512)
+        #expect(String(decoding: records[0], as: UTF8.self).contains("保留  two spaces"))
+        #expect(!String(decoding: records[0], as: UTF8.self).contains("data:image"))
+        #expect(result.evidence.byteCount == bytes.count)
+        #expect(result.evidence.contentSHA256 == AgentHandoffBuilder.sha256Hex(String(decoding: bytes, as: UTF8.self)))
+        let ordinary = try AgentHandoffJSONLReader.read(path: file.path, maxLineBytes: 512) { _, _ in }
+        #expect(ordinary.omittedOversizedLines == 1)
+    }
+
+    @Test(arguments: ["too-much-text", "invalid-escape", "invalid-structure"])
+    func unrecoverableProjectionKeepsOversizedPolicy(kind: String) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("handoff-image-invalid-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let value = kind == "invalid-escape" ? String(repeating: "A", count: 600) + #"\x"# : String(repeating: "A", count: 600)
+        let key = kind == "too-much-text" ? "text" : "image_url"
+        let prefix = key == "image_url" ? "data:image/png;base64," : ""
+        let broken = kind == "invalid-structure" ? ",," : ","
+        let row = "{\"payload\":{\"\(key)\":\"\(prefix)\(value)\"}\(broken)\"type\":\"compacted\"}\n"
+        try Data(("{}\n{}\n" + row).utf8).write(to: file)
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try AgentHandoffJSONLReader.read(path: file.path, maxLineBytes: 128, recoverOversizedImages: true, onOversizedLine: { line, metadata in
+                #expect(line == 3)
+                if kind == "too-much-text" {
+                    #expect(metadata?["type"] == "compacted")
+                }
+                throw AgentHandoffExportError("unrecoverable native row")
+            }) { line, _ in #expect(line < 3) }
+        }
+    }
+
+    @Test
+    func imageBulkSkippingStillValidatesEscapesAndControlBytes() throws {
+        let wrapped = Data(("prefix" + #"{"image_url":"data:image/png;base64,"# + String(repeating: "A", count: 4_096) + #"","id":"kept"}"# + "suffix").utf8)
+        var sliced = AgentTranscriptJSONRecord()
+        try sliced.append(wrapped[6..<(wrapped.count - 6)])
+        let value = try #require(JSONSerialization.jsonObject(with: sliced.finish()) as? [String: String])
+        #expect(value["id"] == "kept" && value["image_url"] == "")
+        for invalid in [Data([1]), Data([0x80]), Data(#"\x"#.utf8), Data(#"\uZZZZ"#.utf8)] {
+            #expect(throws: (any Error).self) {
+                var record = AgentTranscriptJSONRecord()
+                try record.append(Data(#"{"image_url":"data:image/png;base64,"#.utf8)[...])
+                try record.append(Data(repeating: 65, count: 4_096)[...])
+                try record.append(invalid[...])
+                try record.append(Data(#""}"#.utf8)[...])
+                _ = try record.finish()
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func projectionStillRejectsIncompleteOrChangingSources(changes: Bool) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("handoff-image-stability-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let row = #"{"image_url":"data:image/png;base64,"# + String(repeating: "A", count: 600) + #""}"#
+        try Data((row + (changes ? "\n" : "")).utf8).write(to: file)
+        #expect(throws: AgentHandoffExportError.self) {
+            _ = try AgentHandoffJSONLReader.read(path: file.path, maxLineBytes: 128, recoverOversizedImages: true) { _, _ in
+                if changes {
+                    let writer = try FileHandle(forWritingTo: file)
+                    defer { try? writer.close() }
+                    try writer.seekToEnd()
+                    try writer.write(contentsOf: Data("{}\n".utf8))
+                } else {
+                    Issue.record("An incomplete row was consumed")
+                }
+            }
+        }
+    }
+
     @Test("Retained-state checks run during skipped rows and propagate failures")
     func validatesWhileSkipping() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("handoff-skipped-\(UUID()).jsonl")

@@ -2684,6 +2684,17 @@ rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and
 lifecycle are not part of ordinary Agent chat.
 
+Codex history export recovers image-heavy records beyond the 4 MiB JSONL row
+limit by projecting away inline image data, using the same bounded parser as
+native turn verification while retaining compaction text and message identities.
+Projected text remains limited to 4 MiB; unrecoverable compactions still fail
+closed. File hashes and context-occupancy estimates use the original bytes, so
+image removal cannot increase the safe handoff budget. The native verification
+path keeps its existing 2 MiB retained-record limit and archive filtering.
+History parsing runs on the concurrent executor, preserving task cancellation
+without holding the Codex plugin actor. Ordinary image bytes are skipped in
+bulk; raw metadata is reread only if a projected row cannot be recovered.
+
 Sending uses `AgentMessageService` and `AgentInputWriter`, including the existing
 empty-composer check and human-input generation guard. An uncertain send keeps
 its durable request ID and offers receipt checking; it is never automatically

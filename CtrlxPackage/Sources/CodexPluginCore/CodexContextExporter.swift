@@ -104,6 +104,7 @@ public enum CodexContextExporter {
         var activeUserTurns: [UserTurnRecord] = []
         var preCompactionUserTurns: [UserTurnRecord] = []
         var activeOversizedLines: [Int] = []
+        var recoveredRecordBytes: Int?
 
         func validateRetainedState() throws {
             var retained = budget
@@ -241,6 +242,8 @@ public enum CodexContextExporter {
 
         let readResult = try AgentHandoffJSONLReader.read(
             path: filePath,
+            recoverOversizedImages: true,
+            onRecoveredLine: { _, bytes in recoveredRecordBytes = bytes },
             onOversizedLine: { lineNumber, fields in
                 guard sessionMatches else { return }
                 activeOversizedLines.append(lineNumber)
@@ -276,6 +279,8 @@ public enum CodexContextExporter {
             },
             validateRetainedState: validateRetainedState
         ) { lineNumber, lineData in
+            let sourceBytes = recoveredRecordBytes ?? lineData.count
+            recoveredRecordBytes = nil
             guard let record = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                 malformedLines += 1
                 if sessionMatches {
@@ -298,7 +303,7 @@ public enum CodexContextExporter {
                 // Budget native context independently of portable-history filters:
                 // MCP/custom tool arguments, results and other native content all
                 // occupy the target window even when they are not exported.
-                contextRecords.append(.init(lineNumber: lineNumber, bytes: lineData.count))
+                contextRecords.append(.init(lineNumber: lineNumber, bytes: sourceBytes))
             }
 
             switch type {
@@ -325,7 +330,7 @@ public enum CodexContextExporter {
                 // Only discard prior items when compaction yields a non-empty summary
                 // or at least one user/assistant replacement message.
                 if (summary?.isEmpty == false) || !extractedReplacements.isEmpty {
-                    contextRecords = [.init(lineNumber: lineNumber, bytes: lineData.count)]
+                    contextRecords = [.init(lineNumber: lineNumber, bytes: sourceBytes)]
                     // Match retained replacement user messages back to their original
                     // pre-compaction turns so message identity (`itemID`), original
                     // `nativeTurnID`, and original pre-truncation prompt digest stay
@@ -1038,14 +1043,22 @@ extension CodexPluginCore: AgentContextExporting {
         let located: AgentForkHistoryLocation
         do {
             located = try await history.locate(sessionID, roots, distribution.historyLayout)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw AgentHandoffExportError(error.localizedDescription)
         }
-        return try CodexContextExporter.export(
+        return try await Self.readHandoffHistory(
             sessionID: sessionID,
             pluginID: distribution.pluginID,
             filePath: located.filePath,
             afterCursor: afterCursor
         )
+    }
+
+    @concurrent
+    private nonisolated static func readHandoffHistory(sessionID: String, pluginID: String, filePath: String, afterCursor: String?) async throws -> AgentHandoffExport {
+        try Task.checkCancellation()
+        return try CodexContextExporter.export(sessionID: sessionID, pluginID: pluginID, filePath: filePath, afterCursor: afterCursor)
     }
 }
