@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.32 — Agent Chat input and tmux recovery
+
+- Agent Chat updates question and approval controls while loading history.
+  Codex questions that need its native interface show **Answer in Terminal**.
+- Paste images directly into Agent Chat, remove attachments from the draft,
+  and send images on their own. Saved drafts retain their attachments.
+- Refresh long Antigravity conversations with less work as new messages
+  arrive.
+- Restore split layouts and use **Fit** with tmux 3.8 workspaces. On Mac,
+  switching between Terminal and Chat keeps focus in the visible pane.
+- On iOS, Terminal and Chat both show workbench shortcuts, and switching
+  conversations keeps the previous draft's keyboard composition separate.
+
 ## 3.1.31 — Agent Chat and Room note reminders
 
 - Switch supported Agent panes between Terminal and Chat while keeping the
