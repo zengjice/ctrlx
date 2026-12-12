@@ -6,6 +6,7 @@
 import CtrlxNetworking
 import Dependencies
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 public struct RoomNotesView: View {
@@ -61,6 +62,10 @@ public struct RoomNotesView: View {
     @State private var error: String?
     @State private var copyError: String?
     @State private var copyFeedbackID: UUID?
+    @State private var imageImport: RoomNoteImageImport?
+    @State private var imagePickerEditorID: UUID?
+    @State private var showingImageFiles = false
+    @State private var showingPhotoLibrary = false
     @FocusState private var listFocused: Bool
 
     public init(
@@ -98,12 +103,21 @@ public struct RoomNotesView: View {
         notes.count(where: \.isCompleted)
     }
 
-    private func nextStatus(for note: RoomNoteSummary) -> RoomNoteStatus {
-        access.supportsStatus() ? note.status.next : note.isCompleted ? .active : .done
+    private func nextStatus(for note: RoomNoteSummary?) -> RoomNoteStatus {
+        let status = note?.status ?? .active
+        return access.supportsStatus() ? status.next : status == .done ? .active : .done
     }
 
     private var canChangeStatus: Bool {
         access.supportsStatus() || access.supportsCompletion()
+    }
+
+    private var importingImages: Bool {
+        imageImport != nil
+    }
+
+    private var choosingImages: Bool {
+        showingImageFiles || showingPhotoLibrary
     }
 
     public var body: some View {
@@ -123,14 +137,16 @@ public struct RoomNotesView: View {
                     Button { Task { await showList() } } label: { Symbols.rectangleStack.image }
                         .help("Show Notes").accessibilityLabel("Show Notes")
                         .noteKeyboardShortcut(.showAgentNotes)
+                        .disabled(importingImages || choosingImages)
                 }
                 Button { Task { await beginNew() } } label: { Symbols.plus.image }
                     .help("New Note").accessibilityLabel("New Note")
                     .noteKeyboardShortcut(.newAgentNote)
-                    .disabled(!didLoad)
+                    .disabled(!didLoad || importingImages || choosingImages)
                 Button { Task { _ = await finish(animated: true) } } label: { Symbols.xmark.image }
                     .help("Save and close (Esc)").accessibilityLabel("Close Notes")
                     .noteKeyboardShortcut(.closeTab)
+                    .disabled(importingImages || choosingImages)
             }
             .buttonStyle(.borderless)
             .padding(20)
@@ -182,11 +198,25 @@ public struct RoomNotesView: View {
                 Task { await deleteNote(note) }
             }, secondaryButton: .cancel())
         }
+        .sheet(isPresented: $showingPhotoLibrary) {
+            PhotoLibraryPicker(limit: AgentWorkflowWire.maximumAttachments) { photos in
+                receiveImages(photos.map(AgentWorkflowImageSource.libraryPhoto))
+            }
+        }
+        .fileImporter(isPresented: $showingImageFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            switch result {
+            case let .success(urls): receiveImages(urls.map(AgentWorkflowImageSource.file))
+            case let .failure(failure):
+                if (failure as? CocoaError)?.code != .userCancelled {
+                    error = failure.localizedDescription
+                }
+            }
+        }
         .opacity(closing ? 0 : 1)
         .scaleEffect(closing && !reduceMotion ? 0.96 : 1, anchor: .bottom)
         .disabled(busy || closing)
         #if os(macOS)
-            .interactiveDismissDisabled(editing && hasContent || busy)
+            .interactiveDismissDisabled(editing && hasContent || busy || importingImages || choosingImages)
             .onExitCommand { Task { _ = await finish(animated: true) } }
             .background {
                 if editing {
@@ -205,7 +235,7 @@ public struct RoomNotesView: View {
             }
         #else
             .background {
-                RoomNotesSheetDismissal(saveBeforeDismiss: editing && hasContent || busy) {
+                RoomNotesSheetDismissal(saveBeforeDismiss: editing && hasContent || busy || importingImages || choosingImages) {
                     Task { _ = await finish(animated: false) }
                 }
                 .frame(width: 0, height: 0)
@@ -250,6 +280,28 @@ public struct RoomNotesView: View {
                     contentRequest = nil
                 }
             }
+            .task(id: imageImport?.id) {
+                guard let request = imageImport else { return }
+                let originalDraft = draft
+                defer {
+                    if imageImport?.id == request.id {
+                        imageImport = nil
+                    }
+                }
+                do {
+                    let content = try await request.adding(to: originalDraft)
+                    try Task.checkCancellation()
+                    guard imageImport?.id == request.id, request.editorID == editorID, editing, !closing else { return }
+                    guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    guard draft == originalDraft else { throw RoomNotesWire.Failure("The note changed while adding images. Its draft has been kept; select the images again.") }
+                    draft = content
+                    error = nil
+                } catch is CancellationError {
+                } catch {
+                    guard imageImport?.id == request.id, request.editorID == editorID else { return }
+                    self.error = error.localizedDescription
+                }
+            }
             .task(id: closing) {
                 guard closing else { return }
                 do { try await Task.sleep(for: .milliseconds(reduceMotion ? 70 : 200)) }
@@ -285,6 +337,7 @@ public struct RoomNotesView: View {
                     .frame(width: 32, height: 4).padding(.horizontal, 14).padding(.top, 14)
                 AgentNoteTextEditor(content: $draft, selectAll: noteID != nil, supportsImages: access.supportsImages(), onError: { error = $0 }, onEscape: { Task { _ = await finish(animated: true) } })
                     .id(editorID)
+                    .disabled(importingImages)
                     .overlay(alignment: .topLeading) {
                         if draft.blocks.isEmpty {
                             Text("Paste text or an image…").foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
@@ -295,14 +348,29 @@ public struct RoomNotesView: View {
             .background(AgentNotePaper(color: noteColor))
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
+            if importingImages {
+                HStack {
+                    ProgressView("Adding images…")
+                    Spacer()
+                    Button("Cancel") { imageImport = nil }
+                        .accessibilityIdentifier("agent-note-image-cancel")
+                }
+            }
             HStack(spacing: 6) {
+                Menu {
+                    Button("Photo Library…") { chooseImages(photos: true) }
+                    Button("Choose image files…") { chooseImages(photos: false) }
+                } label: {
+                    Label("Add images", symbol: .photoBadgePlus).labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help(access.supportsImages() ? "Add Images" : "Update the Host Mac to use images in Room notes.")
+                .accessibilityLabel("Add Images")
+                .accessibilityIdentifier("agent-note-add-images")
+                .disabled(!access.supportsImages() || !didLoad || loading || importingImages || choosingImages)
                 if let note = notes.first(where: { $0.id == noteID }) {
-                    Button { Task { await advanceStatus(note) } } label: { Label(note.status.title, symbol: note.status.symbol) }
-                        .buttonStyle(.bordered).tint(.secondary)
-                        .disabled(!canChangeStatus)
-                        .help(nextStatus(for: note).actionTitle)
-                        .accessibilityHint(nextStatus(for: note).actionTitle)
-                        .accessibilityIdentifier("agent-note-editor-done")
+                    statusButton(note)
                     Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
                         Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
                             .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -330,11 +398,15 @@ public struct RoomNotesView: View {
                     .buttonStyle(.borderless)
                     .help("Delete Note").accessibilityLabel("Delete Note")
                     .accessibilityIdentifier("agent-note-editor-delete")
+                    .disabled(importingImages)
                 }
                 Spacer()
                 #if os(macOS)
                     Text("Esc saves and closes").font(.caption).foregroundStyle(.secondary)
                 #endif
+                if noteID == nil {
+                    statusButton(nil)
+                }
                 Button { Task { _ = await finish(animated: true) } } label: {
                     Label("Save & Close", symbol: .trayAndArrowDown).labelStyle(.iconOnly)
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -342,10 +414,42 @@ public struct RoomNotesView: View {
                 .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderless)
                 .help("Save & Close").accessibilityLabel("Save & Close")
                 .accessibilityIdentifier("agent-note-editor-save")
-                .disabled(!hasContent || loading)
+                .disabled(!hasContent || loading || importingImages || choosingImages)
             }
         }
         .padding(.horizontal, 20).padding(.bottom, 20)
+    }
+
+    private func statusButton(_ note: RoomNoteSummary?) -> some View {
+        let status = note?.status ?? .active
+        return Button { Task { await advanceStatus(note) } } label: { Label(status.title, symbol: status.symbol) }
+            .buttonStyle(.bordered).tint(.secondary)
+            .disabled(!canChangeStatus || !hasContent || loading || importingImages || choosingImages)
+            .help(nextStatus(for: note).actionTitle)
+            .accessibilityLabel("Note Status")
+            .accessibilityValue(status.title)
+            .accessibilityHint(nextStatus(for: note).actionTitle)
+            .accessibilityIdentifier("agent-note-editor-done")
+    }
+
+    private func chooseImages(photos: Bool) {
+        guard access.supportsImages(), !importingImages, !choosingImages else { return }
+        imagePickerEditorID = editorID
+        if photos {
+            showingPhotoLibrary = true
+        } else {
+            showingImageFiles = true
+        }
+    }
+
+    private func receiveImages(_ sources: [AgentWorkflowImageSource]) {
+        guard !sources.isEmpty, imagePickerEditorID == editorID, editing, presented, !closing, !importingImages else { return }
+        guard access.supportsImages() else {
+            error = "Update the Host Mac to use images in Room notes."
+            return
+        }
+        error = nil
+        imageImport = .init(editorID: editorID, sources: sources)
     }
 
     private var cards: some View {
@@ -562,6 +666,7 @@ public struct RoomNotesView: View {
     }
 
     private func saveDraft() async -> Bool {
+        guard !importingImages, !choosingImages else { return false }
         guard access.isAvailable() else { close()
             return false
         }
@@ -672,13 +777,14 @@ public struct RoomNotesView: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func advanceStatus(_ note: RoomNoteSummary) async {
+    private func advanceStatus(_ selectedNote: RoomNoteSummary?) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         if editing {
             guard await saveDraft() else { return }
         }
+        guard let note = selectedNote ?? notes.first(where: { $0.id == noteID }) else { return }
         do {
             let operation: ManageRoomNotes.Operation = access.supportsStatus()
                 ? .setStatus(id: note.id, status: nextStatus(for: note))

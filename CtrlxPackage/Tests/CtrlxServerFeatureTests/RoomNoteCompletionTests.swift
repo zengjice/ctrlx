@@ -11,6 +11,98 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct RoomNoteCompletionTests {
+    @Test("New notes expose Active beside Save and save before advancing status", arguments: ["new", "legacy", "save-only", "save-failure", "status-failure"])
+    func newNoteStatus(entry: String) async throws {
+        try await withMainSerialExecutor {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+                var operations: [ManageRoomNotes.Operation] = []
+                var reject = entry.hasSuffix("failure")
+                let access = RoomNotesAccess(revision: { store.revision }, supportsStatus: { entry != "legacy" }) { operation in
+                    operations.append(operation)
+                    if reject {
+                        if entry == "save-failure", case .save = operation {
+                            throw RoomNotesWire.Failure("Save unavailable")
+                        }
+                        if entry == "status-failure", case .setStatus = operation {
+                            throw RoomNotesWire.Failure("Status unavailable")
+                        }
+                    }
+                    return try store.apply(operation, for: scope)
+                }
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: RoomNotesView(access: access, title: "New Note Fixture", newNote: true, close: { }).transaction { $0.disablesAnimations = true })
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let status = try await waitFor("agent-note-editor-done", in: window)
+                let save = try await waitFor("agent-note-editor-save", in: window)
+                _ = try await waitFor("agent-note-add-images", in: window)
+                let enabledSelector = NSSelectorFromString("isAccessibilityEnabled")
+                let enabledMethod = try #require(status.method(for: enabledSelector))
+                #expect(!unsafeBitCast(enabledMethod, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(status, enabledSelector))
+                #expect(status.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Active")
+                let statusFrame = try #require(status as? NSAccessibilityElementProtocol).accessibilityFrame()
+                let saveFrame = try #require(save as? NSAccessibilityElementProtocol).accessibilityFrame()
+                #expect(statusFrame.maxX <= saveFrame.minX)
+                func editor(_ view: NSView) -> AgentNoteNativeTextView? {
+                    (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor($0) }.first
+                }
+                let text = try #require(editor(host))
+                text.insertText("A new note", replacementRange: .init(location: 0, length: 0))
+                await Task.megaYield()
+                if entry == "new", let path = ProcessInfo.processInfo.environment["CTRLX_NEW_NOTE_PREVIEW"] {
+                    host.layoutSubtreeIfNeeded()
+                    let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+                }
+                let control = entry == "save-only" ? "agent-note-editor-save" : "agent-note-editor-done"
+                try await press(control, in: window)
+                if reject {
+                    for _ in 0..<100 where !operations.contains(where: { operation in
+                        if entry == "save-failure", case .save = operation {
+                            return true
+                        }
+                        if entry == "status-failure", case .setStatus = operation {
+                            return true
+                        }
+                        return false
+                    }) {
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    await Task.megaYield()
+                    #expect(text.string == "A new note")
+                    #expect(store.notes(for: scope).count == (entry == "save-failure" ? 0 : 1))
+                    #expect(store.notes(for: scope).first?.status != .pendingAcceptance)
+                    reject = false
+                    try await press(control, in: window)
+                }
+                let expected: RoomNoteStatus = entry == "save-only" ? .active : entry == "legacy" ? .done : .pendingAcceptance
+                for _ in 0..<100 where store.notes(for: scope).first?.status != expected {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let note = try #require(store.notes(for: scope).first)
+                #expect(store.notes(for: scope).count == 1 && note.text == "A new note" && note.status == expected)
+                #expect(operations.contains {
+                    if case .save = $0 {
+                        true
+                    } else {
+                        false
+                    }
+                })
+            }
+        }
+    }
+
     @Test("Completion preserves text/images, survives reloads and merges with later edits", arguments: [false, true])
     func persistence(images: Bool) async throws {
         let preferences = PreferencesService.inMemory()
