@@ -2765,6 +2765,14 @@ rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and
 lifecycle are not part of ordinary Agent chat.
 
+Agent Chat shows each native assistant message in a separate left-aligned
+bubble. Paragraphs, lists and code blocks within a message stay together.
+Each turn retains one history entry, activity log and Copy Reply action.
+The optional `answerSegmentStarts` field carries the UTF-16 offsets of later
+messages in the complete answer, including offsets beyond the loaded preview.
+The Host sends up to 256 boundaries per turn. Any further text stays in the
+last bubble. Replies from older Hosts appear in one bubble.
+
 Mac and iOS Agent Chat start inline file previews near the viewport. HTML files
 and fenced HTML size to their content up to 720 points, then scroll within the
 frame. Orbie retains its 480-point limit. The Host resolves the original

@@ -158,11 +158,34 @@ actor AgentChatHistory {
         return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
+    struct Answer {
+        private(set) var text = ""
+        private var utf16Count = 0
+        private var starts: [Int] = []
+
+        var segmentStarts: [Int]? {
+            starts.isEmpty ? nil : starts
+        }
+
+        mutating func append(_ part: String, startsMessage: Bool = true) {
+            if !text.isEmpty {
+                text += "\n\n"
+                utf16Count += 2
+                // Bound the extra metadata sent with a preview. Overflow stays in the last bubble.
+                if startsMessage, !part.isEmpty, starts.count < 256 {
+                    starts.append(utf16Count)
+                }
+            }
+            text += part
+            utf16Count += part.utf16.count
+        }
+    }
+
     static func messages(_ items: [AgentHandoffItem], instance: AgentWorkflowInstance, completion: PluginWorkflowTurn? = nil) -> [RichChatMessage] {
         struct Row {
             let id: UUID
             var input = ""
-            var answer = ""
+            var answer = Answer()
             var activity: [String] = []
             var activityIDs: [String] = []
             var issue: String?
@@ -183,9 +206,9 @@ actor AgentChatHistory {
             }
             switch item.kind {
             case .summary:
-                rows[index].answer += (rows[index].answer.isEmpty ? "" : "\n\n") + "[Native compacted context]\n" + item.text
+                rows[index].answer.append("[Native compacted context]\n" + item.text)
             case .assistantMessage:
-                rows[index].answer += (rows[index].answer.isEmpty ? "" : "\n\n") + item.text
+                rows[index].answer.append(item.text)
             case .commandExecution,
                  .fileChange,
                  .proposedPlan:
@@ -201,7 +224,14 @@ actor AgentChatHistory {
         }
         return rows.enumerated().map { index, row in
             let pending = index == rows.count - 1 && (instance.readiness == .busy || instance.readiness == .awaitingHuman)
-            return .init(id: row.id, text: row.input, answer: row.answer.isEmpty ? nil : row.answer, activity: row.activity, pending: pending, issue: row.issue, actions: row.answer.isEmpty ? [] : [.init(id: "copy", title: "Copy Reply")], activityIDs: row.activityIDs, source: .init(instance), completionTurn: completion.flatMap { row.turns.contains($0.nativeTurnID) ? $0 : nil })
+            return .init(
+                id: row.id, text: row.input,
+                answer: row.answer.text.isEmpty ? nil : row.answer.text, answerSegmentStarts: row.answer.segmentStarts,
+                activity: row.activity, pending: pending, issue: row.issue,
+                actions: row.answer.text.isEmpty ? [] : [.init(id: "copy", title: "Copy Reply")],
+                activityIDs: row.activityIDs, source: .init(instance),
+                completionTurn: completion.flatMap { row.turns.contains($0.nativeTurnID) ? $0 : nil }
+            )
         }
     }
 
@@ -231,7 +261,11 @@ actor AgentChatHistory {
             if references.contains(where: { $0.messageID == message.id }) {
                 actions.append(.init(id: "load-text", title: "Load Complete Text"))
             }
-            return RichChatMessage(id: message.id, text: input, answer: answer, activity: activity, pending: message.pending, issue: issue, actions: actions, activityIDs: ids, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery)
+            return RichChatMessage(
+                id: message.id, text: input, answer: answer, answerSegmentStarts: message.answerSegmentStarts,
+                activity: activity, pending: message.pending, issue: issue, actions: actions, activityIDs: ids,
+                source: message.source, completionTurn: message.completionTurn, recovery: message.recovery
+            )
         }
         return (result, references)
     }

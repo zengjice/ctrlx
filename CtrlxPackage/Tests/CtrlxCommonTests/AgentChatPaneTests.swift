@@ -29,6 +29,7 @@
             var failReceipt = false
             var receiptIDs: Set<UUID> = []
             var holdHistory = false
+            var completeAnswer: String?
             var heldHistory: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var holdNextModelRead = false
             var modelName = "Native Test Model"
@@ -100,6 +101,9 @@
                     }
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.state
+                    if case let .text(reference, 0) = request.operation, let answer = self.completeAnswer {
+                        response.text = .init(reference: reference, offset: 0, text: answer, nextOffset: nil)
+                    }
                     if case let .stageAttachments(files) = request.operation {
                         response.attachmentPaths = files.map { "/isolated/attachments/" + $0.name }
                         return response
@@ -453,6 +457,35 @@
                 #expect(editor.string == "Unsent chat draft 中文")
                 #expect(try await webView(in: host) === web)
                 #expect(fixture.terminalCreations == 1)
+            }
+        }
+
+        @Test
+        func copyingPreviewLoadsAllBubblesAndCopiesTheOriginalTurn() async throws {
+            let fixture = Fixture(plugin: "codex"), id = UUID()
+            let first = String(repeating: "Progress. ", count: 420)
+            let answer = first + "\n\nCompleted.\n\n**Two paragraphs.**"
+            fixture.completeAnswer = answer
+            fixture.state.messages = [.init(id: id, text: "Check", answer: String(first.prefix(AgentChatWire.previewBytes)), answerSegmentStarts: [first.utf16.count + 2], actions: [.init(id: "copy", title: "Copy Reply")], source: .init(fixture.instance))]
+            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: answer.utf8.count, sha256: "fixture")]
+            let copied = LockIsolated("")
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[ClipboardClient.self].setString = { copied.setValue($0) }
+            } operation: {
+                let chat = AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences)
+                let host = NSHostingView(rootView: chat.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("bounded reply") { (try? await web.evaluateJavaScript("document.querySelectorAll('.answer-bubble').length")) as? Int == 1 }
+                _ = try await web.evaluateJavaScript("document.querySelector('.actions > button').click()")
+                try await wait("full turn copied") { copied.value == answer }
+                try await wait("expanded reply bubbles") {
+                    (try? await web.evaluateJavaScript("document.querySelectorAll('.answer-bubble + .answer-bubble p').length===2 && document.querySelector('.answer-bubble strong')?.textContent==='Two paragraphs.'")) as? Bool == true
+                }
             }
         }
 

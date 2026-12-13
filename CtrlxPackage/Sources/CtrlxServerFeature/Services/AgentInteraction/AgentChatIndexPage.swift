@@ -216,7 +216,7 @@ final private class ChatMessageBuilder {
     let id: UUID
     let input: String
     private let turn: String?
-    private var answer = ""
+    private var answer = AgentChatHistory.Answer()
     private var issue: String?
     private var tools: [Tool] = []
     private var activity: [String: String] = [:]
@@ -266,13 +266,13 @@ final private class ChatMessageBuilder {
         if record.startsBatch {
             tools.removeAll()
         }
+        // Multiple text blocks in the same native record belong to one reply.
+        var startsMessage = true
         for (index, part) in record.parts.enumerated() {
             switch part {
             case let .reply(text):
-                if !answer.isEmpty {
-                    answer += "\n\n"
-                }
-                answer += text
+                answer.append(text, startsMessage: startsMessage)
+                startsMessage = false
                 byteCount += text.utf8.count
             case let .issue(text): issue = text
             case .compacted:
@@ -304,11 +304,12 @@ final private class ChatMessageBuilder {
         .init(
             id: id,
             text: input,
-            answer: answer.isEmpty ? nil : answer,
+            answer: answer.text.isEmpty ? nil : answer.text,
+            answerSegmentStarts: answer.segmentStarts,
             activity: order.compactMap { activity[$0] },
             pending: latest && (instance.readiness == .busy || instance.readiness == .awaitingHuman),
             issue: issue,
-            actions: answer.isEmpty ? [] : [.init(id: "copy", title: "Copy Reply")],
+            actions: answer.text.isEmpty ? [] : [.init(id: "copy", title: "Copy Reply")],
             activityIDs: order,
             source: .init(instance),
             completionTurn: completion.flatMap { $0.nativeTurnID == turn ? $0 : nil }

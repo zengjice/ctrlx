@@ -20,6 +20,21 @@ struct AgentChatProtocolTests {
     }
 
     @Test
+    func replyBoundariesAreAdditiveAndKeepTheOriginalAnswer() throws {
+        struct LegacyReply: Decodable {
+            let answer: String
+        }
+        let reply = RichChatMessage(id: UUID(), text: "Check", answer: "🧪\n\nDone", answerSegmentStarts: [4])
+        let data = try JSONEncoder().encode(reply)
+        #expect(try JSONDecoder().decode(RichChatMessage.self, from: data) == reply)
+        #expect(try JSONDecoder().decode(LegacyReply.self, from: data).answer == reply.answer)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "answerSegmentStarts")
+        let decoded = try JSONDecoder().decode(RichChatMessage.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(decoded.answer == reply.answer && decoded.answerSegmentStarts == nil)
+    }
+
+    @Test
     func capabilityIsAdditiveAndSurvivesPairRebinding() throws {
         let legacy = SessionStateMessage(pairId: "host", paneStates: [:])
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(legacy)).agentChatVersion == nil)

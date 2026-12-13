@@ -119,7 +119,7 @@
         }
 
         @Test(arguments: [390.0, 1_000.0], [false, true])
-        func plainAgentRepliesDoNotChangeOrbieLayout(width: Double, plain: Bool) async throws {
+        func agentReplyBubblesKeepParagraphsTogetherAndLeaveOrbieUnchanged(width: Double, plain: Bool) async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer()
             renderer.plainReplies = plain
@@ -130,13 +130,78 @@
             defer { renderer.stop()
                 window.close()
             }
-            try await wait(web, "document.querySelector('.reply') != null")
+            try await wait(web, "document.querySelector('.reply li') != null")
+            #expect(try await bool(web, "document.querySelectorAll('.answer-bubble').length === \(plain ? 1 : 0)"))
+            if plain {
+                #expect(try await bool(web, "document.querySelector('.answer-bubble p + ul')?.children.length===2"))
+            }
             #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1"))
             #expect(try await bool(web, "getComputedStyle(document.querySelector('.reply')).backgroundColor === 'rgba(0, 0, 0, 0)'") == plain)
             #expect(try await bool(web, "getComputedStyle(document.querySelector('.user')).borderRadius==='16px'") == plain)
             #expect(try await bool(web, "document.querySelector('main').getBoundingClientRect().width<=880"))
             #expect(try await bool(web, "getComputedStyle(document.querySelector('.automatic-recovery')).backgroundColor!==getComputedStyle(document.querySelector('.reply')).backgroundColor"))
             try await saveEvidence(web, name: "agent-layout-\(Int(width))-\(plain ? "plain" : "orbie").png")
+        }
+
+        @Test(arguments: [390.0, 900.0], [false, true])
+        func agentMessagesInOneTurnUseSeparateBubbles(width: Double, dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            let input = "上次聊到的消息气泡是怎么设计的？"
+            let first = "我先翻一下最近几轮记录。"
+            let second = "最近几轮聊的是输入框和附件。🔍 我再往前找找关于消息气泡的讨论。"
+            let last = "找到了。**同一轮的进度更新** 各用一个浅色气泡，方便看出每次更新的内容。\n\n一条回复里的多个段落仍然放在一起，这样读长回答时就不会被打断。"
+            let partial = first + "\n\n" + second
+            let answer = partial + "\n\n" + last
+            let starts = [first.utf16.count + 2, partial.utf16.count + 2]
+            renderer.plainReplies = true
+            renderer.update(messages: [.init(id: id, text: input, answer: partial, answerSegmentStarts: starts, pending: true)], title: "Development", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: width < 600 ? 500 : 340))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.answer-bubble').length===2 && !document.querySelector('.pending-status').hidden")
+            renderer.update(messages: [.init(id: id, text: input, answer: answer, answerSegmentStarts: starts, actions: [.init(id: "copy", title: "Copy Reply")])], title: "Development", dark: dark)
+            try await wait(web, "document.querySelectorAll('.answer-bubble').length===3")
+            #expect(try await bool(web, """
+            (() => {
+              const [first, second, last] = document.querySelectorAll('.answer-bubble');
+              const a = first.getBoundingClientRect(), b = second.getBoundingClientRect();
+              const color = getComputedStyle(first).backgroundColor;
+              return first.innerText === '\(first)' && second.innerText === '\(second)' &&
+                last.querySelectorAll('p').length === 2 && last.querySelector('strong').textContent === '同一轮的进度更新' &&
+                a.left === b.left && a.width < b.width && b.top > a.bottom && b.top - a.bottom <= 10 &&
+                color !== getComputedStyle(document.body).backgroundColor && color !== 'rgba(0, 0, 0, 0)' &&
+                document.querySelectorAll('article').length === 1 && document.querySelectorAll('.actions > button').length === 1 &&
+                document.documentElement.scrollWidth <= innerWidth + 1;
+            })()
+            """))
+            try await saveEvidence(web, name: "agent-bubbles-\(Int(width))-\(dark ? "dark" : "light").png")
+            renderer.update(messages: [.init(id: id, text: input, answer: answer)], title: "Development", dark: dark)
+            try await wait(web, "document.querySelectorAll('.answer-bubble').length===1 && document.querySelectorAll('.answer-bubble p').length===4")
+        }
+
+        @Test
+        func agentReplyMarkdownAndMediaStayInTheirOwnBubbles() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            let first = "First\n\n```swift\nlet a = 1"
+            let second = "**Next**\n\n<repo:preview.html>\n\n```swift\nlet b = 2\n```"
+            renderer.plainReplies = true
+            renderer.htmlLoader = { _, _ in Data("<p>Preview</p>".utf8) }
+            renderer.update(messages: [.init(id: id, text: "Check", answer: first + "\n\n" + second, answerSegmentStarts: [first.utf16.count + 2])], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 800))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.answer-bubble + .answer-bubble iframe')?.title==='Interactive HTML preview'")
+            #expect(try await bool(web, "document.querySelector('.answer-bubble + .answer-bubble strong')?.textContent==='Next' && document.querySelectorAll('.answer-bubble .repo').length===1"))
+            #expect(try await bool(web, "window.orbieChat.code('\(id.uuidString)', 1)==='let a = 1' && window.orbieChat.code('\(id.uuidString)', 2)==='let b = 2'"))
+            #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1"))
         }
 
         @Test(arguments: [390.0, 900.0], [false, true])

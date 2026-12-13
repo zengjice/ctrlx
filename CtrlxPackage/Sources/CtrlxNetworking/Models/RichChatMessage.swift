@@ -88,6 +88,8 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public let text: String
     public let answer: String?
+    /// UTF-16 starts of subsequent native replies in the complete answer, after each double newline.
+    public let answerSegmentStarts: [Int]?
     public let activity: [String]
     /// Stable IDs aligned with activity; absent on older peers.
     public let activityIDs: [String]?
@@ -99,10 +101,11 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     public let references: [Reference]
     public let recovery: Recovery?
 
-    public init(id: UUID, text: String, answer: String?, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil) {
+    public init(id: UUID, text: String, answer: String?, answerSegmentStarts: [Int]? = nil, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil) {
         self.id = id
         self.text = text
         self.answer = answer
+        self.answerSegmentStarts = answerSegmentStarts
         self.activity = activity
         self.activityIDs = activityIDs
         self.source = source

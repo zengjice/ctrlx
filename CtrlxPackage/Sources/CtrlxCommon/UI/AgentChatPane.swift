@@ -890,7 +890,13 @@ struct AgentChatConversationView: View {
                 guard let reference = state.textReferences.first(where: { $0.messageID == message.id && $0.part == part && $0.activityID == activityID }) else { return original }
                 return expanded[key(reference)] ?? original
             }
-            return .init(id: message.id, text: value(.input, message.text), answer: message.answer.map { value(.answer, $0) }, activity: message.activity.enumerated().map { value(.activity, $0.element, activityID: message.activityIDs?[$0.offset]) }, pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: message.actions, activityIDs: message.activityIDs, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery)
+            return .init(
+                id: message.id, text: value(.input, message.text),
+                answer: message.answer.map { value(.answer, $0) }, answerSegmentStarts: message.answerSegmentStarts,
+                activity: message.activity.enumerated().map { value(.activity, $0.element, activityID: message.activityIDs?[$0.offset]) },
+                pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: message.actions,
+                activityIDs: message.activityIDs, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery
+            )
         }
     }
 
