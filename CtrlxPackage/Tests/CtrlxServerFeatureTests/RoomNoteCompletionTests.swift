@@ -63,13 +63,16 @@ struct RoomNoteCompletionTests {
                 }
                 if entry == "clear" {
                     try await press("agent-note-reminder-clear", in: window)
-                    _ = try await waitFor("agent-note-reminder-add", in: window)
-                } else if entry == "old-host" {
-                    let control = try await waitFor("agent-note-reminder-add", in: window)
+                }
+                let control = try await waitFor("agent-note-reminder-add", in: window)
+                let reminder = try #require(control as? NSAccessibilityElementProtocol)
+                #expect(control.perform(NSSelectorFromString("accessibilityLabel"))?.takeUnretainedValue() as? String == "Remind on")
+                #expect(reminder.accessibilityFrame().height >= 44)
+                if entry == "old-host" {
                     let selector = NSSelectorFromString("isAccessibilityEnabled")
                     let method = try #require(control.method(for: selector))
                     #expect(!unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(control, selector))
-                } else {
+                } else if entry != "clear" {
                     try await press("agent-note-reminder-add", in: window)
                     _ = try await waitFor("agent-note-reminder-date", in: window)
                 }
