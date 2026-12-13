@@ -63,6 +63,7 @@ public struct AgentChatPane<Terminal: View>: View {
                     .accessibilityHidden(showsChat && canPresentChat)
                 if openedChat, let endpoint {
                     AgentChatConversationView(endpoint: endpoint, isVisible: showsChat && canPresentChat, isActive: isActive, onActivate: onActivate, fileSource: fileSource, openTerminal: { showsChat = false }, preferences: preferences)
+                        .id(endpoint.id)
                         .opacity(showsChat && canPresentChat ? 1 : 0)
                         .allowsHitTesting(showsChat && canPresentChat)
                         .accessibilityHidden(!showsChat || !canPresentChat)
@@ -114,6 +115,12 @@ struct AgentChatConversationView: View {
     #endif
     @State private var drafts: ChatDrafts
     @State private var snapshot: AgentChatSnapshot?
+    @State private var preview: AgentChatSnapshot?
+    @State private var previewRead: Task<Void, Never>?
+    @State private var pageCursor: UUID?
+    @State private var verifiedReadID: String?
+    @State private var lastControlsRead: ContinuousClock.Instant?
+    @State private var openTrace = AgentChatOpenTrace()
     @State private var controls: AgentChatSnapshot?
     @State private var controlsIssue: String?
     @State private var loadedTarget: AgentChatTarget?
@@ -157,8 +164,16 @@ struct AgentChatConversationView: View {
         drafts.draft(host: endpoint.id, conversation: scope)
     }
 
+    private var readID: String {
+        "\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.workspacePane.windowID):\(endpoint.target.workspacePane.sessionID):\(endpoint.target.pluginID):\(endpoint.target.conversationID ?? ""):\(endpoint.pane?.agentSession?.processRuntimeID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)"
+    }
+
+    private var verified: Bool {
+        verifiedReadID == readID && loadedTarget == endpoint.target
+    }
+
     private var interaction: AgentChatSnapshot? {
-        controls ?? snapshot
+        controls ?? (verified ? snapshot : nil)
     }
 
     private var pendingQuestionCount: Int {
@@ -166,7 +181,11 @@ struct AgentChatConversationView: View {
     }
 
     private var canOperate: Bool {
-        endpoint.isReady && endpoint.isSupported && !working
+        verified && endpoint.isReady && endpoint.isSupported && !working
+    }
+
+    private var canRespond: Bool {
+        (controls != nil || verified) && controlsIssue == nil && endpoint.isReady && endpoint.isSupported && !working
     }
 
     private var canSend: Bool {
@@ -176,8 +195,8 @@ struct AgentChatConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let state = snapshot {
-                if let workflow = state.workflowID {
+            if let state = snapshot ?? preview {
+                if verified, let workflow = state.workflowID {
                     HStack {
                         Label("Workflow is using this Agent", symbol: .flowchart).font(.caption)
                         Spacer()
@@ -189,7 +208,7 @@ struct AgentChatConversationView: View {
                         Button("Terminal", action: openTerminal)
                     }.padding(8)
                 }
-                if endingBefore != nil {
+                if verified, endingBefore != nil {
                     HStack {
                         if let readingRevision, let revision = state.historyRevision, readingRevision != revision {
                             Text("New messages available").font(.caption).foregroundStyle(.secondary)
@@ -204,8 +223,11 @@ struct AgentChatConversationView: View {
                     }.padding(8)
                 }
                 conversation(state)
-                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil && state.historySyncing != true && state.historyIssue == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
-                if state.historySyncing == true {
+                    .allowsHitTesting(verified)
+                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: verified && isVisible && endingBefore == nil && state.historySyncing != true && state.historyIssue == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
+                if !verified {
+                    Text("Refreshing conversation…").font(.caption).foregroundStyle(.secondary).padding(8)
+                } else if state.historySyncing == true {
                     HStack {
                         ProgressView().controlSize(.small)
                         Text(endingBefore != nil ? "Loading earlier messages…" : "Syncing recent messages…")
@@ -223,7 +245,7 @@ struct AgentChatConversationView: View {
             }
             if let form = interaction?.form {
                 ScrollView {
-                    AgentChatFormView(form: form, enabled: canOperate && controlsIssue == nil) { value in
+                    AgentChatFormView(form: form, enabled: canRespond) { value in
                         mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
                     }
                 }.frame(maxHeight: 320).id(form.requestID)
@@ -237,7 +259,7 @@ struct AgentChatConversationView: View {
             if let controlsIssue {
                 Text(controlsIssue).font(.caption).foregroundStyle(.secondary).padding(8)
             }
-            if let issue, snapshot != nil {
+            if let issue, snapshot != nil || preview != nil {
                 Text(issue).font(.caption).foregroundStyle(.red).textSelection(.enabled).padding(8)
             }
             if !endpoint.isConnected {
@@ -248,26 +270,50 @@ struct AgentChatConversationView: View {
                 .frame(maxWidth: .infinity)
         }
         .background(.background)
-        .task(id: "\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.conversationID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase):\(refreshRevision)") {
-            guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported else { return }
+        .task(id: "\(readID):\(refreshRevision)") {
+            guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported else {
+                verifiedReadID = nil
+                return
+            }
             refreshToken = nil
-            if loadedTarget != endpoint.target {
+            let runtime = endpoint.pane?.agentSession?.processRuntimeID
+            let replaced = runtime != nil && snapshot != nil && snapshot?.instance.processRuntimeID != runtime
+            if loadedTarget != endpoint.target || replaced {
                 // SessionStart can arrive after a new Agent's first chat send.
-                // Keep its process-bound draft until the Host verifies the new
-                // conversation; adopt() migrates it only for the same runtime.
+                // Only the verified process may migrate the process-bound draft.
                 let discovering = snapshot.map {
                     $0.instance.conversationID.isEmpty && $0.instance.pluginID == endpoint.target.pluginID
                         && $0.instance.workspacePane.isSamePane(as: endpoint.target.workspacePane)
                 } == true
-                if !discovering {
+                if !discovering || replaced {
                     snapshot = nil
+                    pageCursor = nil
                 }
                 expanded = [:]
                 endingBefore = nil
                 loadedTarget = endpoint.target
+                issue = nil
+            }
+            if !verified {
+                // Reset before discovery. A local snapshot can finish before
+                // the independent controls task even starts.
+                lastControlsRead = nil
+                preview = snapshot == nil ? AgentChatPageCache.shared.latest(for: endpoint) : nil
+                openTrace.begin(retained: snapshot?.messages.isEmpty == false, cached: preview != nil)
             }
             while !Task.isCancelled {
-                await refresh()
+                if preview != nil {
+                    // Preview media may request workspace files before validation.
+                    // Share the first read and never resolve files from a cached root.
+                    let read = Task { await refresh() }
+                    previewRead = read
+                    await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
+                    if previewRead == read {
+                        previewRead = nil
+                    }
+                } else {
+                    await refresh()
+                }
                 let delay: Duration = snapshot?.historySyncing == true ? .milliseconds(250) : .seconds(2)
                 do { try await Task.sleep(for: delay) } catch { return }
             }
@@ -276,14 +322,27 @@ struct AgentChatConversationView: View {
             await observeReceipt()
         }
         .task(id: modelReadID) { await refreshModels() }
-        .task(id: "controls:\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.conversationID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)") {
+        .task(id: readID) {
             controls = nil
             controlsIssue = nil
             guard isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported else { return }
+            // A fast snapshot already includes the form. Slow history must never
+            // hold up a question, including on a cold open.
+            var delay = Duration.milliseconds(200)
             while !Task.isCancelled {
+                do { try await Task.sleep(for: delay) } catch { return }
+                delay = .seconds(1)
+                let started = ContinuousClock.now
+                if let lastControlsRead, started - lastControlsRead < .milliseconds(900) {
+                    continue
+                }
                 do {
                     let response = try await endpoint.request(.snapshot(endingBefore: nil), controlsOnly: true)
                     try Task.checkCancellation()
+                    if let lastControlsRead, lastControlsRead > started {
+                        continue
+                    }
+                    lastControlsRead = started
                     controls = response.snapshot
                     controlsIssue = nil
                     if
@@ -294,10 +353,13 @@ struct AgentChatConversationView: View {
                     }
                 } catch is CancellationError { return }
                 catch {
+                    guard !Task.isCancelled else { return }
+                    if let lastControlsRead, lastControlsRead > started {
+                        continue
+                    }
                     controls = nil
                     controlsIssue = "Question controls could not be refreshed: " + error.localizedDescription
                 }
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
         .sheet(isPresented: $showsModels) {
@@ -334,7 +396,7 @@ struct AgentChatConversationView: View {
         let content = RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
             guard let instance = snapshot?.instance else { return }
             openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
-        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true)
+        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onRendered: openTrace.didRender, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true)
         #if os(macOS)
             if let managementMenu {
                 content.agentContextMenu { managementMenu(remoteHostID, state.instance.paneID) }
@@ -374,14 +436,14 @@ struct AgentChatConversationView: View {
                     Button("Discard…") { confirmsDiscard = true }.disabled(working)
                 }
             }
-            if let reason = snapshot?.inputIssue {
+            if verified, let reason = snapshot?.inputIssue {
                 HStack {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     Button("Terminal", action: openTerminal)
                 }
             }
-            if let pending = snapshot?.pendingMessage {
+            if verified, let pending = snapshot?.pendingMessage {
                 HStack {
                     Text("A saved message is still waiting, possibly from an earlier Agent process.").font(.caption).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
@@ -475,7 +537,7 @@ struct AgentChatConversationView: View {
     }
 
     private var modelBinding: String? {
-        guard loadedTarget == endpoint.target, let state = snapshot else { return nil }
+        guard verified, let state = snapshot else { return nil }
         let instance = state.instance
         return "\(endpoint.id):\(state.hostID):\(instance.pluginID):\(instance.processRuntimeID):\(instance.conversationID):\(instance.workingDirectory)"
     }
@@ -520,14 +582,25 @@ struct AgentChatConversationView: View {
         do {
             // Discovery follows the current pane, including a replacement process
             // before SessionStart. Mutations still require the exact binding.
-            let response = try await endpoint.request(.snapshot(endingBefore: endingBefore), hostID: snapshot?.hostID)
+            let started = ContinuousClock.now
+            let cursor = endingBefore
+            let base = pageCursor == cursor ? snapshot ?? preview : nil
+            let response = try await endpoint.request(.snapshot(endingBefore: cursor), hostID: snapshot?.hostID, previousPage: base, measureOpen: openTrace.needsMeasurement)
             try Task.checkCancellation()
-            guard target == loadedTarget, let state = response.snapshot else { return }
+            guard refreshToken == token, endingBefore == cursor, target == loadedTarget, let state = response.snapshot else { return }
+            openTrace.received(response.openTiming, since: started, remote: endpoint.generation != nil, hasMessages: !state.messages.isEmpty)
+            if lastControlsRead.map({ $0 <= started }) ?? true {
+                lastControlsRead = started
+                controls = nil
+                controlsIssue = nil
+            }
             try adopt(state)
+            verifiedReadID = readID
             issue = nil
         } catch is CancellationError { return }
         catch {
             if !Task.isCancelled, loadedTarget == target {
+                preview = nil
                 issue = error.localizedDescription
             }
         }
@@ -560,7 +633,7 @@ struct AgentChatConversationView: View {
 
     private func adopt(_ incoming: AgentChatSnapshot) throws {
         var state = incoming
-        if let previous = snapshot {
+        if let previous = snapshot ?? preview, pageCursor == endingBefore || (state.messages.isEmpty && state.historySyncing == true) {
             state.preserveHistoryIfNeeded(from: previous)
         }
         if let previous = snapshot?.instance, previous.conversationID.isEmpty, previous.matchesProcess(state.instance), !state.instance.conversationID.isEmpty {
@@ -569,6 +642,11 @@ struct AgentChatConversationView: View {
             let destination = state.instance.conversationID.isEmpty ? "process:\(state.instance.processRuntimeID)" : "conversation:\(state.instance.pluginID):\(state.instance.conversationID)"
             try drafts.migrate(host: endpoint.id, from: scope, to: destination)
         }
+        if endingBefore == nil {
+            AgentChatPageCache.shared.save(state, for: endpoint)
+        }
+        pageCursor = endingBefore
+        preview = nil
         snapshot = state
     }
 
@@ -632,7 +710,12 @@ struct AgentChatConversationView: View {
     }
 
     private func mutate(_ operation: ManageAgentChat.Operation, instance: AgentWorkflowInstance? = nil) {
-        guard canOperate, let instance = instance ?? snapshot?.instance else { return }
+        let allowed = if case .respond = operation {
+            canRespond
+        } else {
+            canOperate
+        }
+        guard allowed, let instance = instance ?? snapshot?.instance else { return }
         let target = endpoint.target
         let conversation = scope
         working = true
@@ -655,6 +738,7 @@ struct AgentChatConversationView: View {
                 guard loadedTarget == target else { return }
                 if loadedTarget == endpoint.target, let state = response.snapshot {
                     if case .respond = operation {
+                        lastControlsRead = .now
                         controls = state
                     } else {
                         try adopt(state)
@@ -698,7 +782,7 @@ struct AgentChatConversationView: View {
     }
 
     private func action(_ id: UUID, _ action: String) {
-        guard !working, let state = snapshot, state.messages.contains(where: { $0.id == id }) else { return }
+        guard verified, !working, let state = snapshot, state.messages.contains(where: { $0.id == id }) else { return }
         if action == "stop" {
             if let pending = state.pendingMessage, pending.id == id {
                 confirmStopWaiting(pending)
@@ -746,6 +830,8 @@ struct AgentChatConversationView: View {
     }
 
     private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
+        await previewRead?.value
+        try Task.checkCancellation()
         guard let state = snapshot, state.messages.contains(where: { $0.id == id }), let context = state.fileContext, let fileSource else {
             throw AgentWorkflowError("The original Agent workspace is unavailable.")
         }

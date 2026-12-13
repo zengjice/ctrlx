@@ -66,3 +66,30 @@ struct AgentChatProtocolTests {
         #expect(!AgentChatForm.accepts(.approvePlan(decision: .approve, editedPlan: nil), for: request))
     }
 }
+
+extension AgentChatProtocolTests {
+    @Test
+    func conditionalPageAndTimingAreAdditiveAndSeparateReadKeys() throws {
+        let page = UUID()
+        let old = ManageAgentChat(.snapshot(endingBefore: nil), target: target)
+        let encoded = try JSONEncoder().encode(old)
+        let decoded = try JSONDecoder().decode(ManageAgentChat.self, from: encoded)
+        #expect(decoded.knownHistoryPage == nil && decoded.measureOpen == nil && decoded.version == 2)
+        let conditional = ManageAgentChat(old.operation, target: target, observesHistory: true, knownHistoryPage: page, measureOpen: true)
+        let roundTrip = try JSONDecoder().decode(ManageAgentChat.self, from: JSONEncoder().encode(conditional))
+        #expect(roundTrip == conditional)
+        let original = CommandMessage(paneId: "%1", command: old.commandType)
+        let current = CommandMessage(paneId: "%1", command: conditional.commandType)
+        #expect(current.conditionalReadKey != original.conditionalReadKey)
+        let host = UUID()
+        let instance = AgentWorkflowInstance(hostID: host, pluginID: target.pluginID, processID: 42, processRuntimeID: "one", workspacePane: target.workspacePane, paneID: "%1", conversationID: "native", displayName: "test", workingDirectory: "/work", capabilities: nil, readiness: .ready)
+        var previous = AgentChatSnapshot(hostID: host, instance: instance)
+        previous.historyPageID = page
+        var update = previous
+        update.historyUnchanged = true
+        #expect(throws: AgentWorkflowError.self) { try update.restoreHistory(from: nil) }
+        previous.historyPageID = UUID()
+        #expect(throws: AgentWorkflowError.self) { try update.restoreHistory(from: previous) }
+        #expect(AgentChatHostTiming.milliseconds(.seconds(1) + .milliseconds(125)) == 1_125)
+    }
+}

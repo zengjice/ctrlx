@@ -7,6 +7,8 @@ struct ChatIndexRequest: Equatable, Sendable {
     var detail: UUID?
     /// Only the Host can supply a prompt from its verified message ledger.
     var prompt: String?
+    /// A local receipt can change a displayed row without appending to the source.
+    var ledgerRevision: UUID?
 }
 
 struct ChatIndexPage: Sendable {
@@ -17,6 +19,16 @@ struct ChatIndexPage: Sendable {
     var generation: UUID?
     var revision: UUID?
     var invalidAnchor = false
+    var pageID: UUID?
+    var unchanged = false
+    var independentOfOlderRecords = false
+
+    mutating func omitIfKnown(_ known: UUID?) -> Bool {
+        guard let known, known == pageID else { return false }
+        messages = []
+        unchanged = true
+        return true
+    }
 }
 
 extension AgentChatDatabase {
@@ -68,6 +80,7 @@ extension AgentChatDatabase {
             ) { inputs.append($0.integer(0)) }
             if inputs.count > AgentChatWire.pageSize {
                 inputs.removeLast()
+                page.independentOfOlderRecords = true
                 page.hasEarlier = true
             }
             start = inputs.last
@@ -97,6 +110,9 @@ extension AgentChatDatabase {
         }
         var turn: String?
         try run("SELECT turn FROM events WHERE turn IS NOT NULL AND pos<? ORDER BY pos DESC LIMIT 1", [.integer(start)]) { turn = $0.text(0) }
+        if completion != nil, turn == nil {
+            page.independentOfOlderRecords = false
+        }
         var builder: ChatMessageBuilder?
         var blocked = false
         var retained = 0

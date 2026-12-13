@@ -172,6 +172,7 @@
         @ObservationIgnored var agentRoleRecovery: AgentRoleRecovery?
         @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
+        @ObservationIgnored let agentChatReadChecks = AgentChatReadChecks()
         @ObservationIgnored var agentChatHistory = AgentChatHistory()
         @ObservationIgnored var agentChatIndex: AgentChatIndex?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?

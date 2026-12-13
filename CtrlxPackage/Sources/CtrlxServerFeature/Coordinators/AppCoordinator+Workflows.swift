@@ -358,7 +358,7 @@ extension AppCoordinator {
         guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
             throw AgentWorkflowInspectionUnavailable()
         }
-        guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true) else {
+        guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true, onlyPaneID: instance.paneID) else {
             try Task.checkCancellation()
             throw AgentWorkflowInspectionUnavailable()
         }

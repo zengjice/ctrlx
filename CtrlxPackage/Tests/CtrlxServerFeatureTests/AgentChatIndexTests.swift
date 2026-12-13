@@ -624,3 +624,88 @@ extension AgentChatIndexTests {
         await index.stop()
     }
 }
+
+extension AgentChatIndexTests {
+    @Test
+    func unrelatedBackfillKeepsTheVerifiedTail() throws {
+        let f = try Fixture()
+        try f.append((0..<900).map { message("message-\($0)") }.joined())
+        let session = try f.open()
+        // Each reverse batch covers at most 256 records.
+        while session.parsed < AgentChatWire.pageSize + 1, session.hasWork {
+            try session.advance(instance: f.instance)
+        }
+        let first = try session.page(.init(), instance: f.instance, completion: nil)
+        let token = try #require(first.pageID)
+        let low = try #require(session.progress?.main.low)
+        try session.advance(instance: f.instance)
+        let nextLow = try #require(session.progress?.main.low)
+        #expect(nextLow < low && nextLow > 0)
+        let cost = session.bytesRead
+        let next = try session.page(.init(), instance: f.instance, completion: nil)
+        #expect(next.pageID == token && next.messages == first.messages)
+        #expect(session.bytesRead == cost)
+        let complete = try f.load(session)
+        #expect(complete.messages == first.messages && complete.pageID != token)
+    }
+
+    @Test
+    func unchangedPageSkipsProjectionAndLedgerChangesInvalidateIt() async throws {
+        let f = try Fixture()
+        try f.append(message("hello") + message("done", role: "assistant"))
+        let session = try f.open()
+        let first = try f.load(session)
+        let id = try #require(first.pageID)
+        let cost = session.bytesRead
+        var again = try f.load(session)
+        let againOmitted = again.omitIfKnown(id)
+        #expect(againOmitted)
+        #expect(again.unchanged && again.messages.isEmpty && session.bytesRead == cost)
+        #expect(try f.load(session).messages == first.messages)
+        let store = AgentMessageStore(directory: f.folder.appendingPathComponent("messages"))
+        let saved = AgentMessage(instance: f.instance, text: "another message")
+        try await store.insert(saved)
+        let revision = try #require(await store.chatRevision(for: saved.agentID))
+        let query = ChatIndexRequest(ledgerRevision: revision)
+        var pending = try f.load(session, query)
+        let pendingOmitted = pending.omitIfKnown(id)
+        #expect(!pendingOmitted)
+        try await store.update(saved.id) { $0.status = .cancelled }
+        let next = try #require(await store.chatRevision(for: saved.agentID))
+        #expect(next != revision)
+        let changed = try f.load(session, .init(ledgerRevision: next))
+        #expect(changed.pageID != pending.pageID)
+        try f.append(message("new"))
+        var updated = try f.load(session, .init(ledgerRevision: next))
+        let updatedOmitted = updated.omitIfKnown(changed.pageID)
+        #expect(!updatedOmitted)
+        #expect(updated.messages.last?.text == "new")
+        var busy = f.instance
+        busy.readiness = .busy
+        let inProgress = try session.page(.init(ledgerRevision: next), instance: busy, completion: nil)
+        #expect(inProgress.pageID != updated.pageID)
+        #expect(inProgress.messages.last?.pending == true)
+    }
+
+    @Test
+    func historyPageTokenNeverFollowsAnAnchorOrReplacement() throws {
+        let f = try Fixture()
+        for i in 0..<15 {
+            try f.append(message("message-\(i)"))
+        }
+        let session = try f.open()
+        let latest = try f.load(session)
+        let cursor = try #require(latest.messages.first?.id)
+        var older = try f.load(session, .init(before: cursor))
+        let olderOmitted = older.omitIfKnown(latest.pageID)
+        #expect(!olderOmitted && older.messages.count == 3)
+        var replacement = f.instance
+        replacement.workingDirectory = "/other"
+        let moved = try session.page(.init(before: cursor), instance: replacement, completion: nil)
+        #expect(moved.pageID != older.pageID)
+        try f.append(rollback(15) + message("fresh"))
+        var newPage = try f.load(session)
+        let newPageOmitted = newPage.omitIfKnown(latest.pageID)
+        #expect(!newPageOmitted && newPage.messages.map(\.text) == ["fresh"])
+    }
+}

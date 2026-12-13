@@ -70,3 +70,77 @@ struct AgentChatEndpointTests {
         await #expect(throws: AgentWorkflowError.self) { try await endpoint.request(.snapshot(endingBefore: nil), hostID: hostID) }
     }
 }
+
+extension AgentChatEndpointTests {
+    @Test
+    func pagePreviewIsIsolatedAndDoesNotRestoreActions() throws {
+        let cache = AgentChatPageCache()
+        let workspace = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 42, processRuntimeID: "runtime", workspacePane: workspace, paneID: "%1", conversationID: "native", displayName: "dev", workingDirectory: "/repo", capabilities: nil, readiness: .ready)
+        var pane = PaneState(paneId: "%1", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: "codex", processRuntimeID: "runtime"), claudeSessionID: "native")
+        pane.workspaceIdentity = workspace
+        let target = try #require(AgentChatEndpoint.target(pane: pane))
+        let epoch = UUID()
+        func endpoint(_ route: String, generation: UUID) -> AgentChatEndpoint {
+            .init(id: route, title: "test", pane: { pane }, target: target, connected: { true }, supported: { true }, generation: { generation }) { _ in
+                throw AgentWorkflowError("A preview must not contact the Host")
+            }
+        }
+        let original = endpoint("route", generation: epoch)
+        var page = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+        page.messages = [.init(id: UUID(), text: "old", answer: "answer")]
+        page.historyPageID = UUID()
+        page.form = .init(requestID: "pending", request: .permission(.init(title: "Edit", description: "Test")))
+        page.pendingMessage = .init(id: UUID(), instance: instance)
+        page.workflowID = UUID()
+        cache.save(page, for: original)
+        let preview = try #require(cache.latest(for: original))
+        #expect(preview.messages == page.messages && preview.historyPageID == page.historyPageID)
+        #expect(preview.form == nil && preview.workflowID == nil && preview.pendingMessage == nil)
+        #expect(cache.latest(for: endpoint("another", generation: epoch)) == nil)
+        #expect(cache.latest(for: endpoint("route", generation: UUID())) == nil)
+        pane.agentSession?.processRuntimeID = "other"
+        #expect(cache.latest(for: original) == nil)
+        pane.agentSession?.processRuntimeID = "runtime"
+        pane.claudeSessionID = "changed"
+        #expect(cache.latest(for: original) == nil)
+        pane.claudeSessionID = "native"
+        page.historyInvalidated = true
+        cache.save(page, for: original)
+        #expect(cache.latest(for: original) == nil)
+    }
+
+    @Test
+    func samePageReturnsOnlyControlsAndReattachesVerifiedHistory() async throws {
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 42, processRuntimeID: "runtime", workspacePane: .init(serverID: "test", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "native", displayName: "dev", workingDirectory: "/repo", capabilities: nil, readiness: .ready)
+        let target = AgentChatTarget(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID)
+        var original = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+        original.messages = [.init(id: UUID(), text: "question", answer: String(repeating: "answer", count: 500))]
+        original.historyPageID = UUID()
+        original.historyRevision = UUID()
+        original.historyGeneration = UUID()
+        original.olderPageBeforeID = original.messages.first?.id
+        var updated = original
+        updated.messages = []
+        updated.olderPageBeforeID = nil
+        updated.historyUnchanged = true
+        updated.pendingQuestionCount = 1
+        var reply = AgentChatResponse(hostID: instance.hostID)
+        reply.snapshot = updated
+        reply.openTiming = .init(identifyMS: 8, historyMS: 2, totalMS: 20)
+        let endpoint = AgentChatEndpoint(id: "host", title: "test", target: target, connected: { true }, supported: { true }) { request in
+            #expect(request.knownHistoryPage == original.historyPageID && request.observesHistory == true && request.measureOpen == true)
+            #expect(request.expectedHostID == instance.hostID && request.expectedInstance == nil)
+            return reply
+        }
+        let restored = try await endpoint.request(.snapshot(endingBefore: nil), previousPage: original, measureOpen: true)
+        #expect(restored.snapshot?.messages == original.messages)
+        #expect(restored.snapshot?.olderPageBeforeID == original.olderPageBeforeID)
+        #expect(restored.snapshot?.pendingQuestionCount == 1 && restored.snapshot?.historyUnchanged == nil)
+        #expect(restored.openTiming?.totalMS == 20)
+        reply.snapshot?.historyGeneration = UUID()
+        await #expect(throws: AgentWorkflowError.self) {
+            try await endpoint.request(.snapshot(endingBefore: nil), previousPage: original, measureOpen: true)
+        }
+    }
+}

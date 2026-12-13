@@ -199,8 +199,16 @@ final class ChatIndexSession {
             return
         }
         progress = state
+        let hadSpace = hasSpace
         hasSpace = try database.hasBackfillSpace()
-        cache = nil
+        // Older batches cannot move a full page with an indexed predecessor.
+        // Re-read at the end of backfill for ancestry/rollback diagnostics.
+        if
+            ascending || changed || fullChanged || !overrides.isEmpty || hadSpace != hasSpace
+            || state.main.low == 0 || cache?.page.independentOfOlderRecords != true
+            || cache?.page.pageID == nil {
+            cache = nil
+        }
     }
 
     private func recoveryFile(state: inout ChatIndexProgress) throws -> ChatLogFile? {
@@ -288,13 +296,13 @@ final class ChatIndexSession {
 
     func page(_ request: ChatIndexRequest, instance: AgentWorkflowInstance, completion: PluginWorkflowTurn?) throws -> ChatIndexPage {
         guard let progress else { return .init(syncing: true, invalidAnchor: true) }
-        if let cache, cache.request == request, cache.instance.matchesBinding(instance), cache.instance.readiness == instance.readiness, cache.completion == completion {
+        if let cache, cache.request == request, cache.instance.matchesBinding(instance), cache.instance.workingDirectory == instance.workingDirectory, cache.instance.readiness == instance.readiness, cache.completion == completion {
             return cache.page
         }
         let file = try ChatLogFile(path: source.path, root: source.root)
         defer { bytesRead += file.bytesRead }
         guard try agrees(file, with: progress.main) else { throw AgentChatSourceError.identity }
-        let page = try autoreleasepool {
+        var page = try autoreleasepool {
             try database.page(
                 request,
                 file: file,
@@ -307,6 +315,9 @@ final class ChatIndexSession {
             )
         }
         try file.checkPath()
+        if request.detail == nil, !page.syncing, !page.invalidAnchor, page.issue == nil {
+            page.pageID = UUID()
+        }
         cache = (request, instance, completion, page)
         return page
     }

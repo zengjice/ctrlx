@@ -166,6 +166,12 @@ actor AgentMessageStore {
     let directory: URL
     private var authorizations: [UUID: AgentWorkflowWriteAuthorization] = [:]
     private var active: [UUID: AgentMessage]?
+    private var chatRevisions: [AgentID: UUID] = [:]
+
+    func chatRevision(for agent: AgentID) -> UUID? {
+        chatRevisions[agent]
+    }
+
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     init(directory: URL) {
@@ -333,6 +339,7 @@ actor AgentMessageStore {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent(message.id.uuidString).appendingPathExtension("json")
         try JSONEncoder().encode(message).write(to: file, options: .atomic)
+        chatRevisions[message.instance.agentID] = UUID()
         if message.status != .writing {
             authorizations.removeValue(forKey: message.id)?.revoke()
         }

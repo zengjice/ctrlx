@@ -137,6 +137,72 @@
         }
 
         @Test
+        func fastSnapshotSuppliesControlsAndNextPollUsesPageIdentity() async throws {
+            let fixture = Fixture(plugin: "codex")
+            fixture.state.historyPageID = UUID()
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait { fixture.requests.contains { $0.measureOpen == true } }
+                try await Task.sleep(for: .milliseconds(350))
+                #expect(!fixture.requests.contains { $0.controlsOnly == true })
+                try await wait("reuse the first page on the next poll") {
+                    fixture.requests.contains { $0.knownHistoryPage == fixture.state.historyPageID && $0.measureOpen == nil }
+                }
+                #expect(fixture.requests.filter { $0.measureOpen == true }.count == 1)
+                #expect(fixture.requests.contains { $0.controlsOnly == true })
+            }
+        }
+
+        @Test
+        func remountShowsPreviousVerifiedPageBeforeFirstReplyWithoutEnablingSend() async throws {
+            let fixture = Fixture(plugin: "codex")
+            let instance = fixture.instance
+            var pane = PaneState(paneId: instance.paneID, currentPath: instance.workingDirectory, agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, processRuntimeID: instance.processRuntimeID), claudeSessionID: instance.conversationID)
+            pane.workspaceIdentity = instance.workspacePane
+            let route = AgentChatEndpoint(id: fixture.endpoint.id, title: "test", pane: { pane }, target: fixture.endpoint.target, connected: { true }, supported: { true }, generation: { fixture.generation }) { request in
+                try await fixture.endpoint.request(request.operation, instance: request.expectedInstance, controlsOnly: request.controlsOnly == true)
+            }
+            AgentChatPageCache.shared.save(fixture.state, for: route)
+            fixture.state.messages = [.init(id: UUID(), text: "New prompt", answer: "New reply", source: .init(instance))]
+            fixture.holdHistory = true
+            fixture.preferences.setBool(value: true, forKey: route.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: route) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer {
+                    for (response, continuation) in fixture.heldHistory {
+                        continuation.resume(returning: response)
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("cached text before the Host replies") {
+                    (try? await web.evaluateJavaScript("document.body.innerText.includes('Original native answer')")) as? Bool == true
+                }
+                let editor = try #require(editor(in: host))
+                editor.insertText("Draft", replacementRange: .init(location: NSNotFound, length: 0))
+                try await Task.sleep(for: .milliseconds(100))
+                editor.send?()
+                #expect(fixture.sends == 0 && !fixture.heldHistory.isEmpty)
+                fixture.holdHistory = false
+                for (response, continuation) in fixture.heldHistory {
+                    continuation.resume(returning: response)
+                }
+                fixture.heldHistory = []
+                try await wait("refreshed content") {
+                    (try? await web.evaluateJavaScript("document.body.innerText.includes('New reply')")) as? Bool == true
+                }
+                #expect(editor.string == "Draft" && fixture.sends == 0)
+            }
+        }
+
+        @Test
         func receiptAndControlsDoNotWaitForInitialHistory() async throws {
             let fixture = Fixture(plugin: "codex")
             let scope = "conversation:codex:\(fixture.instance.conversationID)"

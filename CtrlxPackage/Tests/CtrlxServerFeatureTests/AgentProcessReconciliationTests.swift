@@ -229,6 +229,33 @@
             #expect(calls.value["ps"] == 1)
         }
 
+        @Test("A targeted inspection keeps the other panes available to reconciliation")
+        func singlePaneInspection() async throws {
+            let separator = String(PaneInfo.fieldSeparator)
+            let names = ["codex": ["codex"], "antigravity": ["agy"]]
+            try await withDependencies {
+                $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                    let stdout: String
+                    if executable == "/bin/ps" {
+                        stdout = "100 1 zsh\n101 100 codex\n102 101 agy\n200 1 agy\n"
+                    } else if arguments.contains("list-panes") {
+                        stdout = "%1\(separator)100\(separator)/project\n%2\(separator)200\(separator)/other\n"
+                    } else {
+                        throw AgentForkError("Unexpected process request")
+                    }
+                    return .init(exitCode: 0, stdout: Data(stdout.utf8), stderr: Data())
+                }
+            } operation: {
+                let tmux = TmuxService(tmuxPath: "/usr/bin/tmux")
+                let target = try #require(await tmux.detectAgentPanesIfAvailable(processNamesByPlugin: names, refreshSnapshot: true, onlyPaneID: "%1"))
+                #expect(target.count == 1 && target["%1"]?.processIDs == ["101"])
+                let missing = await tmux.detectAgentPanesIfAvailable(processNamesByPlugin: names, onlyPaneID: "%3")
+                #expect(missing?.isEmpty == true)
+                let all = await tmux.detectAgentPanes(processNamesByPlugin: names)
+                #expect(all.count == 2 && all["%2"]?.processIDs == ["200"])
+            }
+        }
+
         @Test(
             "Agent detection ignores nested helpers but keeps independent peers",
             arguments: ["codex", "claude-code", "antigravity"].flatMap { parent in

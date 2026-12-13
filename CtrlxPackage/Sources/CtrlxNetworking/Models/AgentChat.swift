@@ -96,8 +96,11 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     /// Additive: old Hosts ignore this hint and return a normal snapshot.
     public let controlsOnly: Bool?
     public let observesHistory: Bool?
+    /// Opt-in hints. A v2 peer that ignores them still returns a complete page.
+    public let knownHistoryPage: UUID?
+    public let measureOpen: Bool?
 
-    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil, observesHistory: Bool? = nil) {
+    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil, observesHistory: Bool? = nil, knownHistoryPage: UUID? = nil, measureOpen: Bool? = nil) {
         self.version = version
         self.target = target
         self.expectedHostID = expectedHostID
@@ -105,6 +108,8 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         self.operation = operation
         self.controlsOnly = controlsOnly
         self.observesHistory = observesHistory
+        self.knownHistoryPage = knownHistoryPage
+        self.measureOpen = measureOpen
     }
 
     public var commandType: CommandType {
@@ -130,12 +135,31 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var historyRevision: UUID?
     public var historyGeneration: UUID?
     public var historyInvalidated: Bool?
+    public var historyPageID: UUID?
+    public var historyUnchanged: Bool?
     public var inputIssue: String?
     public var pendingMessage: AgentChatPendingMessage?
     public var workflowID: UUID?
     public var form: AgentChatForm?
     public var pendingQuestionCount: Int?
     public var fileContext: RepositoryFileContext?
+
+    /// An unchanged reply still carries current form, input and delivery state.
+    public mutating func restoreHistory(from previous: Self?) throws {
+        guard historyUnchanged == true else { return }
+        guard
+            let previous, let historyPageID, historyPageID == previous.historyPageID,
+            previous.historyUnchanged != true, previous.historyGeneration == historyGeneration,
+            previous.historyRevision == historyRevision, previous.hostID == hostID,
+            previous.instance.matchesBinding(instance), previous.instance.workingDirectory == instance.workingDirectory,
+            historyInvalidated != true, messages.isEmpty, textReferences.isEmpty else {
+            throw AgentWorkflowError("The saved chat page changed. Refresh the conversation.")
+        }
+        messages = previous.messages
+        textReferences = previous.textReferences
+        olderPageBeforeID = previous.olderPageBeforeID
+        historyUnchanged = nil
+    }
 
     /// Only carry display data forward. Permission and pending state must come
     /// from the new response, even if the previous page is still on screen.
@@ -147,6 +171,8 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
             historyGeneration == nil || previous.historyGeneration == historyGeneration else { return }
         let current = messages
         let ids = Set(current.map(\.id))
+        guard previous.messages.contains(where: { !ids.contains($0.id) }) else { return }
+        historyPageID = nil
         let combined = previous.messages.filter { !ids.contains($0.id) } + current
         messages = Array(combined.suffix(AgentChatWire.pageSize))
         if historyIssue == nil, messages.count > current.count {
@@ -197,7 +223,26 @@ public struct AgentChatTextPage: Codable, Equatable, Sendable {
     }
 }
 
+/// Durations on the Host clock. No absolute times, identifiers or message contents.
+public struct AgentChatHostTiming: Codable, Equatable, Sendable {
+    public let identifyMS: Int
+    public let historyMS: Int
+    public let totalMS: Int
+
+    public init(identifyMS: Int, historyMS: Int, totalMS: Int) {
+        self.identifyMS = identifyMS
+        self.historyMS = historyMS
+        self.totalMS = totalMS
+    }
+
+    public static func milliseconds(_ duration: Duration) -> Int {
+        let value = duration.components
+        return Int(value.seconds) * 1_000 + Int(value.attoseconds / 1_000_000_000_000_000)
+    }
+}
+
 public struct AgentChatResponse: Codable, Equatable, Sendable {
+    public var openTiming: AgentChatHostTiming?
     public let version: Int
     public let hostID: UUID
     public var snapshot: AgentChatSnapshot?

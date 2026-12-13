@@ -20,6 +20,7 @@ extension AppCoordinator {
     }
 
     func handleAgentChat(_ request: ManageAgentChat, commandID: UUID = UUID(), senderKeyID: String = "00000000-0000-0000-0000-000000000000") async throws -> AgentChatResponse {
+        let started = ContinuousClock.now
         guard request.version == AgentChatWire.version, let catalog = agentRuntimeCatalog, let messages = agentMessages else {
             throw AgentWorkflowError("Agent chat is still starting on this Host.")
         }
@@ -33,7 +34,17 @@ extension AppCoordinator {
         guard try encoder.encode(request).count <= request.maximumEncodedBytes else {
             throw AgentWorkflowError("The Agent chat request is too large.")
         }
-        let current = try await agentChatInstance(request.target)
+        let current: AgentWorkflowInstance
+        if request.operation.isMutation {
+            current = try await agentChatInstance(request.target)
+        } else {
+            current = try await agentChatReadChecks.resolve(hostID: catalog.hostID, target: request.target) { [self] in
+                try await inspectChatTarget(request.target, catalog: catalog)
+            }
+            try Task.checkCancellation()
+            try validateChatTarget(request.target, instance: current)
+        }
+        let identified = ContinuousClock.now
         if let expected = request.expectedInstance {
             guard
                 expected.matchesConversation(current) || expected.matchesBinding(current)
@@ -152,7 +163,7 @@ extension AppCoordinator {
         var history = ChatIndexPage()
         if request.controlsOnly != true || query.detail != nil {
             do {
-                history = try await agentChatMessages(current, request: query)
+                history = try await agentChatMessages(current, request: query, knownPage: request.observesHistory == true ? request.knownHistoryPage : nil)
             } catch is CancellationError { throw CancellationError() }
             catch {
                 history.issue = error.localizedDescription
@@ -166,8 +177,17 @@ extension AppCoordinator {
         } else if request.observesHistory == true {
             history.revision = agentChatIndex?.revision(for: current)
         }
+        let historyRead = ContinuousClock.now
         let rows = history.messages
-        let latest = try await agentChatInstance(request.target)
+        let latest: AgentWorkflowInstance
+        if request.operation.isMutation {
+            latest = try await agentChatInstance(request.target)
+        } else if request.controlsOnly == true, query.detail == nil {
+            latest = current
+        } else {
+            // Re-authenticate after asynchronous I/O, independently of discovery.
+            latest = try await inspectWorkflowInstance(current)
+        }
         guard current.matchesBinding(latest), current.workingDirectory == latest.workingDirectory else {
             throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.")
         }
@@ -184,6 +204,10 @@ extension AppCoordinator {
             snapshot.messages = bounded.messages
             snapshot.textReferences = bounded.references
             snapshot.olderPageBeforeID = history.hasEarlier || rows.count > page.count ? page.first?.id : nil
+            if request.observesHistory == true {
+                snapshot.historyPageID = history.pageID
+                snapshot.historyUnchanged = history.unchanged ? true : nil
+            }
             snapshot.historyIssue = history.issue
             snapshot.historyGeneration = history.generation
             snapshot.historyRevision = history.revision
@@ -204,7 +228,49 @@ extension AppCoordinator {
             snapshot.fileContext = windowManager.paneStates[latest.paneID].flatMap(RepositoryFileContext.init(pane:))
             response.snapshot = snapshot
         }
+        if !request.operation.isMutation {
+            try validateChatTarget(request.target, instance: latest)
+        }
+        if request.measureOpen == true, case .snapshot = request.operation {
+            response.openTiming = .init(
+                identifyMS: AgentChatHostTiming.milliseconds(identified - started),
+                historyMS: AgentChatHostTiming.milliseconds(historyRead - identified),
+                totalMS: AgentChatHostTiming.milliseconds(.now - started)
+            )
+        }
         return try fitAgentChatResponse(response, commandID: commandID, senderKeyID: senderKeyID)
+    }
+
+    private func validateChatTarget(_ target: AgentChatTarget, instance: AgentWorkflowInstance) throws {
+        let pane = try AgentChatReadChecks.pane(for: target, hostID: instance.hostID, in: Array(windowManager.paneStates.values))
+        guard
+            (pane.claudeSessionID ?? "") == instance.conversationID,
+            windowManager.currentAgentBinding(forPane: pane.paneId)?.matches(instance) == true else {
+            throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.")
+        }
+    }
+
+    /// Resolve this pane from the current workspace. Only the selected process
+    /// needs fresh tmux, native identity, capability and input checks.
+    private func inspectChatTarget(_ target: AgentChatTarget, catalog: AgentRuntimeCatalog) async throws -> AgentWorkflowInstance {
+        let pane = try AgentChatReadChecks.pane(for: target, hostID: catalog.hostID, in: Array(windowManager.paneStates.values))
+        guard
+            let binding = windowManager.currentAgentBinding(forPane: pane.paneId),
+            let pid = Int32(binding.processID), pid > 1, !binding.runtimeID.isEmpty else {
+            throw AgentWorkflowInspectionUnavailable()
+        }
+        let known = try await catalog.snapshot().first { binding.matches($0) }
+        let conversation = pane.claudeSessionID ?? ""
+        guard !conversation.isEmpty || (AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: binding.pluginID) && known?.conversationID.isEmpty != false) else {
+            throw AgentWorkflowInspectionUnavailable()
+        }
+        let candidate = AgentWorkflowInstance(
+            id: known?.id ?? UUID(), hostID: catalog.hostID, pluginID: binding.pluginID,
+            processID: pid, processRuntimeID: binding.runtimeID, workspacePane: binding.workspacePane,
+            paneID: pane.paneId, conversationID: conversation, displayName: "\(pane.sessionName) · \(pane.windowName)",
+            workingDirectory: pane.currentPath ?? "", capabilities: nil, readiness: .unavailable
+        )
+        return try await inspectWorkflowInput(candidate)
     }
 
     func agentChatInstance(_ target: AgentChatTarget) async throws -> AgentWorkflowInstance {
@@ -218,7 +284,7 @@ extension AppCoordinator {
         return try await inspectWorkflowInstance(candidate)
     }
 
-    func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest) async throws -> ChatIndexPage {
+    func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest, knownPage: UUID? = nil) async throws -> ChatIndexPage {
         guard let core = pluginRegistry?.core(current.pluginID) as? any AgentContextExporting, let messages = agentMessages else {
             throw AgentWorkflowError("This Agent does not provide native chat history.")
         }
@@ -232,6 +298,7 @@ extension AppCoordinator {
             let invocation = try await processes.invocation(String(current.processID), current.processRuntimeID)
             if indexed, let index = agentChatIndex, let provider = core as? any AgentChatHistoryProviding {
                 var query = request
+                query.ledgerRevision = await messages.store.chatRevision(for: current.agentID)
                 if let id = query.before ?? query.detail, let saved = try await messages.store.message(id), saved.instance.matchesConversation(current) {
                     query.prompt = saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
@@ -239,6 +306,9 @@ extension AppCoordinator {
                     do { return try await provider.chatSource(sessionID: current.conversationID, invocation: invocation) }
                     catch is CancellationError { throw CancellationError() }
                     catch { throw AgentChatSourceError.identity }
+                }
+                if query.detail == nil, page.omitIfKnown(knownPage) {
+                    return page
                 }
             } else {
                 let history = try await agentChatHistory.snapshot(for: current, completion: completion) {
@@ -280,6 +350,7 @@ extension AppCoordinator {
         while try RelayPayloadLimits.encryptedFrameBytes(.commandResponse(.init(commandId: commandID, success: true, agentChat: response)), senderKeyID: senderKeyID) > RelayPayloadLimits.maxWebSocketFrameBytes {
             guard var page = response.snapshot else { throw AgentWorkflowError("This Agent chat response exceeds the transport limit.") }
             if page.messages.count > 1 {
+                page.historyPageID = nil
                 page.messages.removeFirst()
                 page.olderPageBeforeID = page.messages.first?.id
                 let ids = Set(page.messages.map(\.id))

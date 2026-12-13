@@ -22,6 +22,7 @@
         let imageLoader: (UUID, String) async throws -> Data
         let htmlLoader: (UUID, String) async throws -> Data
         let onHeight: (CGFloat) -> Void
+        let onRendered: (() -> Void)?
         let onLoadEarlier: (@MainActor () async -> Void)?
         @Environment(\.colorScheme) private var colorScheme
         @State private var renderer = RichChatRenderer()
@@ -42,6 +43,7 @@
             imageLoader: @escaping (UUID, String) async throws -> Data,
             htmlLoader: @escaping (UUID, String) async throws -> Data,
             onHeight: @escaping (CGFloat) -> Void = { _ in },
+            onRendered: (() -> Void)? = nil,
             onLoadEarlier: (@MainActor () async -> Void)? = nil,
             originalRequestID: UUID? = nil,
             latestRequestID: UUID? = nil,
@@ -59,6 +61,7 @@
             self.imageLoader = imageLoader
             self.htmlLoader = htmlLoader
             self.onHeight = onHeight
+            self.onRendered = onRendered
             self.onLoadEarlier = onLoadEarlier
         }
 
@@ -103,6 +106,7 @@
                 renderer.imageLoader = imageLoader
                 renderer.htmlLoader = htmlLoader
                 renderer.onHeight = onHeight
+                renderer.onRendered = onRendered
                 renderer.start()
             }
             .onChange(of: messages, initial: true) {
@@ -111,6 +115,7 @@
                 renderer.imageLoader = imageLoader
                 renderer.htmlLoader = htmlLoader
                 renderer.onHeight = onHeight
+                renderer.onRendered = onRendered
                 renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus)
             }
             .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
@@ -157,6 +162,7 @@
         @ObservationIgnored var onReference: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var imageLoader: ((UUID, String) async throws -> Data)?
         @ObservationIgnored var htmlLoader: ((UUID, String) async throws -> Data)?
+        @ObservationIgnored var onRendered: (() -> Void)?
         @ObservationIgnored var onHeight: (CGFloat) -> Void = { _ in }
         @ObservationIgnored private var messages: [RichChatMessage] = []
         @ObservationIgnored private var title = "Orbie"
@@ -257,6 +263,10 @@
                         arguments: ["plainReplies": self.plainReplies, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "showLatest": latestRequest != nil],
                         in: nil, contentWorld: .page
                     )
+                    guard !Task.isCancelled, generation == token else { return }
+                    if !messages.isEmpty {
+                        self.onRendered?()
+                    }
                     if self.latestRequest == latestRequest {
                         self.latestRequest = nil
                     }

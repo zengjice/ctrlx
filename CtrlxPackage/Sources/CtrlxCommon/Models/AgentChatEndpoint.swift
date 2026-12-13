@@ -53,21 +53,32 @@ public struct AgentChatEndpoint {
         self.perform = perform
     }
 
-    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false) async throws -> AgentChatResponse {
+    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false, previousPage: AgentChatSnapshot? = nil, measureOpen: Bool = false) async throws -> AgentChatResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Your chat draft is kept on this device.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's Agent chat information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Agent chat.") }
-        let expectedHostID = hostID ?? instance?.hostID
-        let request = ManageAgentChat(operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance, controlsOnly: controlsOnly ? true : nil, observesHistory: controlsOnly ? true : nil)
+        let expectedHostID = hostID ?? instance?.hostID ?? previousPage?.hostID
+        let snapshot = if case .snapshot = operation {
+            true
+        } else {
+            false
+        }
+        let request = ManageAgentChat(
+            operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance,
+            controlsOnly: controlsOnly ? true : nil, observesHistory: snapshot || controlsOnly ? true : nil,
+            knownHistoryPage: snapshot && !controlsOnly ? previousPage?.historyPageID : nil,
+            measureOpen: measureOpen && snapshot ? true : nil
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard try encoder.encode(request).count <= request.maximumEncodedBytes else { throw AgentWorkflowError("The Agent chat request is too large.") }
-        let response = try await perform(request)
+        var response = try await perform(request)
         guard
             response.version == AgentChatWire.version, expectedHostID == nil || response.hostID == expectedHostID,
             response.snapshot.map({ $0.hostID == response.hostID && $0.instance.hostID == response.hostID && $0.instance.pluginID == target.pluginID && $0.instance.workspacePane.isSamePane(as: target.workspacePane) && (target.conversationID == nil || $0.instance.conversationID == target.conversationID) }) != false else {
             throw AgentWorkflowError("The Host returned another Agent conversation. Refresh before continuing.")
         }
+        try response.snapshot?.restoreHistory(from: previousPage)
         return response
     }
 

@@ -2683,11 +2683,36 @@ unconfirmed sends remain in their original process scope; only the same verified
 process may migrate them when its conversation ID first appears. Receipt checks
 run independently of history, scoped to the original send. A mutation or
 receipt can return without a history page. The wire version remains 2.
-Opted-in control polls can receive a revision hint. A change triggers a
-snapshot request. Existing peers continue polling. Early pages retain their
-anchor, with a Latest action when the native timeline advances. Remote
-responses are rejected after a connection epoch change. History/model reads run
-outside the keyboard receive loop and support conditional response caching.
+Read-only Chat requests resolve one persistent pane and inspect its current
+process, native identity and input state. Overlapping reads of that target can
+share discovery. The Host independently checks the binding and working directory
+after history I/O. Writes still use the full operation checks. A full snapshot
+includes current controls. If history is slow, an independent controls poll
+can obtain questions and a revision hint without waiting for the page.
+
+A Viewer may return the opaque `historyPageID` as `knownHistoryPage`. The
+Host can then omit unchanged rows and text references while returning fresh
+controls. The Viewer restores only the verified matching page. A different
+cursor, ledger write, source change, updated completion or replacement binding
+can require a full page. The timeline revision alone cannot prove equality.
+Old peers keep receiving full pages. Earlier pages retain their anchor, with a
+Latest action when the native timeline advances. Remote responses are rejected
+after a connection epoch change.
+
+Switching modes retains the mounted renderer. When a view is recreated, up to
+eight recent pages can be reused in memory for two minutes. Reuse requires
+the same route, connection epoch, workspace pane, process and native conversation.
+The preview cannot authorize input or mark a reply as read. No Viewer copy is
+written to disk.
+
+On activation the Viewer requests Host stage durations and writes quantitative
+diagnostics in the `AgentChat` log category. `identifyMS` covers target checks,
+`historyMS` covers the page lookup and message ledger, and `hostMS` includes
+post-read verification and response preparation. `transportEstimateMS` is the
+remote round trip minus Host time, including queueing and codec costs. Negative
+values mean unavailable. `renderMS` ends when the WebKit document update
+returns, before any pending media finishes loading. Retained renderers report
+reuse separately. No synchronized clocks or conversation content are needed.
 
 History pages contain at most 12 messages. Large text fields are previewed on
 UTF-8 boundaries and can be loaded explicitly through SHA-256-pinned 8 KiB

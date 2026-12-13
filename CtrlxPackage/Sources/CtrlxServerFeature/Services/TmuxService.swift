@@ -1140,7 +1140,8 @@ final public class TmuxService {
     /// as proof that every previously detected agent exited.
     func detectAgentPanesIfAvailable(
         processNamesByPlugin: [String: [String]],
-        refreshSnapshot: Bool = false
+        refreshSnapshot: Bool = false,
+        onlyPaneID: String? = nil
     ) async -> [String: DetectedAgentPane]? {
         guard !processNamesByPlugin.isEmpty else { return [:] }
 
@@ -1170,7 +1171,8 @@ final public class TmuxService {
             // A tool's CLI probe must not replace the Agent which launched it.
             // Independent peers retain deterministic plugin attribution.
             var detected: [String: DetectedAgentPane] = [:]
-            for (paneId, info) in paneInfo {
+            // Scope the tree walk, never the shared snapshot used by reconciliation.
+            for (paneId, info) in paneInfo where onlyPaneID == nil || onlyPaneID == paneId {
                 // An `exec codex resume` can replace the pane shell itself.
                 let processIDs = [info.pid] + tree.descendants(of: info.pid)
                 var matches: [String: String] = [:]
