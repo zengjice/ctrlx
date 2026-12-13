@@ -166,6 +166,35 @@
         let agentModelPreferences: AgentModelPreferences
         let agentNotes = AgentNotesStore()
         @ObservationIgnored private lazy var notesCLI = RoomNotesCLIService(store: agentNotes, rooms: { [weak self] in self?.resourceRooms.availableSessions ?? [] }, roomForPane: { [weak self] pane in self?.windowManager.paneStates[pane]?.workspaceIdentity?.sessionID })
+        @ObservationIgnored private lazy var agentCLI = AgentCLIService(
+            instances: { [weak self] in
+                guard let catalog = await self?.agentRuntimeCatalog else { throw AgentForkError("The Agent directory is still starting.") }
+                return try await catalog.snapshot(refresh: true)
+            },
+            source: { [weak self] instance in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.cliAgentSource(instance)
+            },
+            prepare: { [weak self] source in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.prepareAgentFork(source, expectedWorkspacePane: source.workspaceIdentity)
+            },
+            fork: { [weak self] request in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.forkAgentSession(request, expectedWorkspacePane: request.source.workspaceIdentity)
+            },
+            message: { [weak self] id in try await self?.agentMessages?.store.message(id) }
+        )
+
+        private func cliAgentSource(_ instance: AgentWorkflowInstance) async throws -> AgentForkSource {
+            guard let pane = windowManager.paneStates[instance.paneID], let source = AgentForkSource(pane: pane) else { throw AgentForkError("The current native conversation is not verified.") }
+            let identity = try await captureAgentForkIdentity(source, runtimeID: instance.processRuntimeID)
+            guard
+                identity.processID == String(instance.processID), identity.source.sessionID == instance.conversationID,
+                identity.source.workspaceIdentity?.isSamePane(as: instance.workspacePane) == true else { throw AgentForkError("The Agent process or conversation changed.") }
+            return identity.source
+        }
+
         @ObservationIgnored private let utilityCLI = HostUtilityCLIService()
 
         @ObservationIgnored var agentRuntimeCatalog: AgentRuntimeCatalog?
@@ -3491,6 +3520,14 @@
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await self.notesCLI.handle(request)
                 }
+                if AgentPluginCLIService.methods.contains(request.method) {
+                    guard let installations = await self?.agentPluginInstallations else { return .internalError(id: request.id, "Agent plugin maintenance is still starting on this Mac.") }
+                    return await AgentPluginCLIService.handle(request, installations: installations)
+                }
+                if ["host.list", "host.workspace"].contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await self.handleHostDiagnostics(request)
+                }
                 if HostUtilityCLIService.methods.contains(request.method) {
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     let configuration = await MainActor.run { (self.settings.externalServerURL, self.settings.pairedHosts.map(\.id)) }
@@ -3502,10 +3539,14 @@
                     catch { return .internalError(id: request.id, "Could not verify pending Agent events. Try again after Orbie refreshes.") }
                     return await service.handle(request, peer: peer)
                 }
+                if AgentCLIService.methods.contains(request.method) {
+                    guard let service = await self?.agentCLI else { return .internalError(id: request.id, "Agent commands are starting.") }
+                    return await service.handle(request, peer: peer)
+                }
                 if request.method == "simulator.action" {
                     return await agentSimulator.handle(request)
                 }
-                if ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments"].contains(request.method) {
+                if ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "workflow.status"].contains(request.method) {
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await self.handleWorkflowAgentCommand(request, peer: peer)
                 }

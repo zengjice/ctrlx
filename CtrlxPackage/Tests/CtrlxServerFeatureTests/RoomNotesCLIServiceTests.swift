@@ -140,6 +140,38 @@ struct RoomNotesCLIServiceTests {
     }
 
     @Test
+    func reminderDatesPreserveRichContentAndRequireCurrentRevision() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture(), id = UUID(), scope = RoomNoteScope(hostID: nil, roomID: f.room.id)
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aE1sAAAAASUVORK5CYII="))
+            let content = RoomNoteContent(blocks: [.text("Before"), .image(.init(data: png, format: .png)), .text("After")])
+            _ = try f.store.apply(.saveContent(id: id, content: content, expectedContent: nil), for: scope)
+            let oldRevision = f.store.revision
+            let set = await f.call("setReminderDate", ["id": .string(id.uuidString), "revision": .string(oldRevision.uuidString), "date": .string("2000-02-29")])
+            #expect(set.ok && f.store.notes(for: scope).first?.content == content)
+            let listing = await f.call("list", ["due": .bool(true)])
+            #expect(listing.result?["total"] == .int(1))
+            if case let .array(notes) = listing.result?["notes"], case let .object(note) = notes.first {
+                #expect(note["reminder_date"] == .string("2000-02-29") && note["is_due"] == .bool(true))
+            } else {
+                Issue.record("Expected due note metadata")
+            }
+            #expect(await f.call("setReminderDate", ["id": .string(id.uuidString), "revision": .string(oldRevision.uuidString), "date": .null]).ok == false)
+            for date in ["2025-02-29", "2026-13-01", "2026-2-03"] {
+                #expect(await f.call("setReminderDate", ["id": .string(id.uuidString), "revision": .string(f.store.revision.uuidString), "date": .string(date)]).ok == false)
+            }
+            #expect(await f.call("setStatus", ["id": .string(id.uuidString), "revision": .string(f.store.revision.uuidString), "status": .string("done")]).ok)
+            #expect(await f.call("list", ["due": .bool(true)]).result?["total"] == .int(0))
+            #expect(await f.call("setReminderDate", ["id": .string(id.uuidString), "revision": .string(f.store.revision.uuidString), "date": .null]).ok)
+            let saved = try #require(f.store.notes(for: scope).first)
+            #expect(saved.reminderDate == nil && saved.content == content && saved.status == .done)
+        }
+    }
+
+    @Test
     func largeBodiesAreReadOnDemandAndListStaysSmall() async throws {
         let body = String(repeating: "正文👩🏽‍💻", count: 20_000)
         try await withDependencies {

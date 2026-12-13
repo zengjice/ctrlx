@@ -117,11 +117,23 @@ struct ClaudeCodeCLIInstallerTests {
     func hooksOnly() async throws {
         let fixture = InstallerFixture(["ctrlx@ctrlx": "2.0.0", "ctrlx-hooks@ctrlx": "0.9.0"])
         try await run(fixture) { installer in
-            let updated = try await installer.reinstall(configRoot: nil)
-            #expect(updated == .installed(version: "2.0.0 + hooks 1.0.0"))
+            _ = try await installer.install(configRoot: nil)
+            #expect(await installer.installStatus(configRoot: nil) == .installed(version: "2.0.0 + hooks 1.0.0"))
         }
         let calls = await fixture.calls
         #expect(!calls.contains { $0.args.count >= 4 && $0.args[3] == "ctrlx@ctrlx" })
+    }
+
+    @Test("Explicit same-version reinstall refreshes skills while preserving hooks")
+    func sameVersionReinstall() async throws {
+        let fixture = InstallerFixture(["ctrlx@ctrlx": "2.0.0", "ctrlx-hooks@ctrlx": "1.0.0"])
+        try await run(fixture) { installer in
+            _ = try await installer.reinstall(configRoot: "/private-config")
+        }
+        let calls = await fixture.calls
+        let changes = calls.filter { $0.args.count >= 4 && ["install", "uninstall"].contains($0.args[2]) }
+        #expect(changes.map { $0.args[3] } == ["ctrlx@ctrlx", "ctrlx@ctrlx"])
+        #expect(changes.first?.args.contains("--keep-data") == true)
     }
 
     @Test("A partial migration is explicit and a retry repairs it")

@@ -121,6 +121,27 @@ struct AgentWorkflowFinishTests {
         #expect(saved.invocations[0].result == nil, "The final native reply still requires verification")
     }
 
+    @Test
+    func statusReadsOnlyTheCallersInvocationWithoutMutation() async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let request = JSONRPCRequest(id: "status", method: "workflow.status", params: ["invocationId": .string(f.invocation.id.uuidString)])
+        let before = try await f.store.snapshot()
+        let response = await f.service.handle(request, peer: f.peer)
+        #expect(response.ok && response.result?["status"] == .string("running"))
+        #expect(response.result?["nativeAccepted"] == .bool(true) && response.result?["completionRequested"] == .bool(false))
+        #expect(await f.service.handle(request, peer: nil).error?.code == "workflow_denied")
+        let wrong = JSONRPCRequest(id: "wrong", method: "workflow.status", params: ["invocationId": .string(UUID().uuidString)])
+        #expect(await f.service.handle(wrong, peer: f.peer).error?.code == "workflow_denied")
+        let replaced = AgentWorkflowAgentService(store: f.store, inspect: { instance in
+            var current = instance
+            current.conversationID = "another-conversation"
+            return current
+        }, synchronizeEvents: { _ in })
+        #expect(await replaced.handle(request, peer: f.peer).error?.code == "workflow_denied")
+        #expect(try await f.store.snapshot() == before)
+    }
+
     @Test(arguments: [false, true])
     func skippingCatalogRefreshStillRejectsAnUnverifiedCaller(changedConversation: Bool) async throws {
         let f = try await fixture(completion: .explicit)

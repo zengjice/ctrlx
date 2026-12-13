@@ -44,7 +44,7 @@
                 }
                 try await server.start(socketPath: path)
                 do {
-                    for method in ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments"] + OrbieQueryService.methods {
+                    for method in ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "workflow.status"] + OrbieQueryService.methods + AgentCLIService.methods {
                         let request = JSONRPCRequest(id: "identity", method: method, params: ["_peerPID": .int(1)])
                         let response = try await Task.detached { try send(request, socketPath: path) }.value
                         let detail = try String(decoding: JSONEncoder().encode(response), as: UTF8.self)

@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse, unquote
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}

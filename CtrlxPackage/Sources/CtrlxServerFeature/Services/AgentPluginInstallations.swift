@@ -130,11 +130,15 @@
             await perform(location, uninstall: false)
         }
 
+        func install(_ location: AgentPluginLocation) async {
+            await perform(location, uninstall: false, reinstall: false)
+        }
+
         func uninstall(_ location: AgentPluginLocation) async {
             await perform(location, uninstall: true)
         }
 
-        private func perform(_ location: AgentPluginLocation, uninstall: Bool) async {
+        private func perform(_ location: AgentPluginLocation, uninstall: Bool, reinstall: Bool = true) async {
             guard installations[location]?.isBusy != true else { return }
             installations[location, default: .init()].isBusy = true
             installations[location]?.error = nil
@@ -145,10 +149,15 @@
                 return
             }
             do {
+                if !uninstall {
+                    installations[location]?.bundledVersion = try await core.bundledPluginVersion()
+                }
                 if uninstall {
                     try await core.uninstall(configRoot: location.configRoot)
-                } else {
+                } else if reinstall {
                     _ = try await core.reinstall(configRoot: location.configRoot)
+                } else {
+                    _ = try await core.install(configRoot: location.configRoot)
                 }
                 installations[location]?.lastChange = uninstall ? .uninstalled : .installed
                 if uninstall {

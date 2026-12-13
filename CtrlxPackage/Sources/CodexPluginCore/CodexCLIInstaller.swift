@@ -29,7 +29,7 @@ struct CodexCLIInstaller {
     }
 
     func reinstall(configRoot: String?) async throws -> PluginInstallStatus {
-        try await synchronize(configRoot: configRoot).0
+        try await synchronize(configRoot: configRoot, reinstallSkills: true).0
     }
 
     private func bundledVersions() async throws -> [(String, String)] {
@@ -48,7 +48,7 @@ struct CodexCLIInstaller {
         return value
     }
 
-    private func synchronize(configRoot: String?) async throws -> (PluginInstallStatus, Bool) {
+    private func synchronize(configRoot: String?, reinstallSkills: Bool = false) async throws -> (PluginInstallStatus, Bool) {
         let targets = try await bundledVersions()
         // An already registered marketplace may reject add. Verify its actual
         // source before modifying either cached plugin.
@@ -66,7 +66,8 @@ struct CodexCLIInstaller {
                 guard let version, AgentPluginResourceClient.isVersion(version) else {
                     throw AgentPluginInstallError("Cannot verify the installed version of \(ref). Update the Agent CLI and retry.")
                 }
-                if !AgentPluginResourceClient.updateAvailable(installed: version, bundled: target) {
+                let refreshSkills = reinstallSkills && ref == Self.pluginRef && version == target
+                if !refreshSkills, !AgentPluginResourceClient.updateAvailable(installed: version, bundled: target) {
                     continue
                 }
             case .notInstalled: break

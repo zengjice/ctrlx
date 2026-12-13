@@ -35,6 +35,10 @@ recorded media is not available yet.
 | Client–Relay communication, traffic amplification and queueing | [Communication audit and root-cause analysis](relay-communication-audit.md) | `CtrlxCommon/Services/ViewerRelayClient.swift`, `CtrlxServerFeature/Services/ConnectedViewer.swift`, `CtrlxExternalServerLib/Routes/WebSocketController.swift` |
 | CLI or common Swift patterns | [CLI API](ctrlx-cli-api.md), [Swift patterns](swift-patterns.md), [emoji](emoji-search.md) | `CtrlxCLI/`, `CtrlxCommon/`, `CtrlxEmoji/` |
 
+The [five-batch CLI/plugin upgrade](v3.1.34/cli-upgrade/IMPLEMENTATION_PLAN.md)
+tracks skills maintenance, diagnostics, note reminders, paired Host snapshots and
+authenticated current-Agent Fork/Workflow commands.
+
 ## Active product backlog
 
 See [产品需求 TODO](product-todo.md) for detachable Mac terminal windows,

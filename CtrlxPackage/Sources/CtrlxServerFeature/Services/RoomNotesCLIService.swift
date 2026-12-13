@@ -36,11 +36,12 @@ extension CLIFileReader: DependencyKey {
 
 @MainActor
 final class RoomNotesCLIService {
-    nonisolated static let methods = ["notes.rooms", "notes.list", "notes.get", "notes.create", "notes.update", "notes.setStatus", "notes.delete"]
+    nonisolated static let methods = ["notes.rooms", "notes.list", "notes.get", "notes.create", "notes.update", "notes.setStatus", "notes.setReminderDate", "notes.delete"]
     private let store: AgentNotesStore
     private let rooms: () -> [ResourceRoom]
     private let roomForPane: (String) -> UUID?
     @Dependency(CLIFileReader.self) private var files
+    @Dependency(\.date.now) private var now
 
     init(store: AgentNotesStore, rooms: @escaping () -> [ResourceRoom], roomForPane: @escaping (String) -> UUID?) {
         self.store = store
@@ -65,11 +66,12 @@ final class RoomNotesCLIService {
         let allowed: Set<String>
         switch request.method {
         case "notes.rooms": allowed = []
-        case "notes.list": allowed = common.union(["status", "limit", "offset"])
+        case "notes.list": allowed = common.union(["status", "limit", "offset", "due"])
         case "notes.get": allowed = common.union(["id"])
         case "notes.create": allowed = common.union(content).union(["id"])
         case "notes.update": allowed = common.union(content).union(["id", "revision"])
         case "notes.setStatus": allowed = common.union(["id", "revision", "status"])
+        case "notes.setReminderDate": allowed = common.union(["id", "revision", "date"])
         default: allowed = common.union(["id", "revision"])
         }
         guard Set(p.keys).isSubset(of: allowed) else { throw RoomNotesWire.Failure("Unsupported notes parameters.") }
@@ -88,16 +90,19 @@ final class RoomNotesCLIService {
             guard (1...100).contains(limit), offset >= 0 else { throw RoomNotesWire.Failure("Use limit 1...100 and a nonnegative offset.") }
             let status = try string(p, "status")
             guard status == nil || RoomNoteStatus(rawValue: status ?? "") != nil else { throw RoomNotesWire.Failure("Unknown note status.") }
-            let filtered = existing.filter { status == nil || $0.status.rawValue == status }
+            guard p["due"] == nil || p["due"]?.boolValue != nil else { throw RoomNotesWire.Failure("Expected a boolean for due.") }
+            let timestamp = now
+            let filtered = existing.filter { (status == nil || $0.status.rawValue == status) && (p["due"]?.boolValue != true || $0.isReminderDue(at: timestamp)) }
             let page = filtered.dropFirst(min(offset, filtered.count)).prefix(limit)
-            return ["room_id": .string(room.id.uuidString), "revision": .string(revision.uuidString), "notes": .array(page.map { .object(Self.summary($0)) }), "total": .int(filtered.count), "next_offset": offset + page.count < filtered.count ? .int(offset + page.count) : .null]
+            return ["room_id": .string(room.id.uuidString), "revision": .string(revision.uuidString), "notes": .array(page.map { .object(Self.summary($0, now: timestamp)) }), "total": .int(filtered.count), "next_offset": offset + page.count < filtered.count ? .int(offset + page.count) : .null]
         }
         let id = try uuid(p, "id")
         let note = existing.first { $0.id == id }
         if request.method == "notes.get" {
             guard let note else { throw RoomNotesWire.Failure("This note does not exist in the selected Room.") }
+            let timestamp = now
             return try await Task.detached {
-                var value = Self.summary(note)
+                var value = Self.summary(note, now: timestamp)
                 value["text"] = .string(note.text)
                 value["content"] = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(note.content))
                 return ["room_id": .string(room.id.uuidString), "revision": .string(revision.uuidString), "note": .object(value)]
@@ -119,6 +124,16 @@ final class RoomNotesCLIService {
         case "notes.setStatus":
             guard let name = try string(p, "status"), let status = RoomNoteStatus(rawValue: name) else { throw RoomNotesWire.Failure("Choose active, pendingAcceptance or done.") }
             operation = .setStatus(id: id, status: status)
+        case "notes.setReminderDate":
+            guard let note else { throw RoomNotesWire.Failure("This note was deleted. Refresh Notes before editing.") }
+            let date: RoomNoteDate?
+            if p["date"] == .null {
+                date = nil
+            } else {
+                guard let raw = try string(p, "date"), let parsed = Self.parseDate(raw) else { throw RoomNotesWire.Failure("Expected a valid YYYY-MM-DD date, or null to clear it.") }
+                date = parsed
+            }
+            operation = .setReminderDate(id: id, date: date, expectedDate: note.reminderDate)
         default: operation = .delete(id: id)
         }
         guard rooms().contains(where: { $0.id == room.id }) else { throw RoomNotesWire.Failure("This Room was closed.") }
@@ -193,8 +208,16 @@ final class RoomNotesCLIService {
         return RoomNoteImage(data: data, format: type as String == UTType.png.identifier ? .png : .jpeg)
     }
 
-    private nonisolated static func summary(_ note: RoomNote) -> [String: JSONValue] {
-        ["id": .string(note.id.uuidString), "text": .string(String(note.text.prefix(180))), "status": .string(note.status.rawValue), "image_count": .int(note.content.images.count), "created_at": .string(ISO8601DateFormatter().string(from: note.createdAt)), "updated_at": .string(ISO8601DateFormatter().string(from: note.updatedAt))]
+    private nonisolated static func summary(_ note: RoomNote, now: Date) -> [String: JSONValue] {
+        ["id": .string(note.id.uuidString), "text": .string(String(note.text.prefix(180))), "status": .string(note.status.rawValue), "image_count": .int(note.content.images.count), "reminder_date": note.reminderDate.map { .string($0.description) } ?? .null, "is_due": .bool(note.isReminderDue(at: now)), "created_at": .string(ISO8601DateFormatter().string(from: note.createdAt)), "updated_at": .string(ISO8601DateFormatter().string(from: note.updatedAt))]
+    }
+
+    private nonisolated static func parseDate(_ raw: String) -> RoomNoteDate? {
+        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+        guard
+            parts.map(\.count) == [4, 2, 2], parts.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+            let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else { return nil }
+        return RoomNoteDate(year: year, month: month, day: day)
     }
 
     private func string(_ p: [String: JSONValue], _ key: String) throws -> String? {

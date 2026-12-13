@@ -5,8 +5,22 @@ struct WorkflowCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "workflow",
         abstract: "Read task attachments, complete a step, exit a loop or finish a workflow",
-        subcommands: [WorkflowFinishCommand.self, WorkflowExitLoopCommand.self, WorkflowCompleteStepCommand.self, WorkflowAttachmentsCommand.self]
+        subcommands: [WorkflowStatusCommand.self, WorkflowFinishCommand.self, WorkflowExitLoopCommand.self, WorkflowCompleteStepCommand.self, WorkflowAttachmentsCommand.self]
     )
+}
+
+struct WorkflowStatusCommand: LocalRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "status", abstract: "Read the current Agent's invocation state and completion requests")
+    @Option(name: .long) var invocation: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "workflow.status"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard options.pane == nil, options.room == nil, options.window == nil, let id = UUID(uuidString: invocation) else { throw ValidationError("Use the invocation UUID supplied with this task; target overrides cannot grant authority.") }
+        return ["invocationId": .string(id.uuidString)]
+    }
 }
 
 struct WorkflowAttachmentsCommand: ParsableCommand {

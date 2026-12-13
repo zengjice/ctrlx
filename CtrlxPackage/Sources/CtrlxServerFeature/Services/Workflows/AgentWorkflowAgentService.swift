@@ -30,6 +30,9 @@ actor AgentWorkflowAgentService {
     }
 
     func handle(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
+        if request.method == "workflow.status" {
+            return await status(request, peer: peer)
+        }
         if request.method == "workflow.attachments" {
             return await attachments(request, peer: peer)
         }
@@ -145,6 +148,36 @@ actor AgentWorkflowAgentService {
 
     private func denied(_ id: String, _ message: String) -> JSONRPCResponse {
         .init(id: id, error: .init(code: "workflow_denied", message: message))
+    }
+
+    private func status(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
+        guard
+            Set(request.params.keys) == ["invocationId"], let raw = request.params["invocationId"]?.stringValue,
+            let id = UUID(uuidString: raw) else { return .invalidParams(id: request.id, "Expected the invocationId supplied with this task.") }
+        guard let peer else { return denied(request.id, "Cannot verify the workflow command's caller.") }
+        do {
+            let archive = try await commandArchive(peer: peer)
+            guard
+                let run = archive.runs.first(where: { $0.invocations.contains { $0.id == id } }),
+                let invocation = run.invocations.first(where: { $0.id == id }), let bound = run.instance(for: invocation),
+                var instance = archive.instances.first(where: { ($0.matchesProcess(bound) || ($0.agentID == bound.agentID && $0.pluginID == bound.pluginID)) && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID) }) else { return denied(request.id, "This caller does not own the workflow invocation.") }
+            if instance.conversationID.isEmpty {
+                instance.conversationID = bound.conversationID
+            }
+            guard instance.matchesConversation(bound) else { return denied(request.id, "The workflow conversation changed.") }
+            guard try await inspect(instance).matchesBinding(instance) else { return denied(request.id, "The Agent process or conversation changed.") }
+            return .init(id: request.id, result: [
+                "runId": .string(run.id.uuidString), "invocationId": .string(id.uuidString),
+                "nodeId": .string(invocation.nodeID.uuidString), "round": .int(invocation.round),
+                "runStatus": .string(run.status.rawValue), "status": .string(invocation.status.rawValue),
+                "nativeAccepted": .bool(invocation.nativeTurnID != nil),
+                "completionRequested": .bool(invocation.stepTurn?.completionRequested == true),
+                "finishRequested": .bool(run.finishRequest?.invocationID == id),
+                "loopExitRequested": .bool(run.loopExitRequest?.invocationID == id),
+                "automaticResumeAttempted": .bool(invocation.automaticResumeAttempted == true),
+                "issue": invocation.issue.map(JSONValue.string) ?? .null,
+            ])
+        } catch { return denied(request.id, error.localizedDescription) }
     }
 
     private func commandArchive(peer: PluginIngressPeer) async throws -> AgentWorkflowArchive {

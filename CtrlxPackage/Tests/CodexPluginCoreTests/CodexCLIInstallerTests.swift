@@ -117,11 +117,21 @@ struct CodexCLIInstallerTests {
     func hooksOnly() async throws {
         let fixture = InstallerFixture(["ctrlx@ctrlx": "2.0.0", "ctrlx-hooks@ctrlx": "0.9.0"])
         try await run(fixture) { installer in
-            let updated = try await installer.reinstall(configRoot: nil)
-            #expect(updated == .installed(version: "2.0.0 + hooks 1.0.0"))
+            _ = try await installer.install(configRoot: nil)
+            #expect(await installer.installStatus(configRoot: nil) == .installed(version: "2.0.0 + hooks 1.0.0"))
         }
         let calls = await fixture.calls
         #expect(!calls.contains { $0.args.count >= 4 && $0.args[3] == "ctrlx@ctrlx" })
+    }
+
+    @Test("Explicit reinstall refreshes same-version skills, preserving hooks and newer skills", arguments: ["2.0.0", "3.0.0"])
+    func sameVersionReinstall(_ skills: String) async throws {
+        let fixture = InstallerFixture(["ctrlx@ctrlx": skills, "ctrlx-hooks@ctrlx": "1.0.0"])
+        try await run(fixture) { installer in
+            _ = try await installer.reinstall(configRoot: "/private-config")
+        }
+        let changes = await fixture.calls.filter { $0.args.count >= 4 && $0.args[2] == "add" && $0.args[3].contains("@ctrlx") }
+        #expect(changes.map { $0.args[3] } == (skills == "2.0.0" ? ["ctrlx@ctrlx"] : []))
     }
 
     @Test("A partial migration is explicit and a retry repairs it")

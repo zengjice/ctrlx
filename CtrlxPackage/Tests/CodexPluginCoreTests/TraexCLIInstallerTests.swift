@@ -72,6 +72,15 @@ struct TraexCLIInstallerTests {
                 return
             }
             #expect(try await installer.reinstall(configRoot: configRoot.path) == status)
+            let skill = marketplace.appendingPathComponent("ctrlx/skills/ctrlx-cli/SKILL.md")
+            let marker = "\nSame-version native Traex refresh fixture.\n"
+            let originalSkill = try String(contentsOf: skill, encoding: .utf8)
+            try (originalSkill + marker).write(to: skill, atomically: true, encoding: .utf8)
+            #expect(try await installer.reinstall(configRoot: configRoot.path) == status)
+            let skillVersion = try await AgentPluginResourceClient.liveValue.version(marketplace.appendingPathComponent("ctrlx/.codex-plugin/plugin.json"))
+            let cachedSkill = configRoot.appendingPathComponent("plugins/cache/ctrlx/ctrlx/\(skillVersion)/skills/ctrlx-cli/SKILL.md")
+            #expect(try String(contentsOf: cachedSkill, encoding: .utf8).hasSuffix(marker))
+            try originalSkill.write(to: skill, atomically: true, encoding: .utf8)
             try await installer.uninstall(configRoot: configRoot.path)
             #expect(await installer.installStatus(configRoot: configRoot.path) == .notInstalled)
 

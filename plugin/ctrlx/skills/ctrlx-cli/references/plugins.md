@@ -34,4 +34,6 @@ Other operations, only when requested:
 
 Do not treat `plugin call` as inherently read-only: methods such as `install`
 modify the agent's configuration. Bundled Claude/Codex plugins cannot be removed.
-For CLI failures, check exit status/stderr; not every plugin error emits JSON.
+RPC and transport failures honor `--json` with `ok:false` and a nonzero exit.
+Argument-parser usage errors still print to stderr. For bundled Agent skills/hooks,
+use [Agent-plugin maintenance](diagnostics-and-agents.md), rather than sidecar update.

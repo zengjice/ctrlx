@@ -6,6 +6,7 @@ struct CtrlxCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "ctrlx",
         abstract: "Control CtrlX from the command line",
+        version: CLIBuildInfo.version,
         subcommands: [
             // Rooms
             ListRoomsCommand.self,
@@ -42,6 +43,9 @@ struct CtrlxCLI: AsyncParsableCommand {
             StartProjectCommand.self,
             // Plugins
             PluginCommand.self,
+            AgentPluginCommand.self,
+            AgentCommand.self,
+            HostsCommand.self,
             WorkflowCommand.self,
             ContextCommand.self,
             OrbieCommand.self,
@@ -52,6 +56,8 @@ struct CtrlxCLI: AsyncParsableCommand {
             ApplyCommand.self,
             // Utility
             PingCommand.self,
+            VersionCommand.self,
+            DoctorCommand.self,
             WaitReadyCommand.self,
             CapabilitiesCommand.self,
             IdentifyCommand.self,
@@ -97,7 +103,17 @@ func executeRequest(
         method: method,
         params: params
     )
-    let response = try SocketClient.send(request, socketPath: options.socket, timeoutSeconds: timeoutSeconds, responseLimit: responseLimit)
+    let response: JSONRPCResponse
+    do {
+        response = try SocketClient.send(request, socketPath: options.socket, timeoutSeconds: timeoutSeconds, responseLimit: responseLimit)
+    } catch {
+        if options.json {
+            let message = (error as? CLIError)?.description ?? error.localizedDescription
+            printResponse(.init(id: request.id, error: .init(code: "transport_error", message: message)), json: true)
+            throw ExitCode.failure
+        }
+        throw error
+    }
     if !response.ok, let error = response.error {
         // Honor --json on the error path too: scripted callers parsing stdout
         // get the full {"ok":false,"error":{...}} response instead of prose.
