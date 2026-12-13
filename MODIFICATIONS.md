@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.35 — Agent Chat previews and expanded CLI controls
+
+- Agent Chat is experimental and now starts disabled on each device. Enable
+  **Agent Chat** in Appearance settings to use it.
+- Read native replies in separate bubbles, view Codex skill cards, and open
+  larger HTML previews. Images load faster and sent messages appear immediately.
+- Use the CLI to manage supported agent and plugin updates, inspect Host
+  diagnostics, and work with Room notes and Workflows.
+- Resume Antigravity sessions after patch-version updates and keep stopped
+  panes out of Agent resource routing. Set note reminder dates with **Remind on**.
+
 ## 3.1.34 — Faster Agent Chat and device reconnection
 
 - Open and refresh long Agent Chat conversations faster using an incremental
