@@ -16,6 +16,7 @@
         let originalRequestID: UUID?
         let latestRequestID: UUID?
         let plainReplies: Bool
+        let inputPreviewIDs: Set<UUID>
         let pendingStatus: RichChatPendingStatus
         let onAction: (UUID, String) -> Void
         let onReference: (UUID, String) -> Void
@@ -48,13 +49,15 @@
             originalRequestID: UUID? = nil,
             latestRequestID: UUID? = nil,
             pendingStatus: RichChatPendingStatus = .working,
-            plainReplies: Bool = false
+            plainReplies: Bool = false,
+            inputPreviewIDs: Set<UUID> = []
         ) {
             self.messages = messages
             self.title = title
             self.originalRequestID = originalRequestID
             self.latestRequestID = latestRequestID
             self.plainReplies = plainReplies
+            self.inputPreviewIDs = inputPreviewIDs
             self.pendingStatus = pendingStatus
             self.onAction = onAction
             self.onReference = onReference
@@ -116,11 +119,12 @@
                 renderer.htmlLoader = htmlLoader
                 renderer.onHeight = onHeight
                 renderer.onRendered = onRendered
-                renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus)
+                renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs)
             }
-            .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
-            .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
-            .onChange(of: pendingStatus) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus) }
+            .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
+            .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
+            .onChange(of: pendingStatus) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
+            .onChange(of: inputPreviewIDs) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
             .onChange(of: latestRequestID) { _, request in
                 if request != nil {
                     renderer.showLatest()
@@ -168,6 +172,7 @@
         @ObservationIgnored private var title = "Orbie"
         @ObservationIgnored private var dark = false
         @ObservationIgnored private var pendingStatus = RichChatPendingStatus.working
+        @ObservationIgnored private var inputPreviewIDs: Set<UUID> = []
         @ObservationIgnored private var generation = UUID()
         @ObservationIgnored private var latestRequest: UUID?
         @ObservationIgnored private var updateTask: Task<Void, Never>?
@@ -222,11 +227,12 @@
             }
         }
 
-        func update(messages: [RichChatMessage], title: String, dark: Bool, pendingStatus: RichChatPendingStatus = .working) {
+        func update(messages: [RichChatMessage], title: String, dark: Bool, pendingStatus: RichChatPendingStatus = .working, inputPreviewIDs: Set<UUID> = []) {
             self.messages = messages
             self.title = title
             self.dark = dark
             self.pendingStatus = pendingStatus
+            self.inputPreviewIDs = inputPreviewIDs
             publish()
         }
 
@@ -241,6 +247,7 @@
             let title = title
             let dark = dark
             let latestRequest = latestRequest
+            let inputPreviewIDs = inputPreviewIDs.map(\.uuidString)
             let pendingNotices = Dictionary(uniqueKeysWithValues: messages.compactMap { message -> (String, String)? in
                 guard let notice = pendingStatus.notice(for: message) else { return nil }
                 return (message.id.uuidString, notice)
@@ -259,8 +266,8 @@
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
                     _ = try await webView.callAsyncJavaScript(
-                        "document.documentElement.classList.toggle('agent-chat', plainReplies); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices); if (showLatest) document.getElementById('latest')?.click();",
-                        arguments: ["plainReplies": self.plainReplies, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "showLatest": latestRequest != nil],
+                        "document.documentElement.classList.toggle('agent-chat', plainReplies); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs); if (showLatest) document.getElementById('latest')?.click();",
+                        arguments: ["plainReplies": self.plainReplies, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "inputPreviewIDs": inputPreviewIDs, "showLatest": latestRequest != nil],
                         in: nil, contentWorld: .page
                     )
                     guard !Task.isCancelled, generation == token else { return }

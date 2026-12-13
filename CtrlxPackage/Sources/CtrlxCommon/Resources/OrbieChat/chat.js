@@ -230,6 +230,62 @@
     follow = true;
     layout();
   };
+  function inputFence(line, fence) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd());
+    if (!match) return fence;
+    if (!fence) return { character: match[1][0], length: match[1].length };
+    return match[1][0] === fence.character && match[1].length >= fence.length && !match[2].trim() ? null : fence;
+  }
+  function renderInput(row) {
+    const model = row.model, text = model.text;
+    if (!document.documentElement.classList.contains('agent-chat') || !['codex', 'traex'].includes(model.source?.pluginID)) {
+      row.user.textContent = text;
+      return;
+    }
+    const opened = new Set([...row.user.querySelectorAll('.skill[open]')].map(element => element.dataset.skillKey));
+    const lines = text.match(/[^\n]*\n|[^\n]+$/g) || [], content = [];
+    const canLoad = row.inputPreview && model.actions.some(action => action.id === 'load-text');
+    let plain = '', fence = null, skillIndex = 0;
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index], nextFence = inputFence(line, fence);
+      if (fence || nextFence || !/^<skill>[ \t]*\r?\n?$/.test(line)) {
+        plain += line;
+        fence = nextFence;
+        continue;
+      }
+      const name = /^<name>([^<>\r\n]+)<\/name>[ \t]*\r?\n?$/.exec(lines[index + 1] || '')?.[1].trim();
+      const path = /^<path>([^<>\r\n]+)<\/path>[ \t]*\r?\n?$/.exec(lines[index + 2] || '')?.[1].trim();
+      if (!name || !path) {
+        plain += line;
+        continue;
+      }
+      let end = index + 3, bodyFence = null;
+      for (; end < lines.length; end++) {
+        if (!bodyFence && /^<\/skill>[ \t]*\r?\n?$/.test(lines[end])) break;
+        bodyFence = inputFence(lines[end], bodyFence);
+      }
+      if (end === lines.length && !canLoad) {
+        plain += lines.slice(index).join('');
+        break;
+      }
+      const before = plain.replace(/(?:\r?\n[ \t]*)+$/, '');
+      if (before) content.push(document.createTextNode(before));
+      plain = '';
+      const details = node('details', 'skill'), summary = node('summary');
+      details.dataset.skillKey = JSON.stringify([skillIndex++, name, path]);
+      details.open = opened.has(details.dataset.skillKey);
+      summary.append(node('span', 'skill-label', 'Skill'), node('span', 'skill-name', name));
+      summary.addEventListener('click', stopFollowing);
+      details.append(summary, node('div', 'skill-path', path), node('pre', 'skill-body', lines.slice(index + 3, end).join('')));
+      if (end === lines.length) {
+        details.append(button('Load Complete Text', () => send({ kind: 'action', messageID: row.model.id, target: 'load-text' })));
+      }
+      content.push(details);
+      index = end;
+    }
+    if (plain) content.push(document.createTextNode(skillIndex ? plain.replace(/^(?:[ \t]*\r?\n)+/, '') : plain));
+    row.user.replaceChildren(...content);
+  }
   function codeBlock(source, language, row, kind = "code") {
     const card = node("section", "card"), header = node("div", "card-header");
     const codeIndex = row.codes.push(source);
@@ -581,7 +637,8 @@
   window.orbieChat = {
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
-    update(messages, title, isDark, pendingNotices = {}) {
+    update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = []) {
+      const inputPreviews = new Set(inputPreviewIDs);
       const firstID = root.firstElementChild?.dataset.messageId;
       const prepends = firstID && messages.findIndex(message => message.id === firstID) > 0;
       if (prepends) {
@@ -618,13 +675,15 @@
           row.observer.observe(element);
         }
         const previous = row.model;
+        const previousPreview = row.inputPreview;
+        row.inputPreview = inputPreviews.has(model.id);
         row.model = model;
         row.element.classList.toggle("pending", model.pending);
         if (previous?.pending !== model.pending) {
           if (model.pending) row.status.prepend(row.activity);
           else row.element.append(row.activity);
         }
-        if(!previous || previous.text !== model.text) row.user.textContent = model.text;
+        if(!previous || previous.text !== model.text || previous.source?.pluginID !== model.source?.pluginID || previousPreview !== row.inputPreview) renderInput(row);
         if(row.author.textContent !== "\u2726 " + title) row.author.textContent = "\u2726 " + title;
         if (!previous || previous.answer !== model.answer) {
           if(row.visible) renderAnswer(row);

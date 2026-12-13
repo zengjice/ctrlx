@@ -425,7 +425,7 @@ struct AgentChatConversationView: View {
         let content = RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
             guard let instance = snapshot?.instance else { return }
             openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
-        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onRendered: openTrace.didRender, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true)
+        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onRendered: openTrace.didRender, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true, inputPreviewIDs: Set(state.textReferences.filter { $0.part == .input && expanded[key($0)] == nil }.map(\.messageID)))
         #if os(macOS)
             if let managementMenu {
                 content.agentContextMenu { managementMenu(remoteHostID, state.instance.paneID) }

@@ -12,6 +12,13 @@ article.expanding,article:has(.chat-menu[open]) { content-visibility:visible; }
 article:last-child { margin-bottom:0; }
 .user { width:fit-content; max-width:85%; margin:0 0 12px auto; padding:12px 18px; border-radius:22px; background:var(--user); white-space:pre-wrap; }
 .user:empty { display:none; }
+.skill { margin:8px 0; border:1px solid var(--line); border-radius:12px; background:var(--surface); white-space:normal; }
+.skill>summary { padding:10px 12px; cursor:pointer; border-radius:12px; }
+.skill-label { color:var(--muted); font-size:.8em; margin-inline-end:8px; }
+.skill-name { font-weight:600; }
+.skill-path { margin:4px 12px 10px; color:var(--muted); font:12px/1.6 ui-monospace,monospace; white-space:pre-wrap; }
+.skill-body { margin:0; padding:0 12px 12px; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; }
+.skill>button { margin:0 8px 8px; color:var(--accent); }
 .reply { margin:12px 0 8px; width:fit-content; max-width:100%; min-width:0; padding:16px 20px; border-radius:24px; background:var(--soft); }
 .automatic-recovery { background:var(--recovery); color:var(--recovery-ink); white-space:pre-wrap; }
 .automatic-recovery.recovering { border-inline-start:3px solid currentColor; }

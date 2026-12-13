@@ -2748,6 +2748,16 @@ rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and
 lifecycle are not part of ordinary Agent chat.
 
+Codex and Traex user messages render native `<skill>` envelopes as collapsed
+Skill cards. Expand a card to read its Host path and the original instructions.
+Fenced examples, ordinary input and messages from other plugins remain literal.
+Only input text references identify truncated skill previews; a truncated reply
+does not turn incomplete ordinary input into a Skill card. Previews retain the
+existing Load Complete Text action; loading the full text preserves expanded
+cards. Instructions stay inert text, with no
+HTML execution or implicit file reads. This is presentation only and does not
+change the original input, history, native TUI or message delivery.
+
 Codex Handoff and legacy history export recover image-heavy records beyond the 4 MiB JSONL row
 limit by projecting away inline image data, using the same bounded parser as
 native turn verification while retaining compaction text and message identities.

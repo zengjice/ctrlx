@@ -9,6 +9,115 @@
 
     @MainActor @Suite(.serialized)
     struct RichChatTests {
+        private var sampleSkill: String {
+            """
+            <skill>
+            <name>fix-accepted-findings</name>
+            <path>/isolated/skills/fix-accepted-findings/SKILL.md</path>
+            ---
+            name: fix-accepted-findings
+            description: 修复已确认的问题
+            ---
+
+            # 修复已确认的问题
+
+            Keep the original instructions, including examples:
+            ```xml
+            </skill>
+            ```
+            <script>window.skillExecuted=true</script>
+            <img src="https://example.com/skill.png">
+            </skill>
+            """
+        }
+
+        private func skillMessage(_ text: String, id: UUID = UUID(), plugin: String = "codex", actions: [RichChatMessage.Action] = []) -> RichChatMessage {
+            let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: plugin, processID: 123, processRuntimeID: "isolated-skill-runtime", workspacePane: .init(serverID: "isolated", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "isolated-skill", displayName: "Development", workingDirectory: "/isolated", capabilities: nil, readiness: .ready)
+            return .init(id: id, text: text, answer: "Verified reply", actions: actions, source: .init(instance))
+        }
+
+        @Test(arguments: [390.0, 1_000.0], [false, true])
+        func codexSkillsCollapseAndRemainInertAcrossRefreshes(width: Double, dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            let text = "Use these skills.\n\n" + sampleSkill + "\n\n" + sampleSkill.replacingOccurrences(of: "fix-accepted-findings", with: "second-skill") + "\nKeep this instruction."
+            let message = skillMessage(text, id: id)
+            renderer.plainReplies = true
+            renderer.update(messages: [message], title: "Development", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 700))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.skill').length===2")
+            #expect(try await bool(web, "document.querySelectorAll('.skill[open]').length===0 && document.querySelector('.skill-name').textContent==='fix-accepted-findings'"))
+            #expect(try await bool(web, "document.querySelector('.user').innerText.includes('Use these skills.') && document.querySelector('.user').innerText.includes('Keep this instruction.') && !document.querySelector('.user').innerText.includes('Keep the original instructions')"))
+            #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1 && !window.skillExecuted && !document.querySelector('.user img,.user script,.user iframe')"))
+            #expect(try await bool(web, "document.querySelectorAll('.skill')[1].getBoundingClientRect().top-document.querySelector('.skill').getBoundingClientRect().bottom<=24"))
+            try await saveEvidence(web, name: "skill-cards-\(Int(width))-\(dark ? "dark" : "light").png")
+            _ = try await web.evaluateJavaScript("window.savedSkill=document.querySelector('.skill');savedSkill.querySelector('summary').click();true")
+            #expect(try await bool(web, "savedSkill.open && savedSkill.innerText.includes('Keep the original instructions') && savedSkill.querySelector('.skill-body').textContent.includes('<script>window.skillExecuted=true</script>')"))
+            renderer.update(messages: [.init(id: id, text: text, answer: "Updated reply", source: message.source)], title: "Development", dark: !dark)
+            try await wait(web, "document.querySelector('.reply').textContent.includes('Updated reply')")
+            #expect(try await bool(web, "savedSkill===document.querySelector('.skill') && savedSkill.open && !window.skillExecuted && document.documentElement.scrollWidth<=innerWidth+1"))
+            if width == 390, !dark {
+                try await saveEvidence(web, name: "skill-expanded-390-light.png")
+            }
+        }
+
+        @Test(arguments: ["codex", "traex", "claude-code", "antigravity"], [false, true])
+        func skillMarkupLeavesExamplesAndOtherAgentsLiteral(plugin: String, agentChat: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            let literal = ["```xml\n" + sampleSkill + "\n```", "    " + sampleSkill.replacingOccurrences(of: "\n", with: "\n    "), sampleSkill.replacingOccurrences(of: "<name>fix-accepted-findings</name>", with: "<name></name>"), String(sampleSkill.dropLast("</skill>".count)), "Example: " + sampleSkill]
+            let valid = sampleSkill.replacingOccurrences(of: "\n", with: "\r\n")
+            renderer.plainReplies = agentChat
+            renderer.update(messages: (literal + [valid]).map { skillMessage($0, plugin: plugin) }, title: "Development", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.user').length===6")
+            let actual = try await web.evaluateJavaScript("[...document.querySelectorAll('.user')].slice(0,5).map(element=>element.textContent)") as? [String]
+            #expect(actual == literal)
+            let count = try await web.evaluateJavaScript("document.querySelectorAll('.skill').length") as? Int
+            #expect(count == (agentChat && ["codex", "traex"].contains(plugin) ? 1 : 0))
+            #expect(try await bool(web, "!window.skillExecuted && !document.querySelector('.user img,.user script,.user iframe')"))
+        }
+
+        @Test
+        func truncatedSkillLoadsCompleteTextAndKeepsExpansion() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            let preview = String(sampleSkill.prefix(170))
+            let action = RichChatMessage.Action(id: "load-text", title: "Load Complete Text")
+            var actions: [(UUID, String)] = []
+            renderer.onAction = { actions.append(($0, $1)) }
+            renderer.plainReplies = true
+            renderer.update(messages: [skillMessage(preview, id: id, actions: [action])], title: "Development", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.user') != null")
+            #expect(try await bool(web, "document.querySelector('.skill') === null"))
+            renderer.update(messages: [skillMessage(preview, id: id, actions: [action])], title: "Development", dark: false, inputPreviewIDs: [id])
+            try await wait(web, "document.querySelector('.skill>button') != null")
+            _ = try await web.evaluateJavaScript("document.querySelector('.skill>summary').click();document.querySelector('.skill>button').click();true")
+            try await wait(web, "document.querySelector('.skill').open")
+            let deadline = ContinuousClock.now + .seconds(3)
+            while actions.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(actions.count == 1 && actions.first?.0 == id && actions.first?.1 == "load-text")
+            renderer.update(messages: [skillMessage(sampleSkill, id: id, actions: [action])], title: "Development", dark: false)
+            try await wait(web, "document.querySelector('.skill-body').textContent.includes('Keep the original instructions')")
+            #expect(try await bool(web, "document.querySelector('.skill').open && !document.querySelector('.skill>button') && !window.skillExecuted"))
+        }
+
         @Test(arguments: [390.0, 1_000.0], [false, true])
         func plainAgentRepliesDoNotChangeOrbieLayout(width: Double, plain: Bool) async throws {
             _ = NSApplication.shared
