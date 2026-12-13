@@ -527,6 +527,13 @@ or an inherited session-name environment variable. Missing/ambiguous sources
 Routing reads pane metadata and shell PIDs in one live tmux query; it does not
 reuse the UI refresh cache, which may still be loading or have deduplicated
 linked sessions. The process tree is then matched against that live snapshot.
+The query retains stopped panes in the complete structure snapshot consumed by
+Simulator lifecycle routing. It reads tmux's dead flag and the shared effective
+directory format; a stopped pane's empty PID (tmux 3.8) or stale PID (older tmux)
+never participates in caller matching. Retained recovery placeholders therefore
+do not block live Agent routing or look like deleted human-device sources.
+Malformed live records still fail closed, and live linked-session ambiguity is
+preserved. Actually deleting a pane retains the existing resource cleanup behavior.
 
 Codex tool execution must remain under the source pane's process tree. CtrlX's
 managed Codex launches add `--no-daemon`; a detached app-server daemon cannot be

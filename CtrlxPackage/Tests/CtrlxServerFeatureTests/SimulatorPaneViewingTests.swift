@@ -97,6 +97,7 @@
             fileprivate let probe = PreviewTestState()
             var pane: PaneInfo
             var otherPanes: [PaneInfo] = []
+            var resolveRoute: (@MainActor (Int32) async throws -> AgentPaneRoute)?
             let workspace = SimulatorWorkspace()
             var created: [SimulatorTabState] = []
             var detached: [UUID] = []
@@ -197,8 +198,11 @@
                         )
                     })
                 } operation: {
-                    service.start(root: URL(fileURLWithPath: "/unused-pane-viewing"), resolveRoute: { [unowned self] _ in
-                        AgentPaneRoute(pane: self.pane, panes: [self.pane] + self.otherPanes)
+                    service.start(root: URL(fileURLWithPath: "/unused-pane-viewing"), resolveRoute: { [unowned self] pid in
+                        if let resolveRoute = self.resolveRoute {
+                            return try await resolveRoute(pid)
+                        }
+                        return AgentPaneRoute(pane: self.pane, panes: [self.pane] + self.otherPanes)
                     })
                 }
                 workspace.acceptsPane = { _ in true }
@@ -812,6 +816,85 @@
             fixture.service.updateSimulatorRoutes([])
             #expect(state.isClosed && fixture.service.sharedSimulatorTabs.isEmpty)
             await fixture.service.shutdown()
+        }
+
+        @Test("Opening from a live Agent retains human devices on stopped panes until actual deletion")
+        func agentOpenPreservesStoppedHumanPane() async throws {
+            let binary = try #require(ProcessInfo.processInfo.environment["CTRLX_TEST_TMUX_PATH"]
+                ?? ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"].first { FileManager.default.isExecutableFile(atPath: $0) })
+            let socket = "/tmp/ctrlx-human-route-\(UUID().uuidString).sock"
+            try await withDependencies {
+                $0[ProcessRunner.self] = .liveValue
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                @Dependency(ProcessRunner.self) var runner
+                func native(_ arguments: [String]) async throws -> String {
+                    let result = try await runner.run(
+                        binary,
+                        ["-S", socket, "-f", "/dev/null"] + arguments,
+                        ["TMUX": "", "TMUX_PANE": ""],
+                        5
+                    )
+                    try #require(result.isSuccess, Comment(rawValue: result.stderrString))
+                    return result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let fixture = try Fixture()
+                do {
+                    _ = try await native(["new-session", "-d", "-s", "work", "-c", "/tmp", "/bin/sleep", "60"])
+                    _ = try await native(["new-window", "-d", "-t", "work:1", "-c", "/tmp", "/bin/sleep", "60"])
+                    let agentPID = try #require(try Int32(await native(["display-message", "-p", "-t", "work:1", "#{pane_pid}"])))
+                    let tmux = TmuxService(tmuxPath: binary, socketPath: socket)
+                    _ = try await tmux.workspaceRecoveryClient().capture()
+                    let humanID = try await native(["display-message", "-p", "-t", "work:0", "#{pane_id}"])
+                    let humanPane = try await tmux.browserSourcePane(sessionName: "work", paneID: humanID)
+                    let identity = try #require(humanPane.workspaceIdentity)
+                    fixture.pane = humanPane
+                    fixture.service.updateSimulatorRoutes([humanPane])
+                    fixture.service.resolveSourcePane = { session, pane in
+                        try await tmux.browserSourcePane(sessionName: session, paneID: pane)
+                    }
+                    fixture.resolveRoute = { pid in
+                        try await tmux.agentPaneRoute(processID: pid, ancestorPIDs: [pid])
+                    }
+                    let human = try await fixture.service.openPaneSimulator(
+                        .init(sessionName: "work", sourcePaneID: humanID), expectedWorkspacePane: identity
+                    )
+                    let state = try #require(fixture.created.first)
+                    let udid = state.handle.udid
+                    _ = try await native(["set-option", "-g", "remain-on-exit", "on", ";", "respawn-pane", "-k", "-t", humanID, "/usr/bin/true"])
+                    var dead = ""
+                    for _ in 0..<100 {
+                        dead = try await native(["display-message", "-p", "-t", humanID, "#{pane_dead}"])
+                        if dead == "1" {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(dead == "1")
+                    let opened = await fixture.action("open", peer: Int(agentPID))
+                    #expect(opened.ok)
+                    let agent = try #require(fixture.created.last)
+                    #expect(agent.id != human.id && fixture.boots == 2)
+                    #expect(!state.isClosed && state.owner == nil && state.handle.udid == udid)
+                    #expect(fixture.service.sharedSimulatorTabs.contains { $0.id == human.id })
+                    #expect(fixture.sessionTabs["work"]?.simulatorStates[human.id] === state)
+                    #expect(!fixture.probe.calls.withLock { $0.contains { $0.suffix(2) == ["shutdown", udid] } })
+
+                    _ = try await native(["kill-pane", "-t", humanID])
+                    let remaining = try await tmux.agentPaneRoute(processID: agentPID, ancestorPIDs: [agentPID])
+                    fixture.service.updateSimulatorRoutes(remaining.panes)
+                    #expect(state.isClosed && !agent.isClosed)
+                    try await wait { fixture.probe.calls.withLock { $0.contains { $0.suffix(2) == ["shutdown", udid] } } }
+                    #expect(fixture.probe.calls.withLock { $0.filter { $0.suffix(2) == ["shutdown", udid] }.count } == 1)
+                } catch {
+                    await fixture.service.shutdown()
+                    _ = try await native(["kill-server"])
+                    throw error
+                }
+                await fixture.service.shutdown()
+                _ = try await native(["kill-server"])
+            }
         }
 
         @Test

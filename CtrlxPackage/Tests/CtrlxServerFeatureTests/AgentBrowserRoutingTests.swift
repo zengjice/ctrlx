@@ -129,15 +129,15 @@
             #expect(try AgentBrowserRouting.resolve(panes: [current], matchingPaneIDs: ["%7"]).windowId == "renamed:4")
         }
 
-        private nonisolated static func row(session: String, paneID: String = "%1", shellPID: String = "100") -> String {
-            [shellPID, paneID, session, "1", "0", "codex", "/tmp", "80", "24", "1", "@1", "123:456", "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"]
+        private nonisolated static func row(session: String, paneID: String = "%1", shellPID: String = "100", dead: Bool = false) -> String {
+            [shellPID, paneID, session, "1", "0", "codex", "/tmp", "80", "24", "1", "@1", "123:456", "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003", dead ? "1" : "0"]
                 .joined(separator: String(PaneInfo.fieldSeparator))
         }
 
         @Test("Agent route returns the complete live snapshot without another tmux query")
         func completeLiveRoute() async throws {
             let calls = LockIsolated(0)
-            let rows = Self.row(session: "renamed") + "\n" + Self.row(session: "work", paneID: "%2", shellPID: "300")
+            let rows = [Self.row(session: "renamed"), Self.row(session: "work", paneID: "%2", shellPID: "300"), Self.row(session: "stopped", paneID: "%3", shellPID: "", dead: true)].joined(separator: "\n")
             let runner = ProcessRunner(run: { _, arguments, _, _ in
                 calls.withValue { $0 += 1 }
                 #expect(arguments.contains("list-panes") && arguments.contains("-a"))
@@ -149,11 +149,83 @@
                 let service = TmuxService(tmuxPath: "/usr/bin/true")
                 let route = try await service.agentPaneRoute(processID: 200, ancestorPIDs: [200, 100, 1])
                 #expect(route.pane.paneId == "%1" && route.pane.sessionName == "renamed")
-                #expect(route.panes.map(\.paneId) == ["%1", "%2"])
-                #expect(route.panes.map(\.sessionName) == ["renamed", "work"])
+                #expect(route.panes.map(\.paneId) == ["%1", "%2", "%3"])
+                #expect(route.panes.map(\.sessionName) == ["renamed", "work", "stopped"])
                 #expect(route.panes.first == route.pane && service.panes.isEmpty)
                 #expect(calls.value == 1)
                 #expect(route.pane.workspaceIdentity?.serverID == "123:456")
+            }
+        }
+
+        @Test("Stopped panes cannot block a live Agent route or act as its source", arguments: [false, true], [false, true])
+        func stoppedPaneRouting(deadSource: Bool, useAncestors: Bool) async throws {
+            let binary = try #require(ProcessInfo.processInfo.environment["CTRLX_TEST_TMUX_PATH"]
+                ?? ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"].first { FileManager.default.isExecutableFile(atPath: $0) })
+            let socket = "/tmp/ctrlx-browser-route-\(UUID().uuidString).sock"
+            try await withDependencies {
+                $0[ProcessRunner.self] = .liveValue
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                @Dependency(ProcessRunner.self) var runner
+                func native(_ arguments: [String]) async throws -> String {
+                    let result = try await runner.run(
+                        binary,
+                        ["-S", socket, "-f", "/dev/null"] + arguments,
+                        ["TMUX": "", "TMUX_PANE": ""],
+                        5
+                    )
+                    try #require(result.isSuccess, Comment(rawValue: result.stderrString))
+                    return result.stdoutString
+                }
+                _ = try await native(["new-session", "-d", "-s", "browser-route", "/bin/sleep", "60"])
+                do {
+                    let pid = try #require(try Int32(await native(["display-message", "-p", "-t", "browser-route:0", "#{pane_pid}"]).trimmingCharacters(in: .whitespacesAndNewlines)))
+                    _ = try await native(["set-option", "-g", "remain-on-exit", "on", ";", "new-window", "-d", "-t", "browser-route:1", "/usr/bin/true"])
+                    if deadSource {
+                        _ = try await native(["respawn-pane", "-k", "-t", "browser-route:0", "/usr/bin/true"])
+                    }
+                    for target in deadSource ? ["browser-route:0", "browser-route:1"] : ["browser-route:1"] {
+                        var dead = ""
+                        for _ in 0..<100 {
+                            dead = try await native(["display-message", "-p", "-t", target, "#{pane_dead}"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if dead == "1" {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        try #require(dead == "1")
+                    }
+                    let service = TmuxService(tmuxPath: binary, socketPath: socket)
+                    if deadSource {
+                        await #expect(throws: AgentBrowserRoutingError.self) {
+                            try await service.agentPaneRoute(processID: pid, ancestorPIDs: useAncestors ? [pid] : nil)
+                        }
+                    } else {
+                        let route = try await service.agentPaneRoute(processID: pid, ancestorPIDs: useAncestors ? [pid] : nil)
+                        #expect(route.pane.sessionName == "browser-route" && route.pane.windowIndex == 0)
+                        #expect(route.panes.count == 2 && Set(route.panes.map(\.windowIndex)) == [0, 1])
+                        #expect(route.panes.allSatisfy { $0.currentPath.hasPrefix("/") })
+                    }
+                } catch {
+                    _ = try await native(["kill-server"])
+                    throw error
+                }
+                _ = try await native(["kill-server"])
+            }
+        }
+
+        @Test("Invalid live pane PIDs still reject routing", arguments: ["", "invalid"])
+        func invalidLivePanePID(pid: String) async {
+            let rows = Self.row(session: "source", shellPID: pid)
+            await withDependencies {
+                $0[ProcessRunner.self] = ProcessRunner(run: { _, _, _, _ in
+                    ProcessResult(exitCode: 0, stdout: Data(rows.utf8), stderr: Data())
+                })
+            } operation: {
+                let service = TmuxService(tmuxPath: "/usr/bin/true")
+                await #expect(throws: TmuxError.self) {
+                    try await service.agentPaneRoute(processID: 200, ancestorPIDs: [100, 200])
+                }
             }
         }
 
