@@ -10,6 +10,12 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     var instance: AgentWorkflowInstance
     let text: String
     var prompt: String
+    enum ChatDelivery: String, Codable, Sendable {
+        case turn
+        case followUp
+    }
+
+    var chatDelivery: ChatDelivery?
     var status: AgentWorkflowInvocationStatus = .pending
     var nativeEvent: PluginWorkflowEvent?
     struct Attachment: Codable, Equatable, Sendable {
@@ -38,6 +44,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case instance
         case text
         case prompt
+        case chatDelivery
         case status
         case nativeEvent
         case attachments
@@ -57,6 +64,12 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
 
     var isPending: Bool {
         [.pending, .writing, .awaitingAcceptance, .running, .uncertain].contains(status)
+    }
+
+    /// A follow-up has no independent reply monitor. The draft must survive
+    /// receipt polling while its write is in flight or awaiting manual review.
+    var hasChatReceipt: Bool {
+        chatDelivery != .followUp || !isPending
     }
 
     var needsReplyRecovery: Bool {
@@ -249,11 +262,27 @@ actor AgentMessageStore {
         return messages
     }
 
+    /// Only a verified, running Chat turn in this same process can coexist
+    /// with a native follow-up. Unconfirmed writes always block further input.
+    func blockingMessage(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil) throws -> AgentMessage? {
+        let active = try pending().filter { $0.agentID == agentID }
+        if let followUp = active.first(where: { $0.chatDelivery == .followUp }) {
+            return followUp
+        }
+        return active.first { saved in
+            guard
+                let instance, saved.chatDelivery == .turn, saved.status == .running,
+                saved.nativeEvent?.kind == .submitted, saved.issue == nil, saved.instance.matchesBinding(instance),
+                saved.instance.workingDirectory == instance.workingDirectory else { return true }
+            return false
+        }
+    }
+
     func insert(_ message: AgentMessage) throws {
         guard try self.message(message.id) == nil else {
             throw AgentWorkflowError("This message already exists. It was not sent again.")
         }
-        guard try !pending().contains(where: { $0.agentID == message.agentID }) else {
+        guard try blockingMessage(for: message.agentID, following: message.chatDelivery == .followUp ? message.instance : nil) == nil else {
             throw AgentWorkflowError("This Agent has an unfinished message. Review it in its terminal before sending again.")
         }
         try save(message)

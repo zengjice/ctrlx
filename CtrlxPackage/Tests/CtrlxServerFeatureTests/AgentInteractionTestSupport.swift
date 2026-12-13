@@ -78,6 +78,13 @@ final class AgentInteractionTestSupport {
         let writer = AgentInputWriter(gate: gate, inspect: { [weak self] instance in
             guard let self, let current = observations.first(where: { $0.matchesProcess(instance) }) else { throw AgentWorkflowInspectionUnavailable() }
             return current.instance(hostID: hostID, id: instance.id)
+        }, inspectChatFollowUp: { [weak self] instance in
+            guard let self, let current = observations.first(where: { $0.matchesProcess(instance) }) else { throw AgentWorkflowInspectionUnavailable() }
+            var live = current.instance(hostID: hostID, id: instance.id)
+            if live.readiness == .busy {
+                live.readiness = .ready
+            }
+            return live
         }, submit: { [weak self] _, file, _, authorize, _ in
             guard let self else { throw CancellationError() }
             beforeWrite?()

@@ -26,6 +26,11 @@ extension AppCoordinator {
         let writer = AgentInputWriter(gate: gate, inspect: { [weak self] instance in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await inspectWorkflowInput(instance)
+        }, inspectChatFollowUp: { [weak self] instance in
+            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            let live = try await inspectWorkflowInstance(instance)
+            guard canOfferChatFollowUp(live) else { throw AgentWorkflowError("The Agent can no longer take a follow-up. Refresh its chat.") }
+            return try await inspectWorkflowReadiness(live, chatFollowUp: true)
         }, submit: { [weak self] instance, file, images, beforeWrite, imagesReady in
             guard let self, let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
                 throw AgentWorkflowError("The Agent plugin is unavailable.")

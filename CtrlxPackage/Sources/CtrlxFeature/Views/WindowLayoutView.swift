@@ -2469,6 +2469,10 @@
                     }
                 }
             }
+            .gesture(AgentChatWindowSwipe(
+                isEnabled: chatPaneIDs.contains(pane.paneId) && pane.paneId == activePaneId && !terminalInputSuspension.suspendsInput,
+                onSwitch: { selectAdjacentWindow(from: windowID, direction: $0) }
+            ))
         }
 
         // MARK: - Status Bar

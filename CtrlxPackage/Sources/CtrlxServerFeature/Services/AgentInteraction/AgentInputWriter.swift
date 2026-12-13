@@ -7,12 +7,15 @@ import Foundation
 final class AgentInputWriter {
     typealias Submit = @MainActor @Sendable (AgentWorkflowInstance, URL, [URL], @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void, @escaping @MainActor @Sendable ([Int]) async throws -> Void) async throws -> Void
     let gate: AgentWorkflowInputGate
-    private let inspect: @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    typealias Inspect = @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    private let inspect: Inspect
+    private let inspectChatFollowUp: Inspect?
     private let submit: Submit
 
-    init(gate: AgentWorkflowInputGate, inspect: @escaping @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance, submit: @escaping Submit) {
+    init(gate: AgentWorkflowInputGate, inspect: @escaping Inspect, inspectChatFollowUp: Inspect? = nil, submit: @escaping Submit) {
         self.gate = gate
         self.inspect = inspect
+        self.inspectChatFollowUp = inspectChatFollowUp
         self.submit = submit
     }
 
@@ -30,6 +33,7 @@ final class AgentInputWriter {
         file: URL,
         images: [URL],
         claim: AgentWorkflowInputGate.Claim,
+        chatFollowUp: Bool = false,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
         validate: (@Sendable () async throws -> Void)? = nil,
         configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)? = nil,
@@ -38,7 +42,16 @@ final class AgentInputWriter {
         var committed = false
         do {
             try await gate.workflow(claim) { @MainActor in
-                let live = try await self.inspect(instance)
+                let live: AgentWorkflowInstance
+                if chatFollowUp {
+                    guard
+                        let inspectChatFollowUp = self.inspectChatFollowUp, !instance.conversationID.isEmpty,
+                        instance.readiness == .busy else { throw AgentWorkflowError("Refresh the Agent before sending a follow-up.") }
+                    live = try await inspectChatFollowUp(instance)
+                    guard live.workingDirectory == instance.workingDirectory else { throw AgentWorkflowError("The Agent's directory changed.") }
+                } else {
+                    live = try await self.inspect(instance)
+                }
                 guard live.matchesBinding(instance), live.capabilityIssue == nil, live.readiness == .ready else {
                     throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
                 }

@@ -101,12 +101,14 @@ extension AppCoordinator {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= AgentChatWire.maximumInputBytes else {
                 throw AgentWorkflowError("Enter a message no larger than 32 KB.")
             }
-            try await messages.send(.init(id: id, instance: current, text: text))
-            let saved = try await messages.store.message(id)
-            response.acceptedMessageID = saved?.id
-            response.acceptedMessageFailed = saved?.status == .failed || saved?.status == .cancelled
+            let followUp = request.expectedInstance?.readiness == .busy && current.readiness == .busy
+            try await messages.sendChat(id: id, instance: current, text: text, followUp: followUp)
+            if let saved = try await messages.store.message(id), saved.hasChatReceipt {
+                response.acceptedMessageID = saved.id
+                response.acceptedMessageFailed = saved.status == .failed || saved.status == .cancelled
+            }
         case let .receipt(id):
-            if let saved = try await messages.store.message(id), saved.instance.matchesConversation(current) || saved.instance.matchesBinding(current) {
+            if let saved = try await messages.store.message(id), saved.hasChatReceipt, saved.instance.matchesConversation(current) || saved.instance.matchesBinding(current) {
                 response.acceptedMessageID = saved.id
                 response.acceptedMessageFailed = saved.status == .failed || saved.status == .cancelled
             }
@@ -213,9 +215,12 @@ extension AppCoordinator {
             snapshot.historyRevision = history.revision
             snapshot.historySyncing = history.syncing ? true : nil
             snapshot.historyInvalidated = history.invalidAnchor ? true : nil
-            snapshot.inputIssue = try await messages.availability(latest.agentID) ?? latest.inputIssue ?? latest.capabilityIssue
-            snapshot.pendingMessage = try await messages.pendingChatMessage(for: latest.agentID)
-            if latest.readiness != .ready, snapshot.inputIssue == nil {
+            let following = canOfferChatFollowUp(latest) ? latest : nil
+            snapshot.inputIssue = try await messages.availability(latest.agentID, following: following) ?? latest.inputIssue ?? latest.capabilityIssue
+            snapshot.pendingMessage = try await messages.pendingChatMessage(for: latest.agentID, following: following)
+            if following != nil, snapshot.inputIssue == nil, snapshot.pendingMessage == nil {
+                snapshot.canSendWhileBusy = true
+            } else if latest.readiness != .ready, snapshot.inputIssue == nil {
                 snapshot.inputIssue = "The Agent is working, waiting for input, or has a terminal draft. Your chat draft is kept."
             }
             if let store = agentWorkflowStore {
@@ -239,6 +244,14 @@ extension AppCoordinator {
             )
         }
         return try fitAgentChatResponse(response, commandID: commandID, senderKeyID: senderKeyID)
+    }
+
+    func canOfferChatFollowUp(_ instance: AgentWorkflowInstance) -> Bool {
+        guard
+            instance.readiness == .busy, !instance.conversationID.isEmpty, instance.capabilityIssue == nil,
+            let pane = windowManager.paneStates[instance.paneID], let session = pane.agentSession,
+            session.state.isActiveWorking, !session.needsHumanResponse, pane.editorSession == nil else { return false }
+        return recoveredWorkspaceDrafts.localDrafts(paneID: instance.paneID).isEmpty
     }
 
     private func validateChatTarget(_ target: AgentChatTarget, instance: AgentWorkflowInstance) throws {

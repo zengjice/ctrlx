@@ -85,6 +85,10 @@ swipe, without changing the leading-edge recognizer. Selection disables switchin
 Wide content scrolls normally until the corresponding edge: right drags can
 navigate only at the left edge, and left drags only at the right edge (including
 adjusted content insets). Reaching an edge mid-drag does not switch a Window.
+In Agent Chat the active pane applies the same direction and distance rules to
+the conversation. A horizontal drag in a wide code block or table stays with
+WebKit. Text selection, the composer, question forms and attachment controls
+keep their own gestures. Only the visible mode handles the drag.
 Keyboard controls and Files/browser/simulator content are not Window-swipe targets.
 For pane-linked content, the top title button provides a separate horizontal swipe:
 64 points on release selects the adjacent child as shown in Tabs, and either

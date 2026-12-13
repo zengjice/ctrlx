@@ -1,9 +1,33 @@
 import Foundation
 import Testing
 @testable import CtrlxFeature
+#if os(iOS)
+    import WebKit
+#endif
 
 @Suite("Terminal Window swipe policy")
 struct TerminalWindowSwipePolicyTests {
+    #if os(iOS)
+        @Test("Chat drags preserve Back, the composer, text selection and horizontal code scrolling")
+        @MainActor
+        func chatViewport() {
+            let web = WKWebView(frame: .init(x: 0, y: 0, width: 320, height: 400))
+            let viewport = AgentChatWindowSwipe.Coordinator.conversationViewport
+            #expect(viewport(web.scrollView, 100) === web.scrollView)
+            #expect(viewport(web.scrollView, 32) == nil)
+            #expect(viewport(UITextView(), 100) == nil)
+            let code = UIScrollView(frame: web.bounds)
+            web.scrollView.addSubview(code)
+            code.contentSize = .init(width: 900, height: 100)
+            #expect(viewport(code, 100) == nil)
+            let selected = UITextView(frame: web.bounds)
+            selected.text = "Keep selection"
+            selected.selectedRange = NSRange(location: 0, length: 4)
+            web.scrollView.addSubview(selected)
+            #expect(viewport(selected, 100) == nil)
+        }
+    #endif
+
     @Test("Stationary, vertical and diagonal drags do not claim navigation", arguments: [
         CGPoint(x: 0, y: 0),
         CGPoint(x: 0, y: 20), CGPoint(x: 0, y: -20),

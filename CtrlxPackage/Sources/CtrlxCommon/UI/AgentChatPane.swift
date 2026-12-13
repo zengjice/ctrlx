@@ -127,6 +127,7 @@ struct AgentChatConversationView: View {
     @State private var endingBefore: UUID?
     @State private var expanded: [String: String] = [:]
     @State private var issue: String?
+    @State private var rejectedSend: OrbieChatSendAttempt?
     @State private var working = false
     @State private var refreshToken: UUID?
     @State private var refreshRevision = 0
@@ -188,8 +189,20 @@ struct AgentChatConversationView: View {
         (controls != nil || verified) && controlsIssue == nil && endpoint.isReady && endpoint.isSupported && !working
     }
 
+    private var sendState: AgentChatSnapshot? {
+        guard
+            canOperate, controlsIssue == nil, let snapshot, let state = interaction,
+            state.hostID == snapshot.hostID, state.instance.matchesBinding(snapshot.instance),
+            state.instance.workingDirectory == snapshot.instance.workingDirectory,
+            state.workflowID == nil, state.form == nil, pendingQuestionCount == 0,
+            state.inputIssue == nil, state.pendingMessage == nil,
+            state.instance.readiness == .ready || (state.instance.readiness == .busy && state.canSendWhileBusy == true)
+        else { return nil }
+        return state
+    }
+
     private var canSend: Bool {
-        canOperate && !uploading && snapshot?.instance.readiness == .ready && snapshot?.inputIssue == nil && snapshot?.pendingMessage == nil && draft.attempt == nil
+        sendState != nil && !uploading && draft.attempt == nil
             && !draft.messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.messageText.utf8.count <= AgentChatWire.maximumInputBytes
     }
 
@@ -436,14 +449,18 @@ struct AgentChatConversationView: View {
                     Button("Discard…") { confirmsDiscard = true }.disabled(working)
                 }
             }
-            if verified, let reason = snapshot?.inputIssue {
+            if verified, let snapshot, let rejectedSend, rejectedSend.text == draft.messageText, rejectedSend.instance.matchesBinding(snapshot.instance) {
+                Text("The Agent could not accept this message. Your draft was kept. Check its terminal before trying again.")
+                    .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("agent-chat-send-rejected")
+            }
+            if verified, let reason = interaction?.inputIssue {
                 HStack {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     Button("Terminal", action: openTerminal)
                 }
             }
-            if verified, let pending = snapshot?.pendingMessage {
+            if verified, let pending = interaction?.pendingMessage {
                 HStack {
                     Text("A saved message is still waiting, possibly from an earlier Agent process.").font(.caption).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
@@ -461,7 +478,7 @@ struct AgentChatConversationView: View {
                         .id(endpoint.id + ":" + scope)
                         .frame(minHeight: 44)
                 #endif
-                if snapshot?.instance.readiness == .busy, snapshot?.workflowID == nil {
+                if interaction?.instance.readiness == .busy, interaction?.workflowID == nil, !canSend {
                     Button { confirmsInterrupt = true } label: { Symbols.stopFill.image.frame(width: 44, height: 44) }
                         .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
                 } else {
@@ -651,9 +668,10 @@ struct AgentChatConversationView: View {
     }
 
     private func send() {
-        guard canSend, let state = snapshot else { return }
+        guard canSend, let state = sendState else { return }
         do {
             let attempt = try drafts.beginSend(host: endpoint.id, conversation: scope, hostID: state.hostID, instance: state.instance)
+            rejectedSend = nil
             submit(attempt)
         } catch { issue = error.localizedDescription }
     }
@@ -686,6 +704,9 @@ struct AgentChatConversationView: View {
 
     private func acknowledge(_ response: AgentChatResponse, conversation: String) {
         if let id = response.acceptedMessageID {
+            if response.acceptedMessageFailed == true, conversation == scope, let attempt = draft.attempt, attempt.id == id {
+                rejectedSend = attempt
+            }
             drafts.acknowledge(id, failed: response.acceptedMessageFailed == true, host: endpoint.id, conversation: conversation)
         }
     }

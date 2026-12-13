@@ -157,12 +157,23 @@ actor AgentMessageService {
         })
     }
 
-    func availability(_ agentID: AgentID) async throws -> String? {
+    func availability(_ agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> String? {
         guard !stopped else { return "Agent messaging is shutting down." }
-        if let pending = try await store.pending().first(where: { $0.agentID == agentID }) {
+        if let pending = try await store.blockingMessage(for: agentID, following: instance) {
             return pending.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
         }
         return try await occupied(agentID)
+    }
+
+    func sendChat(id: UUID, instance: AgentWorkflowInstance, text: String, followUp: Bool) async throws {
+        var message = AgentMessage(id: id, instance: instance, text: text)
+        message.chatDelivery = followUp ? .followUp : .turn
+        // A CLI may steer the running turn or queue the text. It need not
+        // produce a new submission hook, so leave reply ownership unchanged.
+        if followUp {
+            message.prompt = text
+        }
+        try await send(message)
     }
 
     func send(_ message: AgentMessage, inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
@@ -188,14 +199,19 @@ actor AgentMessageService {
         }
         do {
             try await store.update(message.id) { $0.status = .writing }
-            try await writer.write(instance: message.instance, file: file, images: [], claim: claim, authorize: { [occupied, store] in
+            try await writer.write(instance: message.instance, file: file, images: [], claim: claim, chatFollowUp: message.chatDelivery == .followUp, authorize: { [occupied, store] in
                 if let issue = try await occupied(message.agentID) {
                     throw AgentWorkflowError(issue)
                 }
                 return try await store.authorize(message.id)
             }, validate: validate)
             try await store.update(message.id) {
-                if $0.status == .writing {
+                guard $0.status == .writing else { return }
+                if $0.chatDelivery == .followUp {
+                    // This is a terminal delivery receipt, never a verified Agent answer.
+                    $0.status = .succeeded
+                    $0.completedAt = Date()
+                } else {
                     $0.status = .awaitingAcceptance
                 }
             }
@@ -245,8 +261,8 @@ actor AgentMessageService {
         acknowledgements.removeValue(forKey: id)?.cancel()
     }
 
-    func pendingChatMessage(for agentID: AgentID) async throws -> AgentChatPendingMessage? {
-        try await store.pending().first { $0.agentID == agentID }.map { .init(id: $0.id, instance: $0.instance) }
+    func pendingChatMessage(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> AgentChatPendingMessage? {
+        try await store.blockingMessage(for: agentID, following: instance).map { .init(id: $0.id, instance: $0.instance) }
     }
 
     func stopWaiting(_ pending: AgentChatPendingMessage, for current: AgentWorkflowInstance) async throws {
@@ -261,7 +277,7 @@ actor AgentMessageService {
 
     func receive(_ event: PluginEvent, peer: PluginIngressPeer) async throws {
         guard !stopped, let native = event.workflow else { return }
-        for message in try await store.pending() where AgentReplyEvidence.owns(event, instance: message.instance, peer: peer) {
+        for message in try await store.pending() where message.chatDelivery != .followUp && AgentReplyEvidence.owns(event, instance: message.instance, peer: peer) {
             if native.kind == .submitted {
                 guard
                     AgentReplyEvidence.submission(native, prompt: message.prompt, acceptedTurnID: message.nativeEvent?.nativeTurnID),

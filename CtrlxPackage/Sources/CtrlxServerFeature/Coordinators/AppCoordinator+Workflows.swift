@@ -304,7 +304,7 @@ extension AppCoordinator {
         return try await inspectWorkflowReadiness(live)
     }
 
-    func inspectWorkflowReadiness(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+    func inspectWorkflowReadiness(_ instance: AgentWorkflowInstance, chatFollowUp: Bool = false) async throws -> AgentWorkflowInstance {
         var live = instance
         live.inputIssue = nil
         guard live.capabilityIssue == nil else { return live }
@@ -313,13 +313,13 @@ extension AppCoordinator {
             let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
             throw AgentWorkflowError("The Agent is no longer available.")
         }
-        if pane.agentSession?.state.openForm != nil {
+        if pane.agentSession?.state.openForm != nil || (chatFollowUp && pane.agentSession?.hasPendingQuestions == true) {
             live.readiness = .awaitingHuman
         } else if try await agentWorkflowStore?.hasAskedQuestion(for: live) == true {
             live.readiness = .busy
         } else if try await agentWorkflowStore?.isStagingInput(for: live) == true {
             live.readiness = .busy
-        } else if pane.agentSession?.state.isActiveWorking == true {
+        } else if !chatFollowUp && pane.agentSession?.state.isActiveWorking == true {
             live.readiness = .busy
         } else if pane.editorSession != nil || !recoveredWorkspaceDrafts.localDrafts(paneID: instance.paneID).isEmpty {
             live.readiness = .draft

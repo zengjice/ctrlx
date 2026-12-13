@@ -137,6 +137,8 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var historyInvalidated: Bool?
     public var historyPageID: UUID?
     public var historyUnchanged: Bool?
+    /// Only explicitly supported Hosts can accept native input during a running turn.
+    public var canSendWhileBusy: Bool?
     public var inputIssue: String?
     public var pendingMessage: AgentChatPendingMessage?
     public var workflowID: UUID?

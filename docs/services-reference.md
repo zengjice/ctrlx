@@ -2738,6 +2738,19 @@ Sending uses `AgentMessageService` and `AgentInputWriter`, including the existin
 empty-composer check and human-input generation guard. An uncertain send keeps
 its durable request ID and offers receipt checking; it is never automatically
 replayed. The chat draft is independent of a draft already in the native TUI.
+For a verified working conversation the Host can advertise `canSendWhileBusy`.
+Chat shows Send for a valid draft and Interrupt when the draft is empty. An
+older Host omits the flag and retains its idle-only send behavior. Before
+writing a follow-up the Host checks the same Agent process, conversation,
+directory, empty native input and human-input generation. A running Chat turn
+can accept more text after its native submission is confirmed. Workflow
+reservations, questions, drafts and unresolved deliveries still block writes.
+
+The Host submits the follow-up directly to the CLI, which can steer the current
+turn or queue another one. Its request ID records terminal delivery only.
+The original reply monitor keeps its turn and native history supplies any new
+messages. A lost write result requires an explicit check before another send.
+
 Snapshots separately expose the pending delivery that reserves the stable pane,
 even when its original process has been replaced and its history is not shown.
 Stop Waiting requires confirmation, the current Host/pane binding and the saved

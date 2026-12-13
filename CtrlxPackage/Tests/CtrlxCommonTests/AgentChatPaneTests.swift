@@ -23,6 +23,7 @@
             var mode: Bool?
             var supported = true
             var failSend = false
+            var rejectSend = false
             var failReceipt = false
             var receiptIDs: Set<UUID> = []
             var holdHistory = false
@@ -108,6 +109,7 @@
                     }
                     if case let .send(id, _) = request.operation {
                         response.acceptedMessageID = id
+                        response.acceptedMessageFailed = self.rejectSend
                     }
                     if case let .stopWaiting(pending) = request.operation {
                         guard self.state.pendingMessage == pending else { throw AgentWorkflowError("The saved message changed") }
@@ -587,6 +589,70 @@
                 try await wait { fixture.mode == false }
                 #expect(fixture.terminalVisible && fixture.sends == 0)
                 #expect(editor(in: host)?.focusID == nil)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity", "traex"])
+        func busyAgentOffersSendOnlyWithHostSupportAndNoQuestion(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.instance.readiness = .busy
+            fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                _ = try await webView(in: host)
+                let editor = try #require(editor(in: host))
+                editor.insertText("Add this detail", replacementRange: .init(location: NSNotFound, length: 0))
+                editor.send?()
+                #expect(fixture.sends == 0)
+                fixture.state.canSendWhileBusy = true
+                fixture.state.pendingQuestionCount = 1
+                try await wait("question") { self.accessible("agent-chat-native-question", in: host) != nil }
+                editor.send?()
+                #expect(fixture.sends == 0)
+                fixture.state.pendingQuestionCount = 0
+                try await wait("native follow-up") { self.accessible("agent-chat-send", in: host) != nil }
+                try press(#require(accessible("agent-chat-send", in: host)))
+                try await wait("follow-up receipt") { fixture.sends == 1 && editor.string.isEmpty }
+                #expect(fixture.requests.contains {
+                    if case let .send(_, text) = $0.operation {
+                        return text == "Add this detail" && $0.expectedInstance?.readiness == .busy
+                    }
+                    return false
+                })
+                #expect(self.accessible("agent-chat-send", in: host) == nil)
+            }
+        }
+
+        @Test
+        func rejectedFollowUpKeepsTheDraftAndRequiresAnotherSend() async throws {
+            let fixture = Fixture(plugin: "codex")
+            fixture.instance.readiness = .busy
+            fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.state.canSendWhileBusy = true
+            fixture.rejectSend = true
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                _ = try await webView(in: host)
+                let editor = try #require(editor(in: host))
+                editor.insertText("Keep me", replacementRange: .init(location: NSNotFound, length: 0))
+                try await wait { self.accessible("agent-chat-send", in: host) != nil }
+                editor.send?()
+                try await wait("blocked follow-up") { self.accessible("agent-chat-send-rejected", in: host) != nil }
+                #expect(fixture.sends == 1 && editor.string == "Keep me")
+                fixture.rejectSend = false
+                editor.send?()
+                try await wait("explicit retry") { fixture.sends == 2 && editor.string.isEmpty }
+                #expect(self.accessible("agent-chat-send-rejected", in: host) == nil)
             }
         }
 
