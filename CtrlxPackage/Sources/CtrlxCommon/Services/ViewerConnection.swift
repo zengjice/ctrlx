@@ -103,6 +103,10 @@ final public class ViewerConnection: Identifiable {
         await relayClient.disconnect()
     }
 
+    public func reconnect() async {
+        await relayClient.reconnect()
+    }
+
     /// Immediately attempt to reconnect (used when app becomes active)
     public func reconnectImmediately() async {
         await relayClient.reconnectImmediately()

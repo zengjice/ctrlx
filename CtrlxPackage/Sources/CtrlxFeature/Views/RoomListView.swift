@@ -263,7 +263,11 @@
                 }
             }
             .refreshable {
-                await connectionManager.requestAllSessionStates()
+                guard let serverURL = URL(string: settings.externalServerURL) else { return }
+                await connectionManager.refresh(
+                    pairedHosts: settings.pairedHosts, serverURL: serverURL,
+                    deviceId: settings.deviceId, deviceName: settings.deviceName
+                )
             }
         }
 

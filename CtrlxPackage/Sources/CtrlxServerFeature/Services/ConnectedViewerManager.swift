@@ -243,6 +243,16 @@ final public class ConnectedViewerManager {
         logger.info("Disconnected from viewer: \(connection.viewerName)")
     }
 
+    /// Reconnect one paired Viewer without retiring any other device's socket.
+    public func reconnect(to viewerID: String) async {
+        guard let viewer = settings?.pairedViewers.first(where: { $0.id == viewerID }) else { return }
+        if let connection = connections[viewerID] {
+            await connection.reconnect()
+        } else {
+            await connect(to: viewer)
+        }
+    }
+
     /// Disconnect from all viewers.
     public func disconnectAll() async {
         logger.info("Disconnecting from all viewers")

@@ -33,6 +33,14 @@
                                 host: host,
                                 connection: connectionManager.connection(for: host.id),
                                 showUsername: settings.hasDuplicateHostName(for: host),
+                                onReconnect: {
+                                    guard let url = URL(string: settings.externalServerURL) else { return }
+                                    Task {
+                                        await connectionManager.reconnect(
+                                            to: host, serverURL: url, deviceId: settings.deviceId, deviceName: settings.deviceName
+                                        )
+                                    }
+                                },
                                 onEdit: { hostToEdit = host }
                             )
                             .accessibilityIdentifier("host-row")
@@ -125,8 +133,6 @@
 
             hostToDelete = nil
         }
-
-
     }
 
     // MARK: - Host Row View
@@ -136,6 +142,7 @@
         let host: PairedHost
         let connection: ViewerConnection?
         var showUsername = false
+        let onReconnect: () -> Void
         let onEdit: () -> Void
 
         @State private var isRequestingUpdate = false
@@ -216,11 +223,14 @@
                     }
                 }
             }
+            .contextMenu {
+                Button("Reconnect", action: onReconnect)
+                    .accessibilityIdentifier("host-reconnect")
+            }
             .padding(.vertical, 4)
         }
 
-        @ViewBuilder
-        private var updateStatus: some View {
+        @ViewBuilder private var updateStatus: some View {
             if let update = appUpdate {
                 switch update.phase {
                 case .available:

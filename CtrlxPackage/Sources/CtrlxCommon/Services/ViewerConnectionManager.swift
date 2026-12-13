@@ -224,6 +224,38 @@ final public class ViewerConnectionManager {
         logger.info("Disconnected from host: \(connection.hostName)")
     }
 
+    /// Replace just the selected Host connection, or connect it if absent.
+    public func reconnect(to host: PairedHost, serverURL: URL, deviceId: String, deviceName: String) async {
+        if let connection = connections[host.id] {
+            await connection.reconnect()
+        } else {
+            await connect(to: host, serverURL: serverURL, deviceId: deviceId, deviceName: deviceName)
+        }
+    }
+
+    /// Refresh online Hosts and attempt recovery for every offline paired Host.
+    public func refresh(pairedHosts: [PairedHost], serverURL: URL, deviceId: String, deviceName: String) async {
+        await withTaskGroup(of: Void.self) { group in
+            for host in pairedHosts {
+                group.addTask {
+                    await self.refreshHost(host, serverURL: serverURL, deviceId: deviceId, deviceName: deviceName)
+                }
+            }
+        }
+    }
+
+    private func refreshHost(_ host: PairedHost, serverURL: URL, deviceId: String, deviceName: String) async {
+        if let connection = connections[host.id] {
+            if connection.isHostConnected {
+                await connection.requestSessionState()
+            } else {
+                await connection.reconnectImmediately()
+            }
+        } else {
+            await connect(to: host, serverURL: serverURL, deviceId: deviceId, deviceName: deviceName)
+        }
+    }
+
     /// Disconnect from all hosts.
     public func disconnectAll() async {
         logger.info("Disconnecting from all hosts")

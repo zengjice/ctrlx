@@ -802,6 +802,31 @@ See [runtime boundaries](streaming-architecture.md#4-remote-streaming-mac--serve
 - Auto-reconnects with exponential backoff
 - Routes encrypted agent state, commands/responses, terminal streams and session snapshots
 
+Host and Viewer sockets use `RelayHandshakeRecovery` independently of ping/pong.
+An unconfirmed registration or peer handshake refreshes registration and resends
+Hello after 5 and 10 seconds. At 15 seconds, an unconfirmed registration or a
+peer observed online without a compatible Hello retires only that socket and
+uses the existing reconnection backoff. Stored pairing keys alone do not imply
+that the peer is online. When there is no peer presence, bounded registration
+refreshes stop and a later connection notification starts a new handshake.
+Repeated registration replies do not extend a pending deadline. A blocked retry
+send cannot block that deadline. Recovery completes only after both registration
+confirmation and a compatible Hello. On Viewers, Host departure stops
+peer-handshake recovery but does not abandon an unconfirmed registration. Socket
+cleanup clears peer readiness before reconnecting; cleanup and terminal
+access/version errors cancel recovery. Socket identity and generation checks
+reject callbacks from retired connections.
+
+Remote Access → Paired Viewers → the device menu → Reconnect replaces just the
+selected Viewer's connection. Remote Hosts on Mac exposes the equivalent Host
+menu action. On iOS, long-press a row in Settings → Hosts & Connection → Paired
+Hosts to reconnect it. Pairing records and Agent/tmux tasks are retained.
+Pull-to-refresh on the iOS Room list requests fresh state from online Hosts,
+refreshes presence or resumes backoff for offline connections, and connects
+paired Hosts missing from the connection manager. Each Host refresh runs
+independently so a stalled recovery does not delay another Host. Automatic recovery continues
+to respect version/access restrictions, and online Hosts keep their sockets.
+
 ### PairingManager (`CtrlxServerFeature/Services/PairingManager.swift`)
 
 `@Observable @MainActor` managing device pairing.

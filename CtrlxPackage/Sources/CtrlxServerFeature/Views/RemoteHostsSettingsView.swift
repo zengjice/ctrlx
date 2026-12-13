@@ -77,8 +77,7 @@ public struct RemoteHostsSettingsView: View {
 
     // MARK: - Connection Status Row
 
-    @ViewBuilder
-    private var connectionStatusRow: some View {
+    @ViewBuilder private var connectionStatusRow: some View {
         let hostManager = coordinator.viewerConnectionManager
         let anyConnected = hostManager?.anyHostConnected ?? false
         let isConnecting = hostManager?.isConnecting ?? false
@@ -117,8 +116,7 @@ public struct RemoteHostsSettingsView: View {
         .padding(.vertical, 4)
     }
 
-    @ViewBuilder
-    private var connectionActionButton: some View {
+    @ViewBuilder private var connectionActionButton: some View {
         let hostManager = coordinator.viewerConnectionManager
         let anyConnected = hostManager?.anyHostConnected ?? false
         let isConnecting = hostManager?.isConnecting ?? false
@@ -152,8 +150,7 @@ public struct RemoteHostsSettingsView: View {
 
     // MARK: - Paired Hosts Content
 
-    @ViewBuilder
-    private var pairedHostsContent: some View {
+    @ViewBuilder private var pairedHostsContent: some View {
         if settings.pairedHosts.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 Text("No hosts paired")
@@ -176,6 +173,14 @@ public struct RemoteHostsSettingsView: View {
                     host: host,
                     connection: coordinator.viewerConnectionManager?.connection(for: host.id),
                     showUsername: settings.hasDuplicateHostName(for: host),
+                    onReconnect: {
+                        guard let url = URL(string: settings.externalServerURL) else { return }
+                        Task {
+                            await coordinator.viewerConnectionManager?.reconnect(
+                                to: host, serverURL: url, deviceId: settings.deviceId, deviceName: deviceNameClient.current()
+                            )
+                        }
+                    },
                     onEdit: {
                         hostToEdit = host
                     },
@@ -225,6 +230,7 @@ private struct HostRow: View {
     let host: PairedHost
     let connection: ViewerConnection?
     var showUsername = false
+    let onReconnect: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
 
@@ -260,6 +266,8 @@ private struct HostRow: View {
             }
 
             Menu {
+                Button("Reconnect", action: onReconnect)
+                    .accessibilityIdentifier("host-reconnect")
                 Button("Edit Name", action: onEdit)
                 if supportsUpdateCheck {
                     Button {
@@ -287,8 +295,7 @@ private struct HostRow: View {
         .padding(.vertical, 4)
     }
 
-    @ViewBuilder
-    private var updateStatus: some View {
+    @ViewBuilder private var updateStatus: some View {
         if let update = appUpdate {
             switch update.phase {
             case .available:
@@ -393,8 +400,7 @@ private struct HostRow: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionIndicator: some View {
+    @ViewBuilder private var connectionIndicator: some View {
         if let connection, connection.hostSubscriptionInactive {
             Symbols.exclamationmarkTriangle.image
                 .foregroundStyle(.orange)
@@ -420,8 +426,7 @@ private struct HostRow: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionStatusText: some View {
+    @ViewBuilder private var connectionStatusText: some View {
         if let connection, connection.hostSubscriptionInactive {
             Text("Host's subscription expired")
                 .foregroundStyle(.orange)

@@ -67,8 +67,7 @@ public struct RemoteAccessSettingsView: View {
 
     // MARK: - Connection Status Row
 
-    @ViewBuilder
-    private var reviewInvitationContent: some View {
+    @ViewBuilder private var reviewInvitationContent: some View {
         if let pending = pairingManager.pendingReviewInvitation {
             LabeledContent("Relay", value: pending.serverURL)
             LabeledContent("Redeem before") {
@@ -104,8 +103,7 @@ public struct RemoteAccessSettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionStatusRow: some View {
+    @ViewBuilder private var connectionStatusRow: some View {
         let connectionManager = coordinator.connectedViewerManager
         let combinedState = connectionManager?.combinedState ?? .disconnected
 
@@ -156,8 +154,7 @@ public struct RemoteAccessSettingsView: View {
         state.statusText
     }
 
-    @ViewBuilder
-    private var connectionActionButton: some View {
+    @ViewBuilder private var connectionActionButton: some View {
         let connectionManager = coordinator.connectedViewerManager
         let combinedState = connectionManager?.combinedState ?? .disconnected
 
@@ -187,8 +184,7 @@ public struct RemoteAccessSettingsView: View {
 
     // MARK: - Paired Devices Content
 
-    @ViewBuilder
-    private var pairedViewersContent: some View {
+    @ViewBuilder private var pairedViewersContent: some View {
         switch pairingManager.state {
         case .idle:
             if pairingManager.hasPairedViewers {
@@ -212,12 +208,14 @@ public struct RemoteAccessSettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private var pairedViewersListView: some View {
+    @ViewBuilder private var pairedViewersListView: some View {
         ForEach(pairingManager.pairedViewers) { viewer in
             ViewerRow(
                 viewer: viewer,
                 connection: coordinator.connectedViewerManager?.connection(for: viewer.id),
+                onReconnect: {
+                    Task { await coordinator.connectedViewerManager?.reconnect(to: viewer.id) }
+                },
                 onUnpair: {
                     Task {
                         await pairingManager.unpair(deviceId: viewer.id)
@@ -346,6 +344,7 @@ public struct RemoteAccessSettingsView: View {
 private struct ViewerRow: View {
     let viewer: PairedViewer
     let connection: ConnectedViewer?
+    let onReconnect: () -> Void
     let onUnpair: () -> Void
     @State private var showUnpairConfirmation = false
 
@@ -370,6 +369,8 @@ private struct ViewerRow: View {
                 .foregroundStyle(.secondary)
 
             Menu {
+                Button("Reconnect", action: onReconnect)
+                    .accessibilityIdentifier("viewer-reconnect")
                 Button("Unpair…", role: .destructive) { showUnpairConfirmation = true }
             } label: {
                 Symbols.ellipsisCircle.image
@@ -387,8 +388,7 @@ private struct ViewerRow: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionIndicator: some View {
+    @ViewBuilder private var connectionIndicator: some View {
         if let connection {
             switch connection.state {
             case .connected where connection.isViewerConnected:
@@ -411,8 +411,7 @@ private struct ViewerRow: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionStatusText: some View {
+    @ViewBuilder private var connectionStatusText: some View {
         if let connection {
             switch connection.state {
             case .connected where connection.isViewerConnected:

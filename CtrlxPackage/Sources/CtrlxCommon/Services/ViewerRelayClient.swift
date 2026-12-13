@@ -273,6 +273,10 @@ final public class ViewerRelayClient {
 
     /// Task for retrying registration (handles server-side race condition)
     private var registrationRetryTask: Task<Void, Never>?
+    private let handshakeRecovery = RelayHandshakeRecovery()
+    private let handshakeRetryInterval: Duration
+    private var reconnectingManually = false
+    private var disconnectRevision: UInt64 = 0
     private var connectionGeneration = ConnectionGeneration()
     private var activeSendCount = 0
     private var activeSendBytes = 0
@@ -387,9 +391,10 @@ final public class ViewerRelayClient {
     /// - Parameters:
     ///   - pingIntervalSeconds: Seconds between keep-alive pings (default matches production).
     ///   - pongTimeoutSeconds: Seconds to await a pong before declaring the socket half-open.
-    public init(pingIntervalSeconds: Int = 20, pongTimeoutSeconds: Int = 10) {
+    public init(pingIntervalSeconds: Int = 20, pongTimeoutSeconds: Int = 10, handshakeRetryInterval: Duration = .seconds(5)) {
         self.pingIntervalSeconds = pingIntervalSeconds
         self.pongTimeoutSeconds = pongTimeoutSeconds
+        self.handshakeRetryInterval = handshakeRetryInterval
     }
 
     private func setState(_ newState: ConnectionState) {
@@ -490,10 +495,22 @@ final public class ViewerRelayClient {
 
     /// Disconnect from the relay server
     public func disconnect() async {
+        disconnectRevision &+= 1
         relayAccessRestriction = nil
         shouldReconnect = false
         await cleanupConnection()
         setState(.disconnected)
+    }
+
+    /// Replace only this Host's socket, retaining its pairing.
+    public func reconnect() async {
+        guard !reconnectingManually else { return }
+        reconnectingManually = true
+        defer { reconnectingManually = false }
+        let revision = disconnectRevision &+ 1
+        await disconnect()
+        guard disconnectRevision == revision else { return }
+        await enableReconnectAndRetry()
     }
 
     /// Reset reconnection backoff and immediately attempt to reconnect.
@@ -508,7 +525,7 @@ final public class ViewerRelayClient {
         }
 
         if state.isConnected {
-            guard !isHostConnected else {
+            guard !viewerRegistrationConfirmed || !isHostConnected else {
                 logger.debug("Relay and Host are already connected")
                 return
             }
@@ -1218,6 +1235,32 @@ final public class ViewerRelayClient {
 
     // MARK: - Private Methods
 
+    private func startHandshakeRecovery() {
+        if viewerRegistrationConfirmed, isHostConnected {
+            handshakeRecovery.cancel()
+            return
+        }
+        guard shouldReconnect, state.isConnected || state == .connecting, let socket = webSocketTask else { return }
+        let generation = connectionGeneration.current
+        handshakeRecovery.start(interval: handshakeRetryInterval) { [weak self, weak socket] attempt in
+            guard
+                let self, let socket, !Task.isCancelled, self.shouldReconnect,
+                self.state.isConnected || self.state == .connecting,
+                !self.viewerRegistrationConfirmed || !self.isHostConnected,
+                self.webSocketTask === socket, self.connectionGeneration.isCurrent(generation)
+            else { return }
+            if attempt == 3 {
+                guard !self.viewerRegistrationConfirmed || self.peerConnection != nil else { return }
+                self.logger.warning("Host handshake timed out; replacing this Relay connection")
+                await self.handleDisconnection(failedTask: socket, generation: generation)
+                return
+            }
+            await self.sendViewerRegistration()
+            guard !Task.isCancelled, self.webSocketTask === socket, self.connectionGeneration.isCurrent(generation) else { return }
+            await self.sendPeerHello()
+        }
+    }
+
     private func performConnect() async {
         guard
             let serverURL, let pairId, let deviceId, let deviceName,
@@ -1293,6 +1336,7 @@ final public class ViewerRelayClient {
                 publicKeyId: publicKeyId
             )
         )
+        startHandshakeRecovery()
         guard await send(registerMessage, using: task, generation: generation) else { return }
         guard connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
 
@@ -1478,6 +1522,7 @@ final public class ViewerRelayClient {
                 viewerRegistrationConfirmed = true
                 setState(.connected)
                 connectedHostName = response.hostDeviceName
+                startHandshakeRecovery()
                 if let token = pendingPushToken {
                     await sendPushToken(token)
                     guard connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
@@ -1624,10 +1669,20 @@ final public class ViewerRelayClient {
                 await sendPeerHello()
                 return
             }
+            if peerConnection == nil {
+                handshakeRecovery.cancel()
+            }
+            if
+                let previous = peerConnection,
+                (previous.connectionID != nil && !connectedMessage.isSameConnection(as: previous))
+                || previous.publicKey != connectedMessage.publicKey || previous.publicKeyId != connectedMessage.publicKeyId {
+                handshakeRecovery.cancel()
+            }
             isHostConnected = false
             localTransportHelloSent = false
             resetFileUploads()
             peerConnection = connectedMessage
+            startHandshakeRecovery()
             resetBrowserState()
             resetCtrlXAppUpdate()
             hostSupportsTerminalPaste = false
@@ -1720,6 +1775,7 @@ final public class ViewerRelayClient {
             }
             // Compatible — now safe to surface the host as connected and ask for state.
             isHostConnected = true
+            startHandshakeRecovery()
             if case .encrypted = message {
                 peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
                 quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
@@ -1731,6 +1787,9 @@ final public class ViewerRelayClient {
             quickPhraseSync?.receive(payload)
 
         case .hostDisconnected:
+            if viewerRegistrationConfirmed {
+                handshakeRecovery.cancel()
+            }
             resetFileUploads()
             resetBrowserState()
             resetCtrlXAppUpdate()
@@ -1754,6 +1813,7 @@ final public class ViewerRelayClient {
             await onHostDisconnected?()
 
         case .hostSubscriptionInactive:
+            handshakeRecovery.cancel()
             resetFileUploads()
             resetBrowserState()
             resetCtrlXAppUpdate()
@@ -2141,6 +2201,9 @@ final public class ViewerRelayClient {
     }
 
     private func cleanupConnection() async {
+        isHostConnected = false
+        connectedHostName = nil
+        handshakeRecovery.cancel()
         localTransportHelloSent = false
         messageInbox.reset()
         relaySupportsTransport = false

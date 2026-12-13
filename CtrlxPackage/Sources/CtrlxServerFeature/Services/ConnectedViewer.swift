@@ -175,6 +175,10 @@ final public class ConnectedViewer: Identifiable {
 
     /// Task for retrying registration if the first attempt is dropped
     private var registrationRetryTask: Task<Void, Never>?
+    private let handshakeRecovery = RelayHandshakeRecovery()
+    private let handshakeRetryInterval: Duration
+    private var reconnectingManually = false
+    private var disconnectRevision: UInt64 = 0
 
     /// Serial chain for input commands (keystrokes, raw input, clipboard paste).
     /// Each new command awaits the previous one to preserve WebSocket ordering.
@@ -265,13 +269,15 @@ final public class ConnectedViewer: Identifiable {
         pairedViewer: PairedViewer,
         e2eeService: E2EEService,
         pingIntervalSeconds: Int = 20,
-        pongTimeoutSeconds: Int = 10
+        pongTimeoutSeconds: Int = 10,
+        handshakeRetryInterval: Duration = .seconds(5)
     ) {
         self.id = pairedViewer.id
         self.pairedViewer = pairedViewer
         self.e2eeService = e2eeService
         self.pingIntervalSeconds = pingIntervalSeconds
         self.pongTimeoutSeconds = pongTimeoutSeconds
+        self.handshakeRetryInterval = handshakeRetryInterval
         self.partnerPublicKey = pairedViewer.partnerPublicKey
         self.partnerPublicKeyId = pairedViewer.partnerPublicKeyId
         self.supportsStableAgentNotifications = pairedViewer.supportsStableAgentNotifications == true
@@ -343,12 +349,24 @@ final public class ConnectedViewer: Identifiable {
 
     /// Disconnect from the relay server
     public func disconnect() async {
+        disconnectRevision &+= 1
         relayAccessRestriction = nil
         shouldReconnect = false
         reconnectionDelayTask?.cancel()
         reconnectionDelayTask = nil
         await cleanupConnection()
         await updateState(.disconnected)
+    }
+
+    /// Replace only this device's socket, retaining its pairing and tasks.
+    public func reconnect() async {
+        guard !reconnectingManually else { return }
+        reconnectingManually = true
+        defer { reconnectingManually = false }
+        let revision = disconnectRevision &+ 1
+        await disconnect()
+        guard disconnectRevision == revision else { return }
+        await enableReconnectAndRetry()
     }
 
     /// Immediately attempt to reconnect
@@ -667,6 +685,39 @@ final public class ConnectedViewer: Identifiable {
 
     // MARK: - Private Connection Methods
 
+    private var registrationMessage: WebSocketMessage {
+        .registerHost(.init(
+            pairId: id, deviceId: hostDeviceId, deviceName: hostDeviceName,
+            publicKey: publicKey, publicKeyId: publicKeyId, username: username
+        ))
+    }
+
+    private func startHandshakeRecovery() {
+        if state.isConnected, isViewerConnected {
+            handshakeRecovery.cancel()
+            return
+        }
+        guard shouldReconnect, state.isConnected || state == .connecting, let socket = webSocketTask else { return }
+        let generation = connectionGeneration.current
+        handshakeRecovery.start(interval: handshakeRetryInterval) { [weak self, weak socket] attempt in
+            guard
+                let self, let socket, !Task.isCancelled, self.shouldReconnect,
+                self.state == .connecting || (self.state.isConnected && !self.isViewerConnected),
+                self.webSocketTask === socket, self.connectionGeneration.isCurrent(generation)
+            else { return }
+            if attempt == 3 {
+                // Stored pairing keys alone do not establish peer presence.
+                guard self.state == .connecting || self.peerConnection != nil else { return }
+                self.logger.warning("Viewer handshake timed out; replacing this Relay connection")
+                await self.handleDisconnection(failedTask: socket)
+                return
+            }
+            guard await self.send(self.registrationMessage, generation: generation) else { return }
+            guard !Task.isCancelled, self.webSocketTask === socket, self.connectionGeneration.isCurrent(generation) else { return }
+            await self.sendPeerHello()
+        }
+    }
+
     private func performConnect() async {
         if let connectionCleanup {
             await connectionCleanup.value
@@ -763,16 +814,8 @@ final public class ConnectedViewer: Identifiable {
         }
 
         // Send registration message
-        let registerMessage = WebSocketMessage.registerHost(
-            RegisterHostMessage(
-                pairId: id,
-                deviceId: hostDeviceId,
-                deviceName: hostDeviceName,
-                publicKey: publicKey,
-                publicKeyId: publicKeyId,
-                username: username
-            )
-        )
+        let registerMessage = registrationMessage
+        startHandshakeRecovery()
         guard await send(registerMessage) else { return }
 
         let generation = connectionGeneration.current
@@ -916,6 +959,7 @@ final public class ConnectedViewer: Identifiable {
                 reconnectionAttempt = 0
                 await updateState(.connected)
                 connectedViewerDeviceName = response.viewerDeviceName
+                startHandshakeRecovery()
 
                 // Registration is the point at which this socket becomes live.
                 // Starting earlier while state is `.connecting` makes pingLoop
@@ -1068,11 +1112,15 @@ final public class ConnectedViewer: Identifiable {
         case let .viewerConnected(connectedMessage):
             logger.info("Viewer device connected")
 
+            if peerConnection == nil {
+                handshakeRecovery.cancel()
+            }
             let sameConnection = connectedMessage.isSameConnection(as: peerConnection)
             if peerConnection?.connectionID != nil, !sameConnection {
                 await markViewerUnavailableAndInvalidateWork()
             }
             peerConnection = connectedMessage
+            startHandshakeRecovery()
 
             // Persist the viewer name to settings if the relay included one,
             // so a renamed iOS device propagates to the macOS UI.
@@ -1118,6 +1166,7 @@ final public class ConnectedViewer: Identifiable {
                 // Compatible — now safe to surface the viewer as connected; the
                 // session-state push will fire when the viewer requests it.
                 isViewerConnected = true
+                startHandshakeRecovery()
                 if case .encrypted = message, connectionGeneration.isCurrent(generation) {
                     peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
                     supportsStableAgentNotifications = peerHello.supportsStableAgentNotifications == true
@@ -1520,6 +1569,7 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func cleanupConnection() async {
+        handshakeRecovery.cancel()
         if let connectionCleanup {
             await connectionCleanup.value
             return
@@ -1564,6 +1614,7 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func markViewerUnavailableAndInvalidateWork() async {
+        handshakeRecovery.cancel()
         let viewerWasConnected = isViewerConnected
         isViewerConnected = false
         connectedViewerDeviceName = nil
@@ -1593,6 +1644,8 @@ final public class ConnectedViewer: Identifiable {
         pendingInputCommand = nil
         pendingSend?.cancel()
         pendingSend = nil
+        transportAdmission?.cancel()
+        transportAdmission = nil
         pendingSendEnqueuedAt.removeAll(keepingCapacity: true)
         pendingSendBytes = 0
         recordSendQueue()
