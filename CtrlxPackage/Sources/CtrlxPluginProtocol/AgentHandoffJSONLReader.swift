@@ -208,7 +208,7 @@ public enum AgentHandoffJSONLReader {
                 oversizedScanner = scanner
             }
             if recoverOversizedImages {
-                projection = AgentTranscriptJSONRecord(maximumRetainedBytes: maxLineBytes, retainArchivedContext: true)
+                projection = AgentTranscriptJSONRecord(maximumRetainedBytes: maxLineBytes, retainArchivedContext: true, retainToolResults: true)
                 do { try projection?.append(lineBuffer[...]) }
                 catch { projection = nil }
             }

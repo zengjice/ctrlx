@@ -147,7 +147,7 @@ final class ChatLogFile {
         if range.count <= ChatLogScanner.block {
             return try source.project(read(range))
         }
-        var line = AgentTranscriptJSONRecord(maximumRetainedBytes: 4 * 1_024 * 1_024)
+        var line = AgentTranscriptJSONRecord(maximumRetainedBytes: 4 * 1_024 * 1_024, retainToolResults: true)
         var start = range.lowerBound
         while start < range.upperBound {
             try Task.checkCancellation()

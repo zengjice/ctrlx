@@ -1355,6 +1355,44 @@ struct AgentMessageRecoveryTests {
         try await f.support.cleanup()
     }
 
+    @Test(arguments: [false, true])
+    func imageGenerationCompletionReleasesOrdinaryMessageOccupancy(restart: Bool) async throws {
+        let f = try await fixture("codex")
+        await f.support.interaction.shutdown()
+        let file = try FileHandle(forWritingTo: f.transcript)
+        try file.seekToEnd()
+        let row: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "item_completed", "turn_id": "turn",
+                "item": [
+                    "type": "Extension", "kind": "image_gen.generation", "id": "image",
+                    "status": "completed", "result": String(repeating: "A", count: 3 * 1_024 * 1_024),
+                ],
+            ],
+        ]
+        try file.write(contentsOf: JSONSerialization.data(withJSONObject: row) + Data([10]))
+        try file.close()
+        try appendCompletion(f)
+        if restart {
+            try await f.support.interaction.store.update(f.message.id) {
+                $0.status = .uncertain
+                $0.issue = "A native transcript record exceeds the verification limit."
+            }
+        }
+        try await f.support.restartInteraction()
+        if !restart {
+            try await f.support.interaction.receive(f.event(.stopCandidate), peer: f.peer)
+        }
+        try await wait(.succeeded, f)
+        let saved = try #require(try await f.support.interaction.store.message(f.message.id))
+        #expect(saved.answer == "Full reply" && saved.issue == nil && saved.completedAt != nil)
+        #expect(try await f.support.interaction.store.pending().isEmpty)
+        #expect(try await f.support.interaction.availability(saved.agentID) == nil)
+        #expect(f.support.writes.count == 1)
+        try await f.support.cleanup()
+    }
+
     @Test(arguments: ["codex", "claude-code"], ["before-restart", "after-restart", "live"])
     func missingStopRecoversNativeReplyWithoutResending(plugin: String, completion: String) async throws {
         let f = try await fixture(plugin)

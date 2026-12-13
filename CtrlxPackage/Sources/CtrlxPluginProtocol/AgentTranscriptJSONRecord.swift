@@ -2,7 +2,7 @@ import CtrlxNetworking
 import Foundation
 
 /// Bounded JSON projection that removes inline image data. Native verification
-/// also drops archived context; history export preserves its text and identities.
+/// also drops archived context and unused tool results; history keeps their text.
 public struct AgentTranscriptJSONRecord: Sendable {
     private struct Container: Sendable {
         let object: Bool
@@ -13,6 +13,7 @@ public struct AgentTranscriptJSONRecord: Sendable {
     private enum StringKind: Sendable { case key, text, image, imageURL, asciiPrefix, discardedText }
     private let maximumRetainedBytes: Int
     private let retainArchivedContext: Bool
+    private let retainToolResults: Bool
     /// 32 legal 20 MiB images, Base64 with every slash escaped, plus metadata.
     private var maximumRecordBytes: Int {
         maximumRetainedBytes + AgentWorkflowWire.maximumAttachments * ((20 * 1_024 * 1_024 + 2) / 3 * 8 + 1_024)
@@ -33,9 +34,10 @@ public struct AgentTranscriptJSONRecord: Sendable {
     private var rawBytes = 0
     public private(set) var retained = Data()
 
-    public init(turnMetadataOnly: Bool = false, retainSubmissionRejections: Bool = false, retainSubmissionText: Bool = false, maximumRetainedBytes: Int = 2 * 1_024 * 1_024, retainArchivedContext: Bool = false) {
+    public init(turnMetadataOnly: Bool = false, retainSubmissionRejections: Bool = false, retainSubmissionText: Bool = false, maximumRetainedBytes: Int = 2 * 1_024 * 1_024, retainArchivedContext: Bool = false, retainToolResults: Bool = false) {
         self.maximumRetainedBytes = max(0, maximumRetainedBytes)
         self.retainArchivedContext = retainArchivedContext
+        self.retainToolResults = retainToolResults
         self.turnMetadataOnly = turnMetadataOnly
         self.retainSubmissionRejections = retainSubmissionRejections
         self.retainSubmissionText = retainSubmissionText
@@ -46,9 +48,9 @@ public struct AgentTranscriptJSONRecord: Sendable {
         guard rawBytes <= maximumRecordBytes else { throw tooLarge() }
         var index = bytes.startIndex
         while index < bytes.endIndex {
-            if stringKind == .image, !escaped, unicodeDigits == 0 {
-                // Image bodies are ASCII JSON strings. Skip ordinary runs in
-                // bulk; quotes, escapes and invalid bytes still use validation.
+            if stringKind == .image || stringKind == .discardedText, !escaped, unicodeDigits == 0, utf8Remaining == 0 {
+                // Skip discarded ASCII in bulk. Quotes, escapes and non-ASCII
+                // bytes still pass through string validation.
                 let offset = index - bytes.startIndex
                 index = bytes.withUnsafeBytes { raw in
                     let buffer = raw.bindMemory(to: UInt8.self)
@@ -129,7 +131,12 @@ public struct AgentTranscriptJSONRecord: Sendable {
                         // the record type, which may follow payload in JSON.
                         let isArchivedContext = containers.count >= 2 && containers[0].key == "payload"
                             && ["guardian_history", "replacement_history", "retained_context"].contains(containers[1].key ?? "")
-                        if isArchivedContext && !retainArchivedContext {
+                        // Codex Extension results may contain raw Base64 without
+                        // a data URL. Turn verification uses the item's identity
+                        // and status, never this tool output, regardless of key order.
+                        let isToolResult = containers.count == 3 && containers[0].key == "payload"
+                            && containers[1].key == "item" && key == "result"
+                        if (isArchivedContext && !retainArchivedContext) || (isToolResult && !retainToolResults) {
                             stringKind = .discardedText
                         } else if turnMetadataOnly {
                             let isRecordField = containers.count == 1 && (key == "type" || key == "id" || key == "parentId" || key == "sessionId" || key == "promptId" || key == "timestamp" || key == "uuid" || key == "parentUuid" || key == "source" || key == "status" || key == "created_at")

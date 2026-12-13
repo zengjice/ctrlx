@@ -2729,7 +2729,12 @@ native turn verification while retaining compaction text and message identities.
 Projected text remains limited to 4 MiB; unrecoverable compactions still fail
 closed. File hashes and context-occupancy estimates use the original bytes, so
 image removal cannot increase the safe handoff budget. The native verification
-path keeps its existing 2 MiB retained-record limit and archive filtering.
+path keeps its existing 2 MiB retained-record limit and archive filtering. It also
+discards Codex `payload.item.result` strings, including raw Base64 returned by
+image generation, while preserving item identity/status and the native turn's
+final answer. History readers explicitly retain tool results. A verified final
+answer can therefore settle the ordinary message and release Workflow occupancy
+without trusting a tool result as completion evidence.
 History parsing runs on the concurrent executor, preserving task cancellation
 without holding the Codex plugin actor. Ordinary image bytes are skipped in
 bulk; raw metadata is reread only if a projected row cannot be recovered.
