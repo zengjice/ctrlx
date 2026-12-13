@@ -24,6 +24,8 @@
             var supported = true
             var failSend = false
             var rejectSend = false
+            var holdSend = false
+            var heldSend: (AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)?
             var failReceipt = false
             var receiptIDs: Set<UUID> = []
             var holdHistory = false
@@ -59,6 +61,14 @@
                     } else {
                         continuation.resume(returning: response)
                     }
+                }
+            }
+
+            var endpointWithPane: AgentChatEndpoint {
+                var pane = PaneState(paneId: instance.paneID, currentPath: instance.workingDirectory, agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, processRuntimeID: instance.processRuntimeID), claudeSessionID: instance.conversationID)
+                pane.workspaceIdentity = instance.workspacePane
+                return AgentChatEndpoint(id: endpoint.id, title: "test", pane: { pane }, target: endpoint.target, connected: { true }, supported: { true }, generation: { self.generation }) { request in
+                    try await self.endpoint.request(request.operation, instance: request.expectedInstance, controlsOnly: request.controlsOnly == true)
                 }
             }
 
@@ -110,6 +120,10 @@
                     if case let .send(id, _) = request.operation {
                         response.acceptedMessageID = id
                         response.acceptedMessageFailed = self.rejectSend
+                        if self.holdSend {
+                            response.snapshot = nil
+                            return try await withCheckedThrowingContinuation { self.heldSend = (response, $0) }
+                        }
                     }
                     if case let .stopWaiting(pending) = request.operation {
                         guard self.state.pendingMessage == pending else { throw AgentWorkflowError("The saved message changed") }
@@ -232,11 +246,7 @@
         func remountShowsPreviousVerifiedPageBeforeFirstReplyWithoutEnablingSend() async throws {
             let fixture = Fixture(plugin: "codex")
             let instance = fixture.instance
-            var pane = PaneState(paneId: instance.paneID, currentPath: instance.workingDirectory, agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, processRuntimeID: instance.processRuntimeID), claudeSessionID: instance.conversationID)
-            pane.workspaceIdentity = instance.workspacePane
-            let route = AgentChatEndpoint(id: fixture.endpoint.id, title: "test", pane: { pane }, target: fixture.endpoint.target, connected: { true }, supported: { true }, generation: { fixture.generation }) { request in
-                try await fixture.endpoint.request(request.operation, instance: request.expectedInstance, controlsOnly: request.controlsOnly == true)
-            }
+            let route = fixture.endpointWithPane
             AgentChatPageCache.shared.save(fixture.state, for: route)
             fixture.state.messages = [.init(id: UUID(), text: "New prompt", answer: "New reply", source: .init(instance))]
             fixture.holdHistory = true
@@ -364,6 +374,7 @@
         @Test(arguments: ["codex", "claude-code", "antigravity"])
         func imagePasteStagesAChipWithoutPuttingThePathInTheEditor(plugin: String) async throws {
             let fixture = Fixture(plugin: plugin)
+            fixture.holdSend = true
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
             let note = try RoomNoteContent(blocks: [.image(RoomNoteRichText.image(png))])
@@ -374,7 +385,9 @@
             } operation: {
                 let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
-                defer { window.contentView = nil
+                defer {
+                    fixture.heldSend?.1.resume(throwing: CancellationError())
+                    window.contentView = nil
                     window.close()
                 }
                 try await wait("native composer") { self.editor(in: host)?.receiveImages != nil && fixture.requests.contains {
@@ -393,7 +406,15 @@
                 let draft = fixture.storedDraft("conversation:\(plugin):\(fixture.instance.conversationID)")
                 #expect(draft.attachments.count == 1 && draft.text.isEmpty)
                 try press(#require(accessible("agent-chat-send", in: host)))
-                try await wait("attachment-only send") { fixture.sends == 1 }
+                try await wait("attachment-only send") { fixture.heldSend != nil }
+                let name = try #require(draft.attachments.first?.name)
+                try await wait("attachment preview without a Host path") {
+                    let preview = try? await web.evaluateJavaScript("document.querySelector('article.pending .user')?.textContent") as? String
+                    return preview == "[\(name)]" && self.accessible("agent-chat-attachment", in: host) == nil
+                }
+                let (receipt, continuation) = try #require(fixture.heldSend)
+                fixture.heldSend = nil
+                continuation.resume(returning: receipt)
                 let sent = try #require(fixture.requests.first {
                     if case .send = $0.operation {
                         true
@@ -742,26 +763,136 @@
         }
 
         @Test
-        func rejectedFollowUpKeepsTheDraftAndRequiresAnotherSend() async throws {
+        func compactComposerGrowsAndShrinksWithText() async throws {
+            let fixture = Fixture(plugin: "codex")
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer {
+                    window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait { (try? await web.evaluateJavaScript("document.body.innerText.includes('Original native answer')")) as? Bool == true }
+                let editor = try #require(editor(in: host))
+                let scroll = try #require(editor.enclosingScrollView)
+                let single = scroll.frame.height
+                let font = try #require(editor.font)
+                let line = try #require(editor.layoutManager?.defaultLineHeight(for: font))
+                let height = web.convert(web.bounds, to: nil).minY
+                // Account for the 44-point toolbar, 6-point gap and 10-point outer insets.
+                let composerHeight = height - (44 + 6 + 20)
+                #expect(composerHeight <= max(44, single + 18) + 1)
+                #expect(single <= line + 9)
+                #expect(OrbieSendButton.minimumHitSize == 44)
+                editor.insertText(String(repeating: "A line\n", count: 10), replacementRange: .init(location: NSNotFound, length: 0))
+                try await wait("multiline editor") { scroll.frame.height > single + line * 4 }
+                #expect(scroll.frame.height <= line * 6 + 9)
+                editor.insertText("", replacementRange: .init(location: 0, length: editor.string.utf16.count))
+                try await wait("single-line editor") { scroll.frame.height == single }
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"])
+        func pendingSendRendersBeforeReceiptAndHistory(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.holdSend = true
+            let route = fixture.endpointWithPane
+            fixture.preferences.setBool(value: true, forKey: route.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: route) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer {
+                    fixture.heldSend?.1.resume(throwing: CancellationError())
+                    for (page, continuation) in fixture.heldHistory {
+                        continuation.resume(returning: page)
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait { (try? await web.evaluateJavaScript("document.body.innerText.includes('Original native answer')")) as? Bool == true }
+                let editor = try #require(editor(in: host))
+                _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-1})); window.scrollTo(0,180); void 0")
+                editor.insertText("Message preview", replacementRange: .init(location: NSNotFound, length: 0))
+                try await wait { self.accessible("agent-chat-send", in: host) != nil }
+                editor.send?()
+                try await wait { fixture.heldSend != nil }
+                let (receipt, continuation) = try #require(fixture.heldSend)
+                let id = try #require(receipt.acceptedMessageID)
+                let row = "document.querySelector('article[data-message-id=\"\(id.uuidString)\"]')"
+                try await wait("local preview without a receipt") {
+                    let script = "\(row)?.innerText.includes('Message preview') && \(row).innerText.includes('Sending…') && \(row).getBoundingClientRect().top < innerHeight"
+                    guard editor.string.isEmpty else { return false }
+                    return (try? await web.evaluateJavaScript(script)) as? Bool == true
+                }
+                #expect(self.accessible("Previous send is unconfirmed.", in: host, attribute: "accessibilityLabel") == nil)
+                let cached = try #require(AgentChatPageCache.shared.latest(for: route))
+                #expect(cached.messages == fixture.state.messages)
+                editor.insertText("Next draft", replacementRange: .init(location: NSNotFound, length: 0))
+                editor.send?()
+                #expect(fixture.sends == 1)
+
+                fixture.holdHistory = true
+                fixture.state.messages.append(.init(id: id, text: "Message preview", answer: "Received", source: .init(fixture.instance)))
+                fixture.heldSend = nil
+                continuation.resume(returning: receipt)
+                try await wait("local preview until history is available") {
+                    guard !fixture.heldHistory.isEmpty else { return false }
+                    return (try? await web.evaluateJavaScript("\(row)?.innerText.includes('Syncing conversation…')")) as? Bool == true
+                }
+                fixture.holdHistory = false
+                for (page, continuation) in fixture.heldHistory {
+                    continuation.resume(returning: page)
+                }
+                fixture.heldHistory = []
+                try await wait("the Host row replaces the preview") {
+                    (try? await web.evaluateJavaScript("\(row)?.innerText.includes('Received')")) as? Bool == true
+                }
+                #expect(try await web.evaluateJavaScript("document.body.innerText.split('Message preview').length - 1") as? Int == 1)
+                #expect(fixture.sends == 1 && editor.string == "Next draft")
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func rejectedFollowUpKeepsTheDraftAndRequiresAnotherSend(typedWhileSending: Bool) async throws {
             let fixture = Fixture(plugin: "codex")
             fixture.instance.readiness = .busy
             fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
             fixture.state.canSendWhileBusy = true
             fixture.rejectSend = true
+            fixture.holdSend = true
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
-                defer { window.contentView = nil
+                defer {
+                    fixture.heldSend?.1.resume(throwing: CancellationError())
+                    window.contentView = nil
                     window.close()
                 }
-                _ = try await webView(in: host)
+                let web = try await webView(in: host)
                 let editor = try #require(editor(in: host))
                 editor.insertText("Keep me", replacementRange: .init(location: NSNotFound, length: 0))
                 try await wait { self.accessible("agent-chat-send", in: host) != nil }
                 editor.send?()
-                try await wait("blocked follow-up") { self.accessible("agent-chat-send-rejected", in: host) != nil }
-                #expect(fixture.sends == 1 && editor.string == "Keep me")
+                try await wait("show the in-flight follow-up") {
+                    guard fixture.heldSend != nil, editor.string.isEmpty else { return false }
+                    return (try? await web.evaluateJavaScript("document.body.innerText.includes('Keep me')")) as? Bool == true
+                }
+                if typedWhileSending {
+                    editor.insertText("Next", replacementRange: .init(location: NSNotFound, length: 0))
+                }
+                let (receipt, continuation) = try #require(fixture.heldSend)
+                fixture.heldSend = nil
+                fixture.holdSend = false
+                continuation.resume(returning: receipt)
+                try await wait("blocked follow-up") {
+                    guard self.accessible("agent-chat-send-rejected", in: host) != nil else { return false }
+                    return (try? await web.evaluateJavaScript("document.body.innerText.includes('Keep me')")) as? Bool == false
+                }
+                #expect(fixture.sends == 1 && editor.string == (typedWhileSending ? "Keep me\n\nNext" : "Keep me"))
                 fixture.rejectSend = false
                 editor.send?()
                 try await wait("explicit retry") { fixture.sends == 2 && editor.string.isEmpty }

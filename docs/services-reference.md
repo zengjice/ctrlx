@@ -2714,6 +2714,17 @@ unconfirmed sends remain in their original process scope; only the same verified
 process may migrate them when its conversation ID first appears. Receipt checks
 run independently of history, scoped to the original send. A mutation or
 receipt can return without a history page. The wire version remains 2.
+
+The Agent Tab composer grows from one line to six. Its compact border leaves
+a 44-point hit target for Send and Interrupt. On Send, the device saves the
+submitted text and attachments with the request UUID, clears the editor for
+the next draft and immediately displays a local “Sending…” row. Only the
+verified conversation can show that row. The Host receipt and the next history
+page replace it. A busy follow-up can steer an existing turn without creating a
+native row. The preview never enters history, the page cache or read receipts.
+A rejected or unconfirmed send restores the submitted input. A missing receipt
+permits checking the existing UUID only and never triggers a second send.
+
 Read-only Chat requests resolve one persistent pane and inspect its current
 process, native identity and input state. Overlapping reads of that target can
 share discovery. The Host independently checks the binding and working directory

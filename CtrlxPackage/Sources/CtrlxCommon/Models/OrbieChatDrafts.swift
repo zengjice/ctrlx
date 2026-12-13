@@ -34,13 +34,30 @@ public struct OrbieChatDraft: Codable, Equatable, Sendable {
         return text + (text.isEmpty || references.isEmpty ? "" : "\n\n") + references
     }
 
-    private enum CodingKeys: CodingKey { case text, attachments, attempt }
+    /// Agent Chat frees its editor immediately. Keep the submitted input with its
+    /// receipt so a later edit (even identical text) is a separate draft.
+    fileprivate struct SubmittedInput: Codable, Equatable, Sendable {
+        let text: String
+        let attachments: [ChatDraftAttachment]
+    }
+
+    fileprivate var submitted: SubmittedInput?
+
+    fileprivate mutating func restoreSubmittedInput() {
+        guard let submitted else { return }
+        text = [submitted.text, text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        attachments = submitted.attachments + attachments
+        self.submitted = nil
+    }
+
+    private enum CodingKeys: CodingKey { case text, attachments, attempt, submitted }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.text = try values.decode(String.self, forKey: .text)
         self.attachments = try values.decodeIfPresent([ChatDraftAttachment].self, forKey: .attachments) ?? []
         self.attempt = try values.decodeIfPresent(OrbieChatSendAttempt.self, forKey: .attempt)
+        self.submitted = try values.decodeIfPresent(SubmittedInput.self, forKey: .submitted)
     }
 }
 
@@ -82,7 +99,7 @@ final public class ChatDrafts {
         return try beginSend(host: host, conversation: snapshot.conversationID, hostID: snapshot.hostID, instance: instance, creationID: snapshot.creationID)
     }
 
-    public func beginSend(host: String, conversation: String, hostID: UUID, instance: AgentWorkflowInstance, creationID: UUID? = nil) throws -> OrbieChatSendAttempt {
+    public func beginSend(host: String, conversation: String, hostID: UUID, instance: AgentWorkflowInstance, creationID: UUID? = nil, clearComposer: Bool = false) throws -> OrbieChatSendAttempt {
         var draft = draft(host: host, conversation: conversation)
         guard draft.attempt == nil else { throw AgentWorkflowError("Check or retry the previous message before sending another one.") }
         guard
@@ -92,23 +109,40 @@ final public class ChatDrafts {
         }
         let attempt = OrbieChatSendAttempt(id: UUID(), text: draft.messageText, hostID: hostID, creationID: creationID, instance: instance)
         draft.attempt = attempt
+        if clearComposer {
+            draft.submitted = .init(text: draft.text, attachments: draft.attachments)
+            draft.text = ""
+            draft.attachments = []
+        }
         save(draft, host: host, conversation: conversation)
         return attempt
+    }
+
+    func restoreUnconfirmedInput(_ id: UUID, host: String, conversation: String) {
+        var draft = draft(host: host, conversation: conversation)
+        // A late receipt may still succeed. Keep any newer draft separate.
+        guard draft.attempt?.id == id, draft.submitted != nil, draft.text.isEmpty, draft.attachments.isEmpty else { return }
+        draft.restoreSubmittedInput()
+        save(draft, host: host, conversation: conversation)
     }
 
     public func acknowledge(_ id: UUID, failed: Bool, host: String, conversation: String) {
         var draft = draft(host: host, conversation: conversation)
         guard let attempt = draft.attempt, attempt.id == id else { return }
-        if !failed, draft.messageText == attempt.text {
+        if failed {
+            draft.restoreSubmittedInput()
+        } else if draft.submitted == nil, draft.messageText == attempt.text {
             draft.text = ""
             draft.attachments = []
         }
+        draft.submitted = nil
         draft.attempt = nil
         save(draft, host: host, conversation: conversation)
     }
 
     public func discardAttempt(host: String, conversation: String) {
         var draft = draft(host: host, conversation: conversation)
+        draft.restoreSubmittedInput()
         draft.attempt = nil
         save(draft, host: host, conversation: conversation)
     }
@@ -141,6 +175,7 @@ final public class ChatDrafts {
             merged.text += "\n\n" + old.text
         }
         merged.attempt = merged.attempt ?? old.attempt
+        merged.submitted = merged.submitted ?? old.submitted
         for attachment in old.attachments where !merged.attachments.contains(where: { $0.id == attachment.id }) {
             merged.attachments.append(attachment)
         }

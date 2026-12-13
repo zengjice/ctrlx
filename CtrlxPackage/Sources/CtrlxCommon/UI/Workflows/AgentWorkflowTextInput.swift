@@ -132,6 +132,7 @@ import UniformTypeIdentifiers
         var onFocus: () -> Void = { }
         var isVisible = true
         var includesImageMarkers = true
+        var verticalInset: CGFloat?
 
         func makeUIView(context: Context) -> TextView {
             let view = TextView()
@@ -140,6 +141,9 @@ import UniformTypeIdentifiers
             view.backgroundColor = .clear
             view.textColor = .label
             view.textContainer.lineFragmentPadding = 0
+            if let verticalInset {
+                view.textContainerInset = .init(top: verticalInset, left: 0, bottom: verticalInset, right: 0)
+            }
             view.delegate = context.coordinator
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             return view
