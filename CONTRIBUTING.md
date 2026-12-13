@@ -98,6 +98,11 @@ are unavailable, report that explicitly. A bounded regression run can use
 but it is not a fully passing unfiltered suite. Do not hide unrelated failures
 by expanding exclusions.
 
+For shared Agent skill changes, run `python3 scripts/check-agent-skill-versions.py`
+before commit (or `--base REF` for an already committed range), then run
+`python3 scripts/tests/test_agent_skills.py`. Skill packages and independent
+hooks have separate versions; updating skills does not require a hooks bump.
+
 Build/install commands are in [AGENTS.md](AGENTS.md); signing, artifact retention
 and publication are in [RELEASE.md](RELEASE.md). Use the repository scripts,
 not a second handwritten signing/deployment procedure.

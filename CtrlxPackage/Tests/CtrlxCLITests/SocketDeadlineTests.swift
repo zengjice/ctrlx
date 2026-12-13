@@ -60,10 +60,12 @@ struct SocketDeadlineTests {
         let listener = try Listener()
         defer { listener.stop() }
         let start = ContinuousClock.now
-        #expect(throws: CLIError.self) {
-            if command == "ping" {
+        if command == "ping" {
+            #expect(throws: CLIError.self) {
                 try PingCommand.parse(["--socket", listener.path]).run()
-            } else {
+            }
+        } else {
+            #expect(throws: ExitCode.self) {
                 try IdentifyCommand.parse(["--socket", listener.path, "--json"]).run()
             }
         }

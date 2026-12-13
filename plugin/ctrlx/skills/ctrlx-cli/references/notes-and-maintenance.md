@@ -20,15 +20,24 @@ ctrlx notes update NOTE_UUID --room ROOM_UUID --revision REVISION_UUID --text-fi
 ctrlx notes status NOTE_UUID pending --room ROOM_UUID --revision REVISION_UUID --json
 ctrlx notes status NOTE_UUID done --room ROOM_UUID --revision REVISION_UUID --json
 ctrlx notes status NOTE_UUID active --room ROOM_UUID --revision REVISION_UUID --json
+ctrlx notes reminder NOTE_UUID 2026-12-13 --room ROOM_UUID --revision REVISION_UUID --json
+ctrlx notes reminder NOTE_UUID clear --room ROOM_UUID --revision REVISION_UUID --json
+ctrlx notes list --room ROOM_UUID --due --json
 ctrlx notes delete NOTE_UUID --room ROOM_UUID --revision REVISION_UUID --json
 ```
 
 `note` aliases `notes`. List supports `--offset` and `--status all|active|pending|done`.
-It returns previews, status, image counts, current `revision` and `next_offset`;
+It returns previews, status, image counts, `reminder_date` (YYYY-MM-DD or null),
+`is_due`, current `revision` and `next_offset`;
 it does not transfer image data. Show prints plain text; `--json` returns the
-complete requested note, including its ordered `content`. Updates, status changes
-and deletion require the revision just read. Refresh after a conflict; do not
+complete requested note, including its ordered `content`. Updates, status changes,
+reminder changes and deletion require the revision just read. Refresh after a conflict; do not
 blindly retry a stale edit. Reuse `--id` and unchanged content when retrying creation.
+
+`reminder` changes only the calendar day; it preserves text, images and status.
+Use the returned revision for the next write. `--due` uses the Host's local day
+and excludes completed notes. Reminders change card appearance; no notification
+is scheduled.
 
 For image notes, preserve ordering and data through the exported content:
 

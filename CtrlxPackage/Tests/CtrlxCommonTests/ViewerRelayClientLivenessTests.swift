@@ -86,15 +86,19 @@ struct ViewerRelayClientLivenessTests {
         try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:])))
         try #require(await waitUntil { client.hasReceivedSessionState })
         #expect(client.hostAgentWorkflowVersion == nil, "A received snapshot can confirm a genuinely old Host")
+        #expect(client.diagnosticSessionState?.pairId == "workflow-pair" && client.diagnosticSessionStateAt != nil)
+        let diagnosticDate = client.diagnosticSessionStateAt
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hasReceivedSessionState)
+        #expect(client.diagnosticSessionState?.pairId == "workflow-pair" && client.diagnosticSessionStateAt == diagnosticDate, "Offline diagnostics retain the old snapshot while freshness is false")
         try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
         try #require(await waitUntil { client.isHostConnected })
         #expect(!client.hasReceivedSessionState)
         try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version)))
         try #require(await waitUntil { client.hasReceivedSessionState })
         #expect(client.hostAgentWorkflowVersion == AgentWorkflowWire.version)
+        #expect(client.diagnosticSessionState?.agentWorkflowVersion == AgentWorkflowWire.version)
     }
 
     @Test("Room notes are gated on Host capability and reset on disconnect")

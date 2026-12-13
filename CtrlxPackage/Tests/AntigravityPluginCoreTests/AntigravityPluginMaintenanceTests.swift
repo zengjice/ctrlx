@@ -67,13 +67,13 @@ struct AntigravityPluginMaintenanceTests {
         #expect(await core.installStatus(configRoot: configRoot) == .notInstalled)
     }
 
-    @Test("Current and newer native plugins are never replaced", arguments: ["0.1.5", "0.2.0"])
+    @Test("Same-version reinstall refreshes native skills while preserving newer versions", arguments: ["0.1.5", "0.2.0"])
     func current(version: String) async throws {
         let status = PluginInstallStatus.installed(version: version)
         let sidecar = Sidecar(status: status)
         let core = AntigravityPluginCore(sidecar: sidecar, pluginVersion: "0.1.5")
         #expect(try await core.reinstall(configRoot: nil) == status)
-        #expect(await sidecar.installedRoots.isEmpty)
+        #expect(await sidecar.installedRoots.count == (version == "0.1.5" ? 1 : 0))
     }
 
     @Test("An absent native plugin can be installed from the same controls")
@@ -82,6 +82,24 @@ struct AntigravityPluginMaintenanceTests {
         let core = AntigravityPluginCore(sidecar: sidecar, pluginVersion: "0.1.5")
         #expect(try await core.reinstall(configRoot: nil) == .installed(version: "0.1.5"))
         #expect(await sidecar.installedRoots.count == 1)
+    }
+
+    @Test("Normal install preserves current/newer packages while explicit reinstall refreshes skills", arguments: ["0.1.5", "0.2.0"])
+    func installPreservesVersions(_ version: String) async throws {
+        let sidecar = Sidecar(status: .installed(version: version))
+        let core = AntigravityPluginCore(sidecar: sidecar, pluginVersion: "0.1.5")
+        guard case .alreadyInstalled = try await core.install(configRoot: nil) else { Issue.record("Expected unchanged installation")
+            return
+        }
+        #expect(await sidecar.installedRoots.isEmpty)
+    }
+
+    @Test("Unknown installed versions are not silently overwritten")
+    func unknownInstalledVersion() async throws {
+        let sidecar = Sidecar(status: .installed(version: nil))
+        let core = AntigravityPluginCore(sidecar: sidecar, pluginVersion: "0.1.5")
+        await #expect(throws: AgentPluginInstallError.self) { _ = try await core.reinstall(configRoot: nil) }
+        #expect(await sidecar.installedRoots.isEmpty)
     }
 
     @Test("A failed update does not uninstall the previously installed plugin")

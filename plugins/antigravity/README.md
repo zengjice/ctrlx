@@ -7,6 +7,9 @@ below require bridge **0.2.2**. Update the native CtrlX plugin after updating
 the app; agy 1.5.27 reloads its hooks and rules on the next turn without a restart.
 Older native versions may require a restart at a safe task boundary.
 
+Plugin 0.2.3 refreshes the bundled CLI skills. Its lifecycle hook protocol is
+unchanged; explicit reinstall also refreshes same-version native skills.
+
 ## Available capabilities
 
 - Agent discovery (`agy` process), launch, settings and native plugin installation.

@@ -91,6 +91,10 @@ final public class ViewerRelayClient {
     public private(set) var isHostConnected = false
 
     public private(set) var hasReceivedSessionState = false
+    /// Last received workspace for local read-only diagnostics. Connection flags
+    /// determine freshness; retaining it does not establish that panes still exist.
+    public private(set) var diagnosticSessionState: SessionStateMessage?
+    public private(set) var diagnosticSessionStateAt: Date?
 
     public private(set) var hostSupportsTerminalPaste = false
     public private(set) var workspaceInputState = ViewerWorkspaceInputState()
@@ -1579,6 +1583,8 @@ final public class ViewerRelayClient {
             onAgentNotification?(notification)
 
         case let .sessionState(sessionState):
+            diagnosticSessionState = sessionState
+            diagnosticSessionStateAt = Date()
             logger.info("Received session state from host")
             workspaceInputState.update(sessionState)
             hostSupportsTerminalPaste = sessionState.supportsTerminalPaste == true

@@ -17,7 +17,21 @@ struct RoomNoteReminderControl: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Label("Remind on", symbol: .calendar).font(.callout).foregroundStyle(.secondary)
+            if date == nil {
+                Button { date = RoomNoteDate(now(), calendar: localCalendar) } label: {
+                    Label("Remind on", symbol: .calendar)
+                        .font(.callout)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(!supported)
+                .help(supported ? "Change the card color on this date. No notifications." : "Update the Host Mac to set Room note reminder dates.")
+                .accessibilityLabel("Remind on")
+                .accessibilityIdentifier("agent-note-reminder-add")
+            } else {
+                Label("Remind on", symbol: .calendar).font(.callout).foregroundStyle(.secondary)
+            }
             Spacer()
             if date != nil {
                 DatePicker("Reminder date", selection: Binding(get: {
@@ -34,13 +48,6 @@ struct RoomNoteReminderControl: View {
                 .buttonStyle(.borderless)
                 .help("Remove reminder date").accessibilityLabel("Remove Reminder Date")
                 .accessibilityIdentifier("agent-note-reminder-clear")
-            } else {
-                Button("Add date") { date = RoomNoteDate(now(), calendar: localCalendar) }
-                    .frame(minHeight: 44)
-                    .buttonStyle(.borderless)
-                    .disabled(!supported)
-                    .help(supported ? "Change the card color on this date. No notifications." : "Update the Host Mac to set Room note reminder dates.")
-                    .accessibilityIdentifier("agent-note-reminder-add")
             }
         }
         .frame(minHeight: 44)

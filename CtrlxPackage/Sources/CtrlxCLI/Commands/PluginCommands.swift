@@ -24,26 +24,6 @@ struct PluginCommand: ParsableCommand {
     )
 }
 
-// MARK: - Shared error reporting
-
-/// Sends a request and returns the response. On a JSON-RPC error, prints
-/// `Error: <message>` to stderr and exits 1 (spec §14: unknown id / failures go
-/// to stderr with a non-zero exit). Connection/transport errors propagate as
-/// the usual `CLIError` (also stderr + non-zero via ArgumentParser).
-private func pluginRequest(
-    method: String,
-    params: [String: JSONValue] = [:],
-    options: GlobalOptions
-) throws -> JSONRPCResponse {
-    let request = JSONRPCRequest(id: UUID().uuidString, method: method, params: params)
-    let response = try SocketClient.send(request, socketPath: options.socket)
-    if !response.ok, let error = response.error {
-        FileHandle.standardError.write(Data("Error: \(error.message)\n".utf8))
-        throw ExitCode.failure
-    }
-    return response
-}
-
 // MARK: - plugin list
 
 struct PluginListCommand: ParsableCommand {
@@ -55,7 +35,7 @@ struct PluginListCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
-        let response = try pluginRequest(method: "plugin.list", options: options)
+        let response = try executeRequest(method: "plugin.list", options: options)
         if options.json {
             printResponse(response, json: true)
             return
@@ -91,7 +71,7 @@ struct PluginInfoCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
-        let response = try pluginRequest(
+        let response = try executeRequest(
             method: "plugin.info",
             params: ["id": .string(id)],
             options: options
@@ -131,7 +111,7 @@ struct PluginEnableCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
-        let response = try pluginRequest(
+        let response = try executeRequest(
             method: "plugin.enable",
             params: ["id": .string(id)],
             options: options
@@ -157,7 +137,7 @@ struct PluginDisableCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
-        let response = try pluginRequest(
+        let response = try executeRequest(
             method: "plugin.disable",
             params: ["id": .string(id)],
             options: options
@@ -194,7 +174,7 @@ struct PluginLogsCommand: ParsableCommand {
         if let lines {
             params["lines"] = .int(lines)
         }
-        let response = try pluginRequest(method: "plugin.logs", params: params, options: options)
+        let response = try executeRequest(method: "plugin.logs", params: params, options: options)
 
         if options.json {
             // Emit the single JSON-RPC envelope and stop. `-f` is intentionally
@@ -227,7 +207,7 @@ struct PluginLogsCommand: ParsableCommand {
         while true {
             Thread.sleep(forTimeInterval: 0.5)
             guard
-                let response = try? pluginRequest(
+                let response = try? executeRequest(
                     method: "plugin.logs",
                     params: ["id": .string(id)],
                     options: options
@@ -302,7 +282,7 @@ struct PluginCallCommand: ParsableCommand {
         if let configRoot {
             params["configRoot"] = .string(configRoot)
         }
-        let response = try pluginRequest(method: "plugin.call", params: params, options: options)
+        let response = try executeRequest(method: "plugin.call", params: params, options: options)
         if options.json {
             printResponse(response, json: true)
         } else if let result = response.result {
@@ -383,7 +363,7 @@ struct PluginInstallCommand: ParsableCommand {
         // First call: trustConfirmed = false → get trust details.
         var trustParams = baseParams
         trustParams["trustConfirmed"] = .bool(false)
-        let trustResponse = try pluginRequest(
+        let trustResponse = try executeRequest(
             method: "plugin.install",
             params: trustParams,
             options: options
@@ -400,7 +380,7 @@ struct PluginInstallCommand: ParsableCommand {
             }
             var confirmParams = baseParams
             confirmParams["trustConfirmed"] = .bool(true)
-            let installResponse = try pluginRequest(
+            let installResponse = try executeRequest(
                 method: "plugin.install",
                 params: confirmParams,
                 options: options
@@ -461,7 +441,7 @@ struct PluginInstallCommand: ParsableCommand {
         // Second call: trustConfirmed = true → actually install.
         var confirmParams = baseParams
         confirmParams["trustConfirmed"] = .bool(true)
-        let installResponse = try pluginRequest(
+        let installResponse = try executeRequest(
             method: "plugin.install",
             params: confirmParams,
             options: options
@@ -520,7 +500,7 @@ struct PluginRemoveCommand: ParsableCommand {
     func run() throws {
         // Default: keep state unless --delete-state is explicitly passed.
         let shouldDeleteState = deleteState && !keepState
-        let response = try pluginRequest(
+        let response = try executeRequest(
             method: "plugin.remove",
             params: ["id": .string(id), "deleteState": .bool(shouldDeleteState)],
             options: options
@@ -562,7 +542,7 @@ struct PluginUpdateCommand: ParsableCommand {
         if let id {
             params["id"] = .string(id)
         }
-        let response = try pluginRequest(method: "plugin.update", params: params, options: options)
+        let response = try executeRequest(method: "plugin.update", params: params, options: options)
         if options.json {
             printResponse(response, json: true)
             return

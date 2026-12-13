@@ -47,10 +47,10 @@ struct TraexCLIInstaller {
     }
 
     func reinstall(configRoot: String?) async throws -> PluginInstallStatus {
-        try await synchronize(configRoot: configRoot).0
+        try await synchronize(configRoot: configRoot, reinstallSkills: true).0
     }
 
-    private func synchronize(configRoot: String?) async throws -> (PluginInstallStatus, Bool) {
+    private func synchronize(configRoot: String?, reinstallSkills: Bool = false) async throws -> (PluginInstallStatus, Bool) {
         let targets = try await bundledVersions()
         _ = try await run(["plugin", "marketplace", "add", marketplaceSource.path], configRoot: configRoot, timeout: 120)
         let sources = try await run(["plugin", "marketplace", "list"], configRoot: configRoot)
@@ -62,11 +62,15 @@ struct TraexCLIInstaller {
         let before = try await installedVersions(configRoot: configRoot)
         var changed = false
         for (name, target) in zip(names, targets) {
-            if let current = before[name], !AgentPluginResourceClient.updateAvailable(installed: current, bundled: target) {
+            let refreshSkills = reinstallSkills && name == "ctrlx" && before[name] == target
+            if let current = before[name], !(reinstallSkills && name == "ctrlx" && current == target), !AgentPluginResourceClient.updateAvailable(installed: current, bundled: target) {
                 continue
             }
-            // Traex's upgrade command requires a Git marketplace. Native install
-            // refreshes local marketplace caches without an uninstall gap.
+            // Traex reuses an existing version's payload on install. Its native
+            // uninstall removes that skills cache; hooks remain independently installed.
+            if refreshSkills {
+                _ = try await run(["plugin", "uninstall", "\(name)@ctrlx"], configRoot: configRoot, timeout: 120)
+            }
             _ = try await run(["plugin", "install", "\(name)@ctrlx", "--yes"], configRoot: configRoot, timeout: 120)
             changed = true
         }

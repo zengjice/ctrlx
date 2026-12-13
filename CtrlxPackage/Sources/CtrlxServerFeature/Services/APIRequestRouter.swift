@@ -28,8 +28,11 @@
     }
 
     /// All supported API methods.
-    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + [
+    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + AgentPluginCLIService.methods + AgentCLIService.methods + [
         "system.ping",
+        "system.diagnostics",
+        "host.list",
+        "host.workspace",
         "system.capabilities",
         "system.identify",
         "simulator.action",
@@ -38,6 +41,7 @@
         "workflow.exitLoop",
         "workflow.completeStep",
         "workflow.attachments",
+        "workflow.status",
         "handoff.read",
 
         "system.set_env",
@@ -356,6 +360,16 @@
                 case "system.capabilities":
                     return JSONRPCResponse(id: id, result: [
                         "methods": .array(allMethods.map { .string($0) }),
+                    ])
+
+                case "system.diagnostics":
+                    guard params.isEmpty else { return .invalidParams(id: id, "Diagnostics takes no parameters.") }
+                    return .init(id: id, result: [
+                        "app_version": .string(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"),
+                        "app_build": .string(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"),
+                        "app_path": .string(Bundle.main.bundlePath),
+                        "api_version": .int(1),
+                        "methods": .array(allMethods.map(JSONValue.string)),
                     ])
 
                 case "system.identify":

@@ -1120,12 +1120,13 @@ new Relay protocol or iOS client.
 | CLI | Socket method | Parameters / response |
 |---|---|---|
 | `notes rooms` | `notes.rooms` | Returns `rooms: [{id, name}]`, including resource-only Rooms. |
-| `notes list` | `notes.list` | `room` or `pane_id`; optional `status`, `limit` (1–100, default 50), `offset`. Returns `revision`, previews, status, image counts, `total`, `next_offset`. |
+| `notes list` | `notes.list` | `room` or `pane_id`; optional `status`, `due` (boolean), `limit` (1–100, default 50), `offset`. Returns `revision`, previews, status, image counts, `reminder_date`, `is_due`, `total`, `next_offset`. |
 | `notes show ID` (`get`) | `notes.get` | `id`, target. Returns `revision`, full `note.text` and ordered `note.content`. Plain CLI output prints text; `--json` includes content and image data. |
 | `notes export ID --output FILE` | `notes.get` | Writes only ordered content JSON locally, suitable for `--content-file`. |
 | `notes add` (`create`) | `notes.create` | `id`, target and a content source. Same ID and content may be retried. |
 | `notes update ID --revision UUID` | `notes.update` | `id`, target, current archive `revision` and replacement content. |
 | `notes status ID active\|pending\|done --revision UUID` | `notes.setStatus` | `id`, target, `revision`, canonical `status`: `active`, `pendingAcceptance`, `done`. |
+| `notes reminder ID YYYY-MM-DD\|clear --revision UUID` | `notes.setReminderDate` | `id`, target, `revision`, `date`: date-only YYYY-MM-DD string or null. Preserves content/status. |
 | `notes delete ID --revision UUID` | `notes.delete` | `id`, target, `revision`. Deletes only that note. |
 
 Targets use `--room NAME_OR_UUID` or `--pane`; the calling `$TMUX_PANE` is used
@@ -1193,3 +1194,80 @@ Workflow launch/occupancy/native verification. Other control methods reject thes
 start-only parameters. Step ordering, per-step initial-task switches and loop
 configuration remain supported through `workflows show`, `validate` and `save`
 with the complete definition JSON; they do not require duplicate CLI toggles.
+
+## CLI/App diagnostics and Agent-side plugin maintenance
+
+`ctrlx --version` and `ctrlx version --json` work without a running App. Packaged
+CLI versions come from their enclosing App's Info.plist; SwiftPM products report
+`development`. Version JSON returns executable and resolved socket paths.
+`ctrlx doctor [--agent PLUGIN_ID] [--config-root PATH] --json` reads
+`system.diagnostics` (no params), returning App version/build/path, API version
+and methods, and combines it with the CLI's identity. It never repairs state.
+New local methods are gated by `system.capabilities`. RPC, unsupported-method
+and socket/transport failures honor `--json` and return nonzero; usage/argument
+validation errors remain ArgumentParser stderr diagnostics.
+
+`agent-plugin status|install|update|reinstall|uninstall PLUGIN_ID` is separate
+from URL-installed sidecar `plugin update`. RPC methods are
+`agentPlugin.status/install/reinstall/uninstall`; params are `plugin_id` and
+optional absolute `config_root`. Supported built-ins: codex, traex, claude-code,
+antigravity. These share Settings' per-configuration lock and never enable a
+disabled core. Status reports resolved root, status, installed/bundled versions,
+component versions, update availability and explicit check errors. Install/update
+fills missing or older components; reinstall refreshes same-version skills while
+preserving newer versions and unchanged independent hooks. Claude and Traex use
+native skills-only uninstall/install where their update/install retains old
+same-version payloads; a failure is explicit and may require a retry. No direct
+cache editing or Agent executable upgrade occurs. Antigravity's native package
+contains both shared skills and its unchanged bridge; its package version advances
+with shared-skill releases. Native CLI sessions may need reload/restart at a safe
+boundary before using updated skills.
+
+Run `python3 scripts/check-agent-skill-versions.py` before committing shared skill
+changes (default base HEAD), or pass `--base REF` for a committed range. It requires
+skill package bumps for Claude/Codex/Traex and agy's monolithic native package,
+without requiring independent hooks bumps. `scripts/sync-codex-skills.sh` remains
+the single source-to-App mirror step; packaged skills are not edited separately.
+
+## Paired Host/workspace diagnostics
+
+`hosts list` (`host.list`, no params) returns local plus paired Hosts, exact pair
+IDs and connection/snapshot state. `hosts workspace [local|PAIR_ID] [--room NAME_OR_UUID]`
+uses `host.workspace` with `host`, optional `room`. It reads retained App models;
+it does not reconnect, retry recovery, run shell commands, or send terminal input.
+Remote results contain snapshot time, stale/connected/authoritative flags, terminal
+panes with stable workspace IDs, resource tabs and per-pane recovery messages.
+Local results additionally expose recovery phase/error/failures and known stopped
+panes from the recovery model. Null dead state is unknown, not alive. Offline or
+non-authoritative snapshots cannot confirm deletion. Pair ID scopes every tmux
+runtime ID; it does not make unrelated CLI methods target that remote Host.
+Browser URLs, control grants, auth keys and native transcript paths are excluded.
+
+## Authenticated current-Agent inspection and Fork/Handoff
+
+Ordinary Agents may call `agent current` (`agent.current`, no params),
+`agent receipt MESSAGE_UUID` (`agent.receipt`, `message_id`), and
+`workflow status --invocation UUID` (`workflow.status`, `invocationId`). All use
+kernel-authenticated peer ancestry and current native conversation checks; target
+overrides do not grant authority. Receipts belong to this Agent's conversation,
+with native acceptance/status, retry correlation and a bounded answer preview.
+Workflow status includes only this invocation's node/round/status, native
+acceptance, completion/finish/loop-exit requests and recovery attempt flag.
+Neither surface grants Orbie management or changes Workflow state.
+
+`agent fork prepare` (`agent.fork.prepare`, no params) returns `preparation` using
+the same verified source, Provider/worktree inspection and context preview as the
+Mac/iOS panel. `agent fork start` uses `agent.fork`; required params are
+`request_id` (stable UUID) and `conversation_id` (source sessionID from prepare).
+Optional params: `name`, `target_agent`, `context`, `provider`,
+`inherit_configuration`, `directory`, `worktree`, `expected_head`,
+`allow_uncommitted`, `prompt`, `pinned_items`, `return_to`. Worktree requires its
+prepared HEAD and excludes directory; dirty files require explicit confirmation.
+Context forks use portable history for the same Agent; another target Agent uses
+handoff. Native forks inherit live model/effort/Provider unless CLI defaults or
+another Provider are selected. Return requires the prepared target Agent and
+handoff UUID, retaining that target's tab/configuration. All launch validation,
+request-ID deduplication, native history and context delivery reuse
+`AgentForkService`/`AgentHandoffService`. Retry an unchanged request ID after a
+transport timeout; do not generate a new one. Source Agents keep running.
+Experimental Agent Chat's full control API remains outside this CLI upgrade.

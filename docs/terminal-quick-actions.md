@@ -381,8 +381,9 @@ cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
 start with the leading card's pink. Both surfaces adapt to light and dark mode.
 
-On Mac and iOS, **Remind on → Add date** in the editor starts with today; use the
-native date picker to choose another day, or the clear button to remove it.
+On Mac and iOS, click **Remind on** in an editor without a date to add today;
+there is no separate Add date button. Use the native date picker to choose
+another day, or the clear button to remove it and restore the **Remind on** button.
 The date saves with the normal save/close shortcuts. It is a calendar day rather
 than a timestamp, so its displayed day stays the same across time zones.
 On that local day, active and pending-acceptance cards use distinct red paper,

@@ -127,6 +127,32 @@
             #expect(service.updates == [locations[1]])
         }
 
+        @Test("CLI status/reinstall share the UI's config-root lock and surface failures")
+        func cliMaintenance() async {
+            let core = Core()
+            let service = AgentPluginInstallations(reminders: .inMemory(channel: .plugin)) { _ in core }
+            func request(_ method: String) -> JSONRPCRequest {
+                .init(id: "cli", method: "agentPlugin." + method, params: ["plugin_id": .string("codex"), "config_root": .string("/isolated")])
+            }
+            let status = await AgentPluginCLIService.handle(request("status"), installations: service)
+            #expect(status.ok && status.result?["config_root"] == .string("/isolated"))
+            #expect(status.result?["update_available"] == .bool(true))
+            let installed = await AgentPluginCLIService.handle(request("reinstall"), installations: service)
+            #expect(installed.ok && installed.result?["installed_version"] == .string("1.1.0"))
+            #expect(installed.result?["bundled_version"] == .string("1.1.0"))
+            #expect(await core.reinstalledRoots == ["/isolated"])
+            await core.configure(.installed(version: "1.0.0"), fail: true)
+            #expect(await AgentPluginCLIService.handle(request("reinstall"), installations: service).error?.code == "installation_failed")
+            await core.configure(.installed(version: "1.0.0"), blocked: true)
+            let first = Task { await AgentPluginCLIService.handle(request("status"), installations: service) }
+            for await _ in core.checkStarted.stream {
+                break
+            }
+            #expect(await AgentPluginCLIService.handle(request("reinstall"), installations: service).error?.code == "busy")
+            await core.unblock()
+            _ = await first.value
+        }
+
         @Test("Only a known older installed version produces a notice", arguments: ["codex", "claude-code", "antigravity"])
         func versions(pluginID: String) async {
             let core = Core()

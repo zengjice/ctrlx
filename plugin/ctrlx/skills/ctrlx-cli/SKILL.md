@@ -79,11 +79,11 @@ For scripting, most `--json` results are `{id, ok, result}`; check exit status a
 `find-emoji --json` instead returns a bare array; `edit` produces no JSON result.
 
 ## Task-specific references
-
 - [Room labels, progress, notifications, prompt editor and projects](references/workflows.md).
 - [Room notes, cache management and Relay speed tests](references/notes-and-maintenance.md).
 - [Reusable layouts, idempotent creation and raw tmux fallback](references/layouts.md).
 - [Installed plugin inspection, trust, updates and removal](references/plugins.md).
+- [Version/Host diagnostics, Agent plugins, current Agent and Fork](references/diagnostics-and-agents.md).
 - [Reading collaboration attachments and requesting completion](references/workflows.md#agent-collaboration).
 - [Direct socket requests and response fields](references/api-reference.md).
 

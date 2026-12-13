@@ -2,31 +2,43 @@ import ArgumentParser
 import Foundation
 
 struct NotesCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "notes", abstract: "Manage Host-backed Room notes", subcommands: [NotesRoomsCommand.self, NotesListCommand.self, NotesShowCommand.self, NotesExportCommand.self, NotesCreateCommand.self, NotesUpdateCommand.self, NotesStatusCommand.self, NotesDeleteCommand.self], aliases: ["note"])
+    static let configuration = CommandConfiguration(commandName: "notes", abstract: "Manage Host-backed Room notes", subcommands: [NotesRoomsCommand.self, NotesListCommand.self, NotesShowCommand.self, NotesExportCommand.self, NotesCreateCommand.self, NotesUpdateCommand.self, NotesStatusCommand.self, NotesReminderCommand.self, NotesDeleteCommand.self], aliases: ["note"])
 }
 
 protocol LocalRPCCommand: ParsableCommand {
     var options: GlobalOptions { get }
     var method: String { get }
     var timeout: TimeInterval { get }
+    var requiredMethods: [String] { get }
     func parameters() throws -> [String: JSONValue]
 }
 
 extension LocalRPCCommand {
+    var requiredMethods: [String] {
+        [method]
+    }
+
     var timeout: TimeInterval {
         30
     }
 
     func run() throws {
-        let response = try executeLocalRequest(method: method, params: parameters(), options: options, timeout: timeout)
+        let response = try executeLocalRequest(method: method, params: parameters(), options: options, timeout: timeout, requiredMethods: requiredMethods)
         printResponse(response, json: options.json)
     }
 }
 
-func executeLocalRequest(method: String, params: [String: JSONValue], options: GlobalOptions, timeout: TimeInterval = 30, responseLimit: Int = 512 * 1_024) throws -> JSONRPCResponse {
+func executeLocalRequest(method: String, params: [String: JSONValue], options: GlobalOptions, timeout: TimeInterval = 30, responseLimit: Int = 512 * 1_024, requiredMethods: [String]? = nil) throws -> JSONRPCResponse {
     let started = ProcessInfo.processInfo.systemUptime
     let capabilities = try executeRequest(method: "system.capabilities", options: options, timeoutSeconds: min(10, timeout), responseLimit: 128 * 1_024)
-    guard case let .array(methods) = capabilities.result?["methods"], methods.contains(.string(method)) else { throw ValidationError("Update the CtrlX app owning this socket to use \(method).") }
+    guard case let .array(methods) = capabilities.result?["methods"], (requiredMethods ?? [method]).allSatisfy({ methods.contains(.string($0)) }) else {
+        let message = "Update the CtrlX app owning this socket to use \(method)."
+        if options.json {
+            printResponse(.init(id: UUID().uuidString, error: .init(code: "unsupported_method", message: message)), json: true)
+            throw ExitCode.failure
+        }
+        throw ValidationError(message)
+    }
     let remaining = timeout - (ProcessInfo.processInfo.systemUptime - started)
     guard remaining > 0 else { throw CLIError.responseTimeout }
     return try executeRequest(method: method, params: params, options: options, timeoutSeconds: remaining, responseLimit: responseLimit)
@@ -67,9 +79,14 @@ struct NotesListCommand: LocalRPCCommand {
     @Option var status: String?
     @Option var limit = 50
     @Option var offset = 0
+    @Flag(help: "Only unfinished notes due today or earlier, using the Host calendar") var due = false
     @OptionGroup var options: GlobalOptions
     var method: String {
         "notes.list"
+    }
+
+    var requiredMethods: [String] {
+        due ? [method, "notes.setReminderDate"] : [method]
     }
 
     func parameters() throws -> [String: JSONValue] {
@@ -77,6 +94,9 @@ struct NotesListCommand: LocalRPCCommand {
         var result = try notesTarget(options)
         result["limit"] = .int(limit)
         result["offset"] = .int(offset)
+        if due {
+            result["due"] = .bool(true)
+        }
         if let status, status != "all" {
             result["status"] = try .string(noteStatus(status))
         }
@@ -205,6 +225,36 @@ struct NotesStatusCommand: LocalRPCCommand {
 
     func parameters() throws -> [String: JSONValue] {
         try note.parameters(options).merging(["status": .string(noteStatus(status)), "revision": .string(notesUUID(revision))]) { _, new in new }
+    }
+}
+
+struct NotesReminderCommand: LocalRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "reminder", abstract: "Set a note's calendar date (YYYY-MM-DD), or clear it, without changing its content")
+    @OptionGroup var note: NoteIDOptions
+    @Argument(help: "YYYY-MM-DD or clear") var date: String
+    @Option var revision: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "notes.setReminderDate"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        let value: JSONValue
+        if date == "clear" {
+            value = .null
+        } else {
+            let parts = date.split(separator: "-", omittingEmptySubsequences: false)
+            guard
+                parts.map(\.count) == [4, 2, 2], parts.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+                let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]), year > 0 else { throw ValidationError("Use a valid YYYY-MM-DD calendar date or clear.") }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .gmt
+            guard let instant = calendar.date(from: DateComponents(year: year, month: month, day: day)) else { throw ValidationError("Use a valid YYYY-MM-DD calendar date or clear.") }
+            let components = calendar.dateComponents([.year, .month, .day], from: instant)
+            guard components.year == year, components.month == month, components.day == day else { throw ValidationError("Use a valid YYYY-MM-DD calendar date or clear.") }
+            value = .string(date)
+        }
+        return try note.parameters(options).merging(["revision": .string(notesUUID(revision)), "date": value]) { _, new in new }
     }
 }
 
