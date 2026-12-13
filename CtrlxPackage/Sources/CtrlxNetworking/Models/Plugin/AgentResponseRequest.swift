@@ -96,6 +96,14 @@ public struct PermissionRequest: Codable, Sendable, Equatable {
     public let suggestions: [PermissionSuggestionOption]
     /// Whether the form offers a free-text "deny with feedback" field.
     public let allowsCustomInstructions: Bool
+    /// The native request is no longer connected to an actionable CtrlX form.
+    public var requiresNativeApproval: Bool?
+
+    public static var nativeApprovalRecovery: Self {
+        var request = Self(title: "Check native approval", description: "A native approval may still need attention. Open Terminal to review it.")
+        request.requiresNativeApproval = true
+        return request
+    }
 
     public init(
         title: String,

@@ -32,6 +32,7 @@
         private enum ReceivedFrame: Sendable {
             case frame(IngressFrame, PluginIngressPeer?, AntigravityHookTiming?)
             case barrier(UUID)
+            case nativePermission(IngressFrame, PluginIngressPeer?, Date, UUID)
         }
 
         private var serverFd: Int32 = -1
@@ -52,6 +53,7 @@
         private var consumerTask: Task<Void, Never>?
         private var frameContinuation: AsyncStream<ReceivedFrame>.Continuation?
         private var barriers: [UUID: CheckedContinuation<Void, any Error>] = [:]
+        private var nativePermissions: [UUID: CheckedContinuation<UInt8, Never>] = [:]
 
         /// A hook's ACK only confirms enqueueing. Separate API commands must
         /// wait for those already acknowledged events before reading their state.
@@ -177,6 +179,13 @@
             consumerTask = Task {
                 for await received in stream {
                     guard case let .frame(frame, peer, timing) = received else {
+                        if case let .nativePermission(frame, peer, receivedAt, id) = received {
+                            let (reply, event) = await processNativePermission(frame, peer: peer, receivedAt: receivedAt)
+                            nativePermissions.removeValue(forKey: id)?.resume(returning: reply)
+                            if let event {
+                                await dispatcher.publishNativePermission(event, autoApproved: reply == 2, ingressPeer: peer)
+                            }
+                        }
                         if case let .barrier(id) = received {
                             barriers.removeValue(forKey: id)?.resume()
                         }
@@ -223,6 +232,33 @@
             }
         }
 
+        private func receiveNativePermission(_ frame: IngressFrame, peer: PluginIngressPeer?, receivedAt: Date) async -> UInt8 {
+            await withCheckedContinuation { continuation in
+                guard isRunning, let frames = frameContinuation else {
+                    continuation.resume(returning: 3)
+                    return
+                }
+                let id = UUID()
+                nativePermissions[id] = continuation
+                frames.yield(.nativePermission(frame, peer, receivedAt, id))
+            }
+        }
+
+        private func processNativePermission(_ frame: IngressFrame, peer: PluginIngressPeer?, receivedAt: Date) async -> (UInt8, PluginEvent?) {
+            guard
+                let request = NativePermissionRequest(frame, peer: peer, receivedAt: receivedAt),
+                let core = await coreLookup(frame.pluginID),
+                let event = await core.handleIngress(frame), event.pluginID == frame.pluginID,
+                event.tmuxPane == frame.tmuxPane else { return (3, nil) }
+            logger.info("Native permission received request=\(request.id) receivedAt=\(receivedAt.timeIntervalSince1970)")
+            let allowed = await dispatcher.decideNativePermission(event, request: request, ingressPeer: peer)
+            if let native = core as? any PluginNativePermissionIngress, let form = event.state?.openForm {
+                await native.finishNativePermission(requestID: form.requestID, autoApproved: allowed)
+            }
+            logger.info("Native permission decision request=\(request.id) allow=\(allowed) elapsedMs=\(Int(Date().timeIntervalSince(receivedAt) * 1_000))")
+            return (allowed ? 2 : 3, event)
+        }
+
         private func nativeToolAutoApproval(_ frame: IngressFrame, peer: PluginIngressPeer?) async -> Bool {
             guard
                 frame.pluginID == "antigravity",
@@ -254,6 +290,11 @@
             frameContinuation = nil
             consumerTask?.cancel()
             consumerTask = nil
+            let pendingPermissions = nativePermissions.values
+            nativePermissions.removeAll()
+            for continuation in pendingPermissions {
+                continuation.resume(returning: 3)
+            }
             let waiting = barriers.values
             barriers.removeAll()
             for continuation in waiting {
@@ -340,7 +381,9 @@
                 let peerClient = peerClient
                 let timingLog = timingLog
                 Task { [weak self] in
-                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog) { [weak self] frame, peer in
+                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog, nativePermission: { [weak self] frame, peer, receivedAt in
+                        await self?.receiveNativePermission(frame, peer: peer, receivedAt: receivedAt) ?? 3
+                    }) { [weak self] frame, peer in
                         await self?.nativeToolAutoApproval(frame, peer: peer) ?? false
                     }
                 }
@@ -358,6 +401,7 @@
             peerClient: PluginIngressPeerClient,
             logger: Logger,
             timingLog: @escaping @Sendable (LogLine) -> Void,
+            nativePermission: @escaping @Sendable (IngressFrame, PluginIngressPeer?, Date) async -> UInt8,
             nativeToolAutoApproval: @escaping @Sendable (IngressFrame, PluginIngressPeer?) async -> Bool
         ) async {
             defer { close(fd) }
@@ -402,6 +446,15 @@
                 timing?.record(.received)
                 let peer = peerClient.capture(fd)
                 timing?.record(.enqueued)
+                if frame.pluginID == "codex", frame.context["CTRLX_NATIVE_PERMISSION"] == "1" {
+                    let reply = await nativePermission(frame, peer, receivedAt)
+                    var noSIGPIPE: Int32 = 1
+                    guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, socklen_t(MemoryLayout.size(ofValue: noSIGPIPE))) == 0 else { break }
+                    var acknowledgement = reply
+                    guard Darwin.write(fd, &acknowledgement, 1) == 1 else { break }
+                    logger.info("Native permission replied request=\(UUID(uuidString: frame.context["CTRLX_PERMISSION_REQUEST_ID"] ?? "")?.uuidString ?? "invalid") decision=\(reply)")
+                    continue
+                }
                 let nativePermission = frame.context["CTRLX_NATIVE_TOOL_PERMISSION"] == "1"
                 let autoApproved: Bool
                 if nativePermission {

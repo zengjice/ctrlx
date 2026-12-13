@@ -29,6 +29,11 @@ struct PluginResponseContext: Sendable {
 
     func validate(pluginID: String, paneID: String, pane: PaneState?) throws {
         try Task.checkCancellation()
+        if
+            requestID != nil, case let .awaitingPermission(request, _) = pane?.agentSession?.state,
+            request.requiresNativeApproval == true {
+            throw Failure.nativeApproval
+        }
         guard
             let pane,
             self.pluginID == pluginID, self.paneID == paneID,
@@ -43,8 +48,12 @@ struct PluginResponseContext: Sendable {
 
     enum Failure: LocalizedError {
         case changed
+        case nativeApproval
         var errorDescription: String? {
-            "The Agent request or terminal changed before the response was delivered."
+            switch self {
+            case .changed: "The Agent request or terminal changed before the response was delivered."
+            case .nativeApproval: "Review this native approval in the Agent terminal."
+            }
         }
     }
 }

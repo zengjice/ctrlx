@@ -25,7 +25,9 @@ struct PermissionRequestResponseView: View {
     }
 
     var body: some View {
-        if let response = state.response {
+        if request.requiresNativeApproval == true {
+            Text(request.description).foregroundStyle(.secondary)
+        } else if let response = state.response {
             if case .rejected = response {
                 VStack(spacing: 12) {
                     responseFeedback(response)

@@ -45,6 +45,46 @@ struct CodexTranslatorTests {
         )
     }
 
+    @Test("Native permission hooks retain stable IDs and never deliver terminal approval keys", arguments: [
+        "echo ok", "function demoHost { echo \"$@\"; }\ndemoHost resources\ndf -h .",
+        "await tools.exec_command({cmd: \"echo nested\"})"
+    ])
+    func nativePermission(command: String) async throws {
+        let (core, host) = try await makeCore()
+        defer { Task { await core.shutdown() } }
+        let token = UUID().uuidString
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest", "session_id": "native", "tool_name": "Bash",
+            "tool_input": ["command": command], "cwd": "/fixture", "tool_use_id": "tool",
+        ])
+        let native = IngressFrame(pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": token], payload: payload)
+        let event = try #require(await core.handleIngress(native))
+        guard case let .awaitingPermission(permission, requestID) = event.state else { Issue.record("Missing permission")
+            return
+        }
+        #expect(permission.isAutoApprovable)
+        #expect(requestID.contains(token))
+        #expect(await core.handleIngress(native)?.state?.openForm?.requestID == requestID)
+        await core.deliverResponse(sessionID: "%1", requestID: requestID, .permission(decision: .allow, appliedSuggestionID: nil))
+        await core.deliverResponse(sessionID: "%1", requestID: requestID, .permission(decision: .allow, appliedSuggestionID: nil))
+        #expect(await host.allSentKeys.isEmpty)
+        #expect(await host.sentText.isEmpty)
+    }
+
+    @Test("Fresh native fallthrough retains a one-shot manual response; automatic allow retires keys", arguments: [false, true])
+    func nativeManualFallback(allowed: Bool) async throws {
+        let (core, host) = try await makeCore()
+        let id = UUID().uuidString
+        let raw = Data(#"{"hook_event_name":"PermissionRequest","session_id":"native","cwd":"/fixture","tool_name":"Bash","tool_input":{"command":"echo ok"}}"#.utf8)
+        let event = try #require(await core.handleIngress(.init(pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": id], payload: raw)))
+        let request = try #require(event.state?.openForm?.requestID)
+        await core.finishNativePermission(requestID: request, autoApproved: allowed)
+        await core.deliverResponse(sessionID: "%1", requestID: request, .permission(decision: .allow, appliedSuggestionID: nil))
+        await core.deliverResponse(sessionID: "%1", requestID: request, .permission(decision: .allow, appliedSuggestionID: nil))
+        #expect(await host.allSentKeys == (allowed ? [] : [.text("1")]))
+        await core.shutdown()
+    }
+
     // MARK: - Subagent event filtering
 
     @Test("a subagent hook event (agent_id set) is dropped, except PermissionRequest")
@@ -136,7 +176,7 @@ struct CodexTranslatorTests {
         #expect(permission.title == "Bash")
         #expect(permission.description == "rm -rf build")
         #expect(permission.allowsCustomInstructions == true)
-        #expect(permission.isAutoApprovable == true)
+        #expect(permission.isAutoApprovable == false)
         // requestID is `<session>:<event>:<occurrenceID>` — the core mints a fresh
         // occurrenceID per ingress frame, so repeated same-type forms stay unique.
         #expect(form.requestID.hasPrefix("sess-1:PermissionRequest") == true)

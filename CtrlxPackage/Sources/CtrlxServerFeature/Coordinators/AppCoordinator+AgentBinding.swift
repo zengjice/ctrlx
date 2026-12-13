@@ -40,6 +40,7 @@ extension AppCoordinator {
             nativeConversationID = await identities.codexSessionID(binding.processID, binding.runtimeID)
         }
         guard let context = windowManager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nativeConversationID) else { return false }
+        windowManager.recordNativeApprovalCompletion(event, context: context)
         windowManager.recordLocalRound(event, runtimeID: binding.runtimeID)
         await AgentEventContext.$current.withValue(context) { await operation() }
         return true

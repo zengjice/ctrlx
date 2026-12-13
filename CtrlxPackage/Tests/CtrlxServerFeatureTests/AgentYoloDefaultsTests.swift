@@ -88,6 +88,7 @@ struct AgentYoloDefaultsTests {
                 #expect(manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: event.sessionID) != nil)
                 manager.applyState(pluginID: "codex", sessionID: event.sessionID, state: .working, tmuxPane: "%5", projectPath: nil)
                 #expect(manager.isYoloModeEnabled(for: "%5") == manual)
+                #expect(AgentApprovalRecovery().restored(binding)?.yolo == manual)
             }
         }
     }

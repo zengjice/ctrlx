@@ -17,7 +17,7 @@ import Foundation
 /// `docs/plugins/codex.md`.
 ///
 /// Defensive by mandate (spec §13): never trap on hostile on-disk data.
-public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, AgentSessionResuming, AgentPluginMaintenance, AgentAccountReporting {
+public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelecting, AgentProviderForking, AgentSessionResuming, AgentPluginMaintenance, AgentAccountReporting {
     public static let pluginID = "codex"
     public nonisolated let distribution: CodexDistribution
 
@@ -47,6 +47,7 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
     /// Per-`requestID` context retained from `handleIngress` so `deliverResponse`
     /// can translate the structured answer into keystrokes (spec §7.1).
     private var pendingRequests: [String: PendingRequest] = [:]
+    private var nativePendingRequests: [String: PendingRequest] = [:]
     private var notifiedQuestionCalls: [String: Set<String>] = [:]
 
     /// Per-session reviewer snapshots (issue #585, multi-session divergence):
@@ -218,10 +219,11 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
                 // distinct requestID. Hooks carry no timestamp/sequence, so this is
                 // the only disambiguator between two same-type forms in one session
                 // — without it iOS reuses the first form's persisted answer.
-                occurrenceID: UUID().uuidString,
+                occurrenceID: frame.context["CTRLX_PERMISSION_REQUEST_ID"].flatMap { UUID(uuidString: $0)?.uuidString } ?? UUID().uuidString,
                 closePaneOnSessionEnd: settings.closePaneOnSessionEnd,
                 approvalsReviewer: reviewer,
-                agentName: distribution.displayName
+                agentName: distribution.displayName,
+                autoApprovalSupported: distribution != .codex || frame.context["CTRLX_NATIVE_PERMISSION"] == "1"
             )
         else {
             if !resolvedQuestions.isEmpty {
@@ -245,11 +247,22 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
         // answered (a non-awaiting state simply opens no form, so nothing to
         // retract here).
         if let form = output.event.state?.openForm, let pending = output.pending {
-            pendingRequests[form.requestID] = pending
+            if frame.context["CTRLX_NATIVE_PERMISSION"] == "1", case .permission = pending {
+                nativePendingRequests[form.requestID] = pending
+            } else {
+                pendingRequests[form.requestID] = pending
+            }
         }
 
         var event = output.event
         event.resolvedQuestionIDs = resolvedQuestions.isEmpty ? nil : resolvedQuestions
+        if case let .postToolUse(body) = action {
+            event.completedNativeToolID = body.toolUseId
+            event.completedNativePermissionFingerprint = CodexPermissionFingerprint.tool(in: frame.payload)
+        } else if case let .postToolUseFailure(body) = action {
+            event.completedNativeToolID = body.toolUseId
+            event.completedNativePermissionFingerprint = CodexPermissionFingerprint.tool(in: frame.payload)
+        }
         return PluginWorkflowHook.addingEvidence(to: event, from: frame, nativeTurnKey: "turn_id")
     }
 
@@ -272,6 +285,13 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
         return correlation.pane(forSessionID: action.sessionId)
     }
 
+    public func finishNativePermission(requestID: String, autoApproved: Bool) {
+        guard let pending = nativePendingRequests.removeValue(forKey: requestID) else { return }
+        if !autoApproved {
+            pendingRequests[requestID] = pending
+        }
+    }
+
     // MARK: - Response delivery
 
     /// Translate the structured `AgentResponse` into Codex keystrokes and drive
@@ -279,7 +299,11 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
     public func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
         guard let host else { return }
 
-        let pending = pendingRequests[requestID]
+        let pending = pendingRequests.removeValue(forKey: requestID)
+        if case .permission = response, pending == nil {
+            await log(.warn, "Native approval needs Terminal; no current permission context for request \(requestID)")
+            return
+        }
         let deliveries = CodexKeystrokes.deliveries(for: response, pending: pending)
 
         for delivery in deliveries {
@@ -290,8 +314,6 @@ public actor CodexPluginCore: AgentProviderSelecting, AgentProviderForking, Agen
                 await host.sendKeys(sessionID: sessionID, keys)
             }
         }
-
-        pendingRequests.removeValue(forKey: requestID)
     }
 
     // MARK: - Projects

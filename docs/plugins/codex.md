@@ -23,11 +23,55 @@ Codex-only model/trust automation and account handling do not imply Traex suppor
 | `default_provider_id` | String? | `null` |
 | `model_shortcut_defaults` | object | `{}` (hidden shortcut IDs by Provider; empty key means current CLI configuration) |
 
+## Native automatic approval
+
+The Codex hook bridge 1.1.0 forwards `PermissionRequest` with a per-hook UUID.
+The synchronous ingress FIFO authenticates kernel ancestry, the current Agent
+process instance, workspace pane and conversation before checking the pane's
+Host-local Yolo flag. Eligible requests receive ACK 2 and the bridge prints
+Codex's native `hookSpecificOutput.decision.behavior = "allow"`. No automatic
+approval keys are sent. ACK 3 means native-policy fallthrough, not permission;
+ACK 1 remains a legacy receipt and never becomes a native allow.
+
+A disconnected permission hook retries the same UUID and payload for at most
+22 seconds, within its 30-second native hook deadline. The Host's bounded local
+recovery journal stores process/workspace ownership, payload hashes, decisions
+and timestamps, without command bodies. A retry must still prove both the same
+live hook process and Agent instance, matching payload and conversation, and
+current Yolo eligibility. Repeated receipts do not generate another native
+response. The bridge emits at most one stdout decision. Failure falls through
+to Codex's own approval policy.
+
+The Host restores per-process Yolo overrides, including an explicit off, after
+restart. A replacement process never inherits an override. An unresolved saved
+approval restores a non-actionable notice with a Terminal entry; saved state
+alone cannot inject input. Native conversation discovery retires an old
+conversation's warning if `/new` happened while the Host was offline, while
+keeping that process's Yolo choice. A fresh fallthrough retains ordinary manual approval
+controls, but is not auto-approved later by a Yolo toggle. Legacy Codex bridges
+also retain manual controls without keystroke auto-approval. Traex and other
+agents retain their existing delivery contracts.
+
+Native logs identify receive, Yolo decision, reply and completion times. Codex
+0.177.4 does not include `tool_use_id` in PermissionRequest. For a unique matching
+request, PostToolUse is correlated by conversation, turn, cwd, tool and hashed
+input; the request-only Bash justification is excluded. Ambiguous identical
+parallel calls remain unresolved until native turn completion. A reply receipt
+never claims that a command has finished.
+
+Isolated Codex 0.177.4 validation covers ordinary shell commands, multiline
+shell functions and Code Mode's inner `exec_command`: all trigger the permission
+hook before execution. Existing native dialogs opened before the bridge upgrade
+still need manual handling; install/refresh the independent hook component and
+reload trusted hooks or start a new native session for the new transport. See
+[Codex PermissionRequest](https://learn.chatgpt.com/docs/hooks#permissionrequest)
+for the native decision schema and precedence of other policy hooks.
+
 ## Independent skills and hook plugins
 
 The Codex marketplace ships two native plugins: `ctrlx@ctrlx` contains skills
 (1.1.20), while `ctrlx-hooks@ctrlx` contains only lifecycle declarations and the
-stable ingress bridge (1.0.0). Their versions advance independently. Skills-only
+stable ingress bridge (1.1.0). Their versions advance independently. Skills-only
 updates must not change the hook plugin tree or version.
 
 Install/update checks both components through the native CLI, verifies the

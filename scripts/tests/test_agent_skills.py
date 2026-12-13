@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -163,6 +164,7 @@ class PluginSessionContext(unittest.TestCase):
             "import runpy, sys",
             "main = runpy.run_path(sys.argv[1])['main']",
             "main.__globals__['SOCKET_PATH'] = sys.argv[2]",
+            "main.__globals__['NATIVE_PERMISSION_RETRY_SECONDS'] = 0.2",
             "main()",
         ))
         with tempfile.TemporaryDirectory(dir=self.directory) as ipc:
@@ -196,6 +198,10 @@ class PluginSessionContext(unittest.TestCase):
                 self.assertEqual(result.stderr, b"")
                 if available and forward:
                     context = {"TMUX_PANE": pane, "CTRLX_INGRESS_ACK": "1", "CTRLX_WORKFLOW_VERSION": "1"}
+                    if plugin == "codex" and isinstance(payload, dict) and payload.get("hook_event_name") == "PermissionRequest":
+                        request_id = message["context"]["CTRLX_PERMISSION_REQUEST_ID"]
+                        self.assertEqual(str(uuid.UUID(request_id)), request_id)
+                        context.update(CTRLX_NATIVE_PERMISSION="1", CTRLX_PERMISSION_REQUEST_ID=request_id)
                     if plugin == "claude-code":
                         context["CLAUDE_PROJECT_DIR"] = "/tmp/project"
                     self.assertEqual(message, {"plugin_id": plugin, "context": context,

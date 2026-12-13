@@ -17,6 +17,13 @@ struct NativeAgentPluginSplitTests {
         }
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CTRLX_SPLIT_NATIVE_PLUGINS"] == "1"))
+    func hookOnlyUpgradePreservesSkills() async throws {
+        try await withDependencies { $0.continuousClock = ContinuousClock() } operation: {
+            try await run("codex", scenario: "hooks-upgrade")
+        }
+    }
+
     private func run(_ agent: String, scenario: String) async throws {
         let root = URL(fileURLWithPath: "/tmp/cx-split-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -65,17 +72,42 @@ struct NativeAgentPluginSplitTests {
                 overlay = ".claude-plugin"
             }
             try await install()
-            let cache = config.appendingPathComponent("plugins/cache/ctrlx/ctrlx-hooks/1.0.0")
+            let hooksManifest = marketplace.appendingPathComponent("ctrlx-hooks/\(overlay)/plugin.json")
+            let hooksMetadata = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: hooksManifest)) as? [String: Any])
+            let hooksVersion = try #require(hooksMetadata["version"] as? String)
+            let cache = config.appendingPathComponent("plugins/cache/ctrlx/ctrlx-hooks/\(hooksVersion)")
             let manifest = cache.appendingPathComponent("\(overlay)/plugin.json")
             let before = try snapshot(cache)
             let metadata = try FileManager.default.attributesOfItem(atPath: manifest.path)
             let skillsManifest = marketplace.appendingPathComponent("ctrlx/\(overlay)/plugin.json")
             var data = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: skillsManifest)) as? [String: Any])
+            if scenario == "hooks-upgrade" {
+                let skillsVersion = try #require(data["version"] as? String)
+                let skillsCache = config.appendingPathComponent("plugins/cache/ctrlx/ctrlx/\(skillsVersion)")
+                let skillsBefore = try snapshot(skillsCache)
+                let skillsCachedManifest = skillsCache.appendingPathComponent("\(overlay)/plugin.json")
+                let skillsMetadata = try FileManager.default.attributesOfItem(atPath: skillsCachedManifest.path)
+                var upgraded = hooksMetadata
+                upgraded["version"] = "9.0.0"
+                try JSONSerialization.data(withJSONObject: upgraded).write(to: hooksManifest)
+                try "\n# Native hook-only upgrade fixture.\n".append(to: marketplace.appendingPathComponent("ctrlx-hooks/scripts/hook.py"))
+                try await install()
+                #expect(await status() == .installed(version: "\(skillsVersion) + hooks 9.0.0"))
+                #expect(try snapshot(skillsCache) == skillsBefore)
+                let afterSkills = try FileManager.default.attributesOfItem(atPath: skillsCachedManifest.path)
+                #expect(skillsMetadata[.systemFileNumber] as? NSNumber == afterSkills[.systemFileNumber] as? NSNumber)
+                #expect(skillsMetadata[.modificationDate] as? Date == afterSkills[.modificationDate] as? Date)
+                let newBridge = config.appendingPathComponent("plugins/cache/ctrlx/ctrlx-hooks/9.0.0/scripts/hook.py")
+                #expect(try String(contentsOf: newBridge, encoding: .utf8).contains("Native hook-only upgrade fixture"))
+                try await uninstall()
+                #expect(await status() == .notInstalled)
+                return
+            }
             data["version"] = "9.0.0"
             try JSONSerialization.data(withJSONObject: data).write(to: skillsManifest)
             try "\nNative skills-only update fixture.\n".append(to: marketplace.appendingPathComponent("ctrlx/skills/file-links/SKILL.md"))
             let updated = try await update()
-            #expect(updated == .installed(version: "9.0.0 + hooks 1.0.0"))
+            #expect(updated == .installed(version: "9.0.0 + hooks \(hooksVersion)"))
             #expect(try snapshot(cache) == before)
             let after = try FileManager.default.attributesOfItem(atPath: manifest.path)
             #expect(metadata[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber)
@@ -85,7 +117,7 @@ struct NativeAgentPluginSplitTests {
                 let key = agent == "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"
                 let removed = try await runner.run("/usr/bin/env", ["/opt/homebrew/bin/\(agent)"] + args, [key: config.path], 30)
                 try #require(removed.isSuccess)
-                #expect(await status() == .installed(version: "missing + hooks 1.0.0"))
+                #expect(await status() == .installed(version: "missing + hooks \(hooksVersion)"))
             }
             if scenario.contains("source-missing") {
                 try FileManager.default.moveItem(at: marketplace, to: root.appendingPathComponent("removed-marketplace"))

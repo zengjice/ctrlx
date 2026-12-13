@@ -66,6 +66,12 @@ public protocol PluginDeferredIngress: PluginCore {
     func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool
 }
 
+/// A synchronous native hook has returned its automatic approval decision.
+/// A fallthrough can retain a manual form; an allow must retire its key context.
+public protocol PluginNativePermissionIngress: PluginCore {
+    func finishNativePermission(requestID: String, autoApproved: Bool) async
+}
+
 // MARK: - PluginHost
 
 /// The callback channel the app hands each core at `initialize`. `Sendable` so a

@@ -962,6 +962,9 @@
                 shouldSuppressAgentCompletion: { [weak self] event, peer in
                     await self?.suppressesWorkflowAgentCompletion(event, peer: peer) ?? false
                 },
+                nativePermissionCheck: { [weak self] event, request, eligible in
+                    await self?.windowManager.nativePermissionDecision(event, request: request, eligible: eligible) ?? false
+                },
                 withCurrentEvent: { [weak self] event, peer, operation in
                     await self?.withCurrentPluginEvent(event, peer: peer, operation: operation) ?? false
                 }

@@ -21,6 +21,14 @@ public struct AgentChatFormView: View {
         self.submit = submit
     }
 
+    private var requiresNativeApproval: Bool {
+        if case let .permission(request) = form.request {
+            request.requiresNativeApproval == true
+        } else {
+            false
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch form.request {
@@ -115,7 +123,7 @@ public struct AgentChatFormView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)))
-        .disabled(!enabled)
+        .disabled(!enabled || requiresNativeApproval)
         .id(form.requestID)
         .accessibilityIdentifier("agent-chat-response-form")
     }

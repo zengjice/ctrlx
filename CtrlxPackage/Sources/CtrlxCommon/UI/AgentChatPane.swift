@@ -305,7 +305,13 @@ struct AgentChatConversationView: View {
             } else {
                 ProgressView("Reading native conversation…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if let form = interaction?.form {
+            if let form = interaction?.form, case let .permission(request) = form.request, request.requiresNativeApproval == true {
+                HStack {
+                    Text(request.description).font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("Terminal", action: openTerminal)
+                }.padding(12).accessibilityIdentifier("agent-chat-native-approval")
+            } else if let form = interaction?.form {
                 ScrollView {
                     AgentChatFormView(form: form, enabled: canRespond) { value in
                         mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)

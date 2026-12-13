@@ -1007,11 +1007,16 @@ contract. The old `PluginService` / `CodexPluginInstaller` are not live services
 for each plugin, off unless enabled. It initializes CtrlX's existing per-pane
 Yolo flag when an Agent is first detected, including manual launches, restored
 processes and launches from remote Viewers. Changing the default does not alter
-running Agents; their manual overrides survive hook updates and native
-conversation switches. Exiting or replacing the Agent clears its flag; the next
+running Agents; their manual overrides survive hook updates, native
+conversation switches and Host restarts while the exact process instance is
+still alive. Recovery is keyed by workspace pane, plugin, PID and process birth. Exiting or replacing the Agent clears its flag; the next
 Agent takes its own type's current default. The setting does not change native
 CLI permission flags. Plugin-declared auto-approvable permissions and agy's
-verified native `PreToolUse` decisions use it; native explicit Ask/Deny rules
+verified native `PreToolUse` decisions use it. Codex bridge 1.1.0 uses the
+native `PermissionRequest` decision response, with kernel identity and current
+Yolo revalidation, instead of automatic approval keys. Lost native request
+associations restore a Terminal-only notice. See `plugins/codex.md` for retry,
+manual fallthrough and completion correlation. Native explicit Ask/Deny rules
 still apply. Questions and plan approvals retain their existing response flow. Mac/iOS
 Viewers display the actual Host flag through the existing pane state protocol.
 Settings saves and plugin enable/disable operations share a per-plugin FIFO in

@@ -19,6 +19,9 @@ public struct PluginEvent: Codable, Sendable, Equatable {
     /// Monotonic native input index, scoped to one conversation. Lets a Host
     /// reject delayed Working observations after that input has already ended.
     public var nativeStateRevision: Int?
+    /// Tool completion evidence from a native hook, accepted only with its peer.
+    public var completedNativeToolID: String?
+    public var completedNativePermissionFingerprint: String?
 
     /// A pre-baked Mac notification + iOS push (strings formatted by the core).
     public let notification: NotificationSpec?

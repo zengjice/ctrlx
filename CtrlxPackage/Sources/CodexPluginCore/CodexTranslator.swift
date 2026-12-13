@@ -79,7 +79,8 @@ enum CodexTranslator {
         occurrenceID: String,
         closePaneOnSessionEnd: Bool = false,
         approvalsReviewer: CodexApprovalsReviewer = .user,
-        agentName: String = "Codex"
+        agentName: String = "Codex",
+        autoApprovalSupported: Bool = true
     ) -> Output? {
         let body = action.body
         let sessionID = body.sessionId
@@ -116,7 +117,8 @@ enum CodexTranslator {
                 for: action,
                 sessionID: sessionID,
                 hookEvent: hookEvent,
-                occurrenceID: occurrenceID
+                occurrenceID: occurrenceID,
+                autoApprovalSupported: autoApprovalSupported
             )
         // App actions are keyed by PANE (the app resolves a session name from it),
         // not the agent's internal session id — fall back to sessionID if no pane.
@@ -243,7 +245,8 @@ enum CodexTranslator {
         for action: HookAction,
         sessionID: String,
         hookEvent: HookEvent,
-        occurrenceID: String
+        occurrenceID: String,
+        autoApprovalSupported: Bool
     ) -> (AgentState?, PendingRequest?) {
         switch action {
         case let .permissionRequest(body):
@@ -268,7 +271,7 @@ enum CodexTranslator {
             default:
                 let hasSuggestions = !(body.permissionSuggestions?.isEmpty ?? true)
                 return (
-                    .awaitingPermission(permissionRequest(from: body), requestID: id),
+                    .awaitingPermission(permissionRequest(from: body, autoApprovalSupported: autoApprovalSupported), requestID: id),
                     .permission(hasSuggestions: hasSuggestions)
                 )
             }
@@ -393,7 +396,7 @@ enum CodexTranslator {
     /// the Claude core: `isAutoApprovable` consults `isYoloAutoApprovable`, and
     /// permission suggestions become agent-blind chips with the index encoded in
     /// the id so the core can resolve it at delivery time.
-    private static func permissionRequest(from body: PermissionRequestBody) -> PermissionRequest {
+    private static func permissionRequest(from body: PermissionRequestBody, autoApprovalSupported: Bool) -> PermissionRequest {
         let title = body.toolName ?? "Permission Request"
         let description = body.toolInput?.summary
             ?? body.toolInput?.toolName
@@ -413,7 +416,7 @@ enum CodexTranslator {
         return PermissionRequest(
             title: title,
             description: description,
-            isAutoApprovable: body.isYoloAutoApprovable,
+            isAutoApprovable: autoApprovalSupported && body.isYoloAutoApprovable,
             suggestions: suggestions,
             allowsCustomInstructions: true
         )

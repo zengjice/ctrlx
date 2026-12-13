@@ -80,41 +80,32 @@ final public class MirrorWindowManager {
     /// finishes, the session is deliberately absent from
     /// `sharedTerminalLayouts`: absence means "unknown", while an explicit
     /// entry with an empty right side means "authoritatively unsplit".
-    @ObservationIgnored
-    private var sharedTerminalLayoutInitializationTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var sharedTerminalLayoutInitializationTasks: [String: Task<Void, Never>] = [:]
 
     /// Task for periodic session validation
     private var sessionValidationTask: Task<Void, Never>?
 
     /// Task for reconciling process-detected agent panes. Kept separate from
     /// tmux metadata validation so agent scans can run less frequently.
-    @ObservationIgnored
-    private var agentReconciliationTask: Task<Void, Never>?
+    @ObservationIgnored private var agentReconciliationTask: Task<Void, Never>?
 
     /// Pane sessions created by process detection rather than a plugin state
     /// event. Only these sessions may be removed by a later process scan.
-    @ObservationIgnored
-    private var processDetectedPaneIds: Set<String> = []
+    @ObservationIgnored private var processDetectedPaneIds: Set<String> = []
 
     /// SessionEnd can arrive before process exit. Suppress only observed old
     /// processes, never a new agent started in the same pane between scans.
-    @ObservationIgnored
-    private var suppressedAgentProcessIDs: [String: Set<String>] = [:]
+    @ObservationIgnored private var suppressedAgentProcessIDs: [String: Set<String>] = [:]
 
-    @ObservationIgnored
-    private var conversationEvidence: [String: AgentConversationEvidence] = [:]
+    @ObservationIgnored private var conversationEvidence: [String: AgentConversationEvidence] = [:]
 
-    @ObservationIgnored
-    private var questionSequences: [String: [String: UInt64]] = [:]
+    @ObservationIgnored private var questionSequences: [String: [String: UInt64]] = [:]
 
-    @ObservationIgnored
-    private var lastDetectedAgentProcesses: [String: TmuxService.DetectedAgentPane] = [:]
+    @ObservationIgnored private var lastDetectedAgentProcesses: [String: TmuxService.DetectedAgentPane] = [:]
 
-    @ObservationIgnored
-    private var rememberedAgentIdentities: [String: AgentSessionIdentity] = [:]
+    @ObservationIgnored private var rememberedAgentIdentities: [String: AgentSessionIdentity] = [:]
 
-    @ObservationIgnored
-    private var identityWrites: [String: (id: UUID, source: AgentForkSource?, task: Task<Void, Never>?)] = [:]
+    @ObservationIgnored private var identityWrites: [String: (id: UUID, source: AgentForkSource?, task: Task<Void, Never>?)] = [:]
 
     @ObservationIgnored
     @Dependency(AgentSessionIdentityClient.self) private var agentIdentities
@@ -293,6 +284,10 @@ final public class MirrorWindowManager {
             return updatedStates[paneId]?.sessionName.isEmpty == false
         }
         for paneId in stalePaneIds {
+            if let binding = recordedAgentBinding(forPane: paneId) {
+                approvalRecovery.remove(binding)
+            }
+            recoveredApprovalOwners.removeValue(forKey: paneId)
             identityWrites.removeValue(forKey: paneId)?.task?.cancel()
             rememberedAgentIdentities.removeValue(forKey: paneId)
             processDetectedPaneIds.remove(paneId)
@@ -802,7 +797,8 @@ final public class MirrorWindowManager {
         let paneID = binding.paneID
         // First native-ID discovery and /new keep this running Agent's manual choice.
         let yoloMode = isYoloModeEnabled(for: paneID)
-        _ = clearAgentSessionState(forPane: paneID)
+        approvalRecovery.retireOtherConversations(binding: binding, keeping: sessionID)
+        _ = clearAgentSessionState(forPane: paneID, retiringProcess: false)
         invalidateSavedConversation(forPane: paneID)
         updateSession(paneId: paneID) { session in
             session.pluginID = binding.pluginID
@@ -810,6 +806,7 @@ final public class MirrorWindowManager {
             session.detectedProjectPath = projectPath
         }
         paneStates[paneID]?.yoloMode = yoloMode
+        approvalRecovery.saveYolo(yoloMode, binding: binding)
         paneStates[paneID]?.claudeSessionID = sessionID
     }
 
@@ -1035,6 +1032,9 @@ final public class MirrorWindowManager {
                     paneStates[paneID]?.claudeSessionID = identity.source.sessionID
                     changed = true
                 }
+                if reconcileRecoveredApproval(forPane: paneID) {
+                    changed = true
+                }
                 if
                     let current = paneStates[paneID].flatMap({ identity.current(in: $0, detected: info, runtimeID: agentIdentities.runtimeID(identity.processID)) }),
                     current.source != identity.source {
@@ -1067,6 +1067,7 @@ final public class MirrorWindowManager {
             guard let source = AgentForkSource(pane: current) else { continue }
             paneStates[paneID]?.claudeSessionID = sessionID
             changed = true
+            _ = reconcileRecoveredApproval(forPane: paneID)
             await rememberAgentSessionIdentity(
                 forPane: paneID, processNamesByPlugin: processNamesByPlugin,
                 recoveredIdentity: .init(source: source, processID: pid, runtimeID: runtime)
@@ -1182,6 +1183,9 @@ final public class MirrorWindowManager {
             }
         }
 
+        for paneID in panes.keys {
+            restoreProcessApprovals(paneID: paneID)
+        }
         return changed
     }
 
@@ -1206,8 +1210,14 @@ final public class MirrorWindowManager {
         return clearAgentSessionState(forPane: paneId)
     }
 
-    private func clearAgentSessionState(forPane paneId: String) -> Bool {
+    private func clearAgentSessionState(forPane paneId: String, retiringProcess: Bool = true) -> Bool {
         guard paneStates[paneId]?.agentSession != nil else { return false }
+        if retiringProcess {
+            if let binding = recordedAgentBinding(forPane: paneId) {
+                approvalRecovery.remove(binding)
+            }
+            recoveredApprovalOwners.removeValue(forKey: paneId)
+        }
         questionSequences.removeValue(forKey: paneId)
         identityWrites[paneId]?.task?.cancel()
         rememberedAgentIdentities.removeValue(forKey: paneId)
@@ -1573,6 +1583,74 @@ final public class MirrorWindowManager {
         }
     }
 
+    @ObservationIgnored private var approvalRecovery = AgentApprovalRecovery()
+    @ObservationIgnored private var recoveredApprovalOwners: [String: AgentApprovalRecovery.Owner] = [:]
+
+    func nativePermissionDecision(_ event: PluginEvent, request: NativePermissionRequest, eligible: Bool) -> Bool {
+        guard
+            let context = AgentEventContext.current,
+            agentIdentities.runtimeID(request.bridgeProcessID) == request.bridgeRuntimeID,
+            context.matches(paneStates[context.binding.paneID], runtimeID: agentIdentities.runtimeID),
+            event.pluginID == context.binding.pluginID, event.sessionID == context.conversationID else { return false }
+        logger.info("Native permission YOLO request=\(request.id) eligible=\(eligible) enabled=\(isYoloModeEnabled(for: context.binding.paneID))")
+        return approvalRecovery.decide(
+            request,
+            binding: context.binding,
+            conversationID: context.conversationID,
+            enabled: eligible && isYoloModeEnabled(for: context.binding.paneID),
+            yolo: isYoloModeEnabled(for: context.binding.paneID),
+            receivedAt: request.receivedAt
+        )
+    }
+
+    func recordNativeApprovalCompletion(_ event: PluginEvent, context: AgentEventContext) {
+        let turnEnded: Bool
+        if case .doneWorking = event.state {
+            turnEnded = true
+        } else {
+            turnEnded = false
+        }
+        let completed = approvalRecovery.complete(
+            binding: context.binding,
+            conversationID: context.conversationID,
+            toolID: event.completedNativeToolID,
+            toolFingerprint: event.completedNativePermissionFingerprint,
+            turnEnded: turnEnded
+        )
+        for requestID in completed {
+            logger.info("Native permission completed request=\(requestID) phase=\(turnEnded ? "turn" : "tool") completedAt=\(Date().timeIntervalSince1970)")
+        }
+    }
+
+    /// Called after native conversation discovery, including a /new while the
+    /// Host was offline. Only our recovered warning may be cleared here.
+    @discardableResult
+    func reconcileRecoveredApproval(forPane paneID: String) -> Bool {
+        guard let binding = currentAgentBinding(forPane: paneID), let conversation = paneStates[paneID]?.claudeSessionID else { return false }
+        approvalRecovery.retireOtherConversations(binding: binding, keeping: conversation)
+        guard
+            case let .awaitingPermission(request, _) = paneStates[paneID]?.agentSession?.state,
+            request.requiresNativeApproval == true,
+            approvalRecovery.restored(binding)?.requests.contains(where: { $0.conversationID == conversation && $0.completedAt == nil }) != true else { return false }
+        paneStates[paneID]?.agentSession?.state = .idle
+        return true
+    }
+
+    private func restoreProcessApprovals(paneID: String) {
+        guard let binding = currentAgentBinding(forPane: paneID) else { return }
+        let owner = AgentApprovalRecovery.Owner(binding)
+        guard recoveredApprovalOwners[paneID] != owner else { return }
+        recoveredApprovalOwners[paneID] = owner
+        if let saved = approvalRecovery.restored(binding) {
+            paneStates[paneID]?.yoloMode = saved.yolo
+            if let pending = saved.requests.last(where: { $0.completedAt == nil }) {
+                paneStates[paneID]?.agentSession?.state = .awaitingPermission(.nativeApprovalRecovery, requestID: pending.id)
+            }
+        } else {
+            approvalRecovery.saveYolo(isYoloModeEnabled(for: paneID), binding: binding)
+        }
+    }
+
     // MARK: - Yolo Mode
 
     /// Sets yolo mode for a pane's agent session.
@@ -1593,6 +1671,9 @@ final public class MirrorWindowManager {
         } else {
             // Create minimal state if needed
             paneStates[paneId] = PaneState(paneId: paneId, yoloMode: enabled)
+        }
+        if let binding = currentAgentBinding(forPane: paneId) {
+            approvalRecovery.saveYolo(enabled, binding: binding)
         }
         return true
     }

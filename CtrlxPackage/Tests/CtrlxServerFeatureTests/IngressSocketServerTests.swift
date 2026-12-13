@@ -230,6 +230,79 @@
             }
         }
 
+        @Test("Codex native replies require current peer, pane, YOLO and plugin eligibility", arguments: ["on", "off", "stale", "missingPeer", "wrongPane", "ineligible", "invalidToken", "unavailable"])
+        func codexNativePermission(mode: String) async throws {
+            try await withDependencies {
+                $0[PluginIngressPeerClient.self].capture = { fd in mode == "missingPeer" ? nil : PluginIngressPeerClient.liveValue.capture(fd) }
+            } operation: {
+                let keys = Mutex(0)
+                let states = Mutex<[AgentState]>([])
+                let core = EchoPluginCore()
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, state, _, _, _ in states.withLock { $0.append(state) } },
+                    onAutoApprove: { _, _, _ in keys.withLock { $0 += 1 } },
+                    isYoloModeEnabled: { _ in mode != "off" },
+                    withCurrentEvent: { _, _, operation in
+                        guard mode != "stale" else { return false }
+                        await operation()
+                        return true
+                    }
+                )
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in mode == "unavailable" ? nil : core }, dispatcher: dispatcher)
+                try await server.start()
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                let directive = EchoDirective(sessionID: "native", state: .awaitingPermission(.init(title: "Bash", description: "echo", isAutoApprovable: mode != "ineligible"), requestID: "request"), tmuxPane: mode == "wrongPane" ? "%2" : "%1")
+                var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
+                payload["hook_event_name"] = "PermissionRequest"
+                let frame = try IngressFrame(pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": mode == "invalidToken" ? "invalid" : UUID().uuidString], payload: JSONSerialization.data(withJSONObject: payload))
+                try #require(writeAll(fd, frame.encodeFrame()))
+                try await awaitIngressAcknowledgement(fd, expected: mode == "on" ? 2 : 3)
+                try await server.waitForPendingFrames()
+                #expect(keys.withLock { $0 } == 0)
+                if mode == "on" {
+                    #expect(states.withLock { $0 } == [.working])
+                }
+                if mode == "off" || mode == "ineligible" {
+                    if case let .awaitingPermission(permission, _) = states.withLock({ $0.last }) {
+                        #expect(!permission.isAutoApprovable)
+                    } else {
+                        Issue.record("Expected manual approval form")
+                    }
+                }
+                await server.stop()
+            }
+        }
+
+        @Test("A blocked Viewer publication cannot hold the native permission reply")
+        func nativeReplyPrecedesPublication() async throws {
+            try await withDependencies { $0[PluginIngressPeerClient.self] = .liveValue } operation: {
+                let gate = AsyncStream<Void>.makeStream()
+                defer { gate.continuation.finish() }
+                let dispatcher = PluginEventDispatcher(onState: { _, _, _, _, _, _ in
+                    for await _ in gate.stream {
+                        break
+                    }
+                }, isYoloModeEnabled: { _ in true })
+                let core = EchoPluginCore()
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                defer { Task { await server.stop() } }
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                let directive = EchoDirective(sessionID: "native", state: .awaitingPermission(.init(title: "Bash", description: "echo", isAutoApprovable: true), requestID: "request"), tmuxPane: "%1")
+                var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
+                payload["hook_event_name"] = "PermissionRequest"
+                let frame = try IngressFrame(pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": UUID().uuidString], payload: JSONSerialization.data(withJSONObject: payload))
+                try #require(writeAll(fd, frame.encodeFrame()))
+                try await awaitIngressAcknowledgement(fd, expected: 2)
+                gate.continuation.yield(())
+                gate.continuation.finish()
+                try await server.waitForPendingFrames()
+                await server.stop()
+            }
+        }
+
         @Test("Native permission decisions follow queued state and re-read each YOLO toggle")
         func nativeToolApprovalReadsCurrentPolicyAfterTheIngressBarrier() async throws {
             try await withDependencies {

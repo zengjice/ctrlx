@@ -78,6 +78,8 @@
         private let shouldSuppressAgentCompletion: @Sendable (PluginEvent, PluginIngressPeer) async -> Bool
         public typealias CurrentEventSink = @Sendable (PluginEvent, PluginIngressPeer?, @escaping @Sendable () async -> Void) async -> Bool
         private let withCurrentEvent: CurrentEventSink
+        public typealias NativePermissionCheck = @Sendable (PluginEvent, NativePermissionRequest, Bool) async -> Bool
+        private let nativePermissionCheck: NativePermissionCheck
 
         // MARK: - Initialization
 
@@ -91,6 +93,7 @@
             onWorkflow: @escaping WorkflowSink = { _, _ in },
             onUnconfirmedSubmission: @escaping WorkflowSink = { _, _ in },
             shouldSuppressAgentCompletion: @escaping @Sendable (PluginEvent, PluginIngressPeer) async -> Bool = { _, _ in false },
+            nativePermissionCheck: NativePermissionCheck? = nil,
             withCurrentEvent: @escaping CurrentEventSink = { _, _, operation in
                 await operation()
                 return true
@@ -106,6 +109,10 @@
             self.onUnconfirmedSubmission = onUnconfirmedSubmission
             self.shouldSuppressAgentCompletion = shouldSuppressAgentCompletion
             self.withCurrentEvent = withCurrentEvent
+            self.nativePermissionCheck = nativePermissionCheck ?? { event, _, eligible in
+                guard eligible, let pane = event.tmuxPane else { return false }
+                return await isYoloModeEnabled(pane)
+            }
         }
 
         // MARK: - Dispatch
@@ -119,6 +126,44 @@
                 decision.withLock { $0 = enabled }
             }
             return current && decision.withLock { $0 }
+        }
+
+        /// Decide before publishing state: Viewer traffic must not delay the
+        /// synchronous native hook response. This path never sends approval keys.
+        public func decideNativePermission(_ event: PluginEvent, request: NativePermissionRequest, ingressPeer: PluginIngressPeer?) async -> Bool {
+            guard
+                let ingressPeer, event.tmuxPane != nil,
+                case let .awaitingPermission(permission, _) = event.state else { return false }
+            let decision = Mutex(false)
+            let current = await withCurrentEvent(event, ingressPeer) {
+                let allowed = await self.nativePermissionCheck(event, request, permission.isAutoApprovable)
+                decision.withLock { $0 = allowed }
+            }
+            return current && decision.withLock { $0 }
+        }
+
+        /// The ingress FIFO publishes after releasing the reply continuation,
+        /// before consuming subsequent frames. Revalidate the owner after the hop.
+        public func publishNativePermission(_ event: PluginEvent, autoApproved: Bool, ingressPeer: PluginIngressPeer?) async {
+            guard let ingressPeer, let pane = event.tmuxPane else { return }
+            guard case let .awaitingPermission(permission, requestID) = event.state else {
+                await dispatch(event, ingressPeer: ingressPeer)
+                return
+            }
+            _ = await withCurrentEvent(event, ingressPeer) {
+                let manual = PermissionRequest(
+                    title: permission.title,
+                    description: permission.description,
+                    isAutoApprovable: false,
+                    suggestions: permission.suggestions,
+                    allowsCustomInstructions: permission.allowsCustomInstructions
+                )
+                let state: AgentState = autoApproved ? .working : .awaitingPermission(manual, requestID: requestID)
+                await self.onState(event.pluginID, event.sessionID, state, event.tmuxPane, event.projectPath, event.permissionMode)
+                if !autoApproved, let notification = event.notification {
+                    await self.onNotification(event.pluginID, pane, notification, state)
+                }
+            }
         }
 
         /// Fan one envelope out to the sinks (spec §5).
