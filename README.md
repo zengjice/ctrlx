@@ -8,7 +8,7 @@
 
 Native Swift · **tmux-backed Cross-Agent Control Protocol** · **Cross-Agent Handoff** · Open `ctrlx` CLI · End-to-end encrypted · Open source (AGPL-3.0)
 
-[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Cross-Agent Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#5-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Supported Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
+[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#5-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
 
 <sub>**Requirements:** Mac Host needs **Apple Silicon · macOS 26+ · tmux** ｜ Mobile Viewer needs **iOS / iPadOS 18+**. Uses your existing CLI logins or model providers — works completely standalone on a single Mac.</sub>
 
@@ -85,10 +85,10 @@ Instead of just claiming “fixed,” an agent can directly operate CtrlX’s bu
 
 Finished designing an architecture in Claude Code and want Codex to implement it? Hit a rate limit mid-task, or want to jump back into your original agent after a detour? With CtrlX, you never have to copy-paste summaries by hand.
 
-- **3×3 handoff + same-agent Context Fork:** Pick a different target agent right inside the unified **Fork panel** (Mac and iOS) or via `ctrlx agent fork`. Your source session stays alive while the target launches in a new tab, directory, or isolated **Git worktree** with verified native history. Even when forking to the **same agent type** (Codex, Claude Code, or Antigravity), opt into **Use Context Fork** to start a fresh conversation with curated context instead of copying a heavy thread (native Fork remains the default and preserves your live model and effort).
-- **Return to a previous agent with delta-only updates:** Ready to hand work back to an earlier session in the chain? Return directly to that original tab and memory — the Host sends only the new delta since the last handoff, saving tokens and keeping context crisp.
-- **Conservative target-model budget & item pinning:** No black-box LLM summarization. The Host streams directly from verified native logs and computes a **conservative budget sized to the target model’s latest context capacity**; before confirming, preview items, pin critical turns, and add a continuation prompt.
-- **Multi-hop deduplication + on-demand cold reads:** Multi-hop chains (`Codex → Claude → agy → Codex`) deduplicate automatically with zero nested-envelope bloat. Omitted history remains in a private Host snapshot that the target agent can query on demand via process-authenticated `ctrlx context read`, with a one-click retry/copy banner if startup pauses on a trust or login dialog.
+- **3×3 handoff + same-agent Context Fork:** Keep the source session alive while launching a target agent in a new tab, directory, or **Git worktree** from the unified **Fork panel** (Mac/iOS) or `ctrlx agent fork`. For the same agent type (Codex, Claude Code, or Antigravity), opt into **Use Context Fork** to start a fresh curated-context thread.
+- **Return to a previous agent with delta-only updates:** Jump back to an earlier session in the chain while preserving its original tab and memory — the Host sends only the new delta since the last handoff.
+- **Conservative target-model budget & item pinning:** No black-box LLM summarization. The Host streams from verified native logs with a **conservative budget sized to target model capacity**; preview items, pin key turns, and add a continuation prompt before confirming.
+- **Multi-hop deduplication + on-demand cold reads:** Multi-hop chains (`Codex → Claude → agy → Codex`) deduplicate automatically with zero nesting bloat. Omitted history stays in a private Host snapshot readable on demand via `ctrlx context read`, with a retry/copy banner if startup pauses.
 
 <p align="center">
   <img src="docs/assets/ctrlx-handoff-en.svg" alt="CtrlX cross-agent context handoff flow: export verified native history from the source agent, apply conservative target-model budgeting and item pinning in the unified Fork panel, launch a new target agent or return to a previous agent with delta-only updates, and pull omitted history on demand via ctrlx context read" width="100%" />
@@ -102,7 +102,7 @@ Your agents, source files, browser, and simulator stay running in `tmux` on your
 
 - **Runs while disconnected; pings only when you’re needed:** Lock your phone or go offline — your Mac keeps working. Get lock-screen push notifications only when an agent **needs approval, asks a question, or finishes**, jumping straight to that tab.
 - **More than a mobile terminal:** View and control your Mac’s **`localhost` browser** and **iOS Simulator** right from iPhone, send annotated screenshots back to the original conversation, or use the **iOS Share Sheet** to drop photos and files into an agent draft or Host folder.
-- **Full PTY interaction + opt-in structured Chat view:** Real scrollback, quick-action bars, custom keyboard buttons (`Tab`, `Ctrl-C`, saved snippets), and disciplined viewport fitting so devices never fight over terminal size. Enable experimental **Agent Chat** in Appearance settings to toggle supported panes between Terminal and structured Chat on Mac and iOS (keeping `tmux` mounted underneath), complete with busy-agent follow-up messages and iOS tab swipes.
+- **Full PTY interaction + opt-in Agent Chat:** Real scrollback, quick-action bars, custom keyboard buttons (`Tab`, `Ctrl-C`, saved snippets), and disciplined viewport fitting across devices. Optionally enable experimental **Agent Chat** per device for a structured conversation view with iOS tab swipes.
 
 <p align="center">
   <img src="docs/assets/demo/04-cross-device-en.gif" alt="iOS Viewer taking over a Mac-hosted iOS Simulator, verifying a filter, and sending an annotated screenshot back to the original agent" width="92%" />
@@ -148,7 +148,7 @@ Instead of relying on one agent to both write and judge its own code, save repea
 <ul>
 <li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
 <li><strong>Control quality and cost per step:</strong> Configure <code>Model / Effort</code> independently on each agent step (strong reasoning models for architecture and implementation, lighter tiers for routine checks or commits), and use zero-token <strong>content nodes</strong> to join and forward upstream outputs without invoking a model.</li>
-<li><strong>Reliable handoffs &amp; automatic recovery:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>explicit completion &amp; human acceptance gates</strong>, fan-out / join / bounded loops (requiring an explicit exit-loop command rather than prose), <strong>configurable per-agent automatic retry rules</strong>, <strong>automatic Exit &amp; Resume recovery with one-time retry on login expiry</strong>, one-click continuation banners for interrupted steps, mid-run human input, and <strong>recovery after a Host restart</strong>.</li>
+<li><strong>Reliable handoffs &amp; automatic recovery:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>human acceptance gates</strong>, fan-out / join / bounded loops (with explicit exit-loop commands), <strong>per-agent automatic retry rules</strong>, <strong>login-expiry auto-resume &amp; retry</strong>, mid-run input, and <strong>Host-restart recovery</strong>.</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
 </td>
@@ -165,31 +165,32 @@ Instead of relying on one agent to both write and judge its own code, save repea
 
 Most multi-agent tools force a trade-off between a **closed chat wrapper** (losing native CLI power) and **raw terminal tabs** (reduced to brittle screen scraping). CtrlX builds a **structured, authenticated, extensible cross-agent control plane on top of real `tmux`**, and exposes the entire workbench through an open `ctrlx` CLI for both humans and agents:
 
-- **Real `tmux` transport with zero lock-in:** Runs native CLIs inside `tmux` control mode (`%output` + ordered capture boundaries) with full PTY fidelity and your existing logins. Detach, reconnect, restart, or `tmux attach` directly from any shell without losing live sessions.
-- **Unix-socket hook ingress + unified plugin contract (Core / Sidecar):** Each agent’s native hook or extension bridge emits structured events over a local Unix socket; built-in Swift cores and supervised stdio JSON-RPC sidecars translate them into one cross-agent state model (`Working`, `Needs Approval`, `Question`, `Done`) and structured remote response delivery (`deliverResponse`) — no brittle regex scraping and no UI forks per agent.
-- **Process-tree identity verification (`AgentProcessBinding`):** The Host verifies kernel socket peer credentials and process-tree ancestry to bind each `tmux` pane to its live agent instance and native conversation ID. **Programmatic Fork & cross-agent handoff, cold context reads, message receipts, Workflow attachments/status/completion gates, and Browser / iOS Simulator ownership** all build on this verified control protocol — and any third-party agent can join on equal footing via the open [Sidecar plugin contract](docs/plugins/sidecar-authoring.md).
-- **Open `ctrlx` CLI & local JSON-RPC API:** Auto-installed to `~/.local/bin/ctrlx` on first launch with `$CTRLX_SOCKET` injected inside CtrlX-managed `tmux` sessions and `--json` output across commands — covering workspace scripting, CLI/App diagnostics, multi-Host snapshots, bundled plugin maintenance, and agent-callable tools:
+- **Real `tmux` transport with zero lock-in:** Runs native CLIs inside `tmux` control mode (`%output` + ordered capture boundaries) with full PTY fidelity and your existing logins. Detach, reconnect, restart, or `tmux attach` from any shell without losing live sessions.
+- **Unix-socket hook ingress + unified plugin contract (Core / Sidecar):** Native hooks and extension bridges emit structured events over a local Unix socket; built-in Swift cores and supervised stdio JSON-RPC sidecars map them into one cross-agent state model and remote reply delivery (`deliverResponse`) — no brittle regex scraping and no UI forks per agent.
+- **Process-tree identity verification (`AgentProcessBinding`):** Kernel socket peer credentials and process-tree ancestry bind each `tmux` pane to its live agent and native conversation — backing **programmatic Fork/handoff, receipts, Workflow gates, and Browser/Simulator ownership**. Any third-party agent can join via the open [Sidecar contract](docs/plugins/sidecar-authoring.md).
+- **Open `ctrlx` CLI & local JSON-RPC API:** Auto-installed to `~/.local/bin/ctrlx` with `$CTRLX_SOCKET` injected inside managed `tmux` sessions and `--json` output across commands — built for workspace scripts, diagnostics, and agent-callable tools:
 
 ```bash
-# 1. Scripting, diagnostics & workspace control (doctor, paired Hosts, plugin maintenance, iPhone push)
-ctrlx doctor --json                                              # Diagnose CLI, App, API & Agent plugin versions
-ctrlx hosts list --json                                          # Inspect local & paired Host connection/snapshot state
-ctrlx agent-plugin update codex                                  # Maintain bundled Codex / Claude / Traex / agy skills & hooks
+# 1. Scripting, diagnostics & workspace control (doctor, paired Hosts, plugins, iPhone push)
+ctrlx doctor --json                                        # Diagnose CLI, App, API & plugin versions
+ctrlx hosts list --json                                    # Inspect local & paired Host status
+ctrlx agent-plugin update codex                            # Update bundled agent skills & hooks
 ctrlx new-room --name api --path ~/work/api
 ctrlx split-pane right --shell "codex"
-ctrlx set-progress 80                                            # Sync progress bar across Mac & iOS sidebars
-ctrlx notify --title "CI" --body "Tests passed" --push           # Push straight to paired iPhone lock screen
+ctrlx set-progress 80                                      # Sync progress bar across Mac & iOS
+ctrlx notify --title "CI" --body "Tests passed" --push     # Push to paired iPhone lock screen
 
 # 2. Agent-callable workbench tools inside its own pane (process-tree authenticated by Host)
-ctrlx browser action open --url http://localhost:3000            # Open & drive this agent's Host Chromium tab
-ctrlx ios action open                                            # Boot private iOS Simulator for tap/screenshot/video
-ctrlx agent fork prepare --json                                  # Inspect native Fork / cross-agent handoff & worktree options
-ctrlx agent fork start --request-id <UUID> --conversation <SESSION_ID> --target-agent claude-code
-ctrlx context read --handoff <UUID>                              # Pull omitted cross-agent handoff history on demand
-ctrlx workflow status --invocation <UUID> --json                 # Inspect this agent's verified Workflow step state
+ctrlx browser action open --url http://localhost:3000      # Open & drive this agent's Chromium tab
+ctrlx ios action open                                      # Boot private iOS Simulator
+ctrlx agent fork prepare --json                            # Preview Fork / handoff & worktree options
+ctrlx agent fork start --request-id <UUID> \
+  --conversation <SESSION_ID> --target-agent claude-code   # Launch a verified cross-agent handoff
+ctrlx context read --handoff <UUID>                        # Pull omitted handoff history on demand
+ctrlx workflow status --invocation <UUID> --json           # Inspect verified Workflow step state
 ```
 
-<sub>Go deeper: [Full `ctrlx` CLI & JSON-RPC reference](docs/ctrlx-cli-api.md) · [Write a custom Sidecar agent plugin](docs/plugins/sidecar-authoring.md) · [Architecture & identity contract](docs/architecture.md)</sub>
+<sub>Go deeper: [Full `ctrlx` CLI & JSON-RPC reference](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md) · [Write a custom Sidecar agent plugin](docs/plugins/sidecar-authoring.md) · [Architecture & identity contract](docs/architecture.md)</sub>
 
 ---
 
@@ -197,11 +198,11 @@ ctrlx workflow status --invocation <UUID> --json                 # Inspect this 
 
 Beyond the core loop and open control plane, CtrlX removes the everyday friction of running coding agents all day:
 
-- **Opt-in Terminal / Agent Chat Dual View (Experimental, off by default):** Enable **Agent Chat** per device in Appearance settings to switch supported panes (**Codex, Claude Code, Traex, Antigravity**) between real terminal and structured Chat while keeping `tmux` mounted underneath — featuring an incremental Host history index for fast loads, separate reply bubbles, pasted image attachments, enlarged HTML previews, Codex skill cards, busy-agent follow-ups, and structured approval/question forms.
-- **⌘F Native Quick Fork + Git Worktree + Keychain-Isolated Providers:** Interrupted by another bug? Press `⌘F` on a supported agent for a fast native fork (preserving live model and reasoning effort) or opt into **Use Context Fork** for a clean curated-context copy, spin up an isolated **Git worktree** right from the Fork menu, and switch compatible API Providers with per-process Mac Keychain isolation.
+- **Opt-in Terminal / Agent Chat Dual View (Experimental, off by default):** Enable **Agent Chat** per device in Appearance settings to switch Codex, Claude Code, Traex, and Antigravity panes between real terminal and structured Chat (with `tmux` mounted underneath) — backed by an incremental Host history index, separate reply bubbles, pasted images, HTML previews, Codex skill cards, and busy-agent follow-ups.
+- **⌘F Native Quick Fork + Git Worktree + Isolated Providers:** Press `⌘F` for a fast native fork (preserving live model and effort), spin up an isolated **Git worktree** from the Fork menu, and switch compatible API Providers with per-process Mac Keychain isolation.
 - **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice; correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
-- **Shared Room Notes with Reminder Dates:** Keep text and inline images (with direct photo/file selection and Mac shortcuts `⌘N` new note / `⌘J` toggle panel) per project Room, synced incrementally across Mac, iPhone, and iPad with **Active / Pending Acceptance / Done** states and **Remind on** dates (highlighting due/overdue cards without noisy alerts) — pasting into a terminal or Workflow preserves images.
-- **Unified Quota Dashboard & Resilient Recovery:** Monitor Host resources, OTLP session tokens/latency, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools in one view; tear off tabs or Rooms into independent Mac windows, reconnect individual paired devices or stalled Relay handshakes cleanly, and restore tabs, `tmux 3.8` splits, partial live windows, drafts, and verified native conversations after a Mac reboot.
+- **Shared Room Notes with Reminder Dates:** Save text and inline images per Room (`⌘N` new note / `⌘J` toggle panel on Mac), synced incrementally across Mac, iPhone, and iPad with status states and **Remind on** dates (card highlights when due, no push noise); pasting into terminals or Workflows preserves images.
+- **Unified Quota Dashboard & Resilient Recovery:** Track Host resources, OTLP telemetry, and deduplicated Codex / Claude Code / Antigravity quotas in one view; detach windows freely, reconnect individual paired devices or stalled Relay handshakes, and recover `tmux 3.8` splits, live partial windows, drafts, and verified sessions after a Mac reboot.
 
 <table>
 <tr>
@@ -261,12 +262,12 @@ CtrlX reuses your existing CLI logins and model provider setups on Mac and ships
 
 | Agent | Architecture | Status & Notifications | Workflows / Tracked Messages | Model & Reasoning Effort | Fork / Handoff & Recovery | Guide |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Codex** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Cross-Agent Handoff · Auto-resume | [Setup](docs/plugins/codex.md) |
-| **Claude Code** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Cross-Agent Handoff · Auto-resume | [Setup](docs/plugins/claude-code.md) |
+| **Codex** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Cross/Same-Agent Handoff · Auto-resume | [Setup](docs/plugins/codex.md) |
+| **Claude Code** | Built-in Core | Native hooks · Questions & approvals | Text + images | Status-bar switching · Custom Providers | `⌘F` · Worktree · Cross/Same-Agent Handoff · Auto-resume | [Setup](docs/plugins/claude-code.md) |
 | **Traex** | Built-in Core | Native hooks · Question notifications | Text + images | Custom Providers · Native `/model` | Native Fork / Resume | [Setup](docs/plugins/traex.md) |
 | **OpenCode** | Core + Sidecar | Plugin bridge · Approval/question forms · OTLP | Text | Native model & variant switching | Same-dir Fork / Resume | [Setup](plugins/opencode/README.md) |
 | **pi** | Core + Sidecar | Extension bridge · OTLP telemetry | Text | Native model & thinking levels | Native Fork / Resume | [Setup](plugins/pi/README.md) |
-| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Question/permission forms · Token telemetry | Text + images | Separate Model & Effort · Native / Gemini Key / ADC auth | Native Fork · Cross-Agent Handoff · Resume | [Setup](plugins/antigravity/README.md) |
+| **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Question/permission forms · Token telemetry | Text + images | Separate Model & Effort · Native / Gemini Key / ADC auth | `⌘F` · Worktree · Cross/Same-Agent Handoff · Resume | [Setup](plugins/antigravity/README.md) |
 | **omp** | Sidecar | Extension bridge · Approval/question forms · OTLP | Monitoring & forms | Native terminal control | Native terminal management | [Setup](plugins/omp/README.md) |
 
 > **Beyond these 7:** Any CLI running in `tmux` works as a plain terminal workspace in CtrlX Rooms, and you can build custom integrations using the [sidecar plugin contract](docs/plugins/sidecar-authoring.md). **Codex, Claude Code, Traex, and Antigravity** also support the opt-in experimental **Agent Chat** (Terminal / structured Chat dual view) in Appearance settings. Check each guide above for supported CLI versions and Orbie compatibility.
@@ -373,7 +374,7 @@ Expand any area below for the complete capability checklist:
 | Quick Fork (`⌘F`) + Git worktrees | Fork a supported conversation natively with context and live model/effort preserved, and optionally create a fresh Git worktree right from the Fork menu. |
 | Custom Providers, auth &amp; Keychain | Configure multiple compatible API Providers for Codex, Claude Code, and Traex, or pick native / Gemini API Key / ADC auth for Antigravity; secrets stay in Mac Keychain with per-process isolation. |
 | Model bar &amp; default Yolo Mode | Pin favorite models and reasoning effort levels to the status bar for one-click idle switching; configure per-agent-type default Yolo Mode (off by default) with per-pane overrides. |
-| Account switching &amp; CLI / plugin updates | Check, install, update, or repair Codex, Claude Code, and Antigravity CLIs and native plugins on Mac; sign out of shared official accounts cleanly to sign back in manually. |
+| Account switching &amp; CLI / plugin updates | Check, install, or update Codex and Claude Code CLIs and native plugins from Mac settings, and maintain bundled CtrlX native plugins (skills &amp; hooks) for Traex and Antigravity (also via `ctrlx agent-plugin`); sign out of shared official accounts cleanly to sign back in manually. |
 | Dashboard resources &amp; quotas | Inspect Host CPU/memory/disk, OTLP session token/latency metrics, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools across Mac and iOS. |
 
 </details>
@@ -401,7 +402,7 @@ Expand any area below for the complete capability checklist:
 | Host Chromium browser | Access Host `localhost` pages from any paired device with page audio, downloads, bookmarks, DevTools, Chrome Web Store / CRX / ZIP extensions, and non-blocking `beforeunload` dialog handling. |
 | iOS Simulator &amp; shared control | View and operate the Mac’s simulator remotely, have agents record bug repros, and hand control back and forth cleanly. |
 | Local IPA install to iPhone | Pick a device-signed local `.ipa` on Mac and install it onto a USB-connected iPhone. |
-| Open `ctrlx` CLI &amp; cross-agent control protocol | Auto-installed `~/.local/bin/ctrlx` over local Unix-socket JSON-RPC with kernel process-tree verification for Rooms, splits, pane capture, progress bars, notifications (including `--push`), Browser, Simulator, Room Notes (including reminder dates), Workflows (attachments/status/completion gates), Orbie, bundled &amp; Sidecar plugin maintenance (`agent-plugin` / `plugin`), CLI/App diagnostics (`version` / `doctor`), multi-Host workspace snapshots (`hosts`), programmatic Fork/handoff (`agent fork`), message receipts (`agent receipt`), and authorized handoff reads (`ctrlx context read`). [CLI reference](docs/ctrlx-cli-api.md) · [Sidecar guide](docs/plugins/sidecar-authoring.md) |
+| Open `ctrlx` CLI &amp; cross-agent control protocol | Auto-installed `~/.local/bin/ctrlx` over local Unix-socket JSON-RPC with kernel process-tree verification for Rooms, splits, pane capture, progress bars, notifications (including `--push`), Browser, Simulator, Room Notes (including reminder dates), Workflows (attachments/status/completion gates), Orbie, bundled &amp; Sidecar plugin maintenance (`agent-plugin` / `plugin`), CLI/App diagnostics (`version` / `doctor`), multi-Host workspace snapshots (`hosts`), programmatic Fork/handoff (`agent fork`), message receipts (`agent receipt`), and authorized handoff reads (`ctrlx context read`). [Full CLI reference](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md) · [Sidecar guide](docs/plugins/sidecar-authoring.md) |
 | Relay speed test &amp; cache tools | Measure Relay latency, jitter, upload, and download in settings; inspect and clean download/network caches. |
 
 </details>
@@ -453,7 +454,7 @@ The hosted Relay includes push support. To send iOS push notifications through a
 
 ## Documentation, license & origin
 
-- **Feature guides:** [Documentation index](docs/README.md) · [Input &amp; quick actions](docs/terminal-quick-actions.md) · [Files &amp; previews](docs/file-browser.md) · [Browser](docs/agent-browser.md) · [iOS Simulator](docs/agent-simulator-design.md) · [Workflows](docs/multi-agent-design.md) · [CLI API](docs/ctrlx-cli-api.md)
+- **Feature guides:** [Documentation index](docs/README.md) · [Input &amp; quick actions](docs/terminal-quick-actions.md) · [Files &amp; previews](docs/file-browser.md) · [Browser](docs/agent-browser.md) · [iOS Simulator](docs/agent-simulator-design.md) · [Workflows](docs/multi-agent-design.md) · [Full CLI API](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md)
 - **Self-hosting &amp; development:** [Self-hosting Relay](docs/self-hosting.md) · [Build instructions](AGENTS.md) · [Local installation &amp; release](RELEASE.md) · [Contributing](CONTRIBUTING.md) · [Release history](MODIFICATIONS.md)
 
 The CtrlX Mac app, iOS app, and Relay are open source under **[GNU AGPL-3.0](LICENSE)**. Published binaries and the hosted Relay identify their corresponding source commit, and the Relay exposes version and source details through `/version` and `/source`.
