@@ -10,7 +10,7 @@
         @Test("A detached Codex daemon cannot borrow the pane of its terminal UI")
         func detachedDaemonCannotBorrowPane() async throws {
             let row = [
-                "100", "%1", "work", "1", "0", "codex", "/tmp", "80", "24", "1", "@1", "123:456", "", "", "",
+                "100", "%1", "work", "1", "0", "codex", "/tmp", "80", "24", "1", "@1", "123:456", "", "", "", "0",
             ].joined(separator: String(PaneInfo.fieldSeparator))
             let runner = ProcessRunner(run: { executable, _, _, _ in
                 let output = executable == "/bin/ps"

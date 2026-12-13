@@ -1296,9 +1296,10 @@ final public class TmuxService {
         let sep = String(PaneInfo.fieldSeparator)
         let format = [
             "#{pane_pid}", "#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}",
-            "#{pane_current_command}", "#{pane_current_path}", "#{pane_width}", "#{pane_height}",
+            "#{pane_current_command}", WorkspaceTmuxRecovery.paneDirectoryFormat, "#{pane_width}", "#{pane_height}",
             "#{pane_active}", "#{window_id}", "#{pid}:#{start_time}",
             "#{\(WorkspaceTmuxRecovery.sessionKey)}", "#{\(WorkspaceTmuxRecovery.windowKey)}", "#{\(WorkspaceTmuxRecovery.paneKey)}",
+            "#{pane_dead}",
         ].joined(separator: sep)
         let result = try await runTmuxCommand([
             "list-panes", "-a", "-F", format,
@@ -1306,11 +1307,13 @@ final public class TmuxService {
         guard result.isSuccess else {
             throw TmuxError.commandFailed(message: result.stderrString)
         }
-        var current: [(pane: PaneInfo, shellPID: String)] = []
+        var current: [(pane: PaneInfo, shellPID: Int32?)] = []
         for line in result.stdoutString.split(separator: "\n") {
             let fields = line.split(separator: PaneInfo.fieldSeparator, omittingEmptySubsequences: false)
+            let isDead = fields.last == "1"
+            let shellPID = Int32(fields.first ?? "")
             guard
-                fields.count == 15, let shellPID = Int32(fields[0]),
+                fields.count == 16, isDead || (fields[15] == "0" && shellPID != nil),
                 let windowIndex = Int(fields[3]), let paneIndex = Int(fields[4]),
                 let width = Int(fields[7]), let height = Int(fields[8]) else {
                 throw TmuxError.commandFailed(message: "Invalid pane metadata while locating Agent Browser source.")
@@ -1331,13 +1334,15 @@ final public class TmuxService {
                 command: String(fields[5]), currentPath: String(fields[6]), width: width, height: height,
                 isActive: fields[9] == "1", workspaceIdentity: identity
             )
-            current.append((pane, String(shellPID)))
+            // Lifecycle consumers need stopped panes in the full snapshot, but
+            // their missing (3.8) or stale (older tmux) PIDs cannot route callers.
+            current.append((pane, isDead ? nil : shellPID))
         }
         let ids: Set<String>
         if let ancestorPIDs {
             guard ancestorPIDs.contains(processID) else { throw AgentBrowserRoutingError.processNotInPane }
             ids = Set(current.compactMap { info in
-                guard let shellPID = Int32(info.shellPID), ancestorPIDs.contains(shellPID) else { return nil }
+                guard let shellPID = info.shellPID, ancestorPIDs.contains(shellPID) else { return nil }
                 return info.pane.paneId
             })
         } else {
@@ -1346,7 +1351,8 @@ final public class TmuxService {
             }
             let pid = String(processID)
             ids = Set(current.compactMap { info in
-                info.shellPID == pid || tree.descendants(of: info.shellPID).contains(pid) ? info.pane.paneId : nil
+                guard let shellPID = info.shellPID else { return nil }
+                return shellPID == processID || tree.descendants(of: String(shellPID)).contains(pid) ? info.pane.paneId : nil
             })
         }
         let panes = current.map(\.pane)

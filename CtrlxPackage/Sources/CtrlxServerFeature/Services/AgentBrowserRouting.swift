@@ -3,6 +3,7 @@ import Foundation
 
 struct AgentPaneRoute: Sendable {
     let pane: PaneInfo
+    /// Complete structure snapshot, including stopped panes, for resource lifecycles.
     let panes: [PaneInfo]
 }
 

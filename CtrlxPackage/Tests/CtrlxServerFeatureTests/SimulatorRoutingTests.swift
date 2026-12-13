@@ -10,11 +10,13 @@
     @Suite("Simulator kernel process routing")
     @MainActor
     struct SimulatorRoutingTests {
-        @Test("Kernel ancestors route against current tmux metadata without a full ps snapshot",
-              arguments: ["live", "linked", "missing-parent", "missing-agent"])
+        @Test(
+            "Kernel ancestors route against current tmux metadata without a full ps snapshot",
+            arguments: ["live", "linked", "missing-parent", "missing-agent"]
+        )
         func liveRouting(_ scenario: String) async throws {
             func row(_ session: String) -> String {
-                ["100", "%1", session, "1", "0", "codex", "/tmp", "80", "24", "1", "@1", "123:456", "", "", ""]
+                ["100", "%1", session, "1", "0", "codex", "/tmp", "80", "24", "1", "@1", "123:456", "", "", "", "0"]
                     .joined(separator: String(PaneInfo.fieldSeparator))
             }
             let output = row("current") + (scenario == "linked" ? "\n" + row("linked") : "")
@@ -28,8 +30,12 @@
             } operation: {
                 let service = TmuxService(tmuxPath: "/usr/bin/true")
                 var ancestors: Set<Int32> = [100, 200]
-                if scenario == "missing-parent" { ancestors.remove(100) }
-                if scenario == "missing-agent" { ancestors.remove(200) }
+                if scenario == "missing-parent" {
+                    ancestors.remove(100)
+                }
+                if scenario == "missing-agent" {
+                    ancestors.remove(200)
+                }
                 if scenario == "live" {
                     let pane = try await service.agentBrowserPane(processID: 200, ancestorPIDs: ancestors)
                     #expect(pane.sessionName == "current")
@@ -49,8 +55,10 @@
             }
         }
 
-        @Test("Multiline tmux annotations do not prevent live source routing",
-              .enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")))
+        @Test(
+            "Multiline tmux annotations do not prevent live source routing",
+            .enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux"))
+        )
         func multilineAnnotations() async throws {
             let tmux = "/opt/homebrew/bin/tmux"
             let socket = "/tmp/ctrlx-routing-\(UUID().uuidString).sock"
@@ -61,8 +69,12 @@
             } operation: {
                 @Dependency(ProcessRunner.self) var runner
                 func native(_ arguments: [String]) async throws -> String {
-                    let result = try await runner.run(tmux, ["-S", socket, "-f", "/dev/null"] + arguments,
-                                                      ["TMUX": "", "TMUX_PANE": ""], 5)
+                    let result = try await runner.run(
+                        tmux,
+                        ["-S", socket, "-f", "/dev/null"] + arguments,
+                        ["TMUX": "", "TMUX_PANE": ""],
+                        5
+                    )
                     try #require(result.isSuccess, Comment(rawValue: result.stderrString))
                     return result.stdoutString
                 }
@@ -86,11 +98,11 @@
             }
         }
 
-        @Test("Malformed source records still fail closed", arguments: ["missing-fields", "bad-width"])
+        @Test("Malformed source records still fail closed", arguments: ["missing-fields", "bad-width", "bad-dead-state"])
         func malformedRecords(_ scenario: String) async {
             let output = scenario == "missing-fields" ? "100\u{1F}%1" :
-                ["100", "%1", "current", "1", "0", "codex", "/tmp", "invalid", "24", "1", "@1"]
-                    .joined(separator: String(PaneInfo.fieldSeparator))
+                ["100", "%1", "current", "1", "0", "codex", "/tmp", scenario == "bad-width" ? "invalid" : "80", "24", "1", "@1", "123:456", "", "", "", scenario == "bad-dead-state" ? "invalid" : "0"]
+                .joined(separator: String(PaneInfo.fieldSeparator))
             await withDependencies {
                 $0[ProcessRunner.self] = ProcessRunner(run: { _, _, _, _ in
                     ProcessResult(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
@@ -108,15 +120,25 @@
             let uid = getuid()
             var client = SimulatorSystemClient.liveValue
             client.inspect = { pid in
-                SimulatorProcess(owner: SimulatorOwner(pid: pid, uid: pid == 50 ? uid + 1 : uid,
-                                                       startSeconds: 1, startMicros: 0),
-                                 parentPID: pid == 200 ? 100 : 50, executable: "/bin/test")
+                SimulatorProcess(
+                    owner: SimulatorOwner(
+                        pid: pid,
+                        uid: pid == 50 ? uid + 1 : uid,
+                        startSeconds: 1,
+                        startMicros: 0
+                    ),
+                    parentPID: pid == 200 ? 100 : 50,
+                    executable: "/bin/test"
+                )
             }
             #expect(try client.ancestors(of: 200) == [200, 100])
             #expect(try client.ancestors(of: 1).isEmpty)
             client.inspect = { pid in
-                SimulatorProcess(owner: SimulatorOwner(pid: pid, uid: uid, startSeconds: 1, startMicros: 0),
-                                 parentPID: pid == 200 ? 100 : 200, executable: "/bin/test")
+                SimulatorProcess(
+                    owner: SimulatorOwner(pid: pid, uid: uid, startSeconds: 1, startMicros: 0),
+                    parentPID: pid == 200 ? 100 : 200,
+                    executable: "/bin/test"
+                )
             }
             #expect(try client.ancestors(of: 200) == [200, 100])
         }
