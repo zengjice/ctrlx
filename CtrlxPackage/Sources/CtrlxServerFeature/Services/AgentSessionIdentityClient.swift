@@ -48,6 +48,18 @@ struct AgentSessionIdentityClient: Sendable {
 }
 
 extension AgentSessionIdentityClient {
+    static func supportsNativeDiscovery(pluginID: String) -> Bool {
+        CodexProcessSessionReader.supports(pluginID: pluginID) || pluginID == "antigravity"
+    }
+
+    func nativeSessionID(pluginID: String, processID: String, runtimeID: String) async -> String? {
+        if pluginID == "antigravity" {
+            @Dependency(AntigravityProcessSessionClient.self) var antigravity
+            return await antigravity.sessionID(processID, runtimeID)
+        }
+        return CodexProcessSessionReader.supports(pluginID: pluginID) ? await codexSessionID(processID, runtimeID) : nil
+    }
+
     func currentIdentity(in pane: PaneState, detected: TmuxService.DetectedAgentPane) async -> AgentSessionIdentity? {
         guard let saved = await load(pane.paneId) else { return nil }
         return saved.current(in: pane, detected: detected, runtimeID: runtimeID(saved.processID))
