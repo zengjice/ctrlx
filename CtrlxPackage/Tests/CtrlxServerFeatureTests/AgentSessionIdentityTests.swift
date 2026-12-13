@@ -319,10 +319,11 @@ struct AgentSessionIdentityTests {
 
     @Test(
         "Native events, process replacement and cancellation invalidate an in-flight writer lookup",
-        arguments: ["hook", "runtime", "process", "cancel"]
+        arguments: ["hook", "runtime", "process", "cancel", "pane"], ["codex", "antigravity"]
     )
-    func writerRecoveryRace(scenario: String) async {
-        let rows = LockIsolated("100 1 zsh\n101 100 codex\n")
+    func writerRecoveryRace(scenario: String, pluginID: String) async {
+        let command = pluginID == "antigravity" ? "agy" : "codex"
+        let rows = LockIsolated("100 1 zsh\n101 100 \(command)\n")
         let runtime = LockIsolated("101:start-1")
         let writes = LockIsolated(0)
         let (started, start) = AsyncStream<Void>.makeStream()
@@ -341,16 +342,22 @@ struct AgentSessionIdentityTests {
         })
         await withDependencies {
             defaults(&$0, rows: rows, client: client)
+            $0[AntigravityProcessSessionClient.self].sessionID = client.codexSessionID
         } operation: {
             let recovered = manager()
-            let refresh = Task { await recovered.refreshDetectedAgentSessions(processNamesByPlugin: ["codex": ["codex"]], refreshSnapshot: true) }
+            let refresh = Task { await recovered.refreshDetectedAgentSessions(processNamesByPlugin: [pluginID: [command]], refreshSnapshot: true) }
             var iterator = started.makeAsyncIterator()
             _ = await iterator.next()
             let freshID = UUID().uuidString
             switch scenario {
-            case "hook": applyVerifiedState(to: recovered, pluginID: "codex", sessionID: freshID, state: .working, tmuxPane: "%5", projectPath: "/repo")
+            case "hook": applyVerifiedState(to: recovered, pluginID: pluginID, sessionID: freshID, state: .working, tmuxPane: "%5", projectPath: "/repo")
             case "runtime": runtime.setValue("101:start-2")
             case "process": recovered.reconcileDetectedAgentSessions([:])
+            case "pane":
+                if var pane = recovered.paneStates["%5"] {
+                    pane.workspaceIdentity = .init(serverID: "changed", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                    recovered.setPaneStatesForPreview([pane])
+                }
             default: refresh.cancel()
             }
             resume.yield(())

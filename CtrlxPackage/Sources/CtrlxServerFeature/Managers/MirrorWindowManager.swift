@@ -713,6 +713,16 @@ final public class MirrorWindowManager {
         return binding
     }
 
+    /// Recovery completes only after the current native identity has been saved.
+    func registeredAgentSource(forPane paneID: String) async -> AgentForkSource? {
+        guard
+            let pane = paneStates[paneID], let detected = lastDetectedAgentProcesses[paneID],
+            let identity = await agentIdentities.currentIdentity(in: pane, detected: detected),
+            currentAgentBinding(forPane: paneID)?.matches(identity) == true,
+            paneStates[paneID].flatMap(AgentForkSource.init(pane:)) == identity.source else { return nil }
+        return identity.source
+    }
+
     /// A previously verified observation may prove its own exit after the PID is gone.
     func recordedAgentBinding(forPane paneID: String) -> AgentProcessBinding? {
         guard
@@ -1016,10 +1026,10 @@ final public class MirrorWindowManager {
             else { continue }
             // Resource authorization must refresh a process-detected conversation:
             // /new and /resume can change its writer without replacing the process.
-            let verifiesWriter = CodexProcessSessionReader.supports(pluginID: info.pluginID) && verifyingConversationForProcessID.map { info.processIDs == [$0] } == true
+            let verifiesWriter = info.pluginID == "antigravity" || (CodexProcessSessionReader.supports(pluginID: info.pluginID) && verifyingConversationForProcessID.map { info.processIDs == [$0] } == true)
             var verifiedSessionID: String?
-            if verifiesWriter, let pid = info.processIDs.first, let runtime = agentIdentities.runtimeID(pid) {
-                verifiedSessionID = await agentIdentities.codexSessionID(pid, runtime)
+            if verifiesWriter, info.processIDs.count == 1, let pid = info.processIDs.first, let runtime = agentIdentities.runtimeID(pid) {
+                verifiedSessionID = await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime)
                 guard
                     !Task.isCancelled, processDetectedPaneIds.contains(paneID),
                     identityWrites[paneID]?.id == write?.id, paneStates[paneID]?.claudeSessionID == pane.claudeSessionID,
@@ -1052,16 +1062,17 @@ final public class MirrorWindowManager {
                 continue
             }
             guard
-                CodexProcessSessionReader.supports(pluginID: info.pluginID), info.processIDs.count == 1, let pid = info.processIDs.first,
+                AgentSessionIdentityClient.supportsNativeDiscovery(pluginID: info.pluginID), info.processIDs.count == 1, let pid = info.processIDs.first,
                 let runtime = agentIdentities.runtimeID(pid),
-                let sessionID = verifiesWriter ? verifiedSessionID : await agentIdentities.codexSessionID(pid, runtime),
+                let sessionID = verifiesWriter ? verifiedSessionID : await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime),
                 !Task.isCancelled, processDetectedPaneIds.contains(paneID),
                 identityWrites[paneID]?.id == write?.id,
                 lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
                 lastDetectedAgentProcesses[paneID]?.processIDs == info.processIDs,
                 agentIdentities.runtimeID(pid) == runtime,
                 var current = paneStates[paneID], current.claudeSessionID == nil,
-                current.sessionName == pane.sessionName, current.stableWindowId == pane.stableWindowId
+                current.sessionName == pane.sessionName, current.stableWindowId == pane.stableWindowId,
+                current.workspaceIdentity == pane.workspaceIdentity
             else { continue }
             current.claudeSessionID = sessionID
             guard let source = AgentForkSource(pane: current) else { continue }

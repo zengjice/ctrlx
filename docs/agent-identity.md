@@ -46,6 +46,19 @@ checkpoint for an older conversation cannot revoke an already verified current
 identity. Explicit invalidation clears the successful-write memo so fresh evidence
 can be persisted again.
 
+An idle Antigravity Resume can start without a new SessionStart hook. For a
+process-detected pane, the Host reads the process's effective Gemini root and
+requires one unique writable `antigravity-cli/presence/<UUID>.lock` handle. It
+checks the native exclusive lock, the file's device/inode and the kernel process
+incarnation, then repeats the handle observation before adopting the UUID. It
+does not infer the current conversation from `--conversation`, a saved descriptor
+or the existence of history. Missing or ambiguous evidence remains unverified.
+Process-detected Antigravity identities are rechecked on later scans, including
+after `/new`; authenticated hook state takes precedence over an in-flight scan.
+Workspace recovery clears its pending item only after the current identity is
+persisted for the new runtime and the original conversation matches. A failed
+identity write is retried on reconciliation without launching or sending input.
+
 Workflow results match the invocation's accepted conversation, native turn and
 transcript path even when the directory still lists the conversation before `/new`.
 The completion monitor rechecks that accepted conversation against the live process;

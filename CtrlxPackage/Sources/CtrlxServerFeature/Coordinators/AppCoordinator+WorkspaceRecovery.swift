@@ -23,7 +23,7 @@ extension AppCoordinator {
             inspect: { [weak self] runtime in
                 guard let self else { throw CancellationError() }
                 var state = try await tmuxService.workspaceAgentPane(runtime)
-                state.source = windowManager.paneStates[runtime].flatMap(AgentForkSource.init(pane:))
+                state.source = await windowManager.registeredAgentSource(forPane: runtime)
                 return state
             },
             recoverySource: agentIdentities.recoverySource,

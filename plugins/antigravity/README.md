@@ -57,6 +57,11 @@ unchanged; explicit reinstall also refreshes same-version native skills.
   verified model, effort, mode, agent and safety options. A custom
   `ANTIGRAVITY_GEMINI_DIR` is retained. Recovery verifies the native SQLite file
   before allowing the original process to exit.
+  An idle Resume does not need to submit another message to register its native
+  identity. The Host verifies the new process's unique locked native presence
+  handle in its effective Gemini root and saves the current PID/incarnation.
+  Recovery remains pending when ownership or the identity write is unavailable;
+  it never substitutes the launch arguments for current-session evidence.
 - Per-pane YOLO mode uses the native `PreToolUse` hook decision `auto_approve`.
   The updated Host verifies the hook process, current conversation and pane, waits
   for earlier ingress updates, then reads that pane's current YOLO setting. Each
@@ -284,7 +289,15 @@ CTRLX_AGY_NATIVE_PLUGIN_MAINTENANCE=1 python3 -m unittest discover \
 CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover \
   -s plugins/antigravity/tests -p test_native_bridge.py -v
 ./scripts/unit-tests.sh -- --no-parallel --filter 'Antigravity'
+CTRLX_AGY_NATIVE_IDENTITY_TESTS=1 ./scripts/unit-tests.sh -- --no-parallel \
+  --filter 'AntigravityProcessSessionReaderTests|AntigravityIdentityRecoveryTests'
 ```
+
+The opt-in native identity test uses an isolated HOME/Gemini root, a fixture-only
+key and a closed loopback proxy. It seeds a local error transcript, resumes it in
+an idle native TUI without installing CtrlX hooks, verifies its presence handle,
+then checks `/new` changes the discovered UUID while argv still names the old
+conversation. It does not operate personal accounts, the installed App or HK.
 
 The native plugin-maintenance test installs an old version, updates to the bundled
 version, checks status and uninstalls using the real agy plugin manager in both
