@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.36 — Voice input and Agent recovery
+
+- Detect when the microphone stops delivering usable audio and show how to
+  recover the voice input session.
+- Deliver eligible Codex auto-approvals through native hooks. Expand Codex
+  questions even when a near-limit usage warning is present.
+- Verify the original Antigravity conversation after resuming from idle.
+- Reorder Agent tab actions and fix an iOS room view crash.
+
 ## 3.1.35 — Agent Chat previews and expanded CLI controls
 
 - Agent Chat is experimental and now starts disabled on each device. Enable
