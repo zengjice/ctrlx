@@ -18,8 +18,18 @@ public enum RichChatHTMLResource {
         return path
     }
 
+    @concurrent
+    static func prepare(_ data: Data, path: String) async throws -> (mime: String, base64: String) {
+        try Task.checkCancellation()
+        return try (validate(data, path: path), data.base64EncodedString())
+    }
+
     static func validate(_ data: Data, path: String) throws -> String {
         guard let mime = mimeType(path: path) else { throw FileBrowserError.message("Unsupported HTML resource.") }
+        if mime == "image/svg+xml" {
+            _ = try TerminalArtifactPreview.svgSource(data)
+            return mime
+        }
         let text = mime.hasPrefix("text/")
         guard data.count <= (text ? 512 * 1_024 : 8 * 1_024 * 1_024) else {
             throw FileBrowserError.message("The HTML resource exceeds the preview size limit: \(path)")

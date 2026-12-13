@@ -1135,6 +1135,118 @@
             #expect(view.string.isEmpty)
         }
 
+        @Test(arguments: [false, true])
+        func chatFilesShareOnlyConcurrentReadsOnTheSameConnection(reconnected: Bool) async throws {
+            let instance = Fixture(plugin: "codex").instance
+            let context = RepositoryFileContext(pluginID: instance.pluginID, sessionID: instance.conversationID, projectDirectory: "/isolated")
+            let reader = AgentChatArtifactReader(), message = UUID()
+            let chunk = FileBrowserLimits.chunkBytes
+            let content = (0..<6).reduce(into: Data()) { $0.append(Data(repeating: UInt8($1), count: chunk)) } + Data([42])
+            var metadata = 0, reads = 0, active = 0, peak = 0
+            func makeSource() -> FileBrowserSource {
+                FileBrowserSource(id: "host", paneID: instance.paneID, connectionID: UUID()) { operation in
+                    switch operation {
+                    case let .repositoryInfo(path, requested):
+                        #expect(path == "image.jpg" && requested == context)
+                        metadata += 1
+                        return .info(.init(path: "/isolated/image.jpg", name: "image.jpg", kind: .image, size: content.count, revision: "v1"))
+                    case let .read(path, offset, revision):
+                        reads += 1
+                        active += 1
+                        peak = max(active, peak)
+                        defer { active -= 1 }
+                        try await Task.sleep(for: .milliseconds(offset == 0 ? 25 : 5))
+                        let bytes = content.subdata(in: offset..<min(offset + chunk, content.count))
+                        return .chunk(.init(path: path, revision: revision, offset: offset, data: bytes))
+                    default: throw AgentWorkflowError("Unexpected file operation")
+                    }
+                }
+            }
+            let first = makeSource(), second = reconnected ? makeSource() : first
+            async let image = reader.load("image.jpg", messageID: message, instance: instance, context: context, source: first)
+            async let embedded = reader.load("image.jpg", messageID: message, instance: instance, context: context, source: second)
+            let result = try await (image, embedded)
+            #expect(result.0 == content && result.1 == content)
+            #expect(metadata == 4 && reads == (reconnected ? 14 : 7))
+            #expect(peak > 1 && peak <= (reconnected ? 6 : 3))
+        }
+
+        @Test
+        func chatFilesKeepTransferWhileOneReaderRemains() async throws {
+            let instance = Fixture(plugin: "codex").instance
+            let context = RepositoryFileContext(pluginID: instance.pluginID, sessionID: instance.conversationID, projectDirectory: "/isolated")
+            let reader = AgentChatArtifactReader(), message = UUID()
+            let chunk = FileBrowserLimits.chunkBytes
+            let content = Data(repeating: 27, count: chunk + 1)
+            var metadata = 0, reads = 0, paused = true
+            let source = FileBrowserSource(id: "host", paneID: instance.paneID, connectionID: UUID()) { operation in
+                switch operation {
+                case .repositoryInfo:
+                    metadata += 1
+                    return .info(.init(path: "/isolated/photo.jpg", name: "photo.jpg", kind: .image, size: content.count, revision: "v1"))
+                case let .read(path, offset, revision):
+                    reads += 1
+                    while paused {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    return .chunk(.init(path: path, revision: revision, offset: offset, data: content.subdata(in: offset..<min(offset + chunk, content.count))))
+                default: throw AgentWorkflowError("Unexpected file operation")
+                }
+            }
+            func start() -> Task<Data, Error> {
+                Task { try await reader.load("photo.jpg", messageID: message, instance: instance, context: context, source: source) }
+            }
+            let first = start(), second = start()
+            defer { first.cancel()
+                second.cancel()
+            }
+            try await wait("shared image read") { metadata == 2 && reads >= 2 }
+            first.cancel()
+            paused = false
+            await #expect(throws: CancellationError.self) { try await first.value }
+            let result = try await second.value
+            #expect(result == content && reads == 2 && metadata == 3)
+        }
+
+        @Test(arguments: ["short", "revision", "moved", "offset", "oversized", "local"])
+        func chatFilesValidateRangesAndRecheckOriginalReference(mode: String) async throws {
+            let instance = Fixture(plugin: "codex").instance
+            let context = RepositoryFileContext(pluginID: instance.pluginID, sessionID: instance.conversationID, projectDirectory: "/isolated")
+            let chunk = FileBrowserLimits.chunkBytes
+            let content = Data(repeating: 1, count: chunk) + Data(repeating: 2, count: chunk) + Data([3, 4])
+            var metadata = 0, reads = 0
+            let direct: @MainActor (FileBrowserEntry) async throws -> Data = { _ in content }
+            let source = FileBrowserSource(id: "host", paneID: instance.paneID, localPreview: mode == "local" ? direct : nil) { operation in
+                switch operation {
+                case .repositoryInfo:
+                    metadata += 1
+                    let path = mode == "moved" && metadata > 1 ? "/other/image.png" : "/isolated/image.png"
+                    let size = mode == "oversized" ? FileBrowserLimits.maximumPreviewBytes + 1 : content.count
+                    let revision = mode == "revision" && metadata > 1 ? "v2" : "v1"
+                    return .info(.init(path: path, name: "image.png", kind: .image, size: size, revision: revision))
+                case let .read(path, offset, revision):
+                    reads += 1
+                    let size = mode == "short" && offset == 0 ? 7 : chunk
+                    let bytes = content.subdata(in: offset..<min(offset + size, content.count))
+                    return .chunk(.init(path: path, revision: revision, offset: mode == "offset" ? offset + 1 : offset, data: bytes))
+                default: throw AgentWorkflowError("Unexpected file operation")
+                }
+            }
+            let reader = AgentChatArtifactReader()
+            if mode == "short" || mode == "local" {
+                let result = try await reader.load("image.png", messageID: UUID(), instance: instance, context: context, source: source)
+                #expect(result == content && metadata == 2)
+                #expect(reads == (mode == "local" ? 0 : 4))
+            } else {
+                await #expect(throws: FileBrowserError.self) {
+                    try await reader.load("image.png", messageID: UUID(), instance: instance, context: context, source: source)
+                }
+                if mode == "oversized" {
+                    #expect(reads == 0)
+                }
+            }
+        }
+
         private func mount(_ host: NSView) -> NSWindow {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

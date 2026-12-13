@@ -53,6 +53,58 @@ public struct FileBrowserSource {
         self.request = request
     }
 
+    /// Callers check the same revision again after reading, either by absolute
+    /// path in Files or by resolving the original workspace reference in Chat.
+    func previewBytes(for info: FileBrowserEntry, parallelReads: Bool = false) async throws -> Data {
+        try Task.checkCancellation()
+        let limit = info.kind == .text || info.kind == .markdown ? FileBrowserLimits.maximumTextBytes : FileBrowserLimits.maximumPreviewBytes
+        guard info.kind != .unsupported, info.kind != .directory, info.size >= 0, info.size <= limit else {
+            throw FileBrowserError.message("This format or size cannot be previewed here. Open it in another app.")
+        }
+        if let localPreview {
+            let data = try await localPreview(info)
+            guard data.count == info.size else { throw FileBrowserError.message("File changed. Refresh its preview.") }
+            return data
+        }
+        let chunkSize = FileBrowserLimits.chunkBytes
+        guard parallelReads, info.size > chunkSize else {
+            return try await readPreviewRange(0..<info.size, info: info)
+        }
+
+        // Up to three independent ranges. All requests still pass through
+        // the connection's shared four-slot Viewer file queue.
+        let chunks = (info.size + chunkSize - 1) / chunkSize
+        let first = (chunks + 2) / 3 * chunkSize
+        let second = min(info.size, (2 * chunks + 2) / 3 * chunkSize)
+        async let head = readPreviewRange(0..<first, info: info)
+        async let middle = readPreviewRange(first..<second, info: info)
+        async let tail = readPreviewRange(second..<info.size, info: info)
+        var data = Data()
+        data.reserveCapacity(info.size)
+        try data.append(await head)
+        try data.append(await middle)
+        try data.append(await tail)
+        return data
+    }
+
+    private func readPreviewRange(_ range: Range<Int>, info: FileBrowserEntry) async throws -> Data {
+        var data = Data()
+        data.reserveCapacity(range.count)
+        while data.count < range.count {
+            try Task.checkCancellation()
+            let offset = range.lowerBound + data.count
+            guard
+                case let .chunk(chunk) = try await request(.read(path: info.path, offset: offset, revision: info.revision)),
+                chunk.path == info.path, chunk.revision == info.revision, chunk.offset == offset,
+                !chunk.data.isEmpty, chunk.data.count <= FileBrowserLimits.chunkBytes, chunk.data.count <= info.size - offset else {
+                throw FileBrowserError.message("File changed or the Host returned an invalid file chunk. Refresh its preview.")
+            }
+            // After a short read, the next full chunk may cross a range boundary.
+            data.append(chunk.data.prefix(range.count - data.count))
+        }
+        return data
+    }
+
     public static func remote(hostID: String, paneID: String?, connection: ViewerConnection?) -> Self {
         let reason: String? = if connection?.isHostConnected != true {
             "Host is offline. Reconnect to browse its files."

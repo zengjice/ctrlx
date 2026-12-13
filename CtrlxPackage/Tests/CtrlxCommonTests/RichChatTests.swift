@@ -313,6 +313,61 @@
             #expect(references.last?.path == "literal%2F.svg")
         }
 
+        @Test
+        func agentChatLoadsNearbyPreviewsOnceAndReleasesOffscreenFrames() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let bitmap = try #require(NSBitmapImageRep(data: smallPNG()))
+            let jpeg = try #require(bitmap.representation(using: .jpeg, properties: [:]))
+            var loaded: [String] = []
+            renderer.imageLoader = { _, path in
+                loaded.append(path)
+                return jpeg
+            }
+            renderer.htmlLoader = { _, path in
+                loaded.append(path)
+                return Data("<div style='height:1000px'>Tall</div>".utf8)
+            }
+            let answer = "<repo:early.html>\n\n<repo:early.jpg>\n\n" + String(repeating: "More content\n\n", count: 100) + "<repo:latest.jpg>"
+            renderer.update(messages: [.init(id: UUID(), text: "Previews", answer: answer)], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.images.length===2 && document.images[1].naturalWidth===16 && !document.images[1].classList.contains('image-placeholder')")
+            #expect(loaded == ["latest.jpg"])
+            #expect(try await bool(web, "document.images[1].src==='data:image/jpeg;base64,\(jpeg.base64EncodedString())'"))
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollTo(0,0)")
+            try await wait(web, "document.images[0].naturalWidth===16 && document.querySelector('iframe')?.getBoundingClientRect().height===720")
+            #expect(loaded.sorted() == ["early.html", "early.jpg", "latest.jpg"])
+            _ = try await web.evaluateJavaScript("window.scrollTo(0, document.documentElement.scrollHeight)")
+            try await wait(web, "!document.querySelector('iframe') && document.querySelector('.widget')?.getBoundingClientRect().height===720")
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollTo(0,0)")
+            try await wait(web, "document.querySelector('iframe')?.getBoundingClientRect().height===720")
+            #expect(loaded.count == 3)
+        }
+
+        @Test
+        func chatRasterPreviewsUseActualFormatAndBoundLargeImages() async throws {
+            let png = try smallPNG()
+            let direct = try await ArtifactPreviewImage.chatImage(from: png, path: "mislabeled.jpg")
+            #expect(direct.mime == "image/png" && direct.base64 == png.base64EncodedString())
+            let large = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3_200, pixelsHigh: 320, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            let jpeg = try #require(large.representation(using: .jpeg, properties: [:]))
+            let reduced = try await ArtifactPreviewImage.chatImage(from: jpeg, path: "large.jpeg")
+            let bytes = try #require(Data(base64Encoded: reduced.base64))
+            let decoded = try #require(NSBitmapImageRep(data: bytes))
+            #expect(reduced.mime == "image/jpeg" && bytes.starts(with: [0xFF, 0xD8]))
+            #expect(decoded.pixelsWide == 1_600 && decoded.pixelsHigh == 160)
+            await #expect(throws: FileBrowserError.self) {
+                try await ArtifactPreviewImage.chatImage(from: Data("bad".utf8), path: "broken.jpg")
+            }
+            #expect(throws: FileBrowserError.self) { try RichChatHTMLResource.validate(Data([0xFF]), path: "bad.svg") }
+            #expect(throws: FileBrowserError.self) { try RichChatHTMLResource.validate(Data(repeating: 65, count: 512 * 1_024 + 1), path: "oversized.svg") }
+        }
+
         @Test(arguments: [1, 2])
         func imageAliasesShareOneReadAndKeepExplicitMarkdownPositions(positions: Int) async throws {
             _ = NSApplication.shared
@@ -452,12 +507,42 @@
 
         @Test(arguments: ["file", "fence"], [180, 600])
         func documentMarginsKeepBottomContentVisible(mode: String, height: Int) async throws {
+            try await checkDocumentSize(mode: mode, height: height, width: 680, agentChat: false)
+        }
+
+        @Test(arguments: [390.0, 1_000.0], [180, 600, 900])
+        func agentChatFitsShortDocumentsAndScrollsBeyondLargerLimit(width: Double, height: Int) async throws {
+            try await checkDocumentSize(mode: width == 390 ? "file" : "fence", height: height, width: width, agentChat: true)
+        }
+
+        @Test
+        func agentChatViewportHeightDoesNotDependOnLoadingPlaceholder() async throws {
             _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            renderer.htmlLoader = { _, _ in
+                Data("<!doctype html><style>body{margin:0}main{height:100vh}</style><main>Dashboard</main>".utf8)
+            }
+            renderer.update(messages: [.init(id: UUID(), text: "Dashboard", answer: "<repo:dashboard.html>")], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && !document.querySelector('.widget').style.height")
+            let height = try await web.evaluateJavaScript("document.querySelector('.widget').getBoundingClientRect().height") as? Int
+            #expect(height == 720)
+        }
+
+        private func checkDocumentSize(mode: String, height: Int, width: Double, agentChat: Bool) async throws {
+            _ = NSApplication.shared
+            let limit = agentChat ? 720 : 480
             let source = """
             <!doctype html><html><head><style>body { margin:24px; } #total { height:\(height)px;display:flex;align-items:flex-end; }</style></head>
             <body><main id="total"><span id="bottom">Bottom content</span></main></body></html>
             """
             let renderer = RichChatRenderer()
+            renderer.plainReplies = agentChat
             renderer.htmlLoader = { _, _ in Data(source.utf8) }
             renderer.update(messages: [.init(id: UUID(), text: "Document margins", answer: mode == "file" ? "<repo:page.html>" : "```html\n\(source)\n```")], title: "Orbie", dark: false)
             renderer.start()
@@ -465,20 +550,21 @@
             web.configuration.userContentController.add(observer, name: "chatTest")
             web.configuration.userContentController.addUserScript(WKUserScript(source: "if(window.parent!==window)window.webkit.messageHandlers.chatTest.postMessage('frame');", injectionTime: .atDocumentEnd, forMainFrameOnly: false))
             let window = mount(web)
+            window.setContentSize(.init(width: width, height: 700))
             defer { renderer.stop()
                 window.close()
             }
-            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && document.querySelector('iframe').getBoundingClientRect().height>100")
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && document.querySelector('iframe').getBoundingClientRect().height===\(min(height + 48, limit))")
             let frame = try #require(observer.frame)
             let metrics = try await web.callAsyncJavaScript("""
             const overflow=getComputedStyle(document.documentElement).overflowY;
-            if (innerHeight===480) window.scrollTo(0,document.documentElement.scrollHeight);
+            if (innerHeight===\(limit)) window.scrollTo(0,document.documentElement.scrollHeight);
             return {viewport:innerHeight,bottom:document.getElementById('bottom').getBoundingClientRect().bottom,overflow,scrolled:scrollY>0};
             """, arguments: [:], in: frame, contentWorld: .page) as? [String: Any]
-            #expect(metrics?["viewport"] as? Int == min(height + 48, 480))
+            #expect(metrics?["viewport"] as? Int == min(height + 48, limit))
             #expect(try #require(metrics?["bottom"] as? Double) <= Double(try #require(metrics?["viewport"] as? Int)))
-            #expect(metrics?["overflow"] as? String == (height + 48 > 480 ? "auto" : "hidden"))
-            #expect(metrics?["scrolled"] as? Bool == (height + 48 > 480))
+            #expect(metrics?["overflow"] as? String == (height + 48 > limit ? "auto" : "hidden"))
+            #expect(metrics?["scrolled"] as? Bool == (height + 48 > limit))
         }
 
         @Test

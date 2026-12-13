@@ -78,6 +78,7 @@ button:focus-visible,a:focus-visible,summary:focus-visible { outline:2px solid v
 .card pre { margin:0; border-radius:0 0 15px 15px; padding:16px; }
 .card-error { padding:8px 14px; } .widget { min-height:60px; overflow:hidden; border-radius:0 0 15px 15px; }
 iframe { display:block; width:100%; border:0; }
+.agent-chat .widget iframe { min-height:var(--initial-frame-height,0); }
 .card.expanded { position:fixed; inset:10px; z-index:20; margin:0; overflow:auto; }
 .card.expanded .widget { min-height:calc(100vh - 90px); } .card.expanded iframe { min-height:calc(100vh - 90px); }
 .card.expanded img { max-height:calc(100vh - 90px); } .diagram { padding:16px; overflow-x:auto; }

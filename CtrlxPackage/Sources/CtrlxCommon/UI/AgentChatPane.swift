@@ -135,6 +135,7 @@ struct AgentChatConversationView: View {
     @State private var snapshot: AgentChatSnapshot?
     @State private var preview: AgentChatSnapshot?
     @State private var previewRead: Task<Void, Never>?
+    @State private var artifactReader = AgentChatArtifactReader()
     @State private var pageCursor: UUID?
     @State private var verifiedReadID: String?
     @State private var lastControlsRead: ContinuousClock.Instant?
@@ -878,9 +879,12 @@ struct AgentChatConversationView: View {
             throw AgentWorkflowError("This file cannot be loaded inside the conversation.")
         }
         let source = try fileSource(state.instance)
-        let destination = try await TerminalFileDestination.resolve(path: path, context: context, source: source)
-        guard let resolved = destination.file else { throw AgentWorkflowError("The link points to a folder.") }
-        let link = TerminalFileLinkRequest(path: path, paneID: state.instance.paneID, hostID: source.id == "local" ? nil : source.id)
-        return try await TerminalArtifactPreview(link: link, context: context, path: resolved, currentSource: { try fileSource(state.instance) }).load()
+        let data = try await artifactReader.load(path, messageID: id, instance: state.instance, context: context, source: source)
+        guard
+            let current = snapshot, current.instance.matchesBinding(state.instance), current.fileContext == context,
+            current.messages.contains(where: { $0.id == id }) else {
+            throw AgentWorkflowError("The original Agent workspace is unavailable.")
+        }
+        return data
     }
 }

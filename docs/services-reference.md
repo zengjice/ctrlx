@@ -2754,6 +2754,15 @@ rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and
 lifecycle are not part of ordinary Agent chat.
 
+Mac and iOS Agent Chat start inline file previews near the viewport. HTML files
+and fenced HTML size to their content up to 720 points, then scroll within the
+frame. Orbie retains its 480-point limit. The Host resolves the original
+workspace reference before and after each read. Large remote previews read up
+to three ranges through the existing per-connection file queue. Concurrent
+references in one reply can share a transfer for the same file revision.
+The renderer passes bounded single-frame JPEG and PNG images directly to WebKit
+and prepares larger inline images at up to 1,600 pixels on the longest side.
+
 Codex and Traex user messages render native `<skill>` envelopes as collapsed
 Skill cards. Expand a card to read its Host path and the original instructions.
 Fenced examples, ordinary input and messages from other plugins remain literal.

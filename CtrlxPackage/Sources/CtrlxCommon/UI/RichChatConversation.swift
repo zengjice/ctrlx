@@ -463,22 +463,21 @@
             let token = generation
             resourceTasks[key] = Task { [weak self] in
                 guard let self else { return }
-                var base64 = "", failure = "", svg = ""
+                var base64 = "", mime = "", failure = "", svg = ""
                 do {
                     guard let imageLoader else { throw CocoaError(.featureUnsupported) }
                     let bytes = try await imageLoader(id, path)
-                    if (path as NSString).pathExtension.lowercased() == "svg" {
-                        svg = try TerminalArtifactPreview.svgSource(bytes)
-                    } else {
-                        let png = try await Task.detached { try ArtifactPreviewImage.png(from: bytes, maximumPixelSize: 1_600) }.value
-                        base64 = png.base64EncodedString()
-                    }
+                    (base64, mime, svg) = try await ArtifactPreviewImage.chatImage(from: bytes, path: path)
                 } catch is CancellationError { return }
                 catch { failure = error.localizedDescription }
                 guard generation == token, !Task.isCancelled, let webView else { return }
                 resourceTasks[key] = nil
                 do {
-                    _ = try await webView.callAsyncJavaScript("window.orbieChat.image(key, base64, error, svg);", arguments: ["key": key, "base64": base64, "error": failure, "svg": svg], in: nil, contentWorld: .page)
+                    _ = try await webView.callAsyncJavaScript(
+                        "window.orbieChat.image(key, base64, error, svg, mime);",
+                        arguments: ["key": key, "base64": base64, "error": failure, "svg": svg, "mime": mime],
+                        in: nil, contentWorld: .page
+                    )
                 } catch {
                     guard generation == token else { return }
                     fail("The preview could not load its image. Your original reply is available below.")
@@ -505,8 +504,7 @@
                     path = try RichChatHTMLResource.path(for: reference, relativeTo: base, kind: kind)
                     guard let htmlLoader else { throw CocoaError(.featureUnsupported) }
                     let bytes = try await htmlLoader(id, path)
-                    mime = try RichChatHTMLResource.validate(bytes, path: path)
-                    base64 = bytes.base64EncodedString()
+                    (mime, base64) = try await RichChatHTMLResource.prepare(bytes, path: path)
                 } catch is CancellationError { return }
                 catch { failure = error.localizedDescription }
                 guard generation == token, !Task.isCancelled, let webView else { return }

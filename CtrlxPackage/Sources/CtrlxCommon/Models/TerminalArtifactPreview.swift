@@ -156,7 +156,7 @@ public struct TerminalArtifactPreview: Identifiable {
         return data
     }
 
-    static func svgSource(_ data: Data) throws -> String {
+    nonisolated static func svgSource(_ data: Data) throws -> String {
         guard
             data.count <= FileBrowserLimits.maximumTextBytes,
             let text = String(data: data, encoding: .utf8), !text.contains("\0") else {

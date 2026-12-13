@@ -333,19 +333,54 @@
     }
 
     enum ArtifactPreviewImage {
+        @concurrent
+        static func chatImage(from data: Data, path: String) async throws -> (base64: String, mime: String, svg: String) {
+            try Task.checkCancellation()
+            if (path as NSString).pathExtension.lowercased() == "svg" {
+                return try ("", "", TerminalArtifactPreview.svgSource(data))
+            }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                throw FileBrowserError.message("This image cannot be decoded.")
+            }
+            let limit = 1_600
+            let type = CGImageSourceGetType(source) as String?
+            let jpeg = type == UTType.jpeg.identifier
+            let mime = jpeg ? "image/jpeg" : "image/png"
+            // WebKit can decode bounded, single-frame JPEG and PNG directly.
+            // Inspect the actual bytes, not the extension supplied by the reply.
+            if
+                jpeg || type == UTType.png.identifier,
+                CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
+                let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+                let width = properties[kCGImagePropertyPixelWidth as String] as? Int, (1...limit).contains(width),
+                let height = properties[kCGImagePropertyPixelHeight as String] as? Int, (1...limit).contains(height) {
+                return (data.base64EncodedString(), mime, "")
+            }
+            let thumbnail = try thumbnail(from: source, maximumPixelSize: limit, type: jpeg ? .jpeg : .png)
+            try Task.checkCancellation()
+            return (thumbnail.base64EncodedString(), mime, "")
+        }
+
         nonisolated static func png(from data: Data, maximumPixelSize: Int = 4_096) throws -> Data {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                throw FileBrowserError.message("This image cannot be decoded.")
+            }
+            return try thumbnail(from: source, maximumPixelSize: maximumPixelSize, type: .png)
+        }
+
+        private nonisolated static func thumbnail(from source: CGImageSource, maximumPixelSize: Int, type: UTType) throws -> Data {
             guard
-                let source = CGImageSourceCreateWithData(data as CFData, nil),
                 let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
                 ] as CFDictionary) else { throw FileBrowserError.message("This image cannot be decoded.") }
             let output = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+            guard let destination = CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil) else {
                 throw FileBrowserError.message("This image cannot be prepared for preview.")
             }
-            CGImageDestinationAddImage(destination, image, nil)
+            let options = type == .jpeg ? [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary : nil
+            CGImageDestinationAddImage(destination, image, options)
             guard CGImageDestinationFinalize(destination) else { throw FileBrowserError.message("This image cannot be prepared for preview.") }
             return output as Data
         }

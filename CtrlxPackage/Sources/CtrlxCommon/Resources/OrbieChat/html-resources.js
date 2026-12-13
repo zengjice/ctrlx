@@ -16,21 +16,18 @@
     let expandedBytes = encoder.encode('<!doctype html>\n' + doc.documentElement.outerHTML).length;
     // Charge every inserted copy before concatenation, including nested imports.
     // Allow for escaping when the text becomes an HTML attribute or CSS/script text.
-    const reserve = (...parts) => {
-      const remaining = byteLimit - expandedBytes;
-      if (byteLimitExceeded || parts.reduce((size, part) => size + part.length, 0) > remaining) {
+    const reserve = (part, base64Length = 0) => {
+      const remaining = byteLimit - expandedBytes - base64Length;
+      if (byteLimitExceeded || part.length > remaining) {
         byteLimitExceeded = true;
         throw new Error('HTML resources exceed the 8 MiB preview limit.');
       }
-      let size = 0;
-      for (const part of parts) {
-        size += encoder.encode(part).length + 5 * (part.match(/[&<>"\\\u0000-\u001f\u00a0]/g)?.length || 0);
-        if (size > remaining) {
-          byteLimitExceeded = true;
-          throw new Error('HTML resources exceed the 8 MiB preview limit.');
-        }
+      const size = encoder.encode(part).length + 5 * (part.match(/[&<>"\\\u0000-\u001f\u00a0]/g)?.length || 0);
+      if (size > remaining) {
+        byteLimitExceeded = true;
+        throw new Error('HTML resources exceed the 8 MiB preview limit.');
       }
-      expandedBytes += size;
+      expandedBytes += size + base64Length;
     };
     const warn = error => {
       const message = String(error?.message || error);
@@ -58,13 +55,22 @@
       }
       return assets.get(key);
     };
-    const text = asset => new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(asset.base64), char => char.charCodeAt(0)));
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const text = asset => {
+      if (Uint8Array.fromBase64) return decoder.decode(Uint8Array.fromBase64(asset.base64));
+      const raw = atob(asset.base64), data = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; ++i) data[i] = raw.charCodeAt(i);
+      return decoder.decode(data);
+    };
     const resourceURL = async (target, base) => {
       if (embedded(target)) return target;
       const asset = await load(target, base, 'asset');
-      const parts = ['data:', asset.mime, ';base64,', asset.base64, target.includes('#') ? '#' + target.split('#').slice(1).join('#') : ''];
-      reserve(...parts);
-      return parts.join('');
+      const prefix = 'data:' + asset.mime + ';base64,';
+      const suffix = target.includes('#') ? '#' + target.split('#').slice(1).join('#') : '';
+      // Native Base64 is ASCII and needs no HTML escaping. Charge every copy
+      // without allocating a second multi-megabyte UTF-8 buffer.
+      reserve(prefix + suffix, asset.base64.length);
+      return prefix + asset.base64 + suffix;
     };
     const css = async (source, base, ancestors = new Set()) => {
       reserve(source);

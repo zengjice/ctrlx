@@ -13,6 +13,14 @@ public struct TerminalFileDestination: Sendable, Equatable {
     /// The Host uses the source Agent's worktree root, or its project directory outside Git.
     @MainActor
     public static func resolve(path: String, context: RepositoryFileContext?, source: FileBrowserSource) async throws -> Self {
+        let entry = try await repositoryEntry(path: path, context: context, source: source)
+        return entry.kind == .directory
+            ? Self(directory: entry.path, file: nil)
+            : Self(directory: (entry.path as NSString).deletingLastPathComponent, file: entry.path)
+    }
+
+    @MainActor
+    static func repositoryEntry(path: String, context: RepositoryFileContext?, source: FileBrowserSource) async throws -> FileBrowserEntry {
         if let reason = source.unavailableReason {
             throw FileBrowserError.message(reason)
         }
@@ -34,8 +42,6 @@ public struct TerminalFileDestination: Sendable, Equatable {
             throw FileBrowserError.message("The Host returned no file information.")
         }
         try Task.checkCancellation()
-        return entry.kind == .directory
-            ? Self(directory: entry.path, file: nil)
-            : Self(directory: (entry.path as NSString).deletingLastPathComponent, file: entry.path)
+        return entry
     }
 }

@@ -399,27 +399,7 @@ final public class FileBrowserTab: Identifiable {
                 previewURL = url
                 return
             }
-            let limit = info.kind == .text || info.kind == .markdown ? FileBrowserLimits.maximumTextBytes : FileBrowserLimits.maximumPreviewBytes
-            guard info.kind != .unsupported, info.kind != .directory, info.size >= 0, info.size <= limit else {
-                throw FileBrowserError.message("This format or size cannot be previewed here. Open it in another app.")
-            }
-            var data = Data()
-            if let localPreview = source.localPreview {
-                data = try await localPreview(info)
-                guard data.count == info.size else { throw FileBrowserError.message("File changed. Refresh its preview.") }
-            } else {
-                data.reserveCapacity(info.size)
-                while data.count < info.size {
-                    try Task.checkCancellation()
-                    guard
-                        case let .chunk(chunk) = try await source.request(.read(path: info.path, offset: data.count, revision: info.revision)),
-                        chunk.path == info.path, chunk.revision == info.revision, chunk.offset == data.count,
-                        !chunk.data.isEmpty, chunk.data.count <= FileBrowserLimits.chunkBytes, data.count + chunk.data.count <= info.size else {
-                        throw FileBrowserError.message("File changed or the Host returned an invalid file chunk. Refresh its preview.")
-                    }
-                    data.append(chunk.data)
-                }
-            }
+            let data = try await source.previewBytes(for: info)
             // Revalidate even the last chunk/empty file; do not display mixed revisions.
             guard case let .info(current) = try await source.request(.info(path: info.path)), current.revision == info.revision else {
                 throw FileBrowserError.message("File changed. Refresh its preview.")

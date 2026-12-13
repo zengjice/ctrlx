@@ -286,15 +286,19 @@
     if (plain) content.push(document.createTextNode(skillIndex ? plain.replace(/^(?:[ \t]*\r?\n)+/, '') : plain));
     row.user.replaceChildren(...content);
   }
-  function codeBlock(source, language, row, kind = "code") {
+  function codeBlock(source, language, row, preview = false) {
     const card = node("section", "card"), header = node("div", "card-header");
     const codeIndex = row.codes.push(source);
     const copy = iconButton("Copy", "copy", () => send({ kind: "code", messageID: row.model.id, reference: codeIndex }));
     header.append(node("span", "card-title", language || "Text"), copy);
     const pre = node("pre"), code = node("code", "", source);
     pre.append(code);
-    if (source.length < 32e3 && OrbieWidgets.hljs.getLanguage(language || "")) code.innerHTML = OrbieWidgets.hljs.highlight(source, { language }).value;
+    const highlight = () => {
+      if (source.length < 32e3 && OrbieWidgets.hljs.getLanguage(language || "")) code.innerHTML = OrbieWidgets.hljs.highlight(source, { language }).value;
+    };
     card.append(header);
+    if (preview) return { card, header, pre, copy, highlight };
+    highlight();
     if (source.split("\n").length > 14) {
       const details = node("details", "long-code");
       details.append(node("summary", "", "Show code"), pre);
@@ -304,15 +308,14 @@
   }
   function previewCard(source, language, row, kind, isDocument = false, renderSource = source) {
     const diagramIndex = kind === 'mermaid' ? row.diagramCount++ : 0;
-    const { card, header, pre, copy } = codeBlock(source, language, row);
+    const { card, header, pre, copy, highlight } = codeBlock(source, language, row, true);
+    const agentChat = document.documentElement.classList.contains('agent-chat');
+    const maxHeight = agentChat ? 720 : 480;
     const options = menu("Preview options");
     options.items.append(copy);
     copy.className = "";
     copy.replaceChildren(document.createTextNode("Copy"));
-    if (pre.parentElement !== card) {
-      pre.parentElement.remove();
-      card.append(pre);
-    }
+    card.append(pre);
     const preview = node("div", kind === "html" ? "widget" : "diagram");
     const status = node("div", "card-error");
     const show = button("Preview", () => {
@@ -329,6 +332,7 @@
       raw.setAttribute("aria-pressed", "true");
       layout();
     });
+    raw.addEventListener('click', highlight, { once: true });
     options.items.append(show, raw);
     const expand = iconButton("Expand", "expand", () => {
       card.classList.toggle("expanded");
@@ -359,6 +363,12 @@
       const version = ++runVersion;
       status.textContent = "";
       if (kind === "html") {
+        // Measure viewport-relative layouts (e.g. 100vh) at reading size,
+        // keeping the loading placeholder stable until the document is ready.
+        if (agentChat) {
+          preview.style.setProperty('--initial-frame-height', maxHeight + 'px');
+          preview.style.height ||= '60px';
+        }
         widget = OrbieWidgets.createWidget({
           container: preview,
           code: OrbieWidgets.prepareDocument(renderSource, isDocument),
@@ -366,7 +376,7 @@
           csp: { cdnOrigins: [] },
           animate: false,
           minHeight: 60,
-          maxHeight: 480,
+          maxHeight,
           tokens: OrbieWidgets.defaultThemeTokens(dark ? "dark" : "light"),
           readyTimeoutMs: 1e4,
           onOpenLink: () => {
@@ -380,7 +390,9 @@
         if (slot) slot.style.opacity = '1';
         widget.on('end', ({size}) => {
           if(version === runVersion && widget?.iframe && Number.isFinite(size.height)) {
-            widget.iframe.style.height = Math.min(480, Math.max(60, size.height)) + 'px';
+            widget.iframe.style.height = Math.min(maxHeight, Math.max(60, size.height)) + 'px';
+            preview.style.removeProperty('--initial-frame-height');
+            preview.style.height = '';
           }
         });
         row.widgets.set(card, widget);
@@ -389,6 +401,7 @@
         }).catch((error) => {
           if(version !== runVersion) return;
           status.textContent = String(error);
+          preview.style.height = '';
           stop();
           row.widgets.delete(card);
         });
@@ -426,6 +439,7 @@
     }));
     if (kind === "html") options.items.append(button("Pause", () => {
       userPaused = true;
+      preview.style.height = '';
       stop();
       row.widgets.delete(card);
       preview.replaceChildren();
@@ -437,6 +451,8 @@
       visible = entries.some((e) => e.isIntersecting);
       if (visible) run();
       else if (kind === "html" && started) {
+        // Keep scroll position stable when a tall frame is released above the viewport.
+        if (agentChat && widget?.iframe) preview.style.height = widget.iframe.style.height;
         stop();
         row.widgets.delete(card);
         preview.replaceChildren();
@@ -600,6 +616,30 @@
       img.onclick = () => toggleImage(img, row);
     }
     row.body.append(fragment);
+    // A single reply can span many screens. Only admit nearby files to the
+    // transfer queue. Multiple placements of an image share the first read.
+    const deferred = new Map();
+    let observer;
+    function whenNear(elements, load) {
+      if (!document.documentElement.classList.contains('agent-chat')) return load();
+      if (!observer) {
+        observer = new IntersectionObserver(entries => {
+          for (const entry of entries) if (entry.isIntersecting) deferred.get(entry.target)?.();
+        }, { rootMargin: '400px' });
+        row.cleanup.push(() => { observer.disconnect(); deferred.clear(); });
+      }
+      const start = () => {
+        for (const element of elements) {
+          observer.unobserve(element);
+          deferred.delete(element);
+        }
+        if (row.renderVersion === version && row.element.isConnected) load();
+      };
+      for (const element of elements) {
+        deferred.set(element, start);
+        observer.observe(element);
+      }
+    }
     Promise.all(plans).then(entries => {
       if (row.renderVersion !== version || !row.element.isConnected) return;
       const targets = new Map();
@@ -619,15 +659,17 @@
         const key = positions[0].payload.key;
         const origin = positions.find(entry => entry.automatic) || positions[0];
         const group = { images: displayed.map(entry => entry.image), issues: [], payload: { ...origin.payload, key } };
-        waitingImages.set(key, group);
+        whenNear(group.images, () => {
+          waitingImages.set(key, group);
+          requestImages();
+        });
         row.cleanup.push(() => {
           waitingImages.delete(key);
           if (images.delete(key)) requestImages();
         });
       }
-      requestImages();
     });
-    fileRequests.forEach(send);
+    for (const payload of fileRequests) whenNear([htmlFiles.get(payload.key).placeholder], () => send(payload));
   }
   function dispose(row) {
     row.observer.disconnect();
@@ -845,18 +887,19 @@
       imagePaths.delete(key);
       resolve?.({ path, error });
     },
-    async image(key, base64, error, svg) {
+    async image(key, base64, error, svg, mime) {
       const group = images.get(key);
       if (!group) return;
       let source;
       if (!error) {
-        try { source = svg ? svgImageURL(sanitizeSVG(svg)) : "data:image/png;base64," + base64; }
+        try { source = svg ? svgImageURL(sanitizeSVG(svg)) : (mime === 'image/jpeg' ? "data:image/jpeg;base64," : "data:image/png;base64,") + base64; }
         catch { error = 'This image cannot be decoded.'; }
       }
       await Promise.all(group.images.map(async image => {
         let failure = error;
         if (!failure) {
           try {
+            image.decoding = 'async';
             image.src = source;
             await image.decode();
           } catch { failure = 'This image cannot be decoded.'; }
