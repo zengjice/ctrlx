@@ -1,5 +1,6 @@
 #if os(iOS) || os(macOS)
     import AVFoundation
+    import Dependencies
     import Foundation
 
     /// Engine notifications can arrive on an audio thread. Never tear down audio
@@ -9,15 +10,33 @@
         private let center: NotificationCenter
         private var observers: [NSObjectProtocol] = []
         private var generation: UUID?
+        private var inputTask: Task<Void, Never>?
+        @Dependency(\.continuousClock) private var clock
 
         init(center: NotificationCenter = .default) {
             self.center = center
         }
 
-        func start(engine: AVAudioEngine, onFailure: @escaping @MainActor @Sendable (String) -> Void) {
+        func start(engine: AVAudioEngine, inputActivity: VoiceInputAudioActivity? = nil, onFailure: @escaping @MainActor @Sendable (String) -> Void) {
             stop()
             let id = UUID()
             generation = id
+            if let inputActivity {
+                inputTask = Task { [weak self, clock] in
+                    for check in 0...50 {
+                        do { try await clock.sleep(for: .milliseconds(check == 0 ? 500 : 50)) }
+                        catch { return }
+                        guard let self, generation == id, !inputActivity.hasSignal else { return }
+                        // Allow initial hardware warmup. Sustained zeroed PCM is
+                        // different from waiting for the first audio callback.
+                        if inputActivity.hasSilentInput || check == 50 {
+                            stop()
+                            onFailure(VoiceInputStartError.audioInputUnavailable.localizedDescription)
+                            return
+                        }
+                    }
+                }
+            }
             observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self, weak engine] _ in
                 Task { @MainActor in
                     guard let self, self.generation == id, let engine, !engine.isRunning else { return }
@@ -45,6 +64,8 @@
 
         func stop() {
             generation = nil
+            inputTask?.cancel()
+            inputTask = nil
             for observer in observers {
                 center.removeObserver(observer)
             }

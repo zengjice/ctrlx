@@ -228,7 +228,8 @@
             analyzerFormat: AVAudioFormat,
             inputContinuation: AsyncStream<AnalyzerInput>.Continuation
         ) throws {
-            audioMonitor.start(engine: audioEngine) { [weak self] message in
+            let inputActivity = VoiceInputAudioActivity()
+            audioMonitor.start(engine: audioEngine, inputActivity: inputActivity) { [weak self] message in
                 self?.onFailure?(message)
             }
             #if os(iOS)
@@ -237,7 +238,6 @@
                 try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
                 ownsAudioSession = true
             #endif
-
             let inputNode = audioEngine.inputNode
             let inputFormat = inputNode.outputFormat(forBus: 0)
             guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -258,6 +258,7 @@
                 bufferSize: 1_024,
                 format: inputFormat
             ) { @Sendable buffer, _ in
+                inputActivity.receive(buffer)
                 audioRecorder.append(buffer)
                 guard let convertedBuffer = converter.convert(buffer) else { return }
                 inputContinuation.yield(AnalyzerInput(buffer: convertedBuffer))

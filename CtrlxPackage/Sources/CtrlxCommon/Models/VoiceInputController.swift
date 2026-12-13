@@ -28,6 +28,7 @@
 
         @ObservationIgnored private var audioEngine: AVAudioEngine?
         @ObservationIgnored @Dependency(VoiceInputAuthorization.self) private var authorization
+        @ObservationIgnored @Dependency(VoiceInputAvailability.self) private var availability
         @ObservationIgnored @Dependency(PreferencesService.self) private var preferences
         @ObservationIgnored @Dependency(PersonalVocabularyClient.self) private var vocabulary
         @ObservationIgnored private let audioMonitor = VoiceInputAudioMonitor()
@@ -115,6 +116,10 @@
             debugReport = nil
             pendingCorrectionNotice = nil
             pendingDebugReport = nil
+            guard !availability.callInProgress() else {
+                errorMessage = VoiceInputStartError.audioInUse.localizedDescription
+                return
+            }
             guard let lease = ownership.acquire() else {
                 errorMessage = "Voice input is already active in another window, or is still stopping."
                 return
@@ -294,6 +299,7 @@
         }
 
         private func startRecognition() async throws {
+            guard !availability.callInProgress() else { throw VoiceInputStartError.audioInUse }
             if #available(iOS 26.0, macOS 26.0, *) {
                 try await startModernRecognition()
             } else {
@@ -379,16 +385,18 @@
                 throw VoiceInputError.microphoneUnavailable
             }
 
+            let inputActivity = VoiceInputAudioActivity()
             inputNode.installTap(
                 onBus: 0,
                 bufferSize: 1_024,
                 format: recordingFormat
             ) { @Sendable [weak request] buffer, _ in
+                inputActivity.receive(buffer)
                 request?.append(buffer)
             }
             hasAudioTap = true
 
-            audioMonitor.start(engine: audioEngine) { [weak self] message in
+            audioMonitor.start(engine: audioEngine, inputActivity: inputActivity) { [weak self] message in
                 self?.finishPermissionRequest(message: message)
             }
             audioEngine.prepare()
