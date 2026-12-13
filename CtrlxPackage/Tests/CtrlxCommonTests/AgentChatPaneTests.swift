@@ -139,12 +139,80 @@
         }
 
         @Test
+        func experimentalChatIsOffEvenWithSavedChatPreference() async throws {
+            _ = NSApplication.shared
+            let fixture = Fixture(plugin: "codex")
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait { fixture.mode == false }
+                try await Task.sleep(for: .milliseconds(150))
+                #expect(EnvironmentValues().agentChatEnabled == false)
+                #expect(fixture.terminalVisible && fixture.terminalCreations == 1)
+                #expect(fixture.requests.isEmpty && fixture.sends == 0)
+                #expect(accessible("agent-display-mode", in: host) == nil && editor(in: host) == nil)
+                #expect(fixture.preferences.optionalBool(fixture.endpoint.preferenceKey) == true)
+            }
+        }
+
+        @Test(arguments: ["codex", "claude-code", "antigravity"], [false, true])
+        func experimentalSwitchPreservesChatAndRestoresTerminal(plugin: String, externalPicker: Bool) async throws {
+            _ = NSApplication.shared
+            let fixture = Fixture(plugin: plugin)
+            let presentation = AgentChatPresentation(preferences: fixture.preferences)
+            presentation.setChat(true, for: fixture.endpoint)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                @MainActor
+                func content(enabled: Bool) -> some View {
+                    VStack {
+                        if externalPicker {
+                            AgentChatDisplayModePicker(endpoint: fixture.endpoint, presentation: presentation)
+                        }
+                        AgentChatPane(endpoint: fixture.endpoint, showsHeader: !externalPicker, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }
+                    }
+                    .environment(\.agentChatPresentation, presentation)
+                    .environment(\.agentChatEnabled, enabled)
+                    .environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: content(enabled: false)), window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait { fixture.mode == false }
+                #expect(accessible("agent-display-mode", in: host) == nil && fixture.requests.isEmpty)
+                host.rootView = content(enabled: true)
+                let web = try await webView(in: host)
+                try await wait { fixture.mode == true && !fixture.terminalVisible }
+                #expect(accessible("agent-display-mode", in: host) != nil)
+                let field = try #require(editor(in: host))
+                field.insertText("Keep this draft", replacementRange: .init(location: NSNotFound, length: 0))
+                host.rootView = content(enabled: false)
+                try await wait { fixture.mode == false && fixture.terminalVisible }
+                #expect(accessible("agent-display-mode", in: host) == nil)
+                try await Task.sleep(for: .milliseconds(150))
+                let reads = fixture.requests.count
+                try await Task.sleep(for: .milliseconds(2_100))
+                #expect(fixture.requests.count == reads)
+                #expect(presentation.showsChat(for: fixture.endpoint))
+                host.rootView = content(enabled: true)
+                try await wait { fixture.mode == true && !fixture.terminalVisible }
+                #expect(try await webView(in: host) === web)
+                #expect(editor(in: host)?.string == "Keep this draft")
+                #expect(fixture.terminalCreations == 1 && fixture.sends == 0)
+            }
+        }
+
+        @Test
         func fastSnapshotSuppliesControlsAndNextPollUsesPageIdentity() async throws {
             let fixture = Fixture(plugin: "codex")
             fixture.state.historyPageID = UUID()
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -174,7 +242,7 @@
             fixture.holdHistory = true
             fixture.preferences.setBool(value: true, forKey: route.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: route) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: route) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer {
                     for (response, continuation) in fixture.heldHistory {
@@ -215,7 +283,7 @@
             fixture.holdHistory = true
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer {
                     fixture.holdHistory = false
@@ -241,7 +309,7 @@
             fixture.state.form = .init(requestID: "pending-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose a target", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer {
                     fixture.holdHistory = false
@@ -281,7 +349,7 @@
             fixture.state.pendingQuestionCount = 1
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -304,7 +372,7 @@
                 $0[PreferencesService.self] = fixture.preferences
                 $0[ClipboardClient.self].getData = { type in type == RoomNoteClipboardClient.contentType ? encoded : nil }
             } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -346,7 +414,7 @@
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 let root = AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }
-                    .environment(\.scenePhase, .active)
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 let host = NSHostingView(rootView: root), window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -377,7 +445,7 @@
                 let root = VStack(spacing: 0) {
                     AgentChatDisplayModePicker(endpoint: fixture.endpoint, presentation: presentation)
                     AgentChatPane(endpoint: fixture.endpoint, showsHeader: false) { _ in TerminalProbe(fixture: fixture) }
-                }.environment(\.agentChatPresentation, presentation).environment(\.scenePhase, .active)
+                }.environment(\.agentChatPresentation, presentation).environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 let host = NSHostingView(rootView: root), window = mount(host)
                 window.setContentSize(.init(width: width, height: 800))
                 defer { window.contentView = nil
@@ -419,7 +487,7 @@
             let fixture = Fixture(plugin: plugin)
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -454,7 +522,7 @@
                 let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, fileSource: { instance in
                     .remote(hostID: remote ? "paired-host" : "local", paneID: instance.paneID, connection: nil)
                 }) { _ in TerminalProbe(fixture: fixture) }
-                    .environment(\.scenePhase, .active)
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                     .environment(\.agentManagementMenu) { host, pane in
                         targets.append("\(host ?? "local"):\(pane)")
                         return [.button(title: "Agent Info", action: { actions += 1 })]
@@ -502,7 +570,7 @@
             let attempt = try drafts.beginSend(host: fixture.endpoint.id, conversation: scope, hostID: fixture.instance.hostID, instance: fixture.instance)
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { fixture.releaseModels()
                     window.contentView = nil
@@ -551,7 +619,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root()), window = mount(host)
                 defer { fixture.releaseModels()
@@ -581,7 +649,7 @@
             fixture.supported = false
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) })
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -605,7 +673,7 @@
             }
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -644,7 +712,7 @@
             fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -682,7 +750,7 @@
             fixture.rejectSend = true
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -708,7 +776,7 @@
             fixture.failSend = true
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -738,7 +806,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root()), window = mount(host)
                 defer { window.contentView = nil
@@ -772,7 +840,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root()), window = mount(host)
                 defer { window.contentView = nil
@@ -813,7 +881,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root()), window = mount(host)
                 defer { window.contentView = nil
@@ -851,7 +919,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root()), window = mount(host)
                 defer { window.contentView = nil
@@ -879,7 +947,7 @@
             fixture.failReceipt = true
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -909,7 +977,7 @@
             fixture.state.inputIssue = "Lost write reply"
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
@@ -989,7 +1057,7 @@
                 @MainActor
                 func root(_ instance: AgentWorkflowInstance) -> some View {
                     AgentChatInputTools(text: .init(get: { text }, set: { text = $0 }), endpoint: fixture.endpoint, instance: instance, draftID: "scoped-draft", isVisible: true, enabled: true, openTerminal: { }, report: { Issue.record("\($0)") }, voice: voice)
-                        .environment(\.scenePhase, .active)
+                        .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root(fixture.instance)), window = mount(host)
                 defer { voice.cancel()

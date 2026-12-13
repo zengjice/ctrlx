@@ -13,12 +13,14 @@ public struct AgentChatPane<Terminal: View>: View {
     let isActive: Bool
     let onActivate: () -> Void
     let showsHeader: Bool
+    @Environment(\.agentChatEnabled) private var isChatEnabled
     @Environment(\.agentChatPresentation) private var sharedPresentation
     @State private var localPresentation = AgentChatPresentation()
     @State private var openedChat = false
     @Dependency(PreferencesService.self) private var preferences
     private var canPresentChat: Bool {
-        endpoint.map { $0.isSupported || (openedChat && !$0.isReady) } ?? false
+        guard isChatEnabled else { return false }
+        return endpoint.map { $0.isSupported || (openedChat && !$0.isReady) } ?? false
     }
 
     private var presentation: AgentChatPresentation {
@@ -26,7 +28,7 @@ public struct AgentChatPane<Terminal: View>: View {
     }
 
     private var showsChat: Bool {
-        get { endpoint.map { presentation.showsChat(for: $0) } ?? false }
+        get { isChatEnabled && (endpoint.map { presentation.showsChat(for: $0) } ?? false) }
         nonmutating set {
             if let endpoint {
                 presentation.setChat(newValue, for: endpoint)

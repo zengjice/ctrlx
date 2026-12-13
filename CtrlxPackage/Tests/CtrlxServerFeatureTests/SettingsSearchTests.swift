@@ -8,6 +8,8 @@ struct SettingsSearchTests {
         ("terminal colors", .appearance, .appAppearance),
         ("solarized", .appearance, .appAppearance),
         ("app appearance", .appearance, .appAppearance),
+        ("Agent Chat", .appearance, .agentChat),
+        ("双视图", .appearance, .agentChat),
         ("休眠", .general, .behavior),
         ("tmux socket", .general, .tmux),
         ("provider", .agents, .agentProviders),

@@ -32,6 +32,8 @@ private struct AgentChatPresentationKey: EnvironmentKey {
 }
 
 public extension EnvironmentValues {
+    @Entry var agentChatEnabled = false
+
     var agentChatPresentation: AgentChatPresentation? {
         get { self[AgentChatPresentationKey.self] }
         set { self[AgentChatPresentationKey.self] = newValue }
@@ -41,6 +43,7 @@ public extension EnvironmentValues {
 public struct AgentChatDisplayModePicker: View {
     let endpoint: AgentChatEndpoint
     let presentation: AgentChatPresentation
+    @Environment(\.agentChatEnabled) private var isEnabled
 
     public init(endpoint: AgentChatEndpoint, presentation: AgentChatPresentation) {
         self.endpoint = endpoint
@@ -48,11 +51,13 @@ public struct AgentChatDisplayModePicker: View {
     }
 
     public var body: some View {
-        Picker("Display mode", selection: presentation.binding(for: endpoint)) {
-            Label("Terminal", symbol: .terminal).tag(false)
-            Label("Chat", symbol: .textBubbleFill).tag(true)
+        if isEnabled {
+            Picker("Display mode", selection: presentation.binding(for: endpoint)) {
+                Label("Terminal", symbol: .terminal).tag(false)
+                Label("Chat", symbol: .textBubbleFill).tag(true)
+            }
+            .labelStyle(.iconOnly).pickerStyle(.segmented).labelsHidden().fixedSize()
+            .accessibilityIdentifier("agent-display-mode")
         }
-        .labelStyle(.iconOnly).pickerStyle(.segmented).labelsHidden().fixedSize()
-        .accessibilityIdentifier("agent-display-mode")
     }
 }

@@ -40,8 +40,7 @@ struct RemoteWindowPaneLayoutView: View {
         }
     }
 
-    @ViewBuilder
-    private var paneContent: some View {
+    @ViewBuilder private var paneContent: some View {
         if let layout = TmuxLayoutParser.parse(window.windowLayout) {
             tiledLayout(from: layout)
         } else if window.isSinglePane, let pane = window.panes.first {
@@ -256,7 +255,8 @@ struct RemoteWindowPaneLayoutView: View {
     // MARK: - Status Bar
 
     private var focusedChat: Bool {
-        focusedAgentPane.flatMap { AgentChatEndpoint.remote(pane: $0, connection: connection) }.map { $0.isSupported && chatPresentation?.showsChat(for: $0) == true } ?? false
+        guard settings.experimentalAgentChatEnabled else { return false }
+        return focusedAgentPane.flatMap { AgentChatEndpoint.remote(pane: $0, connection: connection) }.map { $0.isSupported && chatPresentation?.showsChat(for: $0) == true } ?? false
     }
 
     private var statusBar: some View {

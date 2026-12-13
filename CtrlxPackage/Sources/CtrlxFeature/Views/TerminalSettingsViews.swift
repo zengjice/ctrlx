@@ -20,6 +20,15 @@
                 }
 
                 Section {
+                    Toggle("Agent Chat (Experimental)", isOn: $settings.experimentalAgentChatEnabled)
+                        .accessibilityIdentifier("settings-experimental-agent-chat")
+                } header: {
+                    Text("Experimental")
+                } footer: {
+                    Text("Enable Chat/Terminal switching in Agent tabs on this device. Off by default. Turning it off returns tabs to Terminal and keeps chat drafts and display preferences.")
+                }
+
+                Section {
                     Picker("Terminal Theme", selection: $settings.terminalTheme) {
                         ForEach(TerminalTheme.allCases, id: \.self) { theme in
                             Text(theme.rawValue).tag(theme)

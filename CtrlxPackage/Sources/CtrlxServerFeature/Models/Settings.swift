@@ -241,6 +241,10 @@ final public class AppSettings {
 
     // MARK: - Appearance Settings
 
+    public var experimentalAgentChatEnabled = false {
+        didSet { preferences.setBool(experimentalAgentChatEnabled, Keys.experimentalAgentChatEnabled) }
+    }
+
     public var appearancePreset: AppearancePreset = .system {
         didSet {
             preferences.setString(appearancePreset.rawValue, Keys.appearancePreset)
@@ -599,6 +603,7 @@ final public class AppSettings {
         keyboardShortcuts.globalBinding = orbieShortcutRaw.flatMap(OrbieShortcut.init(rawValue:))?.keyBinding
         self.yoloModeDefaultPluginIDs = Set(Self.loadCodable(from: preferences, key: Keys.yoloModeDefaultPluginIDs))
         self.debugModeEnabled = preferences.optionalBool(Keys.debugModeEnabled) ?? false
+        self.experimentalAgentChatEnabled = preferences.optionalBool(Keys.experimentalAgentChatEnabled) ?? false
         self.fontName = preferences.string(Keys.fontName) ?? Defaults.fontName
         // Clamp on load so a persisted/synced value that predates these
         // bounds (or otherwise lands outside them) is corrected immediately
@@ -739,6 +744,7 @@ final public class AppSettings {
         case highlightSelectedSidebarSession
         case appearanceMode
         case appearancePreset
+        case experimentalAgentChatEnabled
         case openPanesWindowOnLaunch
         case showStatusBar
         case autoReconnect

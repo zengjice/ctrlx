@@ -587,6 +587,7 @@ public struct MainView: View {
             .environment(\.workbenchWindowID, detachedWorkspace?.id)
             .environment(\.terminalQuickActions, terminalQuickActions)
             .environment(\.agentChatPresentation, chatPresentation)
+            .environment(\.agentChatEnabled, settings.experimentalAgentChatEnabled)
             .environment(\.agentChatQuickPhrases, settings.quickPhrases)
             .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
             .environment(\.terminalViewportInteraction, fitTerminalOnInteraction)

@@ -8,6 +8,31 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct AppearanceSettingsTests {
+    @Test("Experimental Agent Chat is opt-in, persists locally and can be toggled in Appearance")
+    func experimentalAgentChat() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            let app = NSApplication.shared
+            app.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let settings = AppSettings()
+            #expect(!settings.experimentalAgentChatEnabled)
+            let host = NSHostingView(rootView: AppearanceSettingsView().environment(settings))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 800), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.contentView = nil
+                window.close()
+            }
+            let toggle = try await element("settings-experimental-agent-chat", in: host)
+            _ = press(toggle)
+            #expect(settings.experimentalAgentChatEnabled && AppSettings().experimentalAgentChatEnabled)
+            _ = try press(await element("settings-experimental-agent-chat", in: host))
+            #expect(!settings.experimentalAgentChatEnabled && !AppSettings().experimentalAgentChatEnabled)
+        }
+    }
+
     @Test("One preset pairs app appearance and terminal colors", arguments: [
         (AppearancePreset.light, AppearanceMode.light, TerminalTheme.codexLight),
         (.dark, .dark, .anysphereDark),

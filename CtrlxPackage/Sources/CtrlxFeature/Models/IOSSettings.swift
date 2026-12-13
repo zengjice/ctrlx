@@ -65,6 +65,7 @@
             case externalServerURL
             case autoReconnect
             case appearanceMode
+            case experimentalAgentChatEnabled
             case terminalTheme
             case terminalFontName
             case terminalFontSize
@@ -133,6 +134,10 @@
         /// `.preferredColorScheme(_:)` on the iOS root view.
         public var appearanceMode: AppearanceMode = .system {
             didSet { preferences.setString(appearanceMode.rawValue, Keys.appearanceMode) }
+        }
+
+        public var experimentalAgentChatEnabled = false {
+            didSet { preferences.setBool(experimentalAgentChatEnabled, Keys.experimentalAgentChatEnabled) }
         }
 
         public var terminalTheme: TerminalTheme = .defaultDark {
@@ -233,6 +238,7 @@
             self.externalServerURL = preferences.string(Keys.externalServerURL) ?? ""
             self.autoReconnect = preferences.optionalBool(Keys.autoReconnect) ?? false
             self.appearanceMode = AppearanceMode(rawValue: preferences.string(Keys.appearanceMode) ?? "") ?? .system
+            self.experimentalAgentChatEnabled = preferences.optionalBool(Keys.experimentalAgentChatEnabled) ?? false
 
             // Terminal settings with iOS-appropriate defaults
             self.terminalTheme = TerminalTheme(rawValue: preferences.string(Keys.terminalTheme) ?? "") ?? .defaultDark

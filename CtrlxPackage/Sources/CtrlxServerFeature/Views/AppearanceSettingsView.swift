@@ -48,6 +48,15 @@ struct AppearanceSettingsView: View {
                 Toggle("Highlight selected room in sidebar", isOn: $settings.highlightSelectedSidebarSession)
                     .help("Use a subtle theme-matched background behind the selected local or remote room")
             }
+            Section {
+                Toggle("Agent Chat (Experimental)", isOn: $settings.experimentalAgentChatEnabled)
+                    .accessibilityIdentifier("settings-experimental-agent-chat")
+                    .settingsAnchor(.agentChat)
+            } header: {
+                Text("Experimental")
+            } footer: {
+                Text("Enable Chat/Terminal switching in Agent tabs on this device. Off by default. Turning it off returns tabs to Terminal and keeps chat drafts and display preferences.")
+            }
         }
         .formStyle(.grouped)
     }

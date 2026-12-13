@@ -140,6 +140,20 @@
             }
         }
 
+        @Test("Experimental Agent Chat is off by default and persists on this device")
+        func experimentalAgentChatDefaultsOffAndPersists() {
+            withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+            } operation: {
+                let settings = IOSSettings()
+                #expect(!settings.experimentalAgentChatEnabled)
+                settings.experimentalAgentChatEnabled = true
+                #expect(IOSSettings().experimentalAgentChatEnabled)
+                settings.experimentalAgentChatEnabled = false
+                #expect(!IOSSettings().experimentalAgentChatEnabled)
+            }
+        }
+
         @Test("An unknown saved theme falls back to Default Dark")
         func unknownTheme() {
             withDependencies {

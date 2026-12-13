@@ -603,6 +603,12 @@
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { windowToolbar }
             .environment(\.agentChatPresentation, chatPresentation)
+            .environment(\.agentChatEnabled, settings.experimentalAgentChatEnabled)
+            .onChange(of: settings.experimentalAgentChatEnabled) {
+                if !settings.experimentalAgentChatEnabled {
+                    chatPaneIDs.removeAll()
+                }
+            }
             .environment(\.agentChatQuickPhrases, settings.quickPhrases)
             .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
         }
@@ -1517,7 +1523,7 @@
                     .scrollIndicators(.hidden)
                     .scrollBounceBehavior(.basedOnSize)
                     if
-                        window.isSinglePane, let pane = window.activePane,
+                        settings.experimentalAgentChatEnabled, window.isSinglePane, let pane = window.activePane,
                         let connection = connectionManager.connection(for: hostId),
                         let endpoint = AgentChatEndpoint.remote(pane: pane, connection: connection), endpoint.isSupported {
                         AgentChatDisplayModePicker(endpoint: endpoint, presentation: chatPresentation)

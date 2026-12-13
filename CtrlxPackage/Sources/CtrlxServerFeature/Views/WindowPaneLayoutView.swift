@@ -38,8 +38,7 @@ struct WindowPaneLayoutView: View {
     /// The window's terminals: the parsed tmux split layout, or — when the layout
     /// string can't be parsed — a simple vertical stack of the window's panes. Both
     /// render the same `PaneTileView` and share the window-level `statusBar`.
-    @ViewBuilder
-    private var paneContent: some View {
+    @ViewBuilder private var paneContent: some View {
         if let layout = TmuxLayoutParser.parse(window.windowLayout) {
             tiledLayout(from: layout)
         } else {
@@ -257,7 +256,8 @@ struct WindowPaneLayoutView: View {
     // MARK: - Status Bar
 
     private var focusedChat: Bool {
-        focusedAgentPane.flatMap { coordinator.agentChatEndpoint(for: $0) }.map { $0.isSupported && chatPresentation?.showsChat(for: $0) == true } ?? false
+        guard settings.experimentalAgentChatEnabled else { return false }
+        return focusedAgentPane.flatMap { coordinator.agentChatEndpoint(for: $0) }.map { $0.isSupported && chatPresentation?.showsChat(for: $0) == true } ?? false
     }
 
     private var statusBar: some View {

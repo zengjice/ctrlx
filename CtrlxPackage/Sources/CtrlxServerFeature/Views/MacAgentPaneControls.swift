@@ -8,6 +8,7 @@ struct MacAgentPaneControls: View {
     var showsMode = true
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.agentChatPresentation) private var presentation
+    @Environment(\.agentChatEnabled) private var isChatEnabled
 
     private var endpoint: AgentChatEndpoint? {
         if let hostID, let connection = coordinator.viewerConnectionManager?.connection(for: hostID) {
@@ -17,7 +18,7 @@ struct MacAgentPaneControls: View {
     }
 
     var body: some View {
-        if showsMode, let endpoint, endpoint.isSupported, let presentation {
+        if isChatEnabled, showsMode, let endpoint, endpoint.isSupported, let presentation {
             AgentChatDisplayModePicker(endpoint: endpoint, presentation: presentation)
                 .padding(.horizontal, 8)
         }

@@ -14,6 +14,7 @@ enum SettingsSection: String {
     case diagnostics
     case appAppearance
     case terminalAppearance
+    case agentChat
     case browserPlacement
     case browserDefault
     case browserRules
@@ -85,6 +86,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "IPA File Association", tab: .general, section: .ipaAssociation, keywords: "installer default application 安装"),
         .init(title: "Appearance", tab: .appearance, section: .appAppearance, keywords: "app terminal colors theme palette system light dark solarized preview 外观 配色 主题"),
         .init(title: "Font & Size", tab: .appearance, section: .terminalAppearance, keywords: "terminal preview 字体 字号"),
+        .init(title: "Agent Chat (Experimental)", tab: .appearance, section: .agentChat, keywords: "TUI terminal dual view toggle chat 实验 聊天 双视图 开关"),
         .init(title: "Highlight selected room in sidebar", tab: .appearance, section: .terminalAppearance),
         .init(title: "Always open links in split tab", tab: .browser, section: .browserPlacement, keywords: "分栏"),
         .init(title: "When clicking web links in terminal", tab: .browser, section: .browserDefault, keywords: "default behavior 浏览器 链接"),

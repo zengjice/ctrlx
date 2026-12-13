@@ -2655,8 +2655,14 @@ conversation, hook or input verification, or claim native testing of every versi
 
 ### Agent Tab chat presentation (Mac Host, Mac Viewer and iOS)
 
-Each supported Agent pane has a Terminal/Chat selector. Terminal remains the
-initial presentation; the preference is local to this device and Host/pane.
+Settings → Appearance on Mac, or Appearance & Terminal on iOS, offers
+Agent Chat (Experimental), off by default and local to each device. When enabled,
+each supported Agent pane has a Terminal/Chat selector. Turning it off hides
+selectors and uses Terminal, including panes with a saved Chat preference, without
+clearing drafts or mode choices. Existing open Chat readers become inactive just
+as when switching back to Terminal. Host Chat capabilities remain available to
+other devices that opt in, and Orbie is independent of this setting.
+Terminal remains the initial presentation; the mode preference is local to this device and Host/pane.
 Both presentations use the same native process and conversation. The terminal
 stream remains mounted when Chat is visible. In a split window only the active
 pane may take initial editor focus. Switching presentation preserves the chat
