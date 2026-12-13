@@ -502,7 +502,7 @@ struct AgentChatConversationView: View {
                 Text("The Agent could not accept this message. Your draft was kept. Check its terminal before trying again.")
                     .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("agent-chat-send-rejected")
             }
-            if verified, let state = interaction, let reason = state.composerNotice {
+            if verified, snapshot?.workflowID == nil, let state = interaction, let reason = state.composerNotice {
                 HStack {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("agent-chat-input-notice")

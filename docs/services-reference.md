@@ -2668,6 +2668,9 @@ stream remains mounted when Chat is visible. In a split window only the active
 pane may take initial editor focus. Switching presentation preserves the chat
 renderer, reading position and device-local draft.
 
+While a Workflow owns the Agent, the ownership notice and navigation appear
+only above the conversation. The Chat composer remains unavailable.
+
 The [chat history design](agent-chat-history-design.md) separates display from
 execution. Codex, Traex, Claude Code and Antigravity implement
 `AgentChatHistoryProviding`. A visible Chat request locates the verified native
