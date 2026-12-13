@@ -945,13 +945,28 @@ download is not an authorization wait. The captured native window, app foregroun
 and input target are revalidated immediately before starting microphone audio.
 Audio engine configuration changes that stop the engine, iOS audio interruptions,
 and live recognition errors end recording with an explicit error and no insertion.
+Before requesting permissions or preparing speech models, iOS queries CallKit's
+current call list. An ongoing system-reported call shows the occupied-microphone
+alert directly from the button action, without starting recording. The check is
+repeated after authorization; ending the call allows a fresh explicit retry.
+Apps that do not register their calls with the system still use activation errors
+and the input delivery check below.
 If iOS rejects microphone activation because a call or Siri owns the audio session,
 both recognition paths show an actionable **Voice Input** alert: end the call or
 stop the other app's recording, then try again. Recording interruptions also explain
 that a call or another app may be using audio. The failed recording is cancelled;
 retry is an explicit tap after the microphone becomes available. Other startup
 errors retain their original description. Audio playback alone does not trigger
-an occupied-microphone warning. See Apple's
+an occupied-microphone warning. Successful engine startup is not sufficient:
+both recognition paths also check the input tap during the first three seconds.
+After a 500 ms hardware warmup, at least 250 ms of exactly zero PCM triggers the
+alert promptly, without waiting for the full deadline. No callbacks or too few
+samples retain the three-second deadline. Recording is cancelled and an alert
+explains that CtrlX is not receiving microphone audio
+and a call or another app may be using it. This check does not wait for speech
+recognition text or apply a volume threshold; quiet nonzero microphone samples
+are accepted. Its deadline is cancelled on normal stop and cannot affect a later
+recording. See Apple's
 [audio-session activation contract](https://developer.apple.com/documentation/avfaudio/avaudiosession/setactive(_:options:)).
 Observers are removed before normal stop; queued notifications from a previous
 recording cannot cancel a new one.

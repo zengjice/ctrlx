@@ -16,6 +16,7 @@ protocol VoiceInputRecognitionSession: AnyObject {
 enum VoiceInputStartError: LocalizedError {
     case targetChanged
     case audioInUse
+    case audioInputUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ enum VoiceInputStartError: LocalizedError {
             "The input window is no longer active. Record again in the intended window."
         case .audioInUse:
             "The microphone is in use by another app or a call. End the call or stop the other app's recording, then try voice input again."
+        case .audioInputUnavailable:
+            "CtrlX is not receiving microphone audio. A call or another app may be using the microphone. End the call or stop the other app's recording, then try voice input again."
         }
     }
 

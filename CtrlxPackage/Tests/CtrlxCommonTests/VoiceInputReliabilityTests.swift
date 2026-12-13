@@ -8,6 +8,65 @@ import Testing
 @MainActor
 @Suite("Voice input preparation and interruption")
 struct VoiceInputReliabilityTests {
+    @Test("An active call is reported synchronously before permission or model work, and permits retry")
+    func activeCallBeforePreparation() async {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let call = LockIsolated(true)
+        let permissions = LockIsolated(0)
+        let recorder = Recorder()
+        let ownership = VoiceInputRecordingOwnership()
+        await withDependencies {
+            $0[VoiceInputAvailability.self] = .init(callInProgress: { call.value })
+            $0[VoiceInputAuthorization.self] = .init(speech: {
+                permissions.withValue { $0 += 1 }
+                return .authorized
+            }, microphone: { true })
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            let voice = VoiceInputController(ownership: ownership, makeSession: { _, _ in recorder })
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            #expect(voice.phase == .idle)
+            #expect(voice.errorMessage == VoiceInputStartError.audioInUse.localizedDescription)
+            #expect(!voice.isAwaitingAuthorization)
+            #expect(!recorder.preparing)
+            #expect(permissions.value == 0)
+            #expect(voice.takeCompletedTranscript() == nil)
+
+            call.setValue(false)
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            await wait { voice.phase == .recording }
+            #expect(voice.errorMessage == nil)
+            #expect(recorder.startedAudio)
+            #expect(permissions.value == 1)
+            voice.cancel()
+            await wait { recorder.cancelled }
+            #expect(ownership.acquire() != nil)
+        }
+    }
+
+    @Test("A call starting during authorization is rejected before recognition starts")
+    func callDuringAuthorization() async {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let call = LockIsolated(false)
+        let recorder = Recorder()
+        let ownership = VoiceInputRecordingOwnership()
+        await withDependencies {
+            $0[VoiceInputAvailability.self] = .init(callInProgress: { call.value })
+            $0[VoiceInputAuthorization.self] = .init(speech: {
+                call.setValue(true)
+                return .authorized
+            }, microphone: { true })
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            let voice = VoiceInputController(ownership: ownership, makeSession: { _, _ in recorder })
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            await wait { voice.phase == .idle }
+            #expect(voice.errorMessage == VoiceInputStartError.audioInUse.localizedDescription)
+            #expect(!recorder.preparing)
+            #expect(ownership.acquire() != nil)
+        }
+    }
+
     @Test("Audio owned by a call or Siri produces an actionable error and permits retry", arguments: [561_017_449, 1_936_290_409])
     func audioInUseAtStartup(code: Int) async {
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
@@ -77,6 +136,7 @@ struct VoiceInputReliabilityTests {
     @Test("Runtime audio or recognition failure cancels and cannot deliver partial input", arguments: [
         "Microphone disconnected",
         "Voice input was interrupted. A call or another app may be using audio. End the call or stop the other audio activity, then try again.",
+        VoiceInputStartError.audioInputUnavailable.localizedDescription,
     ])
     func interruptedRecording(message: String) async {
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
