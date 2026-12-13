@@ -4182,7 +4182,7 @@ public struct MainView: View {
         }
     }
 
-    private func terminalTabMenuItems(hostID: String?, panes: [PaneState], clickedPane: PaneState? = nil) -> [ContextMenuItem] {
+    private func terminalTabMenuItems(hostID: String?, panes: [PaneState], clickedPane: PaneState? = nil, terminalItems: [ContextMenuItem] = []) -> [ContextMenuItem] {
         guard
             let pane = clickedPane ?? panes.first(where: \.isActive) ?? panes.first,
             let target = TerminalContentMenuTarget(hostID: hostID, pane: pane) else { return [] }
@@ -4214,15 +4214,6 @@ public struct MainView: View {
             )
         }
         let items: [ContextMenuItem] = [
-            .destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
-                performInWindow {
-                    if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                        requestCloseRemoteWindow(window, hostId: hostID)
-                    } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                        requestCloseWindow(window)
-                    }
-                }
-            }),
             AgentForkButton(
                 sources: AgentForkConfiguration.orderedSources(
                     panes: panes,
@@ -4284,7 +4275,17 @@ public struct MainView: View {
                 performOnAgent(pane) { roomInfoSheet = RoomInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
             })
         }
-        return hooks + restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + Array(items.dropFirst()) + [.divider] + Array(items.prefix(1))
+        let closeTab = ContextMenuItem.destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
+            performInWindow {
+                if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                    requestCloseRemoteWindow(window, hostId: hostID)
+                } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                    requestCloseWindow(window)
+                }
+            }
+        })
+        return restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + items
+            + terminalItems + (hooks.isEmpty ? [] : [.divider] + hooks) + [.divider, closeTab]
     }
 
     private struct TerminalPhotoDestination: Identifiable {
@@ -4336,10 +4337,14 @@ public struct MainView: View {
     }
 
     private func agentManagementMenuItems(hostID: String?, paneID: String) -> [ContextMenuItem] {
+        agentManagementMenuItems(hostID: hostID, paneID: paneID, terminalItems: [])
+    }
+
+    private func agentManagementMenuItems(hostID: String?, paneID: String, terminalItems: [ContextMenuItem]) -> [ContextMenuItem] {
         guard let pane = terminalMenuPane(hostID: hostID, paneID: paneID) else { return [] }
         let panes = hostID.map { coordinator.remoteRoomStore?.windows(for: $0).flatMap(\.panes) ?? [] }
             ?? Array(windowManager.paneStates.values)
-        return terminalTabMenuItems(hostID: hostID, panes: panes.filter { $0.sessionName == pane.sessionName && $0.stableWindowId == pane.stableWindowId }, clickedPane: pane)
+        return terminalTabMenuItems(hostID: hostID, panes: panes.filter { $0.sessionName == pane.sessionName && $0.stableWindowId == pane.stableWindowId }, clickedPane: pane, terminalItems: terminalItems)
     }
 
     private func terminalContentMenuItems(hostID: String?, paneID: String) -> [ContextMenuItem] {
@@ -4347,8 +4352,7 @@ public struct MainView: View {
         let binding = terminalMenuBinding(for: target)
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
-        var items = pane.agentSession == nil ? [] : agentManagementMenuItems(hostID: hostID, paneID: paneID)
-        items.append(.divider)
+        var items: [ContextMenuItem] = []
         items.append(.button(title: "Add Photos…", isEnabled: available) {
             performTerminalMenuAction(target, binding: binding, windowBinding: windowBinding) {
                 pendingTerminalPhotos = TerminalPhotoDestination(target: target, inputBinding: binding)
@@ -4366,7 +4370,7 @@ public struct MainView: View {
             attachError = nil
             Task { await performResize([request]) }
         })
-        return items
+        return pane.agentSession == nil ? items : agentManagementMenuItems(hostID: hostID, paneID: paneID, terminalItems: [.divider] + items)
     }
 
     private func openGitTab(sessionName: String, directory: String, windowID: String, selectingDirectory: Bool = false) {

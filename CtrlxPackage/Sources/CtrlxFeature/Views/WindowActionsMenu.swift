@@ -20,25 +20,11 @@
 
         var body: some View {
             Group {
-                if state.showsHookTrust || state.panes.contains(where: { $0.pluginID != nil }) {
-                    Section {
-                        if state.showsHookTrust {
-                            Button { choose(trustHooks) } label: {
-                                Label(AgentHookTrustMenu.title, symbol: .shield)
-                            }
-                            .disabled(!state.canTrustHooks)
-                            .accessibilityHint(AgentHookTrustMenu.explanation)
-                            .accessibilityIdentifier("trust-all-pending-hooks")
-                        }
-                        windowActions.agentSessionActions
-                    }
+                if state.panes.contains(where: { $0.pluginID != nil }) {
+                    Section { windowActions.agentSessionActions }
                 }
                 if !state.isChat {
                     Section {
-                        Button { choose(copyText) } label: {
-                            Label("Copy Terminal Text", symbol: .docOnClipboard)
-                        }.disabled(!state.canCopy)
-
                         if state.focusedPaneID != nil {
                             touchModeMenu
                         }
@@ -60,6 +46,24 @@
                     }
                 }
                 Section { windowActions }
+                if !state.isChat || state.showsHookTrust {
+                    Section {
+                        if !state.isChat {
+                            Button { choose(copyText) } label: {
+                                Label("Copy Terminal Text", symbol: .docOnClipboard)
+                            }.disabled(!state.canCopy)
+                        }
+                        if state.showsHookTrust {
+                            Button { choose(trustHooks) } label: {
+                                Label(AgentHookTrustMenu.title, symbol: .shield)
+                            }
+                            .disabled(!state.canTrustHooks)
+                            .accessibilityHint(AgentHookTrustMenu.explanation)
+                            .accessibilityIdentifier("trust-all-pending-hooks")
+                        }
+                    }
+                }
+                Section { windowActions.closeTabAction }
             }
             .accessibilityIdentifier("window-actions-panel")
         }

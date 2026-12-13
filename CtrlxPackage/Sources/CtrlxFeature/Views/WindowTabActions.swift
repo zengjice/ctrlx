@@ -61,6 +61,9 @@
             if !resourcesOnly, includesFork, let window {
                 forkMenu(window)
             }
+        }
+
+        @ViewBuilder var closeTabAction: some View {
             if !resourcesOnly, includesWindowManagement, let window {
                 Button(role: .destructive) { choose(.window(stableID: window.stableId, operation: .close)) } label: {
                     Label("Close Tab", symbol: .rectangleBadgeMinus)
@@ -68,8 +71,7 @@
             }
         }
 
-        @ViewBuilder
-        var agentSessionActions: some View {
+        @ViewBuilder var agentSessionActions: some View {
             if includesWindowManagement, includesFork, let window {
                 AgentRestartMenu(panes: window.panes, unavailableReason: restartUnavailableReason, busyPaneIDs: restartingAgentPaneIDs) { source in
                     choose(.restartAgent(source))

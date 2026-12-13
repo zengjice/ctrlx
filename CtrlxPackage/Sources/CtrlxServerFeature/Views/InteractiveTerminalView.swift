@@ -840,10 +840,14 @@
                 clipboard.setString(text)
             }
             let index = items.firstIndex {
-                if case .divider = $0 {
-                    return true
+                switch $0 {
+                case let .button(title, _, _, _, _),
+                     let .submenu(title, _, _, _, _):
+                    title == AgentHookTrustMenu.title
+                case let .destructive(.button(title, _, _, _, _)):
+                    title == "Close Tab"
+                default: false
                 }
-                return false
             } ?? items.count
             items.insert(copy, at: index)
             return items

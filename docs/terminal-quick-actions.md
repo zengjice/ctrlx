@@ -170,11 +170,13 @@ and the trailing action have separate touch targets of at least 44 points.
 
 ## iOS terminal More menu
 
-Agent actions appear first in this order: **Trust and Refresh Hooks** (Codex),
-**Exit and Resume**, then **Log Out and Log In**. Logout uses the Host's existing
+Agent actions start with **Exit and Resume**, then **Log Out and Log In**.
+The final actions are **Copy Terminal Text**, **Trust and Refresh Hooks** (Codex),
+then **Close Tab**. Chat retains its existing text-copy controls. Items keep
+their existing visibility and availability rules. Logout uses the Host's existing
 logout-and-resume flow and requires its advertised support; custom API Providers
 show the Host's "Do not log out" message and keep the Agent running.
-**Log Out and Log In** is red, like **Close Tab**, and opens a confirmation alert
+**Log Out and Log In** is red and opens a confirmation alert
 after the action list closes. It runs only after confirmation; Cancel does nothing.
 Its alert has a separate presenter so Close Tab/Session, error and Hook Approval
 alerts remain available on the same workbench.
@@ -192,13 +194,18 @@ Restart request IDs are created when an action is chosen.
 
 On iOS, tap the page title to open Tabs, or double-tap a terminal/Agent title to
 rename that tab. The shortcut row includes **Close Tab** (`×`), using the same
-close checks and confirmation as the action list. **Rename Tab** and the **New Tab**
+Host close checks and confirmation. **Rename Tab** and the **New Tab**
 submenu are omitted from More; creation remains in the shortcut row's `＋` menu.
 
 ## Mac terminal content menu
 
 Right-click the content of an Agent or Terminal tab for the same tab actions
 as right-clicking its title, including **Fork**, **Rename Tab**, and **Open Files**.
+Agent context menus end with **Close Tab**. **Trust and Refresh Hooks** appears
+immediately before it when available, with **Copy Terminal Text** before that in
+terminal content menus. This ordering applies to Mac Host, Viewer and detached
+workbenches. The tab-strip and toolbar close buttons remain available.
+
 The content menu also offers **New Agent…**,
 **New Terminal**, **New Files**, **New Browser**, **New iOS Simulator**, and
 **Open Git**, followed by **Add Photos…** and **Fit Terminal**. Creation uses the same actions and
