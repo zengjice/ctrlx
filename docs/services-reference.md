@@ -227,7 +227,10 @@ composer, including word wrapping within the same eight preceding live rows.
 The optional `· resets at TIME` segment before `· /status` accepts Codex's
 24-hour (`14:43`) and 12-hour (`2:43 PM`) clocks, with an optional `on 4 Nov`
 date. Reset-time and date changes do not change question identity.
-Only a complete weekly-limit suffix is accepted; unknown warnings, incomplete
+Codex's `only <1% left` (or `<1% left`) is also accepted as a specific
+presentation of a positive balance below 1%; arbitrary comparisons and fractional
+percentages remain unsupported. Only a complete weekly-limit suffix is accepted;
+unknown warnings, incomplete
 suffixes and intervening output still fail closed. Warning changes are
 presentation-only and cannot re-arm a dismissed question.
 Braille animation is ignored only around known footer/empty-composer structure,

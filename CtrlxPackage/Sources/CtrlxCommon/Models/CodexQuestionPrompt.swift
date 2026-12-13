@@ -86,11 +86,15 @@ public struct CodexQuestionPrompt: Equatable, Sendable {
             suffix = suffix.dropFirst()
         }
         guard let percentage = suffix.first, percentage.last == "%" else { return false }
-        let digits = percentage.dropLast()
-        guard
-            !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }),
-            let remaining = Int(digits), (0...100).contains(remaining)
-        else { return false }
+        // Codex renders a positive balance below one percent as this literal.
+        // Do not accept arbitrary comparisons or fractional percentages.
+        if percentage != "<1%" {
+            let digits = percentage.dropLast()
+            guard
+                !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }),
+                let remaining = Int(digits), (0...100).contains(remaining)
+            else { return false }
+        }
         let tail = suffix.dropFirst()
         if tail.elementsEqual(["left"]) || tail.elementsEqual(["left", "·", "/status"]) {
             return true

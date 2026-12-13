@@ -34,13 +34,16 @@ struct CodexQuestionTerminalTests {
         #expect(terminal.buffer.x == 2 && terminal.buffer.y == 6)
     }
 
-    @Test("The current reset notice is recognized after native terminal wrapping", arguments: [69, 48])
-    func resetNotice(columns: Int) throws {
+    @Test("The current reset notice is recognized after native terminal wrapping", arguments: [120, 69, 48], [
+        "⚠ weekly limit: 13% left · resets at 14:43 on 4 Nov · /status",
+        "⚠ weekly limit: only <1% left · resets at 12:02 on 19 Dec · /status",
+    ])
+    func resetNotice(columns: Int, warning: String) throws {
         let delegate = Delegate()
         defer { withExtendedLifetime(delegate) { } }
         let terminal = Terminal(delegate: delegate, options: .init(cols: columns, rows: 12))
         drawPrompt(terminal)
-        terminal.feed(text: "\u{1B}[5;1H⚠ weekly limit: 13% left · resets at 14:43 on 4 Nov · /status\u{1B}[7;3H")
+        terminal.feed(text: "\u{1B}[5;1H\(warning)\u{1B}[7;3H")
         #expect(try CodexQuestionPrompt(terminal: terminal).count == 1)
         #expect(terminal.buffer.x == 2 && terminal.buffer.y == 6)
     }
