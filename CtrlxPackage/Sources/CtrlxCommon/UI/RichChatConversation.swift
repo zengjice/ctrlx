@@ -68,7 +68,19 @@
             self.onLoadEarlier = onLoadEarlier
         }
 
+        /// Sending changes the rows and scroll request together. Publish a single
+        /// WebKit update instead of cancelling and re-encoding the same history.
+        private struct RenderInput: Equatable {
+            let messages: [RichChatMessage]
+            let title: String
+            let dark: Bool
+            let pendingStatus: RichChatPendingStatus
+            let inputPreviewIDs: Set<UUID>
+            let latestRequestID: UUID?
+        }
+
         public var body: some View {
+            let input = RenderInput(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs, latestRequestID: latestRequestID)
             VStack(spacing: 0) {
                 if let error = renderer.error {
                     VStack(alignment: .leading) {
@@ -112,23 +124,15 @@
                 renderer.onRendered = onRendered
                 renderer.start()
             }
-            .onChange(of: messages, initial: true) {
+            .onChange(of: input, initial: true) { previous, current in
                 renderer.onAction = onAction
                 renderer.onReference = onReference
                 renderer.imageLoader = imageLoader
                 renderer.htmlLoader = htmlLoader
                 renderer.onHeight = onHeight
                 renderer.onRendered = onRendered
-                renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs)
-            }
-            .onChange(of: colorScheme) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
-            .onChange(of: title) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
-            .onChange(of: pendingStatus) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
-            .onChange(of: inputPreviewIDs) { renderer.update(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs) }
-            .onChange(of: latestRequestID) { _, request in
-                if request != nil {
-                    renderer.showLatest()
-                }
+                let showLatest = current.latestRequestID != nil && previous.latestRequestID != current.latestRequestID
+                renderer.update(messages: current.messages, title: current.title, dark: current.dark, pendingStatus: current.pendingStatus, inputPreviewIDs: current.inputPreviewIDs, showLatest: showLatest)
             }
             .onChange(of: originalRequestID) { _, request in
                 if request != nil {
@@ -227,7 +231,10 @@
             }
         }
 
-        func update(messages: [RichChatMessage], title: String, dark: Bool, pendingStatus: RichChatPendingStatus = .working, inputPreviewIDs: Set<UUID> = []) {
+        func update(messages: [RichChatMessage], title: String, dark: Bool, pendingStatus: RichChatPendingStatus = .working, inputPreviewIDs: Set<UUID> = [], showLatest: Bool = false) {
+            if showLatest {
+                latestRequest = UUID()
+            }
             self.messages = messages
             self.title = title
             self.dark = dark
@@ -309,11 +316,6 @@
         private func fail(_ reason: String) {
             stop()
             error = reason
-        }
-
-        func showLatest() {
-            latestRequest = UUID()
-            publish()
         }
 
         func showOriginal() {

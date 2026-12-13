@@ -345,7 +345,13 @@ extension AppCoordinator {
             guard
                 let saved = try await messages.store.message(binding.id),
                 saved.instance.matchesConversation(current), saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == row.text else { continue }
-            result[index] = .init(id: saved.id, text: saved.retryOf == nil ? saved.text : "", answer: row.answer ?? saved.answer, activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue, actions: row.actions, activityIDs: row.activityIDs, source: .init(current), completionTurn: saved.completionTurn, recovery: saved.recovery)
+            result[index] = .init(
+                id: saved.id, text: saved.retryOf == nil ? saved.text : "",
+                answer: row.answer ?? saved.answer, answerSegmentStarts: row.answerSegmentStarts,
+                activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue,
+                actions: row.actions, activityIDs: row.activityIDs, source: .init(current),
+                completionTurn: saved.completionTurn, recovery: saved.recovery
+            )
         }
         if !indexed, let cursor = request.before {
             guard let end = result.firstIndex(where: { $0.id == cursor }) else { throw AgentChatSourceError.identity }

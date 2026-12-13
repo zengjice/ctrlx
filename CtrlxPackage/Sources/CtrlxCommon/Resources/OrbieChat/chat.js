@@ -466,6 +466,19 @@
     });
     return card;
   }
+  function answerSegments(answer, starts) {
+    const parts = [];
+    let start = 0;
+    for (const next of starts || []) {
+      // Offsets refer to the full reply, even when only a prefix has been loaded.
+      if (next >= answer.length) break;
+      if (!Number.isSafeInteger(next) || next <= start + 2 || !answer.startsWith('\n\n', next - 2)) return [answer];
+      parts.push(answer.slice(start, next - 2));
+      start = next;
+    }
+    parts.push(answer.slice(start));
+    return parts;
+  }
   function renderAnswer(row) {
     row.cleanup.forEach((fn) => fn());
     row.cleanup = [];
@@ -532,7 +545,17 @@
         return imagePlaceholder(token.href, token.text).outerHTML;
       }
     } });
-    const fragment = DOMPurify.sanitize(parser.parse(answer), { RETURN_DOM_FRAGMENT: true, USE_PROFILES: { html: true }, FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "video", "audio", "source", "button", "textarea", "select", "base", "meta", "link"], FORBID_ATTR: ["style", "id", "name", "src", "srcset", "sizes"] });
+    const parse = text => DOMPurify.sanitize(parser.parse(text), { RETURN_DOM_FRAGMENT: true, USE_PROFILES: { html: true }, FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "video", "audio", "source", "button", "textarea", "select", "base", "meta", "link"], FORBID_ATTR: ["style", "id", "name", "src", "srcset", "sizes"] });
+    const agentChat = document.documentElement.classList.contains('agent-chat');
+    const fragment = document.createDocumentFragment();
+    if (agentChat) {
+      // Parse Markdown independently, but keep code indices and media limits scoped to the turn.
+      for (const part of answerSegments(answer, row.model.answerSegmentStarts)) {
+        const bubble = node('div', 'answer-bubble');
+        bubble.append(parse(part));
+        if (bubble.hasChildNodes()) fragment.append(bubble);
+      }
+    } else fragment.append(parse(answer));
     for (const input of fragment.querySelectorAll("input")) {
       if (input.type === "checkbox") input.disabled = true;
       else input.remove();
@@ -562,7 +585,8 @@
       if ((!isImage && !isHTML) || shownFiles.has(reference.path)) continue;
       shownFiles.add(reference.path);
       let block = link;
-      while (block.parentNode !== fragment) block = block.parentNode;
+      const container = agentChat ? link.parentElement.closest('.answer-bubble') : fragment;
+      while (block.parentNode !== container) block = block.parentNode;
       const anchor = insertions.get(block) || block;
       let preview;
       if (isImage) {
@@ -621,7 +645,7 @@
     const deferred = new Map();
     let observer;
     function whenNear(elements, load) {
-      if (!document.documentElement.classList.contains('agent-chat')) return load();
+      if (!agentChat) return load();
       if (!observer) {
         observer = new IntersectionObserver(entries => {
           for (const entry of entries) if (entry.isIntersecting) deferred.get(entry.target)?.();
@@ -727,7 +751,7 @@
         }
         if(!previous || previous.text !== model.text || previous.source?.pluginID !== model.source?.pluginID || previousPreview !== row.inputPreview) renderInput(row);
         if(row.author.textContent !== "\u2726 " + title) row.author.textContent = "\u2726 " + title;
-        if (!previous || previous.answer !== model.answer) {
+        if (!previous || previous.answer !== model.answer || JSON.stringify(previous.answerSegmentStarts) !== JSON.stringify(model.answerSegmentStarts)) {
           if(row.visible) renderAnswer(row);
           else {
             row.cleanup.forEach(fn => fn());

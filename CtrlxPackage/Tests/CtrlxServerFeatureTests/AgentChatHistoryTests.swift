@@ -103,15 +103,34 @@ struct AgentChatHistoryTests {
         #expect(next.first?.text == input.text && next.first?.answer == update.text)
         #expect(next.first?.activity == [command.text])
         #expect(next.first?.activityIDs == ["command"])
+        #expect(next.first?.answerSegmentStarts == nil)
+        let final = AgentHandoffItem(id: "final", sequence: 4, kind: .assistantMessage, role: .assistant, text: "Done.\n\nDetails")
+        let completed = AgentChatHistory.messages([input, update, command, final], instance: source)
+        #expect(completed.first?.answer == "Original answer\n\nDone.\n\nDetails")
+        #expect(completed.first?.answerSegmentStarts == ["Original answer\n\n".utf16.count])
+    }
+
+    @Test
+    func unusuallyFragmentedTurnBoundsOnlyTheBoundaryMetadata() {
+        var answer = AgentChatHistory.Answer()
+        let parts = (0..<300).map { "第\($0)次更新" }
+        for part in parts {
+            answer.append(part)
+        }
+        #expect(answer.segmentStarts?.count == 256)
+        #expect(answer.text == parts.joined(separator: "\n\n"))
     }
 
     @Test
     func longEscapedUnicodeTextLoadsExactlyAcrossUTF8Pages() throws {
         let source = instance()
-        let original = String(repeating: "中文🧪\"\\\n", count: 7_000)
-        let message = RichChatMessage(id: UUID(), text: "Task", answer: original, source: .init(source))
+        let long = String(repeating: "中文🧪\"\\\n", count: 7_000)
+        let original = "🧪\n\n" + long + "\n\nDone"
+        let starts = [4, 4 + long.utf16.count + 2]
+        let message = RichChatMessage(id: UUID(), text: "Task", answer: original, answerSegmentStarts: starts, source: .init(source))
         let bounded = AgentChatHistory.bounded([message])
         let reference = try #require(bounded.references.first)
+        #expect(bounded.messages.first?.answerSegmentStarts == starts)
         #expect(bounded.messages.first?.answer?.utf8.count ?? 0 <= AgentChatWire.previewBytes)
         var received = "", offset = 0
         repeat {

@@ -121,6 +121,23 @@ struct AgentChatIndexTests {
         #expect(latest.issue == nil)
     }
 
+    @Test(arguments: ["codex", "traex"])
+    func appendedRepliesKeepOneTurnAndSeparateOnlyNativeMessages(plugin: String) throws {
+        let f = try Fixture(plugin: plugin)
+        try f.append(message("check") + message("正在检查🧪", role: "assistant"))
+        let session = try f.open()
+        let first = try #require(f.load(session).messages.first)
+        #expect(first.answerSegmentStarts == nil)
+        try f.append(message("第一段\\n\\n第二段", role: "assistant") + message("done", role: "assistant"))
+        let latest = try f.load(session)
+        let reply = try #require(latest.messages.first)
+        #expect(latest.messages.count == 1 && reply.id == first.id)
+        #expect(reply.answer == "正在检查🧪\n\n第一段\n\n第二段\n\ndone")
+        #expect(reply.answerSegmentStarts == ["正在检查🧪\n\n".utf16.count, "正在检查🧪\n\n第一段\n\n第二段\n\n".utf16.count])
+        #expect(reply.actions.map(\.id) == ["copy"])
+        #expect(try f.load(f.open(), .init(detail: reply.id)).messages == [reply])
+    }
+
     @Test
     func stablePagesAndTextReferenceWhileAppending() throws {
         let f = try Fixture()
@@ -333,9 +350,10 @@ struct AgentChatIndexTests {
         let session = try f.open()
         let page = try f.load(session)
         #expect(page.messages.count == 1 && page.messages.first?.answer == "active")
-        try f.append(#"{"type":"assistant","uuid":"d","parentUuid":"b","message":{"content":[{"type":"text","text":"new"}]}}"# + "\n")
+        try f.append(#"{"type":"assistant","uuid":"d","parentUuid":"b","message":{"content":[{"type":"text","text":"new"},{"type":"text","text":"same reply"}]}}"# + "\n")
         let next = try f.load(session)
-        #expect(next.messages.first?.answer == "abandoned\n\nnew")
+        #expect(next.messages.first?.answer == "abandoned\n\nnew\n\nsame reply")
+        #expect(next.messages.first?.answerSegmentStarts == ["abandoned\n\n".utf16.count])
     }
 
     @Test
@@ -354,8 +372,15 @@ struct AgentChatIndexTests {
         let page = try f.load(session)
         #expect(page.messages.count == 1 && page.messages.first?.answer == "complete")
         #expect(page.issue == nil)
-        try f.append(#"{"type":"USER_INPUT","step_index":4,"source":"USER_EXPLICIT","content":"next"}"# + "\n")
-        #expect(try f.load(session).messages.last?.text == "next")
+        try f.append("""
+        {"type":"USER_INPUT","step_index":4,"source":"USER_EXPLICIT","content":"next"}
+        {"type":"PLANNER_RESPONSE","step_index":5,"status":"DONE","content":"progress"}
+        {"type":"PLANNER_RESPONSE","step_index":6,"status":"DONE","content":"final"}
+
+        """)
+        let next = try #require(f.load(session).messages.last)
+        #expect(next.text == "next" && next.answer == "progress\n\nfinal")
+        #expect(next.answerSegmentStarts == ["progress\n\n".utf16.count])
     }
 
     @Test

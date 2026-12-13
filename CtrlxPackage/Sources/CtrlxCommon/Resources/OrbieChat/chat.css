@@ -112,4 +112,12 @@ summary { cursor:pointer; color:var(--muted); font-size:12px; padding:8px 12px; 
 /* Agent tabs use one reading column for replies and the native composer. */
 .agent-chat main { max-width:880px; padding:20px 16px; }
 .agent-chat .reply:not(.automatic-recovery) { width:100%; padding:0; border-radius:0; background:transparent; }
+.agent-chat .markdown-body>.answer-bubble {
+  width:fit-content; max-width:90%; padding:10px 16px; border-radius:20px;
+  background:var(--soft); line-height:1.5;
+}
+.agent-chat .answer-bubble+.answer-bubble { margin-top:6px; }
+.agent-chat .answer-bubble>:first-child { margin-top:0; }
+.agent-chat .answer-bubble>:last-child { margin-bottom:0; }
+.agent-chat .markdown-body>.answer-bubble:has(.card,table,img) { width:100%; max-width:100%; }
 .agent-chat .user { border-radius:16px; }

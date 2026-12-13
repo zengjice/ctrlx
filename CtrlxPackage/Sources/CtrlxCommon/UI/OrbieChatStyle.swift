@@ -37,20 +37,23 @@ public struct OrbieSendButton: View {
     package static let minimumHitSize: CGFloat = 44
 
     let enabled: Bool
+    let compact: Bool
     let send: () -> Void
 
-    public init(enabled: Bool, send: @escaping () -> Void) {
+    public init(enabled: Bool, compact: Bool = false, send: @escaping () -> Void) {
         self.enabled = enabled
+        self.compact = compact
         self.send = send
     }
 
     public var body: some View {
         Button(action: send) {
-            Symbols.arrowUp.image.font(.system(size: 18, weight: .semibold))
+            Symbols.arrowUp.image.font(.system(size: compact ? 14 : 18, weight: .semibold))
                 .foregroundStyle(enabled ? Color.white : Color.secondary)
-                .frame(width: 40, height: 40)
+                .frame(width: compact ? 24 : 40, height: compact ? 24 : 40)
                 .background(enabled ? OrbieChatStyle.accent : Color.secondary.opacity(0.1), in: Circle())
                 .frame(minWidth: Self.minimumHitSize, minHeight: Self.minimumHitSize)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)

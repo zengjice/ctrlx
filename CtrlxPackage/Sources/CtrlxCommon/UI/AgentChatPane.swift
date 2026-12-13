@@ -146,7 +146,8 @@ struct AgentChatConversationView: View {
     @State private var endingBefore: UUID?
     @State private var expanded: [String: String] = [:]
     @State private var issue: String?
-    @State private var rejectedSend: OrbieChatSendAttempt?
+    @State private var rejectedSend: (instance: AgentWorkflowInstance, text: String)?
+    @State private var outgoing: OutgoingMessage?
     @State private var working = false
     @State private var refreshToken: UUID?
     @State private var refreshRevision = 0
@@ -182,6 +183,35 @@ struct AgentChatConversationView: View {
 
     private var draft: OrbieChatDraft {
         drafts.draft(host: endpoint.id, conversation: scope)
+    }
+
+    private struct OutgoingMessage {
+        let attempt: OrbieChatSendAttempt
+        let text: String
+        var accepted = false
+
+        init(_ attempt: OrbieChatSendAttempt, draft: OrbieChatDraft) {
+            self.attempt = attempt
+            let names = draft.attachments.map { "[\($0.name)]" }.joined(separator: " ")
+            self.text = [draft.text, names].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        }
+
+        func shouldDisplay(in state: AgentChatSnapshot) -> Bool {
+            attempt.instance.matchesBinding(state.instance)
+                && attempt.instance.workingDirectory == state.instance.workingDirectory
+                && !state.messages.contains(where: { $0.id == attempt.id })
+        }
+
+        var message: RichChatMessage {
+            .init(id: attempt.id, text: text, answer: nil, pending: true, issue: accepted ? "Syncing conversation…" : "Sending…", source: .init(attempt.instance))
+        }
+    }
+
+    private var unconfirmedAttempt: OrbieChatSendAttempt? {
+        if let outgoing, !outgoing.accepted, draft.attempt?.id == outgoing.attempt.id {
+            return nil
+        }
+        return draft.attempt
     }
 
     private var readID: String {
@@ -256,7 +286,7 @@ struct AgentChatConversationView: View {
                 }
                 conversation(state)
                     .allowsHitTesting(verified)
-                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: verified && isVisible && endingBefore == nil && state.historySyncing != true && state.historyIssue == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
+                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: verified && isVisible && endingBefore == nil && pageCursor == nil && state.historySyncing != true && state.historyIssue == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
                 if !verified {
                     Text("Refreshing conversation…").font(.caption).foregroundStyle(.secondary).padding(8)
                 } else if state.historySyncing == true {
@@ -350,7 +380,7 @@ struct AgentChatConversationView: View {
                 do { try await Task.sleep(for: delay) } catch { return }
             }
         }
-        .task(id: "receipt:\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(scope):\(draft.attempt?.id.uuidString ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)") {
+        .task(id: "receipt:\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(scope):\(unconfirmedAttempt?.id.uuidString ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)") {
             await observeReceipt()
         }
         .task(id: modelReadID) { await refreshModels() }
@@ -461,7 +491,7 @@ struct AgentChatConversationView: View {
                 }
                 .frame(height: 44).scrollIndicators(.hidden)
             }
-            if let attempt = draft.attempt {
+            if let attempt = unconfirmedAttempt {
                 HStack {
                     Text("Previous send is unconfirmed.").font(.caption)
                     Button("Check") { checkReceipt(attempt) }.disabled(!canOperate)
@@ -486,23 +516,37 @@ struct AgentChatConversationView: View {
                     }
                 }
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                #if os(macOS)
-                    ChatTextComposer(text: text, autoFocus: false, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
-                        .onImagePaste(receive: pasteImages, error: { issue = $0 })
-                        .frame(minHeight: 44)
-                #else
-                    AgentWorkflowTextInput(title: "Message \(endpoint.title)…", text: text, isEditable: true, receive: pasteImages, pasteError: { issue = $0 }, lines: 1...6, accessibilityID: "agent-chat-draft", onFocus: onActivate, isVisible: isVisible, includesImageMarkers: false)
-                        .id(endpoint.id + ":" + scope)
-                        .frame(minHeight: 44)
-                #endif
-                if interaction?.instance.readiness == .busy, interaction?.workflowID == nil, !canSend {
-                    Button { confirmsInterrupt = true } label: { Symbols.stopFill.image.frame(width: 44, height: 44) }
-                        .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
-                } else {
-                    OrbieSendButton(enabled: canSend, send: send).accessibilityIdentifier("agent-chat-send")
+            HStack(alignment: .bottom, spacing: 0) {
+                Group {
+                    #if os(macOS)
+                        ChatTextComposer(text: text, autoFocus: false, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
+                            .onImagePaste(receive: pasteImages, error: { issue = $0 })
+                    #else
+                        AgentWorkflowTextInput(title: "Message \(endpoint.title)…", text: text, isEditable: true, receive: pasteImages, pasteError: { issue = $0 }, lines: 1...6, accessibilityID: "agent-chat-draft", onFocus: onActivate, isVisible: isVisible, includesImageMarkers: false, verticalInset: 4)
+                            .id(endpoint.id + ":" + scope)
+                    #endif
                 }
-            }.orbieComposerSurface()
+                .padding(.vertical, 9)
+                .frame(minHeight: OrbieSendButton.minimumHitSize)
+                if interaction?.instance.readiness == .busy, interaction?.workflowID == nil, !canSend {
+                    Button { confirmsInterrupt = true } label: {
+                        Symbols.stopFill.image.frame(width: OrbieSendButton.minimumHitSize, height: OrbieSendButton.minimumHitSize).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(OrbieChatStyle.accent)
+                    .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
+                } else {
+                    OrbieSendButton(enabled: canSend, compact: true, send: send).accessibilityIdentifier("agent-chat-send")
+                }
+            }
+            .padding(.leading, 12)
+            .background {
+                // The border is more compact than the 44-point button hit targets.
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(.background)
+                    .strokeBorder(.primary.opacity(0.12))
+                    .padding(.vertical, 7)
+            }
             HStack(spacing: 4) {
                 AgentChatInputTools(
                     text: text,
@@ -634,7 +678,7 @@ struct AgentChatConversationView: View {
             issue = nil
         } catch is CancellationError { return }
         catch {
-            if !Task.isCancelled, loadedTarget == target {
+            if !Task.isCancelled, refreshToken == token, loadedTarget == target {
                 preview = nil
                 issue = error.localizedDescription
             }
@@ -644,7 +688,7 @@ struct AgentChatConversationView: View {
     private func observeReceipt() async {
         guard
             isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported,
-            let attempt = draft.attempt else { return }
+            let attempt = unconfirmedAttempt else { return }
         let conversation = scope
         while !Task.isCancelled {
             do {
@@ -680,6 +724,13 @@ struct AgentChatConversationView: View {
         if endingBefore == nil {
             AgentChatPageCache.shared.save(state, for: endpoint)
         }
+        // A busy follow-up can steer the current turn without generating a
+        // separate native row. Never merge by text or persist a local echo.
+        if
+            let outgoing, outgoing.accepted,
+            !outgoing.shouldDisplay(in: state) || state.historySyncing != true || outgoing.attempt.instance.readiness == .busy {
+            self.outgoing = nil
+        }
         pageCursor = endingBefore
         preview = nil
         snapshot = state
@@ -688,8 +739,13 @@ struct AgentChatConversationView: View {
     private func send() {
         guard canSend, let state = sendState else { return }
         do {
-            let attempt = try drafts.beginSend(host: endpoint.id, conversation: scope, hostID: state.hostID, instance: state.instance)
+            let input = draft
+            let attempt = try drafts.beginSend(host: endpoint.id, conversation: scope, hostID: state.hostID, instance: state.instance, clearComposer: true)
             rejectedSend = nil
+            outgoing = OutgoingMessage(attempt, draft: input)
+            refreshToken = nil
+            endingBefore = nil
+            latestRequestID = attempt.id
             submit(attempt)
         } catch { issue = error.localizedDescription }
     }
@@ -699,13 +755,20 @@ struct AgentChatConversationView: View {
         let target = endpoint.target
         working = true
         Task { @MainActor in
-            defer { working = false }
+            defer {
+                if outgoing?.accepted == false {
+                    outgoing = nil
+                    drafts.restoreUnconfirmedInput(attempt.id, host: endpoint.id, conversation: conversation)
+                }
+                working = false
+            }
             do {
                 let response = try await endpoint.request(.send(id: attempt.id, text: attempt.text), instance: attempt.instance)
-                acknowledge(response, conversation: conversation)
+                if response.acceptedMessageID == attempt.id {
+                    acknowledge(response, conversation: conversation)
+                    outgoing?.accepted = response.acceptedMessageFailed != true
+                }
                 guard loadedTarget == target else { return }
-                endingBefore = nil
-                latestRequestID = UUID()
                 if loadedTarget == endpoint.target, let state = response.snapshot {
                     try adopt(state)
                 } else {
@@ -721,11 +784,13 @@ struct AgentChatConversationView: View {
     }
 
     private func acknowledge(_ response: AgentChatResponse, conversation: String) {
-        if let id = response.acceptedMessageID {
-            if response.acceptedMessageFailed == true, conversation == scope, let attempt = draft.attempt, attempt.id == id {
-                rejectedSend = attempt
-            }
-            drafts.acknowledge(id, failed: response.acceptedMessageFailed == true, host: endpoint.id, conversation: conversation)
+        guard let id = response.acceptedMessageID else { return }
+        let failed = response.acceptedMessageFailed == true
+        let attempt = drafts.draft(host: endpoint.id, conversation: conversation).attempt
+        guard let attempt, attempt.id == id else { return }
+        drafts.acknowledge(id, failed: failed, host: endpoint.id, conversation: conversation)
+        if failed, conversation == scope {
+            rejectedSend = (attempt.instance, draft.messageText)
         }
     }
 
@@ -810,13 +875,28 @@ struct AgentChatConversationView: View {
     }
 
     private func presentedMessages(_ state: AgentChatSnapshot) -> [RichChatMessage] {
+        var messages = expanded.isEmpty ? state.messages : expandedMessages(state)
+        if let outgoing, verified, endingBefore == nil, outgoing.shouldDisplay(in: state) {
+            messages.append(outgoing.message)
+        }
+        return messages
+    }
+
+    private func expandedMessages(_ state: AgentChatSnapshot) -> [RichChatMessage] {
         state.messages.map { message in
+            guard state.textReferences.contains(where: { $0.messageID == message.id && expanded[key($0)] != nil }) else { return message }
             @MainActor
             func value(_ part: AgentChatTextPart, _ original: String, activityID: String? = nil) -> String {
                 guard let reference = state.textReferences.first(where: { $0.messageID == message.id && $0.part == part && $0.activityID == activityID }) else { return original }
                 return expanded[key(reference)] ?? original
             }
-            return .init(id: message.id, text: value(.input, message.text), answer: message.answer.map { value(.answer, $0) }, activity: message.activity.enumerated().map { value(.activity, $0.element, activityID: message.activityIDs?[$0.offset]) }, pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: message.actions, activityIDs: message.activityIDs, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery)
+            return .init(
+                id: message.id, text: value(.input, message.text),
+                answer: message.answer.map { value(.answer, $0) }, answerSegmentStarts: message.answerSegmentStarts,
+                activity: message.activity.enumerated().map { value(.activity, $0.element, activityID: message.activityIDs?[$0.offset]) },
+                pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: message.actions,
+                activityIDs: message.activityIDs, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery
+            )
         }
     }
 

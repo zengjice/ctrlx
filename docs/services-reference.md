@@ -2714,6 +2714,17 @@ unconfirmed sends remain in their original process scope; only the same verified
 process may migrate them when its conversation ID first appears. Receipt checks
 run independently of history, scoped to the original send. A mutation or
 receipt can return without a history page. The wire version remains 2.
+
+The Agent Tab composer grows from one line to six. Its compact border leaves
+a 44-point hit target for Send and Interrupt. On Send, the device saves the
+submitted text and attachments with the request UUID, clears the editor for
+the next draft and immediately displays a local “Sending…” row. Only the
+verified conversation can show that row. The Host receipt and the next history
+page replace it. A busy follow-up can steer an existing turn without creating a
+native row. The preview never enters history, the page cache or read receipts.
+A rejected or unconfirmed send restores the submitted input. A missing receipt
+permits checking the existing UUID only and never triggers a second send.
+
 Read-only Chat requests resolve one persistent pane and inspect its current
 process, native identity and input state. Overlapping reads of that target can
 share discovery. The Host independently checks the binding and working directory
@@ -2753,6 +2764,14 @@ the actual encrypted frame size before returning a page. Chat shares Orbie's
 rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and
 lifecycle are not part of ordinary Agent chat.
+
+Agent Chat shows each native assistant message in a separate left-aligned
+bubble. Paragraphs, lists and code blocks within a message stay together.
+Each turn retains one history entry, activity log and Copy Reply action.
+The optional `answerSegmentStarts` field carries the UTF-16 offsets of later
+messages in the complete answer, including offsets beyond the loaded preview.
+The Host sends up to 256 boundaries per turn. Any further text stays in the
+last bubble. Replies from older Hosts appear in one bubble.
 
 Mac and iOS Agent Chat start inline file previews near the viewport. HTML files
 and fenced HTML size to their content up to 720 points, then scroll within the
