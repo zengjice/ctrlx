@@ -26,6 +26,11 @@ public enum ClaudeContextExporter {
         let toolUseID: String
         let isError: Bool
         let output: String?
+
+        /// Successful commands can print "exit code: 1" in logs or diffs.
+        var exitCode: Int {
+            isError ? (ClaudeContextExporter.parseExitCode(in: output) ?? 1) : 0
+        }
     }
 
     private enum Payload: Sendable {
@@ -585,10 +590,7 @@ public enum ClaudeContextExporter {
                     resolvedToolIDs.insert(result.toolUseID)
                     if pending.use.name == "Bash" {
                         let command = pending.use.command ?? ""
-                        // Only parse exit code text when Claude flagged an error;
-                        // succeeded commands always have exit code 0 even if stdout
-                        // mentions "exit code: 1" in logs or diffs.
-                        let exitCode = result.isError ? (parseExitCode(in: result.output) ?? 1) : 0
+                        let exitCode = result.exitCode
                         let body = AgentHandoffItem.commandExecutionText(
                             command: command.isEmpty ? "(bash)" : command,
                             exitCode: exitCode,
@@ -812,13 +814,27 @@ public enum ClaudeContextExporter {
     }
 }
 
-extension ClaudeCodePluginCore: AgentContextExporting {
+extension ClaudeCodePluginCore: AgentChatHistoryProviding {
     public func exportHandoffHistory(
         sessionID: String,
         projectPath _: String,
         invocation: AgentResumeInvocation?,
         afterCursor: String?
     ) async throws -> AgentHandoffExport {
+        let located = try await locateHistory(sessionID: sessionID, invocation: invocation)
+        return try ClaudeContextExporter.export(
+            sessionID: sessionID,
+            filePath: located.filePath,
+            afterCursor: afterCursor
+        )
+    }
+
+    public func chatSource(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentChatSource {
+        let location = try await locateHistory(sessionID: sessionID, invocation: invocation)
+        return ClaudeContextExporter.chatSource(sessionID: sessionID, location: location)
+    }
+
+    private func locateHistory(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentForkHistoryLocation {
         guard UUID(uuidString: sessionID) != nil else {
             throw AgentHandoffExportError("Invalid Claude Code conversation ID.")
         }
@@ -840,10 +856,57 @@ extension ClaudeCodePluginCore: AgentContextExporting {
         } catch {
             throw AgentHandoffExportError(error.localizedDescription)
         }
-        return try ClaudeContextExporter.export(
-            sessionID: sessionID,
-            filePath: located.filePath,
-            afterCursor: afterCursor
-        )
+        return located
+    }
+}
+
+extension ClaudeContextExporter {
+    static func chatSource(sessionID: String, location: AgentForkHistoryLocation) -> AgentChatSource {
+        AgentChatSource(path: location.filePath, root: location.root, projectionVersion: 2) { data in
+            guard
+                let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let type = json["type"] as? String else { throw AgentChatSourceError.malformed }
+            if let session = json["sessionId"] as? String, session.caseInsensitiveCompare(sessionID) != .orderedSame {
+                throw AgentChatSourceError.identity
+            }
+            guard json["isSidechain"] as? Bool != true, let id = json["uuid"] as? String else { return nil }
+            let parent = json["parentUuid"] as? String ?? json["logicalParentUuid"] as? String
+            var record = AgentChatRecord(link: .init(id: id, parent: parent, leaf: type == "user" || type == "assistant"))
+            if json["isCompactSummary"] as? Bool == true || json["subtype"] as? String == "compact_boundary" {
+                record.parts = [.compacted]
+                return record
+            }
+            switch compactPayload(
+                type: type,
+                subtype: json["subtype"] as? String,
+                isMeta: json["isMeta"] as? Bool == true,
+                isCompactSummary: false,
+                preventContinuation: json["preventContinuation"] as? Bool == true,
+                json: json
+            ) {
+            case .structural: break
+            case .summary: record.parts = [.compacted]
+            case let .systemError(message): record.parts = [.issue(message)]
+            case let .user(text, results):
+                if let text, !text.hasPrefix(stopFeedbackPrefix) {
+                    record.input = text
+                    record.nativeID = id
+                    record.turnID = json["promptId"] as? String ?? id
+                }
+                for result in results {
+                    record.parts.append(.result(id: result.toolUseID, name: nil, exit: result.exitCode, text: result.output))
+                }
+            case let .assistant(_, texts, tools):
+                record.parts = texts.map(AgentChatRecord.Part.reply)
+                for tool in tools {
+                    if let plan = tool.planText {
+                        record.parts.append(.activity(id: tool.id, text: plan))
+                    } else {
+                        record.parts.append(.call(id: tool.id, name: tool.name, command: tool.command, path: tool.filePath))
+                    }
+                }
+            }
+            return record
+        }
     }
 }

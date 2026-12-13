@@ -136,6 +136,36 @@
             }
         }
 
+        @Test
+        func receiptAndControlsDoNotWaitForInitialHistory() async throws {
+            let fixture = Fixture(plugin: "codex")
+            let scope = "conversation:codex:\(fixture.instance.conversationID)"
+            let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.")
+            drafts.setText("Already submitted", host: fixture.endpoint.id, conversation: scope)
+            let attempt = try drafts.beginSend(host: fixture.endpoint.id, conversation: scope, hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.receiptIDs.insert(attempt.id)
+            fixture.holdHistory = true
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer {
+                    fixture.holdHistory = false
+                    for (response, continuation) in fixture.heldHistory {
+                        continuation.resume(returning: response)
+                    }
+                    fixture.heldHistory = []
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("saved receipt while initial history is suspended") {
+                    !fixture.heldHistory.isEmpty && fixture.storedDraft(scope).attempt == nil
+                }
+                #expect(fixture.requests.contains { $0.controlsOnly == true && $0.observesHistory == true })
+                #expect(fixture.sends == 0)
+            }
+        }
+
         @Test(arguments: ["claude-code", "antigravity"])
         func questionsCanBeAnsweredWhileNativeHistoryIsBlocked(plugin: String) async throws {
             let fixture = Fixture(plugin: plugin)

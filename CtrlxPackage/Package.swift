@@ -422,6 +422,7 @@ var targets: [Target] = [
     .target(
         name: "CtrlxServerFeature",
         dependencies: [
+            "CSQLite",
             .ctrlxCommon,
             .ctrlxEncryption,
             .ctrlxPluginProtocol,

@@ -14,6 +14,7 @@ extension AppCoordinator {
     /// Set up input and replies before opening the optional workflow ledger.
     func setupAgentInteraction(hostID: UUID, paths: CtrlxPaths, gate: AgentWorkflowInputGate) async throws {
         let directory = paths.stateRoot.appendingPathComponent("AgentInteraction")
+        agentChatIndex = AgentChatIndex(directory: directory.appendingPathComponent("ChatHistory"))
         let catalog = AgentRuntimeCatalog(hostID: hostID, bridgeFile: directory.appendingPathComponent("bridges.json")) { [weak self] previous in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await scanWorkflowInstances(previous: previous, hostID: hostID)

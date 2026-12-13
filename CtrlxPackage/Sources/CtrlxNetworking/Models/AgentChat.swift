@@ -95,14 +95,16 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     public let operation: Operation
     /// Additive: old Hosts ignore this hint and return a normal snapshot.
     public let controlsOnly: Bool?
+    public let observesHistory: Bool?
 
-    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil) {
+    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil, observesHistory: Bool? = nil) {
         self.version = version
         self.target = target
         self.expectedHostID = expectedHostID
         self.expectedInstance = expectedInstance
         self.operation = operation
         self.controlsOnly = controlsOnly
+        self.observesHistory = observesHistory
     }
 
     public var commandType: CommandType {
@@ -124,12 +126,37 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var textReferences: [AgentChatTextReference] = []
     public var olderPageBeforeID: UUID?
     public var historyIssue: String?
+    public var historySyncing: Bool?
+    public var historyRevision: UUID?
+    public var historyGeneration: UUID?
+    public var historyInvalidated: Bool?
     public var inputIssue: String?
     public var pendingMessage: AgentChatPendingMessage?
     public var workflowID: UUID?
     public var form: AgentChatForm?
     public var pendingQuestionCount: Int?
     public var fileContext: RepositoryFileContext?
+
+    /// Only carry display data forward. Permission and pending state must come
+    /// from the new response, even if the previous page is still on screen.
+    public mutating func preserveHistoryIfNeeded(from previous: Self) {
+        guard
+            historyInvalidated != true, historyIssue != nil || historySyncing == true || !messages.isEmpty,
+            messages.allSatisfy({ $0.pending }), previous.hostID == hostID,
+            previous.instance.matchesBinding(instance), previous.instance.workingDirectory == instance.workingDirectory,
+            historyGeneration == nil || previous.historyGeneration == historyGeneration else { return }
+        let current = messages
+        let ids = Set(current.map(\.id))
+        let combined = previous.messages.filter { !ids.contains($0.id) } + current
+        messages = Array(combined.suffix(AgentChatWire.pageSize))
+        if historyIssue == nil, messages.count > current.count {
+            historySyncing = true
+        }
+        let retained = Set(messages.map(\.id))
+        textReferences += previous.textReferences.filter { retained.contains($0.messageID) && !ids.contains($0.messageID) }
+        olderPageBeforeID = combined.count > messages.count ? messages.first?.id : previous.olderPageBeforeID
+        historyGeneration = previous.historyGeneration
+    }
 
     public init(hostID: UUID, instance: AgentWorkflowInstance) {
         self.hostID = hostID

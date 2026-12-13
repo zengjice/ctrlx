@@ -1022,13 +1022,34 @@ public enum CodexContextExporter {
     }
 }
 
-extension CodexPluginCore: AgentContextExporting {
+extension CodexPluginCore: AgentChatHistoryProviding {
     public func exportHandoffHistory(
         sessionID: String,
         projectPath _: String,
         invocation: AgentResumeInvocation?,
         afterCursor: String?
     ) async throws -> AgentHandoffExport {
+        let located = try await locateHistory(sessionID: sessionID, invocation: invocation)
+        return try await Self.readHandoffHistory(
+            sessionID: sessionID,
+            pluginID: distribution.pluginID,
+            filePath: located.filePath,
+            afterCursor: afterCursor
+        )
+    }
+
+    @concurrent
+    private nonisolated static func readHandoffHistory(sessionID: String, pluginID: String, filePath: String, afterCursor: String?) async throws -> AgentHandoffExport {
+        try Task.checkCancellation()
+        return try CodexContextExporter.export(sessionID: sessionID, pluginID: pluginID, filePath: filePath, afterCursor: afterCursor)
+    }
+
+    public func chatSource(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentChatSource {
+        let location = try await locateHistory(sessionID: sessionID, invocation: invocation)
+        return CodexContextExporter.chatSource(sessionID: sessionID, location: location)
+    }
+
+    private func locateHistory(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentForkHistoryLocation {
         guard UUID(uuidString: sessionID) != nil else {
             throw AgentHandoffExportError("Invalid Codex conversation ID.")
         }
@@ -1048,17 +1069,103 @@ extension CodexPluginCore: AgentContextExporting {
         } catch {
             throw AgentHandoffExportError(error.localizedDescription)
         }
-        return try await Self.readHandoffHistory(
-            sessionID: sessionID,
-            pluginID: distribution.pluginID,
-            filePath: located.filePath,
-            afterCursor: afterCursor
-        )
+        return located
     }
+}
 
-    @concurrent
-    private nonisolated static func readHandoffHistory(sessionID: String, pluginID: String, filePath: String, afterCursor: String?) async throws -> AgentHandoffExport {
-        try Task.checkCancellation()
-        return try CodexContextExporter.export(sessionID: sessionID, pluginID: pluginID, filePath: filePath, afterCursor: afterCursor)
+extension CodexContextExporter {
+    static func chatSource(sessionID: String, location: AgentForkHistoryLocation) -> AgentChatSource {
+        let session = sessionID.lowercased()
+        return AgentChatSource(path: location.filePath, root: location.root, validateHeader: { data in
+            guard
+                let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                json["type"] as? String == "session_meta",
+                let payload = json["payload"] as? [String: Any],
+                (payload["id"] as? String)?.lowercased() == session else { throw AgentChatSourceError.identity }
+        }) { data in
+            guard
+                let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let type = json["type"] as? String else { throw AgentChatSourceError.malformed }
+            let payload = json["payload"] as? [String: Any] ?? [:]
+            switch type {
+            case "session_meta":
+                guard (payload["id"] as? String)?.lowercased() == session else { throw AgentChatSourceError.identity }
+            case "compacted":
+                return .init(parts: [.compacted])
+            case "turn_context":
+                if let turn = payload["turn_id"] as? String {
+                    return .init(turnID: turn)
+                }
+            case "response_item":
+                let id = payload["call_id"] as? String
+                switch payload["type"] as? String {
+                case "message":
+                    guard let message = extractResponseMessage(payload) else { return nil }
+                    if message.role == .user {
+                        return .init(input: message.text, nativeID: payload["id"] as? String)
+                    }
+                    return .init(parts: [.reply(message.text)])
+                case "function_call",
+                     "custom_tool_call":
+                    guard let id, let name = payload["name"] as? String else { return nil }
+                    if shellToolNames.contains(name) {
+                        return .init(parts: [.call(id: id, name: name, command: extractShellCommand(from: payload) ?? name, path: nil)])
+                    }
+                    if name == "apply_patch", let patch = payload["input"] as? String ?? extractPatchArgument(payload["arguments"]) {
+                        let paths = parseApplyPatchPaths(patch)
+                        if !paths.isEmpty {
+                            return .init(parts: [.activity(id: id, text: AgentHandoffItem.fileChangeText(paths: paths))])
+                        }
+                    }
+                case "function_call_output",
+                     "custom_tool_call_output":
+                    guard let id else { return nil }
+                    let result = parseToolOutput(payload["output"])
+                    return .init(parts: [.result(id: id, name: nil, exit: result.exitCode, text: result.output)])
+                default: break
+                }
+            case "event_msg":
+                if let thread = payload["thread_id"] as? String, thread.lowercased() != session {
+                    return nil
+                }
+                let turn = payload["turn_id"] as? String
+                switch payload["type"] as? String {
+                case "thread_rolled_back":
+                    guard
+                        let number = payload["num_turns"] as? Int, number < Int.max / 2,
+                        let count = parseRollbackTurnCount(payload["num_turns"]) else { throw AgentChatSourceError.malformed }
+                    return .init(rollback: count)
+                case "turn_aborted":
+                    return .init(turnID: turn, parts: [.issue(payload["reason"] as? String ?? "Turn was interrupted.")])
+                case "task_complete",
+                     "turn_complete":
+                    if let error = payload["error"], !(error is NSNull) {
+                        let message = (error as? [String: Any])?["message"] as? String ?? error as? String ?? "The native turn failed."
+                        return .init(turnID: turn, parts: [.issue(message)])
+                    }
+                    return .init(turnID: turn)
+                case "turn_started",
+                     "task_started":
+                    return .init(turnID: turn)
+                case "item_completed":
+                    guard let item = payload["item"] as? [String: Any], let id = item["id"] as? String else { return nil }
+                    switch item["type"] as? String {
+                    case "CommandExecution":
+                        let command = item["command"] as? String ?? (item["parsed_cmd"] as? [[String: Any]])?.first?["cmd"] as? String ?? "(command)"
+                        let text = AgentHandoffItem.commandExecutionText(command: command, exitCode: item["exit_code"] as? Int ?? item["exitCode"] as? Int, output: item["aggregated_output"] as? String ?? item["output"] as? String)
+                        return .init(turnID: turn, parts: [.activity(id: id, text: text)])
+                    case "FileChange":
+                        let paths = (item["changes"] as? [[String: Any]])?.compactMap { $0["path"] as? String } ?? []
+                        if !paths.isEmpty {
+                            return .init(turnID: turn, parts: [.activity(id: id, text: AgentHandoffItem.fileChangeText(paths: paths))])
+                        }
+                    default: break
+                    }
+                default: break
+                }
+            default: break
+            }
+            return nil
+        }
     }
 }

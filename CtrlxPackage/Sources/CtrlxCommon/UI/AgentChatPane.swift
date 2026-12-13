@@ -133,6 +133,7 @@ struct AgentChatConversationView: View {
     @State private var imagePaste: AgentChatImagePaste?
     @State private var uploading = false
     @State private var latestRequestID: UUID?
+    @State private var readingRevision: UUID?
     @Dependency(ClipboardClient.self) private var clipboard
 
     init(endpoint: AgentChatEndpoint, isVisible: Bool, isActive: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)?, openTerminal: @escaping () -> Void, preferences: PreferencesService) {
@@ -190,7 +191,11 @@ struct AgentChatConversationView: View {
                 }
                 if endingBefore != nil {
                     HStack {
-                        Text("Earlier messages").font(.caption).foregroundStyle(.secondary)
+                        if let readingRevision, let revision = state.historyRevision, readingRevision != revision {
+                            Text("New messages available").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Earlier messages").font(.caption).foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Button("Latest") { endingBefore = nil
                             latestRequestID = UUID()
@@ -199,7 +204,15 @@ struct AgentChatConversationView: View {
                     }.padding(8)
                 }
                 conversation(state)
-                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
+                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: isVisible && endingBefore == nil && state.historySyncing != true && state.historyIssue == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
+                if state.historySyncing == true {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(endingBefore != nil ? "Loading earlier messages…" : "Syncing recent messages…")
+                        Spacer()
+                        Button("Terminal", action: openTerminal)
+                    }.font(.caption).padding(8)
+                }
                 if let historyIssue = state.historyIssue {
                     Text(historyIssue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
                 }
@@ -255,8 +268,12 @@ struct AgentChatConversationView: View {
             }
             while !Task.isCancelled {
                 await refresh()
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                let delay: Duration = snapshot?.historySyncing == true ? .milliseconds(250) : .seconds(2)
+                do { try await Task.sleep(for: delay) } catch { return }
             }
+        }
+        .task(id: "receipt:\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(scope):\(draft.attempt?.id.uuidString ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)") {
+            await observeReceipt()
         }
         .task(id: modelReadID) { await refreshModels() }
         .task(id: "controls:\(endpoint.id):\(endpoint.generation?.uuidString ?? ""):\(endpoint.target.conversationID ?? ""):\(isVisible):\(endpoint.isReady):\(endpoint.isSupported):\(scenePhase)") {
@@ -269,6 +286,12 @@ struct AgentChatConversationView: View {
                     try Task.checkCancellation()
                     controls = response.snapshot
                     controlsIssue = nil
+                    if
+                        let latest = controls?.historyRevision, let state = snapshot,
+                        state.historyRevision != latest, controls?.instance.matchesBinding(state.instance) == true,
+                        refreshToken == nil, !working {
+                        refreshRevision += 1
+                    }
                 } catch is CancellationError { return }
                 catch {
                     controls = nil
@@ -502,14 +525,6 @@ struct AgentChatConversationView: View {
             guard target == loadedTarget, let state = response.snapshot else { return }
             try adopt(state)
             issue = nil
-            // Read receipts only for the discovered scope. An old process's
-            // unconfirmed send must neither block discovery nor follow its replacement.
-            if let attempt = draft.attempt {
-                let conversation = scope
-                let receipt = try await endpoint.request(.receipt(attempt.id), instance: attempt.instance)
-                try Task.checkCancellation()
-                acknowledge(receipt, conversation: conversation)
-            }
         } catch is CancellationError { return }
         catch {
             if !Task.isCancelled, loadedTarget == target {
@@ -518,14 +533,35 @@ struct AgentChatConversationView: View {
         }
     }
 
+    private func observeReceipt() async {
+        guard
+            isVisible, scenePhase == .active, endpoint.isReady, endpoint.isSupported,
+            let attempt = draft.attempt else { return }
+        let conversation = scope
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .seconds(2))
+                guard scope == conversation, draft.attempt?.id == attempt.id else { return }
+                let receipt = try await endpoint.request(.receipt(attempt.id), instance: attempt.instance)
+                try Task.checkCancellation()
+                guard scope == conversation, draft.attempt?.id == attempt.id else { return }
+                acknowledge(receipt, conversation: conversation)
+                if receipt.acceptedMessageID == attempt.id {
+                    return
+                }
+            } catch is CancellationError { return }
+            catch {
+                // A missing receipt never retries the send. Keep checking while visible.
+                guard !Task.isCancelled, !working else { continue }
+                issue = error.localizedDescription
+            }
+        }
+    }
+
     private func adopt(_ incoming: AgentChatSnapshot) throws {
         var state = incoming
-        if
-            state.historyIssue != nil, state.messages.isEmpty, let previous = snapshot,
-            previous.instance.matchesConversation(state.instance), previous.instance.workingDirectory == state.instance.workingDirectory {
-            state.messages = previous.messages
-            state.textReferences = previous.textReferences
-            state.olderPageBeforeID = previous.olderPageBeforeID
+        if let previous = snapshot {
+            state.preserveHistoryIfNeeded(from: previous)
         }
         if let previous = snapshot?.instance, previous.conversationID.isEmpty, previous.matchesProcess(state.instance), !state.instance.conversationID.isEmpty {
             try drafts.migrate(host: endpoint.id, from: scope, to: "conversation:\(state.instance.pluginID):\(state.instance.conversationID)")
@@ -558,6 +594,8 @@ struct AgentChatConversationView: View {
                 latestRequestID = UUID()
                 if loadedTarget == endpoint.target, let state = response.snapshot {
                     try adopt(state)
+                } else {
+                    refreshRevision += 1
                 }
                 issue = nil
             } catch {
@@ -621,6 +659,8 @@ struct AgentChatConversationView: View {
                     } else {
                         try adopt(state)
                     }
+                } else {
+                    refreshRevision += 1
                 }
                 issue = nil
             } catch {
@@ -638,6 +678,9 @@ struct AgentChatConversationView: View {
     private func earlierAction(_ state: AgentChatSnapshot) -> (@MainActor @Sendable () async -> Void)? {
         guard let cursor = state.olderPageBeforeID else { return nil }
         return {
+            if endingBefore == nil {
+                readingRevision = state.historyRevision
+            }
             endingBefore = cursor
             refreshRevision += 1
         }

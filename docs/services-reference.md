@@ -2637,31 +2637,41 @@ stream remains mounted when Chat is visible. In a split window only the active
 pane may take initial editor focus. Switching presentation preserves the chat
 renderer, reading position and device-local draft.
 
-Codex, Traex, Claude Code and Antigravity provide normalized native conversation
-history through `AgentContextExporting.exportChatHistory`. This includes existing
-terminal-originated messages, rather than only messages submitted by the chat
-composer. Compacted native context is labeled; unavailable or source-truncated
-records are reported. The read-only Antigravity path may read a live transcript;
-it does not weaken the idle checks for handoff or completion verification.
+The [chat history design](agent-chat-history-design.md) separates display from
+execution. Codex, Traex, Claude Code and Antigravity implement
+`AgentChatHistoryProviding`. A visible Chat request locates the verified native
+source, including messages entered at the terminal. The Host reads complete
+JSONL records from the tail first and grows the covered interval in both
+directions. It checkpoints only newline boundaries. Each batch pins its own
+end, so an append during a read is picked up by the next batch. Hook and vnode
+notifications coalesce with periodic checks. The last history request keeps a
+source active for six seconds. Controls and receipt queries do not renew it.
 
-Antigravity chat parsing uses a separate history actor, so long transcript reads
-cannot occupy the plugin actor that handles Hooks and forms. Append checkpoints
-retain parser state before unfinished-tool presentation entries are added. The
-reader hashes and verifies the complete old byte prefix before parsing only the
-new records; changed or shortened prefixes trigger a full parse. File ownership,
-symlink, trailing-record and pre/post read stability checks remain in force.
-Truncated or malformed sources use the full recovery path without checkpoint
-reuse. Handoff exports remain independent and retain their idle-summary checks.
+Codex and Traex show a compaction activity and keep the earlier timeline.
+Replacement context is excluded. If a rollback reaches older, unindexed turns,
+the Host tracks how many of those turns to skip during backfill.
+Claude Code follows the newest user/assistant branch through parent links.
+A rewind rebuilds from the selected leaf. Antigravity isolates explicit turns
+and uses the verified adjacent full transcript for recoverable truncated steps.
+Malformed lines stop output attribution until a safe boundary. Normal compaction
+does not trigger a missing-history warning.
 
-The Host also caches converted chat messages and native-message bindings, keyed
-by Host, workspace pane, plugin, conversation, process incarnation and directory.
-Source changes invalidate the conversion; readiness and verified completion changes
-refresh its presentation. Cache metadata uses the same timestamp conversion as
-the native reader, avoiding false invalidation from Foundation date rounding.
-Message-ledger status is still read on every response.
-Only actual native-message bindings are inspected on the main actor, rather than
-scanning all historical input text on every poll. These caches retain at most
-three conversations each and are not persisted to disk.
+`AgentInteraction/ChatHistory` in the private Host state directory holds a
+disposable SQLite file per Host, plugin, configuration root, conversation and
+source path. The directory is mode 0700 and files are mode 0600. Indexed text
+may contain private content. Long records and tool outputs use source ranges.
+The Host checks the device, inode, timestamps and boundary fingerprints when
+reopening or extending a file. Local fingerprints assume append-only native
+logs and cannot prove every old byte is unchanged. The index grants no authority
+for input, Handoff, Fork, or workflow verification. Those paths use their
+existing evidence. Clear the index in Settings → Cache → Agent Chat. The Host
+limits each disk database to 64 MiB. It pauses backfill when only 2 MiB
+remain to leave room for new messages. Inactive databases are evicted
+after 30 days or above 256 MiB in aggregate. Storage
+failure uses a bounded in-memory cache. To diagnose one adapter, start the Host
+with its plugin ID in the comma-separated `CTRLX_CHAT_LEGACY_PLUGINS` environment
+variable, for example `codex,traex`. This selects the original exporter for those
+plugins only. It does not modify transcripts, delivery records or drafts.
 
 The encrypted `ManageAgentChat` endpoint is advertised by `SessionState.agentChatVersion`.
 Old Hosts keep Terminal mode. Every request identifies the stable workspace pane
@@ -2671,7 +2681,11 @@ snapshot discovery stays pinned to the Host and pane while allowing a replacemen
 process to be discovered before its first conversation ID exists. Drafts and
 unconfirmed sends remain in their original process scope; only the same verified
 process may migrate them when its conversation ID first appears. Receipt checks
-follow discovery and cannot keep a replacement bound to its predecessor. Remote
+run independently of history, scoped to the original send. A mutation or
+receipt can return without a history page. The wire version remains 2.
+Opted-in control polls can receive a revision hint. A change triggers a
+snapshot request. Existing peers continue polling. Early pages retain their
+anchor, with a Latest action when the native timeline advances. Remote
 responses are rejected after a connection epoch change. History/model reads run
 outside the keyboard receive loop and support conditional response caching.
 
@@ -2684,7 +2698,7 @@ rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and
 lifecycle are not part of ordinary Agent chat.
 
-Codex history export recovers image-heavy records beyond the 4 MiB JSONL row
+Codex Handoff and legacy history export recover image-heavy records beyond the 4 MiB JSONL row
 limit by projecting away inline image data, using the same bounded parser as
 native turn verification while retaining compaction text and message identities.
 Projected text remains limited to 4 MiB; unrecoverable compactions still fail

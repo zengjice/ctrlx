@@ -929,14 +929,9 @@ public enum AntigravityContextExporter {
     }
 }
 
-extension AntigravityPluginCore: AgentContextExporting {
+extension AntigravityPluginCore: AgentChatHistoryProviding {
     public func exportChatHistory(sessionID: String, projectPath _: String, invocation: AgentResumeInvocation?) async throws -> AgentHandoffExport {
-        guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else {
-            throw AgentHandoffExportError("Custom Antigravity app-data directories are not supported for native chat.")
-        }
-        let root = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
-        @Dependency(AntigravityTranscriptClient.self) var transcripts
-        let located = try await transcripts.locateLiveTranscript(root, sessionID)
+        let located = try await liveHistory(sessionID: sessionID, invocation: invocation)
         // This snapshot is display-only. Supplying an idle summary here would
         // incorrectly prevent reading public output while the Agent works.
         return try await chatHistory.export(sessionID: sessionID, filePath: located.transcriptPath)
@@ -967,5 +962,87 @@ extension AntigravityPluginCore: AgentContextExporting {
     private nonisolated static func readHandoffHistory(sessionID: String, verified: AntigravityVerifiedTranscript, afterCursor: String?) async throws -> AgentHandoffExport {
         try Task.checkCancellation()
         return try AntigravityContextExporter.export(sessionID: sessionID, filePath: verified.transcriptPath, afterCursor: afterCursor, verifiedSummary: verified)
+    }
+
+    public func chatSource(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentChatSource {
+        let located = try await liveHistory(sessionID: sessionID, invocation: invocation)
+        return AntigravityContextExporter.chatSource(location: located)
+    }
+
+    private func liveHistory(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AntigravityVerifiedTranscript {
+        guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else {
+            throw AgentHandoffExportError("Custom Antigravity app-data directories are not supported for native chat.")
+        }
+        let root = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
+        @Dependency(AntigravityTranscriptClient.self) var transcripts
+        return try await transcripts.locateLiveTranscript(root, sessionID)
+    }
+}
+
+extension AntigravityContextExporter {
+    static func chatSource(location: AntigravityVerifiedTranscript) -> AgentChatSource {
+        let directory = URL(fileURLWithPath: location.transcriptPath).deletingLastPathComponent()
+        return AgentChatSource(
+            path: location.transcriptPath,
+            root: location.baseRootPath ?? directory.path,
+            projectionVersion: 2,
+            fullPath: directory.appendingPathComponent("transcript_full.jsonl").path
+        ) { data in
+            guard
+                let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let type = json["type"] as? String else { throw AgentChatSourceError.malformed }
+            let index = json["step_index"] as? Int
+            let content = json["content"] as? String
+            let fields = extractTruncatedFields(from: json)
+            var record = AgentChatRecord(stepKey: index.map { "\($0):\(type)" })
+            switch type {
+            case "USER_INPUT":
+                let source = json["source"] as? String
+                if source == "SYSTEM_SDK" {
+                    return nil
+                }
+                guard source == "USER_EXPLICIT", let index, index >= 0 else { return .init(barrier: true) }
+                record.input = unwrapUserRequest(content ?? "")
+                record.nativeID = "step-\(index)"
+                record.turnID = record.nativeID
+                record.truncated = fields.contains("content")
+            case "PLANNER_RESPONSE",
+                 "ERROR":
+                let status = json["status"] as? String
+                if type == "ERROR" || status == "ERROR" || status == "FAILED" {
+                    record.parts = [.issue(json["error"] as? String ?? content ?? "The native turn failed.")]
+                    record.truncated = !fields.isDisjoint(with: ["error", "content"])
+                    return record
+                }
+                guard status == "DONE" else { return nil }
+                let tools = json["tool_calls"] as? [[String: Any]] ?? []
+                record.truncated = fields.contains("tool_calls") || (tools.isEmpty && fields.contains("content"))
+                if tools.isEmpty, let content {
+                    record.parts = [.reply(content)]
+                }
+                record.startsBatch = !tools.isEmpty
+                for tool in tools {
+                    let args = toolArguments(from: tool)
+                    let name = tool["name"] as? String ?? ""
+                    let command = name == "run_command" ? (args["CommandLine"] as? String ?? args["command"] as? String ?? "(run_command)") : nil
+                    let path = fileEditTools.contains(name) ? extractFilePath(from: args) : nil
+                    record.parts.append(.call(id: tool["id"] as? String ?? tool["call_id"] as? String, name: name, command: command, path: path))
+                }
+            case "TOOL_RESPONSE",
+                 "COMMAND_OUTPUT",
+                 "GENERIC":
+                let output = content ?? json["output"] as? String
+                let exit = json["exit_code"] as? Int ?? json["exitCode"] as? Int ?? parseExitCode(in: output)
+                record.parts = [.result(
+                    id: json["tool_call_id"] as? String ?? json["call_id"] as? String,
+                    name: json["tool_name"] as? String ?? json["name"] as? String,
+                    exit: exit,
+                    text: output
+                )]
+                record.truncated = !fields.isDisjoint(with: ["content", "output", "error"])
+            default: return nil
+            }
+            return record
+        }
     }
 }

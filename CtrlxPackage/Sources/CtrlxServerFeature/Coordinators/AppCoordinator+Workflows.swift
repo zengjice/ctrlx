@@ -206,6 +206,8 @@ extension AppCoordinator {
     }
 
     func stopAgentWorkflows() async {
+        await agentChatIndex?.stop()
+        agentChatIndex = nil
         await stopAgentHandoff()
         agentWorkflowPresentationTask?.cancel()
         agentWorkflowPresentationTask = nil
@@ -235,6 +237,9 @@ extension AppCoordinator {
     }
 
     func handleAgentWorkflowEvent(_ event: PluginEvent, peer: PluginIngressPeer, unconfirmedSubmission: Bool = false) async {
+        if let agentChatIndex, agentChatIndex.isWatching {
+            Task { await agentChatIndex.wake(plugin: event.pluginID, conversation: event.sessionID) }
+        }
         do {
             if !unconfirmedSubmission {
                 try await recordWorkflowBridge(event, peer: peer)

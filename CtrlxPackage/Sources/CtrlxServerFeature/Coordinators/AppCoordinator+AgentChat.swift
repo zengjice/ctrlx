@@ -139,63 +139,56 @@ extension AppCoordinator {
         case .snapshot,
              .text: break
         }
-        if case let .models(_, selection, _, _) = request.operation, selection == nil {
-            return response
+        let query: ChatIndexRequest
+        switch request.operation {
+        case let .snapshot(cursor): query = .init(before: cursor)
+        case let .text(reference, _): query = .init(detail: reference.messageID)
+        case .respond where request.controlsOnly == true: query = .init()
+        default:
+            // A mutation or receipt is complete. A history failure cannot
+            // make an accepted send look unconfirmed to an older Viewer.
+            return try fitAgentChatResponse(response, commandID: commandID, senderKeyID: senderKeyID)
         }
-        let endingBefore: UUID?
-        if case let .snapshot(cursor) = request.operation {
-            endingBefore = cursor
-        } else {
-            endingBefore = nil
+        var history = ChatIndexPage()
+        if request.controlsOnly != true || query.detail != nil {
+            do {
+                history = try await agentChatMessages(current, request: query)
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                history.issue = error.localizedDescription
+                history.invalidAnchor = error is AgentChatSourceError || (error as? CocoaError)?.code == .fileReadNoSuchFile
+                if query.before == nil {
+                    history.messages = try await messages.store.pending().filter { $0.instance.matchesConversation(current) || $0.instance.matchesBinding(current) }.map {
+                        AgentMessagePresentation.make($0, agentTitles: [:], offersGiveToOrbie: false)
+                    }
+                }
+            }
+        } else if request.observesHistory == true {
+            history.revision = agentChatIndex?.revision(for: current)
         }
-        var historyIssue: String?
-        let rows: [RichChatMessage]
-        do {
-            let readsControlsOnly: Bool = switch request.operation {
-            case .snapshot: request.controlsOnly == true
-            case .respond: request.controlsOnly == true
-            default: false
-            }
-            if readsControlsOnly {
-                rows = []
-            } else {
-                let history = try await agentChatMessages(current)
-                rows = history.messages
-                historyIssue = history.issue
-            }
-        } catch is CancellationError { throw CancellationError() }
-        catch {
-            historyIssue = error.localizedDescription
-            rows = try await messages.store.pending().filter { $0.instance.matchesConversation(current) || $0.instance.matchesBinding(current) }.map {
-                AgentMessagePresentation.make($0, agentTitles: [:], offersGiveToOrbie: false)
-            }
-        }
+        let rows = history.messages
         let latest = try await agentChatInstance(request.target)
-        guard current.matchesBinding(latest) else { throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.") }
+        guard current.matchesBinding(latest), current.workingDirectory == latest.workingDirectory else {
+            throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.")
+        }
         if case let .text(reference, offset) = request.operation {
             response.text = try await Task.detached(priority: .userInitiated) {
                 try AgentChatHistory.text(reference, offset: offset, messages: rows)
             }.value
         } else {
-            let end: Int
-            if let endingBefore {
-                guard let index = rows.firstIndex(where: { $0.id == endingBefore }) else {
-                    throw AgentWorkflowError("The native history changed. Return to the latest messages.")
-                }
-                end = index
-            } else {
-                end = rows.count
-            }
-            let start = max(0, end - AgentChatWire.pageSize)
-            let page = Array(rows[start..<end])
+            let page = Array(rows.suffix(AgentChatWire.pageSize))
             let bounded = await Task.detached(priority: .userInitiated) {
                 AgentChatHistory.bounded(page)
             }.value
             var snapshot = AgentChatSnapshot(hostID: catalog.hostID, instance: latest)
             snapshot.messages = bounded.messages
             snapshot.textReferences = bounded.references
-            snapshot.olderPageBeforeID = start > 0 ? rows[start].id : nil
-            snapshot.historyIssue = historyIssue
+            snapshot.olderPageBeforeID = history.hasEarlier || rows.count > page.count ? page.first?.id : nil
+            snapshot.historyIssue = history.issue
+            snapshot.historyGeneration = history.generation
+            snapshot.historyRevision = history.revision
+            snapshot.historySyncing = history.syncing ? true : nil
+            snapshot.historyInvalidated = history.invalidAnchor ? true : nil
             snapshot.inputIssue = try await messages.availability(latest.agentID) ?? latest.inputIssue ?? latest.capabilityIssue
             snapshot.pendingMessage = try await messages.pendingChatMessage(for: latest.agentID)
             if latest.readiness != .ready, snapshot.inputIssue == nil {
@@ -225,22 +218,42 @@ extension AppCoordinator {
         return try await inspectWorkflowInstance(candidate)
     }
 
-    func agentChatMessages(_ current: AgentWorkflowInstance) async throws -> (messages: [RichChatMessage], issue: String?) {
+    func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest) async throws -> ChatIndexPage {
         guard let core = pluginRegistry?.core(current.pluginID) as? any AgentContextExporting, let messages = agentMessages else {
             throw AgentWorkflowError("This Agent does not provide native chat history.")
         }
-        if current.conversationID.isEmpty {
-            return ([], nil)
-        }
-        @Dependency(WorkspaceAgentProcessClient.self) var processes
-        let invocation = try await processes.invocation(String(current.processID), current.processRuntimeID)
         let completion = windowManager.paneStates[current.paneID]?.agentSession?.completionTurn
-        let history = try await agentChatHistory.snapshot(for: current, completion: completion) {
-            try await core.exportChatHistory(sessionID: current.conversationID, projectPath: current.workingDirectory, invocation: invocation)
+        var page = ChatIndexPage()
+        var legacyBindings: [AgentChatHistory.Snapshot.MessageBinding]?
+        let disabled = ProcessInfo.processInfo.environment["CTRLX_CHAT_LEGACY_PLUGINS"]?.split(separator: ",").contains(Substring(current.pluginID)) == true
+        let indexed = !disabled && agentChatIndex != nil && core is any AgentChatHistoryProviding
+        if !current.conversationID.isEmpty {
+            @Dependency(WorkspaceAgentProcessClient.self) var processes
+            let invocation = try await processes.invocation(String(current.processID), current.processRuntimeID)
+            if indexed, let index = agentChatIndex, let provider = core as? any AgentChatHistoryProviding {
+                var query = request
+                if let id = query.before ?? query.detail, let saved = try await messages.store.message(id), saved.instance.matchesConversation(current) {
+                    query.prompt = saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                page = try await index.page(query, instance: current, completion: completion) {
+                    do { return try await provider.chatSource(sessionID: current.conversationID, invocation: invocation) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { throw AgentChatSourceError.identity }
+                }
+            } else {
+                let history = try await agentChatHistory.snapshot(for: current, completion: completion) {
+                    try await core.exportChatHistory(sessionID: current.conversationID, projectPath: current.workingDirectory, invocation: invocation)
+                }
+                page.messages = history.messages
+                legacyBindings = history.bindings
+                if history.omittedAtSource > 0 {
+                    page.issue = "Some native records are unavailable or truncated. Open the terminal for the current view."
+                }
+            }
         }
-        var result = history.messages
+        var result = page.messages
         try Task.checkCancellation()
-        for binding in history.bindings {
+        for binding in legacyBindings ?? AgentChatHistory.bindings(in: result) {
             let index = binding.index
             let row = result[index]
             guard
@@ -248,12 +261,18 @@ extension AppCoordinator {
                 saved.instance.matchesConversation(current), saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == row.text else { continue }
             result[index] = .init(id: saved.id, text: saved.retryOf == nil ? saved.text : "", answer: row.answer ?? saved.answer, activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue, actions: row.actions, activityIDs: row.activityIDs, source: .init(current), completionTurn: saved.completionTurn, recovery: saved.recovery)
         }
-        for pending in try await messages.store.pending() where pending.instance.matchesConversation(current) || pending.instance.matchesBinding(current) {
-            guard !result.contains(where: { $0.id == pending.id }) else { continue }
-            result.append(AgentMessagePresentation.make(pending, agentTitles: [:], offersGiveToOrbie: false))
+        if !indexed, let cursor = request.before {
+            guard let end = result.firstIndex(where: { $0.id == cursor }) else { throw AgentChatSourceError.identity }
+            result = Array(result.prefix(end))
         }
-        let notice = history.omittedAtSource > 0 ? "Some native records are unavailable or truncated at the source (\(history.omittedAtSource)). Open the terminal for the current view." : nil
-        return (result, notice)
+        if request.before == nil {
+            for pending in try await messages.store.pending() where pending.instance.matchesConversation(current) || pending.instance.matchesBinding(current) {
+                guard !result.contains(where: { $0.id == pending.id }) else { continue }
+                result.append(AgentMessagePresentation.make(pending, agentTitles: [:], offersGiveToOrbie: false))
+            }
+        }
+        page.messages = result
+        return page
     }
 
     private func fitAgentChatResponse(_ response: AgentChatResponse, commandID: UUID, senderKeyID: String) throws -> AgentChatResponse {

@@ -135,17 +135,21 @@ actor AgentChatHistory {
         }
         // This runs on the history actor, never the AppCoordinator's main actor.
         let messages = Self.messages(exported.items, instance: instance, completion: completion)
-        let bindings: [Snapshot.MessageBinding] = messages.enumerated().compactMap { index, row in
-            guard
-                let start = row.text.range(of: "[CtrlX message: ", options: .backwards), row.text.hasSuffix("]"),
-                let id = UUID(uuidString: String(row.text[start.upperBound..<row.text.index(before: row.text.endIndex)])) else { return nil }
-            return .init(index: index, id: id)
-        }
+        let bindings = Self.bindings(in: messages)
         let snapshot = Snapshot(messages: messages, bindings: bindings, omittedAtSource: exported.omittedAtSource)
         if cache[key]?.export.evidence == exported.evidence {
             cache[key]?.presentation = .init(readiness: instance.readiness, completion: completion, snapshot: snapshot)
         }
         return snapshot
+    }
+
+    static func bindings(in messages: [RichChatMessage]) -> [Snapshot.MessageBinding] {
+        messages.enumerated().compactMap { index, row in
+            guard
+                let start = row.text.range(of: "[CtrlX message: ", options: .backwards), row.text.hasSuffix("]"),
+                let id = UUID(uuidString: String(row.text[start.upperBound..<row.text.index(before: row.text.endIndex)])) else { return nil }
+            return .init(index: index, id: id)
+        }
     }
 
     static func identifier(_ nativeID: String, instance: AgentWorkflowInstance) -> UUID {

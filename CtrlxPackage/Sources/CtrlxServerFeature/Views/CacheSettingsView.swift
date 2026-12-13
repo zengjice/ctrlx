@@ -5,10 +5,12 @@ import SwiftUI
 
 @MainActor
 struct CacheSettingsView: View {
+    @Environment(AppCoordinator.self) private var coordinator
+    @State private var chatBytes: Int64?
     @Dependency(FileBrowserDownloadClient.self) private var downloads
     @Dependency(NetworkCacheClient.self) private var network
 
-    private enum Action { case refresh, cleanFiles, clearNetwork }
+    private enum Action { case refresh, cleanFiles, clearNetwork, clearChat }
     @State private var isBusy = false
     @State private var files: FileBrowserDownloadCacheInfo?
     @State private var networkInfo: NetworkCacheInfo?
@@ -21,7 +23,7 @@ struct CacheSettingsView: View {
                 HStack {
                     LabeledContent("Total disk cache") {
                         if let files, let networkInfo {
-                            Text(bytes(files.sizeBytes + networkInfo.diskBytes))
+                            Text(bytes(files.sizeBytes + networkInfo.diskBytes + (chatBytes ?? 0)))
                                 .monospacedDigit()
                         } else {
                             Text("—").foregroundStyle(.secondary)
@@ -88,6 +90,19 @@ struct CacheSettingsView: View {
                 Text("Copies are kept for 24 hours after use. Cleanup removes expired copies while keeping active downloads and previews.")
             }
 
+            if let chatBytes {
+                Section {
+                    LabeledContent("Size", value: bytes(chatBytes))
+                    Button("Clear Chat History Cache") {
+                        Task { await perform(.clearChat) }
+                    }.disabled(isBusy || chatBytes == 0)
+                } header: {
+                    Text("Agent Chat")
+                } footer: {
+                    Text("Clears the local index. Native conversations, drafts and delivery receipts are preserved. Open chats rebuild their index as needed.")
+                }
+            }
+
             Section {
                 if let networkInfo {
                     LabeledContent("Disk", value: "\(bytes(networkInfo.diskBytes)) of \(bytes(networkInfo.diskCapacity))")
@@ -131,6 +146,11 @@ struct CacheSettingsView: View {
                 let infoFiles = try await downloads.cacheInfo()
                 guard !Task.isCancelled else { return }
                 files = infoFiles
+                chatBytes = try await coordinator.agentChatIndex?.diskBytes()
+            case .clearChat:
+                try await coordinator.agentChatIndex?.clear()
+                chatBytes = try await coordinator.agentChatIndex?.diskBytes()
+                status = "Chat history cache cleared."
             case .cleanFiles:
                 let remaining = try await downloads.cleanCache()
                 guard !Task.isCancelled else { return }

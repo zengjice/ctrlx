@@ -173,6 +173,7 @@
         @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
         @ObservationIgnored var agentChatHistory = AgentChatHistory()
+        @ObservationIgnored var agentChatIndex: AgentChatIndex?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
         @ObservationIgnored var agentWorkflowPresentationTask: Task<Void, Never>?
