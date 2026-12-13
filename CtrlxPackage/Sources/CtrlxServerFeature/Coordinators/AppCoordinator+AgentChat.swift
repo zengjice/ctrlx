@@ -216,12 +216,15 @@ extension AppCoordinator {
             snapshot.historySyncing = history.syncing ? true : nil
             snapshot.historyInvalidated = history.invalidAnchor ? true : nil
             let following = canOfferChatFollowUp(latest) ? latest : nil
-            snapshot.inputIssue = try await messages.availability(latest.agentID, following: following) ?? latest.inputIssue ?? latest.capabilityIssue
-            snapshot.pendingMessage = try await messages.pendingChatMessage(for: latest.agentID, following: following)
-            if following != nil, snapshot.inputIssue == nil, snapshot.pendingMessage == nil {
-                snapshot.canSendWhileBusy = true
-            } else if latest.readiness != .ready, snapshot.inputIssue == nil {
-                snapshot.inputIssue = "The Agent is working, waiting for input, or has a terminal draft. Your chat draft is kept."
+            let input = try await messages.chatInputStatus(for: latest.agentID, following: following)
+            snapshot.pendingMessage = input.pending
+            snapshot.inputIssue = input.issue ?? latest.inputIssue ?? latest.capabilityIssue
+            if snapshot.pendingMessage == nil, snapshot.inputIssue == nil {
+                if following != nil {
+                    snapshot.canSendWhileBusy = true
+                } else if latest.readiness != .ready {
+                    snapshot.inputIssue = "The Agent is working, waiting for input, or has a terminal draft. Your chat draft is kept."
+                }
             }
             if let store = agentWorkflowStore {
                 snapshot.workflowID = try await store.snapshot().runs.first { !$0.status.isTerminal && $0.instances.contains { $0.agentID == latest.agentID } }?.id

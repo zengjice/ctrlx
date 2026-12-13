@@ -157,12 +157,19 @@ actor AgentMessageService {
         })
     }
 
-    func availability(_ agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> String? {
-        guard !stopped else { return "Agent messaging is shutting down." }
+    /// Read the reason and the recovery target from the same ledger entry.
+    func chatInputStatus(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> (issue: String?, pending: AgentChatPendingMessage?) {
+        guard !stopped else { return ("Agent messaging is shutting down.", nil) }
         if let pending = try await store.blockingMessage(for: agentID, following: instance) {
-            return pending.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
+            return (pending.issue, .init(id: pending.id, instance: pending.instance))
         }
-        return try await occupied(agentID)
+        return try (await occupied(agentID), nil)
+    }
+
+    func availability(_ agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> String? {
+        let status = try await chatInputStatus(for: agentID, following: instance)
+        guard status.pending != nil else { return status.issue }
+        return status.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
     }
 
     func sendChat(id: UUID, instance: AgentWorkflowInstance, text: String, followUp: Bool) async throws {
@@ -259,10 +266,6 @@ actor AgentMessageService {
             $0.issue = "Stopped waiting here. The Agent may still be running; continue in its terminal."
         }
         acknowledgements.removeValue(forKey: id)?.cancel()
-    }
-
-    func pendingChatMessage(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> AgentChatPendingMessage? {
-        try await store.blockingMessage(for: agentID, following: instance).map { .init(id: $0.id, instance: $0.instance) }
     }
 
     func stopWaiting(_ pending: AgentChatPendingMessage, for current: AgentWorkflowInstance) async throws {

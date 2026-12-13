@@ -2753,6 +2753,10 @@ messages. A lost write result requires an explicit check before another send.
 
 Snapshots separately expose the pending delivery that reserves the stable pane,
 even when its original process has been replaced and its history is not shown.
+The Host reads the pending ID and any delivery error together. An ordinary wait
+has no error. While the same Agent is working, Chat shows progress in the
+conversation and reserves the composer notice for actionable issues. A pending
+ID still blocks a new send even when the notice is hidden.
 Stop Waiting requires confirmation, the current Host/pane binding and the saved
 request ID/source binding. It releases only that delivery's wait through the
 shared message service; it never sends terminal bytes or interrupts the Agent.

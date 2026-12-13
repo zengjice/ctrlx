@@ -99,6 +99,22 @@ public extension View {
     }
 }
 
+extension AgentChatSnapshot {
+    var composerNotice: String? {
+        guard let pendingMessage else { return inputIssue }
+        // Older Hosts sent this placeholder even for an ordinary running turn.
+        // Only suppress the display text. The pending ID still blocks sends.
+        if let inputIssue, inputIssue != "This Agent has an unfinished message. Open its terminal for questions or approvals." {
+            return inputIssue
+        }
+        guard pendingMessage.instance.matchesBinding(instance) else {
+            return "A previous message is still pending."
+        }
+        guard instance.readiness != .busy, form == nil, (pendingQuestionCount ?? 0) == 0 else { return nil }
+        return "Waiting for the Agent to finish the previous message."
+    }
+}
+
 @MainActor
 struct AgentChatConversationView: View {
     let endpoint: AgentChatEndpoint
@@ -453,19 +469,18 @@ struct AgentChatConversationView: View {
                 Text("The Agent could not accept this message. Your draft was kept. Check its terminal before trying again.")
                     .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("agent-chat-send-rejected")
             }
-            if verified, let reason = interaction?.inputIssue {
+            if verified, let state = interaction, let reason = state.composerNotice {
                 HStack {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("agent-chat-input-notice")
                     Spacer(minLength: 4)
-                    Button("Terminal", action: openTerminal)
-                }
-            }
-            if verified, let pending = interaction?.pendingMessage {
-                HStack {
-                    Text("A saved message is still waiting, possibly from an earlier Agent process.").font(.caption).foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Button("Stop Waiting…") { confirmStopWaiting(pending) }
-                        .disabled(!canOperate).accessibilityIdentifier("agent-chat-stop-waiting")
+                    if state.inputIssue != nil {
+                        Button("Terminal", action: openTerminal)
+                    }
+                    if let pending = state.pendingMessage {
+                        Button("Stop Waiting…") { confirmStopWaiting(pending) }
+                            .disabled(!canOperate).accessibilityIdentifier("agent-chat-stop-waiting")
+                    }
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {

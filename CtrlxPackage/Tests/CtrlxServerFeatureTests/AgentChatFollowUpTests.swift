@@ -16,7 +16,9 @@ struct AgentChatFollowUpTests {
         let original = try #require(try await f.interaction.store.message(id))
         f.observations[0].readiness = .busy
         let busy = try #require(try await f.catalog.snapshot(refresh: true).first)
-        #expect(try await f.interaction.availability(busy.agentID, following: busy) != nil)
+        let submitting = try await f.interaction.chatInputStatus(for: busy.agentID, following: busy)
+        #expect(submitting.pending?.id == id && submitting.issue == nil)
+        #expect(try await f.interaction.availability(busy.agentID) != nil)
 
         let peer = try #require(PluginIngressPeer.capture(peerPID: first.processID, userID: 501) { pid in
             .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
@@ -37,7 +39,8 @@ struct AgentChatFollowUpTests {
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(try await f.interaction.availability(busy.agentID, following: busy) == nil)
+        let running = try await f.interaction.chatInputStatus(for: busy.agentID, following: busy)
+        #expect(running.pending == nil && running.issue == nil)
         #expect(try await f.interaction.availability(busy.agentID) != nil)
         for text in ["First follow-up", "Second follow-up"] {
             let followUp = UUID()
@@ -75,7 +78,9 @@ struct AgentChatFollowUpTests {
         let uncertain = try #require(try await f.interaction.store.message(id))
         #expect(uncertain.status == .uncertain && !uncertain.hasChatReceipt)
         try await f.restartInteraction()
-        let pending = try #require(try await f.interaction.pendingChatMessage(for: busy.agentID, following: busy))
+        let input = try await f.interaction.chatInputStatus(for: busy.agentID, following: busy)
+        let pending = try #require(input.pending)
+        #expect(input.issue != nil && input.issue == uncertain.issue)
         #expect(pending.id == id)
         await #expect(throws: AgentWorkflowError.self) {
             try await f.interaction.sendChat(id: UUID(), instance: busy, text: "Must not write", followUp: true)
@@ -107,9 +112,9 @@ struct AgentChatFollowUpTests {
         let id = UUID()
         f.lostWriteReply = true
         try await f.interaction.sendChat(id: id, instance: busy, text: "Follow-up", followUp: true)
-        let pending = try #require(try await f.interaction.pendingChatMessage(for: busy.agentID))
+        let pending = try #require(try await f.interaction.chatInputStatus(for: busy.agentID).pending)
         #expect(pending.id == id)
-        #expect(try await f.interaction.pendingChatMessage(for: busy.agentID, following: busy)?.id == id)
+        #expect(try await f.interaction.chatInputStatus(for: busy.agentID, following: busy).pending?.id == id)
         try await f.interaction.stopWaiting(pending, for: busy)
         #expect(try await f.interaction.store.message(original.id)?.status == .running)
         #expect(try await f.interaction.availability(busy.agentID, following: busy) == nil)

@@ -22,7 +22,7 @@ struct AgentChatPendingMessageTests {
         fixture.observations[0].processRuntimeID = "501:\(fixture.observations[0].processID):100:0"
         fixture.observations[0].conversationID = "new-conversation"
         let current = try #require(try await fixture.catalog.snapshot(refresh: true).first)
-        let pending = try #require(try await fixture.interaction.pendingChatMessage(for: current.agentID))
+        let pending = try #require(try await fixture.interaction.chatInputStatus(for: current.agentID).pending)
         #expect(pending.id == old.id && pending.instance.matchesBinding(original))
         #expect(!pending.instance.matchesConversation(current) && !pending.instance.matchesBinding(current))
         #expect(try await fixture.interaction.availability(current.agentID) != nil)
@@ -34,7 +34,7 @@ struct AgentChatPendingMessageTests {
         #expect(try await fixture.interaction.availability(current.agentID) != nil)
         fixture.workflowOccupied = false
         #expect(try await fixture.interaction.store.message(old.id)?.status == .cancelled)
-        #expect(try await fixture.interaction.pendingChatMessage(for: current.agentID) == nil)
+        #expect(try await fixture.interaction.chatInputStatus(for: current.agentID).pending == nil)
         #expect(try await fixture.interaction.availability(current.agentID) == nil)
         #expect(fixture.writes.count == 1)
 
@@ -51,7 +51,7 @@ struct AgentChatPendingMessageTests {
         #expect(fixture.writes.count == 2 && fixture.writes.last?.contains(next.text) == true)
         // A delayed retry of Stop Waiting addresses only the old delivery ID.
         try await fixture.interaction.stopWaiting(pending, for: current)
-        #expect(try await fixture.interaction.pendingChatMessage(for: current.agentID)?.id == next.id)
+        #expect(try await fixture.interaction.chatInputStatus(for: current.agentID).pending?.id == next.id)
         #expect(fixture.writes.count == 2)
         try await fixture.complete(next)
         #expect(try await fixture.interaction.store.message(next.id)?.status == .succeeded)
@@ -66,7 +66,7 @@ struct AgentChatPendingMessageTests {
         let old = AgentMessage(instance: current, text: "Waiting")
         fixture.lostWriteReply = true
         try await fixture.interaction.send(old)
-        let pending = try #require(try await fixture.interaction.pendingChatMessage(for: current.agentID))
+        let pending = try #require(try await fixture.interaction.chatInputStatus(for: current.agentID).pending)
         var pane = current
         pane.workspacePane.paneID = UUID()
         var server = current
@@ -89,7 +89,7 @@ struct AgentChatPendingMessageTests {
         await #expect(throws: AgentWorkflowError.self) {
             try await fixture.interaction.stopWaiting(.init(id: UUID(), instance: current), for: current)
         }
-        #expect(try await fixture.interaction.pendingChatMessage(for: current.agentID) == pending)
+        #expect(try await fixture.interaction.chatInputStatus(for: current.agentID).pending == pending)
         #expect(fixture.writes.count == 1)
         try await fixture.interaction.stopWaiting(pending, for: current)
         #expect(try await fixture.interaction.availability(current.agentID) == nil)
@@ -106,10 +106,10 @@ struct AgentChatPendingMessageTests {
         let message = AgentMessage(instance: current, text: "First input")
         fixture.lostWriteReply = true
         try await fixture.interaction.send(message)
-        let oldReference = try #require(try await fixture.interaction.pendingChatMessage(for: current.agentID))
+        let oldReference = try #require(try await fixture.interaction.chatInputStatus(for: current.agentID).pending)
         try await fixture.interaction.store.update(message.id) { $0.instance.conversationID = "first-native" }
         await #expect(throws: AgentWorkflowError.self) { try await fixture.interaction.stopWaiting(oldReference, for: current) }
-        let refreshed = try #require(try await fixture.interaction.pendingChatMessage(for: current.agentID))
+        let refreshed = try #require(try await fixture.interaction.chatInputStatus(for: current.agentID).pending)
         try await fixture.interaction.stopWaiting(refreshed, for: current)
         #expect(try await fixture.interaction.availability(current.agentID) == nil)
         #expect(fixture.writes.count == 1)

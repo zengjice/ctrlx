@@ -592,6 +592,51 @@
             }
         }
 
+        @Test(arguments: [false, true])
+        func aRunningMessageDoesNotShowRecoveryWarnings(legacyHost: Bool) async throws {
+            let fixture = Fixture(plugin: "codex")
+            fixture.instance.readiness = .busy
+            fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            let id = UUID()
+            fixture.state.messages = [.init(id: id, text: "Build the app", answer: nil, pending: true, source: .init(fixture.instance))]
+            fixture.state.pendingMessage = .init(id: id, instance: fixture.instance)
+            if legacyHost {
+                fixture.state.inputIssue = "This Agent has an unfinished message. Open its terminal for questions or approvals."
+            }
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                _ = try await webView(in: host)
+                let editor = try #require(editor(in: host))
+                editor.insertText("A follow-up", replacementRange: .init(location: NSNotFound, length: 0))
+                editor.send?()
+                #expect(self.accessible("agent-chat-input-notice", in: host) == nil)
+                #expect(self.accessible("agent-chat-stop-waiting", in: host) == nil)
+                #expect(fixture.sends == 0)
+
+                fixture.state.inputIssue = "Lost write reply"
+                try await wait("unconfirmed delivery") { self.accessible("agent-chat-stop-waiting", in: host) != nil }
+                #expect(self.accessible("agent-chat-input-notice", in: host) != nil)
+                #expect(fixture.state.composerNotice == "Lost write reply")
+                #expect(fixture.sends == 0 && fixture.stops == 0)
+            }
+        }
+
+        @Test
+        func busyReplacementKeepsThePreviousWaitRecoverable() {
+            let fixture = Fixture(plugin: "codex")
+            let original = fixture.instance
+            fixture.transition(replacingProcess: true, conversationID: original.conversationID)
+            fixture.instance.readiness = .busy
+            fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.state.pendingMessage = .init(id: UUID(), instance: original)
+            #expect(fixture.state.composerNotice != nil)
+        }
+
         @Test(arguments: ["codex", "claude-code", "antigravity", "traex"])
         func busyAgentOffersSendOnlyWithHostSupportAndNoQuestion(plugin: String) async throws {
             let fixture = Fixture(plugin: plugin)
