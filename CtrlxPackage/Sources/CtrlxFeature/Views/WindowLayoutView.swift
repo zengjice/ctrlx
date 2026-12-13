@@ -669,7 +669,7 @@
         }
 
         private var fileLinkContent: some View {
-            browserContent
+            WindowLayoutContent { browserContent }
                 .safeAreaInset(edge: .bottom) {
                     if pendingSimulatorRequest != nil || pendingResourceRequest?.request.operation == .open(kind: .simulator, location: nil) {
                         HStack {
@@ -831,7 +831,7 @@
         }
 
         private var presentedContent: some View {
-            fileLinkContent
+            WindowLayoutContent { fileLinkContent }
                 .onChange(of: fileWorkspaceContext, initial: true) { _, context in
                     fileWorkspace.updateContext(context)
                 }
@@ -1161,7 +1161,7 @@
         }
 
         private var terminalLifecycleContent: some View {
-            presentedContent
+            WindowLayoutContent { presentedContent }
                 .task {
                     guard !Task.isCancelled else { return }
                     isViewVisible = true
@@ -1242,7 +1242,7 @@
         }
 
         var body: some View {
-            terminalLifecycleContent
+            WindowLayoutContent { terminalLifecycleContent }
                 .environment(\.resourceTabActions, relayClient.hostSupportsIndependentResources ? ResourceTabActions { try await ResourceTabClient.request($0, client: relayClient) } : nil)
                 .onChange(of: annotationSource) {
                     if let request = annotationHandoff.request, annotationSource != request.source {
@@ -2889,6 +2889,20 @@
                 return false
             }
             return true
+        }
+    }
+
+    /// Let SwiftUI evaluate each layer's body separately. Eagerly composing all
+    /// four modifier chains exhausted the iPhone main-thread stack during entry.
+    private struct WindowLayoutContent<Content: View>: View {
+        private let content: () -> Content
+
+        init(@ViewBuilder content: @escaping () -> Content) {
+            self.content = content
+        }
+
+        var body: some View {
+            content()
         }
     }
 
