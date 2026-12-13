@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.34 — Faster Agent Chat and device reconnection
+
+- Open and refresh long Agent Chat conversations faster using an incremental
+  history index on the Host. Load older Codex conversations with large image
+  records and recognize completed replies after image generation.
+- Send follow-up messages while an Agent is busy. Keep waiting notices from
+  appearing twice.
+- Reconnect an individual paired device and recover stalled Relay handshakes
+  without interrupting other connections.
+- On iOS, swipe between tabs from Agent Chat.
+
 ## 3.1.33 — Partial workspace recovery
 
 - Keep the current positions of live tmux windows during a partial recovery.
