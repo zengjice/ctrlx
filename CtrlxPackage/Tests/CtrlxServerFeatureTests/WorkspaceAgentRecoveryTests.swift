@@ -1,5 +1,8 @@
+import AntigravityPluginCore
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Synchronization
 import Testing
@@ -7,6 +10,72 @@ import Testing
 
 @MainActor
 struct WorkspaceAgentRecoveryTests {
+    @Test("HK's Antigravity snapshot automatically resumes across patch updates without replaying input", arguments: ["1.5.30", "1.5.28"])
+    func antigravityPatchUpdate(current: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let fixture = Fixture(agentCore: core)
+        let id = UUID().uuidString
+        let invocation = AgentResumeInvocation(
+            executable: "/fixture/agy",
+            arguments: ["--model", "gemini-4-neon-low", "--effort", "xhigh", "--conversation", id, "Do not replay"],
+            configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": "/fixture/gemini"], providerID: "cli", version: "1.5.29"
+        )
+        fixture.snapshot.sessions[0].windows[0].panes[0].agent = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: invocation)
+        fixture.version = current
+        try await withDependencies {
+            $0[AntigravitySessionClient.self].verify = { root, actual in
+                #expect(root == "/fixture/gemini" && actual == id)
+            }
+            $0[ProcessRunner.self].run = { executable, arguments, environment, _ in
+                #expect(executable == "/fixture/agy" && arguments == ["--version"])
+                #expect(environment?["ANTIGRAVITY_GEMINI_DIR"] == "/fixture/gemini")
+                return .init(exitCode: 0, stdout: Data(current.utf8), stderr: Data())
+            }
+        } operation: {
+            _ = try await fixture.run(.automatic)
+            #expect(fixture.launches.count == 1 && fixture.launches.first?.kind == .resume)
+            let command = try #require(fixture.commands.first ?? nil)
+            #expect(command.command.args.suffix(6) == ["--model", "gemini-4-neon-low", "--effort", "xhigh", "--conversation", id])
+            #expect(!command.command.args.contains("Do not replay"))
+            try fixture.identify()
+            #expect(try await fixture.run(.reconcile).isEmpty)
+            #expect(try await fixture.run(.automatic).isEmpty)
+            #expect(fixture.launches.count == 1)
+        }
+    }
+
+    @Test("Periodic reconciliation retains the real rejection cause until an explicit retry")
+    func retainsResumeFailure() async throws {
+        let fixture = Fixture()
+        fixture.version = "unsupported-version"
+        let recovery = fixture.recovery
+        let failure = try #require(try await fixture.run(.automatic, using: recovery).first)
+        #expect(failure.reason.contains("CLI changed"))
+        for _ in 0..<2 {
+            let reconciled = try #require(try await fixture.run(.reconcile, using: recovery).first)
+            #expect(reconciled.reason == failure.reason)
+            #expect(reconciled.canResume && reconciled.blocksInput)
+            #expect(fixture.launches.isEmpty)
+        }
+        fixture.version = "verified-fixture"
+        _ = try await fixture.run(.automatic, using: recovery)
+        #expect(fixture.launches.count == 1)
+        try fixture.identify()
+        #expect(try await fixture.run(.reconcile, using: recovery).isEmpty)
+    }
+
+    @Test("A new recovery journal cannot inherit an earlier attempt's error")
+    func failureBelongsToAttempt() async throws {
+        let fixture = Fixture()
+        fixture.version = "unsupported-version"
+        let recovery = fixture.recovery
+        _ = try await fixture.run(.automatic, using: recovery)
+        fixture.snapshot.recovery?.id = UUID()
+        let failure = try #require(try await fixture.run(.reconcile, using: recovery).first)
+        #expect(failure.reason == "Conversation is saved. Choose Resume to reopen it.")
+        #expect(fixture.launches.isEmpty)
+    }
+
     @Test("A transient capture failure retains explicit Resume, without silently launching stale state")
     func retainedCaptureFailure() async throws {
         let fixture = Fixture()
@@ -313,9 +382,11 @@ struct WorkspaceAgentRecoveryTests {
         var state: WorkspaceRecoveryAgentPane
         var durable: WorkspaceRecoverySnapshot
         let core = Core()
+        let agentCore: (any AgentSessionResuming)?
         var recoverySource: (Set<UUID>, UUID, UUID) async throws -> AgentForkSource? = { _, _, _ in nil }
 
-        init(verified: Bool = true) {
+        init(verified: Bool = true, agentCore: (any AgentSessionResuming)? = nil) {
+            self.agentCore = agentCore
             let paneID = snapshot.sessions[0].windows[0].panes[0].id
             snapshot.sessions[0].windows[0].panes[0].agent = AgentResumeDescriptor(
                 pluginID: "codex", sessionID: UUID().uuidString, projectPath: "/tmp", configurationRoot: "/fixture/config", usesDefaultConfiguration: false,
@@ -336,7 +407,7 @@ struct WorkspaceAgentRecoveryTests {
         }
 
         var recovery: WorkspaceAgentRecovery {
-            WorkspaceAgentRecovery(core: { _ in self.enabled ? self.core : nil }, mode: { self.mode }, refresh: { }, version: { _ in self.version }, directoryExists: { _ in self.directoryAvailable }, inspect: { _ in self.state }, recoverySource: recoverySource, launch: { runtime, pane, record, command in
+            WorkspaceAgentRecovery(core: { _ in self.enabled ? self.agentCore ?? self.core : nil }, mode: { self.mode }, refresh: { }, version: { _ in self.version }, directoryExists: { _ in self.directoryAvailable }, inspect: { _ in self.state }, recoverySource: recoverySource, launch: { runtime, pane, record, command in
                 #expect(self.durable.recovery?.agentLaunches[pane.id] == record, "A launch must already be durable")
                 #expect(record.runtimePaneID == runtime)
                 self.launches.append(record)
@@ -349,8 +420,8 @@ struct WorkspaceAgentRecoveryTests {
             })
         }
 
-        func run(_ intent: WorkspaceAgentRecoveryIntent) async throws -> [WorkspaceRecoveryFailure] {
-            let (updated, failures) = try await recovery.recover(snapshot, result: result, intent: intent) { proposed in
+        func run(_ intent: WorkspaceAgentRecoveryIntent, using recovery: WorkspaceAgentRecovery? = nil) async throws -> [WorkspaceRecoveryFailure] {
+            let (updated, failures) = try await (recovery ?? self.recovery).recover(snapshot, result: result, intent: intent) { proposed in
                 if self.failSave {
                     throw WorkspaceRecoveryError("Disk full")
                 }

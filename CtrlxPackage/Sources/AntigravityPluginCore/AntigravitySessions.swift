@@ -22,6 +22,22 @@ extension AntigravitySessionClient: DependencyKey {
 }
 
 extension AntigravityPluginCore: AgentSessionResuming {
+    public func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
+        if let reason = descriptor.automaticResumeUnavailableReason {
+            return reason
+        }
+        guard descriptor.executable != nil else {
+            return "The original process invocation was not recorded. Choose Resume to reopen it explicitly."
+        }
+        guard let recorded = descriptor.cliVersion, supportsWorkflowCLI(recorded) else {
+            return "The saved Antigravity CLI version is unknown or unsupported. Choose Resume to reopen it explicitly."
+        }
+        guard let currentVersion, supportsWorkflowCLI(currentVersion) else {
+            return "Automatic resume supports agy 1.5.x; found \(currentVersion ?? "unknown version"). Choose Resume to reopen it explicitly."
+        }
+        return nil
+    }
+
     static func capture(_ arguments: [String]) throws -> [String] {
         let flags: Set = ["--sandbox", "--dangerously-skip-permissions"]
         let captured = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: flags, ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt"], ignoredFlags: ["--continue"], aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"])

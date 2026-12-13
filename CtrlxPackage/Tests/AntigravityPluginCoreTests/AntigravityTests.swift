@@ -103,6 +103,44 @@ struct AntigravityTests {
         #expect(throws: AgentResumeConfigurationError.self) { try AntigravityPluginCore.capture(["--settings", "{\"secret\":1}"]) }
     }
 
+    @Test("Automatic Resume accepts every supported patch version in either direction", arguments: [
+        ("1.5.29", "1.5.30"),
+        ("1.5.30", "1.5.29"),
+        ("agy 1.5.0", "1.5.999"),
+        ("1.5.999", "agy 1.5.0\n"),
+    ])
+    func automaticResumePatchCompatibility(recorded: String, current: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], version: recorded)
+        let descriptor = try await core.recoveryDescriptor(sessionID: UUID().uuidString, projectPath: "/project", invocation: invocation)
+        #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: current) == nil)
+    }
+
+    @Test("Automatic Resume rejects unknown, unsupported and prerelease CLI versions", arguments: [
+        (nil, "1.5.30"),
+        ("1.5.29", nil),
+        ("1.4.29", "1.5.30"),
+        ("1.5.29", "1.6.0"),
+        ("1.5.29", "2.5.30"),
+        ("1.5.29", "1.5.30-beta"),
+        ("1.5.29", "1.5.30+build"),
+        ("1.5.29", "1.5"),
+    ] as [(String?, String?)])
+    func automaticResumeVersionGating(recorded: String?, current: String?) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], version: recorded)
+        let descriptor = try await core.recoveryDescriptor(sessionID: UUID().uuidString, projectPath: "/project", invocation: invocation)
+        #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: current) != nil)
+    }
+
+    @Test("Patch compatibility never grants automatic recovery to unverified startup options")
+    func automaticResumeNeedsVerifiedInvocation() async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let descriptor = try await core.recoveryDescriptor(sessionID: UUID().uuidString, projectPath: "/project", invocation: nil)
+        let reason = try #require(descriptor.automaticResumeUnavailableReason)
+        #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: "1.5.30") == reason)
+    }
+
     @Test("Recovery keeps display-only settings without persisting arbitrary configuration")
     func resumeDisplaySettings() throws {
         let defaults = AntigravityPluginCore.terminalLaunchArguments

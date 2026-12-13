@@ -34,7 +34,9 @@ final class WorkspaceAgentRecovery {
     let recoverySource: (Set<UUID>, UUID, UUID) async throws -> AgentForkSource?
     let identityInvalidated: (UUID) async -> Bool
     let launch: (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?) async throws -> Void
-    private var savedIdentityErrors: [UUID: String] = [:]
+    // Keep the last attempt's cause during reconciliation without repeating native checks.
+    private var pendingErrors: [UUID: String] = [:]
+    private var recoveryAttemptID: UUID?
 
     init(
         core: @escaping (String) -> (any AgentSessionResuming)?, mode: @escaping () -> WorkspaceRecoveryMode,
@@ -65,6 +67,11 @@ final class WorkspaceAgentRecovery {
         var snapshot = source
         var failures: [WorkspaceRecoveryFailure] = []
         guard let attempt = snapshot.recovery, let serverID = result.state.serverID else { return (snapshot, []) }
+        if recoveryAttemptID != attempt.id {
+            pendingErrors.removeAll()
+            recoveryAttemptID = attempt.id
+        }
+        pendingErrors = pendingErrors.filter { attempt.pendingAgentPaneIDs.contains($0.key) }
         await refresh()
         let current = Dictionary(result.state.sessions.flatMap(\.windows).flatMap(\.panes).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for (session, window, pane) in Self.orderedTargets(in: source) where attempt.pendingAgentPaneIDs.contains(pane.id) {
@@ -75,7 +82,10 @@ final class WorkspaceAgentRecovery {
             var keepCurrentTerminal = false
             var blocksInput = false
             var canRetry = false
-            var checkingSavedIdentity = false
+            let requested = intent == .automatic || intent == .resume(pane.id) || intent == .useShell(pane.id)
+            if requested {
+                pendingErrors[pane.id] = nil
+            }
             let isShell = pane.agent == nil && pane.unavailableAgentReason == nil
             do {
                 let state = try await inspect(live.runtimeID)
@@ -151,8 +161,6 @@ final class WorkspaceAgentRecovery {
                 // Only startup/retry checks native history. The two-second
                 // reconciliation must not repeatedly scan missing histories.
                 if descriptor == nil, intent == .automatic || intent == .resume(pane.id) {
-                    checkingSavedIdentity = true
-                    savedIdentityErrors[pane.id] = nil
                     let sessionIDs = Set(source.sessions.filter { $0.windows.contains { $0.id == window.id } }.map(\.id))
                     if let saved = try await recoverySource(sessionIDs, window.id, pane.id) {
                         guard let agent = core(saved.pluginID) else { throw WorkspaceRecoveryError("The Agent plugin is disabled or unavailable. Enable it before resuming.") }
@@ -176,10 +184,9 @@ final class WorkspaceAgentRecovery {
                         canResume = true
                         canRetry = false
                     }
-                    checkingSavedIdentity = false
                 }
                 guard let descriptor else {
-                    if let reason = savedIdentityErrors[pane.id] {
+                    if let reason = pendingErrors[pane.id] {
                         throw WorkspaceRecoveryError(reason)
                     }
                     throw WorkspaceRecoveryError("No verified conversation was saved before this terminal stopped. Use Shell, then select the original conversation from the Agent's history.\n\nLast capture: \(pane.unavailableAgentReason ?? "The conversation could not be identified.")")
@@ -190,7 +197,7 @@ final class WorkspaceAgentRecovery {
                     throw WorkspaceRecoveryError("The original conversation was found in Agent history. Its startup options and Provider selection were not saved. Choose Resume to reopen it using the current CLI defaults for that history configuration.")
                 }
                 guard manual || (intent == .automatic && mode() == .layoutAndAgents) else {
-                    throw WorkspaceRecoveryError("Conversation is saved. Choose Resume to reopen it.")
+                    throw WorkspaceRecoveryError(pendingErrors[pane.id] ?? "Conversation is saved. Choose Resume to reopen it.")
                 }
                 if !manual {
                     if let reason = pane.unavailableAgentReason {
@@ -213,8 +220,8 @@ final class WorkspaceAgentRecovery {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if checkingSavedIdentity {
-                    savedIdentityErrors[pane.id] = error.localizedDescription
+                if requested, blocksInput {
+                    pendingErrors[pane.id] = error.localizedDescription
                 }
                 failures.append(.init(id: pane.id, name: name, reason: error.localizedDescription, canResume: canResume, canUseShell: canUseShell, keepCurrentTerminal: keepCurrentTerminal, blocksInput: blocksInput, canRetry: canRetry))
             }
