@@ -317,6 +317,19 @@ struct AgentChatConversationView: View {
                         mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
                     }
                 }.frame(maxHeight: 320).id(form.requestID)
+            } else if let forms = interaction?.questionForms, !forms.isEmpty {
+                ScrollView {
+                    HStack {
+                        Text("Questions").font(.headline)
+                        Spacer()
+                        Button("Terminal", action: openTerminal)
+                    }.padding(.horizontal, 12)
+                    ForEach(forms, id: \.requestID) { form in
+                        AgentChatFormView(form: form, enabled: canRespond) { value in
+                            mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
+                        }.id(form.requestID)
+                    }
+                }.frame(maxHeight: 320).accessibilityIdentifier("agent-chat-questions")
             } else if pendingQuestionCount > 0 {
                 HStack {
                     Label("The Agent has questions for you.", symbol: .textBubbleFill).font(.callout)

@@ -118,6 +118,12 @@ extension AppCoordinator {
             response.acceptedMessageID = saved?.id
             response.acceptedMessageFailed = saved?.status == .failed || saved?.status == .cancelled
         case let .respond(requestID, value):
+            if
+                windowManager.paneStates[current.paneID]?.agentSession?.pendingQuestionIDs?.contains(requestID) == true,
+                case let .askUserQuestion(answers) = value {
+                try await answerChatQuestion(current, requestID: requestID, answers: answers)
+                break
+            }
             guard
                 let pane = windowManager.paneStates[current.paneID],
                 let form = pane.agentSession?.state.openForm, form.requestID == requestID, AgentChatForm.accepts(value, for: form.request),
@@ -233,6 +239,9 @@ extension AppCoordinator {
                 snapshot.form = .init(requestID: form.requestID, request: form.request)
             }
             snapshot.pendingQuestionCount = windowManager.paneStates[latest.paneID]?.agentSession?.pendingQuestionIDs?.count ?? 0
+            if let core = pluginRegistry?.core(latest.pluginID) as? any PluginQuestionAnswering {
+                snapshot.questionForms = await core.chatQuestions(requestIDs: windowManager.paneStates[latest.paneID]?.agentSession?.pendingQuestionIDs ?? [])
+            }
             snapshot.fileContext = windowManager.paneStates[latest.paneID].flatMap(RepositoryFileContext.init(pane:))
             response.snapshot = snapshot
         }
@@ -377,6 +386,9 @@ extension AppCoordinator {
                 page.olderPageBeforeID = page.messages.first?.id
                 let ids = Set(page.messages.map(\.id))
                 page.textReferences.removeAll { !ids.contains($0.messageID) }
+            } else if page.questionForms?.isEmpty == false {
+                page.questionForms = nil
+                page.inputIssue = "Open the terminal to answer these large questions."
             } else if page.form != nil {
                 page.form = nil
                 page.inputIssue = "Open the terminal to answer this large question or approval."

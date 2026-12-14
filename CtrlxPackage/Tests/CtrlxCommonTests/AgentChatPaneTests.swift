@@ -316,11 +316,16 @@
             }
         }
 
-        @Test(arguments: ["claude-code", "antigravity"])
+        @Test(arguments: ["claude-code", "antigravity", "codex", "traex"])
         func questionsCanBeAnsweredWhileNativeHistoryIsBlocked(plugin: String) async throws {
             let fixture = Fixture(plugin: plugin)
             fixture.holdHistory = true
             fixture.state.form = .init(requestID: "pending-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose a target", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            if plugin == "codex" || plugin == "traex" {
+                fixture.state.questionForms = fixture.state.form.map { [$0] }
+                fixture.state.form = nil
+                fixture.state.pendingQuestionCount = 1
+            }
             fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))

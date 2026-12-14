@@ -75,11 +75,16 @@ native input. Switching scope or hiding the pane cancels pending input tools.
 Question and approval controls refresh independently of native history and model
 loading. Claude Code and Antigravity use the shared structured response form;
 request, process and conversation identity are checked on the Host when answering.
-Codex's notification-only questions show an **Answer in Terminal** entry: answering
-continues in its native question UI, with no inferred menu keystrokes or automatic
-reply. Clearing the pending question removes this entry. The optional controls-only
-snapshot hint and pending-question count extend wire version 2; older Hosts ignore
-the hint and return their usual snapshot.
+Codex questions carry their full text and options independently of the working
+state. Chat renders the shared question form and submits through the verified
+native question surface, including free-text answers. The Host serializes this
+human action with terminal input and checks the request, process, conversation,
+surface and draft before each write. Unknown layouts or existing notes require
+Terminal; submissions are never replayed automatically. Hosts without question
+content retain the **Answer in Terminal** entry. Resolved questions retire their
+forms. Native history displays question calls and readable correlated replies
+instead of the internal reply envelope. These fields extend wire version 2;
+older Hosts ignore the controls-only hint and return their usual snapshot.
 
 These additions use Agent Chat wire version 2. Older Hosts retain Terminal;
 update both the Host and viewing client to use this Chat presentation. The existing

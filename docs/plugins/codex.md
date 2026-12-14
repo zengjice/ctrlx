@@ -534,8 +534,33 @@ large attachments or pasted text. The conversation remains open, and this state
 correction emits no completion notification.
 
 ## Response delivery
-Identical keystroke mapping to Claude Code (`deliverResponse` → `sendText`/`sendKeys`,
-including the AskUserQuestion arrow-navigation builder).
+Legacy hook forms use `deliverResponse` → `sendText`/`sendKeys`. Native
+`request_user_input` and `request_user_input_async` questions use
+`PluginQuestionAnswering`: the core retains the hook's full question/option
+context, while the Host supplies serialized, process- and request-bound screen
+capture and input. Chat reuses the shared structured form without changing the
+Agent's working state. The driver recognizes the shaded native question surface,
+matches its question and option labels, and checks the empty answer/notes editor.
+Each navigation, bracketed paste and submission rechecks the live surface. A
+changed request, existing draft, ambiguous prompt or unknown binding requires
+Terminal. No response is retried automatically. Partial async replies keep the
+remaining questions pending; tool `accepted` still does not resolve them.
+
+Async question search follows the native next/previous hints, including when a
+complete Chat form is submitted while a later question is selected. It navigates
+only known, empty question surfaces and verifies each change before proceeding.
+Async queue progress (`1 of 2`) is excluded from title matching. Async titles
+and option labels are matched against their rendered inline Markdown text;
+synchronous prompts retain their literal punctuation. After a single paste, the
+driver verifies either the visible literal draft (which may scroll) or a new
+native `[Pasted Content N chars]` element with this answer's Unicode scalar count.
+The verified screen is checked again before Return; an existing or mismatched
+paste element never authorizes submission.
+
+Codex Chat history projection version 2 includes question calls and converts
+complete, correlated `send_user_message_question_reply` envelopes into readable
+question/answer text. Ordinary text and malformed envelopes remain unchanged.
+History is display-only and cannot create an actionable form.
 
 ### Collapsed Questions auto-expansion
 

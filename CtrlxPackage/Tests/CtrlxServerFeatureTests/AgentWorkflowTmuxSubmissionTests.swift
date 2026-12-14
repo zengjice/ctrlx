@@ -26,8 +26,8 @@ struct AgentWorkflowTmuxSubmissionTests {
         return text
     }
 
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")))
-    func privateTmuxReceivesOneLiteralPasteAndSubmitAndRejectsChangedProcess() async throws {
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")), arguments: [false, true])
+    func privateTmuxReceivesOneLiteralPasteAndSubmitAndRejectsChangedProcess(questionInput: Bool) async throws {
         // Darwin's Unix socket path is limited to 104 bytes.
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("ctrlx-workflow-tmux-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -85,7 +85,10 @@ struct AgentWorkflowTmuxSubmissionTests {
             inCopyMode: false,
             foregroundCommand: metadata[1]
         )
-        let commands = try AgentWorkflowTmuxSubmission.commands(instance: instance, file: file, capture: capture)
+        let commands = try questionInput ? AgentWorkflowTmuxSubmission.guardedCommands([
+            ["send-keys", "-t", instance.paneID, "-l", "--", "\u{1b}[200~\(input)\u{1b}[201~"],
+            ["send-keys", "-t", instance.paneID, "Enter"],
+        ], paneID: instance.paneID, capture: capture) : AgentWorkflowTmuxSubmission.commands(instance: instance, file: file, capture: capture)
         #expect(try !(run(tmux, ["-S", socket] + commands.flatMap { $0 }).contains(AgentWorkflowTmuxSubmission.rejection)))
         let expected = Data("\u{1b}[200~\(input)\u{1b}[201~\r".utf8)
         for _ in 0..<100 {
@@ -95,14 +98,14 @@ struct AgentWorkflowTmuxSubmissionTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(try Data(contentsOf: received) == expected)
-        for field in ["command", "cursor", "size", "paste", "copy"] {
+        for field in ["command", "cursor", "size", "paste", "copy", "visibility"] {
             let changed = AgentWorkflowTerminalCapture(
                 ansi: "",
                 width: field == "size" ? 81 : 80,
                 height: 20,
                 cursorX: field == "cursor" ? 3 : 2,
                 cursorY: 1,
-                cursorVisible: true,
+                cursorVisible: field != "visibility",
                 bracketedPaste: field == "paste" ? false : capture.bracketedPaste,
                 inCopyMode: field == "copy",
                 foregroundCommand: field == "command" ? "exited-agent" : capture.foregroundCommand
