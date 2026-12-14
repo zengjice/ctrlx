@@ -189,6 +189,62 @@
             }
         }
 
+        @Test("Automatic recovery reconciles a native failure immediately while retaining drafts and newer turns", arguments: ["ready", "draft", "new-turn", "unproven", "other-pane"])
+        func automaticRecoveryPreflight(mode: String) async throws {
+            let turn = UUID(), conversation = UUID().uuidString
+            let process = PluginIngressPeer.Process(processID: 101, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            let peer = try #require(PluginIngressPeer.capture(peerPID: 101, userID: 501, inspect: { _ in process }))
+            let duringRead = LockIsolated<(@MainActor @Sendable () -> Void)?>(nil)
+            try await withDependencies {
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in process.runtimeID }
+                $0[CodexTurnStateClient.self].wasAbortedOrFailed = { _, _, session, submittedTurn in
+                    #expect(session == conversation && submittedTurn == turn)
+                    await duringRead.value?()
+                    let records = """
+                    {"type":"event_msg","payload":{"type":"task_started","turn_id":"\(turn)"}}
+                    {"type":"event_msg","payload":{"type":"task_complete","turn_id":"\(turn)","error":{"message":"Please sign in again."}}}
+
+                    """
+                    return mode != "unproven" && CodexProcessSessionReader.lastTurnCompleted(Data(records.utf8), abortedOrFailedTurnID: submittedTurn)
+                }
+            } operation: {
+                let manager = makeWindowManager()
+                var pane = try #require(manager.paneStates["%5"])
+                pane.workspaceIdentity = .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                manager.setPaneStatesForPreview([pane])
+                _ = manager.reconcileDetectedAgentSessions(detected())
+                let binding = try #require(manager.currentAgentBinding(forPane: "%5"))
+                let submit: @MainActor @Sendable (UUID) -> Void = { id in
+                    let event = PluginEvent(pluginID: "codex", sessionID: conversation, state: .working, tmuxPane: "%5", workflow: .init(kind: .submitted, nativeTurnID: id.uuidString, transcriptPath: "/fixture/rollout.jsonl", text: "Hello"))
+                    #expect(manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nil) != nil)
+                    manager.applyState(pluginID: "codex", sessionID: conversation, state: .working, tmuxPane: "%5", projectPath: nil)
+                }
+                submit(turn)
+                if mode == "new-turn" {
+                    duringRead.setValue { submit(UUID()) }
+                }
+                let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 101, processRuntimeID: process.runtimeID, workspacePane: binding.workspacePane, paneID: "%5", conversationID: conversation, displayName: "Orbie", workingDirectory: "/tmp", capabilities: nil, readiness: .busy)
+                do {
+                    try await AgentMessageAutoResume.validateBeforeRestart(instance, timeout: .zero, validate: { }, inspect: {
+                        _ = await manager.reconcileAbortedOrFailedTurns(forPane: mode == "other-pane" ? "%99" : instance.paneID)
+                        var live = instance
+                        if manager.paneStates["%5"]?.agentSession?.state == .working {
+                            return live
+                        }
+                        let composer = AgentWorkflowComposer(prompt: "› ", dimPlaceholder: "Ask Codex to do anything")
+                        let input = mode == "draft" ? "› unsent draft" : "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m"
+                        let capture = AgentWorkflowTerminalCapture(ansi: input + "\n", width: 80, height: 1, cursorX: 2, cursorY: 0, cursorVisible: true, bracketedPaste: true, inCopyMode: false, foregroundCommand: "codex")
+                        AgentWorkflowComposerInspection.apply(capture, composer: composer, to: &live)
+                        return live
+                    })
+                    #expect(mode == "ready")
+                } catch is AgentMessageAutoResume.PreflightFailure {
+                    #expect(mode != "ready")
+                }
+                #expect(manager.paneStates["%5"]?.agentSession?.state == (["ready", "draft"].contains(mode) ? .idle : .working))
+            }
+        }
+
         @Test("Concurrent agent detection shares one process snapshot")
         func sharedProcessSnapshot() async {
             let calls = LockIsolated<[String: Int]>([:])

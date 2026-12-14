@@ -202,6 +202,51 @@ struct AgentMessageAutoResumeTests {
         try await f.cleanup()
     }
 
+    @Test("A known preflight rejection permits a later message but never replays the failed message after Host restart")
+    func preflightDoesNotSpendConversationBudget() async throws {
+        let f = try await AgentInteractionTestSupport()
+        let calls = LockIsolated(0)
+        let file = f.root.appendingPathComponent("automatic-resume.json")
+        let restart: @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void = { _, _, _ in
+            calls.withValue { $0 += 1 }
+            throw AgentMessageAutoResume.PreflightFailure(reason: "The Agent has unsent terminal input. Its draft was kept.")
+        }
+        let original = try await message(f)
+        var recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: restart, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await recovery.completed(original)
+        await recovery.completed(original)
+        #expect(calls.value == 1)
+        #expect(try await f.interaction.store.message(original.id)?.recovery?.phase == .failed)
+        let saved = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        #expect(saved.first?["notStarted"] as? Bool == true)
+        recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: restart, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await recovery.completed(original)
+        #expect(calls.value == 1)
+        let next = try await message(f)
+        await recovery.completed(next)
+        await recovery.completed(next)
+        #expect(calls.value == 2)
+        #expect(f.writes.isEmpty)
+        try await f.cleanup()
+    }
+
+    @Test("Legacy recovery intents remain spent without proof that exit never started")
+    func legacyAttemptIsNotRearmed() async throws {
+        let f = try await AgentInteractionTestSupport()
+        let original = try await message(f)
+        let file = f.root.appendingPathComponent("automatic-resume.json")
+        try JSONSerialization.data(withJSONObject: [[
+            "agentID": ["hostID": original.agentID.hostID.uuidString, "paneID": original.agentID.paneID.uuidString],
+            "pluginID": original.instance.pluginID, "conversationID": original.instance.conversationID,
+            "messageID": original.id.uuidString,
+        ]]).write(to: file)
+        let calls = LockIsolated(0)
+        let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: { _, _, _ in calls.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        try await recovery.completed(await message(f))
+        #expect(calls.value == 0)
+        try await f.cleanup()
+    }
+
     @Test("A late old reply cannot re-arm recovery after a newer authentication failure")
     func staleSuccessCannotClearBudget() async throws {
         let f = try await AgentInteractionTestSupport()

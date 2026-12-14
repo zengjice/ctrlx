@@ -2983,6 +2983,11 @@ conversation, provider and configuration are resumed through the existing restar
 service without logging out. Before exit, a separate blue chat bubble announces
 recovery; that same bubble updates when the original conversation's new process
 is verified idle, and after submitting one retry of the failed last message.
+Preflight immediately reconciles the target Codex/Traex turn against its verified
+native writer before inspecting the composer, rather than waiting for the
+ten-second background reconciliation. A newer turn, changed process or unverified
+failure cannot clear Working. Drafts and open questions still block recovery;
+unavailable input retains its specific inspection reason in the recovery notice.
 Role refresh can temporarily record the resumed process before its native
 conversation ID is known. Recovery keeps waiting while the role's latest message,
 Host, plugin, pane and directory still match; an empty startup ID is not a changed
@@ -2993,7 +2998,11 @@ runtime evidence; the retry has its own durable message ID and reply, without
 duplicating the user bubble. A newer message, changed role/conversation, terminal
 draft, human input or active Workflow prevents the retry. An intent is saved under
 `orbie/automatic-resume.json` before exit, limiting recovery to one attempt per
-conversation until a later verified normal reply. Host restart cannot repeat an
+conversation until a later verified normal reply. A known readiness/ownership
+rejection before exit is saved as `notStarted`: the same failed message is never
+replayed, including after Host restart, but a later user message may recover the
+same conversation. Unknown failures and legacy intents remain spent; they are
+never inferred to be safe to retry. Host restart cannot repeat an
 interrupted attempt or resend an uncertain write. Interrupted status bubbles are
 closed on startup with a notice to check the terminal. Credentials that remain
 expired still require signing in through the Agent's own terminal; a second

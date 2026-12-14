@@ -16,11 +16,9 @@ extension AppCoordinator {
     func automaticallyResumeAgent(_ message: AgentMessage, retryID: UUID, paths: CtrlxPaths, gate: AgentWorkflowInputGate, resumed: @escaping @Sendable () async throws -> Void) async throws {
         let instance = message.instance
         let claim = gate.claim(paneID: instance.paneID)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         let validate: @MainActor @Sendable () async throws -> Void = { [weak self] in
             guard let self else { throw CancellationError() }
-            while true {
-                try Task.checkCancellation()
+            try await AgentMessageAutoResume.validateBeforeRestart(instance, validate: {
                 try gate.validate(claim)
                 guard try await ownsAutomaticResumeMessage(message, paths: paths) else {
                     throw AgentRestartError("The Orbie or Orbiter message changed. Its Agent was kept running.")
@@ -28,32 +26,16 @@ extension AppCoordinator {
                 if let issue = try await agentMessages?.availability(instance.agentID) {
                     throw AgentRestartError(issue)
                 }
-                do {
-                    guard let current = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
-                        throw AgentRestartError("The Agent process or conversation changed. Nothing was restarted.")
-                    }
-                    let live = try await inspectWorkflowInput(current)
-                    guard live.matchesBinding(instance), live.capabilityIssue == nil else {
-                        throw AgentRestartError(live.capabilityIssue ?? "The Agent conversation changed.")
-                    }
-                    if live.readiness == .ready {
-                        guard try await ownsAutomaticResumeMessage(message, paths: paths) else {
-                            throw AgentRestartError("The Orbie or Orbiter message changed. Its Agent was kept running.")
-                        }
-                        if let issue = try await agentMessages?.availability(instance.agentID) {
-                            throw AgentRestartError(issue)
-                        }
-                        try gate.validate(claim)
-                        return
-                    }
-                    guard [.busy, .unavailable].contains(live.readiness), ContinuousClock.now < deadline else {
-                        throw AgentRestartError("The Agent is not idle or has unsent input. Its current work and draft were kept.")
-                    }
-                } catch is AgentWorkflowInspectionUnavailable where ContinuousClock.now < deadline {
-                    // A native failure hook can precede the terminal's idle prompt.
+                try gate.validate(claim)
+            }, inspect: {
+                guard let current = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
+                    throw AgentRestartError("The Agent process or conversation changed. Nothing was restarted.")
                 }
-                try await Task.sleep(for: .milliseconds(100))
-            }
+                if await windowManager.reconcileAbortedOrFailedTurns(forPane: instance.paneID) {
+                    await windowManager.onAgentProcessReconciliationChanged?()
+                }
+                return try await inspectWorkflowInput(current)
+            })
         }
         try await validate()
         guard let state = windowManager.paneStates[instance.paneID], let source = AgentForkSource(pane: state) else {

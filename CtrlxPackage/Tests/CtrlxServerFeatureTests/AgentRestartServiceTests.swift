@@ -265,19 +265,28 @@ struct AgentRestartServiceTests {
                 #expect(command.command == "/bin/sh")
                 let script = try #require(command.args.last)
                 #expect(script.hasPrefix(plugin == "codex" ? "if '/original/agent' 'logout';" : "if '/original/agent' 'auth' 'logout';"))
-                #expect(script.contains(plugin == "codex" ? "exec '/original/agent' 'resume' '\(proof.source.sessionID)'" : "exec '/original/agent' '--resume' '\(proof.source.sessionID)'"))
+                let resume = try plugin == "codex"
+                    ? ["/usr/bin/python3", "-I", #require(CodexNativeChatLaunch.launcherPath), "launch", "/original/agent", "resume", proof.source.sessionID]
+                    : ["/original/agent", "--resume", proof.source.sessionID]
+                #expect(script.contains("exec " + resume.map(\.posixSingleQuoted).joined(separator: " ")))
                 #expect(script.contains("'--model' 'fixture-model'"))
                 #expect(!script.contains("'login'"))
                 return
             }
-            #expect(command.command == "/original/agent" && command.args.contains(proof.source.sessionID))
-            #expect(command.args.contains("fixture-model") && !command.args.contains("--last") && !command.args.contains("--fork-session"))
+            let arguments: [String]
             if plugin == "codex" {
-                #expect(command.args.prefix(4) == ["resume", proof.source.sessionID, "-C", proof.source.workingDirectory])
-                #expect(command.args.contains("--no-daemon"))
+                #expect(command.command == "/usr/bin/python3")
+                #expect(try command.args.prefix(4) == ["-I", #require(CodexNativeChatLaunch.launcherPath), "launch", "/original/agent"])
+                arguments = Array(command.args.dropFirst(4))
+                #expect(arguments.prefix(4) == ["resume", proof.source.sessionID, "-C", proof.source.workingDirectory])
+                #expect(arguments.contains("--no-daemon"))
             } else {
-                #expect(command.args.prefix(2) == ["--resume", proof.source.sessionID])
+                #expect(command.command == "/original/agent")
+                arguments = command.args
+                #expect(arguments.prefix(2) == ["--resume", proof.source.sessionID])
             }
+            #expect(arguments.contains(proof.source.sessionID) && arguments.contains("fixture-model"))
+            #expect(!arguments.contains("--last") && !arguments.contains("--fork-session"))
         }
     }
 

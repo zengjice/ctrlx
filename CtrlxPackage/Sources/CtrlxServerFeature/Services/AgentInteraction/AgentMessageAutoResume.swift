@@ -4,6 +4,55 @@ import Foundation
 /// One restart per native conversation until a later verified reply succeeds.
 /// Persist before exit: an interrupted launch is never replayed after Host restart.
 actor AgentMessageAutoResume {
+    /// Only a verified rejection before exit may release the conversation's budget.
+    struct PreflightFailure: LocalizedError {
+        let reason: String
+        var errorDescription: String? {
+            reason
+        }
+    }
+
+    @MainActor
+    static func validateBeforeRestart(
+        _ original: AgentWorkflowInstance, timeout: Duration = .seconds(5),
+        validate: @MainActor @Sendable () async throws -> Void,
+        inspect: @MainActor @Sendable () async throws -> AgentWorkflowInstance
+    ) async throws {
+        do {
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while true {
+                try Task.checkCancellation()
+                try await validate()
+                var issue = "The Agent's current process or input could not be verified. Check its terminal before trying again."
+                do {
+                    let live = try await inspect()
+                    guard live.matchesBinding(original), live.capabilityIssue == nil else {
+                        throw AgentRestartError(live.capabilityIssue ?? "The Agent process or conversation changed. Nothing was restarted.")
+                    }
+                    switch live.readiness {
+                    case .ready:
+                        try await validate()
+                        return
+                    case .draft:
+                        throw AgentRestartError("The Agent has unsent terminal input. Its draft was kept.")
+                    case .awaitingHuman:
+                        throw AgentRestartError("The Agent needs an answer or approval. Continue in its terminal.")
+                    case .busy:
+                        issue = "The Agent is still working. Its current work was kept."
+                    case .unavailable:
+                        issue = live.inputIssue ?? issue
+                    }
+                } catch is AgentWorkflowInspectionUnavailable {
+                    // A native failure can precede the terminal's idle prompt.
+                }
+                guard ContinuousClock.now < deadline else { throw AgentRestartError(issue) }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        } catch {
+            throw PreflightFailure(reason: error.localizedDescription)
+        }
+    }
+
     static func waitForReady(
         _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
         validate: @Sendable () async throws -> Void,
@@ -75,6 +124,7 @@ actor AgentMessageAutoResume {
         let pluginID: String
         let conversationID: String
         let messageID: UUID
+        var notStarted: Bool?
     }
 
     private let file: URL
@@ -118,7 +168,10 @@ actor AgentMessageAutoResume {
             }
             guard busy.insert(message.agentID).inserted else { return }
             defer { busy.remove(message.agentID) }
-            guard !attempts.contains(where: sameConversation) else { return }
+            guard
+                !attempts.contains(where: {
+                    $0.messageID == message.id || (sameConversation($0) && $0.notStarted != true)
+                }) else { return }
             attempts.removeAll { $0.agentID == message.agentID }
             attempts.append(.init(agentID: message.agentID, pluginID: message.instance.pluginID, conversationID: message.instance.conversationID, messageID: message.id))
             try save(attempts)
@@ -138,6 +191,14 @@ actor AgentMessageAutoResume {
                 try await update(.init(retryMessageID: retryID, phase: .completed), for: message)
             } catch {
                 try await update(.init(retryMessageID: retryID, phase: .failed, detail: error.localizedDescription), for: message)
+                if error is PreflightFailure {
+                    // Reload after suspension: a newer successful reply may have cleared the budget.
+                    var current = try load()
+                    if let index = current.firstIndex(where: { $0.messageID == message.id && sameConversation($0) }) {
+                        current[index].notStarted = true
+                        try save(current)
+                    }
+                }
             }
         } catch { onFailure("Could not automatically resume Agent: \(error.localizedDescription)") }
     }

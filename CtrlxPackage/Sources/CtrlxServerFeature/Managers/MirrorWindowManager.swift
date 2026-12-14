@@ -840,11 +840,12 @@ final public class MirrorWindowManager {
         return changed
     }
 
-    func reconcileAbortedOrFailedTurns() async -> Bool {
+    func reconcileAbortedOrFailedTurns(forPane requestedPaneID: String? = nil) async -> Bool {
         @Dependency(CodexTurnStateClient.self) var turns
         var changed = false
         for (paneID, evidence) in conversationEvidence {
             guard
+                requestedPaneID == nil || requestedPaneID == paneID,
                 !Task.isCancelled,
                 paneStates[paneID]?.agentSession?.state == .working,
                 let binding = currentAgentBinding(forPane: paneID), CodexProcessSessionReader.supports(pluginID: binding.pluginID),
