@@ -704,6 +704,7 @@
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
     update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = []) {
+      const agentChat = document.documentElement.classList.contains('agent-chat');
       const inputPreviews = new Set(inputPreviewIDs);
       const firstID = root.firstElementChild?.dataset.messageId;
       const prepends = firstID && messages.findIndex(message => message.id === firstID) > 0;
@@ -752,7 +753,7 @@
         if(!previous || previous.text !== model.text || previous.source?.pluginID !== model.source?.pluginID || previousPreview !== row.inputPreview) renderInput(row);
         if(row.author.textContent !== "\u2726 " + title) row.author.textContent = "\u2726 " + title;
         if (!previous || previous.answer !== model.answer || JSON.stringify(previous.answerSegmentStarts) !== JSON.stringify(model.answerSegmentStarts)) {
-          if(row.visible) renderAnswer(row);
+          if(agentChat || row.visible) renderAnswer(row);
           else {
             row.cleanup.forEach(fn => fn());
             row.cleanup = [];

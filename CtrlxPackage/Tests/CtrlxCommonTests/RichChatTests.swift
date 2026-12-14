@@ -294,10 +294,67 @@
             #expect(renderer.error == "Original replies" && renderer.webView == nil)
         }
 
-        @Test
-        func prependingHistoryKeepsTheVisibleReplyInPlaceIncludingDelayedImages() async throws {
+        @Test(arguments: [390.0, 900.0])
+        func agentChatFirstTraversalKeepsPlainTextInPlace(width: Double) async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let messages = (0..<12).map { index in
+                RichChatMessage(id: UUID(), text: "第 \(index) 条提问", answer: (0..<(index.isMultiple(of: 3) ? 10 : 20)).map { paragraph in
+                    "第 \(index) 条回复，第 \(paragraph) 段。这是一段用于验证滚动位置的纯文字内容，没有任何图片或者交互式预览。"
+                }.joined(separator: "\n\n"))
+            }
+            renderer.update(messages: messages, title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 700))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('article:last-child .answer-bubble p') && scrollY+innerHeight>=document.documentElement.scrollHeight-2")
+            #expect(try await bool(web, "document.querySelectorAll('.answer-bubble p').length===200"))
+            // Read only the paragraph on screen: measuring offscreen rows would warm their layout.
+            for direction in [-1, 1, -1] {
+                _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));window.scrollProbe={maxDrift:0,maxHeightChange:0,samples:0,reachedEnd:false}")
+                for _ in 0..<240 {
+                    _ = try await web.evaluateJavaScript("""
+                    (()=>{
+                      scrollBy(0,\(direction * 180));
+                      const element=document.elementFromPoint(60,230)?.closest('p, .answer-bubble, article');
+                      window.scrollSample={element,top:element?.getBoundingClientRect().top,height:document.documentElement.scrollHeight};
+                    })()
+                    """)
+                    try await Task.sleep(for: .milliseconds(70))
+                    let reachedEnd = try await bool(web, """
+                    (()=>{
+                      const phase=window.scrollProbe, sample=window.scrollSample;
+                      if(sample.element?.isConnected) phase.maxDrift=Math.max(phase.maxDrift,Math.abs(sample.element.getBoundingClientRect().top-sample.top));
+                      phase.maxHeightChange=Math.max(phase.maxHeightChange,Math.abs(document.documentElement.scrollHeight-sample.height));
+                      phase.samples++;
+                      phase.reachedEnd=\(direction)<0?scrollY<=0:scrollY+innerHeight>=document.documentElement.scrollHeight-2;
+                      return phase.reachedEnd;
+                    })()
+                    """)
+                    if reachedEnd {
+                        break
+                    }
+                }
+                let phase = try #require(try await web.evaluateJavaScript("window.scrollProbe") as? [String: Any])
+                #expect(try #require(phase["maxDrift"] as? Double) <= 1)
+                #expect(try #require(phase["maxHeightChange"] as? Double) <= 1)
+                #expect(try #require(phase["samples"] as? Int) > 1)
+                #expect(phase["reachedEnd"] as? Bool == true)
+            }
+            #expect(try await bool(web, "!document.getElementById('latest').hidden"))
+            _ = try await web.evaluateJavaScript("document.getElementById('latest').click()")
+            try await wait(web, "document.getElementById('latest').hidden && scrollY+innerHeight>=document.documentElement.scrollHeight-2")
+        }
+
+        @Test(arguments: [false, true])
+        func prependingHistoryKeepsTheVisibleReplyInPlaceIncludingDelayedImages(agentChat: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = agentChat
             let current = (0..<3).map { RichChatMessage(id: UUID(), text: "Current \($0)", answer: String(repeating: "A paragraph being read.\n\n", count: 18)) }
             renderer.imageLoader = { _, _ in
                 try await Task.sleep(for: .milliseconds(350))
@@ -376,6 +433,35 @@
             let references = RichChatMessage(id: UUID(), text: "", answer: answer).references
             #expect(references.map(\.previewKind) == [nil, nil, nil, nil, nil, .html, .image, .image])
             #expect(references.last?.path == "literal%2F.svg")
+        }
+
+        @Test
+        func agentChatOffscreenTextIsReadyWithoutLoadingItsMedia() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            var loaded: [String] = []
+            renderer.imageLoader = { _, path in loaded.append(path)
+                return try smallPNG()
+            }
+            renderer.htmlLoader = { _, path in loaded.append(path)
+                return Data("<p>Earlier preview</p>".utf8)
+            }
+            let earlier = RichChatMessage(id: UUID(), text: "Earlier", answer: "Earlier text\n\n<repo:early.jpg>\n\n<repo:early.html>\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n```html\n<p>Inline preview</p>\n```")
+            let latest = RichChatMessage(id: UUID(), text: "Latest", answer: String(repeating: "Latest plain paragraph\n\n", count: 100))
+            renderer.update(messages: [earlier, latest], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('article:last-child .answer-bubble p') && scrollY+innerHeight>=document.documentElement.scrollHeight-2")
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(try await bool(web, "document.querySelector('article .answer-bubble').textContent.includes('Earlier text') && !window.mermaid && !document.querySelector('iframe') && !document.querySelector('img[src]')"))
+            #expect(loaded.isEmpty)
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollTo(0,0)")
+            try await wait(web, "document.querySelectorAll('iframe').length===2 && document.querySelector('.diagram img')?.naturalWidth>0 && document.querySelector('img[data-image-key]')?.naturalWidth>0")
+            #expect(loaded.sorted() == ["early.html", "early.jpg"])
         }
 
         @Test

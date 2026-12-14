@@ -2793,7 +2793,9 @@ messages in the complete answer, including offsets beyond the loaded preview.
 The Host sends up to 256 boundaries per turn. Any further text stays in the
 last bubble. Replies from older Hosts appear in one bubble.
 
-Mac and iOS Agent Chat start inline file previews near the viewport. HTML files
+Mac and iOS Agent Chat lay out the current page's Markdown text before scrolling,
+without estimated offscreen reply heights. Orbie retains deferred reply layout.
+Agent Chat still starts inline file previews near the viewport. HTML files
 and fenced HTML size to their content up to 720 points, then scroll within the
 frame. Orbie retains its 480-point limit. The Host resolves the original
 workspace reference before and after each read. Large remote previews read up

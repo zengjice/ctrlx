@@ -8,6 +8,8 @@ html { overflow-anchor:none; }
 body { margin:0; color:var(--text); background:var(--surface); font:15px/1.65 -apple-system,BlinkMacSystemFont,sans-serif; overflow-wrap:anywhere; }
 main { padding:24px 28px 28px; max-width:880px; margin:auto; }
 article { margin:0 0 30px; content-visibility:auto; contain-intrinsic-size:auto 250px; }
+/* Bounded Agent pages lay out text before scrolling; media stays lazy. */
+.agent-chat article { content-visibility:visible; contain-intrinsic-size:none; }
 article.expanding,article:has(.chat-menu[open]) { content-visibility:visible; }
 article:last-child { margin-bottom:0; }
 .user { width:fit-content; max-width:85%; margin:0 0 12px auto; padding:12px 18px; border-radius:22px; background:var(--user); white-space:pre-wrap; }
