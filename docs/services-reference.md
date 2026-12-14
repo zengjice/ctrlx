@@ -2145,6 +2145,15 @@ Both Workflow alerts and actionable questions/approvals can display in foregroun
 iOS. Question attention uses a question mark on session/tab rows, the iOS attention
 entry and Mac menu rows. Tool questions have their own pending IDs alongside
 Agent state: an async question can need an answer while its Agent is working.
+Codex hook questions also retain an optional structured form under that pending
+ID. Agent Chat on Mac and iOS renders its questions, options and free-text field.
+The native plugin drives the response through a Host-serialized terminal channel;
+every write validates the original process, pane, conversation, request and live
+question surface. Missing content on older Hosts keeps the Terminal entry.
+Native question calls and complete correlated reply envelopes have a readable
+Chat history projection; history alone cannot authorize a response. Within an
+async call containing several questions, partial replies retain its pending ID
+until every question is answered.
 Synchronous tool success and correlated async replies clear only the matching
 question. Codex cancellation is confirmed from the kernel-verified active
 rollout's `function_call_output`, on lifecycle updates and the existing

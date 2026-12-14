@@ -144,6 +144,7 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var workflowID: UUID?
     public var form: AgentChatForm?
     public var pendingQuestionCount: Int?
+    public var questionForms: [AgentChatForm]?
     public var fileContext: RepositoryFileContext?
 
     /// An unchanged reply still carries current form, input and delivery state.

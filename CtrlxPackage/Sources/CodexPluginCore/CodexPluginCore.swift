@@ -17,7 +17,7 @@ import Foundation
 /// `docs/plugins/codex.md`.
 ///
 /// Defensive by mandate (spec §13): never trap on hostile on-disk data.
-public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelecting, AgentProviderForking, AgentSessionResuming, AgentPluginMaintenance, AgentAccountReporting {
+public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswering, AgentProviderSelecting, AgentProviderForking, AgentSessionResuming, AgentPluginMaintenance, AgentAccountReporting {
     public static let pluginID = "codex"
     public nonisolated let distribution: CodexDistribution
 
@@ -49,6 +49,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
     private var pendingRequests: [String: PendingRequest] = [:]
     private var nativePendingRequests: [String: PendingRequest] = [:]
     private var notifiedQuestionCalls: [String: Set<String>] = [:]
+    private var questions: [String: CodexQuestionNotification] = [:]
+    private var answeredQuestionIndices: [String: Set<Int>] = [:]
 
     /// Per-session reviewer snapshots (issue #585, multi-session divergence):
     /// what the session's CODEX_HOME `config.toml` said when the session
@@ -136,11 +138,40 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
 
     public func shutdown() async {
         notifiedQuestionCalls.removeAll()
+        questions.removeAll()
+        answeredQuestionIndices.removeAll()
         #if os(macOS)
             stopWatchers()
             stopSessionEndMonitor()
         #endif
         host = nil
+    }
+
+    public func chatQuestions(requestIDs: [String]) async -> [AgentChatForm] {
+        requestIDs.compactMap { id in
+            guard let question = questions[id], !question.isSecret, case let .askUserQuestion(request) = question.form.request else { return nil }
+            let completed = answeredQuestionIndices[id] ?? []
+            let remaining = request.questions.enumerated().filter { !completed.contains($0.offset) }.map(\.element)
+            return remaining.isEmpty ? nil : .init(requestID: id, request: .askUserQuestion(.init(questions: remaining)))
+        }
+    }
+
+    public func answerQuestion(sessionID: String, requestID: String, answers: [QuestionAnswer], activeRequestIDs: Set<String>? = nil, terminal: PluginQuestionTerminal) async throws {
+        guard let question = questions[requestID], !question.isSecret, case let .askUserQuestion(request) = question.form.request else {
+            throw CodexQuestionAnswer.failure
+        }
+        let prefix = String(requestID.dropLast(question.callID.count))
+        let all = questions.filter { $0.key.hasPrefix(prefix) && $0.value.isAsync == question.isAsync && (activeRequestIDs?.contains($0.key) ?? true) }.flatMap { id, value -> [AskUserQuestionRequest.Question] in
+            if case let .askUserQuestion(request) = value.form.request {
+                let completed = answeredQuestionIndices[id] ?? []
+                return request.questions.enumerated().filter { !completed.contains($0.offset) }.map(\.element)
+            }
+            return []
+        }
+        let completed = answeredQuestionIndices[requestID] ?? []
+        let remaining = request.questions.enumerated().filter { !completed.contains($0.offset) }.map(\.element)
+        guard !remaining.isEmpty else { throw CodexQuestionAnswer.failure }
+        try await CodexQuestionAnswer.submit(.init(questions: remaining), answers: answers, allQuestions: all, terminal: terminal, asynchronous: question.isAsync)
     }
 
     // MARK: - Ingress translation
@@ -180,6 +211,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
             case let .preToolUse(body) = action,
             let question = CodexQuestionNotification(payload: frame.payload, distribution: distribution) {
             guard notifiedQuestionCalls[body.sessionId, default: []].insert(question.callID).inserted else { return nil }
+            questions[question.form.requestID] = question
             // A question can be asynchronous. Notify without opening a blocking
             // form, retracting another form, or changing the agent's working state.
             let event = PluginEvent(
@@ -201,6 +233,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
             recordReviewerSnapshot(sessionID: body.sessionId, transcriptPath: body.transcriptPath)
         case let .sessionEnd(body):
             notifiedQuestionCalls.removeValue(forKey: body.sessionId)
+            questions = questions.filter { !$0.key.hasPrefix(body.sessionId + ":") }
+            answeredQuestionIndices = answeredQuestionIndices.filter { !$0.key.hasPrefix(body.sessionId + ":") }
             reviewerSnapshots.removeValue(forKey: body.sessionId)
             reviewerPostures.removeValue(forKey: body.sessionId)
         default:
@@ -208,7 +242,16 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
         }
 
         let reviewer = await approvalsReviewer(for: action)
-        let resolvedQuestions = CodexQuestionNotification.resolvedIDs(payload: frame.payload)
+        let indices = CodexQuestionNotification.answeredIndices(payload: frame.payload)
+        let resolvedQuestions = CodexQuestionNotification.resolvedIDs(payload: frame.payload).filter { id in
+            if let answered = indices[id], let question = questions[id], case let .askUserQuestion(request) = question.form.request {
+                answeredQuestionIndices[id, default: []].formUnion(answered.filter { $0 < request.questions.count })
+                guard answeredQuestionIndices[id]?.count == request.questions.count else { return false }
+            }
+            questions.removeValue(forKey: id)
+            answeredQuestionIndices.removeValue(forKey: id)
+            return true
+        }
         guard
             let output = CodexTranslator.translate(
                 action: action,

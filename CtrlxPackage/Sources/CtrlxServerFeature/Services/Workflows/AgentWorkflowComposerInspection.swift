@@ -46,6 +46,51 @@ enum AgentWorkflowComposerInspection {
         func send(source: Terminal, data: ArraySlice<UInt8>) { }
     }
 
+    static func questionScreen(_ capture: AgentWorkflowTerminalCapture) -> PluginQuestionTerminal.Screen {
+        let delegate = Delegate()
+        defer { withExtendedLifetime(delegate) { } }
+        let terminal = Terminal(delegate: delegate, options: .init(cols: capture.width, rows: capture.height))
+        for (row, text) in capture.ansi.components(separatedBy: "\n").prefix(capture.height).enumerated() {
+            terminal.feed(text: "\u{1b}[\(row + 1);1H\(text)")
+        }
+        var surface: Range<Int>?
+        var dimmed = false
+        if let line = terminal.getLine(row: capture.cursorY), capture.cursorVisible {
+            let textCells = (capture.cursorX..<capture.width).filter {
+                let character = terminal.getCharacter(for: line[$0])
+                return character != "\0" && character != " "
+            }
+            dimmed = !textCells.isEmpty && textCells.allSatisfy { line[$0].attribute.style.contains(.dim) }
+        }
+        if
+            let anchor = (0..<capture.height).reversed().first(where: { row in
+                guard let line = terminal.getLine(row: row) else { return false }
+                let background = line[1].attribute.bg
+                return background != .defaultColor && background != .defaultInvertedColor && line[capture.width - 2].attribute.bg == background
+            }), let line = terminal.getLine(row: anchor) {
+            let background = line[1].attribute.bg
+            func matches(_ row: Int) -> Bool {
+                guard let line = terminal.getLine(row: row) else { return false }
+                return [1, capture.width - 2].allSatisfy { line[$0].attribute.bg == background }
+            }
+            var first = anchor, last = anchor
+            while first > 0, matches(first - 1) {
+                first -= 1
+            }
+            while last + 1 < capture.height, matches(last + 1) {
+                last += 1
+            }
+            surface = first..<(last + 1)
+        }
+        let lines = (0..<capture.height).map { row in
+            terminal.getLine(row: row)?.translateToString(trimRight: true, skipNullCellsFollowingWide: true, characterProvider: {
+                let character = terminal.getCharacter(for: $0)
+                return character == "\0" || character == "\u{a0}" ? " " : character
+            }) ?? ""
+        }
+        return .init(lines: lines, cursorX: capture.cursorX, cursorY: capture.cursorY, inputSurface: surface, dimmedInput: dimmed, cursorVisible: capture.cursorVisible)
+    }
+
     static func settledCapture(
         composer: AgentWorkflowComposer,
         capture: @MainActor () async throws -> AgentWorkflowTerminalCapture

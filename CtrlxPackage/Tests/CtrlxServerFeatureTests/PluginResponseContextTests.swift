@@ -6,6 +6,25 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct PluginResponseContextTests {
+    @Test("Nonblocking questions require the original request and cannot bypass an approval")
+    func pendingQuestions() throws {
+        var original = pane()
+        original.agentSession?.state = .working
+        original.agentSession?.recordQuestion("question")
+        let context = try PluginResponseContext(pluginID: "echo", pane: original, requestID: "question", pendingQuestion: true)
+        try context.validate(pluginID: "echo", paneID: "%7", pane: original)
+        var resolved = original
+        resolved.agentSession?.resolveQuestion("question")
+        #expect(throws: (any Error).self) { try context.validate(pluginID: "echo", paneID: "%7", pane: resolved) }
+        var replaced = original
+        replaced.agentSession?.processRuntimeID = "successor"
+        #expect(throws: (any Error).self) { try context.validate(pluginID: "echo", paneID: "%7", pane: replaced) }
+        var approval = original
+        approval.agentSession?.state = .awaitingPermission(.init(title: "Approval", description: "New approval"), requestID: "approval")
+        #expect(throws: (any Error).self) { try context.validate(pluginID: "echo", paneID: "%7", pane: approval) }
+        #expect(throws: (any Error).self) { try PluginResponseContext(pluginID: "echo", pane: original, requestID: "question") }
+    }
+
     private func pane() -> PaneState {
         var pane = PaneState(paneId: "%7", agentSession: .init(paneId: "%7", pluginID: "echo", state: .awaitingPermission(.init(title: "Test", description: "Test"), requestID: "request")), workspaceIdentity: .init(serverID: "100:1", sessionID: UUID(), windowID: UUID(), paneID: UUID()))
         pane.claudeSessionID = "conversation"

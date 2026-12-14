@@ -1076,7 +1076,7 @@ extension CodexPluginCore: AgentChatHistoryProviding {
 extension CodexContextExporter {
     static func chatSource(sessionID: String, location: AgentForkHistoryLocation) -> AgentChatSource {
         let session = sessionID.lowercased()
-        return AgentChatSource(path: location.filePath, root: location.root, validateHeader: { data in
+        return AgentChatSource(path: location.filePath, root: location.root, projectionVersion: 2, validateHeader: { data in
             guard
                 let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                 json["type"] as? String == "session_meta",
@@ -1102,12 +1102,15 @@ extension CodexContextExporter {
                 case "message":
                     guard let message = extractResponseMessage(payload) else { return nil }
                     if message.role == .user {
-                        return .init(input: message.text, nativeID: payload["id"] as? String)
+                        return .init(input: CodexQuestionTranscript.reply(message.text) ?? message.text, nativeID: payload["id"] as? String)
                     }
                     return .init(parts: [.reply(message.text)])
                 case "function_call",
                      "custom_tool_call":
                     guard let id, let name = payload["name"] as? String else { return nil }
+                    if let question = CodexQuestionTranscript.question(name: name, arguments: payload["arguments"] ?? payload["input"] ?? [:]) {
+                        return .init(parts: [.reply(question)])
+                    }
                     if shellToolNames.contains(name) {
                         return .init(parts: [.call(id: id, name: name, command: extractShellCommand(from: payload) ?? name, path: nil)])
                     }

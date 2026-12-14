@@ -14,8 +14,9 @@ struct PluginResponseContext: Sendable {
     let conversationID: String?
     let processRuntimeID: String?
     let requestID: String?
+    let pendingQuestion: Bool
 
-    init(pluginID: String, pane: PaneState, requestID: String?, expectedWorkspacePane: WorkspacePaneIdentity? = nil) throws {
+    init(pluginID: String, pane: PaneState, requestID: String?, expectedWorkspacePane: WorkspacePaneIdentity? = nil, pendingQuestion: Bool = false) throws {
         self.pluginID = pluginID
         self.paneID = pane.paneId
         self.workspaceIdentity = expectedWorkspacePane ?? pane.workspaceIdentity
@@ -23,6 +24,7 @@ struct PluginResponseContext: Sendable {
         self.conversationID = pane.claudeSessionID
         self.processRuntimeID = pane.agentSession?.processRuntimeID
         self.requestID = requestID
+        self.pendingQuestion = pendingQuestion
         guard agentPluginID == nil || agentPluginID == pluginID else { throw Failure.changed }
         try validate(pluginID: pluginID, paneID: paneID, pane: pane)
     }
@@ -41,7 +43,9 @@ struct PluginResponseContext: Sendable {
             agentPluginID == pane.agentSession?.pluginID,
             conversationID == pane.claudeSessionID,
             processRuntimeID == pane.agentSession?.processRuntimeID,
-            requestID == nil || requestID == pane.agentSession?.state.openForm?.requestID else {
+            requestID == nil || (pendingQuestion
+                ? pane.agentSession?.pendingQuestionIDs?.contains(requestID ?? "") == true && pane.agentSession?.state.openForm == nil
+                : requestID == pane.agentSession?.state.openForm?.requestID) else {
             throw Failure.changed
         }
     }
