@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Darwin
 import Foundation
 
@@ -176,12 +177,12 @@ actor CodexProcessSessionReader {
         guard
             !Task.isCancelled, let pid = Int32(processID),
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
-            let before = activeRollout(pid: pid),
+            let before = activeRollout(pid: pid, excludingSubagents: true),
             let header = readHeader(before),
             let id = Self.sessionID(header: header, path: before.path),
             !Task.isCancelled,
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
-            activeRollout(pid: pid) == before
+            activeRollout(pid: pid, excludingSubagents: true) == before
         else { return nil }
         return id
     }
@@ -238,9 +239,17 @@ actor CodexProcessSessionReader {
         let inode: UInt64
     }
 
-    private func activeRollout(pid: Int32, conversationID: UUID? = nil) -> Rollout? {
+    private func activeRollout(pid: Int32, conversationID: UUID? = nil, excludingSubagents: Bool = false) -> Rollout? {
         guard let writers = writableRollouts(pid: pid) else { return nil }
-        let matches = writers.filter { conversationID == nil || Self.filenameID($0.path) == conversationID }
+        var matches = writers.filter { conversationID == nil || Self.filenameID($0.path) == conversationID }
+        if excludingSubagents {
+            // Identity discovery can ignore verified child writers. Idle checks
+            // still require one unique writer across the entire process.
+            matches.removeAll { rollout in
+                guard let header = readHeader(rollout), let metadata = Self.sessionMetadata(header: header, path: rollout.path) else { return false }
+                return metadata.isSubagent
+            }
+        }
         guard let first = matches.first, matches.allSatisfy({ $0 == first }) else { return nil }
         return first
     }
@@ -444,23 +453,68 @@ actor CodexProcessSessionReader {
     }
 
     static func sessionID(header: Data, path: String) -> String? {
-        struct Record: Decodable {
-            struct Metadata: Decodable {
-                let id: String
-                let source: String
-            }
+        guard let metadata = sessionMetadata(header: header, path: path), metadata.source == .string("cli") else { return nil }
+        return metadata.id
+    }
 
+    private struct SessionMetadata: Decodable {
+        let id: String
+        let source: JSONValue
+
+        var isSubagent: Bool {
+            guard case let .object(source) = source, source.count == 1 else { return false }
+            switch source["subagent"] {
+            case let .string(kind): return ["review", "compact", "memory_consolidation"].contains(kind)
+            case let .object(kind):
+                guard kind.count == 1 else { return false }
+                if kind["other"]?.stringValue != nil {
+                    return true
+                }
+                guard
+                    let spawn = kind["thread_spawn"]?.objectValue,
+                    let parent = spawn["parent_thread_id"]?.stringValue, UUID(uuidString: parent) != nil,
+                    let depth = spawn["depth"]?.intValue, Int32(exactly: depth) != nil,
+                    spawn["agent_role"] == nil || spawn["agent_type"] == nil else { return false }
+                for key in ["agent_nickname", "agent_role", "agent_type"] {
+                    if let value = spawn[key], value != .null, value.stringValue == nil {
+                        return false
+                    }
+                }
+                if let value = spawn["agent_path"], value != .null {
+                    guard let path = value.stringValue, Self.validAgentPath(path) else { return false }
+                }
+                return true
+            default: return false
+            }
+        }
+
+        private static func validAgentPath(_ path: String) -> Bool {
+            if path == "/morpheus" {
+                return true
+            }
+            let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard segments.count >= 2, segments[0].isEmpty, segments[1] == "root" else { return false }
+            return segments.dropFirst(2).allSatisfy { segment in
+                !segment.isEmpty && segment != "root" && segment.utf8.allSatisfy {
+                    (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+                }
+            }
+        }
+    }
+
+    private static func sessionMetadata(header: Data, path: String) -> SessionMetadata? {
+        struct Record: Decodable {
             let type: String
-            let payload: Metadata
+            let payload: SessionMetadata
         }
         guard
             header.count <= headerLimit,
             let filenameID = filenameID(path),
             let record = try? JSONDecoder().decode(Record.self, from: header),
-            record.type == "session_meta", record.payload.source == "cli",
+            record.type == "session_meta",
             UUID(uuidString: record.payload.id) == filenameID
         else { return nil }
-        return record.payload.id
+        return record.payload
     }
 
     private static func filenameID(_ path: String) -> UUID? {
