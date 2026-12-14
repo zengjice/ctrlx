@@ -1,4 +1,5 @@
 import CodexPluginCore
+import CtrlxNetworking
 import Darwin
 import Foundation
 
@@ -177,12 +178,12 @@ actor CodexProcessSessionReader {
         guard
             !Task.isCancelled, let pid = Int32(processID),
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
-            let before = activeRollout(pid: pid),
+            let before = activeRollout(pid: pid, excludingSubagents: true),
             let header = readHeader(before),
             let id = Self.sessionID(header: header, path: before.path, allowsNativeChat: before.nativeChat),
             !Task.isCancelled,
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
-            activeRollout(pid: pid) == before
+            activeRollout(pid: pid, excludingSubagents: true) == before
         else { return nil }
         return id
     }
@@ -240,7 +241,7 @@ actor CodexProcessSessionReader {
         var nativeChat = false
     }
 
-    private func activeRollout(pid: Int32, conversationID: UUID? = nil) -> Rollout? {
+    private func activeRollout(pid: Int32, conversationID: UUID? = nil, excludingSubagents: Bool = false) -> Rollout? {
         let native = AgentSessionIdentityClient.processRuntimeID(String(pid)).flatMap {
             CodexNativeChatBinding.read(processID: pid, runtimeID: $0)
         }
@@ -250,7 +251,15 @@ actor CodexProcessSessionReader {
             guard let selected = native.conversationID.flatMap(UUID.init(uuidString:)), conversation == nil || conversation == selected else { return nil }
             conversation = selected
         }
-        let matches = writers.filter { conversation == nil || Self.filenameID($0.path) == conversation }
+        var matches = writers.filter { conversation == nil || Self.filenameID($0.path) == conversation }
+        if excludingSubagents {
+            // Only identity discovery skips verified children; idle checks
+            // retain their existing writer ambiguity checks.
+            matches.removeAll { rollout in
+                guard let header = readHeader(rollout), let metadata = Self.sessionMetadata(header: header, path: rollout.path) else { return false }
+                return metadata.isSubagent
+            }
+        }
         guard let first = matches.first, matches.allSatisfy({ $0 == first }) else { return nil }
         var writer = first
         writer.nativeChat = native != nil
@@ -456,25 +465,72 @@ actor CodexProcessSessionReader {
     }
 
     static func sessionID(header: Data, path: String, allowsNativeChat: Bool = false) -> String? {
-        struct Record: Decodable {
-            struct Metadata: Decodable {
-                let id: String
-                let source: String
-                let originator: String?
-            }
+        guard
+            let metadata = sessionMetadata(header: header, path: path),
+            metadata.source == .string("cli") || (allowsNativeChat && metadata.source == .string("vscode") && metadata.originator == "codex-tui")
+        else { return nil }
+        return metadata.id
+    }
 
+    private struct SessionMetadata: Decodable {
+        let id: String
+        let source: JSONValue
+        let originator: String?
+
+        var isSubagent: Bool {
+            guard case let .object(source) = source, source.count == 1 else { return false }
+            switch source["subagent"] {
+            case let .string(kind): return ["review", "compact", "memory_consolidation"].contains(kind)
+            case let .object(kind):
+                guard kind.count == 1 else { return false }
+                if kind["other"]?.stringValue != nil {
+                    return true
+                }
+                guard
+                    let spawn = kind["thread_spawn"]?.objectValue,
+                    let parent = spawn["parent_thread_id"]?.stringValue, UUID(uuidString: parent) != nil,
+                    let depth = spawn["depth"]?.intValue, Int32(exactly: depth) != nil,
+                    spawn["agent_role"] == nil || spawn["agent_type"] == nil else { return false }
+                for key in ["agent_nickname", "agent_role", "agent_type"] {
+                    if let value = spawn[key], value != .null, value.stringValue == nil {
+                        return false
+                    }
+                }
+                if let value = spawn["agent_path"], value != .null {
+                    guard let path = value.stringValue, Self.validAgentPath(path) else { return false }
+                }
+                return true
+            default: return false
+            }
+        }
+
+        private static func validAgentPath(_ path: String) -> Bool {
+            if path == "/morpheus" {
+                return true
+            }
+            let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard segments.count >= 2, segments[0].isEmpty, segments[1] == "root" else { return false }
+            return segments.dropFirst(2).allSatisfy { segment in
+                !segment.isEmpty && segment != "root" && segment.utf8.allSatisfy {
+                    (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+                }
+            }
+        }
+    }
+
+    private static func sessionMetadata(header: Data, path: String) -> SessionMetadata? {
+        struct Record: Decodable {
             let type: String
-            let payload: Metadata
+            let payload: SessionMetadata
         }
         guard
             header.count <= headerLimit,
             let filenameID = filenameID(path),
             let record = try? JSONDecoder().decode(Record.self, from: header),
             record.type == "session_meta",
-            record.payload.source == "cli" || (allowsNativeChat && record.payload.source == "vscode" && record.payload.originator == "codex-tui"),
             UUID(uuidString: record.payload.id) == filenameID
         else { return nil }
-        return record.payload.id
+        return record.payload
     }
 
     private static func filenameID(_ path: String) -> UUID? {

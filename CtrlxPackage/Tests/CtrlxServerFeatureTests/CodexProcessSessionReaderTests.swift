@@ -1,5 +1,9 @@
+import CodexPluginCore
+import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import Darwin
+import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -345,6 +349,17 @@ struct CodexProcessSessionReaderTests {
         #expect(CodexProcessSessionReader.sessionID(header: data, path: path) == (["child", "resumed"].contains(scenario) ? childID : nil))
     }
 
+    @Test("Subagent-aware metadata retains the native Chat origin gate", arguments: [false, true], ["cli", "native-chat", "other-client", "subagent"])
+    func nativeChatMetadata(allowsNativeChat: Bool, scenario: String) throws {
+        var payload: [String: Any] = ["id": childID, "source": scenario == "cli" ? "cli" : "vscode", "originator": scenario == "native-chat" ? "codex-tui" : "other-client"]
+        if scenario == "subagent" {
+            payload["source"] = ["subagent": ["thread_spawn": ["parent_thread_id": parentID, "depth": 1]]]
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": payload])
+        let expected = scenario == "cli" || (allowsNativeChat && scenario == "native-chat") ? childID : nil
+        #expect(CodexProcessSessionReader.sessionID(header: data, path: "/custom-codex/sessions/rollout-\(childID).jsonl", allowsNativeChat: allowsNativeChat) == expected)
+    }
+
     @Test("The active writer changes independently of Codex process identity")
     func currentWriterChangesWithoutReplacingItsProcess() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-writer-switch-\(UUID())")
@@ -370,6 +385,123 @@ struct CodexProcessSessionReaderTests {
         writer = try FileHandle(forWritingTo: newFile)
         #expect(await reader.sessionID(processID: pid, runtimeID: runtime) == newID)
         #expect(AgentSessionIdentityClient.processRuntimeID(pid) == runtime)
+    }
+
+    @Test("A verified subagent writer does not obscure the custom-provider CLI conversation", arguments: [
+        "spawn", "review", "compact", "memory", "other", "other-empty", "optional", "optional-null", "negative-depth", "depth-limit",
+        "cli", "unknown", "mismatch", "incomplete", "unknown-kind", "unknown-tag", "spawn-null", "missing-parent", "missing-depth",
+        "invalid-parent", "parent-type", "depth-type", "depth-bool", "depth-fraction", "depth-overflow", "other-null", "multiple-tags",
+        "nickname-type", "role-type", "role-alias-conflict", "path-type", "path-invalid",
+    ])
+    func concurrentSubagentWriter(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-subagent-writer-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let main = root.appendingPathComponent("rollout-\(parentID).jsonl")
+        let child = root.appendingPathComponent("rollout-\(childID).jsonl")
+        let mainHeader = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": parentID, "source": "cli", "model_provider": "custom-provider"]])
+        try (mainHeader + Data([10])).write(to: main)
+        var spawn: [String: Any] = ["parent_thread_id": parentID, "depth": 1]
+        switch scenario {
+        case "missing-parent": spawn.removeValue(forKey: "parent_thread_id")
+        case "missing-depth": spawn.removeValue(forKey: "depth")
+        case "invalid-parent": spawn["parent_thread_id"] = "not-a-uuid"
+        case "parent-type": spawn["parent_thread_id"] = false
+        case "depth-type": spawn["depth"] = "1"
+        case "depth-bool": spawn["depth"] = true
+        case "depth-fraction": spawn["depth"] = 1.5
+        case "depth-overflow": spawn["depth"] = Int64(Int32.max) + 1
+        case "negative-depth": spawn["depth"] = -1
+        case "depth-limit": spawn["depth"] = Int32.max
+        case "optional":
+            spawn["agent_path"] = "/root/worker"
+            spawn["agent_nickname"] = "Worker"
+            spawn["agent_type"] = "researcher"
+        case "optional-null":
+            for key in ["agent_path", "agent_nickname", "agent_role"] {
+                spawn[key] = NSNull()
+            }
+        case "nickname-type": spawn["agent_nickname"] = 1
+        case "role-type": spawn["agent_role"] = false
+        case "role-alias-conflict":
+            spawn["agent_role"] = "worker"
+            spawn["agent_type"] = "worker"
+        case "path-type": spawn["agent_path"] = 1
+        case "path-invalid": spawn["agent_path"] = "/other"
+        default: break
+        }
+        let source: Any = switch scenario {
+        case "cli": "cli"
+        case "unknown": ["future_source": "unknown"]
+        case "review": ["subagent": "review"]
+        case "compact": ["subagent": "compact"]
+        case "memory": ["subagent": "memory_consolidation"]
+        case "other",
+             "other-empty": ["subagent": ["other": scenario == "other" ? "custom" : ""]]
+        case "unknown-kind": ["subagent": "future"]
+        case "unknown-tag": ["subagent": ["future": [:]]]
+        case "spawn-null": ["subagent": ["thread_spawn": NSNull()]]
+        case "other-null": ["subagent": ["other": NSNull()]]
+        case "multiple-tags": ["subagent": ["thread_spawn": spawn, "other": "custom"]]
+        default: ["subagent": ["thread_spawn": spawn]]
+        }
+        var childHeader = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": scenario == "mismatch" ? parentID : childID, "source": source, "model_provider": "custom-provider"]])
+        if scenario != "incomplete" {
+            childHeader.append(10)
+        }
+        try childHeader.write(to: child)
+        let mainWriter = try FileHandle(forWritingTo: main)
+        defer { try? mainWriter.close() }
+        let childWriter = try FileHandle(forWritingTo: child)
+        defer { try? childWriter.close() }
+        let reader = CodexProcessSessionReader()
+        let pid = String(getpid())
+        let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+        let isSubagent = ["spawn", "review", "compact", "memory", "other", "other-empty", "optional", "optional-null", "negative-depth", "depth-limit"].contains(scenario)
+        #expect(await reader.sessionID(processID: pid, runtimeID: runtime) == (isSubagent ? parentID : nil))
+        #expect(await reader.ownsSession(processID: pid, runtimeID: runtime, conversationID: parentID))
+        #expect(await reader.ownsSession(processID: pid, runtimeID: runtime, conversationID: childID) == (scenario == "cli"))
+        try mainWriter.close()
+        if isSubagent {
+            #expect(await reader.sessionID(processID: pid, runtimeID: runtime) == nil)
+        }
+    }
+
+    @MainActor
+    @Test("Identity discovery must not turn a running subagent into an idle Hook Trust check")
+    func runningSubagentBlocksHookTrust() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-subagent-idle-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let main = root.appendingPathComponent("rollout-\(parentID).jsonl")
+        let child = root.appendingPathComponent("rollout-\(childID).jsonl")
+        try (header(parentID) + Data([10]) + event("task_started") + event("task_complete")).write(to: main)
+        let childHeader = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": childID, "source": ["subagent": ["thread_spawn": ["parent_thread_id": parentID, "depth": 1]]]]])
+        try (childHeader + Data([10]) + event("task_started")).write(to: child)
+        let mainWriter = try FileHandle(forWritingTo: main)
+        defer { try? mainWriter.close() }
+        let childWriter = try FileHandle(forWritingTo: child)
+        defer { try? childWriter.close() }
+        let reader = CodexProcessSessionReader()
+        let pid = String(getpid())
+        let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+        #expect(await reader.sessionID(processID: pid, runtimeID: runtime) == parentID)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.windowManager.setPaneStatesForPreview([.init(paneId: "%1", agentSession: .init(paneId: "%1", pluginID: "codex", state: .working))])
+            let screen = try AgentWorkflowTerminalCapture.parse(["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: "\u{1f}") + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n\n\n")
+            let idle = await CodexTurnStateClient.liveValue.isIdle(pid, runtime)
+            #expect(!idle)
+            #expect(coordinator.hookTrustInputIssue(paneID: "%1", screen: screen, composer: CodexPluginCore().hookTrustComposer, nativeTurnCompleted: idle) != nil)
+            try childWriter.close()
+            let completed = await CodexTurnStateClient.liveValue.isIdle(pid, runtime)
+            #expect(completed)
+            #expect(coordinator.hookTrustInputIssue(paneID: "%1", screen: screen, composer: CodexPluginCore().hookTrustComposer, nativeTurnCompleted: completed) == nil)
+        }
     }
 
     @Test("Native FD recovery ignores read-only parent history, rejects ambiguous writers and verifies process lifetime", arguments: [false, true])

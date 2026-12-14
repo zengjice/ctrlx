@@ -1256,8 +1256,15 @@ without process identity are not trusted for restoration. When a Codex pane has
 no valid cached identity (notably a newly forked, idle TUI), the Host inspects only
 its unique main process's writable rollout file via native file-descriptor APIs.
 The bounded first `session_meta` record must identify a CLI conversation and match
-the filename UUID; the same writer and process start identity must still be live
-after reading. Parent IDs in `codex fork` arguments, read-only history files and
+the filename UUID. Only current CLI identity discovery excludes validated
+`source.subagent` rollouts, because busy Codex processes can keep both their main
+and child writers open. Known native variants and their required fields must
+validate; optional fields may be absent. Incomplete, unknown or mismatched
+metadata still blocks an ambiguous lookup; multiple main CLI writers remain
+unverified. Hook Trust's idle check retains the stricter process-wide unique-writer
+requirement, so a completed main turn cannot hide an active child writer.
+The same writer and process start identity must still be live after reading.
+Parent IDs in `codex fork` arguments, read-only history files and
 ambiguous writers are never used. Successful recovery uses the same cache, so
 subsequent reconciliations need no further file-descriptor inspection. A native
 event arriving during recovery always takes precedence. Writes are serialized per pane and
