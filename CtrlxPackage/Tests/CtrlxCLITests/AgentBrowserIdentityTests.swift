@@ -1,3 +1,4 @@
+import CtrlxSimulatorProtocol
 import Darwin
 import Dependencies
 import Foundation
@@ -5,6 +6,15 @@ import Testing
 @testable import CtrlxCLI
 
 struct AgentBrowserIdentityTests {
+    @Test
+    func localCodexRunUsesTheAdvertisedNativeLauncherWithoutChangingTraex() {
+        let codex = SimulatorLaunchClient.invocation("codex", arguments: ["--no-daemon", "resume", "thread"], nativeLauncher: "/private/native_chat.py")
+        #expect(codex.executable == "/usr/bin/python3")
+        #expect(codex.arguments == ["-I", "/private/native_chat.py", "launch", "codex", "--no-daemon", "resume", "thread"])
+        #expect(SimulatorLaunchClient.invocation("traex", arguments: ["--no-daemon"], nativeLauncher: "/private/native_chat.py").executable == "traex")
+        #expect(SimulatorLaunchClient.invocation("codex", arguments: ["--no-daemon"], nativeLauncher: nil).executable == "codex")
+    }
+
     private func process(_ pid: Int32, parent: Int32 = 1, name: String = "codex", start: UInt64 = 100, uid: uid_t = 501) -> AgentBrowserProcess {
         .init(pid: pid, parentPID: parent, uid: uid, executable: "/fixture/\(name)", startSeconds: start, startMicros: 42)
     }
@@ -14,7 +24,7 @@ struct AgentBrowserIdentityTests {
         return .init(inspect: { pid in
             guard let value = table[pid] else { throw AgentBrowserTransport.Failure("Process unavailable") }
             return value
-        })
+        }, nativeTUIParent: { _ in nil })
     }
 
     @Test(arguments: ["codex", "traex", "traecli", "claude", "agy", "home/.local/share/claude/versions/2.1.276", "Caskroom/claude-code/2.1.276/claude"])
@@ -38,6 +48,29 @@ struct AgentBrowserIdentityTests {
         let a = try processes.callingAgent(from: 10, uid: 501)
         let b = try processes.callingAgent(from: 20, uid: 501)
         #expect(a.runtimeKey != b.runtimeKey)
+    }
+
+    @Test
+    func authenticatedNativeServerUsesItsTUIParent() throws {
+        let owner = process(10)
+        let server = process(11, parent: 10)
+        let base = client([owner, server, process(12, parent: 11, name: "sh")])
+        var processes = base
+        processes.nativeTUIParent = { candidate in candidate == server ? owner : nil }
+        #expect(try processes.callingAgent(from: 12, uid: 501) == owner)
+        #expect(try base.callingAgent(from: 12, uid: 501) == server)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CTRLX_NATIVE_CHAT_FIXTURE"] != nil))
+    func nativeChatServerUsesItsOwningTUI() throws {
+        struct Fixture: Decodable { let processID: Int32
+            let runtimeID: String
+        }
+        let path = try #require(ProcessInfo.processInfo.environment["CTRLX_NATIVE_CHAT_FIXTURE"])
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        let record = try #require(AgentNativeProcessRecord.read(directory: "/tmp/ctrlx-native-chat-\(getuid())", processID: fixture.processID, runtimeID: fixture.runtimeID))
+        let client = AgentBrowserProcessClient.liveValue
+        #expect(try client.callingAgent(from: record.serverPID, uid: getuid()).pid == fixture.processID)
     }
 
     @Test(arguments: [
@@ -154,7 +187,7 @@ struct AgentBrowserIdentityTests {
                     let owner = process(after.parentPID, name: "codex", uid: getuid())
                     let ancestry = AgentBrowserProcessClient(inspect: { pid in
                         pid == after.pid ? after : owner
-                    })
+                    }, nativeTUIParent: { _ in nil })
                     #expect(try ancestry.callingAgent(from: after.pid, uid: getuid()) == owner)
                 } else {
                     #expect(try processes.callingAgent(from: after.pid, uid: getuid()).runtimeKey == before.runtimeKey)

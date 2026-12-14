@@ -45,11 +45,11 @@ public struct AgentRestartLaunch: Sendable {
 public extension AgentForkLaunch {
     /// Run both commands under the same scoped environment, after the old Agent
     /// exits. A failed logout must not silently resume the still-signed-in account.
-    func loggingOutFirst(arguments: [String]) -> AgentForkLaunch {
+    func loggingOutFirst(arguments: [String], executable: String? = nil) -> AgentForkLaunch {
         func quote(_ value: String) -> String {
             "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
-        let logout = ([command.command] + arguments).map(quote).joined(separator: " ")
+        let logout = ([executable ?? command.command] + arguments).map(quote).joined(separator: " ")
         let resume = ([command.command] + command.args).map(quote).joined(separator: " ")
         let script = "if \(logout); then exec \(resume); else printf '%s\\n' 'Logout failed. Resume was not started. Check the error above and retry manually.' >&2; exit 1; fi"
         return AgentForkLaunch(

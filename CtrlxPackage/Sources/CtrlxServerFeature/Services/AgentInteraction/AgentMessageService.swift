@@ -206,16 +206,20 @@ actor AgentMessageService {
         }
         do {
             try await store.update(message.id) { $0.status = .writing }
-            try await writer.write(instance: message.instance, file: file, images: [], claim: claim, chatFollowUp: message.chatDelivery == .followUp, authorize: { [occupied, store] in
+            let authorize: @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization = { [occupied, store] in
                 if let issue = try await occupied(message.agentID) {
                     throw AgentWorkflowError(issue)
                 }
                 return try await store.authorize(message.id)
-            }, validate: validate)
+            }
+            let native = message.chatDelivery != nil ? try await writer.writeNativeChat(instance: message.instance, id: message.id, file: file, authorize: authorize) : false
+            if !native {
+                try await writer.write(instance: message.instance, file: file, images: [], claim: claim, chatFollowUp: message.chatDelivery == .followUp, authorize: authorize, validate: validate)
+            }
             try await store.update(message.id) {
                 guard $0.status == .writing else { return }
                 if $0.chatDelivery == .followUp {
-                    // This is a terminal delivery receipt, never a verified Agent answer.
+                    // This is input acceptance, never a verified Agent answer.
                     $0.status = .succeeded
                     $0.completedAt = Date()
                 } else {

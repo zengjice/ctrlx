@@ -2819,20 +2819,55 @@ History parsing runs on the concurrent executor, preserving task cancellation
 without holding the Codex plugin actor. Ordinary image bytes are skipped in
 bulk; raw metadata is reread only if a projected row cannot be recovered.
 
-Sending uses `AgentMessageService` and `AgentInputWriter`, including the existing
-empty-composer check and human-input generation guard. An uncertain send keeps
+Sending uses `AgentMessageService` and `AgentInputWriter`. Native Codex 0.177.4
+executables started through a managed CtrlX zsh shell or an explicit launch use a
+private native Chat channel: the launcher execs the
+original TUI, whose child app-server owns the same conversation. A private Unix
+transport observes the authenticated TUI's thread selection without changing its
+wire bytes; Chat connects directly to that server and submits `turn/start` with
+the durable message ID. This backend connection does not claim human-approval UI
+capability or change the TUI originator. It never resumes another Agent, pastes terminal text,
+clears the Terminal composer, or falls back to keystrokes. Image references also
+become native `localImage` inputs. Chat has its own queue, so terminal typing does
+not wait for the RPC response.
+
+The Host and helper validate the process start identity, direct child server,
+private socket ownership, selected conversation and loaded thread. Native Hook
+receipts and completion verification retain their existing authority. The TUI's
+selected conversation also identifies its rollout writer; unrelated loaded
+threads and ephemeral title generation cannot select a Chat conversation. Resume
+and Fork preserve native launch options and create fresh transports. The server
+and transport survive a Host restart while their TUI remains alive, and stop when
+that process exits. Browser and iOS tool ownership maps only this authenticated
+child back to its TUI; actual nested Agents keep their own identity. Managed
+`ctrlx ios run -- codex` uses the same launcher. Separate process groups keep Ctrl-C directed at the TUI.
+
+Script entrypoints, including the official npm launcher, execute with their
+original arguments and environment before any private runtime is created. They
+may spawn the actual native process under another PID, so they retain normal TUI
+behavior without independent Chat sending. Use a direct native Codex executable
+for the private channel; strict peer and process-identity checks remain unchanged.
+
+Already running embedded sessions, other Codex versions, external `--remote`,
+`--profile`, `--oss`, cloud launches, and user-provided shell aliases/functions
+keep their native TUI behavior but do not
+advertise independent Chat sending. Start a supported session through CtrlX to
+use it. Other agents, Workflows and terminal quick commands retain their existing
+empty-composer checks and human-input generation guards. An uncertain send keeps
 its durable request ID and offers receipt checking; it is never automatically
-replayed. The chat draft is independent of a draft already in the native TUI.
+replayed. Chat and Terminal drafts remain independent.
 For a verified working conversation the Host can advertise `canSendWhileBusy`.
 Chat shows Send for a valid draft and Interrupt when the draft is empty. An
 older Host omits the flag and retains its idle-only send behavior. Before
-writing a follow-up the Host checks the same Agent process, conversation,
-directory, empty native input and human-input generation. A running Chat turn
+writing a follow-up the Host checks the same Agent process, conversation and
+directory. Terminal-based delivery also checks empty input and human-input
+generation. A running Chat turn
 can accept more text after its native submission is confirmed. Workflow
-reservations, questions, drafts and unresolved deliveries still block writes.
+reservations, questions and unresolved deliveries still block writes. Native
+Codex Chat accepts a Terminal draft; terminal-based delivery still rejects it.
 
 The Host submits the follow-up directly to the CLI, which can steer the current
-turn or queue another one. Its request ID records terminal delivery only.
+turn or queue another one. Its request ID records input acceptance only.
 The original reply monitor keeps its turn and native history supplies any new
 messages. A lost write result requires an explicit check before another send.
 

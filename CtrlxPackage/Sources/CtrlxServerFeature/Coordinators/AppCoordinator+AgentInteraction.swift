@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -31,6 +32,23 @@ extension AppCoordinator {
             let live = try await inspectWorkflowInstance(instance)
             guard canOfferChatFollowUp(live) else { throw AgentWorkflowError("The Agent can no longer take a follow-up. Refresh its chat.") }
             return try await inspectWorkflowReadiness(live, chatFollowUp: true)
+        }, inspectNativeChat: { [weak self] instance in
+            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            return try await inspectChatInput(inspectWorkflowInstance(instance))
+        }, submitNativeChat: { instance, id, file, beforeWrite in
+            @Dependency(CodexNativeChatClient.self) var native
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            let receipt = try await native.submit(instance, id, file) { launch in
+                guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
+                    throw AgentWorkflowInputNotWritten(reason: "The Codex process changed. Nothing was sent.")
+                }
+                try beforeWrite(launch)
+            }
+            switch receipt.state {
+            case .accepted: break
+            case .notSent: throw AgentWorkflowInputNotWritten(reason: receipt.issue ?? "Codex rejected this message. Nothing was sent.")
+            case .uncertain: throw AgentWorkflowError(receipt.issue ?? "Codex did not confirm this message. Check its conversation before sending again.")
+            }
         }, submit: { [weak self] instance, file, images, beforeWrite, imagesReady in
             guard let self, let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
                 throw AgentWorkflowError("The Agent plugin is unavailable.")

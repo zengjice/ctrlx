@@ -33,6 +33,7 @@
         var isExecutable: @Sendable (URL) -> Bool = { _ in false }
         var connect: @Sendable (String, @escaping @Sendable (CXSimulatorFrame) -> Void,
             @escaping @Sendable (String) -> Void) throws -> SimulatorTransport
+        var nativeTUIParent: @Sendable (SimulatorProcess) throws -> SimulatorOwner? = { _ in nil }
     }
 
     extension SimulatorSystemClient: DependencyKey {
@@ -48,44 +49,46 @@
             return result
         }
 
-        static let liveValue = Self(
-            inspect: { pid in
-                func info() throws -> proc_bsdinfo {
-                    var value = proc_bsdinfo()
-                    guard
-                        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &value, Int32(MemoryLayout.size(ofValue: value)))
-                            == MemoryLayout.size(ofValue: value)
-                    else {
-                        throw SimulatorFailure("Cannot inspect process \(pid)")
-                    }
-                    return value
-                }
-                let before = try info()
-                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-                let count = proc_pidpath(pid, &path, UInt32(path.count))
-                let pathError = count > 0 ? 0 : errno
-                let kernelName = withUnsafeBytes(of: before.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-                let after = try info()
+        private static func inspectKernel(_ pid: Int32) throws -> SimulatorProcess {
+            func info() throws -> proc_bsdinfo {
+                var value = proc_bsdinfo()
                 guard
-                    before.pbi_uid == after.pbi_uid, before.pbi_start_tvsec == after.pbi_start_tvsec,
-                    before.pbi_start_tvusec == after.pbi_start_tvusec, before.pbi_ppid == after.pbi_ppid,
-                    before.pbi_status != SZOMB, after.pbi_status != SZOMB,
-                    withUnsafeBytes(of: after.pbi_name, { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }) == kernelName
+                    proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &value, Int32(MemoryLayout.size(ofValue: value)))
+                    == MemoryLayout.size(ofValue: value)
                 else {
-                    throw SimulatorFailure("Process identity changed during inspection")
+                    throw SimulatorFailure("Cannot inspect process \(pid)")
                 }
-                let executablePath = count > 0 ? String(bytes: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, encoding: .utf8) : nil
-                guard let executable = AgentExecutableIdentity.resolve(path: executablePath, errorCode: pathError, kernelName: kernelName) else {
-                    throw SimulatorFailure("Cannot read process \(pid) executable (errno \(pathError))")
-                }
-                return SimulatorProcess(
-                    owner: SimulatorOwner(
-                        pid: pid, uid: after.pbi_uid, startSeconds: after.pbi_start_tvsec, startMicros: after.pbi_start_tvusec
-                    ),
-                    parentPID: Int32(after.pbi_ppid),
-                    executable: executable
-                )
-            },
+                return value
+            }
+            let before = try info()
+            var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            let count = proc_pidpath(pid, &path, UInt32(path.count))
+            let pathError = count > 0 ? 0 : errno
+            let kernelName = withUnsafeBytes(of: before.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            let after = try info()
+            guard
+                before.pbi_uid == after.pbi_uid, before.pbi_start_tvsec == after.pbi_start_tvsec,
+                before.pbi_start_tvusec == after.pbi_start_tvusec, before.pbi_ppid == after.pbi_ppid,
+                before.pbi_status != SZOMB, after.pbi_status != SZOMB,
+                withUnsafeBytes(of: after.pbi_name, { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }) == kernelName
+            else {
+                throw SimulatorFailure("Process identity changed during inspection")
+            }
+            let executablePath = count > 0 ? String(bytes: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, encoding: .utf8) : nil
+            guard let executable = AgentExecutableIdentity.resolve(path: executablePath, errorCode: pathError, kernelName: kernelName) else {
+                throw SimulatorFailure("Cannot read process \(pid) executable (errno \(pathError))")
+            }
+            return SimulatorProcess(
+                owner: SimulatorOwner(
+                    pid: pid, uid: after.pbi_uid, startSeconds: after.pbi_start_tvsec, startMicros: after.pbi_start_tvusec
+                ),
+                parentPID: Int32(after.pbi_ppid),
+                executable: executable
+            )
+        }
+
+        static let liveValue = Self(
+            inspect: inspectKernel,
             createDirectory: {
                 try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             },
@@ -112,7 +115,16 @@
             },
             remove: { try FileManager.default.removeItem(at: $0) },
             isExecutable: { FileManager.default.isExecutableFile(atPath: $0.path) },
-            connect: { SimulatorTransport(serviceName: $0, frames: $1, errors: $2) }
+            connect: { SimulatorTransport(serviceName: $0, frames: $1, errors: $2) },
+            nativeTUIParent: { process in
+                guard
+                    URL(fileURLWithPath: process.executable).lastPathComponent == "codex", process.parentPID > 1,
+                    let parent = try? Self.inspectKernel(process.parentPID), URL(fileURLWithPath: parent.executable).lastPathComponent == "codex" else { return nil }
+                guard
+                    let record = AgentNativeProcessRecord.read(directory: "/tmp/ctrlx-native-chat-\(getuid())", processID: parent.owner.pid, runtimeID: parent.owner.key),
+                    record.serverPID == process.owner.pid, record.serverRuntimeID == process.owner.key else { return nil }
+                return parent.owner
+            }
         )
     }
 

@@ -1,7 +1,7 @@
 import ClaudeCodePluginCore
 import CtrlxNetworking
-import Foundation
 import CtrlxPluginProtocol
+import Foundation
 import Testing
 @testable import CodexPluginCore
 
@@ -70,13 +70,31 @@ struct CodexKeystrokesTests {
         #expect(keys.map(\.keys) == [[.escape]])
     }
 
+    private func openPermission(_ core: CodexPluginCore, suggestions: Bool = false) async throws -> String {
+        var payload: [String: Any] = ["hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash", "tool_input": ["command": "git status"]]
+        if suggestions {
+            payload["permission_suggestions"] = [["type": "addRules", "destination": "session", "behavior": "allow", "rules": [["toolName": "Bash", "ruleContent": "git status"]]]]
+        }
+        let event = try #require(await core.handleIngress(.init(pluginID: "codex", context: ["TMUX_PANE": "%fixture"], payload: JSONSerialization.data(withJSONObject: payload))))
+        return try #require(event.state?.openForm?.requestID)
+    }
+
+    @Test("Stale permission replies cannot type into an unrelated Terminal draft")
+    func stalePermissionDoesNotType() async throws {
+        let (core, host) = try await makeCore()
+        await core.deliverResponse(sessionID: "s", requestID: "stale", .permission(decision: .allow, appliedSuggestionID: nil))
+        #expect(await host.allSentKeys.isEmpty)
+        #expect(await host.sentText.isEmpty)
+    }
+
     // MARK: - Permission
 
     @Test("permission allow sends 1")
     func permissionAllow() async throws {
         let (core, host) = try await makeCore()
+        let requestID = try await openPermission(core)
         await core.deliverResponse(
-            sessionID: "s", requestID: "r",
+            sessionID: "s", requestID: requestID,
             .permission(decision: .allow, appliedSuggestionID: nil)
         )
         let keys = await host.allSentKeys
@@ -86,8 +104,9 @@ struct CodexKeystrokesTests {
     @Test("permission allow with a suggestion sends 2 (Accept with Rule)")
     func permissionAllowWithSuggestion() async throws {
         let (core, host) = try await makeCore()
+        let requestID = try await openPermission(core, suggestions: true)
         await core.deliverResponse(
-            sessionID: "s", requestID: "r",
+            sessionID: "s", requestID: requestID,
             .permission(decision: .allow, appliedSuggestionID: "suggestion-0")
         )
         let keys = await host.allSentKeys
@@ -97,8 +116,9 @@ struct CodexKeystrokesTests {
     @Test("permission deny sends Escape")
     func permissionDeny() async throws {
         let (core, host) = try await makeCore()
+        let requestID = try await openPermission(core)
         await core.deliverResponse(
-            sessionID: "s", requestID: "r",
+            sessionID: "s", requestID: requestID,
             .permission(decision: .deny, appliedSuggestionID: nil)
         )
         let keys = await host.allSentKeys
@@ -108,8 +128,9 @@ struct CodexKeystrokesTests {
     @Test("permission denyWithFeedback sends 2, text, Enter")
     func permissionDenyWithFeedback() async throws {
         let (core, host) = try await makeCore()
+        let requestID = try await openPermission(core)
         await core.deliverResponse(
-            sessionID: "s", requestID: "r",
+            sessionID: "s", requestID: requestID,
             .permission(decision: .denyWithFeedback("use tabs"), appliedSuggestionID: nil)
         )
         let texts = await host.sentText
@@ -121,8 +142,9 @@ struct CodexKeystrokesTests {
     @Test("permission denyWithFeedback with a suggestion sends 3, text, Enter")
     func permissionDenyWithFeedbackAndSuggestion() async throws {
         let (core, host) = try await makeCore()
+        let requestID = try await openPermission(core, suggestions: true)
         await core.deliverResponse(
-            sessionID: "s", requestID: "r",
+            sessionID: "s", requestID: requestID,
             .permission(decision: .denyWithFeedback("use spaces"), appliedSuggestionID: "suggestion-0")
         )
         let texts = await host.sentText
@@ -176,8 +198,9 @@ struct CodexKeystrokesTests {
     @Test("permission denyWithFeedback with empty text falls back to Escape")
     func permissionDenyWithEmptyFeedback() async throws {
         let (core, host) = try await makeCore()
+        let requestID = try await openPermission(core)
         await core.deliverResponse(
-            sessionID: "s", requestID: "r",
+            sessionID: "s", requestID: requestID,
             .permission(decision: .denyWithFeedback("   "), appliedSuggestionID: nil)
         )
         let keys = await host.allSentKeys

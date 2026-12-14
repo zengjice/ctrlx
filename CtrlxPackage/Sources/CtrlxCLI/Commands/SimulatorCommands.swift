@@ -15,7 +15,7 @@ struct SimulatorCommand: ParsableCommand {
 struct SimulatorRunCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
-        abstract: "Run Codex or Traex with --no-daemon so tools retain this terminal's process identity"
+        abstract: "Run local Codex or Traex with process-owned tool identity"
     )
     @Argument(parsing: .captureForPassthrough) var command: [String]
 
@@ -40,16 +40,22 @@ struct SimulatorRunCommand: AsyncParsableCommand {
 @DependencyClient
 struct SimulatorLaunchClient: Sendable {
     var run: @Sendable (String, [String]) async throws -> Void
+
+    static func invocation(_ executable: String, arguments: [String], nativeLauncher: String?) -> (executable: String, arguments: [String]) {
+        guard URL(fileURLWithPath: executable).lastPathComponent == "codex", let nativeLauncher, !nativeLauncher.isEmpty else { return (executable, arguments) }
+        return ("/usr/bin/python3", ["-I", nativeLauncher, "launch", executable] + arguments)
+    }
 }
 
 extension SimulatorLaunchClient: DependencyKey {
     static let liveValue = Self(run: { executable, arguments in
-        let pointers = ([executable] + arguments).map { strdup($0) } + [nil]
+        let command = Self.invocation(executable, arguments: arguments, nativeLauncher: ProcessInfo.processInfo.environment["CTRLX_CODEX_CHAT_LAUNCHER"])
+        let pointers = ([command.executable] + command.arguments).map { strdup($0) } + [nil]
         defer { for pointer in pointers {
             free(pointer)
         } }
-        pointers.withUnsafeBufferPointer { buffer in _ = execvp(executable, buffer.baseAddress!) }
-        throw ValidationError("Cannot execute \(executable): \(String(cString: strerror(errno)))")
+        pointers.withUnsafeBufferPointer { buffer in _ = execvp(command.executable, buffer.baseAddress!) }
+        throw ValidationError("Cannot execute \(command.executable): \(String(cString: strerror(errno)))")
     })
 }
 

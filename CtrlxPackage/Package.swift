@@ -58,6 +58,8 @@ func macOnlyTargetDependencies(for target: String) -> [Target.Dependency] {
             return [.argumentParser]
         case "CtrlxCLI":
             return [.argumentParser, .yams, .dependencies, .dependenciesMacros, "CtrlxSimulatorProtocol"]
+        case "CodexPluginCore":
+            return [.target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS]))]
         default:
             return []
         }
@@ -386,7 +388,8 @@ var targets: [Target] = [
             .claudeCodePluginCore,
             .dependencies,
             .dependenciesMacros,
-        ]
+        ] + macOnlyTargetDependencies(for: "CodexPluginCore"),
+        resources: [.copy("Resources/native_chat.py")]
     ),
     .target(
         name: "OpenCodePluginCore",

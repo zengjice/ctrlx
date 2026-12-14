@@ -61,8 +61,14 @@ final class AgentInteractionTestSupport {
     var catalog: AgentRuntimeCatalog!
     var interaction: AgentMessageService!
     var gate = AgentWorkflowInputGate()
+    var nativeChatEnabled = false
+    var nativeWrites: [String] = []
+    var nativeRejected = false
+    var nativeReplyLost = false
+    var duringNativeWrite: (@MainActor @Sendable () async throws -> Void)?
 
-    init(verificationTimeout: Duration = .seconds(60)) async throws {
+    init(verificationTimeout: Duration = .seconds(60), nativeChat: Bool = false) async throws {
+        self.nativeChatEnabled = nativeChat
         try await restartInteraction(verificationTimeout: verificationTimeout)
     }
 
@@ -75,6 +81,30 @@ final class AgentInteractionTestSupport {
             guard let self else { throw CancellationError() }
             return try await self.scan()
         }
+        var nativeInspect: AgentInputWriter.Inspect?
+        var nativeSubmit: AgentInputWriter.NativeSubmit?
+        if nativeChatEnabled {
+            nativeInspect = { [weak self] instance in
+                guard let self, let observed = observations.first(where: { $0.matchesProcess(instance) }) else { throw AgentWorkflowInspectionUnavailable() }
+                var live = observed.instance(hostID: hostID, id: instance.id)
+                if live.readiness == .draft {
+                    live.readiness = .ready
+                }
+                return live
+            }
+            nativeSubmit = { [weak self] _, _, file, authorize in
+                guard let self else { throw CancellationError() }
+                try authorize { }
+                if nativeRejected {
+                    throw AgentWorkflowInputNotWritten(reason: "Native request rejected")
+                }
+                try nativeWrites.append(String(contentsOf: file, encoding: .utf8))
+                try await duringNativeWrite?()
+                if nativeReplyLost {
+                    throw AgentWorkflowError("Native response lost")
+                }
+            }
+        }
         let writer = AgentInputWriter(gate: gate, inspect: { [weak self] instance in
             guard let self, let current = observations.first(where: { $0.matchesProcess(instance) }) else { throw AgentWorkflowInspectionUnavailable() }
             return current.instance(hostID: hostID, id: instance.id)
@@ -85,7 +115,7 @@ final class AgentInteractionTestSupport {
                 live.readiness = .ready
             }
             return live
-        }, submit: { [weak self] _, file, _, authorize, _ in
+        }, inspectNativeChat: nativeInspect, submitNativeChat: nativeSubmit, submit: { [weak self] _, file, _, authorize, _ in
             guard let self else { throw CancellationError() }
             beforeWrite?()
             try authorize { }

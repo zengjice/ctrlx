@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -66,9 +67,10 @@ extension AppCoordinator {
             guard latest.matchesBinding(current) else { throw AgentWorkflowError("The Agent changed while attaching files. Choose them again in its current chat.") }
             return response
         case let .insertCommand(text):
+            let terminal = try await inspectWorkflowInput(current)
             guard
                 AgentQuickCommand.commands(for: current.pluginID).contains(where: { $0.text == text }),
-                current.readiness == .ready, try await messages.availability(current.agentID) == nil else {
+                terminal.readiness == .ready, try await messages.availability(current.agentID) == nil else {
                 throw AgentWorkflowError("Wait for an empty, ready Agent before inserting a native command.")
             }
             if let store = agentWorkflowStore, try await store.snapshot().runs.contains(where: { !$0.status.isTerminal && $0.instances.contains { $0.agentID == current.agentID } }) {
@@ -77,7 +79,7 @@ extension AppCoordinator {
             guard let gate = tmuxService.workflowInputGate else { throw AgentWorkflowError("The terminal input queue is not ready.") }
             try await gate.human(paneID: current.paneID) { @MainActor [self] in
                 let claim = gate.claim(paneID: current.paneID)
-                let live = try await agentChatInstance(request.target)
+                let live = try await inspectWorkflowInput(agentChatInstance(request.target))
                 guard
                     live.matchesBinding(current), live.readiness == .ready,
                     try await messages.availability(live.agentID) == nil else {
@@ -188,7 +190,7 @@ extension AppCoordinator {
             latest = current
         } else {
             // Re-authenticate after asynchronous I/O, independently of discovery.
-            latest = try await inspectWorkflowInstance(current)
+            latest = try await inspectChatInput(inspectWorkflowInstance(current))
         }
         guard current.matchesBinding(latest), current.workingDirectory == latest.workingDirectory else {
             throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.")
@@ -253,8 +255,34 @@ extension AppCoordinator {
         guard
             instance.readiness == .busy, !instance.conversationID.isEmpty, instance.capabilityIssue == nil,
             let pane = windowManager.paneStates[instance.paneID], let session = pane.agentSession,
-            session.state.isActiveWorking, !session.needsHumanResponse, pane.editorSession == nil else { return false }
+            session.state.isActiveWorking, !session.needsHumanResponse else { return false }
+        if instance.pluginID == "codex" {
+            return instance.inputIssue == nil
+        }
+        guard pane.editorSession == nil else { return false }
         return recoveredWorkspaceDrafts.localDrafts(paneID: instance.paneID).isEmpty
+    }
+
+    /// Native Chat has no relationship to the Terminal's composer or cursor.
+    func inspectChatInput(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        guard instance.pluginID == "codex" else { return try await inspectWorkflowReadiness(instance) }
+        var live = instance
+        guard live.capabilityIssue == nil else { return live }
+        @Dependency(CodexNativeChatClient.self) var native
+        guard let binding = await native.binding(live.processID, live.processRuntimeID) else {
+            live.readiness = .unavailable
+            live.inputIssue = "This Codex session does not support independent Chat input. Start a new supported Codex session from CtrlX. Your terminal draft is kept."
+            return live
+        }
+        guard let selected = binding.conversationID, live.conversationID.isEmpty || selected == live.conversationID else {
+            live.readiness = .unavailable
+            live.inputIssue = "Codex is switching conversations. Refresh Chat after it is ready. Your drafts are kept."
+            return live
+        }
+        guard let session = windowManager.paneStates[live.paneID]?.agentSession else { throw AgentWorkflowInspectionUnavailable() }
+        live.inputIssue = nil
+        live.readiness = session.needsHumanResponse ? .awaitingHuman : session.state.isActiveWorking ? .busy : .ready
+        return live
     }
 
     private func validateChatTarget(_ target: AgentChatTarget, instance: AgentWorkflowInstance) throws {
@@ -286,7 +314,7 @@ extension AppCoordinator {
             paneID: pane.paneId, conversationID: conversation, displayName: "\(pane.sessionName) · \(pane.windowName)",
             workingDirectory: pane.currentPath ?? "", capabilities: nil, readiness: .unavailable
         )
-        return try await inspectWorkflowInput(candidate)
+        return try await inspectChatInput(inspectWorkflowInstance(candidate))
     }
 
     func agentChatInstance(_ target: AgentChatTarget) async throws -> AgentWorkflowInstance {
@@ -297,7 +325,7 @@ extension AppCoordinator {
             }), target.conversationID == nil || candidate.conversationID == target.conversationID else {
             throw AgentWorkflowError("The selected Agent conversation is unavailable or changed.")
         }
-        return try await inspectWorkflowInstance(candidate)
+        return try await inspectChatInput(inspectWorkflowInstance(candidate))
     }
 
     func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest, knownPage: UUID? = nil) async throws -> ChatIndexPage {

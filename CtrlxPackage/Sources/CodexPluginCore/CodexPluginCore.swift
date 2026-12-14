@@ -517,11 +517,11 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
     public func commandForLaunch(projectPath _: String, providerID: String?) async throws -> LaunchCommand? {
         guard settings.autoRun else { return nil }
         let provider = try await providerConfiguration(providerID ?? settings.defaultProviderID)
-        return LaunchCommand(
+        return try terminalCommand(LaunchCommand(
             command: settings.commandPath,
             args: provider.arguments + terminalLaunchArguments(),
             env: provider.environment
-        )
+        ))
     }
 
     public func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
@@ -537,11 +537,11 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
         // The fork must read history from the source root; Provider overrides
         // only change how the copied conversation talks to its model endpoint.
         environment[distribution.homeVariable] = root
-        return AgentForkLaunch(command: LaunchCommand(
+        return try AgentForkLaunch(command: terminalCommand(LaunchCommand(
             command: settings.commandPath,
             args: ["fork", sessionID, "-C", projectPath] + provider.arguments + terminalLaunchArguments(),
             env: environment
-        ))
+        )))
     }
 
     public func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
@@ -617,7 +617,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
         guard descriptor.providerID == nil || descriptor.providerID == CodexSettings.builtInProviderID else {
             throw AgentProviderError("Log Out and Log In is not supported for custom API Providers. Do not log out. Update the API key in Settings → Agents → \(distribution.displayName) → Providers.")
         }
-        return try await commandForResume(descriptor).loggingOutFirst(arguments: ["logout"])
+        let launch = try await commandForResume(descriptor)
+        return launch.loggingOutFirst(arguments: ["logout"], executable: CodexNativeChatLaunch.executable(launch.command))
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
@@ -633,13 +634,14 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
             // The native CLI accepts --profile for Resume, but rejects it for app-server.
             !descriptor.arguments.contains("--profile") else { return .init(resume: launch) }
 
+        let nativeCommand = CodexNativeChatLaunch.executable(launch.command)
         let providerArguments = zip(launch.command.args, launch.command.args.dropFirst()).flatMap { flag, value in
             (flag == "-c" || flag == "--config") && value.hasPrefix("model_provider=") ? [flag, value] : []
         }
         @Dependency(CodexAccountClient.self) var account
         return AgentRestartLaunch(resume: launch) { environment in
             do {
-                let probe = LaunchCommand(command: launch.command.command, args: providerArguments, env: environment)
+                let probe = LaunchCommand(command: nativeCommand, args: providerArguments, env: environment)
                 try await account.checkResume(probe, descriptor.projectPath)
             } catch CodexAccountError.workspaceRouting {
                 throw AgentResumeConfigurationError("Codex could not load ChatGPT workspace routing. The current Agent is still running. Check connectivity and retry Exit and Resume.")
@@ -693,11 +695,18 @@ public actor CodexPluginCore: PluginNativePermissionIngress, AgentProviderSelect
                 }
             }
         }
-        return AgentForkLaunch(command: LaunchCommand(
+        return try AgentForkLaunch(command: terminalCommand(LaunchCommand(
             command: executable,
             args: topLevelArguments + [isFork ? "fork" : "resume", descriptor.sessionID, "-C", descriptor.projectPath] + arguments + provider.arguments + terminalTelemetryArguments(),
             env: provider.environment.merging([distribution.homeVariable: root]) { _, root in root }
-        ))
+        )))
+    }
+
+    private func terminalCommand(_ command: LaunchCommand) throws -> LaunchCommand {
+        // Bare commands must still expand user aliases/functions in the login
+        // shell. Managed zsh supplies the native launcher only when none exists.
+        guard distribution == .codex, command.command.hasPrefix("/") else { return command }
+        return try CodexNativeChatLaunch.command(command)
     }
 
     // MARK: - Provider launch configuration

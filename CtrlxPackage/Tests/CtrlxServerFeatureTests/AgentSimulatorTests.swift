@@ -146,6 +146,7 @@
         private func identity(peer: Int32, system: SimulatorSystemClient) async -> JSONRPCResponse {
             await withDependencies {
                 $0[SimulatorSystemClient.self] = system
+                $0[SimulatorSystemClient.self].nativeTUIParent = { _ in nil }
                 $0[ProcessRunner.self] = .previewValue
             } operation: {
                 let service = AgentSimulatorService()
@@ -166,6 +167,7 @@
         private func batch(_ actions: [JSONValue], system: SimulatorSystemClient) async -> JSONRPCResponse {
             await withDependencies {
                 $0[SimulatorSystemClient.self] = system
+                $0[SimulatorSystemClient.self].nativeTUIParent = { _ in nil }
                 $0[ProcessRunner.self] = .previewValue
             } operation: {
                 let service = AgentSimulatorService()

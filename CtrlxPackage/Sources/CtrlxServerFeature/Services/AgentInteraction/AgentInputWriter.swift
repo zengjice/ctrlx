@@ -1,7 +1,7 @@
 import CtrlxNetworking
 import Foundation
 
-/// Final input inspection and the actual write share the human-input queue.
+/// Terminal writes share the human-input queue; native Chat uses its own queue.
 /// Callers persist intent before entering this boundary and own its authorization.
 @MainActor
 final class AgentInputWriter {
@@ -11,12 +11,52 @@ final class AgentInputWriter {
     private let inspect: Inspect
     private let inspectChatFollowUp: Inspect?
     private let submit: Submit
+    typealias NativeSubmit = @MainActor @Sendable (AgentWorkflowInstance, UUID, URL, @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void) async throws -> Void
+    private let inspectNativeChat: Inspect?
+    private let submitNativeChat: NativeSubmit?
+    private let nativeChatGate = AgentWorkflowInputGate()
 
-    init(gate: AgentWorkflowInputGate, inspect: @escaping Inspect, inspectChatFollowUp: Inspect? = nil, submit: @escaping Submit) {
+    init(gate: AgentWorkflowInputGate, inspect: @escaping Inspect, inspectChatFollowUp: Inspect? = nil, inspectNativeChat: Inspect? = nil, submitNativeChat: NativeSubmit? = nil, submit: @escaping Submit) {
         self.gate = gate
         self.inspect = inspect
         self.inspectChatFollowUp = inspectChatFollowUp
         self.submit = submit
+        self.inspectNativeChat = inspectNativeChat
+        self.submitNativeChat = submitNativeChat
+    }
+
+    /// A native RPC has its own serial queue. Terminal typing never revokes it
+    /// and cannot be held behind its network response.
+    func writeNativeChat(instance: AgentWorkflowInstance, id: UUID, file: URL, authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization) async throws -> Bool {
+        guard instance.pluginID == "codex", let inspectNativeChat, let submitNativeChat else { return false }
+        let claim = nativeChatGate.claim(paneID: instance.paneID)
+        var committed = false
+        do {
+            try await nativeChatGate.workflow(claim) { @MainActor in
+                let live = try await inspectNativeChat(instance)
+                guard
+                    live.matchesBinding(instance), live.workingDirectory == instance.workingDirectory,
+                    live.capabilityIssue == nil, live.inputIssue == nil,
+                    live.readiness == .ready || live.readiness == .busy else {
+                    throw AgentWorkflowError(live.inputIssue ?? "The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+                }
+                let authorization = try await authorize()
+                try Task.checkCancellation()
+                try await submitNativeChat(live, id, file) { launch in
+                    try Task.checkCancellation()
+                    try authorization.perform(launch)
+                    committed = true
+                }
+            }
+        } catch let error as AgentWorkflowInputNotWritten {
+            throw error
+        } catch {
+            if !committed {
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+            }
+            throw error
+        }
+        return true
     }
 
     static func validate(_ text: String, instance: AgentWorkflowInstance) throws {

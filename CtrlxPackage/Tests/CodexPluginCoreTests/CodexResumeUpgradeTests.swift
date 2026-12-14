@@ -24,16 +24,16 @@ struct CodexResumeUpgradeTests {
                 modelSelection: hasLiveSelection ? .init(model: "active-model", effort: "medium") : nil
             )
             let command = try await core.commandForFork(sessionID: id, projectPath: "/source/project", inheriting: invocation).command
-            #expect(command.command == "/source/agent")
+            #expect(command.nativeCodexInvocation.command == "/source/agent")
             let expectedOptions = hasLiveSelection
                 ? Array(options.dropFirst(4)) + ["--config", #"model="active-model""#, "--config", #"model_reasoning_effort="medium""#]
                 : options
-            #expect(command.args.starts(with: ["fork", id, "-C", "/source/project"] + expectedOptions))
+            #expect(command.nativeCodexInvocation.args.starts(with: ["fork", id, "-C", "/source/project"] + expectedOptions))
             #expect(command.env[distribution.homeVariable] == "/source/config")
             let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/source/project", invocation: invocation)
             let restored = try JSONDecoder().decode(AgentResumeDescriptor.self, from: JSONEncoder().encode(descriptor))
             let resumed = try await core.commandForResume(restored).command
-            #expect(resumed.args.starts(with: ["resume", id, "-C", "/source/project"] + expectedOptions))
+            #expect(resumed.nativeCodexInvocation.args.starts(with: ["resume", id, "-C", "/source/project"] + expectedOptions))
             #expect(resumed.env[distribution.homeVariable] == "/source/config")
         }
     }
@@ -72,7 +72,7 @@ struct CodexResumeUpgradeTests {
                 #expect(reason?.contains("0.160.x–0.179.x") == true)
                 #expect(descriptor.automaticResumeUnavailableReason == reason)
                 let command = try await core.commandForResume(descriptor).command
-                #expect(Array(command.args.prefix(2)) == ["resume", descriptor.sessionID])
+                #expect(Array(command.nativeCodexInvocation.args.prefix(2)) == ["resume", descriptor.sessionID])
                 #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: "codex-cli 0.167.0") == nil)
             }
         }
@@ -96,8 +96,8 @@ struct CodexResumeUpgradeTests {
         } operation: {
             let core = CodexPluginCore()
             let command = try await core.commandForResume(saved).command
-            #expect(command.command == "/installed/codex")
-            #expect(command.args == ["resume", saved.sessionID, "-C", saved.projectPath] + saved.arguments + ["--dangerously-bypass-hook-trust", "--no-daemon"])
+            #expect(command.nativeCodexInvocation.command == "/installed/codex")
+            #expect(command.nativeCodexInvocation.args == ["resume", saved.sessionID, "-C", saved.projectPath] + saved.arguments + ["--dangerously-bypass-hook-trust", "--no-daemon"])
             #expect(command.env["CODEX_HOME"] == saved.configurationRoot)
             #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: "codex-cli 0.167.0") == nil)
         }

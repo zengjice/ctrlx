@@ -205,6 +205,9 @@
                 guard process.owner.uid == getuid() else { break }
                 let executable = URL(fileURLWithPath: process.executable)
                 if ["codex", "traex", "traecli", "claude", "agy", "opencode", "omp", "pi"].contains(executable.lastPathComponent) {
+                    if executable.lastPathComponent == "codex", let parent = try system.nativeTUIParent(process) {
+                        return parent
+                    }
                     return process.owner
                 }
                 // Claude's native installer resolves its launcher to claude/versions/<version>.

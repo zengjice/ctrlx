@@ -36,6 +36,25 @@ struct TerminalAgentShellIntegrationTests {
         #expect(result.stdoutString.components(separatedBy: "<--no-daemon>").count == 2)
     }
 
+    @Test("Native launcher is used only for managed interactive Codex", arguments: ["", "alias codex='command codex'", "function codex() { command codex \"$@\"; }"])
+    func nativeLauncherKeepsShellOwnership(rc: String) async throws {
+        let fixture = try Fixture(extraRC: rc)
+        defer { fixture.cleanup() }
+        let launcher = fixture.root.appendingPathComponent("native-launch.py")
+        try Data("import os,sys\nprint('NATIVE_LAUNCH', flush=True)\nos.execvp(sys.argv[2],sys.argv[2:])\n".utf8).write(to: launcher)
+        let result = try await fixture.run(defaults: defaults, codexLauncher: launcher.path, command: """
+        __ctrlx_install_codex
+        codex resume exact-session
+        codex --version
+        codex --remote unix:///external.sock
+        """)
+        #expect(result.isSuccess)
+        #expect(result.stdoutString.components(separatedBy: "NATIVE_LAUNCH").count == (rc.isEmpty ? 2 : 1))
+        #expect(result.stdoutString.contains("<resume>\n<exact-session>"))
+        #expect(result.stdoutString.contains("<--version>"))
+        #expect(result.stdoutString.contains("<--remote>\n<unix:///external.sock>"))
+    }
+
     @Test("Maintenance and noninteractive commands do not receive interactive defaults", arguments: [
         "--help", "--version", "-h", "-V", "resume --help", "fork --help",
         "login", "login status", "logout", "plugin list", "mcp list", "features list",
@@ -814,13 +833,23 @@ struct TerminalAgentShellIntegrationTests {
             defaults: [String]?,
             traexDefaults: [String] = [],
             antigravityDefaults: [String] = [],
+            codexLauncher: String? = nil,
             command: String,
             interactive: Bool = true,
             environment: [String: String] = [:]
         ) async throws -> ProcessResult {
             let prefix: String
             if let defaults {
-                let directory = try await TerminalAgentShellFileStore(root: root.appendingPathComponent("generated")).prepare(defaults, traexArguments: traexDefaults, antigravityArguments: antigravityDefaults)
+                let directory: String
+                if let codexLauncher {
+                    let generated = root.appendingPathComponent("generated")
+                    try FileManager.default.createDirectory(at: generated, withIntermediateDirectories: true)
+                    let content = TerminalAgentShellIntegration.zshEnvironment(arguments: defaults, traexArguments: traexDefaults, antigravityArguments: antigravityDefaults, codexLauncher: codexLauncher)
+                    try Data(content.utf8).write(to: generated.appendingPathComponent(".zshenv"))
+                    directory = generated.path
+                } else {
+                    directory = try await TerminalAgentShellFileStore(root: root.appendingPathComponent("generated")).prepare(defaults, traexArguments: traexDefaults, antigravityArguments: antigravityDefaults)
+                }
                 prefix = TerminalAgentShellIntegration.launchPrefix(directory: directory)
             } else {
                 prefix = ""

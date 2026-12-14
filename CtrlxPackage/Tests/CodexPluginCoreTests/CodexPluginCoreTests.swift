@@ -22,7 +22,7 @@ struct CodexPluginCoreTests {
             #expect(descriptor.cliVersion == version)
             #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: version) == nil)
             #expect(core.supportsWorkflowCLI(version))
-            #expect(try await core.commandForResume(descriptor).command.args.last == "--no-daemon")
+            #expect(try await core.commandForResume(descriptor).command.nativeCodexInvocation.args.last == "--no-daemon")
         }
     }
 
@@ -44,10 +44,10 @@ struct CodexPluginCoreTests {
             let encoded = try String(decoding: JSONEncoder().encode(descriptor), as: UTF8.self)
             #expect(!encoded.contains("secret") && !encoded.contains("old-id") && !encoded.contains("otel"))
             let launch = try await core.commandForResume(descriptor)
-            #expect(launch.command.command == "/tools/codex")
-            #expect(launch.command.args == ["resume", id, "-C", "/project"] + descriptor.arguments + (includesHookBypass ? [] : ["--dangerously-bypass-hook-trust"]) + (includesNoDaemon ? [] : ["--no-daemon"]))
-            #expect(launch.command.args.filter { $0 == "--dangerously-bypass-hook-trust" }.count == 1)
-            #expect(launch.command.args.filter { $0 == "--no-daemon" }.count == 1)
+            #expect(launch.command.nativeCodexInvocation.command == "/tools/codex")
+            #expect(launch.command.nativeCodexInvocation.args == ["resume", id, "-C", "/project"] + descriptor.arguments + (includesHookBypass ? [] : ["--dangerously-bypass-hook-trust"]) + (includesNoDaemon ? [] : ["--no-daemon"]))
+            #expect(launch.command.nativeCodexInvocation.args.filter { $0 == "--dangerously-bypass-hook-trust" }.count == 1)
+            #expect(launch.command.nativeCodexInvocation.args.filter { $0 == "--no-daemon" }.count == 1)
             await #expect(throws: AgentResumeConfigurationError.self) {
                 try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: .init(executable: "/tools/codex", arguments: ["--remote", "unix:///private/agent.sock"], configurationRoots: ["CODEX_HOME": "/original/account"]))
             }
@@ -73,8 +73,8 @@ struct CodexPluginCoreTests {
                     return "/Host/original codex"
                 }
             } operation: { try await core.commandForResume(descriptor) }
-            #expect(resumed.command.command == "/tools/codex")
-            #expect(resumed.command.args == ["resume", id, "-C", "/Host/project", "--dangerously-bypass-hook-trust", "--no-daemon"])
+            #expect(resumed.command.nativeCodexInvocation.command == "/tools/codex")
+            #expect(resumed.command.nativeCodexInvocation.args == ["resume", id, "-C", "/Host/project", "--dangerously-bypass-hook-trust", "--no-daemon"])
             #expect(resumed.command.env == ["CODEX_HOME": "/Host/original codex"])
             await #expect(throws: AgentForkError.self) {
                 try await withDependencies {
@@ -100,16 +100,16 @@ struct CodexPluginCoreTests {
             try await core.initialize(makeEnv(settings: JSONEncoder().encode(CodexSettings(commandPath: "/tools/my codex", autoRun: false)), otlpEndpoint: URL(string: "http://127.0.0.1:4318")), host: MockPluginHost())
             let fork = try await core.commandForFork(sessionID: id, projectPath: "/Host/new repo")
             let command = fork.command
-            #expect(command.command == "/tools/my codex")
-            #expect(Array(command.args.prefix(4)) == ["fork", id, "-C", "/Host/new repo"])
-            #expect(command.args.contains("otel.log_user_prompt=false"))
-            #expect(command.args.contains("--dangerously-bypass-hook-trust"))
-            #expect(command.args.filter { $0 == "--no-daemon" }.count == 1)
+            #expect(command.nativeCodexInvocation.command == "/tools/my codex")
+            #expect(Array(command.nativeCodexInvocation.args.prefix(4)) == ["fork", id, "-C", "/Host/new repo"])
+            #expect(command.nativeCodexInvocation.args.contains("otel.log_user_prompt=false"))
+            #expect(command.nativeCodexInvocation.args.contains("--dangerously-bypass-hook-trust"))
+            #expect(command.nativeCodexInvocation.args.filter { $0 == "--no-daemon" }.count == 1)
             #expect(command.env == ["CODEX_HOME": "/Host/custom codex"])
             #expect(fork.unsetEnvironment.isEmpty)
             _ = try await core.applySettings(JSONEncoder().encode(CodexSettings(autoRun: false, exportTelemetry: false)))
             let withoutTelemetry = try await core.commandForFork(sessionID: id, projectPath: "/Host/new repo")
-            #expect(withoutTelemetry.command.args == ["fork", id, "-C", "/Host/new repo", "--dangerously-bypass-hook-trust", "--no-daemon"])
+            #expect(withoutTelemetry.command.nativeCodexInvocation.args == ["fork", id, "-C", "/Host/new repo", "--dangerously-bypass-hook-trust", "--no-daemon"])
             await #expect(throws: AgentForkError.self) { try await core.commandForFork(sessionID: "--last", projectPath: "/repo") }
             await core.shutdown()
         }
@@ -194,11 +194,11 @@ struct CodexPluginCoreTests {
             try await core.initialize(environment, host: MockPluginHost())
 
             let fork = try await core.commandForFork(sessionID: id, projectPath: "/repo", targetProviderID: profile.id)
-            #expect(fork.command.command == "codex")
+            #expect(fork.command.nativeCodexInvocation.command == "codex")
             #expect(fork.command.env["CODEX_HOME"] == "/source/official-codex")
             #expect(fork.command.env["CUSTOM_API_KEY"] == "fixture-key")
             #expect(fork.command.env[AgentProviderEnvironment.markerKey] == profile.id)
-            #expect(fork.command.args == [
+            #expect(fork.command.nativeCodexInvocation.args == [
                 "fork", id, "-C", "/repo",
                 "-c", #"model_provider="custom""#,
                 "-c", #"model_providers.custom.name="Custom API""#,
@@ -274,7 +274,7 @@ struct CodexPluginCoreTests {
             #expect(messages["instructions_template"] as? String == "fixture instructions")
 
             let official = try #require(try await core.commandForLaunch(projectPath: "/repo", providerID: CodexSettings.builtInProviderID))
-            #expect(official.args == ["-c", #"model_provider="openai""#, "--dangerously-bypass-hook-trust", "--no-daemon"])
+            #expect(official.nativeCodexInvocation.args == ["-c", #"model_provider="openai""#, "--dangerously-bypass-hook-trust", "--no-daemon"])
             #expect(official.env == [AgentProviderEnvironment.markerKey: CodexSettings.builtInProviderID])
         }
     }
@@ -353,7 +353,7 @@ struct CodexPluginCoreTests {
             #expect(field == "providers")
             #expect(message.contains("read-only"))
             #expect(await core.providerOptions() == [CodexSettings.builtInProvider])
-            #expect(await core.commandForLaunch(projectPath: "/fixture")?.command == "codex")
+            #expect(await core.commandForLaunch(projectPath: "/fixture")?.nativeCodexInvocation.command == "codex")
         }
         await core.shutdown()
     }
@@ -404,13 +404,13 @@ struct CodexPluginCoreTests {
             let resumed = try await core.commandForResume(descriptor)
             #expect(resumed.command.env["CODEX_HOME"] == "/source/codex")
             #expect(resumed.command.env["CUSTOM_API_KEY"] == "fixture-key")
-            #expect(resumed.command.args.contains(#"model_provider="custom""#))
-            #expect(resumed.command.args.contains(#"model_reasoning_effort="medium""#))
-            #expect(resumed.command.args.contains(catalogArgument(environment: environment, providerID: profile.id)))
-            #expect(!resumed.command.args.contains(#"model_provider="old""#))
-            #expect(!resumed.command.args.contains(#"model_catalog_json="/old/catalog.json""#))
-            #expect(!resumed.command.args.contains("old-model"))
-            #expect(resumed.command.args.contains("custom-model"))
+            #expect(resumed.command.nativeCodexInvocation.args.contains(#"model_provider="custom""#))
+            #expect(resumed.command.nativeCodexInvocation.args.contains(#"model_reasoning_effort="medium""#))
+            #expect(resumed.command.nativeCodexInvocation.args.contains(catalogArgument(environment: environment, providerID: profile.id)))
+            #expect(!resumed.command.nativeCodexInvocation.args.contains(#"model_provider="old""#))
+            #expect(!resumed.command.nativeCodexInvocation.args.contains(#"model_catalog_json="/old/catalog.json""#))
+            #expect(!resumed.command.nativeCodexInvocation.args.contains("old-model"))
+            #expect(resumed.command.nativeCodexInvocation.args.contains("custom-model"))
         }
     }
 
@@ -475,7 +475,7 @@ struct CodexPluginCoreTests {
         try await core.initialize(makeEnv(settings: settings), host: host)
 
         let launch = await core.commandForLaunch(projectPath: "/Users/test/Proj")
-        #expect(launch?.command == "/opt/codex")
+        #expect(launch?.nativeCodexInvocation.command == "/opt/codex")
     }
 
     @Test("commandForLaunch appends -c otel overrides when a receiver endpoint is present")
@@ -489,8 +489,8 @@ struct CodexPluginCoreTests {
         )
 
         let launch = await core.commandForLaunch(projectPath: "/Users/test/Proj")
-        #expect(launch?.command == "codex")
-        let args = launch?.args ?? []
+        #expect(launch?.nativeCodexInvocation.command == "codex")
+        let args = launch?.nativeCodexInvocation.args ?? []
         #expect(args.contains("-c"))
         #expect(args.contains(#"otel.exporter.otlp-http.endpoint="http://127.0.0.1:4318/v1/logs""#))
         #expect(args.contains(#"otel.log_user_prompt=false"#))
@@ -511,8 +511,8 @@ struct CodexPluginCoreTests {
         )
 
         let launch = await core.commandForLaunch(projectPath: "/Users/test/Proj")
-        #expect(launch?.command == "codex")
-        #expect(launch?.args == ["--dangerously-bypass-hook-trust", "--no-daemon"])
+        #expect(launch?.nativeCodexInvocation.command == "codex")
+        #expect(launch?.nativeCodexInvocation.args == ["--dangerously-bypass-hook-trust", "--no-daemon"])
     }
 
     @Test("commandForLaunch omits otel overrides when no receiver endpoint is available")
@@ -523,7 +523,7 @@ struct CodexPluginCoreTests {
         try await core.initialize(makeEnv(settings: settings), host: host) // no endpoint
 
         let launch = await core.commandForLaunch(projectPath: "/Users/test/Proj")
-        #expect(launch?.args == ["--dangerously-bypass-hook-trust", "--no-daemon"])
+        #expect(launch?.nativeCodexInvocation.args == ["--dangerously-bypass-hook-trust", "--no-daemon"])
     }
 
     @Test("commandForLaunch declines when autoRun is off")
@@ -570,7 +570,7 @@ struct CodexPluginCoreTests {
             return
         }
         let launch = await core.commandForLaunch(projectPath: "/x")
-        #expect(launch?.command == "/new/codex")
+        #expect(launch?.nativeCodexInvocation.command == "/new/codex")
     }
 
     @Test("shutdown is safe to call and stops delivery")

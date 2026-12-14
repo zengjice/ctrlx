@@ -1,3 +1,4 @@
+import CodexPluginCore
 import Darwin
 import Foundation
 
@@ -51,7 +52,7 @@ actor CodexProcessSessionReader {
             !Task.isCancelled, let pid = Int32(processID), let conversation = UUID(uuidString: conversationID),
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             let writer = activeRollout(pid: pid, conversationID: conversation), let header = readHeader(writer),
-            Self.sessionID(header: header, path: writer.path) == conversationID,
+            Self.sessionID(header: header, path: writer.path, allowsNativeChat: writer.nativeChat) == conversationID,
             let fd = openRollout(writer) else { return [] }
         defer { close(fd) }
         var before = stat()
@@ -178,7 +179,7 @@ actor CodexProcessSessionReader {
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             let before = activeRollout(pid: pid),
             let header = readHeader(before),
-            let id = Self.sessionID(header: header, path: before.path),
+            let id = Self.sessionID(header: header, path: before.path, allowsNativeChat: before.nativeChat),
             !Task.isCancelled,
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             activeRollout(pid: pid) == before
@@ -201,7 +202,7 @@ actor CodexProcessSessionReader {
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             let writer = activeRollout(pid: pid, conversationID: conversationID),
             let header = readHeader(writer),
-            let sessionID = Self.sessionID(header: header, path: writer.path),
+            let sessionID = Self.sessionID(header: header, path: writer.path, allowsNativeChat: writer.nativeChat),
             conversationID == nil || UUID(uuidString: sessionID) == conversationID,
             readCompletion(writer, abortedOrFailedTurnID: abortedOrFailedTurnID),
             !Task.isCancelled,
@@ -224,7 +225,7 @@ actor CodexProcessSessionReader {
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             let writer = activeRollout(pid: pid, conversationID: id),
             let header = readHeader(writer),
-            Self.sessionID(header: header, path: writer.path) == conversationID,
+            Self.sessionID(header: header, path: writer.path, allowsNativeChat: writer.nativeChat) == conversationID,
             !Task.isCancelled,
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             activeRollout(pid: pid, conversationID: id) == writer
@@ -236,13 +237,24 @@ actor CodexProcessSessionReader {
         let path: String
         let device: UInt32
         let inode: UInt64
+        var nativeChat = false
     }
 
     private func activeRollout(pid: Int32, conversationID: UUID? = nil) -> Rollout? {
-        guard let writers = writableRollouts(pid: pid) else { return nil }
-        let matches = writers.filter { conversationID == nil || Self.filenameID($0.path) == conversationID }
+        let native = AgentSessionIdentityClient.processRuntimeID(String(pid)).flatMap {
+            CodexNativeChatBinding.read(processID: pid, runtimeID: $0)
+        }
+        guard let writers = writableRollouts(pid: native?.serverPID ?? pid) else { return nil }
+        var conversation = conversationID
+        if let native {
+            guard let selected = native.conversationID.flatMap(UUID.init(uuidString:)), conversation == nil || conversation == selected else { return nil }
+            conversation = selected
+        }
+        let matches = writers.filter { conversation == nil || Self.filenameID($0.path) == conversation }
         guard let first = matches.first, matches.allSatisfy({ $0 == first }) else { return nil }
-        return first
+        var writer = first
+        writer.nativeChat = native != nil
+        return writer
     }
 
     private func writableRollouts(pid: Int32) -> [Rollout]? {
@@ -443,11 +455,12 @@ actor CodexProcessSessionReader {
         }
     }
 
-    static func sessionID(header: Data, path: String) -> String? {
+    static func sessionID(header: Data, path: String, allowsNativeChat: Bool = false) -> String? {
         struct Record: Decodable {
             struct Metadata: Decodable {
                 let id: String
                 let source: String
+                let originator: String?
             }
 
             let type: String
@@ -457,7 +470,8 @@ actor CodexProcessSessionReader {
             header.count <= headerLimit,
             let filenameID = filenameID(path),
             let record = try? JSONDecoder().decode(Record.self, from: header),
-            record.type == "session_meta", record.payload.source == "cli",
+            record.type == "session_meta",
+            record.payload.source == "cli" || (allowsNativeChat && record.payload.source == "vscode" && record.payload.originator == "codex-tui"),
             UUID(uuidString: record.payload.id) == filenameID
         else { return nil }
         return record.payload.id

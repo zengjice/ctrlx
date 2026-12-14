@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxPluginProtocol
 import Darwin
@@ -70,7 +71,7 @@ private actor WorkspaceAgentProcessReader {
 
     private struct Startup {
         let executable: String
-        let parsed: WorkspaceAgentProcessArguments.Parsed
+        var parsed: WorkspaceAgentProcessArguments.Parsed
     }
 
     private func invocation(_ startup: Startup, version: String?) -> AgentResumeInvocation {
@@ -100,6 +101,12 @@ private actor WorkspaceAgentProcessReader {
             throw WorkspaceRecoveryError("The Agent startup configuration could not be read.")
         }
         var parsed = try WorkspaceAgentProcessArguments.parse(Data(bytes.prefix(length)))
+        if
+            let binding = CodexNativeChatBinding.read(processID: pid, runtimeID: runtimeID),
+            let index = parsed.arguments.firstIndex(of: "--remote"), index + 1 < parsed.arguments.count,
+            parsed.arguments[index + 1] == "unix://" + (binding.tuiSocketPath ?? binding.socketPath) {
+            parsed.arguments.removeSubrange(index...(index + 1))
+        }
         let executable = removed ? parsed.executable : String(bytes: path.prefix { $0 != 0 }, encoding: .utf8)
         guard let executable, executable.hasPrefix("/") else { throw WorkspaceRecoveryError("The Agent executable could not be identified.") }
         try verifyProcess(processID, runtimeID)

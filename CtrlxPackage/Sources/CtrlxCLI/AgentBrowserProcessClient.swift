@@ -46,6 +46,7 @@ struct AgentBrowserProcess: Equatable, Sendable {
 @DependencyClient
 struct AgentBrowserProcessClient: Sendable {
     var inspect: @Sendable (Int32) throws -> AgentBrowserProcess
+    var nativeTUIParent: @Sendable (AgentBrowserProcess) throws -> AgentBrowserProcess? = { _ in nil }
 
     /// The nearest supported native agent owns the call. A nested agent must never borrow
     /// its parent's group, even if it inherited CTRLX_BROWSER_CONTEXT.
@@ -58,6 +59,10 @@ struct AgentBrowserProcessClient: Sendable {
             guard process.pid == pid, process.uid == uid else { break }
             if process.agentName != nil {
                 try validate(process)
+                if process.agentName == "Codex", let parent = try nativeTUIParent(process) {
+                    try validate(parent)
+                    return parent
+                }
                 return process
             }
             pid = process.parentPID
@@ -75,7 +80,7 @@ struct AgentBrowserProcessClient: Sendable {
 }
 
 extension AgentBrowserProcessClient: DependencyKey {
-    static let liveValue = Self(inspect: { pid in
+    private static func inspectKernel(_ pid: Int32) throws -> AgentBrowserProcess {
         func info() throws -> proc_bsdinfo {
             var value = proc_bsdinfo()
             guard
@@ -109,5 +114,17 @@ extension AgentBrowserProcessClient: DependencyKey {
             executable: executable,
             startSeconds: after.pbi_start_tvsec, startMicros: after.pbi_start_tvusec
         )
+    }
+
+    static let liveValue = Self(inspect: inspectKernel, nativeTUIParent: { process in
+        guard
+            process.agentName == "Codex", process.parentPID > 1,
+            let parent = try? Self.inspectKernel(process.parentPID), parent.agentName == "Codex" else { return nil }
+        let parentRuntime = "\(parent.uid):\(parent.pid):\(parent.startSeconds):\(parent.startMicros)"
+        let childRuntime = "\(process.uid):\(process.pid):\(process.startSeconds):\(process.startMicros)"
+        guard
+            let record = AgentNativeProcessRecord.read(directory: "/tmp/ctrlx-native-chat-\(getuid())", processID: parent.pid, runtimeID: parentRuntime),
+            record.serverPID == process.pid, record.serverRuntimeID == childRuntime else { return nil }
+        return parent
     })
 }
