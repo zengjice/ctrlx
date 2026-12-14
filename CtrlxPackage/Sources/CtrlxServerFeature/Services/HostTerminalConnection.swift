@@ -217,6 +217,7 @@ actor HostTerminalConnection {
             let requestEpoch = epoch
             let started = ContinuousClock.now
             let response: CommandResponseMessage
+            var layoutChanged = false
             do {
                 switch command.command {
                 case let .startTerminalStream(spec):
@@ -232,7 +233,9 @@ actor HostTerminalConnection {
                     await streams?.stopStreaming(paneId: command.paneId, viewerId: viewerID, leaseId: spec.leaseId)
                     response = .success(for: command.id)
                 default:
-                    response = await executor?.executeTerminal(command) ?? .failure(for: command.id, error: "Host unavailable.")
+                    let result = await executor?.executeTerminal(command)
+                    response = result?.response ?? .failure(for: command.id, error: "Host unavailable.")
+                    layoutChanged = result?.layoutChanged == true
                 }
             } catch {
                 response = .failure(for: command.id, error: error.localizedDescription)
@@ -242,7 +245,7 @@ actor HostTerminalConnection {
                 let replying = ContinuousClock.now
                 _ = await sendEncrypted(.commandResponse(response))
                 HostTerminalRequestMetrics.record(command, stage: "replyForwarded", since: replying)
-                if active, ready, requestEpoch == epoch, response.success, case .resizeTmuxPane = command.command {
+                if active, ready, requestEpoch == epoch, response.success, layoutChanged {
                     pendingFit = .init(command: command, admittedAt: .now, epoch: requestEpoch)
                     startFitProjection()
                 }

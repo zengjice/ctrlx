@@ -127,6 +127,17 @@ Mac and iOS discard frames for an obsolete lease; capable Hosts cannot fall back
 to untagged frames. The optional fields preserve old-peer decoding and the
 legacy Host path.
 
+Each Mac workbench retains at most two recently detached remote terminal views
+for 60 seconds without further navigation. Their existing subscriptions remain
+live, so returning does not request another bootstrap or rebuild SwiftTerm's
+buffer. Hidden views cannot receive user input, handle clipboard updates or own
+quick actions. Eviction, inactivity expiry and workbench teardown stop their
+leases. Reuse requires the same connection object, pair, connection epoch and
+verified workspace pane identity, a ready stream, the latest local lease for that
+connection/pane and a lease-capable Host. Moving a pane between workbenches cannot
+revive its predecessor's cached subscription;
+legacy or unready terminals follow the normal teardown path.
+
 A start request also keeps its original workspace pane binding. Guarded capture
 checks the server incarnation and persistent pane ID in the same tmux command
 batch as history, visible cells and cursor. Bootstrap boundaries and completion

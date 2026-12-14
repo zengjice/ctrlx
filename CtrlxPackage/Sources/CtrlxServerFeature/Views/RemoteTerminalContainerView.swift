@@ -597,7 +597,8 @@ enum RemoteStreamState: Equatable {
 // MARK: - NSViewRepresentable
 
 /// NSViewRepresentable that wraps an InteractiveTerminalView for remote terminal streaming.
-private struct RemoteTerminalNSView: NSViewRepresentable {
+struct RemoteTerminalNSView: NSViewRepresentable {
+    @Environment(\.remoteTerminalViewCache) private var retainedViews
     @Environment(\.terminalQuickActions) private var quickActions
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.terminalViewportInteraction) private var viewportInteraction
@@ -629,7 +630,21 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     let onFileDrop: @MainActor ([URL]) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        let key = RemoteTerminalRetentionKey.current(connection: connection, paneID: paneId)
+        let cached = key.flatMap { retainedViews?.take($0) }
+        let coordinator: Coordinator
+        if let cached, let key, cached.canReuse(for: key) {
+            coordinator = cached
+        } else {
+            cached?.stop()
+            coordinator = Coordinator()
+        }
+        coordinator.retention = retainedViews
+        coordinator.retentionKey = key
+        if let key {
+            retainedViews?.claim(coordinator, for: key)
+        }
+        return coordinator
     }
 
     func makeNSView(context: Context) -> InteractiveTerminalView {
@@ -742,7 +757,13 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: InteractiveTerminalView, coordinator: Coordinator) {
-        coordinator.stop()
+        let reusable = coordinator.retentionKey.map { coordinator.canReuse(for: $0) } == true
+        coordinator.detachPresentation()
+        if let retention = coordinator.retention, let key = coordinator.retentionKey {
+            retention.release(coordinator, for: key, reusable: reusable)
+        } else {
+            coordinator.stop()
+        }
     }
 
     // MARK: - Coordinator
@@ -750,6 +771,8 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
     @MainActor
     final class Coordinator: @unchecked Sendable {
         let terminalView: InteractiveTerminalView
+        weak var retention: RemoteTerminalViewCache?
+        var retentionKey: RemoteTerminalRetentionKey?
         @Dependency(ClipboardClient.self) private var clipboard
 
         private var paneId: String?
@@ -759,6 +782,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         private var streamSubscriptionId: UUID?
         private var streamAttemptId: UUID?
         private var activeLeaseId: UUID?
+        private var leaseScope: RemoteTerminalLeaseScope?
         private var streamState: RemoteStreamState = .connecting
         private var isTerminalPresented = true
         private var columns = 80
@@ -778,6 +802,18 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         private var recoveryPolicy = TerminalStreamRecoveryPolicy()
         private var onStateChange: (@MainActor (RemoteStreamState, Int, Int) -> Void)?
         private var onTitleChange: (@MainActor (String) -> Void)?
+        private var lastTitle: String?
+
+        isolated deinit {
+            if let leaseScope, let activeLeaseId {
+                RemoteTerminalStreamLeases.release(activeLeaseId, for: leaseScope)
+            }
+        }
+
+        private var ownsStreamLease: Bool {
+            guard let leaseScope, let activeLeaseId else { return false }
+            return RemoteTerminalStreamLeases.contains(activeLeaseId, for: leaseScope)
+        }
 
         private var keystrokeDebouncer: KeystrokeDebouncer?
         private lazy var keyCoalescer = KeystrokeCoalescer { [weak self] batch in
@@ -811,6 +847,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             onStateChange: @MainActor @escaping (RemoteStreamState, Int, Int) -> Void,
             onTitleChange: @MainActor @escaping (String) -> Void
         ) {
+            let reusingStream = self.paneId == paneId && connection === initialConnection && streamSubscriptionId != nil
             self.paneId = paneId
             connection = initialConnection
             self.onStateChange = onStateChange
@@ -820,7 +857,8 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             quickActionEndpoint = TerminalQuickActionEndpoint(
                 hostID: initialConnection.id, paneID: paneId,
                 isVisible: { [weak self] in
-                    guard let view = self?.terminalView else { return false }
+                    guard let self, ownsStreamLease else { return false }
+                    let view = terminalView
                     return view.window != nil && !view.isHiddenOrHasHiddenAncestor
                 },
                 terminalText: { [weak self] in
@@ -828,10 +866,11 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                     return VoiceInputContext.recentTerminalText(self.terminalView.getTerminal())
                 },
                 enqueue: { [weak self] keys in
-                    guard let self else { return }
+                    guard let self, ownsStreamLease else { return }
                     self.keyCoalescer.enqueueImmediately(keys)
                 }
             )
+            quickActionEndpoint?.isReady = streamState == .streaming
 
             updateFont(name: settings.fontName, size: CGFloat(settings.fontSize))
             terminalView.applyTheme(settings.theme)
@@ -841,6 +880,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 guard
                     let self,
                     streamState == .streaming,
+                    ownsStreamLease,
                     let connection,
                     connection.isHostConnected
                 else { return }
@@ -850,7 +890,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
 
             terminalView.onExpandCodexQuestions = { [weak self] count, questionID in
                 guard
-                    let self, self.streamState == .streaming,
+                    let self, self.streamState == .streaming, self.ownsStreamLease, self.isTerminalPresented,
                     let paneID = self.paneId, let connection = self.connection,
                     connection.isHostConnected, connection.isRelayConnected
                 else { return false }
@@ -873,6 +913,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 guard
                     let self,
                     streamState == .streaming,
+                    ownsStreamLease,
                     let connection,
                     connection.isHostConnected
                 else { return }
@@ -882,15 +923,27 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             }
 
             // Subscribe to terminal stream for this specific pane
-            let subscriptionId = initialConnection.subscribeToTerminalStream(paneId: paneId) { [weak self] message in
-                self?.handleStreamMessage(message)
+            if !reusingStream {
+                streamSubscriptionId = initialConnection.subscribeToTerminalStream(paneId: paneId) { [weak self] message in
+                    self?.handleStreamMessage(message)
+                }
+            } else {
+                // The retry counter belongs to the new SwiftUI presentation.
+                lastRetryGeneration = retryGeneration
             }
-            streamSubscriptionId = subscriptionId
 
             synchronizeStream(
                 isHostConnected: isHostConnected,
                 retryGeneration: retryGeneration
             )
+            if reusingStream {
+                Task { @MainActor [weak self] in
+                    self?.notifyStateChange()
+                    if let self, let lastTitle {
+                        self.onTitleChange?(lastTitle)
+                    }
+                }
+            }
         }
 
         func synchronizeStream(isHostConnected: Bool, retryGeneration: Int) {
@@ -925,7 +978,17 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             terminalView.isHidden = !isPresented || streamState != .streaming
         }
 
-        func stop() {
+        func canReuse(for key: RemoteTerminalRetentionKey) -> Bool {
+            guard let connection, let paneId else { return false }
+            return retentionKey == key && RemoteTerminalRetentionKey.current(connection: connection, paneID: paneId) == key
+                && streamState == .streaming && streamSubscriptionId != nil && ownsStreamLease && pendingResetState == nil
+        }
+
+        func detachPresentation() {
+            updateVisibility(isPresented: false)
+            terminalView.autoFocusEnabled = false
+            onStateChange = nil
+            onTitleChange = nil
             terminalView.cancelVoiceInputPress()
             terminalView.voiceInputRouter = nil
             terminalView.voiceInputEndpoint = nil
@@ -935,10 +998,13 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 let router = quickActionRouter
                 Task { @MainActor in router?.retire(endpoint) }
             }
+            quickActionEndpoint = nil
+            quickActionRouter = nil
             terminalView.onBecomeFirstResponder = nil
             terminalView.onFocusRestored = nil
             terminalView.onRawInput = nil
             terminalView.onInput = nil
+            terminalView.onExpandCodexQuestions = nil
             terminalView.onImagePaste = nil
             terminalView.onNotePaste = nil
             terminalView.onFileDrop = nil
@@ -950,6 +1016,10 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
             keystrokeDebouncer?.cancelAll()
             keystrokeDebouncer = nil
             keyCoalescer.reset()
+        }
+
+        func stop() {
+            detachPresentation()
             feedCoalescer.discardPending()
 
             streamTask?.cancel()
@@ -982,6 +1052,9 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                         paneId: id
                     )
                 }
+            }
+            if let leaseScope, let activeLeaseId {
+                RemoteTerminalStreamLeases.release(activeLeaseId, for: leaseScope)
             }
             activeLeaseId = nil
         }
@@ -1070,6 +1143,11 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         }
 
         private func beginStreamAttempt(leaseId: UUID) -> UUID {
+            if let connection, let paneId {
+                let scope = RemoteTerminalLeaseScope(connection: ObjectIdentifier(connection), paneID: paneId)
+                RemoteTerminalStreamLeases.claim(leaseId, for: scope)
+                leaseScope = scope
+            }
             keystrokeDebouncer?.cancelAll()
             keystrokeDebouncer = nil
             keyCoalescer.reset()
@@ -1113,7 +1191,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         }
 
         func enqueueNotePaste(_ content: RoomNoteContent) {
-            guard streamState == .streaming, let paneId, let connection, connection.isHostConnected else { return }
+            guard isTerminalPresented, ownsStreamLease, streamState == .streaming, let paneId, let connection, connection.isHostConnected else { return }
             keyCoalescer.flushPending()
             if keystrokeDebouncer == nil {
                 keystrokeDebouncer = makeInputQueue(paneID: paneId, connection: connection)
@@ -1128,6 +1206,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         /// instead of competing with terminal rendering on a 10 ms timer.
         private func enqueueKeySend(keys: [TmuxKey]) {
             guard
+                isTerminalPresented, ownsStreamLease,
                 streamState == .streaming,
                 let paneId,
                 let connection,
@@ -1141,7 +1220,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
 
         /// Forwards raw bytes (mouse escape sequences) to the host via the relay.
         private func enqueueRawInput(data: Data, connection: ViewerConnection) {
-            guard let paneId else { return }
+            guard isTerminalPresented, ownsStreamLease, let paneId else { return }
             if keystrokeDebouncer == nil {
                 keystrokeDebouncer = makeInputQueue(paneID: paneId, connection: connection)
             }
@@ -1152,6 +1231,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
 
         private func handleStreamMessage(_ message: TerminalStreamMessage) {
             guard
+                ownsStreamLease,
                 message.matchesLease(
                     activeLeaseId,
                     requiresLease: connection?.relayClient.workspaceInputState.supportsStreamIdentity == true
@@ -1253,6 +1333,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
                 }
 
             case let .titleChange(change):
+                lastTitle = change.title
                 onTitleChange?(change.title)
 
             case .notification:
@@ -1404,7 +1485,7 @@ private struct RemoteTerminalNSView: NSViewRepresentable {
         /// Sets the system clipboard if this terminal's window is the key window
         /// and the app is active.
         private func applyClipboardIfFocused(_ content: String) {
-            guard NSApp.isActive else { return }
+            guard ownsStreamLease, isTerminalPresented, !terminalView.isHiddenOrHasHiddenAncestor, NSApp.isActive else { return }
             // Check if the terminal view's window is key
             guard terminalView.window?.isKeyWindow == true else { return }
             clipboard.setString(content)

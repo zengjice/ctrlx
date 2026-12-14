@@ -414,6 +414,14 @@ The Host checks that identity in the tmux queue both when reading the layout and
 when applying the resize. A restarted server or reused window ID rejects the old
 plan; selecting another pane in the same live window does not. Viewer automatic
 Fit waits for usable identity metadata before consuming its pending request.
+
+The Host still verifies live tmux geometry for every Fit, including tab activation;
+a Viewer cache cannot establish that another device has not resized the window.
+If the verified window already has the requested dimensions, the Host returns
+without a full pane-catalog/UI refresh or state broadcast caused by that Fit.
+Committed pane dimensions still reach the terminal runtime, repairing a stale
+stream's sizing when necessary. A changed Fit retains its guarded resize and
+coalesced UI projection.
 The click waits for the system double-click interval and excludes drag/word/row
 selection, links, modifiers, voice holds and IME composition. Mouse-reporting
 Agents such as Codex still receive their complete press/release before the delayed

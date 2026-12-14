@@ -2795,11 +2795,13 @@ final public class TmuxService {
 
     /// Local and Viewer Fit keep the current split tree and relative sizes.
     public func fitWindow(_ target: String, width: Int, height: Int, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
-        _ = try await commitWindowFit(target, width: width, height: height, expectedWorkspacePane: expectedWorkspacePane)
-        await refreshPanes()
+        let result = try await commitWindowFit(target, width: width, height: height, expectedWorkspacePane: expectedWorkspacePane)
+        if result.changed {
+            await refreshPanes()
+        }
     }
 
-    nonisolated func commitWindowFit(_ target: String, width: Int, height: Int, expectedWorkspacePane: WorkspacePaneIdentity?) async throws -> [FittedTerminalPane] {
+    nonisolated func commitWindowFit(_ target: String, width: Int, height: Int, expectedWorkspacePane: WorkspacePaneIdentity?) async throws -> CommittedTerminalFit {
         let snapshot = try await runWorkspaceCommand([[
             "display-message", "-p", "-t", target, "#{window_id}\t#{window_layout}",
         ]], target: target, identity: expectedWorkspacePane, scope: .window)
@@ -2811,7 +2813,8 @@ final public class TmuxService {
             throw TmuxError.commandFailed(message: "Terminal size cannot fit the current pane layout")
         }
         var commands: [[String]] = []
-        if layout.width != width || layout.height != height {
+        let changed = layout.width != width || layout.height != height
+        if changed {
             commands += [
                 ["resize-window", "-t", fields[0], "-x", String(width), "-y", String(height)],
                 ["select-layout", "-t", fields[0], fitted],
@@ -2822,7 +2825,7 @@ final public class TmuxService {
         let result = try await runWorkspaceCommand(commands, target: fields[0], identity: expectedWorkspacePane, scope: .window)
         let panes = try result.stdoutString.split(separator: "\n").map { try FittedTerminalPane(line: String($0)) }
         guard !panes.isEmpty else { throw TmuxError.commandFailed(message: "Terminal resized but its dimensions could not be verified. Check the tab before retrying.") }
-        return panes
+        return CommittedTerminalFit(panes: panes, changed: changed)
     }
 
     /// Splits a tmux pane in the given direction
@@ -4216,6 +4219,11 @@ final public class TmuxService {
 }
 
 /// Authoritative geometry committed by one guarded Fit operation.
+struct CommittedTerminalFit: Sendable {
+    let panes: [FittedTerminalPane]
+    let changed: Bool
+}
+
 public struct FittedTerminalPane: Sendable {
     let serverID: String
     let paneID: String

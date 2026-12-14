@@ -393,6 +393,7 @@ public struct MainView: View {
     @State private var selectedWindow: LocalTmuxWindow?
     @State private var selectedLocalRoomName: String?
     @State private var terminalQuickActions = TerminalQuickActionRouter()
+    @State private var remoteTerminalViews = RemoteTerminalViewCache()
     @State private var chatPresentation = AgentChatPresentation()
     @State private var agentBrowserWorkspace = AgentBrowserWorkspace()
     @State private var simulatorWorkspace = SimulatorWorkspace()
@@ -586,6 +587,7 @@ public struct MainView: View {
             ))
             .environment(\.workbenchWindowID, detachedWorkspace?.id)
             .environment(\.terminalQuickActions, terminalQuickActions)
+            .environment(\.remoteTerminalViewCache, remoteTerminalViews)
             .environment(\.agentChatPresentation, chatPresentation)
             .environment(\.agentChatEnabled, settings.experimentalAgentChatEnabled)
             .environment(\.agentChatQuickPhrases, settings.quickPhrases)
@@ -611,6 +613,7 @@ public struct MainView: View {
             .onChange(of: selectedRemoteWindowId) { pendingFileLink = nil }
             .onChange(of: selectedRemoteRoom) { pendingFileLink = nil }
             .onDisappear {
+                remoteTerminalViews.removeAll()
                 artifactPreviewWindow?.close()
                 artifactPreviewWindow = nil
             }

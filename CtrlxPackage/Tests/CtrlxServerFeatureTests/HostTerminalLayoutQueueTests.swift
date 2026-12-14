@@ -12,7 +12,7 @@
     @Suite("Host layout replies during Fit refresh", .timeLimit(.minutes(1)), .dependency(SecretsService.inMemory()), .dependency(RelayCredentials.inMemory()))
     @MainActor
     struct HostTerminalLayoutQueueTests {
-        enum Completion: CaseIterable { case refresh, disconnect, replacePeer }
+        enum Completion: CaseIterable, Sendable { case refresh, disconnect, replacePeer, unchanged }
 
         @Test(arguments: [false, true], Completion.allCases)
         func fitRefreshDoesNotHoldRequests(supportsTransport: Bool, completion: Completion) async throws {
@@ -24,7 +24,8 @@
                         return ProcessResult(exitCode: 0, stdout: Data("@1\t80x24,0,0,1\n".utf8), stderr: Data())
                     }
                     if arguments.contains("list-panes") {
-                        return ProcessResult(exitCode: 0, stdout: Data("1:1\t%1\t80\t24\n".utf8), stderr: Data())
+                        let geometry = completion == .unchanged ? "80\t24" : "100\t30"
+                        return ProcessResult(exitCode: 0, stdout: Data("1:1\t%1\t\(geometry)\n".utf8), stderr: Data())
                     }
                     throw CocoaError(.fileReadUnknown)
                 }
@@ -79,9 +80,20 @@
                         publicKey: crypto.publicKey.base64EncodedString(), publicKeyId: crypto.keyId
                     )
                     try await wait { host.isViewerConnected }
-                    let first = fit()
+                    let first = completion == .unchanged
+                        ? CommandMessage(paneId: "%1", command: .resizeTmuxPane(.init(width: 80, height: 24, userInitiated: true))) : fit()
                     try await relay.sendCommand(first)
-                    try await wait { hasResponse(first.id, relay: relay) && refresh.started == 1 }
+                    try await wait { hasResponse(first.id, relay: relay) && (completion == .unchanged || refresh.started == 1) }
+                    if completion == .unchanged {
+                        try await relay.sendCommand(.init(paneId: "%1", command: .sendRawInput(.init(data: Data("barrier".utf8)))))
+                        try await wait { await inputs.value == 1 }
+                        try await Task.sleep(for: .milliseconds(50))
+                        #expect(refresh.started == 0)
+                        await host.disconnect()
+                        await app.server.shutdown()
+                        try await app.asyncShutdown()
+                        return
+                    }
 
                     let layout = CommandMessage(paneId: "", command: SetSharedTerminalLayout(sessionName: "fixture", leftWindowId: "@1").commandType)
                     try await relay.sendCommand(layout)
@@ -120,7 +132,10 @@
                             let replacementFit = fit()
                             try await relay.sendCommand(replacementFit)
                             try await relay.sendCommand(.init(paneId: "%1", command: .sendRawInput(.init(data: Data("replacement".utf8)))))
-                            try await wait { await inputs.value == 3 }
+                            try await wait {
+                                let count = await inputs.value
+                                return count == 3 && hasResponse(replacementFit.id, relay: relay)
+                            }
                             #expect(hasResponse(replacementFit.id, relay: relay))
                             #expect(refresh.started == 1)
                         }
@@ -151,7 +166,7 @@
         }
 
         private func fit() -> CommandMessage {
-            .init(paneId: "%1", command: .resizeTmuxPane(.init(width: 80, height: 24, userInitiated: true)))
+            .init(paneId: "%1", command: .resizeTmuxPane(.init(width: 100, height: 30, userInitiated: true)))
         }
 
         private func hasResponse(_ id: UUID, relay: RelayStreamTestPeer) -> Bool {

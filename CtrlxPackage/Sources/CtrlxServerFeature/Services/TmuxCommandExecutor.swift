@@ -36,16 +36,16 @@ public actor TmuxCommandExecutor {
     }
 
     /// Terminal I/O has no dependency on an observable Host UI model refresh.
-    func executeTerminal(_ command: CommandMessage) async -> CommandResponseMessage {
+    func executeTerminal(_ command: CommandMessage) async -> (response: CommandResponseMessage, layoutChanged: Bool) {
         if case let .resizeTmuxPane(spec) = command.command {
-            guard spec.userInitiated == true else { return .failure(for: command.id, error: "Terminal resize requires explicit user action") }
+            guard spec.userInitiated == true else { return (.failure(for: command.id, error: "Terminal resize requires explicit user action"), false) }
             do {
-                let dimensions = try await tmuxService.commitWindowFit(command.paneId, width: spec.width, height: spec.height, expectedWorkspacePane: command.expectedWorkspacePane)
-                await didFit(dimensions)
-                return .success(for: command.id)
-            } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                let result = try await tmuxService.commitWindowFit(command.paneId, width: spec.width, height: spec.height, expectedWorkspacePane: command.expectedWorkspacePane)
+                await didFit(result.panes)
+                return (.success(for: command.id), result.changed)
+            } catch { return (.failure(for: command.id, error: error.localizedDescription), false) }
         }
-        return await execute(command)
+        return (await execute(command), false)
     }
 
     // MARK: - Command Execution
