@@ -7,6 +7,13 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.37 — Native Codex input in Agent Chat
+
+- Send messages from Agent Chat through the native Codex runtime and answer
+  supported Codex questions directly in Chat.
+- Keep the conversation position stable on the first scroll in Agent Chat.
+- Verify the parent Codex conversation when forking with active subagents.
+
 ## 3.1.36 — Voice input and Agent recovery
 
 - Detect when the microphone stops delivering usable audio and show how to
