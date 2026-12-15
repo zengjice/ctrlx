@@ -91,17 +91,18 @@ actor OrbieStore {
         return record
     }
 
-    func authorizesFolderTrust(messageID: UUID, original: AgentWorkflowInstance, process: AgentProcessBinding) throws -> Bool {
+    func authorizesFolderTrust(messageID: UUID, original: AgentWorkflowInstance, process: AgentProcessBinding, atStartup: Bool = false) throws -> Bool {
         let record = try load()
         let folder = paths.orbieDirectory
         guard
             record.enabled, record.hostID == original.hostID, record.messageIDs.last == messageID,
+            !atStartup || record.pendingMessageID == nil,
             let creation = record.creation, creation.pluginID == original.pluginID,
             original.workspacePane.isSamePane(as: creation.pane),
             creation.directory == folder.path, original.workingDirectory == folder.path,
             let binding = record.binding, binding.workingDirectory == folder.path,
             // The first receipt can bind the message before the role refreshes.
-            binding.matchesProcess(original) || process.matches(binding),
+            (!atStartup && binding.matchesProcess(original)) || process.matches(binding),
             !original.conversationID.isEmpty,
             binding.conversationID.isEmpty || binding.matchesConversation(original) else { return false }
         // Never grant persistent trust through a redirected or shared directory.

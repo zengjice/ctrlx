@@ -202,6 +202,7 @@
         @ObservationIgnored var agentRoleRecovery: AgentRoleRecovery?
         @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
+        @ObservationIgnored var agentMessageAutoResume: AgentMessageAutoResume?
         @ObservationIgnored let agentChatReadChecks = AgentChatReadChecks()
         @ObservationIgnored var agentChatHistory = AgentChatHistory()
         @ObservationIgnored var agentChatIndex: AgentChatIndex?
@@ -663,6 +664,7 @@
             await setupWorkspaceRecovery()
             await setupConnectedViewerManager()
             workspaceAgentDiscoveryComplete = true
+            await handleOrbieStartupFolderTrust()
             // Start update triggers only now: setupConnectedViewerManager's
             // initial refreshPanes/detectAgentPanes pass has populated the pane
             // states that hasActiveSessions consults, so the launch-time check

@@ -81,6 +81,8 @@ extension AppCoordinator {
             },
             onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-auto-resume").error("\($0)") }
         )
+        await automaticResume.prepareStartupFolderTrust(orbie: OrbieStore(paths: paths, hostID: hostID))
+        agentMessageAutoResume = automaticResume
         let messages = AgentMessageService(
             store: messageStore,
             catalog: catalog,
