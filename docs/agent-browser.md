@@ -1089,6 +1089,9 @@ The build script uses the verified prebuilt SDK by default; a matching
 full-source SDK can be selected with `CTRLX_CEF_SDK_ROOT` or the ignored
 `Config/Local-macOS.xcconfig`. Overrides validate the pinned CEF version, commit
 and required SDK layout before building.
+Changing the selected SDK's framework, including its libraries and resources,
+or either bundled notice invalidates the native build so CMake copies the
+updated files.
 `tests/prepare_upstream_probe.sh` also accepts `CTRLX_CEF_SDK_ROOT` for its
 isolated signed copy. `tests/resource_resume.py <app> <engine> <codex-fixture>`
 checks process replacement, original-page preservation through both engines,

@@ -1,8 +1,11 @@
 """Release signing policy and notarization failures without Apple credentials."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -132,8 +135,61 @@ class DistributionTests(unittest.TestCase):
                 notary.notarize(artifact, profile, report)
             command.assert_not_called()
 
+    def test_browser_cache_refreshes_copied_sdk_runtime_files(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        for name in ('build-agent-browser.sh', 'common.sh', 'local_build.py'):
+            shutil.copy2(SCRIPTS / name, scripts / name)
+        browser = scripts / 'build-agent-browser.sh'
+        sdk = self.root / 'sdk'
+        framework = sdk / 'Release/Chromium Embedded Framework.framework'
+        copied = self.root / '.build-local/agent-browser/Embedded/Frameworks' / framework.name / 'Versions/A'
+        runtime_files = ('Libraries/libEGL.dylib', 'Resources/locales/en-US.pak')
+        for name in runtime_files:
+            self.code(framework / name).write_text('v1')
+        for item in ('include/cef_version.h', 'cmake/FindCEF.cmake', 'libcef_dll/CMakeLists.txt',
+                     'Release/Chromium Embedded Framework.framework/Chromium Embedded Framework',
+                     'LICENSE.txt', 'CREDITS.html'):
+            self.code(sdk / item)
+        pins = dict(re.findall(r"^AB_(VERSION|COMMIT)='([^']+)'", browser.read_text(), re.MULTILINE))
+        (sdk / 'include/cef_version.h').write_text(
+            f'#define CEF_VERSION "{pins["VERSION"]}"\n#define CEF_COMMIT_HASH "{pins["COMMIT"]}"\n')
+        # The framework copy is POST_BUILD. An unchanged runtime target does not run it again.
+        cmake = '''set -eu
+if [ "$1" = --version ]; then echo cmake; exit 0; fi
+if [ "$1" = --build ]; then
+    echo build
+    destination="$2/Embedded/Frameworks/Chromium Embedded Framework.framework/Versions/A"
+    if [ ! -d "$destination" ]; then
+        mkdir -p "$(dirname "$destination")"
+        cp -R "$CTRLX_CEF_SDK_ROOT/Release/Chromium Embedded Framework.framework" "$destination"
+    fi
+fi'''
+        for name, command in {'uname': 'echo arm64', 'plutil': 'true', 'codesign': 'true', 'xcrun': 'echo clang',
+                              'cmake': cmake}.items():
+            tool = scripts / name
+            tool.write_text('#!/bin/sh\n' + command + '\n')
+            tool.chmod(0o755)
+        (scripts / 'prepare-agent-browser-engine.sh').write_text('echo prepare\n')
+        (scripts / 'macos_signing.py').write_text('import sys\nprint(sys.argv[1])\n')
+        env = dict(os.environ, PATH=f'{scripts}:{os.environ["PATH"]}', CTRLX_CEF_SDK_ROOT=str(sdk),
+                   CTRLX_AGENT_BROWSER_SIGN_IDENTITY='A' * 40, CTRLX_MAC_DISTRIBUTION='developer-id',
+                   CTRLX_MAC_DEVELOPMENT_TEAM='TEAM')
+
+        def build():
+            result = subprocess.run(['bash', browser], env=env, cwd=self.root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertIn('sign', result.stdout.splitlines())
+
+        build()
+        for name in runtime_files:
+            with self.subTest(name=name):
+                self.assertEqual((copied / name).read_text(), 'v1')
+                (framework / name).write_text('v2')
+                build()
+                self.assertEqual((copied / name).read_text(), 'v2')
+
     def test_archive_blocks_development_mode_and_failed_native_verification(self):
-        import os
         embedded = self.root / '.build-local/agent-browser/Embedded'
         embedded.mkdir(parents=True)
         env = dict(os.environ, SRCROOT=str(self.root), TARGET_BUILD_DIR=str(self.root / 'target'),

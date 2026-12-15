@@ -54,12 +54,49 @@ else
   fi
 fi
 
+# CMake copies the framework and notices only when browser_runtime links.
+# Invalidate the native build whenever those copy inputs change.
 AB_SDK_FRAMEWORK="$AB_SDK/Release/Chromium Embedded Framework.framework/Chromium Embedded Framework"
 AB_SDK_FRAMEWORK_SHA="$(shasum -a 256 "$AB_SDK_FRAMEWORK" | awk '{print $1}')"
+AB_SDK_DIGEST="$(python3 - "$AB_SDK" "$AB_SDK_FRAMEWORK" "$AB_SDK_FRAMEWORK_SHA" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+sdk, binary = map(Path, sys.argv[1:3])
+binary_sha = sys.argv[3]
+inputs = [binary.parent, sdk / "LICENSE.txt", sdk / "CREDITS.html"]
+
+entries = []
+def add(path):
+    # CMake copies SDK link targets.
+    if path.is_dir():
+        entries.append((str(path), ["directory", path.stat().st_mode]))
+        for child in sorted(path.iterdir()):
+            add(child)
+        return
+    elif path == binary:
+        value = [path.stat().st_mode, binary_sha]
+    elif path.is_file():
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        value = [path.stat().st_mode, digest.hexdigest()]
+    else:
+        return
+    entries.append((str(path), value))
+
+for path in inputs:
+    add(path)
+print(hashlib.sha256(json.dumps(entries).encode()).hexdigest())
+PY
+)"
 AB_SDK_STAMP="$AB_BUILD/.cef-sdk-framework.sha256"
 if [[ -d "$AB_BUILD" ]]; then
   [[ ! -L "$AB_BUILD" ]] || { echo "Refusing symlinked Agent Browser build directory: $AB_BUILD" >&2; exit 1; }
-  if [[ ! -f "$AB_SDK_STAMP" || "$(<"$AB_SDK_STAMP")" != "$AB_SDK_FRAMEWORK_SHA" ]]; then
+  if [[ ! -f "$AB_SDK_STAMP" || "$(<"$AB_SDK_STAMP")" != "$AB_SDK_DIGEST" ]]; then
     rm -rf -- "$AB_BUILD"
   fi
 fi
@@ -79,7 +116,7 @@ if ! codesign --verify --deep --strict "$AB_BUILT_FRAMEWORK_BUNDLE" >/dev/null 2
     echo 'Built Agent Browser framework does not match the selected CEF SDK.' >&2; exit 1;
   }
 fi
-printf '%s\n' "$AB_SDK_FRAMEWORK_SHA" > "$AB_SDK_STAMP"
+printf '%s\n' "$AB_SDK_DIGEST" > "$AB_SDK_STAMP"
 for ab_plist in "$AB_OUTPUT"/Frameworks/*Helper*.app/Contents/Info.plist; do
   plutil -convert xml1 "$ab_plist"
 done
