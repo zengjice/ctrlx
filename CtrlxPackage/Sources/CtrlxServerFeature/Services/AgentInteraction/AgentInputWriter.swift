@@ -92,14 +92,14 @@ final class AgentInputWriter {
                 } else {
                     live = try await self.inspect(instance)
                 }
-                guard live.matchesBinding(instance), live.capabilityIssue == nil, live.readiness == .ready else {
+                guard live.matchesBinding(instance), live.paneID == claim.paneID, live.capabilityIssue == nil, live.readiness == .ready else {
                     throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
                 }
                 let authorization = try await authorize()
                 if let validate {
                     try await validate()
                     let current = try await self.inspect(instance)
-                    guard current.matchesBinding(instance), current.capabilityIssue == nil, current.readiness == .ready else {
+                    guard current.matchesBinding(instance), current.paneID == claim.paneID, current.capabilityIssue == nil, current.readiness == .ready else {
                         throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
                     }
                 }
@@ -113,7 +113,7 @@ final class AgentInputWriter {
                         throw error
                     }
                     let configured = try await self.inspect(instance)
-                    guard configured.matchesBinding(instance), configured.capabilityIssue == nil, configured.readiness == .ready else {
+                    guard configured.matchesBinding(instance), configured.paneID == claim.paneID, configured.capabilityIssue == nil, configured.readiness == .ready else {
                         throw AgentWorkflowError("The Agent changed or its input is no longer empty after switching models. Nothing was sent.")
                     }
                 }

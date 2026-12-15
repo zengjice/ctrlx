@@ -13,7 +13,8 @@ actor AgentWorkflowService {
     private let resumeMonitoring: @Sendable (AgentWorkflowRun) async throws -> Void
     private let recoverResults: @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun
     private let now: @Sendable () -> Date
-    private let retryConfiguration: @Sendable () async -> AgentWorkflowRetryConfiguration
+    let retryConfiguration: @Sendable () async -> AgentWorkflowRetryConfiguration
+    private let skipRetryFeedback: AgentWorkflowRetryFeedback.Skip
     private let flushNotifications: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     private let automaticResume: AgentWorkflowAutoResume?
@@ -38,6 +39,7 @@ actor AgentWorkflowService {
         now: @escaping @Sendable () -> Date = { Date() },
         automaticResume: AgentWorkflowAutoResume? = nil,
         retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
+        skipRetryFeedback: @escaping AgentWorkflowRetryFeedback.Skip = { _, _, _ in false },
         flushNotifications: @escaping @Sendable () async throws -> Void = { },
         onFailure: @escaping @Sendable (String) -> Void = { _ in }
     ) {
@@ -53,12 +55,12 @@ actor AgentWorkflowService {
         self.now = now
         self.automaticResume = automaticResume
         self.retryConfiguration = retryConfiguration
+        self.skipRetryFeedback = skipRetryFeedback
         self.onFailure = onFailure
         self.flushNotifications = flushNotifications
     }
 
-    /// Host-owned even with no Viewer connected. No process scan is needed when
-    /// every run is paused or terminal; start/resume already perform their own.
+    /// Host-owned even with no Viewer connected. Paused runs may be waiting for retry.
     func startMonitoring(interval: Duration = .seconds(10)) {
         guard monitoring == nil else { return }
         monitoring = Task { [weak self] in
@@ -159,13 +161,29 @@ actor AgentWorkflowService {
             if retryWaits[run.id]?.candidate != candidate {
                 retryWaits[run.id] = (candidate, timestamp.addingTimeInterval(candidate.delay))
             }
-            guard
-                let wait = retryWaits[run.id], timestamp >= wait.after,
-                retryAgentsReady(in: run, candidate: candidate, instances: archive.instances) else { continue }
-            retryWaits.removeValue(forKey: run.id)
+            guard let wait = retryWaits[run.id], timestamp >= wait.after else { continue }
             retrying.insert(run.id)
             defer { retrying.remove(run.id) }
             do {
+                var instances = archive.instances
+                for call in run.invocations where candidate.invocationIDs.contains(call.id) {
+                    guard
+                        let bound = run.instance(for: call), let live = instances.first(where: bound.matchesBinding),
+                        live.readiness == .unavailable, live.capabilityIssue == nil,
+                        let claim = await store.feedbackClaim(for: call.id) else { continue }
+                    let skipped = try await skipRetryFeedback(live, claim) { [store, retryConfiguration, now] in
+                        try await store.authorizeFeedbackSkip(
+                            runID: run.id, invocationID: call.id, candidate: candidate,
+                            configuration: retryConfiguration(), now: now()
+                        )
+                    }
+                    if skipped {
+                        // Only a new catalog scan can establish that the prompt is empty.
+                        instances = try await refreshInstancesCatalog()
+                    }
+                }
+                guard retryBlocker(in: run, candidate: candidate, instances: instances) == nil else { continue }
+                retryWaits.removeValue(forKey: run.id)
                 _ = try await resume(runID: run.id, expectedRevision: run.revision, automaticRetry: candidate)
             } catch {
                 try Task.checkCancellation()
@@ -179,10 +197,44 @@ actor AgentWorkflowService {
         }
     }
 
-    private func retryAgentsReady(in run: AgentWorkflowRun, candidate: AgentWorkflowRetryPolicy.Candidate, instances: [AgentWorkflowInstance]) -> Bool {
-        run.invocations.filter { candidate.invocationIDs.contains($0.id) }.allSatisfy { call in
-            guard let bound = run.instance(for: call) else { return false }
-            return instances.contains { bound.matchesBinding($0) && $0.readiness == .ready && $0.capabilityIssue == nil }
+    private func retryBlocker(in run: AgentWorkflowRun, candidate: AgentWorkflowRetryPolicy.Candidate, instances: [AgentWorkflowInstance]) -> String? {
+        for call in run.invocations where candidate.invocationIDs.contains(call.id) {
+            guard let bound = run.instance(for: call), let live = instances.first(where: bound.matchesBinding) else {
+                return "The original Agent process or conversation is unavailable."
+            }
+            if let issue = live.capabilityIssue {
+                return issue
+            }
+            switch live.readiness {
+            case .ready: continue
+            case .busy: return "Waiting for \(live.displayName) to finish working."
+            case .draft: return "\(live.displayName) has an unsent draft."
+            case .awaitingHuman: return "\(live.displayName) needs your input."
+            case .unavailable: return live.inputIssue ?? "Waiting for \(live.displayName) to accept input."
+            }
+        }
+        return nil
+    }
+
+    func retryStatus(for run: AgentWorkflowRun, in archive: AgentWorkflowArchive, configuration: AgentWorkflowRetryConfiguration) -> AgentWorkflowRetryStatus? {
+        guard run.status == .paused, AgentWorkflowAutoResume.candidate(in: run) == nil else { return nil }
+        switch AgentWorkflowRetryPolicy.decision(in: run, configuration: configuration) {
+        case .inactive: return nil
+        case let .blocked(reason): return .init(reason)
+        case let .eligible(candidate):
+            guard run.authorizationExpiresAt > now() else { return .init("Renew authorization to continue this workflow.") }
+            guard archive.pendingFailure(in: run) == nil else { return .init("Waiting for the Host to verify a failed step.") }
+            let label = "Automatic retry \(candidate.attempt)/\(AgentWorkflowRetryPolicy.delays.count)"
+            if retrying.contains(run.id) {
+                return .init("\(label) · Checking the Agent…")
+            }
+            if let wait = retryWaits[run.id], wait.candidate == candidate, wait.after > now() {
+                return .init(label, notBefore: wait.after)
+            }
+            if let reason = retryBlocker(in: run, candidate: candidate, instances: archive.instances) {
+                return .init("\(label) · \(reason)")
+            }
+            return .init("\(label) · Waiting for the Host…")
         }
     }
 
@@ -337,10 +389,10 @@ actor AgentWorkflowService {
             guard
                 AgentWorkflowRetryPolicy.candidate(in: verified, configuration: configuration) == automaticRetry,
                 preflight.pendingFailure(in: verified) == nil,
-                retryAgentsReady(in: verified, candidate: automaticRetry, instances: instances) else { return verified }
+                retryBlocker(in: verified, candidate: automaticRetry, instances: instances) == nil else { return verified }
         }
         try Task.checkCancellation()
-        let run = try await store.resume(runID: runID, expectedRevision: verified.revision, roundLimit: roundLimit, now: now())
+        let run = try await store.resume(runID: runID, expectedRevision: verified.revision, roundLimit: roundLimit, now: now(), retry: automaticRetry)
         guard run.status != .paused else { return run }
         do {
             try await resumeMonitoring(run)

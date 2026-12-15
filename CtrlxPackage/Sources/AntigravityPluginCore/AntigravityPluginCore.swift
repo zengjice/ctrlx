@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentSessionRenaming, PluginDeferredIngress {
+public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowRetryFeedbackProviding, AgentSessionRenaming, PluginDeferredIngress {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
@@ -242,6 +242,20 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
 
     public nonisolated func supportsWorkflowCLI(_ version: String) -> Bool {
         version.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(?:agy\s+)?1\.5\.[0-9]+/) != nil
+    }
+
+    public nonisolated func isSkippableRetryFeedback(_ lines: [String]) -> Bool {
+        // The rating menu replaces the composer. Never match a survey copied into
+        // the transcript above a newer prompt, dialog or draft.
+        let rows = lines.suffix(12).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard
+            let footer = rows.last, footer == "? for shortcuts" || footer.hasPrefix("? for shortcuts "),
+            let error = rows.lastIndex(where: { $0.hasPrefix("Error ID: ") }),
+            let id = rows[error].wholeMatch(of: #/Error ID: ([\da-fA-F-]{36})-\d+/#),
+            UUID(uuidString: String(id.output.1)) != nil else { return false }
+        let survey = rows.dropFirst(error + 1).dropLast().joined()
+        let expected = "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip"
+        return survey.filter { !$0.isWhitespace } == expected.filter { !$0.isWhitespace }
     }
 
     public nonisolated func workflowTranscript(conversationID: String, nativeTurnID: String, prompt: String, candidate: String) -> any AgentWorkflowTranscriptParser {

@@ -274,6 +274,17 @@ actor AgentWorkflowStore {
         var paths: [String: String]
     }
 
+    struct AutomaticInput: Sendable {
+        let instance: AgentWorkflowInstance
+        let claim: AgentWorkflowInputGate.Claim
+
+        func validate(_ live: AgentWorkflowInstance) throws {
+            guard instance.matchesBinding(live), instance.paneID == live.paneID, claim.paneID == live.paneID else {
+                throw AgentWorkflowError("The Agent or terminal changed before automatic retry. Check the Agent and continue manually.")
+            }
+        }
+    }
+
     let fileURL: URL
     private let hostID: UUID
     let notificationHostName: String?
@@ -282,7 +293,8 @@ actor AgentWorkflowStore {
     private let onNotificationPending: @Sendable () -> Void
     private let inputGate: AgentWorkflowInputGate?
     private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
-    private var resumedInputClaims: [UUID: (controlRevision: Int?, round: Int, claims: [UUID: AgentWorkflowInputGate.Claim])] = [:]
+    private var feedbackWrites: [UUID: (revision: Int, instance: AgentWorkflowInstance, authorization: AgentWorkflowWriteAuthorization)] = [:]
+    private var resumedInputs: [UUID: (controlRevision: Int?, round: Int, inputs: [UUID: AutomaticInput])] = [:]
     private var archive: AgentWorkflowArchive?
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var writeAuthorizations: [UUID: AgentWorkflowWriteAuthorization] = [:]
@@ -308,12 +320,51 @@ actor AgentWorkflowStore {
         automaticResumeClaims[invocationID]
     }
 
-    func automaticResumeInputClaim(for invocation: AgentWorkflowInvocation) throws -> AgentWorkflowInputGate.Claim? {
+    func feedbackClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
+        feedbackWrites[invocationID] == nil ? automaticResumeClaims[invocationID] : nil
+    }
+
+    /// Reserve the single Skip only after the survey has been confirmed twice.
+    /// A lost acknowledgement must not deliver a second "0" to the composer.
+    func authorizeFeedbackSkip(
+        runID: UUID, invocationID: UUID, candidate: AgentWorkflowRetryPolicy.Candidate,
+        configuration: AgentWorkflowRetryConfiguration, now: Date
+    ) throws -> AgentWorkflowWriteAuthorization {
+        let archive = try load()
         guard
-            let run = try load().runs.first(where: { $0.id == invocation.delivery.runID }),
-            let saved = resumedInputClaims[run.id], saved.controlRevision == run.controlRevision,
-            saved.round == run.round, invocation.round == saved.round else { return nil }
-        return saved.claims[invocation.nodeID]
+            let run = archive.runs.first(where: { $0.id == runID }),
+            run.authorizationExpiresAt > now, archive.pendingFailure(in: run) == nil,
+            AgentWorkflowRetryPolicy.candidate(in: run, configuration: configuration) == candidate,
+            candidate.invocationIDs.contains(invocationID),
+            let call = run.invocations.first(where: { $0.id == invocationID }),
+            let bound = run.instance(for: call), !run.hasAskedQuestion(for: bound),
+            let live = archive.instances.first(where: bound.matchesBinding),
+            live.readiness == .unavailable, live.capabilityIssue == nil,
+            let claim = feedbackClaim(for: invocationID), let inputGate else {
+            throw AgentWorkflowError("The rating prompt could not be safely skipped. Check the Agent terminal.")
+        }
+        try inputGate.validate(claim)
+        let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
+        feedbackWrites[invocationID] = (run.revision, live, authorization)
+        return authorization
+    }
+
+    func automaticResumeInputClaim(for invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) throws -> AgentWorkflowInputGate.Claim? {
+        guard
+            let saved = resumedInputs[invocation.delivery.runID], invocation.round == saved.round,
+            let input = saved.inputs[invocation.nodeID] else { return nil }
+        try input.validate(instance)
+        return input.claim
+    }
+
+    private func validateAutomaticInputs(_ inputs: [UUID: AutomaticInput], in run: AgentWorkflowRun, instances: [AgentWorkflowInstance]) throws {
+        for (nodeID, input) in inputs {
+            guard
+                let latest = run.invocations.last(where: { $0.nodeID == nodeID && $0.round == run.round }),
+                [.failed, .pending, .writing].contains(latest.status),
+                let live = instances.first(where: { $0.agentID == input.instance.agentID }) else { continue }
+            try input.validate(live)
+        }
     }
 
     func snapshot() throws -> AgentWorkflowArchive {
@@ -850,8 +901,12 @@ actor AgentWorkflowStore {
         }
         for index in updated.runs.indices where !updated.runs[index].status.isTerminal && updated.runs[index].status != .paused {
             var execution = try AgentWorkflowExecution(validating: updated.runs[index])
-            do { try execution.refreshBindings(instances: updated.instances) }
-            catch let error as AgentWorkflowError { execution.pause(reason: error.localizedDescription) }
+            do {
+                if let saved = resumedInputs[execution.run.id] {
+                    try validateAutomaticInputs(saved.inputs, in: execution.run, instances: updated.instances)
+                }
+                try execution.refreshBindings(instances: updated.instances)
+            } catch let error as AgentWorkflowError { execution.pause(reason: error.localizedDescription) }
             updated.runs[index] = execution.run
         }
         if updated != previous {
@@ -1041,8 +1096,38 @@ actor AgentWorkflowStore {
         return authorization
     }
 
-    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int?, now: Date, automaticInputClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]) throws -> AgentWorkflowRun {
+    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int?, now: Date, automaticInputs: [UUID: AutomaticInput] = [:], retry: AgentWorkflowRetryPolicy.Candidate? = nil) throws -> AgentWorkflowRun {
         let archive = try load()
+        guard let current = archive.runs.first(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        var inputs = automaticInputs
+        if let retry {
+            for id in retry.invocationIDs {
+                guard
+                    let claim = automaticResumeClaims[id],
+                    let call = current.invocations.first(where: { $0.id == id }),
+                    let instance = current.instance(for: call) else {
+                    throw AgentWorkflowError("The original input claim is unavailable.")
+                }
+                inputs[call.nodeID] = AutomaticInput(instance: instance, claim: claim)
+            }
+        }
+        if !inputs.isEmpty {
+            // Another branch can fail while an earlier retry is still pending.
+            // Carry its original authority across this automatic control revision.
+            if let saved = resumedInputs[runID] {
+                for call in current.invocations where call.round == current.round && call.status == .pending {
+                    if let input = saved.inputs[call.nodeID] {
+                        inputs[call.nodeID] = input
+                    }
+                }
+            }
+            try validateAutomaticInputs(inputs, in: current, instances: archive.instances)
+            for input in inputs.values {
+                try inputGate?.validate(input.claim)
+            }
+        }
         let run = try update(runID: runID, expectedRevision: expectedRevision) { execution in
             if let failure = archive.pendingFailure(in: execution.run) {
                 execution.pause(reason: failure.text)
@@ -1052,10 +1137,8 @@ actor AgentWorkflowStore {
         }
         // No await: schedulers cannot observe the resumed run through this actor
         // until its original input claims are available to every preparation path.
-        if run.status == .running, !automaticInputClaims.isEmpty {
-            resumedInputClaims[run.id] = (run.controlRevision, run.round, automaticInputClaims)
-        } else {
-            resumedInputClaims.removeValue(forKey: run.id)
+        if run.status == .running, run.round == current.round, !inputs.isEmpty {
+            resumedInputs[run.id] = (run.controlRevision, run.round, inputs)
         }
         return run
     }
@@ -1387,8 +1470,7 @@ actor AgentWorkflowStore {
                 guard
                     claims[call.id] == nil, let inputGate, let previous = archive?.runs.first(where: { $0.id == run.id }),
                     previous.invocations.first(where: { $0.id == call.id })?.status != .failed,
-                    let instance = run.instance(for: call), let issue = call.issue,
-                    AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: issue) else { continue }
+                    let instance = run.instance(for: call) else { continue }
                 // Capture before persisting the failure, not at the later recovery poll.
                 claims[call.id] = inputGate.claim(paneID: instance.paneID)
             }
@@ -1402,7 +1484,7 @@ actor AgentWorkflowStore {
         try data.write(to: fileURL, options: .atomic)
         archive = updated
         automaticResumeClaims = claims.filter { failedIDs.contains($0.key) }
-        resumedInputClaims = resumedInputClaims.filter { id, saved in
+        resumedInputs = resumedInputs.filter { id, saved in
             updated.runs.contains { $0.id == id && !$0.status.isTerminal && $0.controlRevision == saved.controlRevision && $0.round == saved.round }
         }
         if addedNotification {
@@ -1420,6 +1502,20 @@ actor AgentWorkflowStore {
         for (id, authorization) in writeAuthorizations where !writable.contains(id) {
             authorization.revoke()
             writeAuthorizations.removeValue(forKey: id)
+        }
+        for (id, pending) in feedbackWrites {
+            // A slow redraw must not authorize another Skip on the next poll.
+            let valid = updated.runs.contains { run in
+                run.status == .paused && run.revision == pending.revision && updated.pendingFailure(in: run) == nil
+                    && run.invocations.contains { $0.id == id && $0.status == .failed }
+                    && updated.instances.contains(pending.instance)
+            }
+            if !valid {
+                pending.authorization.revoke()
+            }
+            if !failedIDs.contains(id) {
+                feedbackWrites.removeValue(forKey: id)
+            }
         }
         for (id, pending) in continuationAuthorizations {
             let valid = updated.runs.contains { run in

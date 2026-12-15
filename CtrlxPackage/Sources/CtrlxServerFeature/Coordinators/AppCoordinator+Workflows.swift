@@ -155,6 +155,9 @@ extension AppCoordinator {
                 return snapshot
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
+            }, skipRetryFeedback: { [weak self] instance, claim, authorize in
+                guard let self else { throw CancellationError() }
+                return try await skipWorkflowRetryFeedback(instance, gate: gate, claim: claim, authorize: authorize)
             }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") })
             await agentWorkflowService?.startMonitoring()
             agentWorkflowEvents = AgentWorkflowEventRouter(store: store, runner: runner, catalog: agentRuntimeCatalog, inspect: { [weak self] instance in
@@ -297,6 +300,37 @@ extension AppCoordinator {
         for run in try await store.snapshot().runs where (run.status == .running || run.status == .finishing) && run.instances.contains(where: { $0.paneID == paneID }) {
             try await store.update(runID: run.id) { $0.pause(reason: reason) }
         }
+    }
+
+    private func skipWorkflowRetryFeedback(
+        _ instance: AgentWorkflowInstance, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
+        authorize: @escaping AgentWorkflowRetryFeedback.Authorize
+    ) async throws -> Bool {
+        guard let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else { return false }
+        return try await AgentWorkflowRetryFeedback.skipIfPresent(instance: instance, provider: provider, gate: gate, claim: claim, capture: {
+            try await self.tmuxService.captureAgentTerminal(paneID: instance.paneID, identity: instance.workspacePane)
+        }, inspect: {
+            try await self.checkAgentMessageOccupancy(instance.agentID)
+            let live = try await self.inspectWorkflowInput(instance)
+            guard self.windowManager.paneStates[live.paneID]?.agentSession?.hasPendingQuestions != true else {
+                throw AgentWorkflowError("Answer the Agent's questions before retrying.")
+            }
+            return live
+        }, authorize: authorize, send: { commands, authorization in
+            let result = try await self.tmuxService.runWorkspaceCommand(commands, target: instance.paneID, identity: instance.workspacePane) { launch in
+                @Dependency(AgentSessionIdentityClient.self) var identities
+                try Task.checkCancellation()
+                try gate.perform(claim) {
+                    guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
+                        throw AgentWorkflowError("The Agent changed before skipping feedback.")
+                    }
+                    try authorization.perform(launch)
+                }
+            }
+            guard result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != AgentWorkflowTmuxSubmission.rejection else {
+                throw AgentWorkflowError("The terminal changed before skipping feedback.")
+            }
+        })
     }
 
     func inspectWorkflowInput(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {

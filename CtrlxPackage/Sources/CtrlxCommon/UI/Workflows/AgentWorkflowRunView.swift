@@ -57,6 +57,9 @@ struct AgentWorkflowRunView: View {
                 }
                 Section {
                     LabeledContent("Status", value: state.summary.status.title)
+                    if endpoint.isConnected, let retry = state.summary.automaticRetry {
+                        AgentWorkflowRetryLabel(status: retry)
+                    }
                     LabeledContent("Round", value: "\(state.summary.round) / \(state.summary.roundLimit)")
                     LabeledContent("Authorization expires", value: state.summary.authorizationExpiresAt.formatted(date: .abbreviated, time: .shortened))
                     if let issue = state.summary.issue {

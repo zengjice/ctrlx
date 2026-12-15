@@ -149,6 +149,17 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     }
 }
 
+/// Host scheduling information for display only. Never written to the run ledger.
+public struct AgentWorkflowRetryStatus: Codable, Equatable, Sendable {
+    public let message: String
+    public let notBefore: Date?
+
+    public init(_ message: String, notBefore: Date? = nil) {
+        self.message = message
+        self.notBefore = notBefore
+    }
+}
+
 public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public let definitionID: UUID
@@ -159,6 +170,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let isLooping: Bool
     public let status: AgentWorkflowRunStatus
     public let issue: String?
+    public let automaticRetry: AgentWorkflowRetryStatus?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -171,7 +183,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.init(run, includingAgents: false)
     }
 
-    public init(_ run: AgentWorkflowRun, includingAgents: Bool, includingInitialTask: Bool = true) {
+    public init(_ run: AgentWorkflowRun, includingAgents: Bool, includingInitialTask: Bool = true, automaticRetry: AgentWorkflowRetryStatus? = nil) {
         self.id = run.id
         self.definitionID = run.definition.id
         self.name = run.definition.name
@@ -181,6 +193,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.isLooping = run.definition.loop != nil && !run.hasExitedLoop
         self.status = run.status
         self.issue = run.issue
+        self.automaticRetry = automaticRetry
         self.agentNames = run.instances.map(\.displayName)
         self.agentIDs = includingAgents ? run.instances.map(\.agentID) : nil
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
@@ -236,8 +249,8 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
     public let hasExitedLoop: Bool?
     public var notification: AgentWorkflowNotification?
 
-    public init(_ run: AgentWorkflowRun, currentInstances: [AgentWorkflowInstance]) {
-        self.summary = .init(run)
+    public init(_ run: AgentWorkflowRun, currentInstances: [AgentWorkflowInstance], automaticRetry: AgentWorkflowRetryStatus? = nil) {
+        self.summary = .init(run, includingAgents: false, automaticRetry: automaticRetry)
         self.finishRequest = run.finishRequest
         self.loopExitRequest = run.loopExitRequest
         self.hasExitedLoop = run.hasExitedLoop ? true : nil

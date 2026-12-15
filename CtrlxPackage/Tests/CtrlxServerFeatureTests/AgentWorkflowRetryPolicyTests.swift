@@ -4,12 +4,16 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct AgentWorkflowRetryPolicyTests {
+    static let agyEOF = #"generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
+
     @Test(arguments: [
         "Error running remote compact task: Connection failed: error sending request",
         "Connection reset by peer", "Network error: timed out", "HTTP 429: Too many requests",
         "Error code: 503", "status code: 504", "Service temporarily unavailable", "rate_limit_exceeded",
         "There was a network issue connecting to the server, please try again.",
         "There was a network issue connecting to the server, please try\nagain.",
+        agyEOF, agyEOF.replacingOccurrences(of: "EOF", with: "unexpected EOF"),
+        #"request failed: Get "https://api.example.com/v1": unexpected EOF"#,
     ])
     func transientFailures(reason: String) {
         #expect(AgentWorkflowRetryPolicy.isTransient(reason))
@@ -22,6 +26,10 @@ struct AgentWorkflowRetryPolicyTests {
         "Permission denied", "Aborted by user after 30s", "The workflow changed. Reload before continuing.",
         "HTTP 401: There was a network issue connecting to the server, please try again.",
         "There was a network issue connecting to the server: quota exceeded",
+        "EOF", "unexpected EOF", "request failed: EOF", "Reading workspace file: unexpected EOF",
+        #"Post "file:///tmp/in": EOF"#, #"Parse "https://example.org": EOF"#,
+        "HTTP 403: " + agyEOF, "permission denied: " + agyEOF, "quota exhausted: " + agyEOF,
+        agyEOF + " while parsing JSON",
     ])
     func permanentAndUnknownFailures(reason: String) {
         #expect(!AgentWorkflowRetryPolicy.isTransient(reason))
@@ -29,6 +37,7 @@ struct AgentWorkflowRetryPolicyTests {
 
     @Test(arguments: [
         (AgentWorkflowRetryRule.connection, "Connection failed: error sending request"),
+        (.connection, #"Post "https://api.example.com/v1": EOF"#), (.antigravityNetwork, agyEOF),
         (.timeout, "HTTP 408"), (.timeout, "HTTP 504"), (.timeout, "Request timed out"),
         (.temporaryService, "HTTP 503"), (.temporaryService, "Service temporarily unavailable"),
         (.rateLimit, "HTTP 429: Too many requests"),
@@ -67,6 +76,7 @@ struct AgentWorkflowRetryPolicyTests {
 
     @Test(arguments: [
         (AgentWorkflowRetryRule.connection, "Connection failed"),
+        (.antigravityNetwork, agyEOF),
         (.timeout, "HTTP 408"), (.temporaryService, "HTTP 503"), (.rateLimit, "HTTP 429"),
         (.antigravityNetwork, "There was a network issue connecting to the server, please try again."),
         (.antigravityLocation, "FAILED_PRECONDITION (code 400): User location is not supported for the API use."),

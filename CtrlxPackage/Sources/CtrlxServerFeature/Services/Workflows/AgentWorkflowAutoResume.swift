@@ -104,7 +104,7 @@ actor AgentWorkflowAutoResume {
                         throw AgentWorkflowError("The workflow changed or its authorization expired. Automatic Exit and Resume stopped.")
                     }
                 }
-                var resumed: [AgentWorkflowInstance] = []
+                var resumed: [UUID: AgentWorkflowStore.AutomaticInput] = [:]
                 for call in candidate.calls {
                     try await validate()
                     guard let original = saved.instance(for: call), let claim = claims[call.nodeID] else {
@@ -117,11 +117,11 @@ actor AgentWorkflowAutoResume {
                         live.processRuntimeID != original.processRuntimeID, live.readiness == .ready, live.capabilityIssue == nil else {
                         throw AgentWorkflowError("The original Agent conversation was not restored. Nothing was retried.")
                     }
-                    resumed.append(live)
+                    resumed[call.nodeID] = .init(instance: live, claim: claim)
                 }
                 let instances = try await refresh()
                 try await validate()
-                guard resumed.allSatisfy({ live in instances.contains { $0.matchesBinding(live) && $0.readiness == .ready && $0.capabilityIssue == nil } }) else {
+                guard resumed.values.allSatisfy({ input in instances.contains { $0.matchesBinding(input.instance) && $0.readiness == .ready && $0.capabilityIssue == nil } }) else {
                     throw AgentWorkflowError("The recovered Agent changed before retrying the workflow.")
                 }
                 let latest = try await store.snapshot()
@@ -133,7 +133,7 @@ actor AgentWorkflowAutoResume {
                 for claim in claims.values {
                     try gate.validate(claim)
                 }
-                let continued = try await store.resume(runID: run.id, expectedRevision: current.revision, roundLimit: nil, now: now(), automaticInputClaims: claims)
+                let continued = try await store.resume(runID: run.id, expectedRevision: current.revision, roundLimit: nil, now: now(), automaticInputs: resumed)
                 if continued.status == .running {
                     await schedule(continued)
                 }
