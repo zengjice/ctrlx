@@ -2095,6 +2095,162 @@
             #expect(pixel == [0, 0, 255, 255])
         }
 
+        @Test(arguments: [320.0, 390.0, 900.0], [false, true])
+        func mobileTablesKeepAllFieldsAndRestoreOriginal(width: Double, dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            renderer.mobileResources = true
+            renderer.update(messages: [.init(id: UUID(), text: "Compare", answer: """
+            Keep this explanation.
+
+            | Train | Departs | Arrives | Fare | Notes |
+            | --- | --- | --- | --- | --- |
+            | Coastal | 16:10 | 17:05 | ¥58 | [Details](https://example.com/train) |
+            | Evening | 17:10 | 18:02 | ¥50 | Transfer required |
+
+            | Name | Value |
+            | --- | --- |
+            | Long value | a-long-value-that-must-wrap-on-small-screens-without-horizontal-scrolling |
+            """)], title: "Agent", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: width, height: 650))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.mobile-table').length===2")
+            #expect(try await bool(web, "[...document.querySelectorAll('.bubble-prose')].every(element=>element.textContent.trim().length>0)"))
+            #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.table-records')).display==='block'") == (width <= 600))
+            if width > 600 {
+                return
+            }
+            try await saveEvidence(web, name: "mobile-inline-\(Int(width))-\(dark ? "dark" : "light").png")
+            #expect(try await bool(web, "document.querySelectorAll('.table-records details').length===2 && getComputedStyle(document.querySelector('.wide-table>.resource-shell')).display==='none'"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.table-records summary').click()")
+            #expect(try await bool(web, "document.querySelector('.table-records details').open && document.querySelector('.table-fields').innerText.includes('¥58') && document.querySelector('.table-fields').innerText.includes('Details')"))
+            _ = try await web.evaluateJavaScript("window.savedTable=document.querySelector('table');document.querySelector('.table-open').click();true")
+            #expect(try await bool(web, "document.querySelector('.resource-modal table')===savedTable && savedTable.rows[1].cells.length===5 && document.querySelector('.resource-modal a').getAttribute('href')==='https://example.com/train'"))
+            try await saveEvidence(web, name: "mobile-table-\(Int(width))-\(dark ? "dark" : "light").png")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click()")
+            #expect(try await bool(web, "!document.querySelector('.resource-modal') && !document.querySelector('.resource-placeholder') && document.querySelector('table')===savedTable && document.querySelector('.table-records details').open"))
+        }
+
+        @Test(arguments: [false, true])
+        func mobileWebpageExpansionKeepsItsRuntimeAndScroll(dark: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            renderer.plainReplies = true
+            renderer.mobileResources = true
+            renderer.htmlLoader = { _, _ in
+                Data("<!doctype html><style>body{margin:0;width:850px;height:1100px}</style><button id='counter' onclick='this.textContent=++window.count'>0</button><script>window.count=0;window.identity=Math.random()</script>".utf8)
+            }
+            let message = RichChatMessage(id: id, text: "Webpage", answer: String(repeating: "Reading text.\n\n", count: 20) + "<repo:page.html>\n\nAfter the preview.")
+            renderer.update(messages: [message], title: "Agent", dark: dark)
+            renderer.start()
+            let web = try #require(renderer.webView), observer = FrameObserver()
+            web.configuration.userContentController.add(observer, name: "chatTest")
+            web.configuration.userContentController.addUserScript(WKUserScript(source: "if(window.parent!==window)window.webkit.messageHandlers.chatTest.postMessage('frame');", injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            let window = mount(web)
+            window.setContentSize(.init(width: 390, height: 650))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview'")
+            let frame = try #require(observer.frame)
+            _ = try await web.callAsyncJavaScript("document.getElementById('counter').click();window.savedIdentity=window.identity;", arguments: [:], in: frame, contentWorld: .page)
+            #expect(try await bool(web, "document.querySelector('.widget').inert && document.querySelector('.widget').getBoundingClientRect().height<=240 && document.documentElement.scrollWidth<=innerWidth+1"))
+            try await saveEvidence(web, name: "mobile-webpage-inline-\(dark ? "dark" : "light").png")
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollBy(0,-25);window.savedY=scrollY;window.savedFrame=document.querySelector('iframe');document.querySelector('.open-webpage').click();true")
+            #expect(try await bool(web, "!!document.querySelector('dialog:modal') && !document.querySelector('.widget').inert && document.querySelector('iframe')===savedFrame"))
+            let preserved = try await web.callAsyncJavaScript("return window.count===1 && window.identity===window.savedIdentity;", arguments: [:], in: frame, contentWorld: .page) as? Bool
+            #expect(preserved == true)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(renderer.isResourceExpanded)
+            try await saveEvidence(web, name: "mobile-webpage-\(dark ? "dark" : "light").png")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click()")
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(try await bool(web, "document.querySelector('.widget').inert && Math.abs(scrollY-savedY)<2 && !document.querySelector('.resource-placeholder')"))
+            #expect(!renderer.isResourceExpanded)
+            window.setContentSize(.init(width: 900, height: 650))
+            try await wait(web, "!document.querySelector('.widget').inert")
+            #expect(try await bool(web, "document.querySelector('.widget').getBoundingClientRect().height>240 && getComputedStyle(document.querySelector('.open-webpage')).display==='none'"))
+            renderer.update(messages: [.init(id: id, text: "Webpage", answer: "Replaced")], title: "Agent", dark: dark)
+            try await wait(web, "document.querySelector('.answer-bubble')?.innerText.trim()==='Replaced'")
+            #expect(try await bool(web, "!document.querySelector('dialog:modal') && !document.documentElement.classList.contains('resource-open')"))
+        }
+
+        @Test(arguments: [false, true])
+        func mobileLongCodeModalShowsOriginalAndRestoresInlineState(initiallyOpen: Bool) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            let source = (1...20).map { "code_line_\($0) = \($0)" }.joined(separator: "\n")
+            renderer.plainReplies = true
+            renderer.mobileResources = true
+            renderer.update(messages: [.init(id: id, text: "Long code", answer: String(repeating: "Reading text.\n\n", count: 20) + "```text\n\(source)\n```")], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 650))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.long-code') != null")
+            _ = try await web.evaluateJavaScript("window.codeDetails=document.querySelector('.long-code');true")
+            #expect(try await bool(web, "!codeDetails.open && !codeDetails.querySelector('pre').checkVisibility()"))
+            if initiallyOpen {
+                _ = try await web.evaluateJavaScript("codeDetails.querySelector('summary').click()")
+                #expect(try await bool(web, "codeDetails.open && codeDetails.querySelector('pre').checkVisibility()"))
+            }
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollBy(0,-25);window.savedCodeY=scrollY;document.querySelector('.code-resource [data-expand]').click();true")
+            try await wait(web, "document.querySelector('dialog:modal') != null")
+            #expect(try await bool(web, "codeDetails.open && codeDetails.querySelector('pre').checkVisibility() && getComputedStyle(codeDetails.querySelector('pre')).whiteSpace==='pre'"))
+            let original = try await web.evaluateJavaScript("document.querySelector('.resource-modal pre').textContent") as? String
+            let copied = try await web.evaluateJavaScript("window.orbieChat.code('\(id.uuidString)',1)") as? String
+            #expect(original == source && copied == source)
+            #expect(try await bool(web, "document.querySelector('.resource-modal .card-header button[aria-label=\"Copy\"]').checkVisibility()"))
+            try await saveEvidence(web, name: "long-code-modal-\(initiallyOpen ? "open" : "closed").png")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click()")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(try await bool(web, "codeDetails.open===\(initiallyOpen) && codeDetails.querySelector('pre').checkVisibility()===\(initiallyOpen) && Math.abs(scrollY-savedCodeY)<2 && !document.querySelector('.resource-placeholder')"))
+            window.setContentSize(.init(width: 900, height: 650))
+            try await wait(web, "innerWidth>600")
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.code-resource [data-expand]')).display==='none' && codeDetails.open===\(initiallyOpen)"))
+        }
+
+        @Test
+        func mobileCodeAndImageResourcesKeepOriginalDataOnUpdate() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            let source = String(repeating: "very_long_original_identifier_", count: 12)
+            let answer = "Explanation.\n\n```text\n\(source)\n```\n\n![Figure](figure.png)\n\n```mermaid\nflowchart LR\n  A-->B\n```\n\nTrailing explanation."
+            renderer.plainReplies = true
+            renderer.mobileResources = true
+            renderer.imageLoader = { _, _ in try smallPNG() }
+            renderer.update(messages: [.init(id: id, text: "Resources", answer: answer)], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 650))
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('img')?.naturalWidth===16")
+            #expect(try await bool(web, "document.querySelector('.code-resource pre').textContent===window.orbieChat.code('\(id.uuidString)',1) && getComputedStyle(document.querySelector('pre')).whiteSpace==='pre-wrap' && document.documentElement.scrollWidth<=innerWidth+1"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.answer-bubble')).paddingLeft==='0px' && document.querySelectorAll('.bubble-prose').length===2"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.code-resource [data-expand]').click()")
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.resource-modal pre')).whiteSpace==='pre'"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-header button').click();document.querySelector('img').click();true")
+            try await wait(web, "document.querySelector('.resource-modal img')?.naturalWidth===16")
+            #expect(try await bool(web, "document.querySelector('.resource-modal img').naturalWidth===16"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click()")
+            try await wait(web, "document.querySelector('.diagram img')?.naturalWidth>0")
+            _ = try await web.evaluateJavaScript("document.querySelector('.diagram img').click()")
+            try await wait(web, "document.querySelector('.resource-modal img')?.naturalWidth>0")
+            renderer.update(messages: [.init(id: id, text: "Resources", answer: "Updated reply")], title: "Agent", dark: false)
+            try await wait(web, "document.querySelector('.answer-bubble')?.innerText.trim()==='Updated reply'")
+            #expect(try await bool(web, "!document.querySelector('dialog:modal') && !document.querySelector('.resource-placeholder') && !document.documentElement.classList.contains('resource-open')"))
+        }
+
         private func smallPNG() throws -> Data {
             let image = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
             let blue = NSColor(deviceRed: 0, green: 0, blue: 1, alpha: 1)

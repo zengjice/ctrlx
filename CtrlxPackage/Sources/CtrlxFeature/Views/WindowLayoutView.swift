@@ -140,6 +140,7 @@
         @State private var isCreatingWindow = false
         @State private var restartingAgentPaneIDs: Set<String> = []
         @State private var chatPaneIDs: Set<String> = []
+        @State private var isChatResourceExpanded = false
         @State private var chatPresentation = AgentChatPresentation()
         /// Follow and fit the returned pane independently of snapshot arrival order.
         @State private var windowCreation = NewRoomCreation()
@@ -592,6 +593,7 @@
                 )
             }
             .onPreferenceChange(BrowserAnnotationEditingPreference.self) { isResourceAnnotating = $0 }
+            .onPreferenceChange(ChatResourcePresentationKey.self) { isChatResourceExpanded = $0 }
             .sensoryFeedback(.selection, trigger: resourceNavigationFeedback)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if terminalIsVisible, let window {
@@ -2476,7 +2478,7 @@
                 }
             }
             .gesture(AgentChatWindowSwipe(
-                isEnabled: chatPaneIDs.contains(pane.paneId) && pane.paneId == activePaneId && !terminalInputSuspension.suspendsInput,
+                isEnabled: chatPaneIDs.contains(pane.paneId) && pane.paneId == activePaneId && !terminalInputSuspension.suspendsInput && !isChatResourceExpanded,
                 onSwitch: { selectAdjacentWindow(from: windowID, direction: $0) }
             ))
         }

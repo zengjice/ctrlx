@@ -2811,6 +2811,25 @@ references in one reply can share a transfer for the same file revision.
 The renderer passes bounded single-frame JPEG and PNG images directly to WebKit
 and prepares larger inline images at up to 1,600 pixels on the longest side.
 
+On iOS, Agent Chat at a viewport width of at most 600 points uses a vertical
+reading layout. Text retains its bubbles, while tables, code, images and diagrams
+use the full message column. Small tables wrap
+within the column. Regular tables with more than three columns show their first
+three columns; tapping a row reveals all fields as labelled text. Open Complete
+Table presents the original table, including links and formatting, with its first
+column fixed during horizontal scrolling. Irregular wide tables use the original
+table view directly. Code wraps inline and keeps its original whitespace and
+Copy action in the expanded view.
+
+HTML uses a clipped, noninteractive first-screen preview of up to 240 points.
+Open Webpage enables interaction in a conversation-filling modal. The first-screen
+preview uses the existing lazy sandboxed renderer. The iframe stays in its
+original DOM parent across expansion so its
+runtime state survives. Closing restores the reading position. Expanded resources
+suspend Chat's tab-swipe gesture; rotation to a wider viewport closes the modal
+and restores inline interaction. Message replacement or removal also closes it.
+Mac, wide iPad layouts and Orbie retain their existing presentation.
+
 Codex and Traex user messages render native `<skill>` envelopes as collapsed
 Skill cards. Expand a card to read its Host path and the original instructions.
 Fenced examples, ordinary input and messages from other plugins remain literal.

@@ -9,6 +9,14 @@
     import SwiftUI
     import WebKit
 
+    public struct ChatResourcePresentationKey: PreferenceKey {
+        public static let defaultValue = false
+
+        public static func reduce(value: inout Bool, nextValue: () -> Bool) {
+            value = value || nextValue()
+        }
+    }
+
     @MainActor
     public struct RichChatConversation: View {
         let messages: [RichChatMessage]
@@ -114,6 +122,7 @@
                         }
                 }
             }
+            .preference(key: ChatResourcePresentationKey.self, value: renderer.isResourceExpanded)
             .task {
                 renderer.plainReplies = plainReplies
                 renderer.onAction = onAction
@@ -164,7 +173,13 @@
         private(set) var webView: WKWebView?
         private(set) var error: String?
         private(set) var ready = false
+        private(set) var isResourceExpanded = false
         var plainReplies = false
+        #if os(iOS)
+            var mobileResources = true
+        #else
+            var mobileResources = false
+        #endif
         @ObservationIgnored @Dependency(ClipboardClient.self) private var clipboard
         @ObservationIgnored var onAction: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var onReference: (UUID, String) -> Void = { _, _ in }
@@ -273,8 +288,8 @@
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
                     _ = try await webView.callAsyncJavaScript(
-                        "document.documentElement.classList.toggle('agent-chat', plainReplies); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs); if (showLatest) document.getElementById('latest')?.click();",
-                        arguments: ["plainReplies": self.plainReplies, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "inputPreviewIDs": inputPreviewIDs, "showLatest": latestRequest != nil],
+                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', plainReplies && mobileResources); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs); if (showLatest) document.getElementById('latest')?.click();",
+                        arguments: ["plainReplies": self.plainReplies, "mobileResources": self.mobileResources, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "inputPreviewIDs": inputPreviewIDs, "showLatest": latestRequest != nil],
                         in: nil, contentWorld: .page
                     )
                     guard !Task.isCancelled, generation == token else { return }
@@ -294,6 +309,7 @@
         func stop() {
             generation = UUID()
             ready = false
+            isResourceExpanded = false
             latestRequest = nil
             updateTask?.cancel()
             loadingTask?.cancel()
@@ -336,6 +352,10 @@
             }
             if payload.kind == "mermaid" {
                 loadMermaid()
+                return
+            }
+            if payload.kind == "resource", let expanded = payload.expanded {
+                isResourceExpanded = expanded
                 return
             }
             if payload.kind == "height", let height = payload.height, height.isFinite {
@@ -557,6 +577,7 @@
             var height: Double?
             var base: String?
             var resourceType: String?
+            var expanded: Bool?
         }
 
         func webView(_: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

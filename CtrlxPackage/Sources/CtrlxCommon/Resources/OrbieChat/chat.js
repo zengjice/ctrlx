@@ -8,6 +8,10 @@
   let imageRequestsScheduled = false;
   let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null;
   let historyAnchor = null, layoutViewport = innerHeight, touchY = null;
+  const narrow = matchMedia('(max-width:600px)');
+  const mobileChat = () => document.documentElement.classList.contains('mobile-chat');
+  const compactChat = () => mobileChat() && narrow.matches;
+  let activeResource = null;
   const send = (payload) => document.dispatchEvent(new CustomEvent("orbie-native", { detail: JSON.stringify(payload) }));
   let mermaidLoading, completeMermaid;
   function loadMermaid() {
@@ -64,6 +68,122 @@
     el.setAttribute('aria-label', label);
     el.append(icon(kind), node('span', 'sr-only', label));
     return el;
+  }
+  // Keep the iframe in its original DOM parent. Moving it into a sheet reloads it.
+  function resourceShell(content, row, title) {
+    const shell = node('dialog', 'resource-shell');
+    shell.open = true;
+    shell.setAttribute('role', 'group');
+    shell.setAttribute('aria-label', title);
+    const header = node('header', 'resource-header');
+    const label = node('strong', '', title);
+    const done = button('Done', close);
+    header.append(label, done);
+    shell.append(header, content);
+    let placeholder, saved, origin;
+    function close() {
+      if (!saved) return;
+      const state = saved;
+      saved = null;
+      activeResource = null;
+      shell.classList.remove('resource-modal');
+      shell.setAttribute('role', 'group');
+      shell.close();
+      shell.open = true;
+      placeholder.remove();
+      document.documentElement.classList.remove('resource-open');
+      send({kind:'resource', expanded:false});
+      follow = state.follow;
+      historyAnchor = state.anchor;
+      window.scrollTo(0, state.y);
+      lastAutoScrollY = window.scrollY;
+      origin?.focus({preventScroll:true});
+      shell.dispatchEvent(new Event('resource-toggle'));
+      layout();
+    }
+    function open() {
+      if (saved) { close(); return; }
+      activeResource?.close();
+      origin = document.activeElement;
+      saved = {follow, anchor:historyAnchor, y:window.scrollY};
+      placeholder = node('div', 'resource-placeholder');
+      placeholder.style.height = shell.getBoundingClientRect().height + 'px';
+      shell.before(placeholder);
+      shell.close();
+      shell.classList.add('resource-modal');
+      shell.setAttribute('role', 'dialog');
+      activeResource = {close};
+      document.documentElement.classList.add('resource-open');
+      shell.showModal();
+      send({kind:'resource', expanded:true});
+      shell.dispatchEvent(new Event('resource-toggle'));
+    }
+    shell.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    row.cleanup.push(close);
+    return {shell, open, close, get expanded() { return !!saved; }};
+  }
+  narrow.addEventListener('change', () => { activeResource?.close(); layout(); });
+  function mobileTable(table, row) {
+    if (!mobileChat() || table.parentElement?.closest('table')) return;
+    const card = node('section', 'mobile-table');
+    table.before(card);
+    const source = node('div', 'table-original');
+    source.append(table);
+    const heading = [...(table.tHead?.rows[0]?.cells || [])];
+    const records = [...table.tBodies].flatMap(body => [...body.rows]);
+    const columns = heading.length;
+    const regular = columns > 3 && [...table.rows].every(tr =>
+      tr.cells.length === columns && [...tr.cells].every(cell => cell.colSpan === 1 && cell.rowSpan === 1));
+    const list = node('div', 'table-records');
+    if (regular) {
+      const labels = node('div', 'table-summary table-labels');
+      heading.slice(0,3).forEach(cell => labels.append(node('span', '', cell.textContent)));
+      list.append(labels);
+      for (const tr of records) {
+        const details = node('details'), summary = node('summary', 'table-summary');
+        [...tr.cells].slice(0,3).forEach(cell => summary.append(node('span', '', cell.textContent)));
+        summary.append(icon('down'));
+        const fields = node('dl', 'table-fields');
+        [...tr.cells].forEach((cell,index) => {
+          fields.append(node('dt', '', heading[index].textContent), node('dd', '', cell.textContent));
+        });
+        summary.addEventListener('click', stopFollowing);
+        details.append(summary, fields);
+        list.append(details);
+      }
+    }
+    card.classList.toggle('has-records', regular);
+    card.classList.toggle('wide-table', columns > 3 || columns === 0);
+    card.classList.toggle('small-table', columns > 0 && columns <= 3);
+    const modal = resourceShell(source, row, 'Table');
+    const open = button('Open complete table', () => {
+      stopFollowing();
+      modal.open();
+    });
+    open.className = 'table-open';
+    open.append(node('span', 'table-count', columns ? records.length + ' rows · ' + columns + ' columns' : 'Original layout'), icon('expand'));
+    card.append(list, modal.shell, open);
+  }
+  function mobileBubbles(fragment) {
+    if (!mobileChat()) return;
+    for (const bubble of fragment.querySelectorAll('.answer-bubble')) {
+      let prose;
+      for (const child of [...bubble.childNodes]) {
+        if (child.nodeType === Node.TEXT_NODE && !child.textContent.trim()) {
+          child.remove();
+          continue;
+        }
+        if (child.nodeType === Node.ELEMENT_NODE && child.matches('.card,.resource-shell,.mobile-table,.file-image,.file-preview,p:has(img)')) {
+          prose = null;
+          continue;
+        }
+        if (!prose) {
+          prose = node('div', 'bubble-prose');
+          child.before(prose);
+        }
+        prose.append(child);
+      }
+    }
   }
   function activityKeys(model, log) {
     if (model.activityIDs?.length === model.activity.length && new Set(model.activityIDs).size === model.activity.length) {
@@ -132,6 +252,17 @@
   latest.setAttribute('aria-label', 'Back to latest');
   const nearBottom = () => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 28;
   function toggleImage(image, row) {
+    if (compactChat() && !image.closest('.resource-modal')) {
+      const copy = image.cloneNode(true);
+      copy.className = 'resource-image';
+      const modal = resourceShell(copy, row, image.alt || 'Image');
+      image.after(modal.shell);
+      modal.shell.addEventListener('resource-toggle', () => {
+        if (!modal.expanded) modal.shell.remove();
+      });
+      modal.open();
+      return;
+    }
     image.classList.toggle('expanded-image');
     row.element.classList.toggle('expanding', image.classList.contains('expanded-image'));
   }
@@ -174,6 +305,7 @@
     });
   }
   function layout() {
+    if (activeResource) return;
     const height = root.scrollHeight;
     layoutViewport = innerHeight;
     if (height !== lastHeight) {
@@ -210,6 +342,7 @@
     if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) stopFollowing();
   });
   window.addEventListener("scroll", () => {
+    if (activeResource) return;
     // WebKit can adjust scroll before ResizeObserver reports lazy content or viewport changes.
     if (follow && (root.scrollHeight !== lastHeight || innerHeight !== layoutViewport)) {
       layout();
@@ -298,6 +431,29 @@
     };
     card.append(header);
     if (preview) return { card, header, pre, copy, highlight };
+    if (mobileChat()) {
+      const modal = resourceShell(card, row, language || 'Code');
+      const expand = iconButton('Open original code', 'expand', modal.open);
+      expand.classList.add('mobile-only');
+      expand.dataset.expand = 'true';
+      header.append(expand);
+      // The original source stays selectable and unwrapped inside the sheet.
+      modal.shell.classList.add('code-resource');
+      if (source.split("\n").length > 14) {
+        const details = node('details', 'long-code');
+        let inlineOpen = false;
+        modal.shell.addEventListener('resource-toggle', () => {
+          if (modal.expanded) {
+            inlineOpen = details.open;
+            details.open = true;
+          } else details.open = inlineOpen;
+        });
+        details.append(node('summary', '', 'Show code'), pre);
+        card.append(details);
+      } else card.append(pre);
+      highlight();
+      return {card:modal.shell, header, pre, copy};
+    }
     highlight();
     if (source.split("\n").length > 14) {
       const details = node("details", "long-code");
@@ -311,6 +467,8 @@
     const { card, header, pre, copy, highlight } = codeBlock(source, language, row, true);
     const agentChat = document.documentElement.classList.contains('agent-chat');
     const maxHeight = agentChat ? 720 : 480;
+    const modal = mobileChat() ? resourceShell(card, row, kind === 'html' ? 'Webpage' : 'Diagram') : null;
+    if (kind === 'html') card.classList.add('html-card');
     const options = menu("Preview options");
     options.items.append(copy);
     copy.className = "";
@@ -335,6 +493,7 @@
     raw.addEventListener('click', highlight, { once: true });
     options.items.append(show, raw);
     const expand = iconButton("Expand", "expand", () => {
+      if (compactChat()) { modal.open(); return; }
       card.classList.toggle("expanded");
       row.element.classList.toggle('expanding', card.classList.contains('expanded'));
       const label = card.classList.contains("expanded") ? "Close expanded preview" : "Expand";
@@ -344,6 +503,22 @@
     expand.dataset.expand = 'true';
     header.append(expand, options.details);
     card.append(preview, status);
+    if (modal && kind === 'html') {
+      const open = button('Open webpage', () => modal.open());
+      open.className = 'open-webpage mobile-only';
+      open.append(icon('expand'));
+      card.append(open);
+      const sync = () => {
+        const inert = compactChat() && !modal.expanded;
+        preview.inert = inert;
+        preview.querySelector('iframe')?.setAttribute('tabindex', inert ? '-1' : '0');
+      };
+      modal.shell.addEventListener('resource-toggle', sync);
+      narrow.addEventListener('change', sync);
+      row.cleanup.push(() => narrow.removeEventListener('change', sync));
+      sync();
+      // The transparent button owns touches over the noninteractive first screen.
+    }
     pre.hidden = true;
     show.setAttribute("aria-pressed", "true");
     let widget, started = false, userPaused = false, runVersion = 0;
@@ -397,7 +572,10 @@
         });
         row.widgets.set(card, widget);
         widget.ready.then(() => {
-          if(version === runVersion && widget?.iframe) widget.iframe.title = 'Interactive HTML preview';
+          if(version === runVersion && widget?.iframe) {
+            widget.iframe.title = 'Interactive HTML preview';
+            if (modal) modal.shell.dispatchEvent(new Event('resource-toggle'));
+          }
         }).catch((error) => {
           if(version !== runVersion) return;
           status.textContent = String(error);
@@ -464,7 +642,7 @@
       observer.disconnect();
       stop();
     });
-    return card;
+    return modal?.shell || card;
   }
   function answerSegments(answer, starts) {
     const parts = [];
@@ -596,7 +774,7 @@
         preview = node('p', 'issue', 'This reply previews at most four HTML files. Open the file link for more.');
       } else {
         const key = String(++serial);
-        preview = node('p', 'issue', 'Loading HTML preview…');
+        preview = node('p', 'issue file-preview', 'Loading HTML preview…');
         const entry = { row, placeholder: preview, reference: index, cancelled: false };
         htmlFiles.set(key, entry);
         row.cleanup.push(() => { entry.cancelled = true; htmlFiles.delete(key); });
@@ -639,6 +817,8 @@
       plans.push(path.then(result => result && { ...result, image: img, payload, automatic: !!reference }));
       img.onclick = () => toggleImage(img, row);
     }
+    for (const table of fragment.querySelectorAll('table')) mobileTable(table, row);
+    mobileBubbles(fragment);
     row.body.append(fragment);
     // A single reply can span many screens. Only admit nearby files to the
     // transfer queue. Multiple placements of an image share the first read.
@@ -898,6 +1078,10 @@
       const path = entry.row.model.references[entry.reference].path;
       card.querySelector('.card-title').textContent = path.split('/').pop();
       card.querySelector('.card-title').title = path;
+      if (card.classList.contains('resource-shell')) {
+        card.setAttribute('aria-label', path.split('/').pop());
+        card.querySelector('.resource-header strong').textContent = path.split('/').pop();
+      }
       if (prepared.warnings.length) card.append(node('div', 'card-error', 'Some HTML resources could not be loaded:\n' + prepared.warnings.join('\n')));
       entry.placeholder.replaceWith(card);
     },
