@@ -1015,9 +1015,10 @@ conversation switches and Host restarts while the exact process instance is
 still alive. Recovery is keyed by workspace pane, plugin, PID and process birth. Exiting or replacing the Agent clears its flag; the next
 Agent takes its own type's current default. The setting does not change native
 CLI permission flags. Plugin-declared auto-approvable permissions and agy's
-verified native `PreToolUse` decisions use it. Codex bridge 1.1.0 uses the
-native `PermissionRequest` decision response, with kernel identity and current
-Yolo revalidation, instead of automatic approval keys. Lost native request
+verified native `PreToolUse` decisions use it. The Codex bridge uses the
+native `PermissionRequest` decision response with kernel identity and current
+Yolo revalidation. Version 1.1.1 waits for a slow decision on the original
+connection within the shared retry deadline. Lost native request
 associations restore a Terminal-only notice. See `plugins/codex.md` for retry,
 manual fallthrough and completion correlation. Native explicit Ask/Deny rules
 still apply. Questions and plan approvals retain their existing response flow. Mac/iOS

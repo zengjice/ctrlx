@@ -189,6 +189,21 @@
             return try frame.encodeFrame()
         }
 
+        private func codexPermissionFrame(pane: String = "%1", eligible: Bool = true, token: String = UUID().uuidString) throws -> Data {
+            let directive = EchoDirective(
+                sessionID: "native",
+                state: .awaitingPermission(.init(title: "Bash", description: "echo", isAutoApprovable: eligible), requestID: "request"),
+                tmuxPane: pane
+            )
+            var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
+            payload["hook_event_name"] = "PermissionRequest"
+            return try IngressFrame(
+                pluginID: "codex",
+                context: ["TMUX_PANE": "%1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": token],
+                payload: JSONSerialization.data(withJSONObject: payload)
+            ).encodeFrame()
+        }
+
         // MARK: - Tests
 
         @Test(arguments: ["on", "off", "stale", "unavailable", "question", "malformed", "legacy", "missingPeer", "wrongPane"])
@@ -252,11 +267,11 @@
                 try await server.start()
                 let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
                 defer { close(fd) }
-                let directive = EchoDirective(sessionID: "native", state: .awaitingPermission(.init(title: "Bash", description: "echo", isAutoApprovable: mode != "ineligible"), requestID: "request"), tmuxPane: mode == "wrongPane" ? "%2" : "%1")
-                var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
-                payload["hook_event_name"] = "PermissionRequest"
-                let frame = try IngressFrame(pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": mode == "invalidToken" ? "invalid" : UUID().uuidString], payload: JSONSerialization.data(withJSONObject: payload))
-                try #require(writeAll(fd, frame.encodeFrame()))
+                let frame = try codexPermissionFrame(
+                    pane: mode == "wrongPane" ? "%2" : "%1", eligible: mode != "ineligible",
+                    token: mode == "invalidToken" ? "invalid" : UUID().uuidString
+                )
+                #expect(writeAll(fd, frame))
                 try await awaitIngressAcknowledgement(fd, expected: mode == "on" ? 2 : 3)
                 try await server.waitForPendingFrames()
                 #expect(keys.withLock { $0 } == 0)
@@ -274,15 +289,20 @@
             }
         }
 
-        @Test("A blocked Viewer publication cannot hold the native permission reply")
-        func nativeReplyPrecedesPublication() async throws {
+        @Test("A blocked Viewer publication cannot hold the native permission reply", arguments: ["none", "other-pane", "pre-tool"])
+        func nativeReplyPrecedesPublication(preceding: String) async throws {
             try await withDependencies { $0[PluginIngressPeerClient.self] = .liveValue } operation: {
+                let earlierFrame = preceding != "none"
                 let gate = AsyncStream<Void>.makeStream()
                 defer { gate.continuation.finish() }
-                let dispatcher = PluginEventDispatcher(onState: { _, _, _, _, _, _ in
-                    for await _ in gate.stream {
-                        break
+                let published = Mutex<[String]>([])
+                let dispatcher = PluginEventDispatcher(onState: { _, session, _, _, _, _ in
+                    if session == (earlierFrame ? "earlier" : "native") {
+                        for await _ in gate.stream {
+                            break
+                        }
                     }
+                    published.withLock { $0.append(session) }
                 }, isYoloModeEnabled: { _ in true })
                 let core = EchoPluginCore()
                 let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
@@ -290,16 +310,89 @@
                 defer { Task { await server.stop() } }
                 let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
                 defer { close(fd) }
-                let directive = EchoDirective(sessionID: "native", state: .awaitingPermission(.init(title: "Bash", description: "echo", isAutoApprovable: true), requestID: "request"), tmuxPane: "%1")
-                var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
-                payload["hook_event_name"] = "PermissionRequest"
-                let frame = try IngressFrame(pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": UUID().uuidString], payload: JSONSerialization.data(withJSONObject: payload))
-                try #require(writeAll(fd, frame.encodeFrame()))
+                if earlierFrame {
+                    let directive = EchoDirective(sessionID: "earlier", state: .working)
+                    var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(directive)) as? [String: Any])
+                    payload["hook_event_name"] = preceding == "pre-tool" ? "PreToolUse" : "UserPromptSubmit"
+                    payload["session_id"] = "native"
+                    let earlier = try IngressFrame(
+                        pluginID: "codex", context: ["TMUX_PANE": preceding == "pre-tool" ? "%1" : "%2", "CTRLX_INGRESS_ACK": "1"],
+                        payload: JSONSerialization.data(withJSONObject: payload)
+                    )
+                    try #require(writeAll(fd, earlier.encodeFrame()))
+                    try await awaitIngressAcknowledgement(fd)
+                }
+                try #require(writeAll(fd, codexPermissionFrame()))
                 try await awaitIngressAcknowledgement(fd, expected: 2)
-                gate.continuation.yield(())
+                #expect(published.withLock { $0 }.isEmpty)
                 gate.continuation.finish()
                 try await server.waitForPendingFrames()
+                #expect(published.withLock { $0 } == (earlierFrame ? ["earlier", "native"] : ["native"]))
                 await server.stop()
+            }
+        }
+
+        @Test("A pending conversation change in the same pane precedes a Codex permission")
+        func permissionRespectsEarlierConversationChange() async throws {
+            try await withDependencies { $0[PluginIngressPeerClient.self] = .liveValue } operation: {
+                let current = Mutex("native")
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, session, _, _, _, _ in current.withLock { $0 = session } },
+                    isYoloModeEnabled: { _ in true },
+                    withCurrentEvent: { event, _, operation in
+                        guard event.sessionID != "native" || current.withLock({ $0 == event.sessionID }) else { return false }
+                        await operation()
+                        return true
+                    }
+                )
+                let core = EchoPluginCore()
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                defer { Task { await server.stop() } }
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                let change = try IngressFrame(
+                    pluginID: "codex", context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1"],
+                    payload: JSONEncoder().encode(EchoDirective(sessionID: "replacement", state: .working, delayMs: 150))
+                )
+                try #require(writeAll(fd, change.encodeFrame()))
+                try await awaitIngressAcknowledgement(fd)
+                try #require(writeAll(fd, codexPermissionFrame()))
+                try await awaitIngressAcknowledgement(fd, expected: 3)
+                try await server.waitForPendingFrames()
+                #expect(current.withLock { $0 } == "replacement")
+                await server.stop()
+            }
+        }
+
+        @Test("Stopping ingress releases a pending native hook without allowing it")
+        func stopDuringPermissionCheck() async throws {
+            try await withDependencies { $0[PluginIngressPeerClient.self] = .liveValue } operation: {
+                let started = AsyncStream<Void>.makeStream()
+                let gate = AsyncStream<Void>.makeStream()
+                defer { gate.continuation.finish() }
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, _, _, _, _ in Issue.record("Stopped ingress must not publish a late decision.") },
+                    nativePermissionCheck: { _, _, _ in
+                        started.continuation.finish()
+                        for await _ in gate.stream {
+                            break
+                        }
+                        return true
+                    }
+                )
+                let core = EchoPluginCore()
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                defer { Task { await server.stop() } }
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                try #require(writeAll(fd, codexPermissionFrame()))
+                for await _ in started.stream {
+                    break
+                }
+                await server.stop()
+                try await awaitIngressAcknowledgement(fd, expected: 3)
             }
         }
 

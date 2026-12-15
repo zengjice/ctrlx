@@ -78,8 +78,9 @@ records and mismatched conversations remain unresolved.
 
 ## Event ingress
 
-The existing socket FIFO serializes `handleIngress` and dispatch; no parallel
-consumer is added. Kernel-captured `PluginIngressPeer`
+The socket FIFO serializes ordinary hooks and all state publication. Codex
+permission decisions can run ahead of unrelated hooks while their state
+updates keep their place in the FIFO. Kernel-captured `PluginIngressPeer`
 travels with each queued frame through translation. Current-state sinks run under
 a Host-created `AgentEventContext` and recheck it after actor hops. Native results
 can independently match their original invocation without changing current state.

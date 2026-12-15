@@ -80,13 +80,20 @@ def main():
     # A reconnect is the same still-blocked native hook, never a new approval.
     # Leave time for Codex's 30-second hook deadline and normal prompt fallback.
     deadline = time.monotonic() + (NATIVE_PERMISSION_RETRY_SECONDS if native_permission else 5)
-    while True:
+    while time.monotonic() < deadline:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(min(5, max(0.1, deadline - time.monotonic())))
                 sock.connect(SOCKET_PATH)
                 sock.sendall(frame)
                 sock.shutdown(socket.SHUT_WR)
+                if native_permission:
+                    # Keep the reply channel open while the Host is deciding.
+                    # Reconnecting on a short read timeout queues the same work again.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    sock.settimeout(remaining)
                 acknowledgement = sock.recv(1)
             if native_permission and acknowledgement == b"\x02":
                 print(json.dumps({"hookSpecificOutput": {
@@ -100,10 +107,7 @@ def main():
         except (OSError, TimeoutError):
             if not native_permission:
                 return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        time.sleep(min(0.5, remaining))
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
     emit_session_context(payload)
 

@@ -1,4 +1,5 @@
 #if os(macOS)
+    import ClaudeCodePluginCore
     import CtrlxNetworking
     import CtrlxPluginProtocol
     import Darwin
@@ -29,10 +30,12 @@
         private let timingLog: @Sendable (LogLine) -> Void
         @Dependency(PluginIngressPeerClient.self) private var peerClient
 
+        private typealias PermissionDecision = (reply: UInt8, event: PluginEvent?)
+
         private enum ReceivedFrame: Sendable {
-            case frame(IngressFrame, PluginIngressPeer?, AntigravityHookTiming?)
+            case frame(IngressFrame, PluginIngressPeer?, AntigravityHookTiming?, orderedPane: String? = nil)
             case barrier(UUID)
-            case nativePermission(IngressFrame, PluginIngressPeer?, Date, UUID)
+            case nativePermission(PluginIngressPeer?, @Sendable () async -> PermissionDecision)
         }
 
         private var serverFd: Int32 = -1
@@ -47,13 +50,16 @@
         /// task per connection let a fast benign frame (e.g. `PostToolUse`) overtake
         /// a slow meaningful one (e.g. `Stop`) and clobber session status. Reads stay
         /// concurrent (no head-of-line blocking), but `handleIngress` + `dispatch`
-        /// run one frame at a time. A native core may explicitly defer final
-        /// evidence through PluginDeferredIngress, retaining this frame's peer
+        /// run one ordinary frame at a time. Only the synchronous Codex permission
+        /// decision runs ahead of the FIFO. Its publication keeps its original slot.
+        /// A native core may explicitly defer final evidence through
+        /// PluginDeferredIngress, retaining this frame's peer
         /// while later frames and ingress barriers keep moving.
         private var consumerTask: Task<Void, Never>?
         private var frameContinuation: AsyncStream<ReceivedFrame>.Continuation?
         private var barriers: [UUID: CheckedContinuation<Void, any Error>] = [:]
         private var nativePermissions: [UUID: CheckedContinuation<UInt8, Never>] = [:]
+        private var pendingCodexFrames: [String: Int] = [:]
 
         /// A hook's ACK only confirms enqueueing. Separate API commands must
         /// wait for those already acknowledged events before reading their state.
@@ -178,21 +184,24 @@
             frameContinuation = continuation
             consumerTask = Task {
                 for await received in stream {
-                    guard case let .frame(frame, peer, timing) = received else {
-                        if case let .nativePermission(frame, peer, receivedAt, id) = received {
-                            let (reply, event) = await processNativePermission(frame, peer: peer, receivedAt: receivedAt)
-                            nativePermissions.removeValue(forKey: id)?.resume(returning: reply)
-                            if let event {
-                                await dispatcher.publishNativePermission(event, autoApproved: reply == 2, ingressPeer: peer)
+                    switch received {
+                    case let .frame(frame, peer, timing, orderedPane):
+                        await AntigravityHookTiming.$current.withValue(timing) {
+                            await process(frame, peer: peer, timing: timing)
+                        }
+                        if !Task.isCancelled, let pane = orderedPane {
+                            pendingCodexFrames[pane]? -= 1
+                            if pendingCodexFrames[pane] == 0 {
+                                pendingCodexFrames[pane] = nil
                             }
                         }
-                        if case let .barrier(id) = received {
-                            barriers.removeValue(forKey: id)?.resume()
+                    case let .nativePermission(peer, decision):
+                        let (reply, event) = await decision()
+                        if !Task.isCancelled, let event {
+                            await dispatcher.publishNativePermission(event, autoApproved: reply == 2, ingressPeer: peer)
                         }
-                        continue
-                    }
-                    await AntigravityHookTiming.$current.withValue(timing) {
-                        await process(frame, peer: peer, timing: timing)
+                    case let .barrier(id):
+                        barriers.removeValue(forKey: id)?.resume()
                     }
                 }
             }
@@ -232,31 +241,54 @@
             }
         }
 
-        private func receiveNativePermission(_ frame: IngressFrame, peer: PluginIngressPeer?, receivedAt: Date) async -> UInt8 {
-            await withCheckedContinuation { continuation in
-                guard isRunning, let frames = frameContinuation else {
-                    continuation.resume(returning: 3)
-                    return
+        private func receiveCodexFrame(_ frame: IngressFrame, peer: PluginIngressPeer?, receivedAt: Date) async -> UInt8 {
+            guard isRunning, let frames = frameContinuation else { return 3 }
+            guard frame.context["CTRLX_NATIVE_PERMISSION"] == "1" else {
+                // PreToolUse immediately precedes PermissionRequest. It cannot
+                // start a conversation or settle an older permission.
+                let hook = try? JSONDecoder().decode(CommonHookFields.self, from: frame.payload)
+                let orderedPane = hook?.hookEventName == "PreToolUse" ? nil : frame.tmuxPane
+                if let pane = orderedPane {
+                    pendingCodexFrames[pane, default: 0] += 1
                 }
+                frames.yield(.frame(frame, peer, nil, orderedPane: orderedPane))
+                return 1
+            }
+            guard let pane = frame.tmuxPane, !pane.isEmpty else { return 3 }
+            return await withCheckedContinuation { continuation in
                 let id = UUID()
                 nativePermissions[id] = continuation
-                frames.yield(.nativePermission(frame, peer, receivedAt, id))
+                let decide: @Sendable () async -> PermissionDecision = {
+                    await self.processNativePermission(frame, peer: peer, receivedAt: receivedAt, id: id)
+                }
+                // A preceding hook in this pane can change its conversation. Keep
+                // that order, but never wait for another pane's slow publication.
+                if pendingCodexFrames[pane] == nil {
+                    let decision = Task { await decide() }
+                    frames.yield(.nativePermission(peer) { await decision.value })
+                } else {
+                    frames.yield(.nativePermission(peer, decide))
+                }
             }
         }
 
-        private func processNativePermission(_ frame: IngressFrame, peer: PluginIngressPeer?, receivedAt: Date) async -> (UInt8, PluginEvent?) {
+        private func processNativePermission(_ frame: IngressFrame, peer: PluginIngressPeer?, receivedAt: Date, id: UUID) async -> PermissionDecision {
+            var reply: UInt8 = 3
+            defer { nativePermissions.removeValue(forKey: id)?.resume(returning: reply) }
             guard
+                nativePermissions[id] != nil,
                 let request = NativePermissionRequest(frame, peer: peer, receivedAt: receivedAt),
                 let core = await coreLookup(frame.pluginID),
                 let event = await core.handleIngress(frame), event.pluginID == frame.pluginID,
-                event.tmuxPane == frame.tmuxPane else { return (3, nil) }
+                event.tmuxPane == frame.tmuxPane, nativePermissions[id] != nil else { return (3, nil) }
             logger.info("Native permission received request=\(request.id) receivedAt=\(receivedAt.timeIntervalSince1970)")
             let allowed = await dispatcher.decideNativePermission(event, request: request, ingressPeer: peer)
             if let native = core as? any PluginNativePermissionIngress, let form = event.state?.openForm {
                 await native.finishNativePermission(requestID: form.requestID, autoApproved: allowed)
             }
             logger.info("Native permission decision request=\(request.id) allow=\(allowed) elapsedMs=\(Int(Date().timeIntervalSince(receivedAt) * 1_000))")
-            return (allowed ? 2 : 3, event)
+            reply = allowed ? 2 : 3
+            return (reply, event)
         }
 
         private func nativeToolAutoApproval(_ frame: IngressFrame, peer: PluginIngressPeer?) async -> Bool {
@@ -292,6 +324,7 @@
             consumerTask = nil
             let pendingPermissions = nativePermissions.values
             nativePermissions.removeAll()
+            pendingCodexFrames.removeAll()
             for continuation in pendingPermissions {
                 continuation.resume(returning: 3)
             }
@@ -381,8 +414,8 @@
                 let peerClient = peerClient
                 let timingLog = timingLog
                 Task { [weak self] in
-                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog, nativePermission: { [weak self] frame, peer, receivedAt in
-                        await self?.receiveNativePermission(frame, peer: peer, receivedAt: receivedAt) ?? 3
+                    await Self.readFrames(clientFd, into: continuation, peerClient: peerClient, logger: logger, timingLog: timingLog, codexIngress: { [weak self] frame, peer, receivedAt in
+                        await self?.receiveCodexFrame(frame, peer: peer, receivedAt: receivedAt) ?? 3
                     }) { [weak self] frame, peer in
                         await self?.nativeToolAutoApproval(frame, peer: peer) ?? false
                     }
@@ -401,7 +434,7 @@
             peerClient: PluginIngressPeerClient,
             logger: Logger,
             timingLog: @escaping @Sendable (LogLine) -> Void,
-            nativePermission: @escaping @Sendable (IngressFrame, PluginIngressPeer?, Date) async -> UInt8,
+            codexIngress: @escaping @Sendable (IngressFrame, PluginIngressPeer?, Date) async -> UInt8,
             nativeToolAutoApproval: @escaping @Sendable (IngressFrame, PluginIngressPeer?) async -> Bool
         ) async {
             defer { close(fd) }
@@ -446,35 +479,35 @@
                 timing?.record(.received)
                 let peer = peerClient.capture(fd)
                 timing?.record(.enqueued)
-                if frame.pluginID == "codex", frame.context["CTRLX_NATIVE_PERMISSION"] == "1" {
-                    let reply = await nativePermission(frame, peer, receivedAt)
-                    var noSIGPIPE: Int32 = 1
-                    guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, socklen_t(MemoryLayout.size(ofValue: noSIGPIPE))) == 0 else { break }
-                    var acknowledgement = reply
-                    guard Darwin.write(fd, &acknowledgement, 1) == 1 else { break }
-                    logger.info("Native permission replied request=\(UUID(uuidString: frame.context["CTRLX_PERMISSION_REQUEST_ID"] ?? "")?.uuidString ?? "invalid") decision=\(reply)")
-                    continue
-                }
-                let nativePermission = frame.context["CTRLX_NATIVE_TOOL_PERMISSION"] == "1"
-                let autoApproved: Bool
-                if nativePermission {
+                let codexPermission = frame.pluginID == "codex" && frame.context["CTRLX_NATIVE_PERMISSION"] == "1"
+                let reply: UInt8
+                if frame.pluginID == "codex" {
+                    reply = await codexIngress(frame, peer, receivedAt)
+                } else if frame.context["CTRLX_NATIVE_TOOL_PERMISSION"] == "1" {
                     timing?.record(.processing)
-                    autoApproved = await nativeToolAutoApproval(frame, peer)
+                    reply = await nativeToolAutoApproval(frame, peer) ? 2 : 1
                     continuation.yield(.frame(frame, peer, timing))
                     timing?.record(.dispatched)
                 } else {
-                    autoApproved = false
+                    reply = 1
                     continuation.yield(.frame(frame, peer, timing))
                 }
-                if frame.context["CTRLX_INGRESS_ACK"] == "1" {
-                    // 1 is receipt/default policy; 2 is a verified native tool
-                    // auto-approval. Neither implies that a tool has executed.
+                if codexPermission || frame.context["CTRLX_INGRESS_ACK"] == "1" {
+                    // 1 is receipt, 2 is a verified native allow, 3 is fallthrough.
                     // The bridge waits here so kernel ancestry remains available
                     // until captured, even when event processing is queued.
                     var noSIGPIPE: Int32 = 1
                     guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, socklen_t(MemoryLayout.size(ofValue: noSIGPIPE))) == 0 else { break }
-                    var acknowledgement: UInt8 = autoApproved ? 2 : 1
-                    guard Darwin.write(fd, &acknowledgement, 1) == 1 else { break }
+                    var acknowledgement = reply
+                    guard Darwin.write(fd, &acknowledgement, 1) == 1 else {
+                        if codexPermission {
+                            logger.warning("Native permission reply failed request=\(UUID(uuidString: frame.context["CTRLX_PERMISSION_REQUEST_ID"] ?? "")?.uuidString ?? "invalid")")
+                        }
+                        break
+                    }
+                    if codexPermission {
+                        logger.info("Native permission replied request=\(UUID(uuidString: frame.context["CTRLX_PERMISSION_REQUEST_ID"] ?? "")?.uuidString ?? "invalid") decision=\(reply)")
+                    }
                 }
             }
         }

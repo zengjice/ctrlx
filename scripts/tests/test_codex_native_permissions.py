@@ -9,13 +9,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HOOK = Path(__file__).resolve().parents[2] / "plugin/codex/ctrlx-hooks/scripts/hook.py"
 
 
 class NativePermissions(unittest.TestCase):
-    def run_bridge(self, replies, command="echo ok", event="PermissionRequest"):
+    def run_bridge(self, replies, command="echo ok", event="PermissionRequest", delay=0):
         with tempfile.TemporaryDirectory(prefix="cx-permission-", dir="/tmp") as directory:
             root = Path(directory)
             state = root / ".ctrlx/state"
@@ -43,6 +44,8 @@ class NativePermissions(unittest.TestCase):
                             size = struct.unpack(">I", exact(connection, 4))[0]
                             frames.append(json.loads(exact(connection, size)))
                             self.assertEqual(connection.recv(1), b"")
+                            if delay:
+                                time.sleep(delay)
                             connection.sendall(reply)
                 except Exception as error:
                     errors.append(error)
@@ -54,7 +57,7 @@ class NativePermissions(unittest.TestCase):
                     [sys.executable, str(HOOK)], input=json.dumps({
                         "hook_event_name": event, "session_id": "fixture",
                         "tool_name": "Bash", "tool_input": {"command": command},
-                    }), text=True, capture_output=True, timeout=8,
+                    }), text=True, capture_output=True, timeout=8 + delay,
                     env={**os.environ, "HOME": str(root), "TMUX_PANE": "%fixture"},
                 )
             finally:
@@ -88,6 +91,11 @@ class NativePermissions(unittest.TestCase):
         self.assertEqual(len(frames), 2)
         self.assertEqual(frames[0], frames[1])
         self.assertEqual(len(stdout.splitlines()), 1)
+
+    def test_slow_decision_keeps_the_original_connection(self):
+        stdout, frames = self.run_bridge([b"\x02"], delay=5.25)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(json.loads(stdout)["hookSpecificOutput"]["decision"], {"behavior": "allow"})
 
     def test_ordinary_hooks_do_not_opt_into_native_approval(self):
         stdout, frames = self.run_bridge([b"\x02"], event="PostToolUse")
