@@ -6,9 +6,11 @@ to your task; the versioned plans are not an onboarding checklist.
 
 ## Product presentation
 
-[Product demo scripts](product-demo-scripts.md) plan a 90-second video and eight
-feature GIFs around developing CtrlX with CtrlX. These are filming scripts;
-recorded media is not available yet.
+[Product demos and recording plan](product-demo-scripts.md) lists the 66-second
+walkthrough and four feature clips/GIFs in English and Chinese (published in
+[README.md](../README.md) and [README_ZH.md](../README_ZH.md)), followed by
+remaining shots. Orbie delegation and a completed Workflow handoff still need
+recording; the Workflow preview is diagnostic only.
 
 ## Current references
 
@@ -17,10 +19,12 @@ recorded media is not available yet.
 | Understand roles, modules and data flow | [Architecture](architecture.md), [services](services-reference.md) | `CtrlxServerFeature/Coordinators/AppCoordinator.swift`, `CtrlxCommon/Services/ViewerConnectionManager.swift` |
 | Terminal stream, reconnect, ordering | [Streaming](streaming-architecture.md) | `CtrlxServerFeature/Services/PaneStreamManager.swift`, `CtrlxServerFeature/Services/TerminalStreamService.swift`, `CtrlxCommon/Services/ViewerConnection.swift` |
 | Terminal rendering, input, sizing and gestures | [Mac sizing](swiftterm-sizing.md), [iOS viewport/input](swiftterm-ios-scrolling.md), [rendering investigations](terminal-rendering-investigation.md) | `CtrlxServerFeature/Views/InteractiveTerminalView.swift`, `CtrlxFeature/Views/LiveTerminalView.swift`; SwiftTerm pin in [Package.swift](../CtrlxPackage/Package.swift) |
-| Agent lifecycle, launch, resume, Fork and Questions | [Services](services-reference.md) | `CtrlxServerFeature/Plugins/`, `CtrlxPluginProtocol/`, `ClaudeCodePluginCore/`, `CodexPluginCore/`, `CtrlxCommon/Models/CodexQuestionPrompt.swift` |
+| Agent lifecycle, launch, resume, Fork and Questions | [Services](services-reference.md) | `CtrlxServerFeature/Plugins/`, `CtrlxPluginProtocol/`, `ClaudeCodePluginCore/`, `CodexPluginCore/`, `AntigravityPluginCore/`, `CtrlxCommon/Models/CodexQuestionPrompt.swift` |
+| Cross-Agent context handoff and incremental continuation | [Handoff contract](services-reference.md#cross-agent-context-handoff-and-incremental-continuation) | `CtrlxPluginProtocol/AgentContextHandoff.swift`, `CtrlxPluginProtocol/AgentHandoffBudget.swift`, `CtrlxServerFeature/Services/AgentHandoffService.swift`, `CtrlxCommon/Views/AgentForkPanel.swift` |
+| Agent Chat (opt-in experimental dual view) and Host history index | [Chat contract](services-reference.md#agent-tab-chat-presentation-mac-host-mac-viewer-and-ios), [history design](agent-chat-history-design.md) | `CtrlxCommon/UI/AgentChatPane.swift`, `CtrlxServerFeature/Services/AgentInteraction/AgentChatHistory.swift`, `CtrlxServerFeature/Coordinators/AppCoordinator+AgentChat.swift` |
 | Agent identity, runtime evidence and migration | [Identity contract](agent-identity.md) | `CtrlxNetworking/Models/AgentID.swift`, `CtrlxServerFeature/Plugins/AgentEventContext.swift` |
 | Traex Agent support and Codex compatibility limits | [Traex](plugins/traex.md) | `CodexPluginCore/CodexDistribution.swift`, `CodexPluginCore/TraexCLIInstaller.swift`, repository `plugin/traex/` |
-| Add or change a sidecar agent | [Sidecar contract](plugins/sidecar-authoring.md), [pi](../plugins/pi/README.md), [omp](../plugins/omp/README.md), [opencode](../plugins/opencode/README.md) | `CtrlxServerFeature/Plugins/Sidecar/`; plugin implementations in repository `plugins/` |
+| Add or change a sidecar agent | [Sidecar contract](plugins/sidecar-authoring.md), [antigravity](../plugins/antigravity/README.md), [pi](../plugins/pi/README.md), [omp](../plugins/omp/README.md), [opencode](../plugins/opencode/README.md) | `CtrlxServerFeature/Plugins/Sidecar/`; plugin implementations in repository `plugins/` |
 | Worktree merge status on Mac Host/Viewer and iOS | [Services](services-reference.md#worktree-merge-status) | `CtrlxServerFeature/Services/WorktreeStatusClient.swift`, `CtrlxCommon/UI/WorktreeStatusView.swift` |
 | Files, uploads, preview annotations, terminal path links, Mac local IPA installation | [Files](file-browser.md) | `CtrlxCommon/UI/WorkspaceFileBrowserView.swift`, `CtrlxCommon/Utilities/TerminalFileLink.swift`, `CtrlxServerFeature/Services/FileBrowserClient.swift`, `CtrlxServerFeature/Services/IPAInstallerClient.swift` |
 | Browser tabs, Viewer control, annotations | [Browser](agent-browser.md), [engines](agent-browser-engines.md), [remaining work](agent-browser-todo.md) | `CtrlxServerFeature/Services/AgentBrowserService.swift`, `CtrlxCommon/UI/RemoteBrowserView.swift`; native runtime in repository `CtrlxPackage/AgentBrowser/` |
@@ -33,11 +37,12 @@ recorded media is not available yet.
 | Build, test, install or publish | [Contributing](../CONTRIBUTING.md), [E2E](e2e-testing.md), [release](../RELEASE.md) | Repository `scripts/`, `Config/`, `Ctrlx.xcworkspace` |
 | Relay operations | [Self-hosting](self-hosting.md), [monitoring](monitoring.md), [staging](staging-relay.md) | `CtrlxExternalServerLib/configure.swift`, repository `sbin/` |
 | Client–Relay communication, traffic amplification and queueing | [Communication audit and root-cause analysis](relay-communication-audit.md) | `CtrlxCommon/Services/ViewerRelayClient.swift`, `CtrlxServerFeature/Services/ConnectedViewer.swift`, `CtrlxExternalServerLib/Routes/WebSocketController.swift` |
-| CLI or common Swift patterns | [CLI API](ctrlx-cli-api.md), [Swift patterns](swift-patterns.md), [emoji](emoji-search.md) | `CtrlxCLI/`, `CtrlxCommon/`, `CtrlxEmoji/` |
+| CLI or common Swift patterns | [CLI setup](ctrlx-cli-api.md), [full CLI & JSON-RPC reference](../CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md), [Swift patterns](swift-patterns.md), [emoji](emoji-search.md) | `CtrlxCLI/`, `CtrlxCommon/`, `CtrlxEmoji/` |
 
 The [five-batch CLI/plugin upgrade](v3.1.34/cli-upgrade/IMPLEMENTATION_PLAN.md)
-tracks skills maintenance, diagnostics, note reminders, paired Host snapshots and
-authenticated current-Agent Fork/Workflow commands.
+(shipped in 3.1.35) records skills maintenance, `version`/`doctor` diagnostics,
+note reminders, paired Host workspace snapshots and authenticated current-Agent
+Fork/Handoff/Workflow commands; experimental Agent Chat CLI control remains deferred.
 
 ## Active product backlog
 
@@ -69,6 +74,9 @@ including follow-up review fixes. No production deployment has occurred.
 The [Orbie global Agent design](global-agent-design.md) prioritizes finding and
 continuing work, selection-based delegation and a Mac global entry point. Orbie
 and Orbiters reuse ordinary tmux Agent lifecycles, New Agent and native Fork.
+The [Orbie work context and delegation proposal](orbie-work-context-and-delegation.md)
+covers finding prior work, tracking explicit delegation and returning verified
+replies to the original request. It includes evaluation cases for each step.
 The [mixed-reply rendering design](v3.1.0/orbie/RICH_CONTENT_RENDERING.md) records
 the confirmed Mac chat scope, open-source component choices, inline HTML/JavaScript
 isolation and current implementation evidence.
@@ -105,12 +113,16 @@ The [implementation plan](v3.1.0/orbie/IMPLEMENTATION_PLAN.md) now requires
 3-Fix before stages 4–6 (selection delegation, file memory and acceptance).
 Those later stages remain designs; this does not establish cross-device session transfer.
 
+The [Agent Chat history design](agent-chat-history-design.md) records the
+implemented rebuildable Host SQLite index and incremental sync powering opt-in
+Agent Chat on Mac and iOS (with native Codex Chat input and native question
+rendering added in 3.1.37); cross-device and physical-device performance
+acceptance remains open. See the [current Chat contract](services-reference.md#agent-tab-chat-presentation-mac-host-mac-viewer-and-ios).
+
 The [Agent identity unification plan](v3.1.0/agent-identity/IMPLEMENTATION_PLAN.md)
-proposes one durable Host/pane identity, with window placement, current process,
-native conversation and execution authority kept explicit. It covers event validation,
-Orbie/Orbiter and workflow continuity, recovery, notification routing, resources,
-model state, data migration and acceptance. This is a pending proposal; the current
-Host/window/pane workflow target and other existing contracts have not been changed.
+has all six implementation stages landed in source and governed by the
+[Identity contract](agent-identity.md); physical-device and full performance
+comparisons remain tracked in [ACCEPTANCE.md](v3.1.0/agent-identity/ACCEPTANCE.md).
 
 The [multi-agent collaboration design](multi-agent-design.md) separates fixed Agent
 participants from execution steps. Ordered steps can reuse one Agent, dependencies
@@ -168,10 +180,12 @@ run, and the installed production app was not replaced.
 
 ## Active validation plans
 
-[Mac / iOS App Store implementation plan](app-store-implementation-plan.md)
-defines the pending privacy, Mac sandbox and distribution work, product decisions,
-validation evidence and submission gates. It is based on the 2026-12-02 source
-audit; store readiness and a Mac Store feature scope have not been established.
+[iOS App Store implementation plan](app-store-implementation-plan.md) records
+the privacy manifest, compliance fixes and distribution gates (Mac App Store
+distribution was canceled by user decision; Mac remains independently
+distributed). iOS/iPadOS is released on the US App Store, while other regions
+such as Mainland China and the repository's `scripts/testflight.sh` upload gate
+remain tracked under `docs/app-store/`.
 
 [Android automation research and validation](android-artemis-validation-plan.md)
 consolidates the October 14–17 AVD / ARTEMIS, camera, network, Google Play and

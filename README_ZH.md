@@ -198,7 +198,7 @@ ctrlx workflow status --invocation <UUID> --json           # 查询当前经核�
 
 除了核心闭环与开放控制面，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
 
-- **可选「终端 / Agent Chat」双视图（实验性，默认关闭）**：在外观设置按设备开启后，Codex / Claude Code / Traex / Antigravity 标签可在真终端与结构化对话视图间随时切换（底层 `tmux` 保持挂载）；依托 Host 增量历史索引快开，支持独立回复气泡、图片粘贴、HTML 预览、Codex Skill 卡片与忙碌时追发消息。
+- **可选「终端 / Agent Chat」双视图（实验性，默认关闭）**：在外观设置按设备开启后，Codex / Claude Code / Traex / Antigravity 标签可在真终端与结构化对话视图间随时切换（底层 `tmux` 保持挂载）；依托 Host 增量历史索引快开，支持 Codex 原生运行时发送与 Chat 内直接回答原生提问、独立回复气泡、图片粘贴、HTML 预览、Codex Skill 卡片、忙碌时追发消息与 iOS 底部防误触保护。
 - **⌘F 原生快捷 Fork + Git Worktree + 多 Provider 隔离**：按 `⌘F` 极速原生 Fork（自动保留实时模型与推理强度），顺手新建独立 **Git Worktree** 隔离改动并切换兼容 API Provider（凭据仅存本机 Keychain，进程级隔离不落盘）。
 - **上下文感知语音输入 + 个人词库**：对着麦克风口述需求，纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
 - **Room 图文便签与日期提醒**：按项目保存文字与内联图片（Mac 支持 `⌘N` 新建 / `⌘J` 开关），跨 Mac / iPhone / iPad 实时增量同步；支持三态进度与 **Remind on** 提醒日期（到期卡片高亮，无打扰通知），粘贴到终端或 Workflow 保留图片。
@@ -341,8 +341,8 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | 标签分组与分屏 | 将 Agent 与它打开的工具标签归成一组，分屏对照终端与运行结果；折叠标签组单击即回最近活跃标签。 |
 | 独立原生窗口 | 在 Mac 上将单个标签或整个 Room 拖出为独立窗口，关闭后状态无损归并，不中断 `tmux` 与 Agent。 |
 | 独立工具与临时授权 | 独立打开 Files、Browser 或 iOS 模拟器，再按需临时授权 Agent 操作。 |
-| 可选 Agent Chat 双视图（实验性） | 在外观设置按设备开启后（默认关闭），Codex / Claude Code / Traex / Antigravity 标签可在真终端与结构化对话视图间无损切换，底层 `tmux` 持续挂载；支持增量历史索引快开、独立回复气泡、图片粘贴、大幅 HTML 预览、Codex Skill 卡片、忙碌时追发消息、结构化审批/提问表单与 iOS 滑动切标签。 |
-| 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏与 Fit；Mac 重启后重建保存的标签、分屏、独立窗口与编辑器草稿，局部恢复时保留已有存活窗口并自动清理已修复错误；支持单设备独立重连、卡滞 Relay 握手自动恢复，以及 Codex / Claude Code 保留实时模型与推理强度的自动/手动 **Resume**。 |
+| 可选 Agent Chat 双视图（实验性） | 在外观设置按设备开启后（默认关闭），Codex / Claude Code / Traex / Antigravity 标签可在真终端与结构化对话视图间无损切换，底层 `tmux` 持续挂载；支持增量历史索引快开、Codex 原生运行时发送与 Chat 内直接回答原生提问、独立回复气泡、图片粘贴、大幅 HTML 预览、Codex Skill 卡片、忙碌时追发消息、结构化审批/提问表单、iOS 紧凑资源视图、底部防误触与左右滑动切标签。 |
+| 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏与 Fit，Mac Viewer 复用近期远程终端并在尺寸未变时跳过冗余 Fit 刷新；Mac 重启后重建保存的标签、分屏、独立窗口与编辑器草稿，局部恢复时保留已有存活窗口并自动清理已修复错误；支持单设备独立重连、卡滞 Relay 握手自动恢复，以及 Codex / Claude Code 保留实时模型与推理强度的自动/手动 **Resume**（受管 Codex 续接自动跳过重复 Hook 复核菜单）。 |
 | 智能关注排序 | 侧边栏按“等待回复 → 运行中 → 空闲（最近活跃优先）→ 普通终端”自动排序，也支持拖拽自定义；全局关注按钮跨 Host 直达待处理标签。 |
 | 保持 Mac 唤醒 | 阻止 Host 因空闲而睡眠，保障长程任务与远程连接不断线。 |
 | 统一明暗主题与自定义快捷键 | 为 Mac App 与终端选择统一的浅色/深色预设；支持 `⌘N` 新建便签、`⌘J` 开关便签栏、`⌘⇧N` 新建 Room，并可自由定制快捷键与检测冲突。 |
@@ -373,7 +373,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | 跨 Agent 上下文交接 & 同 Agent 上下文 Fork | 在统一 Fork 面板（或 `ctrlx agent fork` CLI）中于 Codex、Claude Code、Antigravity 间 3×3 自由交接上下文，也支持同类型 Agent 按需勾选 **Use Context Fork** 基于精选历史开启清爽新会话；保留源会话，支持新标签/目录/Worktree、切回交接链旧 Agent 仅发增量（Delta）、大体积原生记录导出、按目标模型容量保守估算预算裁剪、预览置顶、多跳防嵌套、`ctrlx context read` 受权补读与待投递横幅重试。 |
 | 快速 Fork（`⌘F`）+ Git Worktree | 从空闲且支持的对话保留上下文与实时模型/推理强度开启原生分支，并可在 Fork 菜单直接创建 Git Worktree 隔离代码改动。 |
 | 多 API Provider、认证与 Keychain 隔离 | 为 Codex、Claude Code、Traex 配置多套兼容 API 服务商，为 Antigravity 选择原生配置、Gemini API Key 或 ADC 认证；密钥仅存本机 Keychain，进程级隔离不落盘。 |
-| 状态栏模型快切与默认 Yolo Mode | 把常用模型与推理强度固定在状态栏空闲时一键切换；可按 Agent 类型设置默认 Yolo Mode（默认关闭）并支持单标签独立开关。 |
+| 状态栏模型快切与默认 Yolo Mode | 把常用模型与推理强度固定在状态栏空闲时一键切换；可按 Agent 类型设置默认 Yolo Mode（默认关闭）并支持单标签独立开关，Codex 与 Antigravity 均通过经核验的原生 Hook 执行自动审批并在 Host 重启后保留策略。 |
 | 官方账号切换与 CLI / 插件维护 | 在 Mac 设置中检查、安装或更新 Codex 与 Claude Code 的 CLI 本体及原生插件，维护 Traex 与 Antigravity 捆绑的 CtrlX 原生插件（Skills / Hooks），亦可通过 `ctrlx agent-plugin` 命令行管理；支持登出共享官方账号后手动重登。 |
 | Dashboard 资源与额度监控 | 在 Mac 与 iOS 一览 Host 资源占用、OTLP 会话 Token/耗时，以及 Codex / Claude Code 账号额度（多机去重）与 Antigravity 订阅额度池。 |
 
@@ -387,7 +387,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持选用 Codex / Claude Code / Antigravity，发现本机 Agent、追踪委派、控 Workflow、渲染交互式 HTML 结果，并在登录/认证失败时展示恢复进度并自动续接原对话重试一次。 |
 | 任务分身 Orbiter | 为独立调查或支线任务新建对话，或从空闲对话 Fork 上下文创建 Orbiter。 |
 | Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持分发、汇合、循环与无 Agent 内容节点；配置、运行与历史共用统一流程图，可从 Agent 列表与标签工具栏直接管理。 |
-| 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、登录过期自动退出恢复原对话并重试失败步骤、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
+| 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、登录过期前核验原生错误并自动退出恢复原对话重试失败步骤、Stop Hook 丢失时找回已接受的 Workflow 结果、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
 | 提问、审批与完成通知 | 仅在需要你决策或任务结束时推通知，点开 iPhone 锁屏通知直达对应 Agent 标签。 |
 
 </details>
