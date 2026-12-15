@@ -68,6 +68,13 @@ extension AppCoordinator {
                 guard let self else { return false }
                 return try await ownsAutomaticResumeMessage(message, paths: paths)
             },
+            verifyLegacyProcess: { [weak self] original in
+                guard let self else { throw CancellationError() }
+                let claim = gate.claim(paneID: original.paneID)
+                let live = try await inspectWorkflowInstance(original, verifyNativeWriter: true)
+                try gate.validate(claim)
+                return live.matchesBinding(original) && live.workingDirectory == original.workingDirectory
+            },
             restart: { [weak self] message, retryID, resumed in
                 guard let self else { throw CancellationError() }
                 try await automaticallyResumeAgent(message, retryID: retryID, paths: paths, gate: gate, resumed: resumed)

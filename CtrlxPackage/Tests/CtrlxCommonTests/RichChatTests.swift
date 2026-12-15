@@ -209,7 +209,7 @@
             _ = NSApplication.shared
             let renderer = RichChatRenderer(), id = UUID(), retryID = UUID()
             func message(_ phase: RichChatMessage.Recovery.Phase) -> RichChatMessage {
-                .init(id: id, text: "Continue this task", answer: nil, issue: "Sign-in expired", recovery: .init(retryMessageID: retryID, phase: phase))
+                .init(id: id, text: "Continue this task", answer: nil, issue: "Sign-in expired", recovery: .init(retryMessageID: retryID, phase: phase, detail: phase == .failed ? "A previous recovery attempt cannot be verified. Open the Agent terminal." : nil))
             }
             renderer.update(messages: [message(.restarting)], title: "Orbie", dark: dark)
             renderer.start()
@@ -221,9 +221,13 @@
             try await wait(web, "document.querySelector('.automatic-recovery')?.textContent.includes('Restoring this Agent')===true")
             _ = try await web.evaluateJavaScript("window.recoveryBubble=document.querySelector('.automatic-recovery'); void 0")
             #expect(try await bool(web, "getComputedStyle(recoveryBubble).backgroundColor!==getComputedStyle(document.querySelector('.reply:not(.automatic-recovery)')).backgroundColor"))
-            for phase in [RichChatMessage.Recovery.Phase.resending, .completed] {
+            for phase in [RichChatMessage.Recovery.Phase.resending, .completed, .failed] {
                 renderer.update(messages: [message(phase)], title: "Orbie", dark: dark)
-                let text = phase == .completed ? "Recovery completed" : "Agent resumed"
+                let text = switch phase {
+                case .completed: "Recovery completed"
+                case .failed: "A previous recovery attempt cannot be verified"
+                default: "Agent resumed"
+                }
                 try await wait(web, "recoveryBubble.textContent.includes('\(text)')")
                 #expect(try await bool(web, "document.querySelectorAll('.automatic-recovery:not([hidden])').length===1 && document.querySelector('.automatic-recovery')===recoveryBubble"))
             }

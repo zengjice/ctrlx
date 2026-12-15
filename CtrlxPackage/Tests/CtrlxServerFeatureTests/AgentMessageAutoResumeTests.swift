@@ -242,8 +242,124 @@ struct AgentMessageAutoResumeTests {
         ]]).write(to: file)
         let calls = LockIsolated(0)
         let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, restart: { _, _, _ in calls.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
-        try await recovery.completed(await message(f))
+        let next = try await message(f)
+        await recovery.completed(next)
         #expect(calls.value == 0)
+        #expect(try await f.interaction.store.message(next.id)?.recovery?.detail?.contains("previous recovery") == true)
+        try await f.cleanup()
+    }
+
+    private func legacyFixture(_ f: AgentInteractionTestSupport, finalReply: Bool = false) async throws -> (AgentMessage, URL) {
+        let original = try await message(f, succeeded: finalReply, text: codexError)
+        let event = try #require(original.nativeEvent)
+        try await f.interaction.store.update(original.id) {
+            $0.nativeEvent = finalReply ? event : .init(kind: .submitted, nativeTurnID: original.id.uuidString, transcriptPath: event.transcriptPath, text: original.text)
+            $0.recovery = .init(retryMessageID: UUID(), phase: .failed, detail: "The Agent is not idle or has unsent input. Its current work and draft were kept.")
+        }
+        let saved = try #require(try await f.interaction.store.message(original.id))
+        let file = f.root.appendingPathComponent("automatic-resume.json")
+        try JSONSerialization.data(withJSONObject: [[
+            "agentID": ["hostID": saved.agentID.hostID.uuidString, "paneID": saved.agentID.paneID.uuidString],
+            "pluginID": saved.instance.pluginID, "conversationID": saved.instance.conversationID,
+            "messageID": saved.id.uuidString,
+        ]]).write(to: file)
+        return (saved, file)
+    }
+
+    @Test("A legacy preflight rejection releases only a later message after live process verification", arguments: [false, true], [false, true])
+    func verifiedLegacyPreflightAllowsLaterMessage(verified: Bool, finalReply: Bool) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let (original, file) = try await legacyFixture(f, finalReply: finalReply)
+        let next = try await message(f)
+        let checks = LockIsolated(0), restarts = LockIsolated(0)
+        let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { $0.id == next.id }, verifyLegacyProcess: { instance in
+            #expect(instance.matchesBinding(original.instance))
+            checks.withValue { $0 += 1 }
+            return verified
+        }, restart: { _, _, _ in
+            restarts.withValue { $0 += 1 }
+            throw AgentMessageAutoResume.PreflightFailure(reason: "Fixture retained the terminal draft")
+        }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await recovery.completed(next)
+        await recovery.completed(next)
+        await recovery.completed(original)
+        #expect(checks.value == 1)
+        #expect(restarts.value == (verified ? 1 : 0))
+        #expect(try await f.interaction.store.message(original.id) == original)
+        let notice = try #require(try await f.interaction.store.message(next.id)?.recovery)
+        #expect(notice.phase == .failed)
+        #expect(notice.detail?.contains(verified ? "Fixture retained" : "previous recovery") == true)
+        let attempts = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        #expect(attempts.first?["messageID"] as? String == (verified ? next.id : original.id).uuidString)
+        #expect((attempts.first?["notStarted"] as? Bool) == (verified ? true : nil))
+        #expect(f.writes.isEmpty)
+        try await f.cleanup()
+    }
+
+    @Test("Incomplete, started or changed legacy evidence cannot release recovery", arguments: [
+        "unknown-result", "interrupted", "retry-exists", "process", "conversation", "directory", "unconfirmed", "retry-message", "started",
+    ])
+    func unsafeLegacyEvidenceRemainsSpent(reason: String) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let (original, file) = try await legacyFixture(f)
+        var next = try await message(f)
+        switch reason {
+        case "unknown-result": try await f.interaction.store.update(original.id) { $0.recovery?.detail = "An unknown restart failure" }
+        case "interrupted": try await f.interaction.store.update(original.id) { $0.recovery?.phase = .interrupted }
+        case "retry-exists":
+            let retryID = try #require(original.recovery?.retryMessageID)
+            _ = try await message(f, id: retryID)
+        case "process":
+            f.observations[0].processRuntimeID = "replacement-process"
+            next.instance = try #require(await f.catalog.snapshot(refresh: true).first)
+        case "conversation": try await f.interaction.store.update(original.id) { $0.instance.conversationID = "replacement-conversation" }
+        case "directory": next.instance.workingDirectory += "/moved"
+        case "unconfirmed": try await f.interaction.store.update(original.id) { $0.nativeEvent = nil }
+        case "retry-message": next.retryOf = original.id
+        case "started":
+            var attempts = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+            attempts[0]["notStarted"] = false
+            try JSONSerialization.data(withJSONObject: attempts).write(to: file)
+        default: Issue.record("Unknown fixture")
+        }
+        let candidate = next
+        try await f.interaction.store.update(next.id) { $0 = candidate }
+        let checks = LockIsolated(0), restarts = LockIsolated(0)
+        let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in true }, verifyLegacyProcess: { _ in
+            checks.withValue { $0 += 1 }
+            return true
+        }, restart: { _, _, _ in restarts.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await recovery.completed(candidate)
+        #expect(checks.value == 0 && restarts.value == 0)
+        #expect(try await f.interaction.store.message(candidate.id)?.recovery?.detail?.contains("previous recovery") == true)
+        #expect(f.writes.isEmpty)
+        try await f.cleanup()
+    }
+
+    @Test("Legacy verification rechecks saved evidence, ownership and attempt state after suspension", arguments: ["message", "role", "attempt", "inspection-error"])
+    func legacyVerificationRejectsChangesDuringInspection(change: String) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let (original, file) = try await legacyFixture(f)
+        let next = try await message(f)
+        let eligible = LockIsolated(true), restarts = LockIsolated(0)
+        let recovery = AgentMessageAutoResume(file: file, store: await f.interaction.store, eligible: { _ in eligible.value }, verifyLegacyProcess: { _ in
+            switch change {
+            case "message": try await f.interaction.store.update(original.id) { $0.recovery?.phase = .interrupted }
+            case "role": eligible.setValue(false)
+            case "attempt": try Data("[]".utf8).write(to: file)
+            case "inspection-error": throw AgentWorkflowInspectionUnavailable()
+            default: Issue.record("Unknown fixture")
+            }
+            return true
+        }, restart: { _, _, _ in restarts.withValue { $0 += 1 } }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        await recovery.completed(next)
+        #expect(restarts.value == 0 && f.writes.isEmpty)
+        if change != "role" {
+            #expect(try await f.interaction.store.message(next.id)?.recovery?.phase == .failed)
+        }
+        if change == "attempt" {
+            #expect(try Data(contentsOf: file) == Data("[]".utf8))
+        }
         try await f.cleanup()
     }
 

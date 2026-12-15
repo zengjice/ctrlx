@@ -119,7 +119,7 @@ actor AgentMessageAutoResume {
         return orbiters.agents.contains { $0.messageIDs.last == message.id && matches($0.binding) }
     }
 
-    private struct Attempt: Codable, Sendable {
+    private struct Attempt: Codable, Equatable, Sendable {
         let agentID: AgentID
         let pluginID: String
         let conversationID: String
@@ -130,6 +130,7 @@ actor AgentMessageAutoResume {
     private let file: URL
     private let store: AgentMessageStore
     private let eligible: @Sendable (AgentMessage) async throws -> Bool
+    private let verifyLegacyProcess: @Sendable (AgentWorkflowInstance) async throws -> Bool
     private let restart: @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     private var busy = Set<AgentID>()
@@ -137,12 +138,14 @@ actor AgentMessageAutoResume {
     init(
         file: URL, store: AgentMessageStore,
         eligible: @escaping @Sendable (AgentMessage) async throws -> Bool,
+        verifyLegacyProcess: @escaping @Sendable (AgentWorkflowInstance) async throws -> Bool = { _ in false },
         restart: @escaping @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void,
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.file = file
         self.store = store
         self.eligible = eligible
+        self.verifyLegacyProcess = verifyLegacyProcess
         self.restart = restart
         self.onFailure = onFailure
     }
@@ -166,14 +169,35 @@ actor AgentMessageAutoResume {
                 }
                 return
             }
-            guard busy.insert(message.agentID).inserted else { return }
+            guard try await store.message(message.id)?.recovery == nil else { return }
+            // Another Agent can update the shared ledger during the actor hop.
+            attempts = try load()
+            guard busy.insert(message.agentID).inserted else {
+                try await explainSkip(message, reason: "Another automatic recovery is still in progress. Check the Agent terminal before trying again.")
+                return
+            }
             defer { busy.remove(message.agentID) }
-            guard
-                !attempts.contains(where: {
-                    $0.messageID == message.id || (sameConversation($0) && $0.notStarted != true)
-                }) else { return }
+            if let prior = attempts.first(where: { $0.messageID == message.id || (sameConversation($0) && $0.notStarted != true) }) {
+                var released = false
+                var reason = "A previous recovery attempt already used this conversation's automatic recovery. Open the Agent terminal to use Exit and Resume or sign in again."
+                if prior.messageID != message.id, prior.notStarted == nil {
+                    reason = "A previous recovery attempt cannot be confirmed as never started. Open the Agent terminal to use Exit and Resume or sign in again."
+                    do { released = try await legacyAttemptDidNotStart(prior, for: message) }
+                    catch { reason = "The previous recovery could not be checked: \(error.localizedDescription) Open the Agent terminal before trying again." }
+                    guard try await eligible(message) else { return }
+                    attempts = try load()
+                    guard attempts.contains(prior) else {
+                        try await explainSkip(message, reason: "The previous recovery record changed while it was being checked. Open the Agent terminal before trying again.")
+                        return
+                    }
+                }
+                guard released else {
+                    try await explainSkip(message, reason: reason)
+                    return
+                }
+            }
             attempts.removeAll { $0.agentID == message.agentID }
-            attempts.append(.init(agentID: message.agentID, pluginID: message.instance.pluginID, conversationID: message.instance.conversationID, messageID: message.id))
+            attempts.append(.init(agentID: message.agentID, pluginID: message.instance.pluginID, conversationID: message.instance.conversationID, messageID: message.id, notStarted: false))
             try save(attempts)
             let retryID = UUID()
             do {
@@ -201,6 +225,34 @@ actor AgentMessageAutoResume {
                 }
             }
         } catch { onFailure("Could not automatically resume Agent: \(error.localizedDescription)") }
+    }
+
+    private func legacyAttemptDidNotStart(_ attempt: Attempt, for message: AgentMessage) async throws -> Bool {
+        guard
+            message.retryOf == nil,
+            let original = try await store.message(attempt.messageID), original.retryOf == nil,
+            [.failed, .succeeded].contains(original.status), let completed = original.completedAt, completed <= message.createdAt,
+            original.nativeEvent != nil, original.nativeEvent?.kind != .interrupted,
+            original.agentID == attempt.agentID, original.instance.pluginID == attempt.pluginID,
+            original.instance.conversationID == attempt.conversationID,
+            original.instance.matchesBinding(message.instance), !original.instance.processRuntimeID.isEmpty,
+            original.instance.workingDirectory == message.instance.workingDirectory,
+            AgentAuthenticationFailure.matches(pluginID: original.instance.pluginID, text: original.answer ?? original.issue ?? ""),
+            let recovery = original.recovery, recovery.phase == .failed,
+            // This historical rejection was thrown only by the pre-exit validator.
+            recovery.detail == "The Agent is not idle or has unsent input. Its current work and draft were kept.",
+            try await store.message(recovery.retryMessageID) == nil else { return false }
+        guard try await verifyLegacyProcess(original.instance) else { return false }
+        guard try await store.message(original.id) == original else { return false }
+        return try await store.message(recovery.retryMessageID) == nil
+    }
+
+    private func explainSkip(_ original: AgentMessage, reason: String) async throws {
+        let recovery = RichChatMessage.Recovery(retryMessageID: UUID(), phase: .failed, detail: reason)
+        try await store.update(original.id) { message in
+            guard message.nativeEvent == original.nativeEvent, !message.isPending, message.recovery == nil else { return }
+            message.recovery = recovery
+        }
     }
 
     private func update(_ recovery: RichChatMessage.Recovery, for original: AgentMessage) async throws {

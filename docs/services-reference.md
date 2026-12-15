@@ -3034,8 +3034,15 @@ draft, human input or active Workflow prevents the retry. An intent is saved und
 conversation until a later verified normal reply. A known readiness/ownership
 rejection before exit is saved as `notStarted`: the same failed message is never
 replayed, including after Host restart, but a later user message may recover the
-same conversation. Unknown failures and legacy intents remain spent; they are
-never inferred to be safe to retry. Host restart cannot repeat an
+same conversation. A legacy intent without that marker can release recovery for
+a later user message only when its saved failed message contains the exact known
+pre-exit rejection, has no saved retry, and still belongs to the same process,
+native conversation, pane and directory. The Host freshly verifies the process
+and native writer, then rechecks the saved evidence and current role ownership.
+The original failed message is never replayed. Unknown failures, started attempts
+and unverified legacy intents remain spent. A suppressed attempt publishes its
+reason in the saved recovery bubble and directs the user to the Agent terminal
+for manual Exit and Resume or sign-in. Host restart cannot repeat an
 interrupted attempt or resend an uncertain write. Interrupted status bubbles are
 closed on startup with a notice to check the terminal. Credentials that remain
 expired still require signing in through the Agent's own terminal; a second
