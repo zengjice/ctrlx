@@ -203,6 +203,16 @@ Do not try to install an intermediate app produced with
 
 ### Packaging and storage
 
+For recurring Mac releases, run `python3 scripts/release-worktree.py --prepare main`
+from the primary checkout before updating the version. Use the printed detached
+worktree for release preparation, `scripts/release.sh` and the private publisher's
+`--root`. Use `--prepare <tag>` for an already tagged release and `--path` for
+lookup. Reuse the unversioned `.worktrees/release` directory across versions.
+Keep its ignored configuration, native outputs, SourcePackages and DerivedData
+local. Use `housekeeping` for routine cleanup there and exclude it from bulk
+worktree removal. See
+[persistent release worktree](RELEASE.md#persistent-release-worktree).
+
 Both platform packaging scripts accept `--app-only` to build/sign/verify without
 creating a DMG/IPA. Successful builds write `CtrlX.app.build.json` beside the App;
 rebuilding invalidates the previous record. Packaging validates staged artifacts

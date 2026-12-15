@@ -17,8 +17,22 @@ import zipfile
 
 
 LOCK_ENV = "CTRLX_BUILD_LOCK_FD"
+RELEASE_LOCK_REASON = "CtrlX persistent release worktree"
 IDENTITY_KEYS = ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion",
                  "CtrlXBuildStamp", "CtrlXSourceRevision")
+
+
+def git_worktrees(root):
+    """Read Git's registry without visiting other checkouts or parsing quoted paths."""
+    data = subprocess.check_output(["git", "-C", root, "worktree", "list", "--porcelain", "-z"], text=True)
+    entries = {}
+    for record in data.rstrip("\0").split("\0\0"):
+        fields = {}
+        for field in record.split("\0"):
+            key, _, value = field.partition(" ")
+            fields[key] = value
+        entries[Path(fields["worktree"])] = fields
+    return entries
 
 
 def validate_path(root, path):
