@@ -394,7 +394,9 @@ retry; it must not be reported as successful submission.
 ### Moving an Agent Tab between Rooms
 
 The optional `agentTabMoves` catalog in authoritative session state enables
-**Move to Room…** on Mac and iOS. The Viewer sends one identity-bound
+**Move to Room…** on Mac and iOS. On Mac, dropping a single Agent Tab on
+a sidebar Room uses the same move action. A drop below the last row opens
+the new Room prompt on the source Host. The Viewer sends one identity-bound
 `moveAgentTab` request to the original Host and follows the confirmed route.
 The Host verifies the source and destination in the tmux command queue, moves
 the window with `move-window -d`, refreshes linked resources and Room grants,

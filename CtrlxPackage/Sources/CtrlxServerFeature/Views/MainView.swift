@@ -276,6 +276,7 @@ public struct MainView: View {
                 openWindow(id: "detached-terminal", value: workspace.id)
             }
         }
+        context.roomMoveOptions = roomMoveOptions(for:)
         context.sharedTabLayout = sharedTabLayout(hostID: hostID, session: session)
         context.sourcePaneGroup = { drag in
             coordinator.detachedWindows.store(for: drag.workspaceID)?.existing(hostID: hostID, session: session)?
@@ -1348,6 +1349,11 @@ public struct MainView: View {
                 remoteHostSections
             }
             .listStyle(.sidebar)
+            .overlay {
+                SidebarAgentTabDrop(currentOptions: roomMoveOptions(for:), move: moveAgentTabToRoom)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityHidden(true)
+            }
             .scrollContentBackground(.hidden)
             .background(settings.theme.sidebarBackgroundColor)
             .refreshable {
@@ -1409,6 +1415,7 @@ public struct MainView: View {
                 RoomReorderableRows(
                     sessions: sessions, sessionName: \.sessionName,
                     selection: { .local(sessionName: $0.sessionName) },
+                    roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
                     onMove: moveLocalRoom, rowBackground: localSessionBackground,
                     onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
                     canReorder: { !$0.isOrbie }
@@ -4345,28 +4352,58 @@ public struct MainView: View {
             + terminalItems + (hooks.isEmpty ? [] : [.divider] + hooks) + [.divider, closeTab]
     }
 
-    private func moveAgentTabMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
-        let options: AgentTabMoveOptions?
+    private func roomMoveOptions(for drag: WorkbenchTabDrag) -> AgentTabMoveOptions? {
+        guard
+            !movingAgentTab, pendingRoomMove == nil, drag.group == nil, case let .window(id) = drag.tab,
+            coordinator.detachedWindows.owner(hostID: drag.hostID, windowID: id) == drag.workspaceID else { return nil }
+        let pane: PaneState
+        if let pairID = drag.hostID {
+            guard
+                let window = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.stableId == id && $0.sessionName == drag.sessionName }),
+                window.panes.count == 1, let state = window.panes.first else { return nil }
+            pane = state
+        } else {
+            guard
+                let window = tmuxService.windows.first(where: { $0.stableId == id && $0.sessionName == drag.sessionName }),
+                window.isSinglePane, let info = window.panes.first, let state = windowManager.paneStates[info.paneId],
+                state.workspaceIdentity == info.workspaceIdentity else { return nil }
+            pane = state
+        }
+        guard pane.agentSession != nil else { return nil }
+        return agentTabMoveOptions(pane, pairID: drag.hostID)
+    }
+
+    private func agentTabMoveOptions(_ pane: PaneState, pairID: String?) -> AgentTabMoveOptions? {
         if let pairID {
             guard let client = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient, client.isHostConnected else { return nil }
-            options = client.workspaceInputState.agentTabMoveOptions(for: pane)
-        } else {
-            guard let hostID = coordinator.workspaceRecovery?.hostID else { return nil }
-            options = .init(pane: pane, hostID: hostID, rooms: coordinator.resourceRooms.availableSessions, moves: coordinator.agentTabMoveCatalog)
+            return client.workspaceInputState.agentTabMoveOptions(for: pane)
         }
-        guard let options else { return nil }
+        guard let hostID = coordinator.workspaceRecovery?.hostID else { return nil }
+        return .init(pane: pane, hostID: hostID, rooms: coordinator.resourceRooms.availableSessions, moves: coordinator.agentTabMoveCatalog)
+    }
+
+    private func moveAgentTabToRoom(_ options: AgentTabMoveOptions, pairID: String?, roomID: UUID?) {
+        if let roomID {
+            moveAgentTab(options.request(.room(roomID)), pairID: pairID)
+        } else {
+            moveRoomName = ""
+            pendingRoomMove = (options, pairID)
+        }
+    }
+
+    private func moveAgentTabMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
+        guard let options = agentTabMoveOptions(pane, pairID: pairID) else { return nil }
         var items: [ContextMenuItem] = options.rooms.map { room in
             if room.id == options.source.sessionID {
                 return .button(title: room.name, symbol: .checkmark, isEnabled: false) { }
             }
             return .button(title: room.name) {
-                moveAgentTab(options.request(.room(room.id)), pairID: pairID)
+                moveAgentTabToRoom(options, pairID: pairID, roomID: room.id)
             }
         }
         items.append(.divider)
         items.append(.button(title: "New Room…", symbol: .plus) {
-            moveRoomName = ""
-            pendingRoomMove = (options, pairID)
+            moveAgentTabToRoom(options, pairID: pairID, roomID: nil)
         })
         items.append(.divider)
         items.append(.button(title: options.explanation, isEnabled: false) { })

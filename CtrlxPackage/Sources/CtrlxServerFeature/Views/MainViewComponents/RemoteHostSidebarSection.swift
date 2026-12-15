@@ -92,6 +92,7 @@ struct RemoteHostSidebarSection: View {
                 RoomReorderableRows(
                     sessions: sortedSessions, sessionName: \.sessionName,
                     selection: { .remote(hostID: host.id, sessionName: $0.sessionName) },
+                    roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
                     onMove: moveSession, rowBackground: sessionBackground,
                     onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil,
                     canReorder: { !$0.isOrbie }

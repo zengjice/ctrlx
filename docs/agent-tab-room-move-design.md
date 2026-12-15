@@ -25,7 +25,11 @@
 
 ## 2. 交互设计
 
-Mac 在 Agent Tab 上右键，iOS 在 Tabs 列表中长按 Agent Tab，选择 **Move to Room…（移动到 Room…）**。
+Mac 可以把单个 Agent Tab 拖到侧边栏中同一 Host 的另一个普通 Room。目标行高亮后松手即可移动。长列表可将指针停在上下边缘滚动。拖到列表最后一行下方的空白处会显示虚线框，松手后输入名称，确认即可移入原 Host 上的新 Room。取消命名会保留原 Tab。
+
+当前 Room、其他 Host 和不符合移动条件的 Room 均禁止放置。把 Tab 放在这些行或分区标题上，不会移动 Tab 或弹出独立窗口。拖出工作台、在标签栏内排序和用侧边栏手柄调整 Room 顺序的操作保持不变。
+
+也可在 Mac 上右键点击 Agent Tab，或在 iOS 的 Tabs 列表中长按 Agent Tab，选择 **Move to Room…（移动到 Room…）**。
 
 ```text
 移动到 Room…
@@ -92,6 +96,7 @@ Mac 在 Agent Tab 上右键，iOS 在 Tabs 列表中长按 Agent Tab，选择 **
 - [Host 协调逻辑](../CtrlxPackage/Sources/CtrlxServerFeature/Coordinators/AppCoordinator+AgentTabMove.swift)在工作区恢复事务内处理两个 Room，拒绝有交叉的布局编辑。原 Room 仅剩便签时也会保留，最后一条便签删除且没有其他资源后可正常回收。
 - [tmux 操作](../CtrlxPackage/Sources/CtrlxServerFeature/Services/TmuxService+AgentTabMove.swift)在 tmux 执行队列中核对身份和窗口结构。创建目标会话时先启动短暂的占位进程，移入后只清理带本次随机标记的占位 pane。已有目标使用最后一个窗口索引之后的位置。
 - [Viewer](../CtrlxPackage/Sources/CtrlxCommon/Models/AgentTabMove.swift)按原 Host、server、窗口和 pane 身份确认新位置。回执不确定时只请求状态，不重发移动。等待超时后提示检查当前归属。Mac 发起端在主工作台聚焦该 Tab，不发送切换 tmux 活动窗口的命令。
+- [Mac 侧边栏拖放](../CtrlxPackage/Sources/CtrlxServerFeature/Views/MainViewComponents/SidebarAgentTabDrop.swift)仅接受本机应用内的 Tab 拖拽。开始拖拽时记录来源身份和可用目标，松手时重新核对当前窗口、Host 和 Room，再复用菜单的移动请求。[侧边栏测试](../CtrlxPackage/Tests/CtrlxServerFeatureTests/SidebarAgentTabDropTests.swift)覆盖同名目标、连接失效、列表落点，以及首屏只有离线 Host 时首次拖拽到边缘的自动滚动。
 - [隔离测试](../CtrlxPackage/Tests/CtrlxServerFeatureTests/WorkspaceTerminalInputTests.swift)使用私有 tmux socket，覆盖移动、进程和目录保持、重名、临时分屏或链接以及过期请求。[布局测试](../CtrlxPackage/Tests/CtrlxServerFeatureTests/WindowReorderTests.swift)和 [Viewer 状态测试](../CtrlxPackage/Tests/CtrlxCommonTests/ViewerWorkspaceInputTests.swift)覆盖顺序、能力降级和过期定位。
 - [资源与便签测试](../CtrlxPackage/Tests/CtrlxServerFeatureTests/IndependentResourceTests.swift)覆盖首次回读仍返回旧位置、原窗口关闭和 tmux server 更换。只有同一 server 上的原窗口和 pane 出现在新 Room 时，才按移动保留原 Room 的便签。
 - [实时输出测试](../CtrlxPackage/Tests/CtrlxServerFeatureTests/WorkspaceStreamLifetimeTests.swift)在隔离 tmux 中验证已有 Viewer 和后加入的 Viewer 都能收到移动后的输出，原 Viewer 也能通过有序快照补回切换期间的内容。移走最后一个 Tab 和重命名 Room 分开验证。
@@ -103,6 +108,7 @@ Mac 在 Agent Tab 上右键，iOS 在 Tabs 列表中长按 Agent Tab，选择 **
 
 | 场景 | 通过条件 |
 | --- | --- |
+| Mac 拖拽与菜单 | 拖到同一 Host 的目标行与从菜单选择目标的结果一致。检查列表滚动、空白处新建和取消、禁止放置、Tab 排序和拖出独立窗口 |
 | 运行中移入已有 Room | 对 Codex、Claude Code、Antigravity 分别验证。进程和原生会话不变，输出连续，可继续输入，原工作目录和分支不变 |
 | 等待回答或正在执行 Workflow | 移动前收到的通知能定位到新位置，原问题可回答一次，过期回答被拒绝，Workflow 不重跑、不丢步骤 |
 | Mac Host、Mac Viewer、iOS Viewer | 分别从三端发起，发起端跟随，其余端不被强制跳转。Chat 草稿、终端输入和分栏焦点不串到其他 Tab |
@@ -112,4 +118,4 @@ Mac 在 Agent Tab 上右键，iOS 在 Tabs 列表中长按 Agent Tab，选择 **
 | 重连与恢复 | 分别覆盖 Viewer 重连、Host App 重启和从快照恢复。目标仅出现一次，原 Room 不重新生成已移走的 Tab |
 | 不支持的组合 | 旧 Host、跨 Host、专属 Room、链接窗口及多 pane Tab 均不能误触发移动 |
 
-后续可根据实际使用频率评估 Mac 拖拽到侧边栏 Room、批量移动，以及多 pane Tab 的「移动整个 Tab」和「仅移出当前 Agent」两种操作。
+后续可根据实际使用频率评估批量移动，以及多 pane Tab 的「移动整个 Tab」和「仅移出当前 Agent」两种操作。
