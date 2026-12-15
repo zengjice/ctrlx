@@ -164,6 +164,11 @@
                     await duringRead.value?()
                     return true
                 }
+                $0[CodexTurnStateClient.self].turnEnded = { _, _, session, submittedTurn in
+                    #expect(session == conversation && submittedTurn == turn)
+                    await duringRead.value?()
+                    return true
+                }
             } operation: {
                 let manager = makeWindowManager()
                 var pane = try #require(manager.paneStates["%5"])
@@ -183,6 +188,10 @@
                     duringRead.setValue { submit(nextTurn) }
                 }
                 #expect(await manager.reconcileAbortedOrFailedTurns() == !newSubmission)
+                #expect(manager.paneStates["%5"]?.agentSession?.state == (newSubmission ? .working : .idle))
+                submit(turn)
+                #expect(await !manager.reconcileFinishedTurn(forPane: "%5", workflowTurn: nextTurn))
+                #expect(await manager.reconcileFinishedTurn(forPane: "%5", workflowTurn: turn) == !newSubmission)
                 #expect(manager.paneStates["%5"]?.agentSession?.state == (newSubmission ? .working : .idle))
                 #expect(manager.paneStates["%5"]?.claudeSessionID == conversation)
                 #expect(manager.currentAgentBinding(forPane: "%5")?.runtimeID == process.runtimeID)

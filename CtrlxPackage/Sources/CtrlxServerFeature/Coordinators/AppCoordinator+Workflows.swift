@@ -308,6 +308,15 @@ extension AppCoordinator {
         var live = instance
         live.inputIssue = nil
         guard live.capabilityIssue == nil else { return live }
+        if
+            !chatFollowUp, CodexProcessSessionReader.supports(pluginID: live.pluginID),
+            windowManager.paneStates[live.paneID]?.agentSession?.state == .working,
+            let turn = try await agentWorkflowStore?.turnAwaitingStop(for: live),
+            windowManager.currentAgentBinding(forPane: live.paneID)?.matches(live) == true,
+            windowManager.paneStates[live.paneID]?.claudeSessionID == live.conversationID,
+            await windowManager.reconcileFinishedTurn(forPane: live.paneID, workflowTurn: turn) {
+            await windowManager.onAgentProcessReconciliationChanged?()
+        }
         guard
             let pane = windowManager.paneStates[instance.paneID],
             let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {

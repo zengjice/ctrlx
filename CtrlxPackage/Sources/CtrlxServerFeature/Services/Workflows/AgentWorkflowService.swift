@@ -97,7 +97,8 @@ actor AgentWorkflowService {
         try Task.checkCancellation()
         try await automaticResume?.check()
         try await retryFailedRuns(at: now())
-        let runs = try await store.snapshot().runs.filter { $0.status == .running || $0.status == .finishing }
+        let archive = try await store.snapshot()
+        let runs = archive.runs.filter { $0.status == .running || $0.status == .finishing }
         var observedIdle: Set<UUID> = []
         for run in runs {
             if
@@ -116,8 +117,12 @@ actor AgentWorkflowService {
                 }
                 guard
                     let bound = run.instance(for: invocation),
-                    !run.hasAskedQuestion(for: bound),
-                    instances.contains(where: { bound.matchesBinding($0) && $0.readiness == .ready }) else { continue }
+                    invocation.hasAskedQuestion != true, !run.hasAskedQuestion(for: bound),
+                    archive.pendingReceipts?[invocation.id]?.backgroundTurn == nil,
+                    instances.contains(where: {
+                        $0.readiness == .ready && (bound.matchesBinding($0)
+                            || (invocation.nativeTurnID != nil && bound.matchesConversation($0)))
+                    }) else { continue }
                 observedIdle.insert(invocation.id)
                 let since = idleSince[invocation.id] ?? timestamp
                 idleSince[invocation.id] = since
@@ -125,7 +130,9 @@ actor AgentWorkflowService {
                 // A submission hook can reject a task after emitting a receipt,
                 // or a final hook may be missing. Idle is never success evidence.
                 try await store.update(runID: run.id) { execution in
-                    guard !execution.run.hasAskedQuestion(for: bound) else { return }
+                    guard
+                        execution.run.status == run.status, execution.run.controlRevision == run.controlRevision,
+                        !execution.run.hasAskedQuestion(for: bound) else { return }
                     execution.waitForResult(
                         invocationID: invocation.id, turnID: invocation.resultTurnID,
                         reason: "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."

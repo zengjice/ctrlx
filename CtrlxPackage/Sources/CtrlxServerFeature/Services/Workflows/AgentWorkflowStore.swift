@@ -802,6 +802,25 @@ actor AgentWorkflowStore {
         try load().runs.contains { $0.hasAskedQuestion(for: instance) }
     }
 
+    func turnAwaitingStop(for instance: AgentWorkflowInstance) throws -> UUID? {
+        let archive = try load()
+        for run in archive.runs where !run.status.isTerminal {
+            for call in run.invocations where call.round == run.round && [.running, .uncertain].contains(call.status) {
+                guard
+                    run.instance(for: call)?.matchesBinding(instance) == true,
+                    call.nativeTurnID != nil, call.hasAskedQuestion != true, call.interruptedTurnID == nil,
+                    call.stepTurn?.completionRequested != false,
+                    let id = call.resultTurnID, let path = call.resultTranscriptPath else { continue }
+                let receipt = archive.pendingReceipts?[call.id]
+                guard
+                    receipt?.backgroundTurn == nil, receipt?.completion(for: .init(nativeTurnID: id, transcriptPath: path)) == nil,
+                    receipt?.continuations?.contains(where: { $0.isRetired != true }) != true else { continue }
+                return UUID(uuidString: id)
+            }
+        }
+        return nil
+    }
+
     /// Call only with a complete, verified process snapshot. Failed inspection
     /// must not be passed as an empty list (which means confirmed process exit).
     @discardableResult

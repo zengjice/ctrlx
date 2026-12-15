@@ -218,6 +218,10 @@ struct CodexProcessSessionReaderTests {
         let writer = try FileHandle(forWritingTo: file)
         defer { try? writer.close() }
         #expect(await reader.turnCompleted(processID: pid, runtimeID: runtime))
+        let completed = try #require(UUID(uuidString: childID))
+        #expect(await reader.turnEnded(processID: pid, runtimeID: runtime, conversationID: childID, turnID: completed))
+        #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: completed))
+        #expect(await !reader.turnEnded(processID: pid, runtimeID: runtime, conversationID: childID, turnID: interruptedTurn))
         let transcript = try #require(await reader.transcriptPath(processID: pid, runtimeID: runtime, conversationID: childID))
         #expect(URL(fileURLWithPath: transcript).resolvingSymlinksInPath() == file.resolvingSymlinksInPath())
         #expect(await reader.transcriptPath(processID: pid, runtimeID: "reused-pid", conversationID: childID) == nil)
@@ -226,6 +230,7 @@ struct CodexProcessSessionReaderTests {
         try writer.seekToEnd()
         try writer.write(contentsOf: event("task_started", turn: parentID))
         #expect(await !reader.turnCompleted(processID: pid, runtimeID: runtime))
+        #expect(await !reader.turnEnded(processID: pid, runtimeID: runtime, conversationID: childID, turnID: completed))
         try writer.write(contentsOf: event("turn_aborted", turn: parentID))
         #expect(await reader.turnCompleted(processID: pid, runtimeID: runtime))
         #expect(await reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: interruptedTurn))

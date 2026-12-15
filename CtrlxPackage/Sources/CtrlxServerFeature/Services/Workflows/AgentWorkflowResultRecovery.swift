@@ -70,9 +70,13 @@ struct AgentWorkflowResultRecovery: Sendable {
             let completion = receipt?.completion(for: turn)
             let knownFailure = completion?.kind == .failed
                 || completion.map { AgentAuthenticationFailure.matches(pluginID: bound.pluginID, text: $0.text) } == true
+            // Operator pause keeps accepted work running. Continue can check a
+            // missing Stop without first forcing the delivery into uncertainty.
+            let missingStop = original.automaticRetrySuppressed == true && !needsAcceptance
+                && completion == nil && invocation.interruptedTurnID == nil && invocation.hasAskedQuestion != true
             guard
                 !turn.nativeTurnID.isEmpty, receipt?.backgroundTurn != turn,
-                invocation.status == .uncertain || receipt?.needsResultRecovery == true || knownFailure,
+                invocation.status == .uncertain || receipt?.needsResultRecovery == true || knownFailure || missingStop,
                 canSucceed || needsAcceptance || knownFailure else { continue }
             let current: AgentWorkflowInstance
             if needsAcceptance {

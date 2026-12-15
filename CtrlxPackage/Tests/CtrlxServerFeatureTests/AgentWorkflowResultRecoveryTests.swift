@@ -186,7 +186,7 @@ struct AgentWorkflowResultRecoveryTests {
 
     private func fixture(
         plugin: String, accepted: Bool = true, explicit: Bool = false, completeStep: Bool = true,
-        conversation: String = "conversation", parallel: Bool = false, restart: Bool = true,
+        conversation: String = "conversation", parallel: Bool = false, restart: Bool = true, turnID: String = "turn",
         onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }
     ) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-recovery-\(UUID())")
@@ -235,9 +235,9 @@ struct AgentWorkflowResultRecoveryTests {
             let call = try $0.prepareInvocation(nodeID: node.id, now: Date())
             try $0.beginWriting(invocationID: call.id, instance: instance, now: Date())
             if accepted {
-                try $0.accept(invocationID: call.id, instance: instance, nativeTurnID: "turn", transcriptPath: transcript.path)
+                try $0.accept(invocationID: call.id, instance: instance, nativeTurnID: turnID, transcriptPath: transcript.path)
                 if explicit, completeStep {
-                    try $0.requestStepCompletion(invocationID: call.id, instance: instance, turnID: "turn", now: Date())
+                    try $0.requestStepCompletion(invocationID: call.id, instance: instance, turnID: turnID, now: Date())
                 }
             } else {
                 try $0.didWrite(invocationID: call.id)
@@ -1663,17 +1663,75 @@ struct AgentWorkflowResultRecoveryTests {
         await runner.shutdown()
     }
 
-    @Test
-    func idlePauseMakesAcceptedTurnEligibleForRecovery() async throws {
+    @Test(arguments: ["busy", "restarted", "unfinished", "proposal", "background", "question", "wrong-turn"])
+    func manualContinueChecksForALostStopWithoutRestartingHost(scenario: String) async throws {
+        let turn = UUID()
+        let f = try await fixture(
+            plugin: "codex", explicit: scenario == "restarted" || scenario == "proposal",
+            completeStep: scenario != "proposal", restart: false, turnID: turn.uuidString
+        )
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let call = try #require(f.run.invocations.first)
+        try records(
+            plugin: "codex", input: f.input, turn: scenario == "wrong-turn" ? "other" : turn.uuidString,
+            finished: scenario != "unfinished"
+        ).write(to: f.transcript)
+        if scenario == "background" {
+            let event = try #require(f.event(.stopCandidate, text: "Three findings", hasPendingWork: true, turn: turn.uuidString).workflow)
+            try await f.store.recordCompletionEvidence(.init(runID: f.run.id, invocation: call, instance: f.instance, candidate: event))
+        } else if scenario == "question" {
+            try await f.store.update(runID: f.run.id) { $0.recordQuestion(instance: f.instance) }
+        }
+        let canCheck = !["proposal", "background", "question"].contains(scenario)
+        #expect(try await f.store.turnAwaitingStop(for: f.instance) == (canCheck ? turn : nil))
+        var unrelated = f.instance
+        unrelated.conversationID = "other"
+        #expect(try await f.store.turnAwaitingStop(for: unrelated) == nil)
+        var observed = AgentWorkflowObservation(f.instance)
+        if scenario == "restarted" {
+            observed.processID += 1
+            observed.processRuntimeID = "replacement"
+        } else {
+            observed.readiness = .busy
+        }
+        let service = AgentWorkflowService(
+            store: f.store, scan: { [observed] _ in [observed] }, schedule: { _ in },
+            resumeStep: { _, _ in Issue.record("Never resend an accepted task.") },
+            recoverResults: { try await f.recovery.recover($0) }
+        )
+        let current = try #require(await f.store.snapshot().runs.first)
+        let paused = try await service.pause(runID: f.run.id, expectedRevision: current.revision)
+        #expect(paused.invocations[0].status == .running)
+        let resumed = try await service.resume(runID: paused.id, expectedRevision: paused.revision)
+        #expect(resumed.invocations.map(\.id) == [call.id])
+        let finished = scenario == "busy" || scenario == "restarted"
+        #expect(resumed.invocations[0].result?.text == (finished ? "Three findings" : nil))
+        #expect(try AgentWorkflowExecution(validating: resumed).readyNodeIDs == (finished ? [f.downstream] : []))
+    }
+
+    @Test(arguments: ["same", "restarted", "unrelated"])
+    func idlePauseMakesAcceptedTurnEligibleForRecovery(binding: String) async throws {
         let f = try await fixture(plugin: "codex", restart: false)
         defer { try? FileManager.default.removeItem(at: f.root) }
         try records(plugin: "codex", input: f.input).write(to: f.transcript)
+        var observed = AgentWorkflowObservation(f.instance)
+        if binding != "same" {
+            observed.processID += 1
+            observed.processRuntimeID = "replacement"
+        }
+        if binding == "unrelated" {
+            observed.conversationID = "other"
+        }
         let service = AgentWorkflowService(
-            store: f.store, scan: { _ in [.init(f.instance)] }, schedule: { _ in },
+            store: f.store, scan: { [observed] _ in [observed] }, schedule: { _ in },
             recoverResults: { try await f.recovery.recover($0) }
         )
         try await service.checkActiveRuns(completionGrace: 0)
         let paused = try #require(await f.store.snapshot().runs.first)
+        if binding == "unrelated" {
+            #expect(paused.status == .running && paused.invocations[0].result == nil)
+            return
+        }
         #expect(paused.status == .paused && paused.invocations[0].status == .uncertain)
         let resumed = try await service.resume(runID: paused.id, expectedRevision: paused.revision)
         #expect(resumed.invocations[0].result?.text == "Three findings")

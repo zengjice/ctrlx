@@ -193,11 +193,15 @@ actor CodexProcessSessionReader {
     }
 
     func turnAbortedOrFailed(processID: String, runtimeID: String, conversationID: String, turnID: UUID) -> Bool {
-        guard let sessionID = UUID(uuidString: conversationID) else { return false }
-        return hasCompletedTurn(processID: processID, runtimeID: runtimeID, conversationID: sessionID, abortedOrFailedTurnID: turnID)
+        turnEnded(processID: processID, runtimeID: runtimeID, conversationID: conversationID, turnID: turnID, requireFailure: true)
     }
 
-    private func hasCompletedTurn(processID: String, runtimeID: String, conversationID: UUID? = nil, abortedOrFailedTurnID: UUID? = nil) -> Bool {
+    func turnEnded(processID: String, runtimeID: String, conversationID: String, turnID: UUID, requireFailure: Bool = false) -> Bool {
+        guard let sessionID = UUID(uuidString: conversationID) else { return false }
+        return hasCompletedTurn(processID: processID, runtimeID: runtimeID, conversationID: sessionID, scan: .init(expectedTurnID: turnID, requireFailure: requireFailure))
+    }
+
+    private func hasCompletedTurn(processID: String, runtimeID: String, conversationID: UUID? = nil, scan: TurnCompletion? = nil) -> Bool {
         guard
             !Task.isCancelled, let pid = Int32(processID),
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
@@ -205,7 +209,7 @@ actor CodexProcessSessionReader {
             let header = readHeader(writer),
             let sessionID = Self.sessionID(header: header, path: writer.path, allowsNativeChat: writer.nativeChat),
             conversationID == nil || UUID(uuidString: sessionID) == conversationID,
-            readCompletion(writer, abortedOrFailedTurnID: abortedOrFailedTurnID),
+            readCompletion(writer, scan: scan),
             !Task.isCancelled,
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
             activeRollout(pid: pid, conversationID: conversationID) == writer,
@@ -315,14 +319,14 @@ actor CodexProcessSessionReader {
         return Data(bytes[..<newline])
     }
 
-    private func readCompletion(_ rollout: Rollout, abortedOrFailedTurnID: UUID?) -> Bool {
+    private func readCompletion(_ rollout: Rollout, scan: TurnCompletion?) -> Bool {
         guard let fd = openRollout(rollout) else { return false }
         defer { close(fd) }
         var before = stat()
         guard fstat(fd, &before) == 0, before.st_size > 0 else { return false }
         let matches: Bool
-        if let abortedOrFailedTurnID {
-            matches = readAbortedOrFailedTurn(fd, end: before.st_size, turnID: abortedOrFailedTurnID)
+        if var scan {
+            matches = readTurnEnd(fd, end: before.st_size, scan: &scan)
         } else {
             let offset = max(0, before.st_size - off_t(Self.completionLimit))
             guard let bytes = readChunk(fd, from: offset, to: before.st_size) else { return false }
@@ -334,8 +338,7 @@ actor CodexProcessSessionReader {
             && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec
     }
 
-    private func readAbortedOrFailedTurn(_ fd: Int32, end: off_t, turnID: UUID) -> Bool {
-        var scan = TurnCompletion(abortedOrFailedTurnID: turnID)
+    private func readTurnEnd(_ fd: Int32, end: off_t, scan: inout TurnCompletion) -> Bool {
         var chunkEnd = end
         var recordEnd: off_t?
         while chunkEnd > 0 {
@@ -393,7 +396,7 @@ actor CodexProcessSessionReader {
         if !startsAtBeginning, !lines.isEmpty {
             lines.removeFirst()
         }
-        var scan = TurnCompletion(abortedOrFailedTurnID: abortedOrFailedTurnID)
+        var scan = TurnCompletion(expectedTurnID: abortedOrFailedTurnID, requireFailure: abortedOrFailedTurnID != nil)
         for line in lines.reversed() {
             if let result = scan.consume(line) {
                 return result
@@ -425,7 +428,8 @@ actor CodexProcessSessionReader {
             let payload: Payload
         }
 
-        let abortedOrFailedTurnID: UUID?
+        let expectedTurnID: UUID?
+        let requireFailure: Bool
         var completedTurn: UUID?
 
         /// Continue only until the latest turn boundary or contradictory evidence.
@@ -443,18 +447,18 @@ actor CodexProcessSessionReader {
                  "turn_complete",
                  "turn_aborted":
                 guard let id = record.payload.turn_id.flatMap(UUID.init(uuidString:)), completedTurn == nil || completedTurn == id else { return false }
-                if let abortedOrFailedTurnID, completedTurn == nil {
-                    guard
-                        id == abortedOrFailedTurnID,
-                        record.payload.type == "turn_aborted" || (try? JSONDecoder().decode(FailedCompletion.self, from: line)) != nil
-                    else { return false }
+                if let expectedTurnID, completedTurn == nil {
+                    guard id == expectedTurnID else { return false }
+                    if requireFailure, record.payload.type != "turn_aborted", (try? JSONDecoder().decode(FailedCompletion.self, from: line)) == nil {
+                        return false
+                    }
                 }
                 completedTurn = id
             case "task_started",
                  "turn_started":
                 return completedTurn != nil && record.payload.turn_id.flatMap(UUID.init(uuidString:)) == completedTurn
             default:
-                let isThreadSettings = abortedOrFailedTurnID != nil && record.payload.type == "thread_settings_applied"
+                let isThreadSettings = expectedTurnID != nil && record.payload.type == "thread_settings_applied"
                 guard completedTurn != nil || record.payload.type == "token_count" || isThreadSettings else { return false }
                 if let raw = record.payload.turn_id {
                     guard let id = UUID(uuidString: raw), id == completedTurn else { return false }

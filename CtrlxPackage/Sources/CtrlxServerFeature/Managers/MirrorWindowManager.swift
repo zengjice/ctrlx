@@ -841,28 +841,35 @@ final public class MirrorWindowManager {
     }
 
     func reconcileAbortedOrFailedTurns(forPane requestedPaneID: String? = nil) async -> Bool {
-        @Dependency(CodexTurnStateClient.self) var turns
         var changed = false
-        for (paneID, evidence) in conversationEvidence {
-            guard
-                requestedPaneID == nil || requestedPaneID == paneID,
-                !Task.isCancelled,
-                paneStates[paneID]?.agentSession?.state == .working,
-                let binding = currentAgentBinding(forPane: paneID), CodexProcessSessionReader.supports(pluginID: binding.pluginID),
-                binding.runtimeID == evidence.runtimeID, let turnID = evidence.submittedTurnID else { continue }
-            let context = AgentEventContext(binding: binding, conversationID: evidence.conversationID)
-            // Aborted and failed turns can end without a Stop hook. A newer submission
-            // can arrive while the reader is checking the old turn.
-            guard
-                context.matches(paneStates[paneID], runtimeID: agentIdentities.runtimeID),
-                await turns.wasAbortedOrFailed(binding.processID, binding.runtimeID, context.conversationID, turnID),
-                !Task.isCancelled, conversationEvidence[paneID]?.submittedTurnID == turnID,
-                context.matches(paneStates[paneID], runtimeID: agentIdentities.runtimeID),
-                paneStates[paneID]?.agentSession?.state == .working else { continue }
-            applyState(pluginID: binding.pluginID, sessionID: context.conversationID, state: .idle, tmuxPane: paneID, projectPath: nil)
-            changed = true
+        for paneID in conversationEvidence.keys where requestedPaneID == nil || requestedPaneID == paneID {
+            if await reconcileFinishedTurn(forPane: paneID) {
+                changed = true
+            }
         }
         return changed
+    }
+
+    /// A missing Stop can also leave a workflow's completed turn marked Working.
+    /// This only corrects readiness. The result still needs separate verification.
+    func reconcileFinishedTurn(forPane paneID: String, workflowTurn: UUID? = nil) async -> Bool {
+        @Dependency(CodexTurnStateClient.self) var turns
+        guard
+            !Task.isCancelled, paneStates[paneID]?.agentSession?.state == .working,
+            let evidence = conversationEvidence[paneID], let turnID = evidence.submittedTurnID,
+            workflowTurn == nil || workflowTurn == turnID,
+            let binding = currentAgentBinding(forPane: paneID), CodexProcessSessionReader.supports(pluginID: binding.pluginID),
+            binding.runtimeID == evidence.runtimeID else { return false }
+        let context = AgentEventContext(binding: binding, conversationID: evidence.conversationID)
+        let check = workflowTurn == nil ? turns.wasAbortedOrFailed : turns.turnEnded
+        guard
+            context.matches(paneStates[paneID], runtimeID: agentIdentities.runtimeID),
+            await check(binding.processID, binding.runtimeID, context.conversationID, turnID),
+            !Task.isCancelled, conversationEvidence[paneID]?.submittedTurnID == turnID,
+            context.matches(paneStates[paneID], runtimeID: agentIdentities.runtimeID),
+            paneStates[paneID]?.agentSession?.state == .working else { return false }
+        applyState(pluginID: binding.pluginID, sessionID: context.conversationID, state: .idle, tmuxPane: paneID, projectPath: nil)
+        return true
     }
 
     @discardableResult
