@@ -41,11 +41,12 @@ enum OrbieAgentCatalog {
         }.sorted { $0.updatedAt == $1.updatedAt ? $0.id < $1.id : $0.updatedAt > $1.updatedAt }
     }
 
-    static func search(_ summaries: [OrbieAgentSummary], query: String, since: Date? = nil, limit: Int = 8) -> [OrbieAgentSummary] {
-        Array(summaries.filter {
-            guard $0.updatedAt >= (since ?? .distantPast) else { return false }
+    static func search(_ summaries: [OrbieAgentSummary], query: String, limit: Int) -> [OrbieAgentSummary] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return Array(summaries.prefix(limit)) }
+        return Array(summaries.filter {
             let text = [$0.title, $0.project, $0.latestMessage?.text, $0.report].compactMap { $0 }.joined(separator: " ")
-            return query.split(whereSeparator: \.isWhitespace).allSatisfy { text.localizedStandardContains(String($0)) }
+            return terms.allSatisfy { text.localizedStandardContains($0) }
         }.prefix(limit))
     }
 

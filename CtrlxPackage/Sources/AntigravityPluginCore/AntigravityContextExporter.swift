@@ -985,7 +985,7 @@ extension AntigravityContextExporter {
         return AgentChatSource(
             path: location.transcriptPath,
             root: location.baseRootPath ?? directory.path,
-            projectionVersion: 2,
+            projectionVersion: 3,
             fullPath: directory.appendingPathComponent("transcript_full.jsonl").path
         ) { data in
             guard
@@ -1003,6 +1003,7 @@ extension AntigravityContextExporter {
                 }
                 guard source == "USER_EXPLICIT", let index, index >= 0 else { return .init(barrier: true) }
                 record.input = unwrapUserRequest(content ?? "")
+                record.inputDate = AgentTurnActivity.parseTimestamp(json["created_at"] as? String)
                 record.nativeID = "step-\(index)"
                 record.turnID = record.nativeID
                 record.truncated = fields.contains("content")

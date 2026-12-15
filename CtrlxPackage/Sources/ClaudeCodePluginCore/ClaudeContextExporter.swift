@@ -862,7 +862,7 @@ extension ClaudeCodePluginCore: AgentChatHistoryProviding {
 
 extension ClaudeContextExporter {
     static func chatSource(sessionID: String, location: AgentForkHistoryLocation) -> AgentChatSource {
-        AgentChatSource(path: location.filePath, root: location.root, projectionVersion: 2) { data in
+        AgentChatSource(path: location.filePath, root: location.root, projectionVersion: 3) { data in
             guard
                 let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let type = json["type"] as? String else { throw AgentChatSourceError.malformed }
@@ -890,6 +890,7 @@ extension ClaudeContextExporter {
             case let .user(text, results):
                 if let text, !text.hasPrefix(stopFeedbackPrefix) {
                     record.input = text
+                    record.inputDate = AgentTurnActivity.parseTimestamp(json["timestamp"] as? String)
                     record.nativeID = id
                     record.turnID = json["promptId"] as? String ?? id
                 }

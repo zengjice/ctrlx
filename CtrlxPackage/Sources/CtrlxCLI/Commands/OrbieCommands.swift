@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 struct OrbieCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows and vocabulary from the verified Orbie conversation", subcommands: [OrbieSearchCommand.self, OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
+    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows and vocabulary from the verified Orbie conversation", subcommands: [OrbieTabsCommand.self, OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
@@ -136,28 +136,51 @@ struct OrbieQueryOptions: ParsableArguments {
     }
 }
 
-struct OrbieSearchCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "search", abstract: "Find prior work in associated messages and Workflow results without moving any tabs")
-    @Option var query: String?
-    @Option(help: "today or yesterday, in the Host calendar") var day: String?
-    @Option(name: .customLong("preferred-id")) var preferredID: String?
-    @Option var limit = 3
+struct OrbieTabsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "tabs", abstract: "Inspect local Agent tabs without associating or moving them", subcommands: [OrbieTabsListCommand.self, OrbieTabsContentCommand.self])
+}
+
+struct OrbieTabsListCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "list", abstract: "List Agent tabs, optionally filtered by exact Room name")
+    @Option var limit = 12
     @Option var offset = 0
     @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard options.pane == nil, options.window == nil, options.room?.isEmpty != true, (1...50).contains(limit), (0...100_000).contains(offset) else {
+            throw ValidationError("Use an optional --room name, limit 1–50 and nonnegative offset.")
+        }
+        var p: [String: JSONValue] = ["limit": .int(limit), "offset": .int(offset)]
+        if let room = options.room {
+            p["room"] = .string(room)
+        }
+        return p
+    }
+
+    func run() throws {
+        try printResponse(executeRequest(method: "orbie.tabs.list", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
+    }
+}
+
+struct OrbieTabsContentCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "content", abstract: "Read recent user messages and replies from a listed tab, newest page first")
+    @Argument(help: "HOST_UUID/PANE_UUID from tabs list") var id: String
+    @Option(name: .customLong("conversation-id")) var conversationID: String
+    @Option(name: .customLong("runtime-id")) var runtimeID: String
+    @Option(help: "Read strictly before the returned olderPageBeforeID", transform: parseOrbieUUID) var before: UUID?
+    @Option var limit = 6
+    @OptionGroup var options: GlobalOptions
     var method: String {
-        "orbie.search"
+        "orbie.tabs.content"
     }
 
     func parameters() throws -> [String: JSONValue] {
-        guard
-            (1...12).contains(limit), (0...100_000).contains(offset), (query?.utf8.count ?? 0) <= 256,
-            day == nil || day == "today" || day == "yesterday" else { throw ValidationError("Use a short query, today/yesterday and valid pagination.") }
-        var p: [String: JSONValue] = ["query": .string(query ?? ""), "limit": .int(limit), "offset": .int(offset)]
-        if let day {
-            p["day"] = .string(day)
+        guard validOrbieAgentID(id), !id.hasPrefix("creation/"), !conversationID.isEmpty, !runtimeID.isEmpty, (1...12).contains(limit) else {
+            throw ValidationError("Use the current tab ID, conversation and runtime from tabs list and a limit of 1–12.")
         }
-        if let preferredID {
-            p["preferredID"] = .string(preferredID)
+        var p: [String: JSONValue] = ["id": .string(id), "conversationID": .string(conversationID), "runtimeID": .string(runtimeID), "limit": .int(limit)]
+        if let before {
+            p["before"] = .string(before.uuidString)
         }
         return p
     }
@@ -168,7 +191,7 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID
     @Option(name: .customLong("request-id"), transform: parseOrbieUUID) var requestID: UUID
     @Option var id: String?
-    @Option(name: .customLong("source-message-id"), help: "For continuation, require the original search hit's message and conversation.", transform: parseOrbieUUID) var sourceMessageID: UUID?
+    @Option(name: .customLong("source-message-id"), help: "Optional saved Orbie message from agents history. Native tab rows are not delivery receipts.", transform: parseOrbieUUID) var sourceMessageID: UUID?
     @Option(name: .customLong("conversation-id")) var conversationID: String?
     @Option(name: .customLong("runtime-id")) var runtimeID: String?
     @Option var title: String?

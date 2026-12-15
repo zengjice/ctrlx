@@ -5,7 +5,7 @@ import Foundation
 /// OS peer ancestry and the current native conversation authorize every operation.
 actor OrbieQueryService {
     static let methods = [
-        "orbie.search", "orbie.agents.delegate",
+        "orbie.tabs.list", "orbie.tabs.content", "orbie.agents.delegate",
         "orbie.agents.list", "orbie.agents.show", "orbie.agents.discover", "orbie.agents.history", "orbie.agents.receipt",
         "orbie.agents.create", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
@@ -18,6 +18,8 @@ actor OrbieQueryService {
     private let orbiters: OrbiterStore
     private let interaction: AgentMessageService
     private let workflows: @Sendable () async throws -> AgentWorkflowArchive?
+    private let tabPanes: @Sendable () async -> [String: PaneState]
+    private let tabHistory: @Sendable (AgentWorkflowInstance, UUID?) async throws -> ChatIndexPage
     private let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     private let manage: @Sendable (JSONRPCRequest, AgentWorkflowInstance) async throws -> [String: JSONValue]
 
@@ -25,6 +27,10 @@ actor OrbieQueryService {
         orbie: OrbieStore, orbiters: OrbiterStore, interaction: AgentMessageService,
         workflows: @escaping @Sendable () async throws -> AgentWorkflowArchive?,
         inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
+        tabPanes: @escaping @Sendable () async -> [String: PaneState] = { [:] },
+        tabHistory: @escaping @Sendable (AgentWorkflowInstance, UUID?) async throws -> ChatIndexPage = { _, _ in
+            throw AgentWorkflowError("Native Agent history is unavailable.")
+        },
         manage: @escaping @Sendable (JSONRPCRequest, AgentWorkflowInstance) async throws -> [String: JSONValue] = { _, _ in
             throw AgentWorkflowError("Orbie management is unavailable on this Host.")
         }
@@ -34,6 +40,8 @@ actor OrbieQueryService {
         self.interaction = interaction
         self.workflows = workflows
         self.inspect = inspect
+        self.tabPanes = tabPanes
+        self.tabHistory = tabHistory
         self.manage = manage
     }
 
@@ -66,8 +74,12 @@ actor OrbieQueryService {
     private func read(_ request: JSONRPCRequest, index: OrbiterIndex, instances: [AgentWorkflowInstance], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         let method = request.method
-        if method == "orbie.search" {
-            return try await search(p, index: index, instances: instances, archive: workflows(), store: interaction.store)
+        if method == "orbie.tabs.list" {
+            let tabs = try OrbieTabs.list(p, caller: caller, instances: instances, panes: await tabPanes(), index: index)
+            return try page(tabs.map(OrbieAPIParameters.encode), key: "tabs", offset: p["offset"]?.intValue ?? 0, limit: p["limit"]?.intValue ?? 12)
+        }
+        if method == "orbie.tabs.content" {
+            return try await OrbieTabs.content(p, caller: caller, instances: instances, inspect: inspect, history: tabHistory)
         }
         if method == "orbie.agents.list" || method == "orbie.agents.discover" || method == "orbie.workflows.list" || method == "orbie.workflows.runs" {
             var allowed: Set = ["query", "limit", "offset"]
@@ -104,7 +116,9 @@ actor OrbieQueryService {
                 for agent in index.agents {
                     summaries += try await summary(agent, instances: instances)
                 }
-                let found = OrbieAgentCatalog.search(summaries.sorted { $0.updatedAt > $1.updatedAt }, query: query, since: since, limit: summaries.count)
+                let found = summaries.filter {
+                    $0.updatedAt >= (since ?? .distantPast) && (query.isEmpty || "\($0.title) \($0.project)".localizedStandardContains(query))
+                }.sorted { $0.updatedAt > $1.updatedAt }
                 return try page(found.map(OrbieAPIParameters.encode), key: "agents", offset: offset, limit: limit)
             }
             guard let archive = try await workflows(), archive.hostID == caller.hostID else { throw AgentWorkflowError("Workflows are unavailable.") }

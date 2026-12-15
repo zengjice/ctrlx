@@ -58,6 +58,7 @@ public struct AgentChatRecord: Codable, Sendable {
     }
 
     public var input: String?
+    public var inputDate: Date?
     public var nativeID: String?
     public var turnID: String?
     public var parts: [Part]
@@ -70,6 +71,7 @@ public struct AgentChatRecord: Codable, Sendable {
 
     public init(
         input: String? = nil,
+        inputDate: Date? = nil,
         nativeID: String? = nil,
         turnID: String? = nil,
         parts: [Part] = [],
@@ -81,6 +83,7 @@ public struct AgentChatRecord: Codable, Sendable {
         startsBatch: Bool = false
     ) {
         self.input = input
+        self.inputDate = inputDate
         self.nativeID = nativeID
         self.turnID = turnID
         self.parts = parts

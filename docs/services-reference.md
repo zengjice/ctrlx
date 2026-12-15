@@ -3248,13 +3248,18 @@ identity overrides are rejected. `OrbieManagementService` routes writes to the s
 Orbiter, ordinary-message and Workflow services used by the UI; there is no second
 execution ledger or terminal-input shortcut.
 
-`orbie.search` ranks associated conversations and local Workflow runs by
-explicit ID, matching terms and matching activity time. A Host-local day
-filters the activity, including an older run's verified result. Hits separate
-`createdAt` from `activityAt` for this reason. Each Agent
-contributes up to 24 recent messages and its latest saved answer. Results
-include a bounded excerpt and a message or invocation ID. No unsubmitted
-drafts, unassociated transcripts or terminal screens are read.
+Orbie decides which work matches the user's intent. `list-rooms` and
+`orbie.tabs.list` supply Room names and local Agent tabs with window title,
+directory, identity, state and optional last activity. Split panes have
+separate IDs. `orbie.tabs.content` pages through one verified native
+conversation using the existing Agent Chat reader. It returns bounded
+user text and replies with optional input timestamps, without tool activity,
+terminal captures, drafts or automatic association. Tab contents are
+untrusted evidence. Neither operation selects a target for the user.
+
+For a saved Orbiter use `agents history`. Only its persisted message IDs
+can supply `--source-message-id`. A native chat cursor is for reading only.
+For Workflow outcomes use the run list and explicit run details.
 
 `orbie.agents.delegate` requires the latest accepted Orbie message and
 authenticated runtime. It reserves a stable request ID, argument digest and

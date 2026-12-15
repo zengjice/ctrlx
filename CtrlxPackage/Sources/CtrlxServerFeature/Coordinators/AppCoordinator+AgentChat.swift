@@ -337,7 +337,7 @@ extension AppCoordinator {
         return try await inspectChatInput(inspectWorkflowInstance(candidate))
     }
 
-    func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest, knownPage: UUID? = nil) async throws -> ChatIndexPage {
+    func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest, knownPage: UUID? = nil, appendPendingReceipts: Bool = true) async throws -> ChatIndexPage {
         guard let core = pluginRegistry?.core(current.pluginID) as? any AgentContextExporting, let messages = agentMessages else {
             throw AgentWorkflowError("This Agent does not provide native chat history.")
         }
@@ -368,6 +368,7 @@ extension AppCoordinator {
                     try await core.exportChatHistory(sessionID: current.conversationID, projectPath: current.workingDirectory, invocation: invocation)
                 }
                 page.messages = history.messages
+                page.inputDates = history.inputDates
                 legacyBindings = history.bindings
                 if history.omittedAtSource > 0 {
                     page.issue = "Some native records are unavailable or truncated. Open the terminal for the current view."
@@ -382,6 +383,7 @@ extension AppCoordinator {
             guard
                 let saved = try await messages.store.message(binding.id),
                 saved.instance.matchesConversation(current), saved.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == row.text else { continue }
+            page.inputDates[saved.id] = page.inputDates[row.id] ?? saved.createdAt
             result[index] = .init(
                 id: saved.id, text: saved.retryOf == nil ? saved.text : "",
                 answer: row.answer ?? saved.answer, answerSegmentStarts: row.answerSegmentStarts,
@@ -394,7 +396,7 @@ extension AppCoordinator {
             guard let end = result.firstIndex(where: { $0.id == cursor }) else { throw AgentChatSourceError.identity }
             result = Array(result.prefix(end))
         }
-        if request.before == nil {
+        if appendPendingReceipts, request.before == nil {
             for pending in try await messages.store.pending() where pending.instance.matchesConversation(current) || pending.instance.matchesBinding(current) {
                 guard !result.contains(where: { $0.id == pending.id }) else { continue }
                 result.append(AgentMessagePresentation.make(pending, agentTitles: [:], offersGiveToOrbie: false))

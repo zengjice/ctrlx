@@ -13,6 +13,7 @@ struct ChatIndexRequest: Equatable, Sendable {
 
 struct ChatIndexPage: Sendable {
     var messages: [RichChatMessage] = []
+    var inputDates: [UUID: Date] = [:]
     var hasEarlier = false
     var syncing = false
     var issue: String?
@@ -192,6 +193,7 @@ extension AgentChatDatabase {
                     page.messages.append(builder.message(instance: instance, completion: completion, latest: false))
                 }
                 blocked = false
+                page.inputDates[id] = record.inputDate
                 builder = ChatMessageBuilder(id: id, input: input, turn: turn)
             }
             consume(record, at: range.lowerBound)

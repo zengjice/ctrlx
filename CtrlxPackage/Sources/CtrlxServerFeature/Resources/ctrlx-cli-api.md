@@ -1018,7 +1018,8 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 
 | Commands under `ctrlx orbie` | Wire methods | Parameters |
 | --- | --- | --- |
-| `search` | `orbie.search` | optional `query`, `day` (Host-local `today` or `yesterday`), `preferredID`, `limit` (default 3), `offset` |
+| `tabs list` | `orbie.tabs.list` | optional exact `room` name, `limit` (default 12, max 50), `offset`. Returns one entry per local Agent pane, including unassociated tabs, excluding Orbie. Follow `nextOffset` |
+| `tabs content ID` | `orbie.tabs.content` | listed `id`, `conversationID`, `runtimeID`, optional exclusive `before` UUID, `limit` (default 6, max 12). Returns public turns in chronological order, latest page first. Follow `olderPageBeforeID` and check `syncing`, `issue` and per-turn `truncated` |
 | `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify`, `summarize`. Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID` or `title`, `pluginID` and optional `providerID` |
 | `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
 | `vocabulary preset` | `orbie.vocabulary.preset` | none; bundled Vocabulary Orbiter instructions and input example |
@@ -1049,9 +1050,11 @@ Workflow definitions retain the 128 KiB model limit. `workflows show` and
 the response envelope. All registered Orbie
 methods receive kernel peer evidence at the socket boundary.
 
-Lists default to 8 entries, accept 1–12, and return `nextOffset`. Queries are at
-most 256 UTF-8 bytes, tags 32 bytes. Agent list is restricted to associations;
-discover supplies local candidates. History uses `olderPageEndID`. Names/paths,
+Agent and Workflow lists default to 8 entries, accept 1–12, and return `nextOffset`. Queries are at
+most 256 UTF-8 bytes, tags 32 bytes. Agent list is restricted to associations.
+Discover supplies local candidates. Both filter by name or directory.
+Saved `agents history` uses `olderPageEndID`. Only these saved messages supply
+`sourceMessageID`. Native tab cursors cannot authorize writes. Names/paths,
 message summaries and answers are bounded; inspect truncation flags. Show separates
 latest delivery state from latest confirmed result. A ready terminal is not task
 completion. Uncertain deliveries must be reconciled, never blindly replaced.
@@ -1106,8 +1109,9 @@ draft and does not send. Reusing a creation ID with changed arguments is rejecte
 Restore never replays work; stop-waiting never kills an Agent. Workflow controls
 preserve the existing revision, expiry, occupancy and native-verification rules.
 
-Use `[CtrlX Agent: HOST_UUID/PANE_UUID]` or `[CtrlX Workflow: WORKFLOW_UUID]` in
-verified replies for navigation. Targets are revalidated when clicked.
+Name the Room and tab title in the reply. Navigation markers are available for
+associated Agents (`[CtrlX Agent: HOST_UUID/PANE_UUID]`) and Workflows
+(`[CtrlX Workflow: WORKFLOW_UUID]`). Targets are revalidated when clicked.
 Legacy `orbie tasks` commands remain removed. No Relay wire change is required.
 
 

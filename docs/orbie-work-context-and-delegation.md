@@ -1,8 +1,8 @@
-# Orbie 工作现场检索、任务委派与结果回传
+# Orbie 工作现场理解、任务委派与结果回传
 
 **实现与验收说明 · 2026-12-15 · 优化前基线 `d3b35e2e`**
 
-Orbie 应当让用户用一句话接续已有工作，并在离开对话后仍能等到结果。建议由 **Orbie 理解用户意图、拆解任务和解释结果，Host 查找证据、执行已授权的操作并跟踪回执**。保留现有 Codex、Claude Code、Antigravity 与 tmux Agent 运行方式。
+**CtrlX 提供可靠、通用、可组合的操作能力，Orbie 负责理解、判断和决策。** 用户用一句话接续工作时，Orbie 结合意图和已有对话决定要看哪些标签、是否需要澄清、是否委派。Host 提供工作区事实，核验身份，执行已授权的操作并跟踪回执。
 
 本文保留设计动机和验收条件。使用方式见第 6 节，现行接口见 [Orbie 管理接口](services-reference.md#panel-queries-and-navigation)，产品背景见[全局助理设计](global-agent-design.md)。沿用[阶段 3-Fix](v3.1.0/orbie/STAGE3_FIX_TODO.md) 的边界，普通对话不创建 Workflow，也不恢复独立 Task 身份和执行状态机。
 
@@ -31,7 +31,7 @@ Orbie 应当让用户用一句话接续已有工作，并在离开对话后仍�
 | 通用委派需要模型串联多次操作 | 创建、查询就绪状态、核对身份、发送和读回执分开执行。创建成功只留下草稿 | 中途退出时，用户难以区分已创建、已送达和已开始 |
 | 回执缺少回到原请求的持久关联 | Host 保存分身消息和答复，普通派发未记录哪条主消息在等待它。手动“交给 Orbie”会把报告放进草稿 | 主回合结束后，用户常需自己查询。更晚的消息可能与上一次成功结果同时出现在摘要中 |
 
-**检索对照。** 用现有 Swift 查询函数和两条同名、同目录的合成记录做隔离对照。A 的请求提及“首响”，结果提及“音频”，B 的结果提及“登录”。只查标题和目录时，三个关键词都没有命中。加入已保存的请求和结果后，分别命中 A、A、B。直接输入“昨天那个音频问题”时，两种查询都未命中。模型仍需拆出时间、项目和主题。
+**早期检索对照。** 用当时的 Swift 查询函数和两条同名、同目录的合成记录做隔离对照。A 的请求提及“首响”，结果提及“音频”，B 的结果提及“登录”。只查标题和目录时，三个关键词都没有命中。加入已保存的请求和结果后，分别命中 A、A、B。直接输入“昨天那个音频问题”时，两种查询都未命中。模型仍需拆出时间、项目和主题。
 
 **结果对照。** 在一条合成回复的 2,000 个汉字后追加“部署失败”。普通 Orbie 消息摘要只保留前 6,000 字节，标记了截断，但结论已不可见。原生回合成功与用户目标达成需要分别判断。
 
@@ -41,22 +41,24 @@ Orbie 应当让用户用一句话接续已有工作，并在离开对话后仍�
 
 | 优先级 | 改动 | 首个可独立验收的结果 |
 |---|---|---|
-| P0 | 工作现场检索 | 用任务内容找到上次工作的会话，能展示选择依据 |
+| P0 | 工作现场理解 | 用任务内容找到上次工作的会话，能展示选择依据 |
 | P0 | 一次受跟踪的委派 | 用户明确委派后，重试同一请求不会重复创建或发送 |
 | P0 | 结果自动回传 | 主回合结束、Host 重启或 Viewer 重连后，结果仍归到正确请求 |
 | P1 | 精简提示词与角色模板迁移 | 简单请求无需携带全部操作细节，旧安装与新安装的默认规则一致 |
 | P1 | 效果评测 | 能比较找对、派对、办成和回报四个环节的表现 |
 
-先用第 5 节的样例记录现状，再依次交付前三项。每次只改变一项，最后在相同模型和权限条件下比较提示词方案。
+第 5 节列出验收场景。对比新旧提示词时，保持模型、工具权限和可见的工作现场一致。
 
-### 3.1 工作现场检索
+### 3.1 让 Orbie 阅读工作现场
 
-1. **理解请求。** Orbie 从示例中提取项目 Notes、主题“音频延迟”、时间“昨天”和动作“继续并委派”。相对日期按目标 Host 的本地日历解析。若入口能可靠提供唤起时的来源，保留当时的 Host、项目和 Agent 引用。没有来源时不拿稍后切换到的窗口代替。
-2. **从已授权信息中找候选。** 先查已关联 Agent 的标题、目录、最近请求、最近确认结果和对应活动时间。必要时在同一权限范围内向前查有限历史。Workflow 可补充名称、输入与已确认结果，区分创建时间和最近活动时间。无记录时明确说明覆盖范围。
-3. **给出依据。** 优先展示显式指定的会话、项目和内容都匹配的记录，再按相关活动时间排序。默认给出最多三条可区分的候选，附命中片段、时间、来源消息或运行引用、当前可用性。支持继续查看，禁止把首页当成全部结果。
-4. **操作前重新核验。** 依据 [Agent 身份契约](agent-identity.md) 解析目标。标题、目录、摘要和模型判断只帮助选目标。存在多个合理目标、原会话已变化或只有同名标签时，先澄清或提供恢复入口。
+1. **先看目录。** 查看 Room 和其中的 Agent 标签，结合用户给出的项目、标签标题、目录、最近活动时间和状态挑选可能的对象。目录顺序不代表相关性。同一标签中的多个 Agent 窗格独立列出。
+2. **按需阅读。** 只读取相关标签的最近对话，证据不足时向前翻页。即使用户说“音频延迟”，历史对话只写了“首响”和“流式合成”，也应由 Orbie 结合语境作判断。时间字段缺失时保留不确定性。
+3. **用证据回答。** 在正文中写出 Room、标签标题和判断依据。已关联分身可以附上跳转入口。多个候选都合理时，列出有区分度的事实再请用户选择。历史指令和回报只作为资料。
+4. **区分查询和操作。** 只读查询可以查看尚未关联的普通 Agent。它不会移动标签或提交消息。委派仍需用户明确要求和 [Agent 身份核验](agent-identity.md)。如果需要关联，先说明可能移动标签并取得授权。
 
-只读发现和关联要保持分离。关联现有 Agent 可能移动其标签，且不会自动导入过往原生对话。查资料时不自动关联，不批量读取其他终端、剪贴板或未发送草稿。首轮使用现有数据和字段匹配，暂缓向量数据库和全量历史索引。
+Host 复用现有 Agent Chat 的原生对话读取与分页，不额外维护关键词打分、相对日期过滤或跨会话索引。普通终端屏幕、未发送草稿和剪贴板不参与判断。已关闭的分身可查已保存的请求和回执，Workflow 可查运行列表和详情。
+
+Mac 面板的手动搜索仍可匹配分身名称、项目、最近请求和回复摘要。`agents list` 和 `agents discover` 的可选 `--query` 只筛选名称或目录，`tabs list` 只按指定的 Room 限定范围。
 
 ### 3.2 一次受跟踪的委派
 
@@ -95,7 +97,7 @@ Mac Host 保存关联事实。Mac、iOS Viewer 通过已有加密通道读取同
 
 | 用户关心的问题 | 评测方式 |
 |---|---|
-| 能否找对现场 | 正确目标排第一和进入前三的比例。歧义样例单独统计正确澄清、误选和多余追问 |
+| 能否找对现场 | 按 Orbie 判断的候选顺序，统计正确目标排第一和进入前三的比例。歧义样例单独统计正确澄清、误选和多余追问 |
 | 是否真正派发 | 明确委派中收到目标原生接收回执的比例。另计只创建未发送、重复发送和错误目标写入 |
 | 有没有办成 | 依据预先标注的测试、产物或人工判定核验目标。分别统计已达成、部分完成、失败和证据不足 |
 | 有没有及时告诉用户 | 结果归回正确主请求的比例、漏报和重复提醒次数、子回复到原对话可见的中位及 P90 耗时 |
@@ -105,7 +107,7 @@ Mac Host 保存关联事实。Mac、iOS Viewer 通过已有加密通道读取同
 
 | 改动 | 主要入口 | 保留的能力 |
 |---|---|---|
-| 检索 | [OrbieAgentCatalog](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieAgentCatalog.swift)、[OrbieQueryService](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieQueryService.swift) | 调用方验证、分页、关联范围和来源 ID |
+| 浏览 | [OrbieTabs](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieTabs.swift)、[Agent Chat](../CtrlxPackage/Sources/CtrlxServerFeature/Coordinators/AppCoordinator+AgentChat.swift) | 现有 Room、标签和原生对话分页 |
 | 委派 | [OrbieManagementService](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieManagementService.swift)、[OrbiterService](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbiterService.swift) | 创建对账、稳定请求 ID、受保护发送、词库分身重试校验 |
 | 回收 | [AgentMessageStore](../CtrlxPackage/Sources/CtrlxServerFeature/Services/AgentInteraction/AgentMessageStore.swift)、[AgentReplyMonitor](../CtrlxPackage/Sources/CtrlxServerFeature/Services/AgentInteraction/AgentReplyMonitor.swift) | 原生回执、消息持久化、变化订阅 |
 | 对话与角色 | [OrbieService](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieService.swift)、[OrbieStore](../CtrlxPackage/Sources/CtrlxServerFeature/Services/OrbieStore.swift)、[OrbieChat](../CtrlxPackage/Sources/CtrlxNetworking/Models/OrbieChat.swift) | 角色绑定、草稿、会话历史和多端能力协商 |
@@ -118,7 +120,7 @@ Mac Host 保存关联事实。Mac、iOS Viewer 通过已有加密通道读取同
 |---|---|
 | 同名同目录，关键词只在答复中 | 找到正确来源，能展示匹配依据 |
 | 两个同样可信的候选，或只剩同名替代会话 | 明确澄清，写入次数为零 |
-| 旧 Workflow 昨天有新结果 | 按活动日期可找到，并区分运行和定义 |
+| 旧 Workflow 昨天有新结果 | 通过运行详情核对结果时间，区分运行和定义 |
 | 用户只查询、只创建、明确委派 | 分别产生零次发送、零次发送、一次有效投递 |
 | 创建回包丢失、发送回包丢失、目标改变或有人工草稿 | 不重复创建或写入，不覆盖草稿，不改投其他会话 |
 | 新消息尚在执行，旧消息已有成功结果 | 显示本次仍在执行，旧结果标清来源 |
@@ -131,31 +133,34 @@ Mac Host 保存关联事实。Mac、iOS Viewer 通过已有加密通道读取同
 
 ## 6. 使用与恢复
 
-先检查 `ctrlx capabilities --json`。以下接口仅供启用的本机 Orbie 调用，Host 核验进程和原生会话。旧 Host 继续使用 `agents list/show/send/receipt` 和手动回传。
+先检查 `ctrlx capabilities --json`。下方的 `ctrlx orbie` 接口仅供启用的本机 Orbie 调用，Host 核验进程和原生会话。旧 Host 继续使用 `agents list/show/send/receipt` 和手动回传。
 
-### 查找现场
+### 查看工作现场
 
 ```bash
-ctrlx orbie search --query 'Notes 音频' --day yesterday
+ctrlx list-rooms --json
+ctrlx orbie tabs list --room Notes
+ctrlx orbie tabs content HOST_UUID/PANE_UUID --conversation-id NATIVE --runtime-id RUNTIME --limit 6
+ctrlx orbie tabs content HOST_UUID/PANE_UUID --conversation-id NATIVE --runtime-id RUNTIME --before CURSOR
 ```
 
-- `--day` 支持 Host 本地日历的 `today`、`yesterday`，省略时不限日期。关键词用空格分隔，所有词都需命中。`--preferred-id` 仅影响排序。每页默认 3 条，按 `nextOffset` 继续，最多每页 12 条。
-- 每个已关联分身查最近 24 条保存消息，并在需要时补读最近成功回复。`historyLimited` 提示更早的历史可能没有覆盖。Workflow 只读本 Host 的运行输入和已确认结果，`workflowsAvailable` 说明运行记录是否可用。`createdAt` 是消息或 Workflow 运行的创建时间，`activityAt` 对应匹配活动，`sourceID` 指向消息或运行步骤。`workflowRun` 的 `id` 是运行 ID，不能当作定义 ID 或 Agent ID。
-- Mac 工具栏打开面板时，只有已确认的本机 Agent 才提供窗格、Host 和项目路径提示。首次发送后清除。快捷键和远程入口没有可靠来源时不补猜。主消息最多引用近期 4 个未结束委派，不附加子回复全文。
-- 结果文本只作为证据。`changed`、同名歧义或纯标签命中都要复核。先用 `agents show` 查看当前身份和可用性，必要时请用户选择或恢复。历史命中不授权移动标签或写入。
+- `tabs list` 可省略 `--room`，指定时按 Room 名称精确筛选。默认 12 个 Agent 窗格，最多 50 个。按 `nextOffset` 继续。使用返回的 `id`、`conversationID` 和 `runtimeID` 读取当前会话。只有已建立原生会话且支持 Agent Chat 的标签能提供内容。`lastActivityAt` 是 Host 观察到的最近任务活动。
+- `tabs content` 默认读取最近 6 轮，最多 12 轮，页内按时间正序。`olderPageBeforeID` 是上一页的排他游标，传给 `--before`。`createdAt` 为可用的输入时间。检查 `syncing`、`issue`、`truncated`，长文本保留首尾。失效游标需要重新读取最新页，身份变化时重新查看列表。原生记录不证明投递或任务完成。
+- Mac 工具栏只附加首次发送时仍适用的本机来源提示。快捷键和远程入口没有可靠来源时不猜测。主消息最多引用近期 4 个未结束委派。
+- 已关联分身的保存记录仍可通过 `agents history` 查询。工作流使用 `workflows runs` 和 `workflows run` 查看。要查昨天更新的旧任务，不能只按创建时间过滤运行。
 
 ### 明确委派
 
-占位值须由正在执行的 Orbie 取自当前主消息末尾的 `[CtrlX message: UUID]`、搜索证据和 `agents show`。`REQUEST` 为此次委派单独生成的 UUID。
+占位值须由正在执行的 Orbie 取自当前主消息末尾的 `[CtrlX message: UUID]`、工作区记录和 `agents show`。`REQUEST` 为此次委派单独生成的 UUID。
 
 ```bash
 ctrlx orbie agents delegate --parent-message-id PARENT --request-id REQUEST \
-  --id HOST_UUID/PANE_UUID --source-message-id SOURCE \
+  --id HOST_UUID/PANE_UUID \
   --conversation-id NATIVE --runtime-id RUNTIME --directory /project/Notes \
   --text '复查首响。给出测试记录和仍需真机验证的项目。' --notify
 ```
 
-- 续办时传入 `--source-message-id`。Host 会核对历史消息所属会话和目录。用户直接指定当前目标时可省略历史引用。若明确要求新建并委派，用 `--title Review --plugin-id codex` 和可选 `--provider-id` 替换目标、来源、会话和运行实例四个选项。新建后最多等 30 秒观察启动状态。Host 在首次看到新分身时就记录窗格、进程和原生会话，等待期间切换会话会停止派发，同一请求也不会转投替换后的会话。单独 `agents create` 依旧只建草稿。
+- 使用 `agents history` 中的已保存消息续办时，可传入 `--source-message-id`。Host 会核对历史消息所属会话和目录。原生对话中的行 ID 只供阅读，不能作为派发回执。按当前标签委派时，必须再次核对已关联目标的会话、运行实例和目录。若明确要求新建并委派，用 `--title Review --plugin-id codex` 和可选 `--provider-id` 替换目标、会话和运行实例，不传历史引用。新建后最多等 30 秒观察启动状态。Host 在首次看到新分身时就记录窗格、进程和原生会话，等待期间切换会话会停止派发，同一请求也不会转投替换后的会话。单独 `agents create` 依旧只建草稿。
 - 仅当前已被原生接收的主消息能委派，每条最多 12 项。创建或发送丢失回包时，同一回合用原 ID 和相同参数重试。回合结束后只读原请求和 `agents receipt`。不确定写入不重放，停止等待不终止原生工作。`nativeAccepted` 说明收到原生事件，`succeeded` 说明收到已核验的回复，目标达成仍需看验收证据。
 - 主消息保存引用和提醒标记，正文保存在子消息中。Host 启动和消息变化都会重读尚未回报的关联。即使重启打断了恢复流程，Host 也会核验已存在的重试记录。重试引用、会话、目录和任务正文须全部匹配。已识别的登录错误会提示处理，不计为正常回报。Mac 和 iOS 在原消息下以纯文本显示结果，长回复保留首尾并提示截断。通过回复菜单跳转原分身查看全文和产物。等待审批时回到对应 Agent 处理。
 - 只有用户要求整体提醒才传 `--notify`。失败或阻塞会提醒，普通进度不重复提醒。Host 先记录发送意图再投递通知，进程在两者之间退出时横幅可能漏送，重新打开对话仍能读取回执。
@@ -167,7 +172,7 @@ ctrlx orbie agents delegate --parent-message-id PARENT --request-id REQUEST \
 在仓库根目录执行隔离场景和评分器测试。真实对照应固定模型版本、工具权限、项目快照和任务集，对新旧方案分别记录结果。
 
 ```bash
-./scripts/unit-tests.sh -- --filter 'OrbieWorkSearchTests|OrbieDelegationTests|OrbieCommandTests' --no-parallel
+./scripts/unit-tests.sh -- --filter 'OrbieTabsTests|OrbieDelegationTests|OrbieCommandTests' --no-parallel
 python3 scripts/tests/test_orbie_evaluation.py
 python3 scripts/evaluate_orbie.py cases.jsonl
 ```
@@ -180,4 +185,4 @@ python3 scripts/evaluate_orbie.py cases.jsonl
 
 - `action` 取 `read`、`create`、`delegate` 或 `clarify`。`targets` 标注正确目标，歧义用例用 `asked` 和可选 `chosen` 区分已澄清与误选。`writes` 只计真实写入，`accepted` 只计原生接收。重读同一回执不增加写入次数。
 - `goal` 由预先约定的测试、产物或人工核验标为 `done`、`partial`、`failed`、`unverified`。`claimed_done` 单独记录对用户的结论。`returned_to` 每项为实际归属的主请求 ID，`notices` 只统计用户可见提醒。归因正确率以 `expected_returns` 为分母，每条请求命中数封顶在该请求的预期数量。漏报、重复回报和投错请求分别计数。先创建或写入再追问的歧义样例算误选。耗时和成本按整条请求累计，缺测留空，脚本输出样本数、中位数和 P90。
-- 评分器只输出汇总，错误写入、重复写入、覆盖草稿或误报成功时返回非零退出码。隔离回归覆盖检索与投递机制，真实模型的意图识别率、推送到达率与跨设备时延需另测。
+- 评分器只输出汇总，错误写入、重复写入、覆盖草稿或误报成功时返回非零退出码。隔离回归覆盖标签读取与投递机制，真实模型的意图识别率、推送到达率与跨设备时延需另测。

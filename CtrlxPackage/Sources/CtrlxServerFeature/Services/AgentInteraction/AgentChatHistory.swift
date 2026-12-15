@@ -63,6 +63,7 @@ actor AgentChatHistory {
 
         let messages: [RichChatMessage]
         let bindings: [MessageBinding]
+        let inputDates: [UUID: Date]
         let omittedAtSource: Int
     }
 
@@ -136,7 +137,13 @@ actor AgentChatHistory {
         // This runs on the history actor, never the AppCoordinator's main actor.
         let messages = Self.messages(exported.items, instance: instance, completion: completion)
         let bindings = Self.bindings(in: messages)
-        let snapshot = Snapshot(messages: messages, bindings: bindings, omittedAtSource: exported.omittedAtSource)
+        var dates: [UUID: Date] = [:]
+        for item in exported.items where item.kind == .userMessage {
+            if let date = item.timestamp {
+                dates[Self.identifier(item.id, instance: instance)] = date
+            }
+        }
+        let snapshot = Snapshot(messages: messages, bindings: bindings, inputDates: dates, omittedAtSource: exported.omittedAtSource)
         if cache[key]?.export.evidence == exported.evidence {
             cache[key]?.presentation = .init(readiness: instance.readiness, completion: completion, snapshot: snapshot)
         }

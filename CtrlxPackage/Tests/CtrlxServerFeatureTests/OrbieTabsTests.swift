@@ -1,0 +1,202 @@
+import CtrlxNetworking
+import CtrlxPluginProtocol
+import Foundation
+import Testing
+@testable import CodexPluginCore
+@testable import CtrlxServerFeature
+
+@MainActor
+struct OrbieTabsTests {
+    @Test
+    func ordinaryTabsCanBeBrowsedWithoutMovingOrAssociatingThem() async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let f = x.f
+        let main = try #require(x.main.instance)
+        let identity = try f.create(UUID(), pluginID: "codex", title: "optimize", directory: f.root.path)
+        let other = try f.create(UUID(), pluginID: "codex", title: "optimize", directory: f.root.path)
+        let live = try await f.catalog.snapshot(refresh: true)
+        let target = try #require(live.first { $0.workspacePane == identity })
+        let id = "\(f.hostID)/\(identity.paneID)"
+        let panes = Dictionary(uniqueKeysWithValues: live.map { tab in
+            (tab.paneID, PaneState(
+                paneId: tab.paneID,
+                sessionName: tab.workspacePane == other ? "Other" : "Notes",
+                windowName: "optimize",
+                lastAgentActivityAt: Date(timeIntervalSince1970: 100),
+                workspaceIdentity: tab.workspacePane
+            ))
+        })
+        let file = f.root.appendingPathComponent("sample.jsonl")
+        let index = AgentChatIndex(directory: f.root.appendingPathComponent("chat"))
+        let source = CodexContextExporter.chatSource(sessionID: target.conversationID, location: .init(root: f.root.path, filePath: file.path))
+        try """
+        {"type":"session_meta","payload":{"id":"\(target.conversationID)"}}
+        {"type":"response_item","timestamp":"2026-12-14T01:02:03Z","payload":{"type":"message","role":"user","content":"排查首响"}}
+        {"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"private-command"}}
+        {"type":"response_item","payload":{"type":"message","role":"assistant","content":"流式合成还需真机验证"}}
+        {"type":"response_item","payload":{"type":"message","role":"user","content":"继续"}}
+        {"type":"response_item","payload":{"type":"message","role":"assistant","content":"已复查"}}
+
+        """.write(to: file, atomically: true, encoding: .utf8)
+        let query = OrbieQueryService(
+            orbie: .init(paths: f.paths, hostID: f.hostID),
+            orbiters: .init(paths: f.paths, hostID: f.hostID),
+            interaction: f.interaction,
+            workflows: { throw AgentWorkflowError("Unexpected Workflow lookup") },
+            inspect: { $0 },
+            tabPanes: { panes },
+            tabHistory: { instance, before in
+                #expect(instance.matchesBinding(target))
+                return try await index.page(.init(before: before), instance: instance, completion: nil) { source }
+            }
+        )
+        func call(_ method: String, _ p: [String: JSONValue]) async -> JSONRPCResponse {
+            await query.handle(.init(id: "test", method: "orbie.tabs." + method, params: p), peer: x.peer)
+        }
+
+        #expect(await !query.handle(.init(id: "1", method: "orbie.tabs.list", params: [:]), peer: nil).ok)
+        #expect(await !x.call("search").ok)
+        #expect(await !call("list", ["query": .string("首响")]).ok)
+        let all = await call("list", ["limit": .int(1)])
+        #expect(all.result?["nextOffset"] == .int(1))
+        let second = await call("list", ["limit": .int(1), "offset": .int(1)])
+        #expect(second.result?["nextOffset"] == .null)
+        let found = await call("list", ["room": .string("Notes")])
+        guard case let .array(tabs) = found.result?["tabs"], case let .object(tab) = tabs.first else {
+            throw AgentWorkflowError("No tab returned")
+        }
+        #expect(tabs.count == 1 && tab["id"] == .string(id) && tab["associated"] == .bool(false))
+        #expect(tab["title"] == .string("optimize") && tab["lastActivityAt"] == .string("1970-01-01T00:01:40Z"))
+        #expect(tab["directory"] == .string(f.root.path) && tab["messages"] == nil)
+        var sameRoom = panes
+        let sibling = try #require(live.first { $0.workspacePane == other })
+        sameRoom[sibling.paneID]?.sessionName = "Notes"
+        let duplicates = try OrbieTabs.list(["room": .string("Notes")], caller: main, instances: live.reversed(), panes: sameRoom, index: #require(x.orbiters.index))
+        #expect(duplicates.map(\.id) == [id, "\(f.hostID)/\(other.paneID)"].sorted())
+        var p: [String: JSONValue] = ["id": .string(id), "conversationID": .string(target.conversationID), "runtimeID": .string(target.processRuntimeID), "limit": .int(1)]
+        #expect(await !query.handle(.init(id: "2", method: "orbie.tabs.content", params: p), peer: nil).ok)
+        #expect(await !x.call("agents.history", ["id": .string(id)]).ok)
+        for key in ["conversationID", "runtimeID", "id", "limit", "query"] {
+            var bad = p
+            bad[key] = .string("wrong")
+            #expect(await !call("content", bad).ok)
+        }
+        #expect(await !call("content", ["id": .string("\(f.hostID)/\(main.agentID.paneID)"), "conversationID": .string(main.conversationID), "runtimeID": .string(main.processRuntimeID)]).ok)
+        let latest = await call("content", p)
+        guard case let .array(rows) = latest.result?["messages"], case let .object(row) = rows.first else {
+            throw AgentWorkflowError(latest.error?.message ?? "No tab content returned")
+        }
+        #expect(rows.count == 1 && row["text"] == .string("继续") && row["answer"] == .string("已复查"))
+        #expect(latest.result?["olderPageBeforeID"] == row["id"])
+        p["before"] = latest.result?["olderPageBeforeID"]
+        let earlier = await call("content", p)
+        guard case let .array(older) = earlier.result?["messages"], case let .object(first) = older.first else {
+            throw AgentWorkflowError(earlier.error?.message ?? "No earlier messages")
+        }
+        #expect(older.count == 1 && first["answer"] == .string("流式合成还需真机验证"))
+        #expect(first["createdAt"] == .string("2026-12-14T01:02:03Z") && first["activity"] == nil)
+        #expect(earlier.result?["olderPageBeforeID"] == .null)
+        p["before"] = .string(UUID().uuidString)
+        #expect(await !call("content", p).ok)
+        #expect(f.writes.isEmpty && x.orbiters.agents.isEmpty && f.launches.count == 3)
+        await index.stop()
+        try await f.cleanup()
+    }
+
+    @Test(arguments: [2, 3])
+    func changingEitherConversationDuringReadDiscardsReplies(changeAt: Int) async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let id = try await x.create()
+        let p = try x.target(id)
+        let main = try #require(x.main.instance)
+        let instances = try await x.f.catalog.snapshot()
+        let inspected = InspectCounter()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await OrbieTabs.content(p, caller: main, instances: instances, inspect: { await inspected.check($0, changeAt: changeAt) }, history: { _, _ in
+                .init(messages: [.init(id: UUID(), text: "question", answer: "reply")])
+            })
+        }
+        #expect(await inspected.count == changeAt)
+        try await x.f.cleanup()
+    }
+
+    private actor InspectCounter {
+        var count = 0
+        func check(_ value: AgentWorkflowInstance, changeAt: Int) -> AgentWorkflowInstance {
+            count += 1
+            var current = value
+            if count == changeAt {
+                current.conversationID = UUID().uuidString
+            }
+            return current
+        }
+    }
+
+    @Test
+    func contentMarksPartialHistoryAndKeepsTheEndOfLongAnswers() async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let id = try await x.create()
+        let p = try x.target(id)
+        let main = try #require(x.main.instance)
+        let instances = try await x.f.catalog.snapshot()
+        let message = RichChatMessage(id: UUID(), text: "结果呢", answer: String(repeating: "测", count: 3_000) + "部署失败", activity: ["private tool output"])
+        let result = try await OrbieTabs.content(p, caller: main, instances: instances, inspect: { $0 }, history: { _, _ in
+            .init(messages: [message], hasEarlier: true, syncing: true, issue: "Earlier messages unavailable")
+        })
+        guard case let .array(rows) = result["messages"], case let .object(row) = rows.first else {
+            throw AgentWorkflowError("Expected a single message")
+        }
+        #expect(row["truncated"] == .bool(true) && row["answer"]?.stringValue?.hasSuffix("部署失败") == true)
+        #expect(row["activity"] == nil && row["createdAt"] == nil)
+        #expect(result["syncing"] == .bool(true) && result["issue"] != nil && result["olderPageBeforeID"] == .string(message.id.uuidString))
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func manualConversationFilterStillFindsRequestsAndReplies() async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let id = try await x.create(title: "optimize")
+        let messageID = UUID()
+        try await x.orbiters.send(id, text: "排查首响", messageID: messageID)
+        let message = try #require(try await x.f.interaction.store.message(messageID))
+        try await x.f.complete(message, answer: "流式合成仍需验证")
+        let saved = try #require(try await x.f.interaction.store.message(messageID))
+        let entries = OrbieAgentCatalog.summaries(agents: x.orbiters.agents, messages: [saved], instances: x.orbiters.instances)
+        #expect(OrbieAgentCatalog.search(entries, query: "首响 流式合成", limit: entries.count).map(\.id) == [id])
+        #expect(OrbieAgentCatalog.search(entries, query: "登录", limit: entries.count).isEmpty)
+        let list = await x.call("agents.list", ["query": .string("首响")])
+        #expect(list.result?["agents"] == .array([]))
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func defaultRoleUpgradesExactlyOnceAndPreservesCustomizedFiles() async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let directory = x.f.paths.orbieDirectory
+        let agent = directory.appendingPathComponent("AGENTS.md")
+        let claude = directory.appendingPathComponent("CLAUDE.md")
+        let fresh = try Data(contentsOf: agent)
+        let old = """
+        # Orbie
+
+        You are Orbie, the user's assistant in CtrlX. Discuss the user's tasks and
+        return concise answers with evidence when available. Use the ordinary
+        terminal for questions and approvals. Do not claim access to task search,
+        shared memory or task delegation features that have not been provided.
+        This directory is your working directory, not a permissions sandbox.
+        """
+        let custom = Data((old + "\nMy rule").utf8)
+        try Data(old.utf8).write(to: agent)
+        try custom.write(to: claude)
+        for _ in 0..<2 {
+            _ = try await OrbieStore(paths: x.f.paths, hostID: x.f.hostID).load()
+            #expect(try Data(contentsOf: agent) == fresh)
+            #expect(try Data(contentsOf: claude) == custom)
+        }
+        try await x.main.send(text: "Hello", id: UUID())
+        let prompt = try #require(x.f.writes.last)
+        #expect(prompt.count < 2_000 && prompt.contains("orbie tabs list") && prompt.contains("orbie tabs content") && !prompt.contains("orbie search") && prompt.contains("agents delegate"))
+        #expect(prompt.contains("Room and tab title") && prompt.contains("associated Agents only"))
+        try await x.f.cleanup()
+    }
+}

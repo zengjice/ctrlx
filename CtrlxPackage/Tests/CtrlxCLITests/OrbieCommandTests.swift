@@ -5,9 +5,22 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
-    func workSearchAndDelegationUseDistinctOperationShapes() throws {
-        let search = try #require(CtrlxCLI.parseAsRoot(["orbie", "search", "--query", "notes audio", "--day", "yesterday"]) as? OrbieSearchCommand)
-        #expect(try search.parameters()["limit"] == .int(3))
+    func tabListingAndHistoryAreReadOnlyAndUseSeparateCursors() throws {
+        let list = try #require(CtrlxCLI.parseAsRoot(["orbie", "tabs", "list", "--room", "notes", "--offset", "12"]) as? OrbieTabsListCommand)
+        #expect(try list.parameters() == ["room": .string("notes"), "limit": .int(12), "offset": .int(12)])
+        let invalid = try OrbieTabsListCommand.parse(["--pane", "%1"])
+        #expect(throws: ValidationError.self) { try invalid.parameters() }
+        let id = "\(UUID())/\(UUID())", before = UUID()
+        let args = [id, "--conversation-id", "native", "--runtime-id", "rt"]
+        let content = try #require(CtrlxCLI.parseAsRoot(["orbie", "tabs", "content"] + args + ["--before", before.uuidString]) as? OrbieTabsContentCommand)
+        #expect(try content.parameters() == ["id": .string(id), "conversationID": .string("native"), "runtimeID": .string("rt"), "limit": .int(6), "before": .string(before.uuidString)])
+        let tooMany = try OrbieTabsContentCommand.parse(args + ["--limit", "13"])
+        #expect(throws: ValidationError.self) { try tooMany.parameters() }
+        #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(["orbie", "search"]) }
+    }
+
+    @Test
+    func delegationUsesExplicitExistingOrNewTarget() throws {
         let request = UUID(), parent = UUID()
         let args = ["orbie", "agents", "delegate", "--request-id", request.uuidString, "--parent-message-id", parent.uuidString, "--directory", "/Notes", "--text", "task", "--notify"]
         let new = try #require(CtrlxCLI.parseAsRoot(args + ["--title", "Audio", "--plugin-id", "codex"]) as? OrbieAgentsDelegateCommand)

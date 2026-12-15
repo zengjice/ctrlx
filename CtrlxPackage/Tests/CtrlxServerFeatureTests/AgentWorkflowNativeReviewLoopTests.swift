@@ -1,12 +1,13 @@
-import ClaudeCodePluginCore
-import CodexPluginCore
 import CryptoKit
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Darwin
 import Dependencies
 import Foundation
 import Testing
+@testable import ClaudeCodePluginCore
+@testable import CodexPluginCore
 @testable import CtrlxServerFeature
 
 private actor NativeReviewCore: PluginCore, AgentWorkflowProviding {
@@ -390,6 +391,37 @@ struct AgentWorkflowNativeReviewLoopTests {
         await api.stop()
     }
 
+    private func verifyTabPages(_ instance: AgentWorkflowInstance, transcript: String, fixture: Fixture, interaction: AgentMessageService) async throws {
+        let root = URL(fileURLWithPath: fixture.root)
+        let path = try ChatLogFile.physicalDirectory(transcript)
+        try #require(path.hasPrefix(fixture.root + "/"))
+        let location = AgentForkHistoryLocation(root: fixture.root, filePath: path)
+        let source = instance.pluginID == "codex"
+            ? CodexContextExporter.chatSource(sessionID: instance.conversationID, location: location)
+            : ClaudeContextExporter.chatSource(sessionID: instance.conversationID, location: location)
+        let index = AgentChatIndex(directory: root.appendingPathComponent("chat-index"))
+        let live = try await interaction.catalog.snapshot(refresh: true)
+        let caller = try #require(live.first { $0.agentID != instance.agentID })
+        var p: [String: JSONValue] = [
+            "id": .string("\(instance.hostID)/\(instance.agentID.paneID)"), "conversationID": .string(instance.conversationID),
+            "runtimeID": .string(instance.processRuntimeID), "limit": .int(1),
+        ]
+        for question in ["Next Orbie question", "First Orbie question"] {
+            let page = try await OrbieTabs.content(p, caller: caller, instances: live, inspect: { try await interaction.inspectBinding($0) }, history: { current, before in
+                try await index.page(.init(before: before), instance: current, completion: nil) { source }
+            })
+            guard case let .array(rows) = page["messages"], case let .object(row) = rows.first else {
+                throw AgentWorkflowError("Missing native tab content for \(instance.pluginID)")
+            }
+            let prompt = try #require(row["text"]?.stringValue)
+            #expect(rows.count == 1 && prompt.contains(question))
+            #expect(!prompt.contains("human draft") && !prompt.contains("Keep panel draft"))
+            #expect(row["answer"]?.stringValue?.contains("RECOVERY_IDLE_FIXTURE") == true)
+            p["before"] = page["olderPageBeforeID"]
+        }
+        await index.stop()
+    }
+
     private func verifyOrbie(
         fixture: Fixture, hostID: UUID, store: AgentWorkflowStore, interaction: AgentMessageService
     ) async throws {
@@ -438,6 +470,9 @@ struct AgentWorkflowNativeReviewLoopTests {
             #expect(reopened.issue != nil)
             #expect(try await store.snapshot().runs.count == count)
             #expect(try capture(fixture, instance).plainLines.contains { $0.contains("human draft") })
+            let transcript = try #require(reopened.messages.last?.nativeEvent?.transcriptPath)
+            let restoredInstance = try #require(reopened.instance)
+            try await verifyTabPages(restoredInstance, transcript: transcript, fixture: fixture, interaction: interaction)
             _ = try tmux(fixture, ["send-keys", "-t", instance.paneID, "C-u"])
             try await Task.sleep(for: .milliseconds(200))
 

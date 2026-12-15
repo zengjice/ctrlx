@@ -139,6 +139,11 @@ extension AppCoordinator {
         }, inspect: { [weak self] instance in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
+        }, tabPanes: { [weak self] in
+            await self?.windowManager.paneStates ?? [:]
+        }, tabHistory: { [weak self] instance, before in
+            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            return try await agentChatMessages(instance, request: .init(before: before), appendPendingReceipts: false)
         }, manage: { request, caller in
             try await management.handle(request, caller: caller)
         })

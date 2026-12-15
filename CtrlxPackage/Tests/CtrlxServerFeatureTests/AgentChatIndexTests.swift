@@ -92,6 +92,25 @@ struct AgentChatIndexTests {
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_rolled_back\",\"num_turns\":\(n)}}\n"
     }
 
+    @Test(arguments: ["codex", "traex", "claude-code", "antigravity"])
+    func nativeInputTimeSurvivesPagingAndReopeningTheIndex(plugin: String) throws {
+        let f = try Fixture(plugin: plugin)
+        let first: String
+        switch plugin {
+        case "claude-code":
+            first = #"{"type":"user","uuid":"a","timestamp":"2026-12-14T05:30:00Z","message":{"role":"user","content":"first"}}"#
+        case "antigravity":
+            first = #"{"type":"USER_INPUT","step_index":0,"source":"USER_EXPLICIT","content":"first","created_at":"2026-12-14T05:30:00Z"}"#
+        default:
+            first = #"{"type":"response_item","timestamp":"2026-12-14T05:30:00Z","payload":{"type":"message","role":"user","content":"first"}}"#
+        }
+        try f.append(first + "\n")
+        let page = try f.load(f.open())
+        let id = try #require(page.messages.first?.id)
+        #expect(page.inputDates[id] == AgentTurnActivity.parseTimestamp("2026-12-14T05:30:00Z"))
+        #expect(try f.load(f.open()).inputDates == page.inputDates)
+    }
+
     @Test(arguments: ["codex", "traex"])
     func appendHalfUTF8RestartAndIdleReuse(plugin: String) throws {
         let f = try Fixture(plugin: plugin)
