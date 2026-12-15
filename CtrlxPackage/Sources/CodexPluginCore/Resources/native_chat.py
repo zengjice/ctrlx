@@ -201,6 +201,8 @@ class Selection:
             with (Path(self.saved["tuiSocketPath"]).parent / "selection.jsonl").open("a") as file:
                 file.write(json.dumps({"direction": "client", "method": method, "id": identifier, "threadId": params.get("threadId")}) + "\n")
         if identifier is not None and method in ("thread/start", "thread/resume", "thread/fork"):
+            # The startup review precedes thread selection. Never rearm it on /resume.
+            self.saved.pop("resumingWithHookBypass", None)
             self.pending[identifier] = (self.saved.get("conversationID"), method)
             if not params.get("ephemeral") and params.get("threadSource") in (None, "user"):
                 self.latest = identifier
@@ -364,6 +366,8 @@ def server_options(arguments):
     result = []
     native = []
     directory = os.getcwd()
+    subcommand = None
+    bypass_hooks = False
     index = 0
     while index < len(arguments):
         arg = arguments[index]
@@ -386,6 +390,7 @@ def server_options(arguments):
             result.append(arg)
         elif arg == "--dangerously-bypass-hook-trust":
             result.append(arg)
+            bypass_hooks = True
         elif arg in ("-C", "--cd"):
             if index + 1 >= len(arguments):
                 return None
@@ -402,9 +407,11 @@ def server_options(arguments):
             index += 1  # A value named --profile or -c is not an option.
             index += 1
             continue
+        elif subcommand is None and not arg.startswith("-"):
+            subcommand = arg
         native.append(arg)
         index += 1
-    return result, native, directory
+    return result, native, directory, subcommand == "resume" and bypass_hooks
 
 
 def is_macho(executable):
@@ -437,7 +444,7 @@ def launch(executable, arguments):
     path = folder / "control.sock"
     pid = os.getpid()
     _, runtime = process_info(pid)
-    server_arguments, native_arguments, directory = options
+    server_arguments, native_arguments, directory, bypassed_resume = options
     with (folder / "server.log").open("wb") as log:
         server = subprocess.Popen([executable] + server_arguments + ["app-server", "--listen", "unix://" + str(path)], cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True, umask=original_mask)
     record = registry() / (str(pid) + ".json")
@@ -458,6 +465,8 @@ def launch(executable, arguments):
         listener.listen(8)
         listener.setblocking(False)
         saved = {"runtimeID": runtime, "serverPID": server.pid, "serverRuntimeID": child_runtime, "socketPath": str(endpoint), "tuiSocketPath": str(tui_path), "conversationID": None}
+        if bypassed_resume:
+            saved["resumingWithHookBypass"] = True
         publish(record, saved)
         watcher = os.fork()
         if watcher == 0:

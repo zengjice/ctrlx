@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxPluginProtocol
 import Foundation
@@ -5,14 +6,12 @@ import Foundation
 enum AgentHookTrustTmuxSubmission {
     static let rejection = "ctrlx-hook-input-changed"
 
-    static func commands(_ action: AgentHookTrustAction, paneID: String, capture: AgentWorkflowTerminalCapture, provider: any AgentHookTrustProviding) throws -> [[String]] {
-        let foreground = capture.foregroundCommand
-        guard
-            capture.bracketedPaste != false, !capture.inCopyMode,
-            !foreground.isEmpty, foreground.utf8.allSatisfy({
-                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
-            }) else { throw AgentHookTrustError("Cannot safely verify the foreground Agent's input mode.") }
+    static func skipCodexStartupReview(paneID: String, capture: AgentWorkflowTerminalCapture) throws -> [[String]]? {
+        guard !capture.cursorVisible, CodexPluginCore.isStartupHookReview(lines: capture.plainLines) else { return nil }
+        return try guarded([["send-keys", "-t", paneID, "Escape"]], paneID: paneID, capture: capture)
+    }
 
+    static func commands(_ action: AgentHookTrustAction, paneID: String, capture: AgentWorkflowTerminalCapture, provider: any AgentHookTrustProviding) throws -> [[String]] {
         let input: [[String]]
         switch action {
         case .open:
@@ -45,9 +44,20 @@ enum AgentHookTrustTmuxSubmission {
             }
             input = [["send-keys", "-t", paneID, key.rawValue]]
         }
+        return try guarded(input, paneID: paneID, capture: capture)
+    }
+
+    private static func guarded(_ input: [[String]], paneID: String, capture: AgentWorkflowTerminalCapture) throws -> [[String]] {
+        let foreground = capture.foregroundCommand
+        guard
+            capture.bracketedPaste != false, !capture.inCopyMode,
+            !foreground.isEmpty, foreground.utf8.allSatisfy({
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+            }) else { throw AgentHookTrustError("Cannot safely verify the foreground Agent's input mode.") }
         let conditions = [
             capture.bracketedPaste == nil ? "#{==:#{bracket_paste_flag},}" : "#{bracket_paste_flag}",
             "#{==:#{pane_current_command},\(foreground)}", "#{==:#{pane_in_mode},0}",
+            "#{==:#{cursor_flag},\(capture.cursorVisible ? 1 : 0)}",
             "#{==:#{cursor_x},\(capture.cursorX)}", "#{==:#{cursor_y},\(capture.cursorY)}",
             "#{==:#{pane_width},\(capture.width)}", "#{==:#{pane_height},\(capture.height)}",
         ]

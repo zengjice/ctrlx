@@ -35,6 +35,7 @@
             /// When multiple updates arrive in one chunk, only the latest is reported —
             /// the UI doesn't need intermediate values.
             let progressUpdate: TerminalProgressState?
+            let codexStartupHookReview: Bool
         }
 
         /// Maximum OSC buffer size (8 KB) before discarding as pass-through data.
@@ -71,6 +72,7 @@
             var lastTitleChange: String?
             var lastClipboardContent: String?
             var lastProgressUpdate: TerminalProgressState?
+            var codexStartupHookReview = false
 
             // Prepend any buffered incomplete sequence from previous read
             var dataToProcess = data
@@ -132,7 +134,7 @@
                         if j + 1 >= dataToProcess.endIndex {
                             // ESC at end inside OSC — buffer entire sequence
                             oscBuffer = Data(dataToProcess[oscStart...])
-                            return ParseResult(filteredData: result, notifications: notifications, titleChange: lastTitleChange, clipboardContent: lastClipboardContent, progressUpdate: lastProgressUpdate)
+                            return ParseResult(filteredData: result, notifications: notifications, titleChange: lastTitleChange, clipboardContent: lastClipboardContent, progressUpdate: lastProgressUpdate, codexStartupHookReview: codexStartupHookReview)
                         }
                         if dataToProcess[j + 1] == 0x5C { // '\'
                             foundTerminator = true
@@ -158,6 +160,10 @@
 
                 // Extract content between ESC ] and terminator
                 let content = dataToProcess[contentStart..<j]
+                // An OSC is a hint to check the live pane, never authorization for input.
+                if scanOnly, content.starts(with: "7501;".utf8) {
+                    codexStartupHookReview = content.elementsEqual("7501;state=blocked:app=codex:kind=permission:id=startup/hooks".utf8)
+                }
 
                 // Check if this is a notification, title, or clipboard OSC sequence
                 let (isNotificationSequence, notification, progress) = parseNotificationContent(content)
@@ -194,7 +200,7 @@
                 oscBuffer = Data()
             }
 
-            return ParseResult(filteredData: result, notifications: notifications, titleChange: lastTitleChange, clipboardContent: lastClipboardContent, progressUpdate: lastProgressUpdate)
+            return ParseResult(filteredData: result, notifications: notifications, titleChange: lastTitleChange, clipboardContent: lastClipboardContent, progressUpdate: lastProgressUpdate, codexStartupHookReview: codexStartupHookReview)
         }
 
         /// Attempt to parse OSC content as a terminal title change (OSC 0 or OSC 2).
@@ -301,7 +307,9 @@
                 }
 
                 guard let sanitized = sanitizeNotificationText(message) else { return (true, nil, nil) }
-                if isIdlePromptNotification(body: sanitized) { return (true, nil, nil) }
+                if isIdlePromptNotification(body: sanitized) {
+                    return (true, nil, nil)
+                }
                 return (true, TerminalStreamMessage.TerminalNotification(body: sanitized), nil)
             }
 
@@ -312,13 +320,17 @@
                 guard parts.count == 2 else {
                     // Malformed — treat entire payload as body
                     guard let sanitized = sanitizeNotificationText(payload) else { return (true, nil, nil) }
-                    if isIdlePromptNotification(body: sanitized) { return (true, nil, nil) }
+                    if isIdlePromptNotification(body: sanitized) {
+                        return (true, nil, nil)
+                    }
                     return (true, TerminalStreamMessage.TerminalNotification(body: sanitized), nil)
                 }
                 let title = sanitizeNotificationText(String(parts[0]))
                 let body = sanitizeNotificationText(String(parts[1]))
                 guard let body else { return (true, nil, nil) }
-                if isIdlePromptNotification(body: body) { return (true, nil, nil) }
+                if isIdlePromptNotification(body: body) {
+                    return (true, nil, nil)
+                }
                 return (true, TerminalStreamMessage.TerminalNotification(title: title, body: body), nil)
             }
 
@@ -380,15 +392,21 @@
                     if next == "[" {
                         // CSI sequence: skip until we hit a letter (0x40-0x7E)
                         while let param = iterator.next() {
-                            if param.value >= 0x40, param.value <= 0x7E { break }
+                            if param.value >= 0x40, param.value <= 0x7E {
+                                break
+                            }
                         }
                     } else if next == "]" {
                         // Nested OSC sequence: skip until BEL (0x07), ST (ESC \), or end
                         while let oscChar = iterator.next() {
-                            if oscChar.value == 0x07 { break }
+                            if oscChar.value == 0x07 {
+                                break
+                            }
                             if oscChar == "\u{1B}" {
                                 // Check for ST (ESC \)
-                                if let after = iterator.next(), after == "\\" { break }
+                                if let after = iterator.next(), after == "\\" {
+                                    break
+                                }
                             }
                         }
                     }

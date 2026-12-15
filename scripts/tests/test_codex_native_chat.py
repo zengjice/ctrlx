@@ -79,6 +79,18 @@ class NativeChatTests(unittest.TestCase):
                         umask.assert_not_called()
                         self.assertEqual(dict(os.environ), environment)
 
+    def test_thread_selection_expires_the_startup_review_marker(self):
+        saved = {"conversationID": None, "resumingWithHookBypass": True}
+        selection = native.Selection(Path("/unused"), saved)
+        with patch.object(native, "publish"):
+            selection.client({"id": 1, "method": "hooks/list", "params": {}})
+            self.assertTrue(saved["resumingWithHookBypass"])
+            selection.client({"id": 2, "method": "thread/resume", "params": {"threadId": "user"}})
+            self.assertNotIn("resumingWithHookBypass", saved)
+            selection.client({"id": 3, "method": "thread/unsubscribe", "params": {"threadId": "user"}})
+            self.assertIsNone(saved["conversationID"])
+            self.assertNotIn("resumingWithHookBypass", saved)
+
     def test_disconnected_tui_cannot_leave_a_stale_chat_target(self):
         saved = {"conversationID": "user"}
         selection = native.Selection(Path("/unused"), saved)
@@ -169,18 +181,33 @@ class NativeChatTests(unittest.TestCase):
 
     def test_launch_flags_keep_values_and_prompt_literals(self):
         original = os.getcwd()
-        server, tui, directory = native.server_options(["--no-daemon", "-m", "--no-daemon", "-c", 'model_provider="fixture"', "--dangerously-bypass-hook-trust", "--", "--no-daemon"])
+        server, tui, directory, bypassed_resume = native.server_options(["--no-daemon", "-m", "--no-daemon", "-c", 'model_provider="fixture"', "--dangerously-bypass-hook-trust", "--", "--no-daemon"])
+        self.assertFalse(bypassed_resume)
         self.assertEqual(server, ["-c", 'model_provider="fixture"', "--dangerously-bypass-hook-trust"])
         self.assertEqual(tui, ["-m", "--no-daemon", "-c", 'model_provider="fixture"', "--dangerously-bypass-hook-trust", "--", "--no-daemon"])
         self.assertEqual(directory, original)
 
     def test_relative_cd_is_resolved_once_without_changing_the_launcher_cwd(self):
         original = os.getcwd()
-        server, tui, directory = native.server_options(["resume", "thread", "-C", "scripts", "--no-daemon"])
+        server, tui, directory, bypassed_resume = native.server_options(["resume", "thread", "-C", "scripts", "--no-daemon"])
+        self.assertFalse(bypassed_resume)
         self.assertEqual(os.getcwd(), original)
         self.assertEqual(directory, os.path.join(original, "scripts"))
         self.assertEqual(tui, ["resume", "thread", "-C", "scripts"])
         self.assertEqual(server, [])
+
+    def test_only_resumes_with_an_explicit_hook_bypass_can_skip_startup_review(self):
+        flag = "--dangerously-bypass-hook-trust"
+        for args in [["resume", "id", "-C", "/project", flag], [flag, "-c", "model='test'", "resume", "--last"]]:
+            with self.subTest(args=args):
+                server, tui, _, bypassed_resume = native.server_options(args)
+                self.assertTrue(bypassed_resume)
+                self.assertIn(flag, server)
+                self.assertIn(flag, tui)
+        for args in [["resume", "id"], ["fork", "id", flag], ["-m", "resume", flag],
+                     [flag, "--", "resume"], ["resume", "--", flag], ["resume", "-m", flag], ["resume", "-c", flag]]:
+            with self.subTest(args=args):
+                self.assertFalse(native.server_options(args)[3])
 
     def test_unsupported_launches_keep_native_tui_behavior(self):
         for args in [["--profile", "custom"], ["-pcustom"], ["--remote", "unix:///external"], ["--oss"], ["--local-provider", "ollama"], ["--cloud"]]:

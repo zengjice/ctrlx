@@ -15,14 +15,16 @@ public struct CodexNativeChatBinding: Codable, Sendable, Equatable {
     public let socketPath: String
     public let tuiSocketPath: String?
     public let conversationID: String?
+    public let resumingWithHookBypass: Bool?
 
-    public init(runtimeID: String, serverPID: Int32, serverRuntimeID: String, socketPath: String, tuiSocketPath: String? = nil, conversationID: String? = nil) {
+    public init(runtimeID: String, serverPID: Int32, serverRuntimeID: String, socketPath: String, tuiSocketPath: String? = nil, conversationID: String? = nil, resumingWithHookBypass: Bool? = nil) {
         self.runtimeID = runtimeID
         self.serverPID = serverPID
         self.serverRuntimeID = serverRuntimeID
         self.socketPath = socketPath
         self.tuiSocketPath = tuiSocketPath
         self.conversationID = conversationID
+        self.resumingWithHookBypass = resumingWithHookBypass
     }
 
     /// Also used by the native rollout reader. A shared daemon is never eligible.

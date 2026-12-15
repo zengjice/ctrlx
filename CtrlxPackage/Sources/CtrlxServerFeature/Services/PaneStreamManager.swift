@@ -293,6 +293,11 @@
         /// Global progress handler — called for any `OSC 9;4` progress update on any pane.
         /// `.removed` means progress is cleared. Used to drive the sidebar progress bar.
         private var onProgress: (@MainActor @Sendable (String, TerminalProgressState) -> Void)?
+        private var onCodexStartupHookReview: (@MainActor @Sendable (String) async -> Void)?
+
+        func setOnCodexStartupHookReview(_ callback: @escaping @MainActor @Sendable (String) async -> Void) {
+            onCodexStartupHookReview = callback
+        }
 
         public func setOnNotification(_ callback: @escaping @MainActor @Sendable (String, TerminalStreamMessage.TerminalNotification) -> Void) {
             onNotification = callback
@@ -1325,6 +1330,11 @@
             if let callback = onProgress {
                 Task { @MainActor in callback(paneId, progress) }
             }
+        }
+
+        func pipePaneReader(_ reader: PipePaneReader, didDetectCodexStartupHookReviewIn paneId: String) {
+            guard readers[paneId]?.reader === reader, let callback = onCodexStartupHookReview else { return }
+            Task { @MainActor in await callback(paneId) }
         }
 
         func pipePaneReader(

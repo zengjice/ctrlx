@@ -17,6 +17,7 @@
         var titles: [String] = []
         var clipboards: [String] = []
         var progress: [TerminalProgressState] = []
+        var startupReviews: [String] = []
         var terminations: [PipePaneReaderTermination] = []
 
         func pipePaneReader(
@@ -37,6 +38,10 @@
 
         func pipePaneReader(_ reader: PipePaneReader, paneId: String, didReceiveProgress progress: TerminalProgressState) {
             self.progress.append(progress)
+        }
+
+        func pipePaneReader(_: PipePaneReader, didDetectCodexStartupHookReviewIn paneId: String) {
+            startupReviews.append(paneId)
         }
 
         func pipePaneReader(
@@ -840,6 +845,21 @@
         @Suite("Scan-only OSC parsing")
         @TerminalIOActor
         struct ScanOnlyOSCParsingTests {
+            @Test("Only a current Codex startup/hooks signal reaches the review handler")
+            func startupHookReview() async {
+                let reader = PipePaneReader(paneId: "%8")
+                let delegate = CapturingDelegate()
+                await reader.setDelegate(delegate)
+                let prefix = "\u{1b}]7501;state=blocked:app=codex:kind=permission:id=startup/"
+                await reader.testProcessIncomingData(Data((prefix + "folder\u{7}" + prefix + "hooks-extra\u{7}").utf8))
+                await reader.testProcessIncomingData(Data((prefix + "hooks\u{7}\u{1b}]7501;state=idle:app=codex\u{7}").utf8))
+                await reader.testProcessIncomingData(Data((prefix + "hoo").utf8))
+                await reader.testProcessIncomingData(Data("ks\u{1b}\\".utf8))
+                await reader.testWaitForDelivery()
+                #expect(delegate.startupReviews == ["%8"])
+                #expect(delegate.notifications.isEmpty)
+            }
+
             @Test("Plain data is discarded while OSC events keep flowing")
             func scanOnlyStillEmitsOSC() async {
                 let reader = PipePaneReader(paneId: "%0")

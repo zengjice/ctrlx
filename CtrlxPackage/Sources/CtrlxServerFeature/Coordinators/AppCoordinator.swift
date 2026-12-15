@@ -159,6 +159,7 @@
         @ObservationIgnored private var pendingPluginSettings: [String: Data] = [:]
         @ObservationIgnored var agentModelCatalogs: [String: AgentModelRuntimeCache] = [:]
         @ObservationIgnored var agentHookTrustRequests: Set<String> = []
+        @ObservationIgnored var skippedCodexHookReviews: [String: String] = [:]
         @ObservationIgnored var agentModelRequests: Set<String> = []
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
         @ObservationIgnored let agentModelDisplayCache = AgentModelDisplayCache()
@@ -3794,6 +3795,13 @@
             // Wire OSC 9;4 progress updates to the sidebar progress bar.
             await paneStreamManager.setOnProgress { [weak self] paneId, state in
                 self?.applyProgressUpdate(paneId: paneId, state: state)
+            }
+            await paneStreamManager.setOnCodexStartupHookReview { [weak self] paneID in
+                do {
+                    try await self?.skipCodexStartupHookReview(paneID: paneID)
+                } catch {
+                    self?.logger.debug("Left Codex startup hook review to the user: \(error)")
+                }
             }
 
             // Start notification-only readers for all discovered panes

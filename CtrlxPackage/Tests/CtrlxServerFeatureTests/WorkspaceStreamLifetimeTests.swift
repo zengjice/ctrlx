@@ -101,10 +101,12 @@ struct WorkspaceStreamLifetimeTests {
             await fixture.panes.setOnNotification { _, _ in sideEffects += 1 }
             await fixture.panes.setOnTitleChange { _, _, _ in sideEffects += 1 }
             await fixture.panes.setOnProgress { _, _ in sideEffects += 1 }
+            await fixture.panes.setOnCodexStartupHookReview { _ in sideEffects += 1 }
             let obsolete = PipePaneReader(paneId: "%0", fifoDirectory: fixture.root)
             await fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveTitle: "STALE")
             await fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveNotification: .init(body: "STALE"))
             await fixture.panes.pipePaneReader(obsolete, paneId: "%0", didReceiveProgress: .removed)
+            await fixture.panes.pipePaneReader(obsolete, didDetectCodexStartupHookReviewIn: "%0")
             #expect(sideEffects == 0)
             let stalePane = PaneInfo(
                 paneId: "%0", target: "same:0.0", sessionName: "same", windowIndex: 0,
@@ -328,6 +330,7 @@ struct WorkspaceStreamLifetimeTests {
         func pipePaneReader(_: PipePaneReader, paneId _: String, didReceiveNotification _: TerminalStreamMessage.TerminalNotification) { }
         func pipePaneReader(_: PipePaneReader, paneId _: String, didReceiveClipboard _: String) { }
         func pipePaneReader(_: PipePaneReader, paneId _: String, didReceiveProgress _: TerminalProgressState) { }
+        func pipePaneReader(_: PipePaneReader, didDetectCodexStartupHookReviewIn _: String) { }
         func pipePaneReader(_: PipePaneReader, paneId _: String, didTerminate _: PipePaneReaderTermination) { }
     }
 }

@@ -3,6 +3,12 @@ import CtrlxPluginProtocol
 import Foundation
 
 extension CodexPluginCore: AgentHookTrustProviding {
+    /// Only the untouched startup menu, including its default selection and skip footer.
+    public nonisolated static func isStartupHookReview(lines: [String]) -> Bool {
+        let text = lines.flatMap { $0.split(whereSeparator: \.isWhitespace) }.joined(separator: " ")
+        return text.wholeMatch(of: /Hooks need review (?:1 hook is|[1-9][0-9]* hooks are) new or changed\. Hooks can run outside the sandbox after you trust them\. › 1\. Review hooks 2\. Trust all and continue 3\. Continue without trusting \(hooks won't run\) enter confirm · esc skip/) != nil
+    }
+
     public nonisolated var hookTrustComposer: AgentWorkflowComposer {
         workflowComposer
     }

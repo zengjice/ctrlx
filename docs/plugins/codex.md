@@ -137,6 +137,15 @@ CtrlX's plugin. It does not bypass command approvals or sandboxing, change
 same policy to manual interactive `codex`, `codex resume` and `codex fork`
 launches through the shell integration described below.
 
+Codex 0.177.4 can still show **Hooks need review** before a private
+`--remote` TUI resumes a conversation. This also affects **Exit and Resume**
+after a hook plugin update. The Host treats the `startup/hooks` terminal
+signal as a request to check the pane. For a verified private resume with
+the bypass flag, it sends Escape once if the original menu and default
+selection are still visible and no user input intervened. The private server
+keeps its invocation-only bypass. This saves no approval and leaves folder
+trust, tool approvals and the manual `/hooks` panel alone.
+
 An already-running Codex process does not acquire this invocation flag. After a
 plugin update, CtrlX also does not treat the flag's presence in argv as proof
 that the running hook configuration accepts the new plugin contents. The flag

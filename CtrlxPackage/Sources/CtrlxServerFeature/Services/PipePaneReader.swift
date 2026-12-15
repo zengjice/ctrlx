@@ -52,6 +52,7 @@
         func pipePaneReader(_ reader: PipePaneReader, paneId: String, didReceiveTitle title: String)
         func pipePaneReader(_ reader: PipePaneReader, paneId: String, didReceiveClipboard content: String)
         func pipePaneReader(_ reader: PipePaneReader, paneId: String, didReceiveProgress progress: TerminalProgressState)
+        func pipePaneReader(_ reader: PipePaneReader, didDetectCodexStartupHookReviewIn paneId: String)
         func pipePaneReader(
             _ reader: PipePaneReader,
             paneId: String,
@@ -350,6 +351,7 @@
                 || title != nil
                 || clipboard != nil
                 || progress != nil
+                || parseResult.codexStartupHookReview
             else { return }
 
             var events = notifications.map(DelegateEvent.notification)
@@ -361,6 +363,9 @@
             }
             if let progress {
                 events.append(.progress(progress))
+            }
+            if parseResult.codexStartupHookReview {
+                events.append(.codexStartupHookReview)
             }
             enqueueDelegateEvents(events)
         }
@@ -410,6 +415,7 @@
             case title(String)
             case clipboard(String)
             case progress(TerminalProgressState)
+            case codexStartupHookReview
         }
 
         private struct DelegateDelivery: Sendable {
@@ -430,6 +436,8 @@
                         delegate.value?.pipePaneReader(reader, paneId: paneId, didReceiveClipboard: clipboard)
                     case let .progress(progress):
                         delegate.value?.pipePaneReader(reader, paneId: paneId, didReceiveProgress: progress)
+                    case .codexStartupHookReview:
+                        delegate.value?.pipePaneReader(reader, didDetectCodexStartupHookReviewIn: paneId)
                     }
                 }
             }

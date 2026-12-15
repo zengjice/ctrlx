@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -5,6 +6,41 @@ import Dependencies
 import Foundation
 
 extension AppCoordinator {
+    /// The private Codex TUI can still ask for persisted trust on resume.
+    /// Escape keeps the server's invocation-only bypass without saving approval.
+    func skipCodexStartupHookReview(paneID: String) async throws {
+        guard
+            let names = pluginRegistry?.processNamesByPlugin, names["codex"] != nil,
+            let identity = windowManager.paneStates[paneID]?.workspaceIdentity,
+            let gate = tmuxService.workflowInputGate,
+            agentHookTrustRequests.insert(paneID).inserted else { return }
+        defer { agentHookTrustRequests.remove(paneID) }
+        let claim = gate.claim(paneID: paneID)
+        @Dependency(AgentSessionIdentityClient.self) var identities
+        let runtimeID = identities.runtimeID
+        guard
+            let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: names, refreshSnapshot: true, onlyPaneID: paneID)?[paneID],
+            detected.pluginID == "codex", detected.processIDs.count == 1,
+            let pid = detected.processIDs.first, let processID = Int32(pid), let runtime = runtimeID(pid),
+            skippedCodexHookReviews[paneID] != runtime else { return }
+
+        try await gate.workflow(claim) { @MainActor [self] in
+            @Dependency(CodexNativeChatClient.self) var native
+            guard
+                let binding = await native.binding(processID, runtime),
+                binding.resumingWithHookBypass == true, binding.conversationID == nil else { return }
+            let screen = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: identity)
+            guard let commands = try AgentHookTrustTmuxSubmission.skipCodexStartupReview(paneID: paneID, capture: screen) else { return }
+            skippedCodexHookReviews[paneID] = runtime
+            _ = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: identity) { launch in
+                guard runtimeID(pid) == runtime, runtimeID(String(binding.serverPID)) == binding.serverRuntimeID else {
+                    throw AgentHookTrustError("The Codex process changed before startup review.")
+                }
+                try gate.perform(claim, write: launch)
+            }
+        }
+    }
+
     func handleTrustAgentHooks(_ request: TrustAgentHooks, paneID: String) async throws -> AgentHookTrustResult {
         @Dependency(AgentSessionIdentityClient.self) var identities
         let identityClient = identities
