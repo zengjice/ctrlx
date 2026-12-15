@@ -48,9 +48,9 @@ extension AppCoordinator {
             try gate.validate(claim)
             try await checkAgentMessageOccupancy(instance.agentID)
         }
-        return try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, skipStartupUpdate: { [weak self] in
+        return try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, handleStartup: { [weak self] pending in
             guard let self else { throw CancellationError() }
-            return try await skipAutomaticResumeUpdate(instance, gate: gate, claim: claim, validate: validateResumed)
+            return try await handleAutomaticResumePrompt(instance, pending: pending, gate: gate, claim: claim, validate: validateResumed)
         }, snapshot: { [weak self] in
             guard let self else { throw CancellationError() }
             return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []

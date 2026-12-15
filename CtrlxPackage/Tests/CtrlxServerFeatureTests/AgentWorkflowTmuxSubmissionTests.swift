@@ -122,8 +122,8 @@ struct AgentWorkflowTmuxSubmissionTests {
         #expect(try Data(contentsOf: received) == expected)
     }
 
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")), arguments: [false, true])
-    func skipSendsOnlyOneKeyAndRejectsAVisibleComposer(feedback: Bool) async throws {
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")), arguments: ["feedback", "update", "folder"])
+    func startupSendsOnlyOneKeyAndRejectsAVisibleComposer(kind: String) async throws {
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("ctrlx-skip-update-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -132,7 +132,7 @@ struct AgentWorkflowTmuxSubmissionTests {
         try """
         import os, sys, tty
         tty.setraw(0)
-        os.write(1, b'\u{1b}[?2004h\u{1b}[?25l\u{1b}[2J\u{1b}[1;1H')
+        os.write(1, b'\u{1b}[?1049h\u{1b}[?2004h\u{1b}[?25l\u{1b}[2J\u{1b}[1;1H')
         with open(sys.argv[1], 'ab', buffering=0) as output:
             while True:
                 data = os.read(0, 65536)
@@ -152,12 +152,13 @@ struct AgentWorkflowTmuxSubmissionTests {
         let command = try run(tmux, ["-S", socket, "display-message", "-p", "-t", pane, "#{pane_current_command}"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let pasteMode = try run(tmux, ["-S", socket, "display-message", "-p", "-t", pane, "#{bracket_paste_flag}"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let capture = AgentWorkflowTerminalCapture(ansi: "", width: 80, height: 20, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: pasteMode.isEmpty ? nil : pasteMode == "1", inCopyMode: false, foregroundCommand: command)
+        let feedback = kind == "feedback"
         let commands = if feedback {
             try AgentWorkflowRetryFeedback.commands(paneID: pane, capture: capture)
         } else {
-            try await AgentStartupUpdateSkipper.commands(paneID: pane, capture: capture)
+            try (kind == "folder" ? AgentStartupPrompt.trustOrbieFolder : .skipUpdate).commands(paneID: pane, capture: capture)
         }
-        let expected: UInt8 = feedback ? 48 : 27
+        let expected: UInt8 = feedback ? 48 : (kind == "folder" ? 13 : 27)
         _ = try run(tmux, ["-S", socket] + commands.flatMap { $0 })
         for _ in 0..<100 {
             if try Data(contentsOf: received) == Data([expected]) {

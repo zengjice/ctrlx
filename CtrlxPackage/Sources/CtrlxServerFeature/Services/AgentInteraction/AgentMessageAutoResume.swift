@@ -56,18 +56,19 @@ actor AgentMessageAutoResume {
     static func waitForReady(
         _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
         validate: @Sendable () async throws -> Void,
-        skipStartupUpdate: @Sendable () async throws -> Bool = { false },
+        startupPrompts: Set<AgentStartupPrompt> = [.skipUpdate],
+        handleStartup: @Sendable (Set<AgentStartupPrompt>) async throws -> AgentStartupPrompt? = { _ in nil },
         snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
         inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     ) async throws -> AgentWorkflowInstance {
         let deadline = ContinuousClock.now.advanced(by: timeout)
-        var skippedStartupUpdate = false
+        var pending = startupPrompts
         while true {
             try Task.checkCancellation()
             try await validate()
             do {
-                if !skippedStartupUpdate {
-                    skippedStartupUpdate = try await skipStartupUpdate()
+                if !pending.isEmpty, let handled = try await handleStartup(pending) {
+                    pending.remove(handled)
                 }
                 if let current = try await snapshot().first(where: { $0.agentID == original.agentID }), !current.conversationID.isEmpty {
                     guard current.matchesConversation(original), current.workingDirectory == original.workingDirectory else {
