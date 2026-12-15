@@ -3,6 +3,7 @@
   using RemoteReply = std::function<void(NSDictionary*, NSString*)>;
   struct RemotePending {
     std::string tab;
+    std::string method;
     uint64_t generation;
     Clock::time_point deadline;
     RemoteReply reply;
@@ -19,13 +20,17 @@
     NSMutableDictionary* params = nil;
     uint64_t generation = 0;
   };
+  struct RemoteControl {
+    std::string lease;
+    bool emulatingFocus = false;
+  };
   struct RemoteSelect {
     std::string id, object, lease;
     uint64_t generation;
     bool pendingUp = true;
   };
   std::map<std::string, RemoteSelect> remoteSelectMenus_;
-  std::map<std::string, std::string> humanControl_;
+  std::map<std::string, RemoteControl> humanControl_;
   std::map<std::string, NSSize> remoteViewports_;
   std::map<std::string, RemotePointer> remotePressedPointers_;
   std::map<std::string, NSDictionary*> remoteClipboardPoints_;
@@ -49,13 +54,13 @@
     auto tab = tabs_.find(id);
     return found != remoteSelectMenus_.end() && found->second.id == menu && tab != tabs_.end() &&
       tab->second.generation == found->second.generation && humanControl_.contains(id) &&
-      humanControl_.at(id) == found->second.lease;
+      humanControl_.at(id).lease == found->second.lease;
   }
   void OpenRemoteSelect(const std::string& id, NSDictionary* params, RemoteReply reply) {
     ReleaseRemoteSelect(id);
     std::string menu = NSUUID.UUID.UUIDString.UTF8String;
     auto generation = tabs_.at(id).generation;
-    remoteSelectMenus_[id] = {menu, "", humanControl_.at(id), generation};
+    remoteSelectMenus_[id] = {menu, "", humanControl_.at(id).lease, generation};
     NSString* expression = String(BrowserSelectProbe(JSON(@{@"x": params[@"x"], @"y": params[@"y"]})));
     RemoteCall(id, "Runtime.evaluate", @{@"expression": expression, @"objectGroup": String(menu)},
       [this, id, menu, generation, params, reply](NSDictionary* value, NSString* error) {
@@ -189,7 +194,11 @@
   }
   void ReapRemote() {
     std::vector<std::pair<int, int>> keys;
-    for (auto& [key, pending] : remotePending_) if (Clock::now() > pending.deadline) keys.push_back(key);
+    for (auto& [key, pending] : remotePending_) if (Clock::now() > pending.deadline) {
+      RecordBrowserDiagnostic(@{@"event": @"viewer-request-timeout", @"tab": String(pending.tab),
+                                @"method": String(pending.method)});
+      keys.push_back(key);
+    }
     for (auto key : keys) RemoteFinish(key, nil, @"Browser request timed out; not retried.");
   }
   void RemoteCall(const std::string& id, const char* method, NSDictionary* params, RemoteReply reply,
@@ -198,10 +207,18 @@
     if (found == tabs_.end()) { reply(nil, @"Page closed."); return; }
     auto browser = found->second.browser;
     const auto key = std::pair{browser->GetIdentifier(), ++nextMessage_};
-    remotePending_[key] = {id, found->second.generation, Clock::now() + std::chrono::seconds(5), std::move(reply), maximumBytes};
+    remotePending_[key] = {id, method, found->second.generation, Clock::now() + std::chrono::seconds(5), std::move(reply), maximumBytes};
     auto parsed = CefParseJSON(JSON(params), JSON_PARSER_RFC);
     if (!browser->GetHost()->ExecuteDevToolsMethod(key.second, method, parsed->GetDictionary()))
       RemoteFinish(key, nil, @"Browser request could not be submitted.");
+  }
+  // A hidden compositor may not acknowledge mouse moves or wheel input until
+  // the next screenshot. Keep just the controlled page rendering, without
+  // activating the Host window or depending on the Viewer's capture cadence.
+  bool EmulateRemoteFocus(CefRefPtr<CefBrowser> browser, bool enabled) {
+    auto params = CefDictionaryValue::Create();
+    params->SetBool("enabled", enabled);
+    return browser->GetHost()->ExecuteDevToolsMethod(++nextMessage_, "Emulation.setFocusEmulationEnabled", params) != 0;
   }
  public:
   bool SetHumanControl(NSString* identifier, NSString* token) {
@@ -218,8 +235,12 @@
     if (!token.length) {
       ReleaseRemoteSelect(id);
       AgentBrowserCancelHumanInput(found->second.browser);
-      humanControl_.erase(id);
       RemoteReleasePointer(id);
+      auto control = humanControl_.find(id);
+      if (control != humanControl_.end()) {
+        if (control->second.emulatingFocus) EmulateRemoteFocus(found->second.browser, false);
+        humanControl_.erase(control);
+      }
       return true;
     }
     // Never interrupt an in-flight Agent action or recording. The caller can
@@ -230,7 +251,7 @@
       if (key.first == found->second.browser->GetIdentifier()) return reject(@"agent-capture-active");
     AgentBrowserCancelHumanInput(found->second.browser);
     HumanTakeover(found->second.browser);
-    humanControl_[id] = token.UTF8String;
+    humanControl_[id] = RemoteControl{token.UTF8String};
     // Resume any earlier network interception before handing the page to a
     // person; an Agent cannot keep requests paused while its commands are gated.
     found->second.browser->GetHost()->ExecuteDevToolsMethod(++nextMessage_, "Fetch.disable", nullptr);
@@ -243,7 +264,7 @@
   std::string HumanControlToken(CefRefPtr<CefBrowser> browser) {
     for (auto& [id, tab] : tabs_) if (tab.browser->IsSame(browser)) {
       auto found = humanControl_.find(id);
-      return found == humanControl_.end() ? "" : found->second;
+      return found == humanControl_.end() ? "" : found->second.lease;
     }
     return "";
   }
@@ -308,7 +329,8 @@
         }
         // CDP clip/scale temporarily resizes the live render surface, which
         // flickers on the Host. Capture its current viewport without emulation.
-        RemoteCall(id, "Page.captureScreenshot", @{@"format": @"jpeg", @"quality": @90,
+        NSNumber* quality = capture->maximumBytes == kRemotePreviewMaximumBytes ? @82 : @90;
+        RemoteCall(id, "Page.captureScreenshot", @{@"format": @"jpeg", @"quality": quality,
           @"fromSurface": @YES, @"captureBeyondViewport": @NO},
           [this, id, capture, pixelsPerCSSPixel](NSDictionary* image, NSString* error) {
             NSString* encoded = image[@"data"];
@@ -334,7 +356,8 @@
       return;
     }
     NSString* lease = request[@"lease"];
-    if (![lease isKindOfClass:NSString.class] || !humanControl_.contains(id) || humanControl_.at(id) != lease.UTF8String) {
+    auto control = humanControl_.find(id);
+    if (![lease isKindOfClass:NSString.class] || control == humanControl_.end() || control->second.lease != lease.UTF8String) {
       reply(nil, @"Control expired. Take Control again."); return;
     }
     NSNumber* generation = request[@"generation"];
@@ -390,7 +413,7 @@
         [this, id, lease, generation, copy, reply](NSDictionary* response, NSString* error) {
           auto tab = tabs_.find(id);
           if (tab == tabs_.end() || tab->second.generation != generation || !humanControl_.contains(id) ||
-              humanControl_.at(id) != lease.UTF8String) { reply(nil, @"The page or control changed."); return; }
+              humanControl_.at(id).lease != lease.UTF8String) { reply(nil, @"The page or control changed."); return; }
           NSDictionary* value = response[@"result"][@"value"];
           NSString* exception = response[@"exceptionDetails"][@"exception"][@"description"];
           if (error || response[@"exceptionDetails"] || ![value isKindOfClass:NSDictionary.class]) {
@@ -406,7 +429,7 @@
             new BrowserClipboardImage([self, id, lease, generation, reply](NSData* data, NSString* kind) {
               auto current = self->tabs_.find(id);
               if (current == self->tabs_.end() || current->second.generation != generation ||
-                  !self->humanControl_.contains(id) || self->humanControl_.at(id) != lease.UTF8String) {
+                  !self->humanControl_.contains(id) || self->humanControl_.at(id).lease != lease.UTF8String) {
                 reply(nil, @"The page or control changed."); return;
               }
               if (!data) { reply(nil, @"The selected image could not be copied within 384 KiB."); return; }
@@ -424,6 +447,8 @@
       if (!params[@"x"] || !params[@"y"]) { reply(nil, @"Missing pointer position."); return; }
       NSString* button = request[@"button"] ?: @"none";
       if (![@[@"none", @"left", @"right", @"middle"] containsObject:button]) { reply(nil, @"Invalid pointer button."); return; }
+      if (!control->second.emulatingFocus)
+        control->second.emulatingFocus = EmulateRemoteFocus(browser, true);
       params[@"type"] = type; params[@"button"] = button;
       auto menu = remoteSelectMenus_.find(id);
       if ([type isEqual:@"mouseReleased"] && [button isEqual:@"left"] &&

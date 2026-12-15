@@ -297,6 +297,64 @@ struct RemoteBrowserSessionTests {
         #expect(RemoteBrowserGeometry.frameMaxDimension(viewSize: CGSize(width: 400, height: 800), pageSize: page, displayScale: .infinity) == nil)
     }
 
+    @Test("Input completed during an unchanged capture gets a fresh frame without idle backoff")
+    func inputDuringCapture() async throws {
+        let host = Host(agent: false)
+        var heldFrame: CheckedContinuation<Void, Never>?
+        var attempts: [ContinuousClock.Instant] = []
+        let session = RemoteBrowserSession(tab: host.tab) { request in
+            let response = try await host.send(request)
+            if request.operation == .frame {
+                attempts.append(.now)
+                if attempts.count == 2 {
+                    await withCheckedContinuation { heldFrame = $0 }
+                }
+            }
+            return response
+        }
+        let watch = Task { await session.watch() }
+        defer {
+            heldFrame?.resume()
+            session.stop()
+            watch.cancel()
+        }
+        try await wait { heldFrame != nil }
+        session.submit(.text("refresh"))
+        try await wait { host.operations.contains(.text("refresh")) }
+        host.frameGeneration += 1
+        let released = ContinuousClock.now
+        heldFrame?.resume()
+        heldFrame = nil
+        try await wait { session.frame?.generation == 2 }
+        let fresh = try #require(attempts.dropFirst(2).first)
+        #expect(released.duration(to: fresh) < .milliseconds(250))
+        #expect(host.operations.filter { $0 == .text("refresh") }.count == 1)
+    }
+
+    @Test("Scrolling and dragging use smaller previews then restore the latest requested size", arguments: [
+        RemoteBrowserPointer(.scroll, x: 10, y: 20, deltaY: 50),
+        RemoteBrowserPointer(.move, x: 10, y: 20, button: .left, buttons: 1),
+    ])
+    func motionPreview(_ pointer: RemoteBrowserPointer) async throws {
+        let host = Host(agent: false)
+        let session = RemoteBrowserSession(tab: host.tab, send: host.send)
+        session.frameMaxDimension = 2_560
+        let watch = Task { await session.watch() }
+        defer {
+            session.stop()
+            watch.cancel()
+        }
+        try await wait { session.controlID != nil }
+        session.submit(.pointer(pointer))
+        try await wait { host.frameDimensions.contains(1_280) }
+        session.frameMaxDimension = 1_920
+        try await wait { host.frameDimensions.contains(1_920) }
+        #expect(host.frameDimensions.first == .some(2_560))
+        #expect(host.maximumFrames == 1)
+        #expect(host.operations.filter { $0 == .pointer(pointer) }.count == 1)
+        #expect(session.controlID == host.control)
+    }
+
     @Test
     func changingResolutionDoesNotRestartWatchOrReleaseControl() async throws {
         let host = Host(agent: false)

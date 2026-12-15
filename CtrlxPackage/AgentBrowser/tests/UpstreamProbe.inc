@@ -113,6 +113,8 @@
     }
     if ([command isEqual:@"probe.remote-view"]) {
       NSView* view = (__bridge NSView*)client.browser->GetHost()->GetWindowHandle();
+      if ([request[@"action"] isEqual:@"hide"]) view.hidden = YES;
+      if ([request[@"action"] isEqual:@"unhide"]) view.hidden = NO;
       if ([request[@"action"] isEqual:@"start"]) {
         ForgetProbeView(browserID);
         NSMutableDictionary* measurements = [@{@"sizeChanges": @0} mutableCopy];
@@ -147,6 +149,29 @@
     if ([command isEqual:@"probe.remote-control"]) {
       NSString* lease = request[@"lease"];
       Reply(id, @{@"accepted": @(SetHumanControl(token, [lease isKindOfClass:NSString.class] ? lease : nil))});
+      return true;
+    }
+    if ([command isEqual:@"probe.remote-frames"]) {
+      // Separate socket accepts run on different ticks. Dispatch all four
+      // captures together so the coalescing check is independent of JPEG speed.
+      NSArray* sizes = request[@"sizes"];
+      if (![sizes isKindOfClass:NSArray.class] || sizes.count != 4) {
+        Reply(id, nil, @"Expected four preview dimensions."); return true;
+      }
+      client.busy = true;
+      CefRefPtr<Bridge> self = this;
+      NSMutableArray* frames = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
+      __block NSUInteger remaining = sizes.count;
+      __block NSString* failure = nil;
+      for (NSUInteger i = 0; i < sizes.count; ++i) {
+        NSMutableDictionary* payload = [@{@"action": @"frame"} mutableCopy];
+        if (sizes[i] != NSNull.null) payload[@"maximumDimension"] = sizes[i];
+        RemoteRequest(token, [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil], ^(NSData* data, NSString* error) {
+          if (data) frames[i] = Parse(data.bytes, data.length);
+          if (error) failure = error;
+          if (!--remaining) self->Reply(id, frames, failure);
+        });
+      }
       return true;
     }
     if ([command isEqual:@"probe.remote"]) {
