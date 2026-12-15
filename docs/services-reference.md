@@ -3112,6 +3112,22 @@ setup keep manual folder confirmation. Login and other permission prompts remain
 manual. Retrying the message still requires the original native conversation
 and a verified empty composer after startup completes.
 
+At Mac startup the Host can finish a **Folder access** prompt left in a
+surviving Orbie terminal. Before refreshing roles, it pins the last saved
+Codex process and checks for a matching login failure and automatic restart
+intent. Only a known startup timeout or a restart interrupted before the retry
+stage qualifies. The saved process must have started within the first minute
+after that failure. A later manual resume cannot take its place.
+
+After pane discovery, the Host checks that same process once. It requires a
+CtrlX-managed native Codex resume with no conversation selected yet, the
+original resume arguments and the same directory and screen checks as live
+recovery. Human input during startup, a pending delivery, a Workflow or
+uncertain identity leaves the prompt for manual review. Both paths record the
+folder confirmation in the existing attempt ledger before dispatching Enter.
+Startup never launches a process, resends the message, resets the retry budget
+or changes a failed delivery into a success.
+
 For an ordinary message with an authenticated submission receipt, the verifier
 also accepts the provider's durable native completion if the Stop callback was
 lost, including across a CtrlX restart. It checks the exact conversation and turn,

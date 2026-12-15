@@ -2,6 +2,7 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+import Logging
 
 extension AppCoordinator {
     func ownsAutomaticResumeMessage(_ message: AgentMessage, paths: CtrlxPaths, afterResume: Bool = false) async throws -> Bool {
@@ -58,11 +59,12 @@ extension AppCoordinator {
         if instance.workingDirectory == paths.orbieDirectory.path, orbie?.record?.messageIDs.last == message.id {
             prompts.insert(.trustOrbieFolder)
         }
+        let recovery = agentMessageAutoResume
         let live = try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, startupPrompts: prompts, handleStartup: { [weak self] pending in
             guard let self else { throw CancellationError() }
             return try await handleAutomaticResumePrompt(instance, pending: pending, gate: gate, claim: claim, validate: validateResumed, authorizeFolder: { binding in
                 let store = OrbieStore(paths: paths, hostID: instance.hostID)
-                return try await store.authorizesFolderTrust(messageID: message.id, original: instance, process: binding)
+                return try await recovery?.claimFolderTrust(for: message, process: binding, orbie: store) == true
             })
         }, snapshot: { [weak self] in
             guard let self else { throw CancellationError() }
@@ -82,6 +84,39 @@ extension AppCoordinator {
         }
     }
 
+    /// An old automatic restart may still be waiting in tmux. Only finish its
+    /// folder prompt. Never restart the process or replay the failed message.
+    func handleOrbieStartupFolderTrust() async {
+        guard
+            let recovery = agentMessageAutoResume, let startup = await recovery.takeStartupFolderTrust(),
+            let paths = ctrlxPaths, let gate = tmuxService.workflowInputGate, let messages = agentMessages,
+            let role = orbie, agentWorkflowStartupError == nil, agentWorkflowStore != nil else { return }
+        let message = startup.message
+        let claim = gate.claim(paneID: message.instance.paneID)
+        let store = OrbieStore(paths: paths, hostID: message.instance.hostID)
+        let validate: @MainActor @Sendable () async throws -> Void = { [weak self] in
+            guard
+                let self, agentMessageAutoResume === recovery, agentMessages === messages, orbie === role,
+                tmuxService.workflowInputGate === gate, agentWorkflowStore != nil,
+                !role.isBusy, !role.isRestoring, role.record?.messageIDs.last == message.id else { throw CancellationError() }
+            try await startup.validate(gate: gate, claim: claim, messages: messages)
+        }
+        do {
+            try await validate()
+            let action = try await handleAutomaticResumePrompt(
+                message.instance, pending: [.trustOrbieFolder], gate: gate, claim: claim, validate: validate,
+                authorizeFolder: { process in
+                    try await recovery.claimFolderTrust(for: message, process: process, orbie: store, startup: startup)
+                }
+            )
+            if action == .trustOrbieFolder {
+                await role.refresh()
+            }
+        } catch {
+            Logger(label: "com.jicezeng.ctrlx.agent-auto-resume").debug("Left Orbie's startup prompt for manual review: \(error)")
+        }
+    }
+
     func handleAutomaticResumePrompt(
         _ original: AgentWorkflowInstance, pending: Set<AgentStartupPrompt>, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
         validate: @escaping @MainActor @Sendable () async throws -> Void, authorizeFolder: AgentStartupPrompt.AuthorizeFolder? = nil
@@ -91,7 +126,7 @@ extension AppCoordinator {
         }
         return try await AgentStartupPrompt.handleIfPresent(original: original, provider: provider, pending: pending, authorizeFolder: authorizeFolder, gate: gate, claim: claim, validate: validate, capture: { [weak self] in
             guard let self else { throw CancellationError() }
-            guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true) else {
+            guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true, onlyPaneID: original.paneID) else {
                 throw AgentWorkflowInspectionUnavailable()
             }
             guard let current = detected[original.paneID], current.pluginID == original.pluginID else { return nil }

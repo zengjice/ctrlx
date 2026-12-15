@@ -209,6 +209,7 @@ extension AppCoordinator {
     }
 
     func stopAgentWorkflows() async {
+        agentMessageAutoResume = nil
         await agentChatIndex?.stop()
         agentChatIndex = nil
         await stopAgentHandoff()

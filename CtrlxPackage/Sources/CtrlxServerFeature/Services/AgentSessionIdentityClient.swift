@@ -120,6 +120,15 @@ extension AgentSessionIdentityClient: DependencyKey {
         else { return nil }
         return "\(info.pbi_uid):\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
     }
+
+    /// Only interpret the time component of a runtime that is also verified against the live process.
+    static func startDate(runtimeID: String, processID: Int32) -> Date? {
+        let fields = runtimeID.split(separator: ":", omittingEmptySubsequences: false)
+        guard
+            fields.count == 4, UInt32(fields[0]) == getuid(), processID > 1, Int32(fields[1]) == processID,
+            let seconds = UInt64(fields[2]), seconds > 0, let micros = UInt32(fields[3]), micros < 1_000_000 else { return nil }
+        return Date(timeIntervalSince1970: Double(seconds) + Double(micros) / 1_000_000)
+    }
 }
 
 private actor AgentSessionIdentityStorage {
