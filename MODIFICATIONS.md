@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.39 — Agent tab moves and more reliable Workflows
+
+- On Mac, drag a running Agent tab onto another Room in the sidebar on the
+  same Host. The Agent keeps its session.
+- Open Workflows for the Host that owns the current tab. Eligible Antigravity
+  network failures can retry, and legacy Orbie recovery can resume safely.
+- Open workspace file links from Antigravity terminal output.
+- Start remote video previews and seek with less waiting.
+- Keep English words in mixed Chinese and English voice input. Suppress
+  duplicate Codex hook review prompts when resuming a managed session.
+
 ## 3.1.38 — Remote terminal switching and Workflow recovery
 
 - Reuse recently viewed remote terminals and skip unnecessary refreshes when
