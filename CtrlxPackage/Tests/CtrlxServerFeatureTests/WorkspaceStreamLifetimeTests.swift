@@ -67,6 +67,66 @@ struct WorkspaceStreamLifetimeTests {
         }
     }
 
+    @Test("Moving a live tab keeps both the original and joining Viewer streaming", arguments: ["existing", "new", "rename"])
+    func outputAfterRoomMove(_ destination: String) async throws {
+        try await withFixture { fixture in
+            _ = try await fixture.createSession("source")
+            if destination == "existing" {
+                _ = try await fixture.run(["new-window", "-d", "-t", "source:", "/bin/cat"])
+                _ = try await fixture.run(["new-session", "-d", "-s", "target", "/bin/cat"])
+            }
+            let before = await fixture.tmux.refreshPanes()
+            let source = try #require(before.first { $0.paneId == "%0" }?.workspaceIdentity)
+            await fixture.panes.startMonitoring(panes: before)
+            let original = UUID(), joining = UUID()
+            try await fixture.service.startStreaming(
+                paneId: "%0", target: "%0", viewerId: "original", leaseId: original, expectedWorkspacePane: source
+            )
+            try await fixture.write("BEFORE_MOVE")
+            try await fixture.waitUntil { fixture.sender.containsOutput("BEFORE_MOVE", lease: original) }
+
+            if destination == "rename" {
+                _ = try await fixture.run(["rename-session", "-t", "source", "target"])
+            } else {
+                let targetID = before.first { $0.sessionName == "target" }?.workspaceIdentity?.sessionID ?? UUID()
+                let request = MoveAgentTab(
+                    hostID: UUID(), paneID: "%0", source: source,
+                    destination: destination == "existing" ? .room(targetID) : .newRoom("target")
+                )
+                try await fixture.tmux.moveAgentTab(
+                    request, to: .init(id: targetID, name: "target", directory: "/tmp"), createSession: destination == "new"
+                ) { }
+                try await fixture.write("DURING_MOVE")
+            }
+            let after = await fixture.tmux.refreshPanes()
+            let target = try #require(after.first { $0.paneId == "%0" && $0.sessionName == "target" }?.workspaceIdentity)
+            await fixture.service.stopStreamsForClosedPanes(currentPanes: after)
+            await fixture.panes.updateMonitoring(panes: after)
+            try await fixture.service.startStreaming(
+                paneId: "%0", target: "%0", viewerId: "joining", leaseId: joining, expectedWorkspacePane: target
+            )
+            try await fixture.write("AFTER_MOVE")
+            try await fixture.waitUntil {
+                fixture.sender.containsOutput("AFTER_MOVE", lease: original) && fixture.sender.containsOutput("AFTER_MOVE", lease: joining)
+            }
+            if destination != "rename" {
+                #expect(fixture.sender.containsOutput("DURING_MOVE", lease: original))
+            }
+            #expect(!fixture.sender.frames.contains { $0.updateType == .streamEnd })
+            await fixture.service.stopStreaming(paneId: "%0", viewerId: "original", leaseId: original)
+            if destination == "existing" {
+                // An older discovery can finish while the source room still exists.
+                await fixture.panes.updateMonitoring(panes: before)
+            }
+            try await fixture.write("STILL_LIVE")
+            try await fixture.waitUntil { fixture.sender.containsOutput("STILL_LIVE", lease: joining) }
+            #expect(!fixture.sender.containsOutput("STILL_LIVE", lease: original))
+            // A reset snapshot can contain the first marker even on a stale connection.
+            try await fixture.write("NEXT_INCREMENT")
+            try await fixture.waitUntil { fixture.sender.containsOutput("NEXT_INCREMENT", lease: joining) }
+        }
+    }
+
     @Test("A reconnected control client cannot feed a reader from the previous server", arguments: [false, true])
     func reconnectOutput(guarded: Bool) async throws {
         try await withFixture { fixture in
@@ -304,8 +364,9 @@ struct WorkspaceStreamLifetimeTests {
             }
         }
 
-        func containsOutput(_ text: String) -> Bool {
+        func containsOutput(_ text: String, lease: UUID? = nil) -> Bool {
             let bytes = frames.reduce(into: Data()) { output, message in
+                guard lease == nil || message.leaseId == lease else { return }
                 if case let .dataChunk(chunk) = message.updateType, let data = chunk.data {
                     output.append(data)
                 }

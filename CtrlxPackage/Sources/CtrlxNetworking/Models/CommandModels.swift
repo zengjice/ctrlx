@@ -1271,6 +1271,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     case resizeTmuxPane(ResizeTmuxPane)
     /// Set the shared terminal-window layout for a tmux session
     case setSharedTerminalLayout(SetSharedTerminalLayout)
+    case moveAgentTab(MoveAgentTab)
     case editSessionTabLayout(EditRoomTabLayout)
     /// Set yolo mode (auto-approve permissions) for a pane
     case setYoloMode(SetYoloMode)
@@ -1489,6 +1490,7 @@ public extension CommandType {
              .restartAgentSession,
              .recoverWorkspacePane,
              .agentModelControls,
+             .moveAgentTab,
              .editSessionTabLayout,
              .setAgentModelShortcuts,
              .readDashboard,

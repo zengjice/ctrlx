@@ -670,6 +670,10 @@ final public class ViewerRelayClient {
         }
 
         switch command.commandType {
+        case let .moveAgentTab(spec):
+            guard workspaceInputState.canMoveAgentTab(spec, paneID: paneId) else {
+                return .failure(ViewerRelayClientError.commandFailed("The Agent or room changed. Refresh the tabs and try again."))
+            }
         case let .markHandled(spec) where spec.isConditional && !workspaceInputState.supportsConditionalMarkHandled:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
@@ -841,6 +845,8 @@ final public class ViewerRelayClient {
             targetBinding = workspaceInputState.binding(paneID: spec.source.paneID)
         case let .openPaneSimulator(spec):
             targetBinding = workspaceInputState.binding(paneID: spec.sourcePaneID)
+        case let .moveAgentTab(spec):
+            targetBinding = workspaceInputState.binding(paneID: spec.paneID)
         case let .forkAgentSession(spec):
             targetBinding = workspaceInputState.binding(paneID: spec.source.paneID)
         case let .retryAgentHandoffDelivery(spec):
@@ -1098,6 +1104,8 @@ final public class ViewerRelayClient {
             return (try? await sendCommand(spec, paneId: paneId, inputBinding: inputBinding).get()) != nil
         case let .setSharedTerminalLayout(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
+        case let .moveAgentTab(spec):
+            return (try? await sendCommand(spec, paneId: paneId, inputBinding: inputBinding).get()) != nil
         case let .editSessionTabLayout(spec):
             return (try? await sendCommand(spec, paneId: "").get()) != nil
         case let .setYoloMode(spec):

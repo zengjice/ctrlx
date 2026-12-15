@@ -168,6 +168,7 @@ public actor TmuxCommandExecutor {
                  .restartAgentSession,
                  .recoverWorkspacePane,
                  .setSharedTerminalLayout,
+                 .moveAgentTab,
                  .editSessionTabLayout,
                  .setYoloMode,
                  .markHandled,

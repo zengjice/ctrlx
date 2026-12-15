@@ -4,6 +4,64 @@ import Testing
 @testable import CtrlxCommon
 
 struct ViewerWorkspaceInputTests {
+    @Test("Agent moves need a live capability and the original Host, room, window and pane")
+    func agentTabMoveCapability() throws {
+        var input = ViewerWorkspaceInputState()
+        let host = UUID(), target = UUID()
+        let source = WorkspacePaneIdentity(serverID: "10:100", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        var pane = PaneState(paneId: "%1", sessionName: "from", tmuxWindowId: "@1", workspaceIdentity: source)
+        pane.agentSession = .init(paneId: "%1", pluginID: "codex")
+        let rooms = [
+            ResourceRoom(id: source.sessionID, name: "from", directory: "/tmp"),
+            ResourceRoom(id: target, name: "to", directory: "/other"),
+            ResourceRoom(id: UUID(), name: "private", directory: "/tmp", orbieHostID: host),
+        ]
+        let moves = AgentTabMoveCatalog(paneIDs: [source.paneID], roomIDs: [source.sessionID, target], disappearingRoomIDs: [source.sessionID])
+        func state(_ item: PaneState, advertised: Bool = true, authoritative: Bool = true, hostID: UUID? = nil) -> SessionStateMessage {
+            SessionStateMessage(
+                pairId: "",
+                paneStates: ["%1": item],
+                workspaceIdentity: .init(hostID: hostID ?? host, serverID: source.serverID),
+                hasAuthoritativePaneSnapshot: authoritative,
+                supportsWorkspaceInputIdentity: true,
+                independentResources: .init(rooms: rooms),
+                agentTabMoves: advertised ? moves : nil
+            ).withPairId("pair")
+        }
+        try input.update(JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state(pane))))
+        let options = try #require(input.agentTabMoveOptions(for: pane))
+        #expect(options.removesSourceRoom)
+        #expect(Set(options.rooms.map(\.id)) == [source.sessionID, target])
+        let move = options.request(.room(target))
+        #expect(try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(move.commandType)) == move.commandType)
+        #expect(input.canMoveAgentTab(move, paneID: "%1"))
+        #expect(input.canMoveAgentTab(options.request(.newRoom("new")), paneID: "%1"))
+        #expect(!input.canMoveAgentTab(move, paneID: "%2"))
+        #expect(!input.canMoveAgentTab(options.request(.room(source.sessionID)), paneID: "%1"))
+        #expect(!input.canMoveAgentTab(options.request(.room(rooms[2].id)), paneID: "%1"))
+        #expect(move.movedRoute(in: input.catalog, pairID: "pair") == nil)
+        input.invalidate()
+        #expect(input.agentTabMoveOptions(for: pane) == nil)
+        for old in [state(pane, advertised: false), state(pane, authoritative: false)] {
+            input.update(old)
+            #expect(input.agentTabMoveOptions(for: pane) == nil)
+            #expect(!input.canMoveAgentTab(move, paneID: "%1"))
+        }
+        var moved = pane
+        moved.sessionName = "to"
+        moved.workspaceIdentity?.sessionID = target
+        input.update(state(moved))
+        #expect(!input.canMoveAgentTab(move, paneID: "%1"))
+        #expect(input.agentTabMoveOptions(for: pane) == nil)
+        #expect(move.movedRoute(in: input.catalog, pairID: "pair")?.sessionName == "to")
+        #expect(move.movedRoute(in: input.catalog, pairID: "other") == nil)
+        input.update(state(moved, hostID: UUID()))
+        #expect(move.movedRoute(in: input.catalog, pairID: "pair") == nil)
+        moved.workspaceIdentity?.windowID = UUID()
+        input.update(state(moved))
+        #expect(move.movedRoute(in: input.catalog, pairID: "pair") == nil)
+    }
+
     @Test("Conditional reads require explicit support and lose it on downgrade or disconnect", arguments: [nil, false, true] as [Bool?])
     func conditionalReadCapability(support: Bool?) throws {
         var input = ViewerWorkspaceInputState()

@@ -46,6 +46,7 @@ final class DetachedTerminalWindows {
         let id = UUID()
         let hostID: String?
         let pane: PaneState
+        var isRoomMove = false
     }
 
     var sourcePaneRequest: SourcePaneRequest?
@@ -186,6 +187,28 @@ final class DetachedTerminalWindows {
         }
         closeEmptyWorkspaces()
         return true
+    }
+
+    /// A detached workbench owns tabs in just one room. A transfer reported
+    /// by another client must not take the remaining tabs to the new room.
+    func releaseMovedWindows(hostID: String?, session: (DetachedTerminalTarget) -> String?) {
+        var changed = false
+        for workspace in workspaces.values where workspace.hostID == hostID {
+            guard let source = workspace.sessionName else { continue }
+            let moved = workspace.members.filter { target in
+                guard let current = session(target) else { return false }
+                return current != source
+            }
+            guard !moved.isEmpty else { continue }
+            changed = true
+            workspace.members.removeAll { moved.contains($0) }
+            if let next = workspace.members.first, moved.contains(where: { $0.windowID == workspace.selection.windowId }) {
+                workspace.select(next)
+            }
+        }
+        if changed {
+            closeEmptyWorkspaces()
+        }
     }
 
     func returnToMain(_ target: DetachedTerminalTarget) {

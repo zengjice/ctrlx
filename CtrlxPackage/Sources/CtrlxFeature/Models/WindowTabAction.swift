@@ -36,6 +36,7 @@ enum WindowTabAction: Equatable, Sendable {
     case newResource(ResourceTabKind)
     case newTerminal
     case newAgent
+    case moveAgentTab(MoveAgentTab)
     case restartAgent(RestartAgentSession)
 
     func targetWindow(in windows: [TmuxWindow]) -> TmuxWindow? {

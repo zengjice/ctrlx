@@ -133,11 +133,16 @@ final class WorkspaceRecoveryController {
         await checkpointWhileLocked()
     }
 
-    private func checkpointWhileLocked() async {
+    /// A failed full capture can still durably save a confirmed mutation.
+    @discardableResult
+    private func checkpointWhileLocked() async -> Bool {
         if phase == .failed || (phase == .needsRecovery && snapshot?.recovery == nil) {
             do { try await saveViewerState() }
-            catch { self.error = error.localizedDescription }
-            return
+            catch {
+                self.error = error.localizedDescription
+                return false
+            }
+            return true
         }
         do {
             let live = try await tmux.capture()
@@ -149,7 +154,7 @@ final class WorkspaceRecoveryController {
             if let previous = liveState, previous.serverID != nil, previous.serverID != live.serverID, !explicitlyClosedLastPane {
                 phase = .needsRecovery
                 try await saveViewerState()
-                return
+                return true
             }
             liveState = live
             try await save(live)
@@ -159,13 +164,64 @@ final class WorkspaceRecoveryController {
         } catch {
             self.error = error.localizedDescription
             do { try await saveViewerState() }
-            catch { self.error = "\(self.error ?? "Workspace capture failed"). \(error.localizedDescription)" }
+            catch {
+                self.error = "\(self.error ?? "Workspace capture failed"). \(error.localizedDescription)"
+                return false
+            }
         }
+        return true
     }
 
     /// The actual tmux mutation participates in the journal transaction. Waiting
     /// until after kill-* to notify this owner lets an old read recreate the slot.
     func performClose(_ operation: WorkspaceRecoveryCloseOperation) async throws {
+        try await performWorkspaceMutation {
+            guard let target = try await operation(), mode() != .disabled else { return }
+            recordClosedTarget(target)
+            if let snapshot {
+                // A subsequent tmux read can fail. Preserve this explicit close
+                // in the known snapshot, including the shutdown fallback.
+                self.snapshot = applyingClosures(to: snapshot)
+            }
+        }
+    }
+
+    func performTabMove(_ operation: @MainActor (_ confirm: (PaneInfo) -> Void) async throws -> Void) async throws {
+        var confirmed: PaneInfo?
+        let saved = try await performWorkspaceMutation {
+            // Partial restoration preserves missing source windows, which would
+            // otherwise recreate the old link on top of the moved window.
+            guard phase == .ready else { throw WorkspaceRecoveryError("Finish workspace recovery before moving a tab.") }
+            do {
+                try await operation { pane in
+                    guard self.mode() != .disabled else { return }
+                    // The subsequent full tmux capture can fail. Keep the verified
+                    // location for the fallback write and for immediate shutdown.
+                    confirmed = pane
+                    self.snapshot?.recordTabMove(pane)
+                    if let snapshot = self.snapshot, snapshot.serverID == pane.tmuxServerID {
+                        self.liveState?.serverID = snapshot.serverID
+                        self.liveState?.sessions = snapshot.sessions
+                    }
+                }
+            } catch {
+                // The window may already have moved before a readback or layout write failed.
+                if mode() != .disabled {
+                    await checkpointWhileLocked()
+                }
+                throw error
+            }
+        }
+        guard mode() != .disabled else { return }
+        guard
+            saved, let confirmed, let identity = confirmed.workspaceIdentity, let snapshot,
+            Self.contains(confirmed.paneId, identity: identity, in: .init(serverID: snapshot.serverID, sessions: snapshot.sessions)) else {
+            throw WorkspaceRecoveryError("The tab moved, but its new room could not be saved for recovery. \(error ?? "")")
+        }
+    }
+
+    @discardableResult
+    private func performWorkspaceMutation(_ operation: @MainActor () async throws -> Void) async throws -> Bool {
         while operationInProgress, !stopping {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -176,17 +232,9 @@ final class WorkspaceRecoveryController {
             operationInProgress = false
             publishRecoveryState()
         }
-        let target = try await operation()
-        guard mode() != .disabled else { return }
-        if let target {
-            recordClosedTarget(target)
-            if let snapshot {
-                // A subsequent tmux read can fail. Preserve this explicit close
-                // in the known snapshot, including the shutdown fallback.
-                self.snapshot = applyingClosures(to: snapshot)
-            }
-        }
-        await checkpointWhileLocked()
+        try await operation()
+        guard mode() != .disabled else { return true }
+        return await checkpointWhileLocked()
     }
 
     private func recordClosedTarget(_ target: WorkspaceRecoveryClosedTarget) {

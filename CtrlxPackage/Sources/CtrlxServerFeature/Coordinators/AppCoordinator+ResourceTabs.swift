@@ -29,7 +29,10 @@ extension AppCoordinator {
         let ids = hostFileTabs.tabs.compactMap(\.resourceSessionID)
             + agentBrowser.sharedBrowserTabs.compactMap(\.resourceSessionID)
             + agentSimulator.sharedSimulatorTabs.compactMap(\.resourceSessionID)
-        resourceRooms.retainResources(in: Set(ids))
+        let roomsWithNotes = resourceRooms.sessions.compactMap { room in
+            agentNotes.notes(for: .init(hostID: nil, roomID: room.id)).isEmpty ? nil : room.id
+        }
+        resourceRooms.retainResources(in: Set(ids), roomsWithNotes: Set(roomsWithNotes))
         tmuxService.resourceRooms = resourceRooms.sessions.filter { (try? resourceRooms.resolve($0.id)) != nil }
         let panes = tmuxService.layoutPanes
         if workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot, panes.allSatisfy({ $0.workspaceIdentity != nil }) {

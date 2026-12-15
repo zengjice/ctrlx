@@ -391,6 +391,17 @@ state, allowing a fast Viewer response while the broadcast awaits transport.
 File-write failure leaves the request, continuation and edits available for
 retry; it must not be reported as successful submission.
 
+### Moving an Agent Tab between Rooms
+
+The optional `agentTabMoves` catalog in authoritative session state enables
+**Move to Room…** on Mac and iOS. The Viewer sends one identity-bound
+`moveAgentTab` request to the original Host and follows the confirmed route.
+The Host verifies the source and destination in the tmux command queue, moves
+the window with `move-window -d`, refreshes linked resources and Room grants,
+and checkpoints the new placement under the recovery lock. Independent tabs
+and Room notes retain the original Room ID. See the [move design](agent-tab-room-move-design.md)
+for exclusions, concurrency and acceptance coverage.
+
 ### Closing terminals across workspace reconstruction
 
 Mac and iOS close actions retain the target identity from before the running-

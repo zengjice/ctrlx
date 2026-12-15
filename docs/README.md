@@ -49,6 +49,9 @@ are tracked separately; release contents are recorded in [MODIFICATIONS.md](../M
 The [Room naming migration](room-migration-design.md) covers the product
 terminology and compatibility for existing CtrlX workspaces, data and peers.
 
+[Moving Agent Tabs](agent-tab-room-move-design.md) covers the Mac and iOS menus,
+same-Host movement of running Agents, resource ownership, recovery and verification.
+
 The [single-pane terminal-tab proposal](single-pane-terminal-tabs-design.md)
 records the deferred option of one pane per Agent/Terminal tab while retaining
 Mac workbench splits and detached windows. It is not implemented or scheduled;

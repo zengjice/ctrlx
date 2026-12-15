@@ -65,6 +65,7 @@ public struct SessionStateMessage: Codable, Sendable {
     /// deliberately narrower than the workbench: auxiliary tab catalogs are
     /// shared separately; placement, selection and scroll stay client-local.
     public let sharedTerminalLayouts: [String: SharedTerminalLayout]?
+    public let agentTabMoves: AgentTabMoveCatalog?
     public let sessionTabLayouts: [UUID: RoomTabLayout]?
     /// Presence advertises Host-owned Room notes; changes invalidate open lists.
     public let roomNotesRevision: UUID?
@@ -170,6 +171,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case usageOverview
         case sidebarSortMode
         case sharedTerminalLayouts
+        case agentTabMoves
         case sessionTabLayouts
         case roomNotesRevision
         case supportsRoomNoteImages
@@ -293,6 +295,7 @@ public struct SessionStateMessage: Codable, Sendable {
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         independentResources: IndependentResourceCatalog? = nil,
         supportsResourceAuthorization: Bool? = nil,
+        agentTabMoves: AgentTabMoveCatalog? = nil,
         sessionTabLayouts: [UUID: RoomTabLayout]? = nil,
         roomNotesRevision: UUID? = nil,
         supportsRoomNoteImages: Bool? = nil,
@@ -324,6 +327,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsRoomNoteDates = supportsRoomNoteDates
         self.supportsRoomNoteSync = supportsRoomNoteSync
         self.supportsRoomNoteCatalog = supportsRoomNoteCatalog
+        self.agentTabMoves = agentTabMoves
         self.sessionTabLayouts = sessionTabLayouts
         self.worktreeRepositories = worktreeRepositories
         self.supportsDirectoryBrowsing = supportsDirectoryBrowsing
@@ -445,6 +449,7 @@ public struct SessionStateMessage: Codable, Sendable {
             ctrlXAppUpdate: ctrlXAppUpdate,
             independentResources: independentResources,
             supportsResourceAuthorization: supportsResourceAuthorization,
+            agentTabMoves: agentTabMoves,
             sessionTabLayouts: sessionTabLayouts,
             roomNotesRevision: roomNotesRevision,
             supportsRoomNoteImages: supportsRoomNoteImages,

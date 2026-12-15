@@ -1,0 +1,113 @@
+import CtrlxCommon
+import CtrlxNetworking
+import Foundation
+
+extension AppCoordinator {
+    var agentTabMoveCatalog: AgentTabMoveCatalog? {
+        guard workspaceRecovery?.hostID != nil, workspaceRecovery?.phase == .ready, tmuxService.hasAuthoritativePaneSnapshot else { return nil }
+        let routes = tmuxService.layoutPanes
+        let roles = Set(orbieChatTargets.map { $0.agentID.paneID })
+        let excluded = Set(routes.compactMap { pane -> UUID? in
+            guard let identity = pane.workspaceIdentity, roles.contains(identity.paneID) else { return nil }
+            return identity.sessionID
+        })
+        let ordinary = Set(resourceRooms.availableSessions.filter { $0.orbieHostID == nil }.map(\.id)).subtracting(excluded)
+        let sources = TmuxService.movableAgentPanes(routes).compactMap { pane -> UUID? in
+            guard
+                let identity = pane.workspaceIdentity, ordinary.contains(identity.sessionID),
+                let state = windowManager.paneStates[pane.paneId], state.workspaceIdentity == identity,
+                state.agentSession != nil else { return nil }
+            return identity.paneID
+        }
+        let resources = independentResourceCatalog
+        let retained = Set(resources.files.compactMap(\.resourceSessionID)
+            + resources.browsers.compactMap(\.resourceSessionID)
+            + resources.simulators.compactMap(\.resourceSessionID))
+        let counts = Dictionary(grouping: routes.compactMap { $0.workspaceIdentity?.sessionID }, by: { $0 })
+        let empty = ordinary.filter { id in
+            counts[id]?.count == 1 && !retained.contains(id) && agentNotes.notes(for: .init(hostID: nil, roomID: id)).isEmpty
+        }
+        return .init(paneIDs: Set(sources), roomIDs: ordinary, disappearingRoomIDs: empty)
+    }
+
+    func moveAgentTab(_ request: MoveAgentTab) async throws {
+        guard let recovery = workspaceRecovery, recovery.hostID == request.hostID else {
+            throw TmuxError.commandFailed(message: "The original Host workspace is unavailable.")
+        }
+        // Once admitted, a Viewer disconnect must not cancel reconciliation
+        // or leave a committed move out of the recovery journal.
+        try Task.checkCancellation()
+        let result = await Task { @MainActor in
+            try await recovery.performTabMove { confirm in
+                try await self.applyAgentTabMove(request, confirm: confirm)
+            }
+        }.result
+        await connectedViewerManager?.pushSessionStateToAll()
+        try result.get()
+    }
+
+    private func applyAgentTabMove(_ request: MoveAgentTab, confirm: (PaneInfo) -> Void) async throws {
+        let sourceID = request.source.sessionID
+        let changed = TmuxError.commandFailed(message: "The Agent or room changed. Refresh the tabs and try again.")
+        guard
+            workspaceRecovery?.hostID == request.hostID, agentTabMoveCatalog?.allows(request) == true,
+            windowManager.paneStates[request.paneID]?.workspaceIdentity == request.source else { throw changed }
+        let room: ResourceRoom
+        let createSession: Bool
+        switch request.destination {
+        case let .room(id):
+            room = try resourceRooms.resolve(id)
+            createSession = !tmuxService.layoutPanes.contains { $0.workspaceIdentity?.sessionID == id }
+        case let .newRoom(name):
+            let name = try TmuxService.validatedSessionName(name)
+            guard !resourceRooms.sessions.contains(where: { $0.name == name }) else {
+                throw TmuxError.invalidSessionName(reason: "a room with this name already exists")
+            }
+            room = .init(id: UUID(), name: name, directory: "")
+            createSession = true
+        }
+        let ids: Set<UUID> = [sourceID, room.id]
+        try sessionTabLayouts.beginMove(between: ids)
+        defer { sessionTabLayouts.endMove(between: ids) }
+        // Keep the original room and its notes alive through intermediate discovery.
+        _ = try resourceRooms.reserve(sourceID)
+        var failure: Error?
+        do {
+            try await tmuxService.moveAgentTab(request, to: room, createSession: createSession) {
+                guard
+                    self.workspaceRecovery?.hostID == request.hostID, self.agentTabMoveCatalog?.allows(request) == true,
+                    self.windowManager.paneStates[request.paneID]?.workspaceIdentity == request.source else { throw changed }
+                switch request.destination {
+                case let .room(id):
+                    guard try self.resourceRooms.resolve(id).name == room.name else { throw changed }
+                case .newRoom:
+                    guard !self.resourceRooms.sessions.contains(where: { $0.name == room.name }) else { throw changed }
+                }
+            }
+        } catch {
+            failure = error
+        }
+
+        await tmuxService.refreshAfterTabMove()
+        let panes = tmuxService.panes
+        updateResourceRooms(panes)
+        resourceRooms.release(sourceID)
+        refreshResourceRooms()
+        windowManager.updatePaneStates(from: panes)
+        hostFileTabs.updateRoutes(panes)
+        agentBrowser.updateBrowserRoutes(panes)
+        agentSimulator.updateSimulatorRoutes(panes)
+        let matches = tmuxService.layoutPanes.filter { request.source.isSamePane(as: $0.workspaceIdentity) }
+        guard
+            matches.count == 1, let moved = matches.first, let identity = moved.workspaceIdentity,
+            moved.paneId == request.paneID, identity.sessionID == room.id,
+            request.matchesDestination(identity, name: moved.sessionName) else {
+            throw failure ?? TmuxError.commandFailed(message: "The move could not be verified. Check the Agent’s current room before retrying.")
+        }
+        confirm(moved)
+        if await paneStreamManager.hasActiveStream(paneId: moved.paneId) {
+            await paneStreamManager.startMonitoring(panes: [moved])
+        }
+        try sessionTabLayouts.recordMove(from: sourceID, to: room.id, window: identity.windowID, catalogs: roomTabCatalogs)
+    }
+}

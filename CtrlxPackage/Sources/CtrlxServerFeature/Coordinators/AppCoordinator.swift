@@ -3658,7 +3658,10 @@
             connectedViewerManager = connectionManager
 
             agentNotes.onChange = { [weak self] in
-                Task { await self?.connectedViewerManager?.pushSessionStateToAll() }
+                Task {
+                    self?.refreshResourceRooms()
+                    await self?.connectedViewerManager?.pushSessionStateToAll()
+                }
             }
 
             ctrlXAppUpdateService.onStateChange = { [weak self] in
@@ -4033,6 +4036,16 @@
                         leaseId: spec.leaseId
                     )
                     return .success(for: command.id)
+                }
+
+                if case let .moveAgentTab(spec) = command.command {
+                    do {
+                        guard let self, command.paneId == spec.paneID, command.expectedWorkspacePane == spec.source else {
+                            return .failure(for: command.id, error: "The original Agent tab could not be verified.")
+                        }
+                        try await self.moveAgentTab(spec)
+                        return .success(for: command.id)
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
 
                 if case let .editSessionTabLayout(spec) = command.command {
@@ -4500,6 +4513,7 @@
                     ctrlXAppUpdate: await self?.ctrlXAppUpdateService.state,
                     independentResources: await self?.independentResourceCatalog,
                     supportsResourceAuthorization: await self?.agentBrowser.supportsResourceGrants,
+                    agentTabMoves: authoritativePanes ? await self?.agentTabMoveCatalog : nil,
                     sessionTabLayouts: await self?.sharedSessionTabLayouts,
                     roomNotesRevision: await self?.agentNotes.revision,
                     supportsRoomNoteImages: true,

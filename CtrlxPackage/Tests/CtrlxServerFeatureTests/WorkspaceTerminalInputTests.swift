@@ -51,6 +51,235 @@ struct WorkspaceTerminalInputTests {
         return identity
     }
 
+    @Test("The Host moves a working Agent and its linked Files into a resource-only room", arguments: [true, false], [true, false])
+    func agentTabMoveResourceRoom(keepNotes: Bool, failCapture: Bool) async throws {
+        try await withTmux { _, _, run in
+            let source = try await setup(run, paneID: UUID())
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            try #require(socket.hasSuffix("/tmux.sock") && socket.contains("ctrlx-input-identity-"))
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0.date.now = Date(timeIntervalSince1970: 1_000)
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                let tmux = coordinator.tmuxService
+                let store = WorkspaceRecoveryStore.inMemory()
+                var client = tmux.workspaceRecoveryClient()
+                let capture = client.capture
+                let failRead = LockIsolated(false)
+                client.capture = {
+                    if failRead.value {
+                        throw WorkspaceRecoveryError("Cannot read after move")
+                    }
+                    return try await capture()
+                }
+                let recovery = WorkspaceRecoveryController(
+                    store: store, tmux: client, system: .liveValue,
+                    mode: { .layoutAndAgents }, captureExtras: { $0 }, present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+                let host = try #require(recovery.hostID)
+                let pane = try #require(await tmux.refreshPanes().first)
+                try #require(pane.workspaceIdentity == source)
+                let target = ResourceRoom(id: UUID(), name: "Files room", directory: "/tmp")
+                coordinator.resourceRooms.restore([target])
+                let files = coordinator.hostFileTabs
+                let independent = try files.open(session: target)
+                coordinator.refreshResourceRooms()
+                files.resolvePane = { _, _ in pane }
+                let linked = try await files.open(sessionName: "input", paneID: "%0", expectedWorkspacePane: source)
+                coordinator.updateResourceRooms([pane])
+                let scope = RoomNoteScope(hostID: nil, roomID: source.sessionID)
+                if keepNotes {
+                    _ = try coordinator.agentNotes.save("Original room", for: scope)
+                }
+                let request = MoveAgentTab(hostID: host, paneID: "%0", source: source, destination: .room(target.id))
+                var state = pane.makePaneState()
+                coordinator.windowManager.setPaneStatesForPreview([state])
+                #expect(coordinator.agentTabMoveCatalog?.allows(request) == false)
+                state.agentSession = .init(paneId: "%0", pluginID: "codex", state: .working)
+                coordinator.windowManager.setPaneStatesForPreview([state])
+                let moves = try #require(coordinator.agentTabMoveCatalog)
+                try #require(moves.roomIDs.contains(target.id))
+                try #require(moves.paneIDs.contains(source.paneID))
+                #expect(moves.allows(request))
+                #expect(moves.disappearingRoomIDs.contains(source.sessionID) == !keepNotes)
+                failRead.setValue(failCapture)
+                try await coordinator.moveAgentTab(request)
+                #expect(recovery.error == (failCapture ? "Cannot read after move" : nil))
+                #expect(try await store.load()?.sessions.map(\.id) == [target.id])
+                let moved = try #require(coordinator.windowManager.paneStates["%0"])
+                #expect(moved.workspaceIdentity?.sessionID == target.id)
+                #expect(moved.agentSession == state.agentSession)
+                #expect(files.tabs.first { $0.id == linked.id }?.sessionName == target.name)
+                #expect(files.tabs.contains(independent))
+                #expect(coordinator.resourceRooms.sessions.contains { $0.id == source.sessionID } == keepNotes)
+                #expect(coordinator.agentNotes.notes(for: scope).count == (keepNotes ? 1 : 0))
+                #expect(recovery.snapshot?.sessions.map(\.id) == [target.id])
+                #expect(recovery.snapshot?.sessions.first?.windows.first?.panes.first?.id == source.paneID)
+                await #expect(throws: (any Error).self) { try await coordinator.moveAgentTab(request) }
+            }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func agentTabMovePreservesLiveProcessAndRecoveryIdentity(newRoom: Bool) async throws {
+        try await withTmux { tmux, _, run in
+            let source = try await setup(run, paneID: UUID())
+            let target = ResourceRoom(id: UUID(), name: newRoom ? "Dev's #{pid}" : "new room", directory: "/tmp")
+            _ = try await run(["set-option", "-g", "base-index", "2"])
+            if !newRoom {
+                _ = try await run([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    target.name,
+                    "/bin/cat",
+                    ";",
+                    "set-option",
+                    "-t",
+                    "=new room:",
+                    WorkspaceTmuxRecovery.sessionKey,
+                    target.id.uuidString,
+                    ";",
+                    "new-window",
+                    "-d",
+                    "-t",
+                    "=new room:8",
+                    "/bin/cat",
+                ])
+            }
+            let request = MoveAgentTab(
+                hostID: UUID(),
+                paneID: "%0",
+                source: source,
+                destination: newRoom ? .newRoom(target.name) : .room(target.id)
+            )
+            let metadata = ["display-message", "-p", "-t", "%0", "#{pane_pid}:#{pane_current_path}:#{window_id}"]
+            let before = try await run(metadata)
+            try await tmux.moveAgentTab(request, to: target, createSession: newRoom) { }
+            let after = try await run(metadata)
+            #expect(before.stdoutString == after.stdoutString)
+            let routes = try await tmux.readWorkspacePanes()
+            #expect(routes.count == (newRoom ? 1 : 3))
+            #expect(routes.allSatisfy { $0.workspaceIdentity?.sessionID == target.id })
+            let moved = try #require(routes.first { $0.paneId == "%0" })
+            let identity = try #require(moved.workspaceIdentity)
+            #expect(request.matchesDestination(identity, name: moved.sessionName))
+            if !newRoom {
+                #expect(moved.windowIndex == 9)
+            }
+            let saved = try await withDependencies { $0[WorkspaceRecoverySystem.self] = .liveValue } operation: {
+                try await tmux.workspaceRecoveryClient().capture()
+            }
+            #expect(saved.sessions.map(\.id) == [target.id])
+            #expect(saved.sessions.flatMap(\.windows).flatMap(\.panes).filter { $0.id == source.paneID }.count == 1)
+            await #expect(throws: (any Error).self) {
+                try await tmux.moveAgentTab(request, to: target, createSession: newRoom) { }
+            }
+        }
+    }
+
+    @Test("tmux checks both ends again after discovery", arguments: ["split", "replace", "role", "linked", "conflict"])
+    func agentTabMoveAtCommandBoundary(_ change: String) async throws {
+        try await withTmux { tmux, _, run in
+            let source = try await setup(run, paneID: UUID())
+            let target = ResourceRoom(id: UUID(), name: "target", directory: "/tmp")
+            let create = change == "conflict"
+            if !create {
+                _ = try await run([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    target.name,
+                    "/bin/cat",
+                    ";",
+                    "set-option",
+                    "-t",
+                    "target",
+                    WorkspaceTmuxRecovery.sessionKey,
+                    target.id.uuidString,
+                ])
+            }
+            let request = MoveAgentTab(
+                hostID: UUID(),
+                paneID: "%0",
+                source: source,
+                destination: create ? .newRoom(target.name) : .room(target.id)
+            )
+            let changed = LockIsolated(false)
+            await withDependencies {
+                $0[ProcessRunner.self].run = { executable, arguments, environment, timeout in
+                    if arguments.contains("if-shell"), arguments.contains(where: { $0.contains("move-window") }) {
+                        changed.setValue(true)
+                        let mutation: [String] = switch change {
+                        case "split": ["split-window", "-d", "-t", "%0", "/bin/cat"]
+                        case "replace": ["kill-session", "-t", "target", ";", "new-session", "-d", "-s", "target", "/bin/cat"]
+                        case "role": ["set-option", "-t", "target", WorkspaceTmuxRecovery.orbieHostKey, UUID().uuidString]
+                        case "linked": ["link-window", "-s", "@0", "-t", "=target:"]
+                        default: ["new-session", "-d", "-s", target.name, "/bin/cat"]
+                        }
+                        #expect(try await run(mutation).isSuccess)
+                    }
+                    return try await ProcessRunner.liveValue.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+                }
+            } operation: {
+                await #expect(throws: (any Error).self) {
+                    try await tmux.moveAgentTab(request, to: target, createSession: create) { }
+                }
+            }
+            #expect(changed.value)
+            let panes = try await tmux.readWorkspacePanes()
+            #expect(panes.contains { $0.paneId == "%0" && $0.sessionName == "input" })
+            #expect(panes.contains { $0.paneId != "%0" && $0.sessionName == "target" })
+        }
+    }
+
+    @Test(arguments: ["split", "linked", "role", "stale", "reused"])
+    func agentTabMoveRejectsChangedOrSharedOwnership(_ change: String) async throws {
+        try await withTmux { tmux, _, run in
+            var source = try await setup(run, paneID: UUID())
+            let target = ResourceRoom(id: UUID(), name: "dest", directory: "/tmp")
+            switch change {
+            case "split": _ = try await run(["split-window", "-d", "-t", "%0", "/bin/cat"])
+            case "linked":
+                _ = try await run([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "linked",
+                    "/bin/cat",
+                    ";",
+                    "link-window",
+                    "-s",
+                    "@0",
+                    "-t",
+                    "=linked:",
+                ])
+            case "role": _ = try await run(["set-option", "-t", "input", WorkspaceTmuxRecovery.orbieHostKey, UUID().uuidString])
+            case "stale": source.sessionID = UUID()
+            default: _ = try await run(["new-session", "-d", "-s", "dest", "/bin/cat"])
+            }
+            let request = MoveAgentTab(hostID: UUID(), paneID: "%0", source: source, destination: .room(target.id))
+            await #expect(throws: (any Error).self) {
+                try await tmux.moveAgentTab(request, to: target, createSession: change != "reused") { }
+            }
+            let panes = try await tmux.readWorkspacePanes()
+            #expect(panes.contains { $0.paneId == "%0" && $0.sessionName == "input" })
+            #expect(!panes.contains { $0.workspaceIdentity?.sessionID == target.id })
+        }
+    }
+
     @Test("A close confirmation cannot adopt reconstructed targets even when every persistent UUID is reused", arguments: WorkspaceRecoveryCloseRequest.Kind.allCases, [false, true])
     func confirmedClose(kind: WorkspaceRecoveryCloseRequest.Kind, journalEnabled: Bool) async throws {
         try await withTmux { tmux, _, run in

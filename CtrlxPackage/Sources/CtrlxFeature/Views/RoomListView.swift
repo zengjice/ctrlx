@@ -45,7 +45,11 @@
             .navigationDestination(for: RoomNavigation.self) { destination in
                 RoomWorkspaceDestination(
                     destination: destination, initialSessionFit: $initialSessionFit,
-                    automaticallyFitOnEntry: destination != createdRoomDestination
+                    automaticallyFitOnEntry: destination != createdRoomDestination,
+                    onMoved: { target in
+                        initialSessionFit = nil
+                        navigationPath = NavigationPath([target])
+                    }
                 )
                 .id(destination)
             }

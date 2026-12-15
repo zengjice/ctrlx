@@ -1072,8 +1072,13 @@
             )
             for (oldName, newName) in renamedSessions {
                 let unchanged = panes.filter { $0.sessionName == newName }.allSatisfy { pane in
+                    let previous = readers[pane.paneId]
+                    // Moving the last tab into a new room also preserves the full pane set.
+                    if let old = previous?.workspaceIdentity, let new = pane.workspaceIdentity, !old.isSameSession(as: new) {
+                        return false
+                    }
                     guard let serverID = pane.tmuxServerID else { return true }
-                    return readers[pane.paneId]?.serverID == serverID
+                    return previous?.serverID == serverID
                 }
                 if unchanged {
                     await controlClientManager.sessionRenamed(from: oldName, to: newName)
@@ -1185,10 +1190,21 @@
                     if replaced {
                         await self.tearDownReader(paneId: paneId)
                     } else {
+                        let changedSession = current.sessionName != sessionName
+                        if changedSession {
+                            guard
+                                await self.transferOutput(paneId: paneId, from: current, to: sessionName),
+                                let refreshed = self.readers[paneId], refreshed.reader === current.reader else { return false }
+                            current = refreshed
+                        }
                         current.target = target
                         current.sessionName = sessionName
                         current.workspaceIdentity = workspaceIdentity ?? current.workspaceIdentity
                         self.readers[paneId] = current
+                        if changedSession {
+                            // Cover output produced between move-window and enabling the new connection.
+                            self.requestResync(paneId: paneId, subscriptionIds: current.subscriberIds)
+                        }
                         return true
                     }
                 }
@@ -1198,6 +1214,39 @@
                     serverID: serverID, workspaceIdentity: workspaceIdentity
                 )
             }
+        }
+
+        private func transferOutput(paneId: String, from previous: ReaderContext, to session: String) async -> Bool {
+            let manager = controlClientManager
+            let server = previous.serverID
+            do {
+                // A delayed discovery may still name the old room, which can
+                // continue to exist and accept control commands after the move.
+                if !previous.subscriberIds.isEmpty {
+                    let live = try await validateStreamTarget(paneId: paneId, expected: previous.workspaceIdentity)
+                    guard live.serverID == server, live.sessionName == session else { return false }
+                }
+                if previous.hasRegisteredDimensions {
+                    try await manager.registerPaneDimensions(
+                        paneId: paneId, sessionName: session, dimensions: (previous.width, previous.height), expectedServerID: server
+                    )
+                }
+                if !previous.subscriberIds.isEmpty {
+                    try await manager.setPaneOutputEnabled(paneId: paneId, sessionName: session, enabled: true, expectedServerID: server)
+                }
+            } catch {
+                logger.warning("Could not transfer pane output", metadata: ["paneId": "\(paneId)", "error": "\(error)"])
+                return false
+            }
+            try? await manager.setPaneOutputEnabled(paneId: paneId, sessionName: previous.sessionName, enabled: false, expectedServerID: server)
+            if previous.hasRegisteredDimensions {
+                await manager.unregisterPane(paneId: paneId, sessionName: previous.sessionName, expectedServerID: server)
+            }
+            // Unsubscribe can run while the control client is being configured.
+            if !previous.subscriberIds.isEmpty, !hasActiveStream(paneId: paneId) {
+                try? await manager.setPaneOutputEnabled(paneId: paneId, sessionName: session, enabled: false, expectedServerID: server)
+            }
+            return true
         }
 
         private func startReader(
