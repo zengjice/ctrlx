@@ -54,6 +54,23 @@ struct AgentWorkflowNavigationTests {
         #expect(navigation.path == [.host("office"), .run(route: "office", hostID: target.hostID, id: target.runID)])
     }
 
+    @Test(arguments: ["local", "office", "hk"])
+    func hostToolbarReplacesPreviousDestinationAndKeepsHostPickerReachable(route: String) {
+        let navigation = AgentWorkflowNavigation()
+        navigation.open(.init(hostID: UUID(), runID: UUID(), eventID: UUID()), route: "previous-host")
+        navigation.openHost(route: route)
+        #expect(navigation.isPresented)
+        #expect(navigation.path == [.host(route)])
+
+        navigation.path.removeLast()
+        #expect(navigation.path.isEmpty)
+        navigation.path.append(.host("chosen-by-user"))
+        #expect(navigation.path == [.host("chosen-by-user")])
+        navigation.isPresented = false
+        navigation.openHost(route: route)
+        #expect(navigation.isPresented && navigation.path == [.host(route)])
+    }
+
     @Test(arguments: ["rejected", "missing", "timeout", "accepted"])
     func startDistinguishesHostRefusalFromUnconfirmedOutcome(outcome: String) async throws {
         let fixture = Fixture(), navigation = AgentWorkflowNavigation()

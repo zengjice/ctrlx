@@ -27,6 +27,11 @@ final public class AgentWorkflowNavigation {
 
     public init() { }
 
+    public func openHost(route: String) {
+        path = [.host(route)]
+        isPresented = true
+    }
+
     public func open(_ target: AgentWorkflowNotificationTarget, route: String) {
         path = [.host(route), .run(route: route, hostID: target.hostID, id: target.runID)]
         isPresented = true

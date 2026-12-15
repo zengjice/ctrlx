@@ -2847,7 +2847,10 @@ public struct MainView: View {
                     .accessibilityIdentifier("orbie-open")
             }
             ToolbarItem(id: "ctrlx.toolbar.workflows", placement: .automatic) {
-                Button { openWindow(id: "workflows") } label: { Label("Workflows", symbol: .flowchart) }
+                Button {
+                    coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local")
+                    openWindow(id: "workflows")
+                } label: { Label("Workflows", symbol: .flowchart) }
                     .help("Agent Workflows")
                     .accessibilityIdentifier("workflows-open")
             }

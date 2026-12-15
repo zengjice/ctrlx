@@ -58,6 +58,7 @@ public struct AgentWorkflowsView: View {
                     switch destination {
                     case .host:
                         AgentWorkflowHostView(endpoint: endpoint, createAgent: create, navigation: navigation, openAgent: open)
+                            .id(endpoint.id)
                     case let .configuration(_, hostID, id):
                         AgentWorkflowConfigurationView(endpoint: endpoint, hostID: hostID, definitionID: id, openAgent: open, createAgent: create, navigation: navigation)
                     case let .run(_, hostID, id):

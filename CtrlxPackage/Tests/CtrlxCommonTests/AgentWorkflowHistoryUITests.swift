@@ -817,6 +817,62 @@
 
         private enum UIError: Error { case missing(String) }
 
+        @Test(arguments: ["local", "office"])
+        func hostToolbarOpensSelectedHostAndAllowsBackToAnotherHost(route: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let navigation = AgentWorkflowNavigation()
+            var reads: [String: Int] = [:]
+            var definitions: [String: AgentWorkflowDefinition] = [:]
+            let endpoints = ["local", "office"].map { id in
+                let hostID = UUID()
+                let node = AgentWorkflowNode(name: "Brief", content: .init(text: "Fixture task"))
+                let definition = AgentWorkflowDefinition(name: "\(id) workflow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+                definitions[id] = definition
+                return AgentWorkflowEndpoint(id: id, name: id, connected: { true }, supported: { true }) { request in
+                    #expect(request.expectedHostID == nil || request.expectedHostID == hostID)
+                    var response = AgentWorkflowResponse(hostID: hostID)
+                    switch request.operation {
+                    case .definitions:
+                        reads[id, default: 0] += 1
+                        response.definitions = .init(items: [.init(definition)], nextOffset: nil)
+                    case .runs: response.runs = .init(items: [], nextOffset: nil)
+                    default: Issue.record("Opening a Host must only list its workflows")
+                    }
+                    return response
+                }
+            }
+            navigation.openHost(route: route)
+            let hosting = NSHostingView(rootView: AgentWorkflowsView(endpoints: { endpoints }, openAgent: { _, _ in }, navigation: navigation)
+                .environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            let selected = try #require(definitions[route])
+            let otherRoute = route == "local" ? "office" : "local"
+            let other = try #require(definitions[otherRoute])
+            try await waitUntil("Initial Host \(route)") { element("workflow-open-configuration-\(selected.id)", in: window) != nil }
+            #expect(reads[route, default: 0] > 0 && reads[otherRoute] == nil)
+            #expect(navigation.path == [.host(route)])
+
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { navigation.path.removeLast() }
+            try await waitUntil("Host picker after \(route)") { element("workflow-open-host-\(otherRoute)", in: window) != nil }
+            #expect(navigation.path.isEmpty)
+            try #require(press(#require(element("workflow-open-host-\(otherRoute)", in: window))))
+            try await waitUntil("Manual switch to \(otherRoute)") {
+                navigation.path == [.host(otherRoute)] && element("workflow-open-configuration-\(other.id)", in: window) != nil
+            }
+            #expect(reads[otherRoute, default: 0] > 0)
+
+            navigation.openHost(route: route)
+            try await waitUntil("Reopen Host \(route)") { element("workflow-open-configuration-\(selected.id)", in: window) != nil }
+            #expect(navigation.path == [.host(route)])
+        }
+
         @Test(arguments: ["host", "configuration", "run"])
         func listRowsCanBeOpenedAgainAfterGoingBack(destination: String) async throws {
             _ = NSApplication.shared
