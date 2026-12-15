@@ -50,6 +50,89 @@ struct VoiceTranscriptFidelityTests {
         #expect(corrected.bestAvailableTranscript == corrected.primaryTranscript)
     }
 
+    @Test("Only matching Git evidence may disambiguate an isolated Chinese negation")
+    func mainEvidence() {
+        let live = "现在没工作区已经提交了，另一个还没提交，只检查端口 8080。"
+        let canonical = "现在 main 工作区已经提交了，另一个还没提交，只检查端口 8080。"
+        let primary = "现在 may工作区已经提交了 ，另一个还没提交，只检查端口 8080。"
+        let exact = VoiceRecognitionResult(primaryTranscript: canonical, liveTranscript: live)
+        #expect(exact.bestAvailableTranscript == canonical)
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(canonical, for: exact, contextualTerms: []) == .accepted(canonical))
+        let ambiguous = VoiceRecognitionResult(primaryTranscript: primary, liveTranscript: live)
+        #expect(ambiguous.bestAvailableTranscript == live)
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(live, for: ambiguous, contextualTerms: ["main"]) == .accepted(live))
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(canonical, for: ambiguous, contextualTerms: ["main"]) == .accepted(canonical))
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(canonical, for: ambiguous, contextualTerms: []) == .rejected(.changedIntent))
+        for changed in [
+            "现在 dev 工作区已经提交了，另一个还没提交，只检查端口 8080。",
+            "现在 main 工作区已经提交了，另一个已提交，只检查端口 8080。",
+            "现在 main 工作区已经提交了，另一个还没提交，发布端口 8080。",
+            "现在 main 工作区已经删除了，另一个还没提交，只检查端口 8080。",
+            "现在 main 工作区已经提交了，另一个还没提交，只检查端口 8081。",
+        ] {
+            let attempt = VoiceTranscriptCorrectionPolicy.evaluate(changed, for: ambiguous, contextualTerms: ["main"])
+            #expect(attempt != .accepted(changed))
+            #expect(VoiceTranscriptCorrectionPolicy.evaluate(changed, for: exact, contextualTerms: ["main"]) != .accepted(changed))
+            #expect(VoiceRecognitionResult(primaryTranscript: changed, liveTranscript: live).bestAvailableTranscript == live)
+        }
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(primary, for: exact, contextualTerms: []) == .rejected(.changedIntent))
+    }
+
+    @Test("Optional punctuation between clauses does not hide aligned speech evidence", arguments: ["", ",", "，"])
+    func clausePunctuation(_ comma: String) {
+        let live = "现在没工作区已经提交了你可以将它合入"
+        let candidate = "现在 main 工作区已经提交了，你可以将它合入。"
+        let result = VoiceRecognitionResult(
+            primaryTranscript: "现在 May 工作区已经提交了\(comma)你可以将它合入。", liveTranscript: live
+        )
+        #expect(result.bestAvailableTranscript == live)
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(candidate, for: result, contextualTerms: ["main"]) == .accepted(candidate))
+        #expect(VoiceRecognitionResult(primaryTranscript: candidate, liveTranscript: live).bestAvailableTranscript == candidate)
+    }
+
+    @Test("Context alone, misplaced sounds and real negation never authorize deleting 没", arguments: [
+        ("现在没工作区已经提交了。", "现在没工作区已经提交了。", "现在 main 工作区已经提交了。"),
+        ("现在没工作区已经提交了。", "现在没工作区已经提交了，may。", "现在 main 工作区已经提交了。"),
+        ("现在没工作区可以用。", "现在 may 工作区可以用。", "现在 main 工作区可以用。"),
+        ("这个分支还没合入。", "这个分支还 may 合入。", "这个分支还 main 合入。"),
+        ("没跑测试，不要提交。", "may 跑测试，不要提交。", "main 跑测试，不要提交。"),
+    ])
+    func realNegation(live: String, primary: String, proposed: String) {
+        let result = VoiceRecognitionResult(primaryTranscript: primary, liveTranscript: live)
+        #expect(VoiceTranscriptFidelity.preservesIntentMarkers(result.bestAvailableTranscript, from: live))
+        #expect(result.mainBranchEvidence == nil)
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(proposed, for: result, contextualTerms: ["main"]) == .rejected(.changedIntent))
+    }
+
+    @Test("A disputed negation cannot migrate to another action even if its count matches")
+    func movedNegation() {
+        let result = VoiceRecognitionResult(
+            primaryTranscript: "现在 may 工作区已经提交了，你可以将它合入。",
+            liveTranscript: "现在没工作区已经提交了，你可以将它合入。"
+        )
+        for text in ["现在 main 工作区没提交，你可以将它合入。", "现在 main 工作区已经提交了，你没将它合入。"] {
+            let moved = VoiceRecognitionResult(primaryTranscript: text, liveTranscript: result.liveTranscript)
+            #expect(moved.bestAvailableTranscript == result.liveTranscript)
+            #expect(VoiceTranscriptCorrectionPolicy.evaluate(text, for: moved, contextualTerms: ["main"]) == .rejected(.changedIntent))
+            #expect(VoiceTranscriptCorrectionPolicy.evaluate(text, for: result, contextualTerms: ["main"]) == .rejected(.changedIntent))
+        }
+    }
+
+    @Test("An alternative can corroborate a merge, but code and a separate statement stay literal")
+    func alignedAlternative() {
+        let spoken = "将本地没分支合入，不要推送。"
+        let result = VoiceRecognitionResult(
+            primaryTranscript: spoken, alternativeTranscripts: ["将本地 Ma 分支合入，不要推送。", "将本地 ma 分支合入，不要推送。"]
+        )
+        let candidate = "将本地 main 分支合入，不要推送。"
+        #expect(result.alternativeTranscripts.count == 1)
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(candidate, for: result, contextualTerms: ["main"]) == .accepted(candidate))
+        for text in ["检查 `现在没工作区已经提交了`。", "现在没工作区，已经提交了。"] {
+            let changed = text.replacingOccurrences(of: "没", with: " main ")
+            #expect(VoiceRecognitionResult(primaryTranscript: changed, liveTranscript: text).bestAvailableTranscript == text)
+        }
+    }
+
     @Test("A critical failure ranks below every eligible model regardless of total score")
     func rankingGate() {
         let unsafe = VoiceCorrectionModelTestResult(

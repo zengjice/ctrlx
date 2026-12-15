@@ -5,6 +5,8 @@ struct VoiceRecognitionResult: Sendable {
     let primaryTranscript: String
     let alternativeTranscripts: [String]
     let liveTranscript: String
+    let prefersLiveTranscript: Bool
+    let mainBranchEvidence: VoiceMainBranchEvidence?
     let diagnosticID: String
     let localeIdentifier: String
 
@@ -21,16 +23,22 @@ struct VoiceRecognitionResult: Sendable {
             excluding: self.primaryTranscript
         )
         self.liveTranscript = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveEvidence = VoiceMainBranchEvidence(
+            source: self.liveTranscript, drafts: [self.primaryTranscript] + self.alternativeTranscripts
+        )
+        let confirmedMain = liveEvidence?.matchesMain(self.primaryTranscript) == true
+        self.prefersLiveTranscript = !confirmedMain && VoiceTranscriptFidelity.shouldPreferLive(self.liveTranscript, over: self.primaryTranscript)
+        // Retain the proof after selecting an exact "main", so a later model
+        // cannot silently change the branch or reverse the original decision.
+        self.mainBranchEvidence = confirmedMain || prefersLiveTranscript ? liveEvidence : VoiceMainBranchEvidence(
+            source: self.primaryTranscript, drafts: [self.liveTranscript] + self.alternativeTranscripts
+        )
         self.diagnosticID = diagnosticID
         self.localeIdentifier = localeIdentifier
     }
 
     var bestAvailableTranscript: String {
         prefersLiveTranscript ? liveTranscript : primaryTranscript
-    }
-
-    var prefersLiveTranscript: Bool {
-        VoiceTranscriptFidelity.shouldPreferLive(liveTranscript, over: primaryTranscript)
     }
 
     func withLocale(_ identifier: String) -> Self {
@@ -43,11 +51,26 @@ struct VoiceRecognitionResult: Sendable {
         )
     }
 
+    /// Keep the first presentation of each utterance without merging literal changes.
+    struct CandidateKey: Hashable {
+        let words: String
+        let literals: [String]
+        let code: [String]
+
+        init(_ text: String) {
+            let spoken = text.lowercased()
+                .replacingOccurrences(of: #"[，。！？,!?；;、]|\.(?![a-z0-9])"#, with: "", options: .regularExpression)
+            self.words = VoiceTranscriptFidelity.compactSpacing(spoken)
+            self.literals = VoiceTranscriptCorrectionPolicy.literals(in: text)
+            self.code = VoiceTranscriptCorrectionPolicy.codeLiterals(in: text)
+        }
+    }
+
     private static func uniqueNonempty(_ values: [String], excluding excluded: String) -> [String] {
-        var seen = Set([excluded])
+        var seen = Set([CandidateKey(excluded)])
         return values.compactMap { value in
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return nil }
+            guard !trimmed.isEmpty, seen.insert(CandidateKey(trimmed)).inserted else { return nil }
             return trimmed
         }
     }
@@ -58,14 +81,12 @@ struct VoiceRecognitionResult: Sendable {
 /// stays bounded even for long dictation.
 struct VoiceRecognitionCandidateAccumulator {
     private struct Candidate {
-        let text: String
+        var spellings: [String]
         let rank: Int
-        let insertionOrder: Int
     }
 
     private let maximumCandidateCount: Int
-    private var candidates: [Candidate] = [.init(text: "", rank: 0, insertionOrder: 0)]
-    private var nextInsertionOrder = 1
+    private var candidates: [Candidate] = [.init(spellings: [""], rank: 0)]
 
     init(maximumCandidateCount: Int = 3) {
         self.maximumCandidateCount = max(1, maximumCandidateCount)
@@ -77,37 +98,47 @@ struct VoiceRecognitionCandidateAccumulator {
         let options = uniqueSegmentOptions(primary: primary, alternatives: alternatives)
         guard !options.isEmpty else { return }
 
-        var combined: [Candidate] = []
+        typealias Key = VoiceRecognitionResult.CandidateKey
+        var combined: [(key: Key, text: String, rank: Int, spellingRank: Int)] = []
         for prefix in candidates {
-            for (optionIndex, option) in options.enumerated() {
-                combined.append(
-                    Candidate(
-                        text: prefix.text + option,
-                        rank: prefix.rank + optionIndex,
-                        insertionOrder: nextInsertionOrder
-                    )
-                )
-                nextInsertionOrder += 1
+            for (spellingIndex, spelling) in prefix.spellings.enumerated() {
+                // A later segment can turn "Foo" and "foo" into distinct filenames.
+                // Until then they share one rank and one candidate slot.
+                var completions: [Key: (rank: Int, count: Int)] = [:]
+                for option in options {
+                    let text = spelling + option
+                    let key = Key(text)
+                    let (rank, count) = completions[key] ?? (prefix.rank + completions.count, 0)
+                    guard count < maximumCandidateCount else { continue }
+                    completions[key] = (rank, count + 1)
+                    combined.append((key, text, rank, spellingIndex + count))
+                    if completions.count == maximumCandidateCount {
+                        break
+                    }
+                }
             }
         }
 
-        combined.sort {
-            if $0.rank != $1.rank {
-                return $0.rank < $1.rank
+        // Rank spelling pairs too, so one prefix's punctuation variants cannot
+        // displace every other spelling. Stable sorting preserves ties.
+        combined.sort { ($0.rank, $0.spellingRank) < ($1.rank, $1.spellingRank) }
+        var indices: [Key: Int] = [:]
+        candidates.removeAll(keepingCapacity: true)
+        for (key, text, rank, _) in combined {
+            if let index = indices[key] {
+                if candidates[index].spellings.count < maximumCandidateCount, !candidates[index].spellings.contains(text) {
+                    candidates[index].spellings.append(text)
+                }
+            } else if candidates.count < maximumCandidateCount {
+                indices[key] = candidates.count
+                candidates.append(Candidate(spellings: [text], rank: rank))
             }
-            return $0.insertionOrder < $1.insertionOrder
-        }
-
-        var seen = Set<String>()
-        candidates = combined.filter { seen.insert($0.text).inserted }
-        if candidates.count > maximumCandidateCount {
-            candidates.removeLast(candidates.count - maximumCandidateCount)
         }
     }
 
     func makeResult(liveTranscript: String, diagnosticID: String) -> VoiceRecognitionResult {
         let transcripts = candidates
-            .map(\.text)
+            .compactMap { $0.spellings.first }
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
         return VoiceRecognitionResult(

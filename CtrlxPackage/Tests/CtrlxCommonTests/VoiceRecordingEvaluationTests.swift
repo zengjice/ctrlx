@@ -98,6 +98,7 @@ struct VoiceRecordingEvaluationTests {
                 #expect(result.correctionModel == (providerOutcome == .unavailable ? "on-device" : "cloud-model"))
                 #expect(result.correctionDidFallback == (providerOutcome == .unavailable))
                 #expect(result.correctionOutcome == (providerOutcome == .rejected(.changedIntent) ? "rejected" : "accepted"))
+                #expect(result.correctionRejectionReason == (providerOutcome == .rejected(.changedIntent) ? .changedIntent : nil))
                 #expect(result.stages.last?.transcript == reference)
             }
         }

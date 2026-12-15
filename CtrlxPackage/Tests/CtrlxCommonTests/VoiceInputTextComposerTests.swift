@@ -126,6 +126,86 @@ struct VoiceRecognitionCandidateAccumulatorTests {
         #expect(result.liveTranscript == "安装到iPhoner")
     }
 
+    @Test("A preceding segment can make case significant in commands and paths", arguments: [
+        ("运行 git ", "Status", "status"),
+        ("打开 /tmp/", "Foo", "foo"),
+    ])
+    func segmentedLiterals(prefix: String, primary: String, alternative: String) {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: prefix, alternatives: [])
+        accumulator.append(primary: primary, alternatives: [primary, alternative, alternative])
+
+        let result = accumulator.makeResult(liveTranscript: "", diagnosticID: "split")
+        #expect(result.primaryTranscript == prefix + primary)
+        #expect(result.alternativeTranscripts == [prefix + alternative])
+        let prompt = VoiceTranscriptCorrectionPrompt.make(recognition: result, terminalContext: nil)
+        #expect(prompt.contains("1. " + prefix + alternative))
+    }
+
+    @Test("Later segments can make an earlier spelling a distinct literal", arguments: [
+        ("打开 Foo", "打开 foo", [".swift"]),
+        ("打开 Foo", "打开 foo", [".", "swift"]),
+        ("调用 Foo", "调用 foo", ["()"]),
+    ])
+    func literalCompletedLater(primary: String, alternative: String, suffix: [String]) {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: primary, alternatives: [alternative])
+        for part in suffix {
+            accumulator.append(primary: part, alternatives: [])
+        }
+
+        let result = accumulator.makeResult(liveTranscript: "", diagnosticID: "suffix")
+        #expect(result.primaryTranscript == primary + suffix.joined())
+        #expect(result.alternativeTranscripts == [alternative + suffix.joined()])
+        let prompt = VoiceTranscriptCorrectionPrompt.make(recognition: result, terminalContext: nil)
+        #expect(prompt.contains("1. " + alternative + suffix.joined()))
+    }
+
+    @Test("Punctuation alternatives between the basename and extension preserve the alternate basename")
+    func competingSegmentSpellings() {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: "打开 Foo", alternatives: ["打开 foo"])
+        accumulator.append(primary: ".", alternatives: ["。", "？"])
+        accumulator.append(primary: "swift", alternatives: [])
+
+        let result = accumulator.makeResult(liveTranscript: "", diagnosticID: "punctuation")
+        #expect(result.primaryTranscript == "打开 Foo.swift")
+        #expect(result.alternativeTranscripts.contains("打开 foo.swift"))
+    }
+
+    @Test("Only a literal completion splits a shared slot within the final limit")
+    func alternativeLiteralCompletion() {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: "打开 Foo", alternatives: ["打开 foo"])
+        accumulator.append(primary: " 文件", alternatives: [".swift", ".py"])
+
+        let result = accumulator.makeResult(liveTranscript: "", diagnosticID: "alternative")
+        #expect(result.primaryTranscript == "打开 Foo 文件")
+        #expect(result.alternativeTranscripts == ["打开 Foo.swift", "打开 foo.swift"])
+    }
+
+    @Test("Unfinished spellings share a prose slot without displacing distinct words")
+    func segmentedProseVariants() {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: "在 Max", alternatives: ["在 max", "在 MAX", "在 Mac", "在 iPad", "在 iPhone"])
+        accumulator.append(primary: " 上做", alternatives: [])
+
+        let result = accumulator.makeResult(liveTranscript: "", diagnosticID: "prose")
+        #expect(result.primaryTranscript == "在 Max 上做")
+        #expect(result.alternativeTranscripts == ["在 Mac 上做", "在 iPad 上做"])
+    }
+
+    @Test("Formatting variants do not lower the rank of a distinct word across competing prefixes")
+    func segmentedProseRanking() {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: "继续在 ", alternatives: ["改在 ", "直接在 "])
+        accumulator.append(primary: "Max 上", alternatives: ["max 上。", "Max上？", "Mac 上"])
+
+        let result = accumulator.makeResult(liveTranscript: "", diagnosticID: "rank")
+        #expect(result.primaryTranscript == "继续在 Max 上")
+        #expect(result.alternativeTranscripts == ["继续在 Mac 上", "改在 Max 上"])
+    }
+
     @Test("Drops duplicate and empty alternatives")
     func uniqueAlternatives() {
         var accumulator = VoiceRecognitionCandidateAccumulator()
@@ -148,6 +228,30 @@ struct VoiceRecognitionCandidateAccumulatorTests {
         )
 
         #expect(result.bestAvailableTranscript == "继续安装")
+    }
+
+    @Test("Formatting variants cannot crowd a distinct spoken word out of the top three")
+    func distinctWordsBeforePruning() {
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(primary: "在 Max上做的 ？", alternatives: [
+            "在 Max上做的。", "在 max 上做的 ?", "在 Mac 上做的？", "在 iPad 上做的？",
+        ])
+        let result = accumulator.makeResult(liveTranscript: "在 max 上做的", diagnosticID: "mixed")
+        #expect(result.primaryTranscript == "在 Max上做的 ？")
+        #expect(result.alternativeTranscripts == ["在 Mac 上做的？", "在 iPad 上做的？"])
+        #expect(result.liveTranscript == "在 max 上做的")
+        let prompt = VoiceTranscriptCorrectionPrompt.make(recognition: result, terminalContext: nil)
+        #expect(!prompt.contains("Live phonetic hint"))
+    }
+
+    @Test("Deduplication preserves literal differences and English word boundaries")
+    func distinctLiterals() {
+        let result = VoiceRecognitionResult(
+            primaryTranscript: "检查 /tmp/Path 和 V1.2",
+            alternativeTranscripts: ["检查 /tmp/path 和 V1.2", "检查 /tmp/Path 和 V12", "检查 /tmp/Path 和 V1.2。"]
+        )
+        #expect(result.alternativeTranscripts.count == 2)
+        #expect(VoiceRecognitionResult(primaryTranscript: "no table", alternativeTranscripts: ["notable"]).alternativeTranscripts == ["notable"])
     }
 }
 
@@ -291,6 +395,42 @@ struct VoiceTranscriptCorrectionPromptTests {
         #expect(prompt.contains("Primary draft:\n安装到iPhoner"))
         #expect(prompt.contains("Phonetic alternatives:\n1. 安装到iPhone Air"))
         #expect(prompt.contains("Live phonetic hint:\n安装到爱疯Air"))
+    }
+
+    @Test("Clues come from the utterance and selected vocabulary, not an unrelated terminal mention")
+    func localClues() {
+        let context = VoiceInputContextSnapshot(terminalText: "在 Max 上、问号、main 工作区已经提交")
+        for draft in ["请 Max 看一下", "在 iPhone 16 Pro Max 上测试", "在 M4 Max 上测试", "查看 Creation 的定义", "还没提交"] {
+            let prompt = VoiceTranscriptCorrectionPrompt.make(recognition: .init(primaryTranscript: draft), terminalContext: context)
+            #expect(!prompt.contains("Possible spellings"))
+        }
+        let prompt = VoiceTranscriptCorrectionPrompt.make(
+            recognition: .init(primaryTranscript: "在 Max 上检查问号"), terminalContext: context, contextualTerms: []
+        )
+        #expect(!prompt.contains("Possible spellings"))
+    }
+
+    @Test("Live evidence that repeats an alternative appears only once")
+    func uniquePrompt() {
+        let result = VoiceRecognitionResult(
+            primaryTranscript: "看看这个绘画", alternativeTranscripts: ["看看这个会话"], liveTranscript: "看看这个会话。"
+        )
+        let prompt = VoiceTranscriptCorrectionPrompt.make(recognition: result, terminalContext: nil)
+        #expect(prompt.contains("看看这个会话"))
+        #expect(!prompt.contains("Live phonetic hint"))
+    }
+
+    @Test("A known alternative supplies a short local clue even outside the built-in vocabulary")
+    func localVocabularyDifference() {
+        let recognition = VoiceRecognitionResult(
+            primaryTranscript: "请检查 Kens 里的编译错误",
+            alternativeTranscripts: ["请检查 kenz 里的编译错误"]
+        )
+        let input = VoiceTranscriptCorrectionPrompt.make(
+            recognition: recognition, terminalContext: nil, contextualTerms: ["Kenz"]
+        )
+        #expect(input.contains("Consider Kenz"))
+        #expect(input.contains("请检查 kenz 里的编译错"))
     }
 }
 

@@ -125,7 +125,8 @@ struct VoiceCorrectionProviderClient {
                 ),
                 input: VoiceTranscriptCorrectionPrompt.make(
                     recognition: recognition,
-                    terminalContext: terminalContext
+                    terminalContext: terminalContext,
+                    contextualTerms: contextualTerms
                 ),
                 thinking: ResponsesThinking(type: "disabled"),
                 maxOutputTokens: maximumResponseTokens,

@@ -115,6 +115,21 @@ struct VoiceCorrectionProviderClientTests {
         }
     }
 
+    @Test("Mixed speech benchmark scores the production decision including competing drafts", arguments: [
+        ("mixed-question-icon", "Question", "Creation"),
+        ("mixed-mac-development", "Mac", "Max"),
+        ("mixed-main-workspace", "main", "may"),
+        ("mixed-preserve-max", "Max", "Mac"),
+        ("mixed-preserve-no-workspace", "没工作区", "main 工作区"),
+    ])
+    func competingDrafts(_ id: String, _ correct: String, _ wrong: String) throws {
+        let sample = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == id })
+        let maximum = sample.requiredTerms.count * 10
+        let incorrect = sample.referenceTranscript.replacingOccurrences(of: correct, with: wrong)
+        #expect(VoiceCorrectionBenchmark.score(sample.referenceTranscript, for: sample).value == maximum)
+        #expect(VoiceCorrectionBenchmark.score(incorrect, for: sample).value < maximum)
+    }
+
     @Test("Provider keeps correction rules separate from fallible transcripts and project context", arguments: ["mixed-apple-configuration", "mixed-evaluation-task", "mixed-spoken-version"])
     func mixedLanguageRequest(id: String) async throws {
         let sample = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == id })
@@ -362,7 +377,7 @@ struct VoiceCorrectionProviderClientTests {
             let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
             let input = try #require(body["input"] as? String)
             let sample = try #require(VoiceCorrectionBenchmark.samples.first {
-                input.contains("Primary draft:\n" + $0.recognition.primaryTranscript)
+                input.contains("Primary draft:\n" + $0.recognition.bestAvailableTranscript)
             })
             let candidate = sample.referenceTranscript.replacingOccurrences(of: "8080", with: "8081")
             let response = try JSONSerialization.data(withJSONObject: ["status": "completed", "output_text": candidate])
