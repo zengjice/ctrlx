@@ -3,7 +3,7 @@ import CtrlxNetworking
 import Foundation
 
 enum AgentMessagePresentation {
-    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool) -> RichChatMessage {
+    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool, waitingForUser: [AgentWorkflowInstance] = []) -> RichChatMessage {
         var actions: [RichChatMessage.Action] = []
         if message.answer != nil {
             actions.append(.init(id: "copy", title: "Copy Reply"))
@@ -19,13 +19,19 @@ enum AgentMessagePresentation {
                 actions.append(.init(id: "workflow:\(id.uuidString)", title: "Open Suggested Workflow"))
             }
         }
+        for report in message.delegationReports {
+            if let id = report.destination, let title = agentTitles[id], !actions.contains(where: { $0.id == "orbiter:\(id)" }) {
+                actions.append(.init(id: "orbiter:\(id)", title: title))
+            }
+        }
         if message.attachments?.isEmpty == false {
             actions.append(.init(id: "attachments", title: "Saved Attachments…"))
         }
         if message.isPending {
             actions.append(.init(id: "stop", title: "Stop Waiting"))
         }
-        return .init(id: message.id, text: message.retryOf == nil ? message.text : "", answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions, activityIDs: message.activity?.map(\.id), source: .init(message.instance), completionTurn: message.completionTurn, recovery: message.recovery)
+        let text = message.summaryOf == nil ? message.text : "Requested summary of delegated replies"
+        return .init(id: message.id, text: message.retryOf == nil ? text : "", answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions, activityIDs: message.activity?.map(\.id), source: .init(message.instance), completionTurn: message.completionTurn, recovery: message.recovery, delegationReports: message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) })
     }
 }
 

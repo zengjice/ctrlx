@@ -32,6 +32,12 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     var issue: String?
     var recovery: RichChatMessage.Recovery?
     var retryOf: UUID?
+    var delegations: [OrbieDelegation]?
+    var delegationSummaryID: UUID?
+    var summaryOf: UUID?
+    var delegationNotified: Bool?
+    /// A page derives these previews from receipts without copying child transcripts to disk.
+    var delegationReports: [OrbieDelegationReport] = []
 
     var completionTurn: PluginWorkflowTurn? {
         guard let nativeEvent, nativeEvent.kind != .submitted else { return nil }
@@ -55,11 +61,19 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case issue
         case recovery
         case retryOf
+        case delegations
+        case delegationSummaryID
+        case summaryOf
+        case delegationNotified
         case activitySource = "failureActivitySource"
     }
 
     var agentID: AgentID {
         instance.agentID
+    }
+
+    var authenticationFailed: Bool {
+        AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: answer ?? issue ?? "")
     }
 
     var isPending: Bool {
@@ -179,6 +193,22 @@ actor AgentMessageStore {
     let directory: URL
     private var authorizations: [UUID: AgentWorkflowWriteAuthorization] = [:]
     private var active: [UUID: AgentMessage]?
+    private(set) var delegationOwners: [UUID: UUID] = [:]
+    private(set) var checkingRecovery: Set<UUID> = []
+    private(set) var trackedParents: Set<UUID> = []
+
+    private func track(_ message: AgentMessage) {
+        guard let links = message.delegations else { return }
+        for link in links {
+            delegationOwners[link.requestID] = message.id
+        }
+        if message.delegationNotified == true {
+            trackedParents.remove(message.id)
+        } else {
+            trackedParents.insert(message.id)
+        }
+    }
+
     private var chatRevisions: [AgentID: UUID] = [:]
 
     func chatRevision(for agent: AgentID) -> UUID? {
@@ -235,7 +265,11 @@ actor AgentMessageStore {
         let count = max(1, min(limit, 200))
         let start = max(0, end - count)
         return try AgentMessagePage(
-            messages: ids[start..<end].compactMap { try message($0) },
+            messages: ids[start..<end].compactMap { id in
+                guard var item = try message(id) else { return nil }
+                item.delegationReports = try delegationReports(item)
+                return item
+            },
             olderPageEndID: start > 0 ? ids[start - 1] : nil,
             newerPageEndID: end < ids.count ? ids[min(ids.count, end + count) - 1] : nil
         )
@@ -256,6 +290,9 @@ actor AgentMessageStore {
         let messages = try files.filter { $0.pathExtension == "json" }.compactMap { file -> AgentMessage? in
             guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { return nil }
             let entry = try message(id)
+            if let entry {
+                track(entry)
+            }
             return entry?.needsReplyRecovery == true ? entry : nil
         }
         active = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
@@ -364,10 +401,49 @@ actor AgentMessageStore {
         observers.removeValue(forKey: id)
     }
 
+    /// Questions and approvals bypass this filter at the notification source.
+    func isDelegatedProgress(agentID: AgentID, runtimeID: String, conversationID: String) throws -> Bool {
+        guard
+            !trackedParents.isEmpty, !conversationID.isEmpty,
+            let current = active?.values.first(where: {
+                $0.isPending && $0.agentID == agentID && $0.instance.processRuntimeID == runtimeID &&
+                    $0.instance.conversationID == conversationID && $0.nativeEvent != nil
+            }) else { return false }
+        if current.delegations != nil || current.summaryOf != nil {
+            return true
+        }
+        for id in trackedParents {
+            if
+                try message(id)?.delegations?.contains(where: {
+                    $0.target == agentID && $0.messageID == (current.retryOf ?? current.id)
+                }) == true {
+                return true
+            }
+        }
+        return false
+    }
+
+    func finishedRecoveryCheck(_ id: UUID) {
+        if checkingRecovery.remove(id) != nil {
+            for observer in observers.values {
+                observer.yield(())
+            }
+        }
+    }
+
     private func save(_ message: AgentMessage) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent(message.id.uuidString).appendingPathExtension("json")
         try JSONEncoder().encode(message).write(to: file, options: .atomic)
+        track(message)
+        // A native terminal event can still become an automatic retry. Wait for
+        // the completion callback before settling a delegated authentication error.
+        if
+            !trackedParents.isEmpty, active?[message.id]?.isPending == true,
+            message.nativeEvent != nil, [.succeeded, .failed].contains(message.status),
+            message.authenticationFailed {
+            checkingRecovery.insert(message.id)
+        }
         chatRevisions[message.instance.agentID] = UUID()
         if message.status != .writing {
             authorizations.removeValue(forKey: message.id)?.revoke()

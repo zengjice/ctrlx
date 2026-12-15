@@ -442,6 +442,7 @@ actor AgentMessageService {
             } catch is CancellationError {
                 // A saved result remains available; interrupted recovery is not replayed.
             } catch { onFailure(error.localizedDescription) }
+            await store.finishedRecoveryCheck(id)
             completions.removeValue(forKey: id)
         }
     }

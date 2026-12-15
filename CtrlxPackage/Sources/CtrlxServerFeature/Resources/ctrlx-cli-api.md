@@ -1018,6 +1018,8 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 
 | Commands under `ctrlx orbie` | Wire methods | Parameters |
 | --- | --- | --- |
+| `search` | `orbie.search` | optional `query`, `day` (Host-local `today` or `yesterday`), `preferredID`, `limit` (default 3), `offset` |
+| `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify`, `summarize`. Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID` or `title`, `pluginID` and optional `providerID` |
 | `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
 | `vocabulary preset` | `orbie.vocabulary.preset` | none; bundled Vocabulary Orbiter instructions and input example |
 | `vocabulary collect --file JSON` | `orbie.vocabulary.collect` | `requestID`, `messageID`, `pluginID`, optional `providerID`, structured `input` |

@@ -43,8 +43,16 @@ enum OrbieAgentCatalog {
 
     static func search(_ summaries: [OrbieAgentSummary], query: String, since: Date? = nil, limit: Int = 8) -> [OrbieAgentSummary] {
         Array(summaries.filter {
-            $0.updatedAt >= (since ?? .distantPast) && (query.isEmpty || "\($0.title) \($0.project)".localizedStandardContains(query))
+            guard $0.updatedAt >= (since ?? .distantPast) else { return false }
+            let text = [$0.title, $0.project, $0.latestMessage?.text, $0.report].compactMap { $0 }.joined(separator: " ")
+            return query.split(whereSeparator: \.isWhitespace).allSatisfy { text.localizedStandardContains(String($0)) }
         }.prefix(limit))
+    }
+
+    static func replyExcerpt(_ text: String) -> String {
+        guard text.utf8.count > 6_000 else { return text }
+        let tail = String(decoding: text.utf8.suffix(2_990).drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
+        return bounded(text, bytes: 3_000) + "\n…\n" + tail
     }
 
     static func bounded(_ text: String, bytes: Int) -> String {

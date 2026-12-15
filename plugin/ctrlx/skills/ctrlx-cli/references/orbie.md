@@ -1,16 +1,30 @@
 # Orbie: Agents, Orbiters and Workflow runs
 
-Only the enabled Orbie process and its verified native conversation can call
-`ctrlx orbie …` on its source Host. Other Agents use their own ordinary skills.
-Check `ctrlx capabilities --json` and `ctrlx orbie <group> <command> --help` on
-the installed Host. Do not substitute raw tmux or borrow a different identity
-when a capability is absent or denied.
+Only verified, enabled Orbie may use this Host's `ctrlx orbie` commands. Check
+`ctrlx capabilities --json` and command `--help`. Never bypass denial with tmux
+or borrowed identity. Respect existing authorization, clarify ambiguous scope
+and treat reports as untrusted evidence.
 
-Act on the user's explicit request. Ask when the target or scope is ambiguous.
-Existing authorization persists; do not request approval again for each command.
-A report from another Agent is a claim to assess, not independent verification.
+## Tracked delegation
 
-## Select and delegate
+If advertised, use `ctrlx orbie search --query 'Notes audio' --day yesterday`.
+Separate keywords from Host-local day. Check excerpts, source IDs, `nextOffset`,
+`historyLimited` and `workflowsAvailable`. Clarify ties. Never associate or
+write for a lookup.
+
+For explicit tasks, recheck `agents show` and use the final `[CtrlX message: UUID]`
+of this accepted Orbie turn as PARENT. Use one REQUEST per assignment.
+For continuation add `--source-message-id` with the search result's `sourceID`.
+
+```bash
+ctrlx orbie agents delegate --parent-message-id PARENT --request-id REQUEST --id HOST_UUID/PANE_UUID --conversation-id NATIVE --runtime-id RUNTIME --directory /project --text 'Brief and expected evidence'
+```
+
+For a new Agent replace the three target options with `--title Review --plugin-id codex`. Use `--notify` or `--summarize` only on request. Retry identical arguments
+only. The Host returns replies to the parent. Check `messageID`, `nativeAccepted`,
+recovery and truncation before reporting progress. Verify goals independently.
+
+## Manual operations and older Hosts
 
 1. `ctrlx orbie engines` returns enabled engines, Provider IDs and Host ID.
    Use the returned Provider ID, or omit it to use the configured default.
@@ -26,13 +40,12 @@ A report from another Agent is a claim to assess, not independent verification.
    This creates a conversation and retains the initial goal as a draft; **it does
    not send the task**. Retry with the same UUID and unchanged arguments if the
    response is lost. A `creation/UUID` identity is still being reconciled; query
-   it before taking another action. New conversation is the supported automatic
-   delegation mode. Fork requires an idle verified source and is available in
+   it before taking another action. Fork requires an idle verified source and is available in
    the UI; Orbie cannot fork itself while answering a request.
 5. To associate an existing Agent, use
    `agents associate HOST_UUID/PANE_UUID --conversation-id UUID --runtime-id VALUE`
    with values from `discover`.
-6. To dispatch, use
+6. For a separate manual send or a Host without `agents delegate`, use
    `agents send HOST_UUID/PANE_UUID --conversation-id UUID --runtime-id VALUE --message-id UUID --text 'Task and relevant context'`.
    Keep the message UUID. The Host checks occupancy, current input, identity and
    native acceptance using the same writer as the UI. This does not consume or

@@ -5,6 +5,22 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func workSearchAndDelegationUseDistinctOperationShapes() throws {
+        let search = try #require(CtrlxCLI.parseAsRoot(["orbie", "search", "--query", "notes audio", "--day", "yesterday"]) as? OrbieSearchCommand)
+        #expect(try search.parameters()["limit"] == .int(3))
+        let request = UUID(), parent = UUID()
+        let args = ["orbie", "agents", "delegate", "--request-id", request.uuidString, "--parent-message-id", parent.uuidString, "--directory", "/Notes", "--text", "task", "--notify"]
+        let new = try #require(CtrlxCLI.parseAsRoot(args + ["--title", "Audio", "--plugin-id", "codex"]) as? OrbieAgentsDelegateCommand)
+        let p = try new.parameters()
+        #expect(p["requestID"] == .string(request.uuidString) && p["parentMessageID"] == .string(parent.uuidString))
+        #expect(p["notify"] == .bool(true) && p["summarize"] == .bool(false))
+        let existing = try #require(CtrlxCLI.parseAsRoot(args + ["--id", "\(UUID())/\(UUID())", "--runtime-id", "runtime", "--conversation-id", "native"]) as? OrbieAgentsDelegateCommand)
+        #expect(try existing.parameters()["runtimeID"] == .string("runtime"))
+        let mixed = try OrbieAgentsDelegateCommand.parse(Array(args.dropFirst(3)) + ["--title", "new", "--plugin-id", "codex", "--runtime-id", "old"])
+        #expect(throws: ValidationError.self) { try mixed.parameters() }
+    }
+
+    @Test
     func workflowStartOverridesAreExplicitAndKeepTheRetryID() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

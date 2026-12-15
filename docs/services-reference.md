@@ -3248,9 +3248,38 @@ identity overrides are rejected. `OrbieManagementService` routes writes to the s
 Orbiter, ordinary-message and Workflow services used by the UI; there is no second
 execution ledger or terminal-input shortcut.
 
+`orbie.search` ranks associated conversations and local Workflow runs by
+explicit ID, matching terms and matching activity time. A Host-local day
+filters the activity, including an older run's verified result. Hits separate
+`createdAt` from `activityAt` for this reason. Each Agent
+contributes up to 24 recent messages and its latest saved answer. Results
+include a bounded excerpt and a message or invocation ID. No unsubmitted
+drafts, unassociated transcripts or terminal screens are read.
+
+`orbie.agents.delegate` requires the latest accepted Orbie message and
+authenticated runtime. It reserves a stable request ID, argument digest and
+child message ID on that parent before launching or sending. Existing targets
+must still match conversation, runtime and directory. New creations reuse
+the reservation, bind the first observed process and conversation during
+startup, and may consume only the exact initial draft. The Host
+rechecks readiness and the source before writing. An identical retry reads
+the original receipt. An uncertain write requires manual review.
+
+The Host observes message changes independently of panel lifetime. It derives
+plain-text `delegationReports` from child receipts on each page read, including
+verified recovery backlinks even after an interrupted recovery. An expired
+login reported as native reply text requires user attention. Older clients
+ignore this optional field. The
+Host records attention and optional overall completion notices before delivery
+to suppress repeats. Only an explicit `--summarize` requests a single follow-up
+using receipt references while the parent is still current. A changed or
+busy conversation leaves the reports available for manual review. See
+[work context and delegation](orbie-work-context-and-delegation.md) for
+evaluation, limits and recovery.
+
 Orbie can discover verified local candidates, associate existing Agents, create a
 new Orbiter, send tracked messages, read receipts/history, restore the original
-conversation, select a terminal and stop waiting. Creation retains a draft and
+conversation, select a terminal and stop waiting. Standalone `agents create` retains a draft and
 never sends it. Stable creation/message IDs reconcile lost responses; changing a
 request's input under the same ID is rejected. Creation input is retained with
 its intent. Sending checks the expected native conversation/runtime and preserves

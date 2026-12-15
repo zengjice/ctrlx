@@ -217,6 +217,7 @@
 
         var orbie: OrbieService?
         var orbiters: OrbiterService?
+        @ObservationIgnored var orbieDelegationTask: Task<Void, Never>?
         @ObservationIgnored var orbieQueries: OrbieQueryService?
 
         @ObservationIgnored var agentWorkflowAgentService: AgentWorkflowAgentService?
@@ -2159,11 +2160,14 @@
                 let runtimeID = pane.agentSession?.processRuntimeID, let conversationID = pane.claudeSessionID,
                 let store = agentWorkflowStore {
                 do {
+                    if try await agentMessages?.store.isDelegatedProgress(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID) == true {
+                        return
+                    }
                     if try await store.suppressesProgressNotifications(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID) {
                         return
                     }
                 } catch {
-                    logger.error("Could not check workflow progress notifications: \(error)")
+                    logger.error("Could not check tracked progress notifications: \(error)")
                 }
             }
             guard currentPluginEventIsValid else { return }
@@ -2235,7 +2239,7 @@
             await deliverNotification(presentation, paneID: paneId, action: action, isQuestion: isQuestion)
         }
 
-        private func deliverNotification(
+        func deliverNotification(
             _ presentation: AgentNotificationPresentation, paneID: String?,
             action: NotificationActionContext? = nil, isQuestion: Bool = false
         ) async {

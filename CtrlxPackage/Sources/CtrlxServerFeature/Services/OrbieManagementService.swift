@@ -5,8 +5,9 @@ import Foundation
 /// Shared UI services remain the only writers and execution authorities.
 @MainActor
 final class OrbieManagementService {
-    private let orbiters: OrbiterService
-    private let interaction: AgentMessageService
+    var dispatching: Set<UUID> = []
+    let orbiters: OrbiterService
+    let interaction: AgentMessageService
     private let workflows: () -> AgentWorkflowService?
     private let engines: () throws -> JSONValue
     private let open: (String) async throws -> Void
@@ -31,6 +32,7 @@ final class OrbieManagementService {
     func handle(_ request: JSONRPCRequest, caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         switch request.method {
+        case "orbie.agents.delegate": return try await delegate(p, caller: caller)
         case "orbie.vocabulary.preset":
             try OrbieAPIParameters.only(p, [])
             return try ["id": .string(VocabularyOrbiterTask.presetID), "version": .int(1), "title": .string(VocabularyOrbiterTask.title), "instructions": .string(VocabularyOrbiterTask.instructions), "inputExample": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "explicit-selection-id", terms: ["Orbie", "欧比"], aliases: ["欧比": "Orbie"])), "outputs": .array([.string("COLLECTION.json"), .string("RESULT.md")])]
@@ -140,7 +142,7 @@ final class OrbieManagementService {
         }
     }
 
-    private func expected(_ p: [String: JSONValue], _ instance: AgentWorkflowInstance, allowsEmptyConversation: Bool = false) throws {
+    func expected(_ p: [String: JSONValue], _ instance: AgentWorkflowInstance, allowsEmptyConversation: Bool = false) throws {
         guard
             let conversation = p["conversationID"]?.stringValue,
             conversation == instance.conversationID && (!conversation.isEmpty || allowsEmptyConversation) || (allowsEmptyConversation && conversation.isEmpty),

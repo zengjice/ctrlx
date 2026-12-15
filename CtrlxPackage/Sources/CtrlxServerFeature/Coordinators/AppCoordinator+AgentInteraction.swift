@@ -144,6 +144,21 @@ extension AppCoordinator {
         })
         await orbie?.refresh(inspect: false)
         await orbiters.loadAssociations()
+        orbieDelegationTask?.cancel()
+        orbieDelegationTask = Task { [weak self] in
+            for await _ in await messages.store.changes() {
+                guard !Task.isCancelled, let self, let orbie = self.orbie else { return }
+                do {
+                    try await orbie.reconcileDelegations { notice, paneID in
+                        await self.deliverNotification(notice, paneID: paneID)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    Logger(label: "com.jicezeng.ctrlx.agent-messages").error("Could not reconcile delegated receipts: \(error.localizedDescription)")
+                }
+            }
+        }
         await refreshOrbieSessionPlacement()
     }
 }

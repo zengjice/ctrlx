@@ -8,7 +8,7 @@ import Testing
 @MainActor
 struct OrbieManagementTests {
     @MainActor
-    final private class Fixture {
+    final class Fixture {
         let f: AgentInteractionTestSupport
         let main: OrbieService
         let orbiters: OrbiterService

@@ -216,6 +216,9 @@ extension AppCoordinator {
         agentWorkflowPresentationTask?.cancel()
         agentWorkflowPresentationTask = nil
         _ = windowManager.applyWorkflowPresentation([:])
+        orbieDelegationTask?.cancel()
+        await orbieDelegationTask?.value
+        orbieDelegationTask = nil
         await agentMessages?.shutdown()
         agentMessages = nil
         agentRuntimeCatalog = nil

@@ -288,12 +288,13 @@ extension AppCoordinator {
             page = try await messages.store.page(ids, endingAt: endingAt, limit: OrbieChatWire.pageSize)
         }
         let titles = Dictionary(uniqueKeysWithValues: (orbiters?.agents ?? []).map { ($0.id, $0.title) })
+        let waitingForUser = orbiters?.instances.filter { $0.readiness == .awaitingHuman } ?? []
         let base = state
         let work = Task.detached(priority: .userInitiated) {
             var result = base
             result.olderPageEndID = page.olderPageEndID
             result.messages = page.messages.map { message in
-                let presented = AgentMessagePresentation.make(message, agentTitles: titles, offersGiveToOrbie: conversationID != OrbieChatWire.mainConversation)
+                let presented = AgentMessagePresentation.make(message, agentTitles: titles, offersGiveToOrbie: conversationID != OrbieChatWire.mainConversation, waitingForUser: waitingForUser)
                 if let answer = presented.answer, answer.utf8.count > OrbieChatWire.maximumAnswerBytes {
                     return RichChatMessage(
                         id: presented.id,
@@ -306,7 +307,8 @@ extension AppCoordinator {
                         activityIDs: presented.activityIDs,
                         source: presented.source,
                         completionTurn: presented.completionTurn,
-                        recovery: presented.recovery
+                        recovery: presented.recovery,
+                        delegationReports: presented.delegationReports
                     )
                 }
                 return presented

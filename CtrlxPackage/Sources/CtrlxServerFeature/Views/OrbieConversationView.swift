@@ -27,11 +27,12 @@ struct OrbieConversationView: View {
     private struct PresentationInput: Equatable, Sendable {
         let messages: [AgentMessage]
         let agentTitles: [String: String]
+        let waitingForUser: [AgentWorkflowInstance]
         let offersGiveToOrbie: Bool
     }
 
     private var presentationInput: PresentationInput {
-        .init(messages: messages, agentTitles: Dictionary(uniqueKeysWithValues: (coordinator.orbiters?.agents ?? []).map { ($0.id, $0.title) }), offersGiveToOrbie: onGiveToOrbie != nil)
+        .init(messages: messages, agentTitles: Dictionary(uniqueKeysWithValues: (coordinator.orbiters?.agents ?? []).map { ($0.id, $0.title) }), waitingForUser: coordinator.orbiters?.instances.filter { $0.readiness == .awaitingHuman } ?? [], offersGiveToOrbie: onGiveToOrbie != nil)
     }
 
     private var conversationInstance: AgentWorkflowInstance? {
@@ -79,7 +80,7 @@ struct OrbieConversationView: View {
         .task(id: presentationInput) {
             let input = presentationInput
             let work = Task.detached(priority: .userInitiated) {
-                input.messages.map { AgentMessagePresentation.make($0, agentTitles: input.agentTitles, offersGiveToOrbie: input.offersGiveToOrbie) }
+                input.messages.map { AgentMessagePresentation.make($0, agentTitles: input.agentTitles, offersGiveToOrbie: input.offersGiveToOrbie, waitingForUser: input.waitingForUser) }
             }
             let result = await withTaskCancellationHandler {
                 await work.value

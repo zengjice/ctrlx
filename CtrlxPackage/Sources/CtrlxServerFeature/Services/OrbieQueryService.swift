@@ -5,6 +5,7 @@ import Foundation
 /// OS peer ancestry and the current native conversation authorize every operation.
 actor OrbieQueryService {
     static let methods = [
+        "orbie.search", "orbie.agents.delegate",
         "orbie.agents.list", "orbie.agents.show", "orbie.agents.discover", "orbie.agents.history", "orbie.agents.receipt",
         "orbie.agents.create", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
@@ -48,6 +49,11 @@ actor OrbieQueryService {
                 peer.contains(processID: current.processID, runtimeID: current.processRuntimeID) else { return denied(request.id) }
             let verified = try await inspect(current)
             guard current.matchesBinding(verified), UUID(uuidString: verified.conversationID) != nil else { return denied(request.id) }
+            if request.method == "orbie.agents.delegate" {
+                let parent = try OrbieAPIParameters.uuid(request.params, "parentMessageID")
+                guard record.messageIDs.last == parent else { throw AgentWorkflowError("Use the current Orbie message ID.") }
+                _ = try await interaction.store.checkParent(parent, caller: verified)
+            }
             let index = try await orbiters.load()
             guard index.hostID == record.hostID else { return denied(request.id) }
             let result = try await read(request, index: index, instances: instances, caller: verified)
@@ -60,6 +66,9 @@ actor OrbieQueryService {
     private func read(_ request: JSONRPCRequest, index: OrbiterIndex, instances: [AgentWorkflowInstance], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         let method = request.method
+        if method == "orbie.search" {
+            return try await search(p, index: index, instances: instances, archive: workflows(), store: interaction.store)
+        }
         if method == "orbie.agents.list" || method == "orbie.agents.discover" || method == "orbie.workflows.list" || method == "orbie.workflows.runs" {
             var allowed: Set = ["query", "limit", "offset"]
             if method != "orbie.agents.discover" {
@@ -143,7 +152,7 @@ actor OrbieQueryService {
             if method == "orbie.workflows.run", let run = archive.runs.first(where: { $0.id == id }) {
                 return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunState(run, currentInstances: archive.instances)), "results": .array(run.invocations.filter { $0.round == run.round }.compactMap { invocation in
                     guard let result = invocation.result else { return nil }
-                    return .object(["invocationID": .string(invocation.id.uuidString), "text": .string(OrbieAgentCatalog.bounded(result.text, bytes: 6_000)), "truncated": .bool(result.text.utf8.count > 6_000)])
+                    return .object(["invocationID": .string(invocation.id.uuidString), "text": .string(OrbieAgentCatalog.replyExcerpt(result.text)), "truncated": .bool(result.text.utf8.count > 6_000)])
                 })]
             }
             throw AgentWorkflowError("Workflow or run not found on this Host.")
@@ -205,13 +214,19 @@ struct OrbieMessageSummary: Codable, Equatable, Sendable {
     let answer: String?
     let issue: String?
     let truncated: Bool
+    let retryOf: UUID?
+    let recovery: RichChatMessage.Recovery?
+    let nativeAccepted: Bool
     init(_ message: AgentMessage) {
+        self.retryOf = message.retryOf
+        self.recovery = message.recovery
+        self.nativeAccepted = message.nativeEvent != nil
         self.id = message.id
         self.status = message.status
         self.createdAt = message.createdAt
         self.completedAt = message.completedAt
         self.text = OrbieAgentCatalog.bounded(message.text, bytes: 2_000)
-        self.answer = message.answer.map { OrbieAgentCatalog.bounded($0, bytes: 6_000) }
+        self.answer = message.answer.map(OrbieAgentCatalog.replyExcerpt)
         self.issue = message.issue.map { OrbieAgentCatalog.bounded($0, bytes: 2_000) }
         self.truncated = message.text.utf8.count > 2_000 || (message.answer?.utf8.count ?? 0) > 6_000
     }

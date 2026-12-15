@@ -512,6 +512,7 @@ public struct MacOrbiePanelView: View {
         let id = selectedID
         let viewingHistory = page.newerPageEndID != nil
         let target = instance
+        let origin = coordinator.orbiePanel.takeOrigin()
         sending = true
         notice = nil
         Task {
@@ -522,7 +523,7 @@ public struct MacOrbiePanelView: View {
                 if let id {
                     try await coordinator.orbiters?.send(id)
                 } else {
-                    await coordinator.orbie?.send()
+                    await coordinator.orbie?.send(origin: origin)
                 }
                 if selectedID == id {
                     if viewingHistory {

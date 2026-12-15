@@ -2879,7 +2879,7 @@ public struct MainView: View {
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         if detachedWorkspace == nil {
             ToolbarItem(id: "ctrlx.toolbar.orbie", placement: .automatic) {
-                Button { coordinator.presentOrbiePanel(openWindow: openWindow) } label: { Label("Orbie", symbol: .sparkles) }
+                Button { coordinator.presentOrbiePanel(openWindow: openWindow, source: terminalSplitTarget) } label: { Label("Orbie", symbol: .sparkles) }
                     .help("Open Orbie on this Mac")
                     .accessibilityIdentifier("orbie-open")
             }

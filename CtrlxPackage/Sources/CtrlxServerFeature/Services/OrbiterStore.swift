@@ -31,6 +31,7 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
     let forkSource: AgentWorkflowInstance?
     var initialInput: String? = nil
     var vocabularyTask: VocabularyOrbiterTask? = nil
+    var delegatedMessageID: UUID?
 }
 
 /// A role/source association with an existing Agent, or an unresolved creation

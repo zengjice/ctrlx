@@ -49,7 +49,15 @@ final class OrbiePanelController {
         dismiss(restoreFocus: false)
     }
 
-    func show() {
+    private var origin: OrbieService.Origin?
+
+    func takeOrigin() -> OrbieService.Origin? {
+        defer { origin = nil }
+        return origin
+    }
+
+    func show(origin: OrbieService.Origin? = nil) {
+        self.origin = origin
         if !desiredVisible {
             let frontmost = NSWorkspace.shared.frontmostApplication
             previousApp = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : frontmost
@@ -105,6 +113,7 @@ final class OrbiePanelController {
     }
 
     func dismiss(restoreFocus: Bool) {
+        origin = nil
         let ownedFocus = window?.isKeyWindow == true || NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         let restoreTo = previousApp
         previousApp = nil

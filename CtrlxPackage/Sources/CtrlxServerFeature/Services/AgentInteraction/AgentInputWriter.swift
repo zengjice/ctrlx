@@ -99,7 +99,7 @@ final class AgentInputWriter {
                 if let validate {
                     try await validate()
                     let current = try await self.inspect(instance)
-                    guard current.matchesBinding(instance), current.paneID == claim.paneID, current.capabilityIssue == nil, current.readiness == .ready else {
+                    guard current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
                         throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
                     }
                 }

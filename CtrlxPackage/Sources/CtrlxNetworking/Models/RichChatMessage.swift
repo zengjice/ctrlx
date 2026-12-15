@@ -100,8 +100,9 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     public let actions: [Action]
     public let references: [Reference]
     public let recovery: Recovery?
+    public let delegationReports: [String]?
 
-    public init(id: UUID, text: String, answer: String?, answerSegmentStarts: [Int]? = nil, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil) {
+    public init(id: UUID, text: String, answer: String?, answerSegmentStarts: [Int]? = nil, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil, delegationReports: [String]? = nil) {
         self.id = id
         self.text = text
         self.answer = answer
@@ -115,6 +116,7 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
         self.actions = actions
         self.references = Self.references(in: answer ?? "")
         self.recovery = recovery
+        self.delegationReports = delegationReports
     }
 
     /// Register validated targets; Marked decides which occurrences are links or examples.

@@ -906,7 +906,7 @@
         if (!row) {
           const element = node("article");
           element.dataset.messageId = model.id;
-          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), recovery: node("div", "reply automatic-recovery"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
+          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), delegations: node("div", "delegations"), recovery: node("div", "reply automatic-recovery"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
           row.visible = false;
           row.observer = new IntersectionObserver(entries => {
             row.visible = entries.some(entry => entry.isIntersecting);
@@ -914,7 +914,8 @@
           }, {rootMargin:'500px'});
           row.reply.append(row.author, row.body, row.issue);
           row.status.append(row.statusActions);
-          element.append(row.user, row.status, row.reply, row.activity, row.actions, row.recovery);
+          element.append(row.user, row.status, row.reply, row.activity, row.actions, row.recovery, row.delegations);
+          row.delegations.setAttribute("aria-live", "polite");
           row.recovery.setAttribute("role", "status");
           row.recovery.setAttribute("aria-live", "polite");
           rows.set(model.id, row);
@@ -941,6 +942,10 @@
             row.renderedAnswer = undefined;
             row.body.replaceChildren(node('p', 'issue', model.answer ? 'Preparing reply…' : ''));
           }
+        }
+        row.delegations.hidden = !model.delegationReports?.length;
+        if (JSON.stringify(previous?.delegationReports) !== JSON.stringify(model.delegationReports)) {
+          row.delegations.replaceChildren(...(model.delegationReports || []).map(text => node("div", "reply automatic-recovery", text)));
         }
         row.recovery.hidden = !model.recovery;
         if (model.recovery && JSON.stringify(previous?.recovery) !== JSON.stringify(model.recovery)) {

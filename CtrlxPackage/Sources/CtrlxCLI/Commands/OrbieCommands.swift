@@ -3,11 +3,11 @@ import Darwin
 import Foundation
 
 struct OrbieCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows and vocabulary from the verified Orbie conversation", subcommands: [OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
+    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows and vocabulary from the verified Orbie conversation", subcommands: [OrbieSearchCommand.self, OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
+    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsDelegateCommand.self, OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
@@ -133,6 +133,81 @@ struct OrbieQueryOptions: ParsableArguments {
             params["since"] = .string(since)
         }
         return params
+    }
+}
+
+struct OrbieSearchCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "search", abstract: "Find prior work in associated messages and Workflow results without moving any tabs")
+    @Option var query: String?
+    @Option(help: "today or yesterday, in the Host calendar") var day: String?
+    @Option(name: .customLong("preferred-id")) var preferredID: String?
+    @Option var limit = 3
+    @Option var offset = 0
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.search"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard
+            (1...12).contains(limit), (0...100_000).contains(offset), (query?.utf8.count ?? 0) <= 256,
+            day == nil || day == "today" || day == "yesterday" else { throw ValidationError("Use a short query, today/yesterday and valid pagination.") }
+        var p: [String: JSONValue] = ["query": .string(query ?? ""), "limit": .int(limit), "offset": .int(offset)]
+        if let day {
+            p["day"] = .string(day)
+        }
+        if let preferredID {
+            p["preferredID"] = .string(preferredID)
+        }
+        return p
+    }
+}
+
+struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "delegate", abstract: "Dispatch an explicit task once. Supply either an associated ID and binding, or a new title and plugin.")
+    @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID
+    @Option(name: .customLong("request-id"), transform: parseOrbieUUID) var requestID: UUID
+    @Option var id: String?
+    @Option(name: .customLong("source-message-id"), help: "For continuation, require the original search hit's message and conversation.", transform: parseOrbieUUID) var sourceMessageID: UUID?
+    @Option(name: .customLong("conversation-id")) var conversationID: String?
+    @Option(name: .customLong("runtime-id")) var runtimeID: String?
+    @Option var title: String?
+    @Option(name: .customLong("plugin-id")) var pluginID: String?
+    @Option(name: .customLong("provider-id")) var providerID: String?
+    @Option var directory: String
+    @Option var text: String
+    @Flag var notify = false
+    @Flag var summarize = false
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.delegate"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard directory.hasPrefix("/"), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 32_000 else {
+            throw ValidationError("Supply an absolute directory and nonempty brief up to 32 KB.")
+        }
+        var p: [String: JSONValue] = [
+            "parentMessageID": .string(parentMessageID.uuidString), "requestID": .string(requestID.uuidString),
+            "text": .string(text), "directory": .string(directory), "notify": .bool(notify), "summarize": .bool(summarize),
+        ]
+        if let id, validOrbieAgentID(id), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil {
+            p["id"] = .string(id)
+            p["conversationID"] = .string(conversationID)
+            p["runtimeID"] = .string(runtimeID)
+            if let sourceMessageID {
+                p["sourceMessageID"] = .string(sourceMessageID.uuidString)
+            }
+        } else if let title, let pluginID, id == nil, conversationID == nil, runtimeID == nil, sourceMessageID == nil {
+            p["title"] = .string(title)
+            p["pluginID"] = .string(pluginID)
+            if let providerID {
+                p["providerID"] = .string(providerID)
+            }
+        } else {
+            throw ValidationError("Use --id with --conversation-id and --runtime-id, or --title with --plugin-id.")
+        }
+        return p
     }
 }
 

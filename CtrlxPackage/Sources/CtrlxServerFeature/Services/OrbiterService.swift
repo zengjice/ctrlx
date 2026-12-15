@@ -174,7 +174,7 @@ final class OrbiterService {
     }
 
     @discardableResult
-    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil, reuseCreation: Bool = false, vocabularyTask: VocabularyOrbiterTask? = nil) async throws -> String {
+    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil, reuseCreation: Bool = false, vocabularyTask: VocabularyOrbiterTask? = nil, delegatedMessageID: UUID? = nil) async throws -> String {
         try await begin()
         defer { finishOperation() }
         var draft = configuration ?? self.draft
@@ -192,7 +192,7 @@ final class OrbiterService {
                 reuseCreation, let creation = existing.creation,
                 creation.pluginID == pluginID, creation.providerID == providerID,
                 creation.title == draft.title, creation.directory == draft.directory,
-                creation.initialInput == text, creation.vocabularyTask == vocabularyTask, !fork else {
+                creation.initialInput == text, creation.vocabularyTask == vocabularyTask, creation.delegatedMessageID == delegatedMessageID, !fork else {
                 throw AgentWorkflowError("This creation ID is already recorded. Check the existing Orbiter before retrying.")
             }
             return existing.id
@@ -212,7 +212,7 @@ final class OrbiterService {
         guard source == nil || (source?.pluginID == pluginID && source?.readiness == .ready && UUID(uuidString: source?.conversationID ?? "") != nil) else {
             throw AgentWorkflowError("Fork requires a ready, verified conversation with the same engine. Choose New Conversation to use another engine.")
         }
-        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text, vocabularyTask: vocabularyTask)
+        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text, vocabularyTask: vocabularyTask, delegatedMessageID: delegatedMessageID)
         var record = OrbiterRecord(creation: creation, sourceAgentID: source?.agentID, draft: text)
         record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
         updated.agents.append(record)
@@ -263,7 +263,7 @@ final class OrbiterService {
         try await send(id, text: drafts[id] ?? "", messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
-    func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil) async throws {
+    func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil, delegationParent: UUID? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
         try await begin()
         defer { finishOperation() }
         if let saved = try await interaction.store.message(messageID) {
@@ -298,6 +298,16 @@ final class OrbiterService {
                 throw AgentWorkflowError("The Orbiter conversation changed. Refresh before sending.")
             }
         }
+        if delegationParent != nil {
+            guard let expected, expected.matchesBinding(current) else { throw AgentWorkflowError("The delegated Agent process or conversation changed.") }
+            if consumesDraft {
+                guard record.messageIDs.isEmpty, record.creation?.delegatedMessageID == messageID, drafts[id] == text else {
+                    throw AgentWorkflowError("The first Orbiter draft changed. Nothing was sent.")
+                }
+            } else if let draft = drafts[id], !draft.isEmpty {
+                throw AgentWorkflowError("Review the unsent Orbiter draft before delegating.")
+            }
+        }
         if let automaticRetryOf {
             guard record.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbiter message replaced the failed request. Nothing was retried.") }
         }
@@ -305,7 +315,7 @@ final class OrbiterService {
         message.retryOf = automaticRetryOf
         record.messageIDs.append(message.id)
         try await replace(record)
-        try await interaction.send(message, inputClaim: inputClaim)
+        try await interaction.send(message, inputClaim: inputClaim, validate: validate)
         if consumesDraft, try await interaction.store.message(message.id)?.status != .failed, drafts[id] == text {
             drafts[id] = ""
         }

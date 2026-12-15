@@ -74,7 +74,7 @@ including follow-up review fixes. No production deployment has occurred.
 The [Orbie global Agent design](global-agent-design.md) prioritizes finding and
 continuing work, selection-based delegation and a Mac global entry point. Orbie
 and Orbiters reuse ordinary tmux Agent lifecycles, New Agent and native Fork.
-The [Orbie work context and delegation proposal](orbie-work-context-and-delegation.md)
+The [Orbie work context and delegation guide](orbie-work-context-and-delegation.md)
 covers finding prior work, tracking explicit delegation and returning verified
 replies to the original request. It includes evaluation cases for each step.
 The [mixed-reply rendering design](v3.1.0/orbie/RICH_CONTENT_RENDERING.md) records

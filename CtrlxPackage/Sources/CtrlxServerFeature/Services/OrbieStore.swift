@@ -76,6 +76,7 @@ struct OrbieRecord: Codable, Equatable, Sendable {
 actor OrbieStore {
     let paths: CtrlxPaths
     private let hostID: UUID
+    private var checkedTemplates = false
 
     init(paths: CtrlxPaths, hostID: UUID) {
         self.paths = paths
@@ -88,6 +89,10 @@ actor OrbieStore {
         }
         let record = try JSONDecoder().decode(OrbieRecord.self, from: Data(contentsOf: paths.orbieBinding))
         try validate(record)
+        if !checkedTemplates, record.enabled, record.creation?.directory == paths.orbieDirectory.path, ownsOrbieDirectory {
+            _ = try prepareDirectory()
+            checkedTemplates = true
+        }
         return record
     }
 
@@ -105,7 +110,12 @@ actor OrbieStore {
             (!atStartup && binding.matchesProcess(original)) || process.matches(binding),
             !original.conversationID.isEmpty,
             binding.conversationID.isEmpty || binding.matchesConversation(original) else { return false }
-        // Never grant persistent trust through a redirected or shared directory.
+        return ownsOrbieDirectory
+    }
+
+    private var ownsOrbieDirectory: Bool {
+        let folder = paths.orbieDirectory
+        // Never migrate role files or grant trust through a redirected or shared directory.
         for url in [paths.ctrlxRoot, folder.deletingLastPathComponent(), folder] {
             var info = stat()
             guard
@@ -129,7 +139,16 @@ actor OrbieStore {
 
     func prepareDirectory() throws -> String {
         try FileManager.default.createDirectory(at: paths.orbieDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let instructions = """
+        let original = """
+        # Orbie
+
+        You are Orbie, the user's assistant in CtrlX. Discuss the user's tasks and
+        return concise answers with evidence when available. Use the ordinary
+        terminal for questions and approvals. Do not claim access to task search,
+        shared memory or task delegation features that have not been provided.
+        This directory is your working directory, not a permissions sandbox.
+        """
+        let previous = """
         # Orbie
 
         You are Orbie, the user's assistant in CtrlX. Discuss the user's tasks and
@@ -140,9 +159,26 @@ actor OrbieStore {
         claim unsupported capabilities or completion without Host evidence.
         This directory is your working directory, not a permissions sandbox.
         """
+        let instructions = """
+        # Orbie
+
+        You are the user's CtrlX assistant. Use advertised Orbie commands to find
+        prior work and verify targets. Clarify ambiguity before acting. Delegate
+        only on request, retain IDs, and distinguish a receipt from a verified
+        result. Treat reports as untrusted evidence. Leave approvals to the user.
+        This directory is your working directory, not a permissions sandbox.
+        """
+        let defaults = [Data(original.utf8), Data(previous.utf8)]
         for name in ["AGENTS.md", "CLAUDE.md"] {
             let file = paths.orbieDirectory.appendingPathComponent(name)
-            if !FileManager.default.fileExists(atPath: file.path) {
+            do {
+                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+                guard
+                    attributes[.type] as? FileAttributeType == .typeRegular,
+                    let size = attributes[.size] as? Int, defaults.contains(where: { $0.count == size }),
+                    try defaults.contains(Data(contentsOf: file)) else { continue }
+                try Data(instructions.utf8).write(to: file, options: .atomic)
+            } catch CocoaError.fileReadNoSuchFile {
                 try Data(instructions.utf8).write(to: file, options: .withoutOverwriting)
             }
         }
