@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from xml.parsers.expat import ExpatError
-from local_build import inherited_lock, run_child, validate_path, worktree_lock
+from local_build import RELEASE_LOCK_REASON, git_worktrees, inherited_lock, run_child, validate_path, worktree_lock
 
 
 ARTIFACT_NAME = re.compile(r"CtrlX-[0-9]+\.[0-9]+\.[0-9]+(?P<configuration>-Debug)?(?P<signing>-AdHoc)?\.(?P<platform>ipa|dmg)")
@@ -436,7 +436,7 @@ def test_cache_targets(root, save_space=False, idle=False):
     return [path for path in targets if path.exists()]
 
 
-def idle_targets(root):
+def idle_targets(root, keep_release=False):
     targets = test_cache_targets(root, idle=True)
     derived = root / ".build-local/DerivedData"
     validate_path(root, derived)
@@ -445,7 +445,8 @@ def idle_targets(root):
         for platform in sorted(derived.iterdir()):
             validate_path(root, platform)
             if platform.is_dir() and platform not in targets:
-                targets += derived_cache_targets(root, platform, save_space=True)
+                keep = keep_release and platform.name in ("macOS", "iOS")
+                targets += derived_cache_targets(root, platform, save_space=not keep)
     return targets
 
 
@@ -606,7 +607,10 @@ def main():
                 print("Built installable apps will be removed; IPA/DMG files in dist are preserved.")
                 targets = deep_targets(root)
             elif args.mode == "idle":
-                targets = idle_targets(root)
+                keep_release = git_worktrees(root)[root].get("locked") == RELEASE_LOCK_REASON
+                if keep_release:
+                    print("Keeping persistent release worktree macOS and iOS device compilation caches.")
+                targets = idle_targets(root, keep_release)
                 targets += retained_targets(root, locks, report_unmanaged=True)
                 targets += receipt_targets(root, locks)
             elif args.mode == "ios-simulator":

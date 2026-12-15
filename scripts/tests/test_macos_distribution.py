@@ -135,7 +135,7 @@ class DistributionTests(unittest.TestCase):
                 notary.notarize(artifact, profile, report)
             command.assert_not_called()
 
-    def test_browser_cache_refreshes_copied_sdk_runtime_files(self):
+    def test_signed_browser_cache_checks_inputs_and_always_verifies_a_hit(self):
         scripts = self.root / 'scripts'
         scripts.mkdir()
         for name in ('build-agent-browser.sh', 'common.sh', 'local_build.py'):
@@ -154,6 +154,7 @@ class DistributionTests(unittest.TestCase):
         pins = dict(re.findall(r"^AB_(VERSION|COMMIT)='([^']+)'", browser.read_text(), re.MULTILINE))
         (sdk / 'include/cef_version.h').write_text(
             f'#define CEF_VERSION "{pins["VERSION"]}"\n#define CEF_COMMIT_HASH "{pins["COMMIT"]}"\n')
+        license = self.code(self.root / 'CtrlxPackage/AgentBrowser/ThirdParty/agent-browser-LICENSE.txt')
         # The framework copy is POST_BUILD. An unchanged runtime target does not run it again.
         cmake = '''set -eu
 if [ "$1" = --version ]; then echo cmake; exit 0; fi
@@ -171,23 +172,42 @@ fi'''
             tool.write_text('#!/bin/sh\n' + command + '\n')
             tool.chmod(0o755)
         (scripts / 'prepare-agent-browser-engine.sh').write_text('echo prepare\n')
-        (scripts / 'macos_signing.py').write_text('import sys\nprint(sys.argv[1])\n')
+        (scripts / 'macos_signing.py').write_text(
+            'import os, sys\nprint(sys.argv[1])\nif os.getenv("FAIL_VERIFY") and sys.argv[1] == "verify": sys.exit(19)\n')
         env = dict(os.environ, PATH=f'{scripts}:{os.environ["PATH"]}', CTRLX_CEF_SDK_ROOT=str(sdk),
                    CTRLX_AGENT_BROWSER_SIGN_IDENTITY='A' * 40, CTRLX_MAC_DISTRIBUTION='developer-id',
                    CTRLX_MAC_DEVELOPMENT_TEAM='TEAM')
 
-        def build():
+        def run(operation, status=0):
             result = subprocess.run(['bash', browser], env=env, cwd=self.root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result)
-            self.assertIn('sign', result.stdout.splitlines())
+            self.assertEqual(result.returncode, status, result)
+            self.assertIn(operation, result.stdout.splitlines())
+            self.assertEqual('prepare' in result.stdout.splitlines(), operation == 'sign')
+            self.assertEqual('build' in result.stdout.splitlines(), operation == 'sign')
 
-        build()
+        run('sign')
+        run('verify')
+        env['FAIL_VERIFY'] = '1'
+        run('verify', 19)
+        del env['FAIL_VERIFY']
         for name in runtime_files:
             with self.subTest(name=name):
                 self.assertEqual((copied / name).read_text(), 'v1')
                 (framework / name).write_text('v2')
-                build()
+                run('sign')
                 self.assertEqual((copied / name).read_text(), 'v2')
+                run('verify')
+        env['CTRLX_AGENT_BROWSER_SIGN_IDENTITY'] = 'B' * 40
+        run('sign')
+        self.code(self.root / '.build-local/agent-browser/Embedded/changed.dylib')
+        run('sign')
+        license.write_text('updated notice')
+        run('sign')
+        self.code(self.root / 'CtrlxPackage/Sources/CtrlxBrowserBridge/include/CtrlxBrowserBridge.h')
+        run('sign')
+        self.code(sdk / 'include/changed.h')
+        run('sign')
+        run('verify')
 
     def test_archive_blocks_development_mode_and_failed_native_verification(self):
         embedded = self.root / '.build-local/agent-browser/Embedded'

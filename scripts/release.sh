@@ -33,8 +33,11 @@ case "$CTRLX_MAC_SIGNING_IDENTITY" in
     'Developer ID Application: '*) ;;
     *) log_error 'Formal releases require a Developer ID Application identity.' ;;
 esac
-security find-identity -v -p codesigning | grep -F "\"$CTRLX_MAC_SIGNING_IDENTITY\"" >/dev/null \
-    || log_error 'The configured Developer ID identity and private key are unavailable.'
+# Certificate renewals can retain the same display name. Key native caches by the actual certificate.
+NATIVE_SIGN_IDENTITY="$(security find-identity -v -p codesigning \
+    | awk -v name="\"$CTRLX_MAC_SIGNING_IDENTITY\"" 'index($0, name) {print $2}' | sort -u)"
+[[ "$NATIVE_SIGN_IDENTITY" =~ ^[0-9a-fA-F]{40}$ ]] \
+    || log_error 'Expected exactly one matching Developer ID certificate and private key.'
 # Fail before compiling if authentication is missing. Passwords stay in Keychain.
 xcrun notarytool history --keychain-profile "$CTRLX_NOTARYTOOL_PROFILE" --output-format json >/dev/null
 
@@ -103,13 +106,14 @@ trap cleanup_release_workspace EXIT
 
 mkdir -p "$DIST_DIR" "$SOURCE_PACKAGES" "$PACKAGE_ROOT/root"
 export CTRLX_MAC_DISTRIBUTION=developer-id
-export CTRLX_AGENT_BROWSER_SIGN_IDENTITY="$CTRLX_MAC_SIGNING_IDENTITY"
-export CTRLX_DEVICE_INSTALLER_SIGN_IDENTITY="$CTRLX_MAC_SIGNING_IDENTITY"
+export CTRLX_AGENT_BROWSER_SIGN_IDENTITY="$NATIVE_SIGN_IDENTITY"
+export CTRLX_DEVICE_INSTALLER_SIGN_IDENTITY="$NATIVE_SIGN_IDENTITY"
 if [ "$RESUMING" = false ]; then
 bash "$SCRIPT_DIR/build-device-installer.sh"
 bash "$SCRIPT_DIR/build-agent-browser.sh"
 
 log_info "Archiving CtrlX $VERSION ($SOURCE_REVISION)"
+# Warm archive builds must finish linking Swift package objects before the app link.
 xcodebuild archive \
     -workspace "$WORKSPACE" \
     -scheme "$SCHEME" \
@@ -123,6 +127,7 @@ xcodebuild archive \
     -skipPackagePluginValidation \
     COMPILER_INDEX_STORE_ENABLE=NO \
     INDEX_ENABLE_DATA_STORE=NO \
+    EAGER_LINKING=NO \
     CTRLX_BUILD_STAMP="$BUILD_STAMP" \
     CTRLX_SOURCE_REVISION="$SOURCE_REVISION" \
     ARCHS=arm64 \

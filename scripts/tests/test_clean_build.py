@@ -960,6 +960,14 @@ class BuildCleanupTests(unittest.TestCase):
                 self.assertNotIn("COMPILATION_CACHE_ENABLE_CACHING=NO", source)
                 self.assertNotIn("clean-build.py\" deep", source)
 
+    def test_formal_archive_keeps_compiler_cache_and_waits_for_package_objects(self):
+        source = (SCRIPTS / "release.sh").read_text()
+        archive = source[source.index("xcodebuild archive"):source.index("xcodebuild -exportArchive")]
+        self.assertIn('DERIVED_DATA="$PROJECT_ROOT/.build-local/DerivedData/macOS"', source)
+        self.assertIn('-derivedDataPath "$DERIVED_DATA"', archive)
+        self.assertIn('-clonedSourcePackagesDirPath "$SOURCE_PACKAGES"', archive)
+        self.assertIn("EAGER_LINKING=NO", archive)
+
     def test_packaging_prunes_only_after_metadata_is_written(self):
         for name, variable, platform in (("package-local-ios.sh", "IPA_PATH", ' iOS "$SAVE_SPACE"'),
                                          ("package-local-macos.sh", "DMG_PATH", ' macOS "$SAVE_SPACE"'),

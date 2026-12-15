@@ -14,6 +14,9 @@ Choose the workflow that matches the task:
 
 ## Formal macOS release
 
+Start in the [persistent release worktree](#persistent-release-worktree) for
+recurring releases. Use the selected checkout for all five steps.
+
 1. Update `Config/Shared-Base.xcconfig`, version docs and `MODIFICATIONS.md`.
    Increment `CURRENT_PROJECT_VERSION` for each newly distributed build, even
    when `MARKETING_VERSION` changes; do not reset it to 1. Keep the app and
@@ -23,8 +26,8 @@ Choose the workflow that matches the task:
 2. Run boundary checks, relevant tests and isolated native-runtime acceptance.
    Mac-only releases do not build the iOS Simulator unless explicitly requested.
 3. Commit from the selected worktree and create `v<version>` at that exact commit.
-4. Copy `.env.example` to the selected root environment file and configure the
-   signing identity, notary profile and owned download URL.
+4. On first use, copy `.env.example` to the selected root environment file and
+   configure the signing identity, notary profile and owned download URL.
 5. Run the zero-parameter `./scripts/release.sh`.
 
 The script refuses dirty or untagged source, missing Developer ID identities or
@@ -67,6 +70,8 @@ daily maintenance loop and the explicit **Check Again** action trigger a check.
 
 Formal archives reuse this worktree's Mac DerivedData and package downloads.
 They target arm64, matching the Apple Silicon-only CEF distribution.
+The archive command sets `EAGER_LINKING=NO` so the App link waits for Swift
+package objects on warm builds. Other build configurations keep their settings.
 When development continues concurrently, use
 `CTRLX_RELEASE_PREPARE_ONLY=1 ./scripts/release.sh` to stop after signing and preparing the ZIP. Copy the
 retained state/App/ZIP and notary reports into a clean checkout of the exact
@@ -89,6 +94,44 @@ The simulator build scripts sign both `CtrlxSimulatorHost` and the pinned
 accessibility and profile changes in the signed candidate before distribution.
 Agent Browser archives require the Developer ID mode and verified nested code;
 plain development archives remain blocked. See `docs/agent-browser.md`.
+
+### Persistent release worktree
+
+Run the following from the primary checkout to prepare the committed tip of
+`main`. Local edits in the primary checkout stay there.
+
+```bash
+release_root="$(python3 scripts/release-worktree.py --prepare main)" && cd "$release_root"
+```
+
+The first run creates a detached `.worktrees/release` under the primary checkout.
+To retain an existing clean detached release directory instead, register it
+**before** the first run with `python3 scripts/release-worktree.py --adopt NAME`,
+where `NAME` is its directory name under `.worktrees/`. Registration uses
+`git worktree lock` with the reason `CtrlX persistent release worktree`.
+Keep the directory name `release` across versions. Native prefixes, CMake and
+Xcode build outputs can contain absolute paths.
+
+Use `--path` to locate the registered checkout without switching or
+`--prepare v<version>` for an existing tag. The helper prints only the path on
+stdout. It refuses a busy build, a dirty checkout, another branch's worktree
+or a switch that would strand a detached commit. Finish any active publication
+before switching. The helper does not create commits or tags, push, build or
+publish. Supply the same path to the private publisher's `--root` option.
+
+Provision ignored signing configuration once in that checkout. Keep
+`.build-local/SourcePackages`, `DerivedData`, `device-installer` and
+`agent-browser` there between releases. Keep development signing in a separate
+checkout. The native helpers use the selected Developer ID certificate's
+fingerprint. Before running CMake the browser script checks source, toolchain,
+SDK, signing inputs and signed output hashes. A match still requires fresh
+signature verification. Archive, export, final signing and notarization checks
+remain in effect.
+
+Use `housekeeping` for routine cleanup, including when checked out at an older
+tag whose cleaner predates this workflow. To retire this checkout deliberately,
+stop builds and publication and run `git worktree unlock "$release_root"` from
+the primary checkout. This unregisters the path and keeps its files.
 
 ## Publish only the macOS package
 
@@ -367,7 +410,7 @@ scan another worktree; `system-temp` has a separate current-user scope and lock.
 | `housekeeping` | Explicitly completed backups/diagnostics and verified public-download copies | Build caches and unmarked evidence |
 | `retained` | Older completed verification copies and install backups | Two completed inactive copies per kind; active, failed and unmarked copies |
 | `receipts` | Public-download copies with a successful receipt and matching hash | Distribution packages, reports and unmatched copies |
-| `idle` | Compilation caches, indexes, redundant dependencies, older managed copies and verified downloads | Signed apps, Swift Build products, packages and shared downloads |
+| `idle` | Compilation caches, indexes, redundant dependencies, older managed copies and verified downloads | Signed apps, Swift Build products, packages, shared downloads and the registered release worktree's Mac/iOS device compilation caches |
 | `ios-simulator` | Compilation caches, indexes and redundant dependencies in the standard `.build-local/DerivedData/iOS-Simulator` | Mac/device caches, built apps, packages, shared downloads and other DerivedData paths |
 | `deep` | Known worktree build/cache directories, including built apps and downloaded build dependencies | `dist/`, signing config, installed apps, browser profiles and `.build-local/cef-sdk/` |
 | `system-temp` | Allowlisted stale macOS signing clones, legacy E2E compilation caches and old empty updater directories | Active/recent clones, two inactive clones per bundle ID, products and nonempty updater data |
@@ -491,7 +534,9 @@ dependency copies, including the legacy layout directly under
 retention as packaging. Signed apps in DerivedData, Swift Build products, IPA/DMG
 files, dependency downloads, Chromium SDKs and signing configuration remain.
 It does not scan other worktrees or automatically decide which ones are idle.
-The next build recompiles; the kept dependency caches remain reusable.
+In the [registered release worktree](#persistent-release-worktree), `idle`
+preserves the macOS and iOS device compilation caches. Explicit `deep` or
+`--save-space` cleanup still removes the corresponding caches.
 
 ### macOS user temporary caches
 
