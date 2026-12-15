@@ -207,6 +207,11 @@ public protocol AgentWorkflowProviding: Actor {
     ) -> any AgentWorkflowTranscriptParser
 }
 
+/// Only opt in when a single "0" skips a recognizable post-failure survey.
+public protocol AgentWorkflowRetryFeedbackProviding: AgentWorkflowProviding {
+    nonisolated func isSkippableRetryFeedback(_ lines: [String]) -> Bool
+}
+
 public extension AgentWorkflowProviding {
     nonisolated func isSkippableStartupUpdate(_: [String]) -> Bool {
         false

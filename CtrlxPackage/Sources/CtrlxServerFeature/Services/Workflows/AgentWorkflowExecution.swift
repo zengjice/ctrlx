@@ -726,8 +726,10 @@ struct AgentWorkflowExecution: Sendable {
             let invocation = run.invocations[index]
             guard
                 let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
-                let live = run.definition.instance(for: node.agentInstanceID, in: run.instances),
-                run.instance(for: invocation)?.matchesBinding(live) != true else { continue }
+                let live = run.definition.instance(for: node.agentInstanceID, in: run.instances) else { continue }
+            if let bound = run.instance(for: invocation), bound.matchesBinding(live), bound.paneID == live.paneID {
+                continue
+            }
             run.invocations[index].instance = live
             run.invocations[index].delivery.toAgentID = live.id
             updated = true

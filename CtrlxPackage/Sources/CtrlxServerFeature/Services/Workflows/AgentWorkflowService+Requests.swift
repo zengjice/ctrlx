@@ -28,7 +28,7 @@ extension AgentWorkflowService {
                 run.instances.contains { $0.workspacePane.isSamePane(as: pane) }
             }
             if let run = matches.first(where: { !$0.status.isTerminal }) ?? matches.first {
-                response.run = try AgentWorkflowRunState(run, currentInstances: archive.instances)
+                response.run = await runState(run, in: archive)
             }
         case let .catalog(offset):
             let instances = offset == 0 ? try await refreshInstancesCatalog() : archive.instances
@@ -54,13 +54,16 @@ extension AgentWorkflowService {
             }
             response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .runs(offset):
-            response.runs = try Self.page(archive.runs.reversed().map { AgentWorkflowRunSummary($0, includingAgents: true) }, offset: offset)
+            let configuration = await retryConfiguration()
+            response.runs = try Self.page(archive.runs.reversed().map {
+                AgentWorkflowRunSummary($0, includingAgents: true, automaticRetry: retryStatus(for: $0, in: archive, configuration: configuration))
+            }, offset: offset)
         case let .run(id):
-            response.run = try AgentWorkflowRunState(Self.run(id, in: archive), currentInstances: archive.instances)
+            response.run = try await runState(Self.run(id, in: archive), in: archive)
         case let .acknowledgeNotification(runID, eventID):
             try await acknowledgeNotification(runID: runID, eventID: eventID)
             let current = try await snapshot()
-            response.run = try AgentWorkflowRunState(Self.run(runID, in: current), currentInstances: current.instances)
+            response.run = try await runState(Self.run(runID, in: current), in: current)
         case let .runDefinition(id):
             response.definition = try Self.run(id, in: archive).definition
         case let .invocations(runID, offset):
@@ -111,6 +114,11 @@ extension AgentWorkflowService {
             throw AgentWorkflowError("The workflow response is too large. Read its input or result separately.")
         }
         return response
+    }
+
+    private func runState(_ run: AgentWorkflowRun, in archive: AgentWorkflowArchive) async -> AgentWorkflowRunState {
+        let retry = run.status == .paused ? await retryStatus(for: run, in: archive, configuration: retryConfiguration()) : nil
+        return .init(run, currentInstances: archive.instances, automaticRetry: retry)
     }
 
     private static func run(_ id: UUID, in archive: AgentWorkflowArchive) throws -> AgentWorkflowRun {

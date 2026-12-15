@@ -55,6 +55,9 @@ struct AgentWorkflowAgentListView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(run.summary.name)
                                     Text(run.progressDetail).font(.caption).foregroundStyle(.secondary)
+                                    if endpoint.isConnected, let retry = run.summary.automaticRetry {
+                                        AgentWorkflowRetryLabel(status: retry).font(.caption)
+                                    }
                                     if let issue = run.summary.issue {
                                         Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                     }

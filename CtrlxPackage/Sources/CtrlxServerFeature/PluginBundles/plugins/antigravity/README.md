@@ -7,6 +7,12 @@ below require bridge **0.2.2**. Update the native CtrlX plugin after updating
 the app; agy 1.5.27 reloads its hooks and rules on the next turn without a restart.
 Older native versions may require a restart at a safe task boundary.
 
+Plugin 0.2.4 refreshes the always-on file reference rule. Use inline code
+with both angle brackets, for example `<repo:outputs/movie.mp4>`. List files
+one per line outside tables. Without the backticks, agy can hide the brackets
+and truncate table links. The updated CtrlX terminal also recognizes complete
+underlined targets. Explicit reinstall refreshes same-version native skills.
+
 ## Available capabilities
 
 - Agent discovery (`agy` process), launch, settings and native plugin installation.

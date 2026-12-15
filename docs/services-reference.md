@@ -2035,6 +2035,20 @@ Continue. Existing safeguards still require a verified failed native turn, a
 ready Agent and valid authorization, with at most three retries after 10, 30 and
 60 seconds. Manual pauses, uncertain submissions, authentication/permission
 failures and exhausted quotas remain excluded from these transient-error retries.
+The Antigravity network rule covers both its friendly warning and the raw
+`generating and executing: request failed: Post "https://…": EOF` Stop error,
+including `unexpected EOF`. The connection rule covers other such HTTP request
+errors. A bare EOF is insufficient. Once a retry is due, the Host can skip a
+verified Antigravity rating menu with a single literal `0` and no Return. It
+checks the same process, conversation and unchanged terminal twice before the
+write, then requires a fresh empty composer before resuming. Human input after
+failure invalidates the automatic input claim. Each branch retains its claim
+and verified process, conversation and tmux pane through delivery, even when
+another branch resumes automatically. Replacing the target requires manual
+Continue. Exit and Resume binds the verified replacement process after it
+restores the original conversation. Run summaries expose the Host's
+earliest retry time or the reason for waiting alongside the original error.
+
 Known native login-expiry messages have the separate bounded **Exit and Resume**
 recovery described below; enabling a retry rule does not broaden that matcher.
 

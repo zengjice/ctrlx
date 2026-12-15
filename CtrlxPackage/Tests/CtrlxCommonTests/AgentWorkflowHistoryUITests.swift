@@ -287,7 +287,7 @@
             }
         }
 
-        @Test(arguments: [false, true], [AgentWorkflowRunStatus.running, .completed])
+        @Test(arguments: [false, true], [AgentWorkflowRunStatus.running, .paused, .completed])
         func agentPopoverRowsFitTheirContent(toolbar: Bool, status: AgentWorkflowRunStatus) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
@@ -297,11 +297,17 @@
             let definition = AgentWorkflowDefinition(name: "Agent workflow row fixture", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id).resolvingAgents(in: [instance])
             var run = AgentWorkflowRun(definition: definition, instances: [instance], createdAt: Date(), authorizationExpiresAt: .distantFuture)
             run.status = status
+            var retry: AgentWorkflowRetryStatus?
+            if status == .paused {
+                run.issue = #"generating and executing: request failed: Post "https://api.example.org/v1internal:streamGenerateContent?alt=sse": EOF"#
+                retry = toolbar ? .init("Automatic retry 1/3", notBefore: Date().addingTimeInterval(10))
+                    : .init("The matching retry rule is disabled for this Agent on the Host.")
+            }
             let endpoint = AgentWorkflowEndpoint(id: "row-fixture", name: "Host", connected: { true }, supported: { true }) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .terminal,
-                     .run: response.run = .init(run, currentInstances: [instance])
+                     .run: response.run = .init(run, currentInstances: [instance], automaticRetry: retry)
                 case .definitions:
                     try await Task.sleep(for: .milliseconds(150))
                     response.definitions = .init(items: [.init(definition, includingAgents: true)], nextOffset: nil)
@@ -336,6 +342,11 @@
                     list.rowView(atRow: index, makeIfNecessary: true).map { element(identifier, in: $0) != nil } == true
                 })
                 #expect(list.rect(ofRow: row).height >= 56, "The actual list row must contain its multiline label and control: \(identifier)")
+                if identifier == runID, let retry {
+                    let button = try #require(element(runID, in: content))
+                    let label = try #require(attribute("accessibilityLabel", from: button) as? String)
+                    #expect(label.contains(retry.message) && label.contains("request failed"))
+                }
             }
         }
 

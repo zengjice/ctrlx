@@ -15,25 +15,48 @@ enum AgentWorkflowRetryPolicy {
         }
     }
 
+    enum Decision {
+        case inactive
+        case blocked(String)
+        case eligible(Candidate)
+    }
+
     static func candidate(in run: AgentWorkflowRun, configuration: AgentWorkflowRetryConfiguration = .init()) -> Candidate? {
-        guard run.status == .paused, run.automaticRetrySuppressed != true, let issue = run.issue else { return nil }
+        guard case let .eligible(candidate) = decision(in: run, configuration: configuration) else { return nil }
+        return candidate
+    }
+
+    static func decision(in run: AgentWorkflowRun, configuration: AgentWorkflowRetryConfiguration) -> Decision {
+        guard run.status == .paused, let issue = run.issue else { return .inactive }
         var latest: [UUID: AgentWorkflowInvocation] = [:]
         for call in run.invocations where call.round == run.round && run.activeNodeIDs.contains(call.nodeID) {
             latest[call.nodeID] = call
         }
-        guard !latest.values.contains(where: { [.writing, .awaitingAcceptance, .uncertain].contains($0.status) }) else { return nil }
         let failures = latest.values.filter { $0.status == .failed }
-        guard
-            !failures.isEmpty, failures.contains(where: { $0.issue == issue }),
-            failures.allSatisfy({ failure in
-                guard failure.nativeTurnID != nil, let reason = failure.issue else { return false }
-                return isTransient(reason, pluginID: run.instance(for: failure)?.pluginID, configuration: configuration)
-            }) else { return nil }
+        guard failures.contains(where: { $0.issue == issue }) else { return .inactive }
+        guard run.automaticRetrySuppressed != true else { return .blocked("Automatic retry paused. Continue manually.") }
+        guard !latest.values.contains(where: { [.writing, .awaitingAcceptance, .uncertain].contains($0.status) }) else {
+            return .blocked("Automatic retry requires confirmed submissions for all active steps.")
+        }
+        for failure in failures {
+            guard let turn = failure.nativeTurnID, !turn.isEmpty, let reason = failure.issue else {
+                return .blocked("Automatic retry requires a verified failed Agent turn.")
+            }
+            let pluginID = run.instance(for: failure)?.pluginID
+            guard isTransient(reason, pluginID: pluginID, configuration: configuration) else {
+                if isTransient(reason, configuration: .init(enabledRules: Set(AgentWorkflowRetryRule.allCases))) {
+                    return .blocked("The matching retry rule is disabled for this Agent on the Host.")
+                }
+                return .blocked("Automatic retry is unavailable for this failure. Check the Agent before continuing.")
+            }
+        }
         let attempt = failures.map { failure in
             run.invocations.filter { $0.round == run.round && $0.nodeID == failure.nodeID && $0.status == .failed }.count
         }.max() ?? 0
-        guard delays.indices.contains(attempt - 1) else { return nil }
-        return Candidate(invocationIDs: Set(failures.map(\.id)), controlRevision: run.controlRevision, attempt: attempt)
+        guard delays.indices.contains(attempt - 1) else {
+            return .blocked("Automatic retry limit reached for this round. Continue manually.")
+        }
+        return .eligible(Candidate(invocationIDs: Set(failures.map(\.id)), controlRevision: run.controlRevision, attempt: attempt))
     }
 
     static func isTransient(_ reason: String, pluginID: String? = nil, configuration: AgentWorkflowRetryConfiguration = .init()) -> Bool {
@@ -52,6 +75,11 @@ enum AgentWorkflowRetryPolicy {
         guard !statusCodes.contains(where: { (400...499).contains($0) && $0 != 408 && $0 != 429 && !($0 == 400 && location) }) else { return false }
         if locationError {
             return location
+        }
+        // agy displays its friendly network warning but reports a raw HTTP
+        // transport error to Stop. A bare EOF can also be a local parse error.
+        if text.contains(#/\b(?:get|post|put|patch|delete|head) "https?://[^"\s]+": (?:unexpected )?eof$/#) {
+            return enabledRules.contains(text.contains("generating and executing: request failed:") ? .antigravityNetwork : .connection)
         }
         return enabledRules.contains { rule in
             switch rule {

@@ -206,6 +206,9 @@ private struct AgentWorkflowHostView: View {
                                         Text(run.name)
                                         runStatusLabel(run)
                                         runAgentsLabel(run)
+                                        if endpoint.isConnected, let retry = run.automaticRetry {
+                                            AgentWorkflowRetryLabel(status: retry).font(.caption)
+                                        }
                                         if let issue = run.issue {
                                             Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                         }

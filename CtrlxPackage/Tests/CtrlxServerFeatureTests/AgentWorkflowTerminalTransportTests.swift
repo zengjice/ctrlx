@@ -48,7 +48,8 @@ struct AgentWorkflowTerminalTransportTests {
             try validate { writes.withValue { $0 += 1 } }
         }, onFailure: { Issue.record("\($0)") })
         let paused = try await f.store.update(runID: f.invocation.delivery.runID) { $0.pause(reason: "Recovering the Agent") }
-        let run = try await f.store.resume(runID: paused.id, expectedRevision: paused.revision, roundLimit: nil, now: Date(), automaticInputClaims: [f.invocation.nodeID: gate.claim(paneID: f.instance.paneID)])
+        let input = AgentWorkflowStore.AutomaticInput(instance: f.instance, claim: gate.claim(paneID: f.instance.paneID))
+        let run = try await f.store.resume(runID: paused.id, expectedRevision: paused.revision, roundLimit: nil, now: Date(), automaticInputs: [f.invocation.nodeID: input])
         if scenario == "after-prepare" {
             try await delivery.transport.prepare(f.invocation, f.instance)
         }
@@ -68,6 +69,31 @@ struct AgentWorkflowTerminalTransportTests {
         }
         #expect(writes.value == (scenario == "manual-continue" ? 1 : 0))
         await delivery.transport.discard(f.invocation.id)
+    }
+
+    @Test(arguments: ["prepare", "write"])
+    func automaticInputCannotFollowADifferentTmuxPane(stage: String) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let gate = AgentWorkflowInputGate()
+        let input = AgentWorkflowStore.AutomaticInput(instance: f.instance, claim: gate.claim(paneID: f.instance.paneID))
+        let paused = try await f.store.update(runID: f.invocation.delivery.runID) { $0.pause(reason: "Recovering the Agent") }
+        _ = try await f.store.resume(runID: paused.id, expectedRevision: paused.revision, roundLimit: nil, now: Date(), automaticInputs: [f.invocation.nodeID: input])
+        var replacement = f.instance
+        replacement.paneID = "%100"
+        let transport = AgentWorkflowTerminalTransport(
+            store: f.store, gate: gate, temporaryDirectory: f.root.appendingPathComponent("input"),
+            inspect: { [replacement] _ in replacement }, submit: { _, _, _, _, _ in Issue.record("Unexpected submission") },
+            onFailure: { Issue.record("\($0)") }
+        ).transport
+        if stage == "prepare" {
+            await #expect(throws: AgentWorkflowError.self) { try await transport.prepare(f.invocation, replacement) }
+        } else {
+            try await transport.prepare(f.invocation, f.instance)
+            try await markWriting(f)
+            await #expect(throws: AgentWorkflowInputNotWritten.self) { try await transport.write(f.invocation, f.instance) }
+        }
+        await transport.discard(f.invocation.id)
     }
 
     @Test(arguments: [false, true])

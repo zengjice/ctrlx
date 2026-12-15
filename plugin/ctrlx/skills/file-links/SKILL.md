@@ -5,33 +5,37 @@ description: Use CtrlX repo references for local files and image/QR previews, in
 
 # Workspace file references
 
-CtrlX opens local files from inline-code references: `<repo:outputs/report.pdf>`.
-Use this format for outputs and source locations, including when another skill
-suggests `file://`, a local Markdown link or an absolute-path image embed.
+For each local output or source location, write one CtrlX workspace marker
+as **inline code** in your reply. Copy this raw
+Markdown pattern, including the single backtick (U+0060) on EACH side of the
+angle brackets. Omit the example fence.
 
-Write each reference as one complete inline-code marker, for example
-`<repo:outputs/report.pdf>`. Never emit bare `repo:outputs/report.pdf`, put the
-reference in a Markdown link target, or append a duplicate link in parentheses.
-Before sending, check that every reference retains both `<` and `>` inside its
-code span; fix the reply itself, not the user's files.
+```text
+- Video `<repo:outputs/movie.mp4>`
+- Cover `<repo:outputs/cover.jpg>`
+- Notes `<repo:outputs/发布文案.md>`
+```
 
-- Link existing items inside the **current agent session's workspace** using
-  `repo:` even when the directory is not a Git repository. In Git, the root is
-  the current worktree root; outside Git, it is the Agent session's project/working
-  directory supplied in session context. Do not initialize Git just to make links.
-  Reuse evidence from your reads, writes or checks; verify only if unsure. If the
-  root is unknown, run `git -C <session-directory> rev-parse --show-toplevel`.
-  A "not a git repository" result can also mean unreadable Git metadata. Before
-  using the non-Git base, confirm there is no `.git` marker in the session
-  directory or its ancestors; worktree pointer files count too. Existing metadata
-  or a failed check means report the error, not switch roots. A shell command's
-  later `cd`
-  does not change this base. Do not substitute the primary checkout, parent/home
-  directory, or another machine/container's filesystem.
+Without the backticks, Markdown can hide the brackets and replace paths with
+numbered links. List deliverables one per line outside tables to avoid clipping.
+Never use bare paths, autolinks, Markdown link targets, duplicate parenthesized
+links, `file://` or absolute image embeds, even if another skill suggests them.
+Before sending, check each marker has all four delimiters in order (backtick,
+opening angle bracket, closing angle bracket, backtick). Repair the reply only.
+
+- Link existing items inside the **current agent session's workspace**.
+  Use the current Git worktree root or, outside Git, the Agent's project/working
+  directory from session context. Do not initialize Git to make links.
+  Reuse read/write evidence. Verify only if unsure. If the root is unknown,
+  run `git -C <session-directory> rev-parse --show-toplevel`.
+  "Not a git repository" can mean unreadable metadata. Before falling back,
+  check for `.git` markers (including files) in that directory and all ancestors.
+  If present or checks fail, report the error. Later `cd` commands do not change
+  the base. Never substitute the primary checkout, parent, home, another host
+  or a container's filesystem.
 - Use a root-relative path, never an absolute path, leading `./` or `..`.
   Root: `<repo:.>`. Folder: `<repo:outputs/final_films>` (one trailing `/` is accepted).
-  Keep both angle brackets and the complete marker on one source line; visual
-  wrapping is fine. Do not truncate it or hide it in a Markdown link target.
+  Keep each complete marker on one source line. Visual wrapping is fine.
   Put line/column numbers outside the marker: `<repo:src/main.swift>` (line 42).
 - Encode spaces and reserved characters with UTF-8 percent encoding:
   `<repo:outputs/John%27s%20report.pdf>`. Encode literal `%` as `%25`;
@@ -56,12 +60,10 @@ Reuse existing image bytes; prefer PNG/JPEG for new raster images. Save Mermaid
 as UTF-8 `.mmd` or `.mermaid` without fences. Do not create a Markdown wrapper
 solely to display one image or diagram.
 
-Mac and iOS clients with artifact previews open images, including UTF-8 SVG up to
-512 KiB, and Mermaid references directly in a zoomable preview. The user chooses when to open it; do not open
-browser tabs or switch their workspace just to display the artifact. Older
-clients continue opening the file in Files. Plain Mermaid code printed only in
-the terminal is not automatically rendered. Keep diagrams within 64 KiB and
-500 edges; images use the existing 8 MiB preview limit.
+Mac and iOS offer zoomable previews for images (8 MiB, UTF-8 SVG up to 512 KiB)
+and Mermaid files (64 KiB, 500 edges). Older clients open Files. Mermaid text
+alone in the terminal has no preview. Let the user open the artifact. Do not
+open browser tabs or switch workspaces to show it.
 
 For a document that combines prose, diagrams and images, save UTF-8 `.md` or
 `.markdown` and reference that file. Its preview renders Markdown, fenced

@@ -32,7 +32,7 @@ struct AgentWorkflowRunnerTests {
     private func fixture() async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-runner-\(UUID())")
         let hostID = UUID()
-        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("workflow.json"), hostID: hostID)
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: .init())
         let instances = try await store.reconcile((0..<3).map { index in
             .init(
                 pluginID: "codex",
