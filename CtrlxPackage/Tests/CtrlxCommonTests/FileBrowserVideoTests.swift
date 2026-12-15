@@ -100,6 +100,122 @@ struct FileBrowserVideoTests {
     }
 
     @Test
+    func sequentialReadsOverlapAndReuseOutOfOrderReplies() async throws {
+        let info = info(size: 2 * block + 7)
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var offsets: [Int] = []
+        var completed: [Int] = []
+        let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
+            guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected operation") }
+            offsets.append(offset)
+            if offset == 0 {
+                for await _ in gate {
+                    break
+                }
+            }
+            completed.append(offset)
+            let data = Data(repeating: UInt8(offset / self.block), count: min(self.block, info.size - offset))
+            return .chunk(.init(path: path, revision: revision, offset: offset, data: data))
+        }
+        let reader = try FileBrowserVideoReader(info: info, source: source)
+        let first = Task { try await reader.read(offset: 0, length: info.size) }
+        defer { first.cancel() }
+        try await waitUntil { completed == [block] }
+        #expect(offsets == [0, block], "A fast second block must not trigger a third request")
+        release.yield()
+        #expect(try await first.value == Data(repeating: 0, count: block))
+        #expect(try await reader.read(offset: 1, length: 1) == Data([0]))
+        // AVFoundation can probe a different range between two sequential reads.
+        #expect(try await reader.read(offset: 2 * block, length: 1, allowPrefetch: false) == Data([2]))
+        #expect(try await reader.read(offset: block + 3, length: .max) == Data(repeating: 1, count: block - 3))
+        #expect(try await reader.read(offset: 2 * block, length: .max) == Data(repeating: 2, count: 7))
+        #expect(offsets == [0, block, 2 * block])
+    }
+
+    @Test
+    func invalidPrefetchFailsOnlyWhenRequestedAndNeverEntersCache() async throws {
+        let reader = try FileBrowserVideoReader(info: info(size: 2 * block), source: FileBrowserSource(id: "remote", paneID: nil) { operation in
+            guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected operation") }
+            let data = Data(repeating: 1, count: self.block)
+            return .chunk(.init(path: path, revision: offset == 0 ? revision : "changed", offset: offset, data: data))
+        })
+        #expect(try await reader.read(offset: 0, length: .max).count == block)
+        await #expect(throws: FileBrowserError.self) { try await reader.read(offset: block, length: 1) }
+        #expect(reader.cachedBytes == block)
+    }
+
+    @Test(arguments: ["pause", "stop", "cancel"])
+    func unneededPrefetchIsCancelled(action: String) async throws {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var offsets: [Int] = []
+        var cancelled = false
+        let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
+            guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected operation") }
+            offsets.append(offset)
+            if offset == self.block {
+                for await _ in gate {
+                    break
+                }
+                cancelled = Task.isCancelled
+            }
+            return .chunk(.init(path: path, revision: revision, offset: offset, data: Data(repeating: 3, count: self.block)))
+        }
+        let reader = try FileBrowserVideoReader(info: info(size: 5 * block), source: source)
+        let loader = try FileBrowserVideoResourceLoader(reader: reader) { Issue.record("\($0)") }
+        defer { loader.stop() }
+        _ = try await reader.read(offset: 0, length: .max)
+        try await waitUntil { offsets.contains(block) }
+        switch action {
+        case "pause":
+            loader.setSuspended(true)
+        case "stop":
+            loader.stop()
+        default:
+            let next = Task { try await reader.read(offset: block, length: .max) }
+            try await waitUntil { offsets.contains(2 * block) }
+            next.cancel()
+            try await waitUntil { cancelled }
+            await #expect(throws: CancellationError.self) { try await next.value }
+        }
+        try await waitUntil { cancelled }
+        #expect(reader.cachedBytes == (action == "stop" ? 0 : block))
+    }
+
+    @Test
+    func seekDoesNotWaitForAnOldPrefetchOrOpenAThirdRead() async throws {
+        var oldRead: CheckedContinuation<Void, Never>?
+        var cancelled = false
+        var offsets: [Int] = []
+        let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
+            guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected operation") }
+            offsets.append(offset)
+            if offset == self.block {
+                await withCheckedContinuation { oldRead = $0 }
+                cancelled = Task.isCancelled
+            }
+            let data = Data(repeating: UInt8(offset / self.block), count: self.block)
+            return .chunk(.init(path: path, revision: revision, offset: offset, data: data))
+        }
+        let reader = try FileBrowserVideoReader(info: info(size: 6 * block), source: source)
+        defer {
+            oldRead?.resume()
+            reader.clear()
+        }
+        _ = try await reader.read(offset: 0, length: .max)
+        try await waitUntil { oldRead != nil }
+        let seek = Task { try await reader.read(offset: 3 * block, length: .max) }
+        defer { seek.cancel() }
+        try await waitUntil { reader.cachedBytes == 2 * block }
+        #expect(try await seek.value.first == 3)
+        #expect(offsets == [0, block, 3 * block])
+        oldRead?.resume()
+        oldRead = nil
+        try await waitUntil { cancelled }
+    }
+
+    @Test
     func cancellationDropsLateBytes() async throws {
         let (started, startedSignal) = AsyncStream<Void>.makeStream()
         let (gate, release) = AsyncStream<Void>.makeStream()
@@ -133,7 +249,7 @@ struct FileBrowserVideoTests {
         }
         let reader = try FileBrowserVideoReader(info: info, source: source)
         for index in 0..<100 {
-            #expect(try await reader.read(offset: index * block, length: 1) == Data([UInt8(index)]))
+            #expect(try await reader.read(offset: index * block, length: .max).first == UInt8(index))
             #expect(reader.cachedBytes <= FileBrowserVideo.cacheBytes)
         }
         #expect(reader.cachedBytes == FileBrowserVideo.cacheBytes)
@@ -760,7 +876,7 @@ struct FileBrowserVideoTests {
         let previous = try await generator.image(at: CMTime(seconds: 1, preferredTimescale: 600))
         #expect(later.image.width == first.image.width)
         #expect(previous.image.width == first.image.width)
-        #expect(maximumInFlight == 1)
+        #expect((1...2).contains(maximumInFlight))
         #expect(reader.cachedBytes <= FileBrowserVideo.cacheBytes)
         loader.stop()
         #expect(reader.cachedBytes == 0)
@@ -803,6 +919,40 @@ struct FileBrowserVideoTests {
     }
 
     @Test
+    func fullBufferFinishesTheActiveReadWithoutStartingAnother() async throws {
+        let data = try fixture()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var offsets: [Int] = []
+        let source = FileBrowserSource(id: "remote", paneID: nil) { operation in
+            guard case let .download(path, offset, revision) = operation else { throw FileBrowserError.message("Unexpected operation") }
+            offsets.append(offset)
+            if offset == 0 {
+                for await _ in gate {
+                    break
+                }
+            }
+            try Task.checkCancellation()
+            return .chunk(.init(path: path, revision: revision, offset: offset, data: data.subdata(in: offset..<min(offset + self.block, data.count))))
+        }
+        let reader = try FileBrowserVideoReader(info: info(size: data.count), source: source)
+        let loader = try FileBrowserVideoResourceLoader(reader: reader) { Issue.record("\($0)") }
+        defer { loader.stop() }
+        let asset = loader.makeAsset()
+        let duration = Task { try await asset.load(.duration) }
+        defer { duration.cancel() }
+        try await waitUntil { offsets.contains(0) }
+        loader.setSuspended(false, bufferFull: true)
+        let started = offsets
+        release.finish()
+        try await waitUntil { reader.cachedBytes >= block }
+        #expect(offsets == started)
+        loader.setSuspended(false)
+        #expect(try CMTimeGetSeconds(await duration.value) > 4)
+        #expect(offsets.count(where: { $0 == 0 }) == 1)
+    }
+
+    @Test
     func suspensionAndStopPreventFurtherRequests() async throws {
         let data = try fixture()
         let info = info(size: data.count)
@@ -821,6 +971,9 @@ struct FileBrowserVideoTests {
         let duration = Task { try await asset.load(.duration) }
         try await Task.sleep(for: .milliseconds(80))
         #expect(calls == 0)
+        // Explicit pause blocks even the initial metadata probe. A full buffer must let it through.
+        loader.setSuspended(false, bufferFull: true)
+        try await waitUntil { calls > 0 }
         loader.setSuspended(false)
         #expect(try CMTimeGetSeconds(await duration.value) > 4)
         #expect(calls > 0)

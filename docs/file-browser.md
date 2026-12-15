@@ -820,12 +820,20 @@ its validated file-URL player unchanged. Other formats retain Download and Open;
 actual codec support is determined by the OS. There is no transcoding or live
 streaming, and the existing 1 GiB export limit is preserved.
 
-Each preview has an 8 MiB LRU chunk cache, at most one network read in flight,
-and a bounded loading-request queue. Reads rotate between pending ranges, so
-file-tail metadata and seeks cannot wait behind a request for the entire file.
-The player requests a three-second forward buffer; actual loaded time ranges
-also suspend feeding once sufficiently buffered. This is not a hard bound on
-AVFoundation's own decoder/buffer memory. Pause/background suspend reads.
+Each preview has an 8 MiB LRU chunk cache and a bounded loading-request queue.
+During sequential playback the reader overlaps the current 128 KiB block with
+one more block inside the requested range. It validates both replies against
+the same file revision and delivers bytes in request order for each range.
+The loader prioritizes bounded requests of up to 128 KiB
+and rotates between long ranges. An interleaved probe can use the second slot
+without discarding the other range's pending block. A seek can discard an
+obsolete prefetch without waiting for it.
+
+The player requests a three-second forward buffer. When the loaded range reaches
+that target during playback, the loader stops starting sequential reads and
+keeps outstanding results for reuse. Small probes can still run because a seek
+may need bytes outside the reported buffer. AVFoundation manages its own decoder
+and buffer memory. Pausing or leaving the foreground cancels active reads and prefetch.
 Leaving the active scene during metadata preparation cancels that attempt;
 late replies cannot create a player, even after returning to the foreground.
 A ready player is retained but never automatically resumed on foregrounding.

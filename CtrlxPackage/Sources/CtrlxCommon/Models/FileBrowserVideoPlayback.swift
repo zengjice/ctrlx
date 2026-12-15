@@ -185,7 +185,10 @@
             let ahead = buffered.map { CMTimeGetSeconds(CMTimeSubtract(CMTimeRangeGetEnd($0), now)) } ?? 0
             // preferredForwardBufferDuration alone is only a hint. Also stop feeding
             // long resource requests once the native player has enough buffered time.
-            loader?.setSuspended(!sceneIsActive || (!restoringPosition && (player.timeControlStatus == .paused || (!buffering && ahead >= 3))))
+            loader?.setSuspended(
+                !sceneIsActive || (!restoringPosition && player.timeControlStatus == .paused),
+                bufferFull: !restoringPosition && !buffering && ahead >= 3
+            )
         }
 
         private func activateAudio() -> Bool {
@@ -243,6 +246,7 @@
         private var worker: Task<Void, Never>?
         private var activeRequest: AVAssetResourceLoadingRequest?
         private var suspended = false
+        private var bufferFull = false
         private var stopped = false
 
         init(reader: FileBrowserVideoReader, onFailure: @escaping @MainActor (String) -> Void) throws {
@@ -294,12 +298,17 @@
             if activeRequest === request {
                 worker?.cancel()
             }
+            if requests.isEmpty {
+                reader.cancelPrefetch()
+            }
         }
 
-        func setSuspended(_ suspended: Bool) {
+        func setSuspended(_ suspended: Bool, bufferFull: Bool = false) {
             self.suspended = suspended
+            self.bufferFull = bufferFull
             if suspended {
                 worker?.cancel()
+                reader.cancelPrefetch()
             } else {
                 schedule()
             }
@@ -315,8 +324,22 @@
             reader.clear()
         }
 
+        private var nextRequest: AVAssetResourceLoadingRequest? {
+            guard !stopped, !suspended else { return nil }
+            // During a seek AVFoundation can need a small range even when it reports
+            // several seconds loaded. Only throttle the long sequential reads.
+            if
+                let probe = requests.first(where: { request in
+                    guard let data = request.dataRequest else { return false }
+                    return !data.requestsAllDataToEndOfResource && data.requestedLength <= FileBrowserLimits.chunkBytes
+                }) {
+                return probe
+            }
+            return bufferFull ? nil : requests.first
+        }
+
         private func schedule() {
-            guard worker == nil, !stopped, !suspended, !requests.isEmpty else { return }
+            guard worker == nil, nextRequest != nil else { return }
             worker = Task(priority: .utility) { [weak self] in
                 guard let self else { return }
                 defer {
@@ -325,14 +348,13 @@
                     schedule()
                 }
                 do {
-                    while !requests.isEmpty, !stopped, !suspended {
+                    while let request = nextRequest {
                         try Task.checkCancellation()
-                        let request = requests[0]
                         if request.isCancelled || request.isFinished {
-                            requests.removeFirst()
+                            requests.removeAll { $0 === request }
                             continue
                         }
-                        guard let dataRequest = request.dataRequest else { requests.removeFirst()
+                        guard let dataRequest = request.dataRequest else { requests.removeAll { $0 === request }
                             request.finishLoading()
                             continue
                         }
@@ -345,12 +367,17 @@
                         let offset = max(range.start, Int(dataRequest.currentOffset))
                         guard offset <= range.end else { throw FileBrowserError.message("Invalid video byte range.") }
                         if offset == range.end {
-                            requests.removeFirst()
+                            requests.removeAll { $0 === request }
                             request.finishLoading()
                             continue
                         }
                         activeRequest = request
-                        let data = try await reader.read(offset: offset, length: range.end - offset)
+                        // An interleaved probe must not replace the other range's next block.
+                        let data = try await reader.read(
+                            offset: offset,
+                            length: range.end - offset,
+                            allowPrefetch: !bufferFull && requests.count == 1
+                        )
                         try Task.checkCancellation()
                         guard !request.isCancelled, !request.isFinished, !stopped else { continue }
                         dataRequest.respond(with: data)

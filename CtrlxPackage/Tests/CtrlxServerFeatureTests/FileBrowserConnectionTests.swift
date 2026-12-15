@@ -577,6 +577,7 @@ struct FileBrowserConnectionTests {
             var reading = false
             var replied = false
             var keysArrived = false
+            var tailReads = 0
             host.onSessionStateRequest = { .init(pairId: "", paneStates: [:], supportsFileBrowsing: true, supportsFileDownloads: true, supportsCtrlXAppUpdate: true) }
             host.onCommand = { command in
                 if case .installCtrlXAppUpdate = command.command {
@@ -596,6 +597,8 @@ struct FileBrowserConnectionTests {
                             break
                         }
                         replied = true
+                    } else if offset == 2 * block {
+                        tailReads += 1
                     }
                     return .init(
                         commandId: command.id,
@@ -633,16 +636,17 @@ struct FileBrowserConnectionTests {
                     if duringAppUpdate {
                         _ = try await viewer.sendCommand(InstallCtrlXAppUpdate(version: "3.0.99", build: "32"), paneId: "", timeout: InstallCtrlXAppUpdate.responseTimeout).get()
                     }
-                    return try await reader.read(offset: block + 7, length: 4)
+                    return try await reader.read(offset: block + 7, length: block)
                 }
                 defer { request.cancel() }
-                try await waitUntil { reading }
+                try await waitUntil { reading && (duringAppUpdate || tailReads > 0) }
                 _ = await viewer.sendCommand(SendKeystroke([.text("test")]), paneId: "%7")
                 try await waitUntil { keysArrived }
                 #expect(!replied, "Keyboard input must arrive before a blocked download or app update completes")
                 release.yield()
-                #expect(try await request.value == Data(repeating: 0xFF, count: 4))
+                #expect(try await request.value == Data(repeating: 0xFF, count: block - 7))
                 #expect(try await reader.read(offset: info.size - 2, length: 8) == Data(repeating: 0xFF, count: 2))
+                #expect(tailReads == 1)
                 #expect(reader.cachedBytes == block + 13)
                 #expect(await relay.errors.isEmpty)
                 #expect(await relay.unexpectedTypes.isEmpty)
