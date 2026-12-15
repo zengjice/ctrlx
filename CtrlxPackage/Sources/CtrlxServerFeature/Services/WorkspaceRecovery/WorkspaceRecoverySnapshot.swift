@@ -45,6 +45,43 @@ struct WorkspaceRecoverySnapshot: Codable, Equatable, Sendable {
         case resourceRooms = "resourceSessions"
     }
 
+    /// Only a verified, unlinked single-pane window can be moved. The last
+    /// checkpoint may predate the creation of either the window or its room.
+    mutating func recordTabMove(_ moved: PaneInfo) {
+        guard
+            let identity = moved.workspaceIdentity, serverID == nil || serverID == identity.serverID,
+            let session = moved.tmuxSessionID, let window = moved.tmuxWindowId else { return }
+        serverID = identity.serverID
+        let previous = sessions.flatMap(\.windows).first { $0.id == identity.windowID }
+        var pane = previous?.panes.first { $0.id == identity.paneID }
+            ?? WorkspaceRecoveryPane(id: identity.paneID, runtimeID: moved.paneId, directory: moved.currentPath)
+        pane.runtimeID = moved.paneId
+        if moved.currentPath.hasPrefix("/") {
+            pane.directory = moved.currentPath
+        }
+        let relocated = WorkspaceRecoveryWindow(
+            id: identity.windowID, runtimeID: window, index: moved.windowIndex, name: moved.windowName,
+            selectedPaneID: pane.id, layout: .pane(pane.id, width: moved.width, height: moved.height), panes: [pane]
+        )
+        for index in sessions.indices {
+            sessions[index].windows.removeAll { $0.id == relocated.id }
+            if sessions[index].selectedWindowID == relocated.id {
+                sessions[index].selectedWindowID = sessions[index].windows.first?.id
+            }
+        }
+        if let index = sessions.firstIndex(where: { $0.id == identity.sessionID }) {
+            sessions[index].windows.append(relocated)
+            if moved.isWindowActive {
+                sessions[index].selectedWindowID = relocated.id
+            }
+        } else {
+            sessions.append(.init(
+                id: identity.sessionID, runtimeID: session, name: moved.sessionName, selectedWindowID: relocated.id, windows: [relocated]
+            ))
+        }
+        sessions.removeAll { $0.windows.isEmpty }
+    }
+
     /// Metadata changes alone must not turn the two-second capture into disk churn.
     func hasSameContents(as other: Self) -> Bool {
         var copy = self

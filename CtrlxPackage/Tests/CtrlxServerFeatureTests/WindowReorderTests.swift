@@ -9,6 +9,36 @@ import Testing
 @Suite("Tmux window reorder")
 @MainActor
 struct WindowReorderTests {
+    @Test("Moving between rooms serializes both layouts and appends after resources, even on a return visit")
+    func agentTabMoveOrder() throws {
+        try withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
+            let from = UUID(), to = UUID(), window = UUID(), group = UUID()
+            let moved = RoomTabID.window(window), other = RoomTabID.window(UUID()), sourceFile = RoomTabID.file(UUID())
+            let first = RoomTabID.file(UUID()), second = RoomTabID.file(UUID())
+            let old = [
+                from: RoomTabLayout(order: [moved, sourceFile], revision: 4),
+                to: RoomTabLayout(order: [moved, second, first, other], groups: [second: group, first: group], revision: 9),
+            ]
+            @Dependency(PreferencesService.self) var preferences
+            try preferences.setData(JSONEncoder().encode(old), "sessionTabLayouts")
+            let layouts = HostRoomTabLayouts()
+            try layouts.beginMove(between: [from, to])
+            #expect(throws: (any Error).self) { try layouts.beginMove(between: [from, UUID()]) }
+            #expect(throws: (any Error).self) { try layouts.beginMove(between: [to, UUID()]) }
+            let catalog = [other, moved, first, second]
+            try layouts.recordMove(from: from, to: to, window: window, catalogs: [from: [sourceFile], to: catalog])
+            layouts.endMove(between: [from, to])
+            let saved = HostRoomTabLayouts()
+            let source = saved.snapshot(sessionID: from, catalog: [sourceFile])
+            let target = saved.snapshot(sessionID: to, catalog: catalog)
+            #expect(source.order == [sourceFile])
+            #expect(source.revision == 5)
+            #expect(target.order == [second, first, other, moved])
+            #expect(target.revision == 10)
+            #expect(target.groups == [first: group, second: group])
+        }
+    }
+
     @Test("Detaching an earlier terminal cannot swap untouched source groups during the first group move", arguments: [false, true], [1, 2])
     func detachedTerminalKeepsDisplayedSourceOrder(detached: Bool, membersPerPane: Int) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {

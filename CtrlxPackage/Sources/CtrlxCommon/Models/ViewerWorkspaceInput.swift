@@ -45,6 +45,7 @@ public struct ViewerWorkspaceInputState: Equatable, Sendable {
     public private(set) var supportsIdentity = false
     public private(set) var supportsStreamIdentity = false
     public private(set) var supportsGuardedTerminalTabClose = false
+    public private(set) var agentTabMoves: AgentTabMoveCatalog?
     public private(set) var supportsConditionalMarkHandled = false
 
     public init() { }
@@ -57,6 +58,7 @@ public struct ViewerWorkspaceInputState: Equatable, Sendable {
         supportsGuardedTerminalTabClose = state.supportsGuardedTerminalTabClose == true
         supportsConditionalMarkHandled = state.supportsConditionalMarkHandled == true
         catalog = ViewerWorkspaceCatalog(state: state)
+        agentTabMoves = supportsIdentity && state.hasAuthoritativePaneSnapshot == true ? state.agentTabMoves : nil
         windowPaneIDs.removeAll()
         for pane in state.paneStates.values.sorted(by: { $0.paneId < $1.paneId }) {
             for target in [pane.paneId, pane.windowId, pane.stableWindowId] where windowPaneIDs[target] == nil {

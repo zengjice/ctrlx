@@ -6,6 +6,49 @@ import Testing
 
 @MainActor @Suite("Independent resource sessions")
 struct IndependentResourceTests {
+    @Test("A last-tab move retains notes and independent resources across restoration, but drops empty rooms", arguments: ["notes", "files", "empty"])
+    func agentTabMoveRetainsRoom(_ content: String) throws {
+        let store = HostResourceRoomStore(), source = UUID(), target = UUID()
+        let notes: Set<UUID> = content == "notes" ? [source] : []
+        let files: Set<UUID> = content == "files" ? [source] : []
+        let before = pane(session: source, name: "source")
+        let after = pane(session: target, name: "target", moving: before.workspaceIdentity)
+        store.update([before])
+        let original = try store.reserve(source)
+        store.update([after])
+        store.retainResources(in: files, roomsWithNotes: notes)
+        store.update([after])
+        store.retainResources(in: files, roomsWithNotes: notes)
+        store.release(source)
+        #expect(store.sessions.contains(original) == (content != "empty"))
+        let restored = HostResourceRoomStore()
+        restored.restore(store.sessions)
+        restored.retainResources(in: files, roomsWithNotes: notes)
+        restored.update([pane(session: target, name: "target")])
+        #expect(restored.sessions.contains(original) == (content != "empty"))
+        restored.retainResources(in: [])
+        #expect(restored.sessions.map(\.id) == [target])
+    }
+
+    @Test("A delayed move preserves the original room's notes only for the same live window", arguments: ["moved", "closed", "replaced"])
+    func agentTabMoveDelayedReadback(_ outcome: String) throws {
+        let store = HostResourceRoomStore(), source = UUID(), target = UUID()
+        let original = pane(session: source)
+        store.update([original])
+        _ = try store.reserve(source)
+        // Cached read before the next successful tmux refresh.
+        store.update([original])
+        store.retainResources(in: [], roomsWithNotes: [source])
+        store.release(source)
+        var identity = try #require(original.workspaceIdentity)
+        if outcome == "replaced" {
+            identity.serverID = "2:2"
+        }
+        store.update(outcome == "closed" ? [] : [pane(session: target, name: "other", moving: identity)])
+        store.retainResources(in: [], roomsWithNotes: [source])
+        #expect(store.sessions.contains { $0.id == source } == (outcome == "moved"))
+    }
+
     @Test("Orbie resource-only sessions keep ownership after their last terminal closes")
     func resourceOnlyOrbieOwnership() throws {
         let store = HostResourceRoomStore(), id = UUID(), owner = UUID()
@@ -31,8 +74,10 @@ struct IndependentResourceTests {
         #expect(LocalRoom.groupWindows([], resources: [retained]).first?.isOrbie == true)
     }
 
-    func pane(session: UUID, name: String = "work", directory: String = "/tmp") -> PaneInfo {
-        .init(
+    func pane(session: UUID, name: String = "work", directory: String = "/tmp", moving: WorkspacePaneIdentity? = nil) -> PaneInfo {
+        var identity = moving ?? WorkspacePaneIdentity(serverID: "1:1", sessionID: session, windowID: UUID(), paneID: UUID())
+        identity.sessionID = session
+        return .init(
             paneId: "%1",
             target: "\(name):0.0",
             sessionName: name,
@@ -44,7 +89,7 @@ struct IndependentResourceTests {
             width: 80,
             height: 24,
             isActive: true,
-            workspaceIdentity: .init(serverID: "1:1", sessionID: session, windowID: UUID(), paneID: UUID())
+            workspaceIdentity: identity
         )
     }
 

@@ -31,6 +31,9 @@
         var sharedSessionID: UUID?
         var sharedTabLayout: RoomTabLayout?
         var onEditSharedTabs: ((RoomTabLayout.Edit) async throws -> Void)?
+        var moveOptions: ((TmuxWindow) -> AgentTabMoveOptions?)?
+        @State private var creatingRoomFor: AgentTabMoveOptions?
+        @State private var newRoomName = ""
         @Environment(\.dismiss) private var dismiss
         @State private var pendingWindowOrder: [String]?
         @State private var reorderError: String?
@@ -79,6 +82,21 @@
                 }
             }
             .accessibilityIdentifier("window-tabs-panel")
+            .alert("Move to New Room", isPresented: .init(
+                get: { creatingRoomFor != nil },
+                set: {
+                    if !$0 {
+                        creatingRoomFor = nil
+                    }
+                }
+            ), presenting: creatingRoomFor) { options in
+                TextField("Room Name", text: $newRoomName)
+                Button("Move") { choose(.moveAgentTab(options.request(.newRoom(newRoomName)))) }
+                    .disabled(newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Cancel", role: .cancel) { }
+            } message: { options in
+                Text(options.explanation)
+            }
             .task(id: pendingWindowOrder) {
                 guard let order = pendingWindowOrder else { return }
                 defer { pendingWindowOrder = nil }
@@ -213,6 +231,14 @@
                                     onUngroup: group.paneID == nil ? { edit(.ungroup(first)) } : nil
                                 ) {
                                     groupLabel(title, count: tabs.count, colorKey: key, attention: attention)
+                                }
+                                .contextMenu {
+                                    if
+                                        let paneID = group.paneID, let window = tabs.compactMap({ windows[$0] }).first(where: {
+                                            $0.panes.contains { $0.paneId == paneID }
+                                        }), let options = moveOptions?(window) {
+                                        moveMenu(options)
+                                    }
                                 }
                                 .onDrag {
                                     guard
@@ -434,9 +460,42 @@
             }
         }
 
+        @ViewBuilder
         private func windowRow(_ window: TmuxWindow) -> some View {
             let name = window.windowName.isEmpty ? "Window \(window.windowIndex)" : window.windowName
-            return windowSelection(window, name: name)
+            if let options = moveOptions?(window) {
+                windowSelection(window, name: name)
+                    .contextMenu { moveMenu(options) }
+            } else {
+                windowSelection(window, name: name)
+            }
+        }
+
+        private func moveMenu(_ options: AgentTabMoveOptions) -> some View {
+            Menu {
+                Section {
+                    ForEach(options.rooms) { room in
+                        if room.id == options.source.sessionID {
+                            Button { } label: { Label(room.name, symbol: .checkmark) }
+                                .disabled(true)
+                        } else {
+                            Button(room.name) { choose(.moveAgentTab(options.request(.room(room.id)))) }
+                        }
+                    }
+                } header: {
+                    Text(options.explanation)
+                }
+                Button {
+                    newRoomName = ""
+                    creatingRoomFor = options
+                } label: {
+                    Label("New Room…", symbol: .plus)
+                }
+            } label: {
+                Label("Move to Room…", symbol: .arrowRight)
+            }
+            .disabled(!isConnected || isCreatingWindow || pendingWindowOrder != nil)
+            .accessibilityIdentifier("move-agent-tab")
         }
 
         private func windowSelection(_ window: TmuxWindow, name: String) -> some View {

@@ -83,7 +83,7 @@
             }
         }
 
-        static func pane(_ id: String = "%1", session: String = "work", index: Int = 1) -> PaneInfo {
+        static func pane(_ id: String = "%1", session: String = "work", index: Int = 1, identity: WorkspacePaneIdentity? = nil) -> PaneInfo {
             PaneInfo(
                 paneId: id,
                 target: "\(session):\(index).0",
@@ -94,7 +94,8 @@
                 currentPath: "/tmp",
                 width: 80,
                 height: 24,
-                isActive: true
+                isActive: true,
+                workspaceIdentity: identity
             )
         }
 
@@ -526,6 +527,26 @@
             await #expect(throws: (any Error).self) { try await opening.value }
             #expect(runtime.navigations.isEmpty)
             await #expect(throws: (any Error).self) { try await service.openPaneBrowser(sessionName: "work", paneID: "%1") }
+            await service.shutdown()
+        }
+
+        @Test("Moving a pane transfers its browser while revoking access to the original room's page")
+        func agentTabMoveBrowserOwnership() async throws {
+            let (service, _) = fixture()
+            let source = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
+            var identity = WorkspacePaneIdentity(serverID: "1:2", sessionID: source.id, windowID: UUID(), paneID: UUID())
+            let page = try await service.openResourceBrowser(session: source)
+            let linked = try await service.openPaneBrowser(sessionName: source.name, paneID: "%1")
+            page.grant = .init(agent: .init(id: "test", title: "Agent", paneID: "%1"), canWrite: true)
+            page.grantAgentID = .init(hostID: UUID(), paneID: identity.paneID)
+            service.updateBrowserRoutes([Self.pane(identity: identity)])
+            #expect(page.grant?.canWrite == true)
+            identity.sessionID = UUID()
+            service.updateBrowserRoutes([Self.pane(session: "other", identity: identity)])
+            #expect(page.grant == nil && page.grantAgentID == nil)
+            #expect(page.resourceSessionID == source.id && page.sessionName == source.name)
+            #expect(linked.sessionName == "other" && linked.paneID == "%1")
+            #expect(service.tabs.count == 2)
             await service.shutdown()
         }
 

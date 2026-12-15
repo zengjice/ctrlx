@@ -892,6 +892,14 @@ final public class TmuxService {
         return panes
     }
 
+    /// A refresh which began before the move may still publish the old routes.
+    func refreshAfterTabMove() async {
+        while refreshInFlight {
+            await withCheckedContinuation { paneRefreshWaiters.append($0) }
+        }
+        await refreshPanes()
+    }
+
     /// Placement needs all session routes from a successful read, not the UI's
     /// cached and physically deduplicated presentation.
     func readWorkspacePanes() async throws -> [PaneInfo] {

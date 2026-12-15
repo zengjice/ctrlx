@@ -91,6 +91,56 @@ struct WorkspaceRecoveryControllerTests {
         )
     }
 
+    private func movedPane(in room: WorkspaceRecoverySession) throws -> PaneInfo {
+        let window = try #require(room.windows.last)
+        let pane = try #require(window.panes.first)
+        return PaneInfo(
+            paneId: pane.runtimeID, target: "\(room.name):\(window.index).0", sessionName: room.name,
+            windowIndex: window.index, tmuxWindowId: window.runtimeID, paneIndex: 0, command: "cat",
+            currentPath: pane.directory, width: window.layout.width, height: window.layout.height, isActive: true,
+            windowName: window.name, isWindowActive: room.selectedWindowID == window.id,
+            workspaceIdentity: .init(serverID: "server-a", sessionID: room.id, windowID: window.id, paneID: pane.id),
+            tmuxSessionID: room.runtimeID
+        )
+    }
+
+    @Test("A move waits for in-flight checkpoints and persists the new room before restart", arguments: [false, true])
+    func agentTabMoveCheckpoint(failCapture: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let backend = Backend(store: .diskBacked(directory: directory))
+        let original = try await backend.store.save(WorkspaceRecoveryStoreTests.snapshot())
+        backend.state = .init(serverID: original.serverID, sessions: original.sessions)
+        let recovery = controller(backend, boot: original.bootID)
+        await recovery.start(periodic: false)
+        let gate = Gate()
+        gate.armed = true
+        backend.beforeCaptureReturns = { await gate.pause() }
+        let earlier = Task { await recovery.checkpoint() }
+        await gate.waitUntilPaused()
+        var moved = original.sessions[0]
+        moved.id = UUID()
+        moved.name = "new room"
+        let move = Task {
+            try await recovery.performTabMove { confirm in
+                backend.state.sessions = [moved]
+                backend.failCapture = failCapture
+                try confirm(movedPane(in: moved))
+            }
+        }
+        gate.resume()
+        await earlier.value
+        try await move.value
+        #expect(try await WorkspaceRecoveryStore.diskBacked(directory: directory).load()?.sessions == [moved])
+        #expect(recovery.liveState?.sessions == [moved])
+        await recovery.stop()
+        let rebooted = Backend(store: .diskBacked(directory: directory))
+        let restarted = controller(rebooted, boot: "new-boot")
+        await restarted.start(periodic: false)
+        #expect(rebooted.state.sessions.map(\.id) == [moved.id])
+        #expect(rebooted.state.sessions.first?.windows == original.sessions[0].windows)
+    }
+
     @Test
     func completionCallbackRunsAfterRecoveryAndNotOnCheckpoints() async {
         let original = WorkspaceRecoveryStoreTests.snapshot()
@@ -433,6 +483,70 @@ struct WorkspaceRecoveryControllerTests {
         #expect(backend.restores == 1)
         #expect(try await backend.store.load()?.sessions.isEmpty == true)
         await recovery.stop()
+    }
+
+    @Test("A failed move checkpoint preserves other windows, selection and the moved Agent's metadata")
+    func agentTabMoveExistingRoom() async throws {
+        var original = WorkspaceRecoveryStoreTests.snapshot()
+        original.sessions[0].windows[0].panes[0].unavailableAgentReason = "pending verification"
+        var other = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        other.index = 3
+        other.runtimeID = "@3"
+        other.panes[0].runtimeID = "%3"
+        original.sessions[0].windows.append(other)
+        var target = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+        target.name = "target"
+        target.runtimeID = "$2"
+        target.windows[0].runtimeID = "@2"
+        target.windows[0].panes[0].runtimeID = "%2"
+        original.sessions.append(target)
+        let backend = Backend(store: .inMemory(original))
+        backend.state = .init(serverID: original.serverID, sessions: original.sessions)
+        let recovery = controller(backend, boot: original.bootID)
+        await recovery.start(periodic: false)
+        var moved = original.sessions[0].windows[0]
+        moved.index = 1
+        target.windows.append(moved)
+        backend.failCapture = true
+        try await recovery.performTabMove { confirm in
+            try confirm(movedPane(in: target))
+        }
+        let saved = try #require(try await backend.store.load())
+        #expect(saved.sessions[0].windows == [other])
+        #expect(saved.sessions[0].selectedWindowID == other.id)
+        #expect(saved.sessions[1] == target)
+        #expect(recovery.error == "Cannot read tmux")
+    }
+
+    @Test("A move reports a failed recovery write and keeps its confirmed location in memory", arguments: [false, true])
+    func agentTabMoveWriteFailure(failCapture: Bool) async throws {
+        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let disk = WorkspaceRecoveryStore.inMemory(original)
+        let destination = UUID()
+        let store = WorkspaceRecoveryStore(load: { try await disk.load() }, save: { proposed in
+            if proposed.sessions.contains(where: { $0.id == destination }) {
+                throw WorkspaceRecoveryError("Disk full")
+            }
+            return try await disk.save(proposed)
+        })
+        let backend = Backend(store: store)
+        backend.state = .init(serverID: original.serverID, sessions: original.sessions)
+        let recovery = controller(backend, boot: original.bootID)
+        await recovery.start(periodic: false)
+        var moved = original.sessions[0]
+        moved.id = destination
+        moved.name = "target"
+        backend.failCapture = failCapture
+        let failure = await #expect(throws: WorkspaceRecoveryError.self) {
+            try await recovery.performTabMove { confirm in
+                backend.state.sessions = [moved]
+                try confirm(movedPane(in: moved))
+            }
+        }
+        #expect(failure?.message.contains("tab moved") == true)
+        #expect(failure?.message.contains("Disk full") == true)
+        #expect(recovery.snapshot?.sessions == [moved])
+        #expect(try await disk.load()?.sessions == original.sessions)
     }
 
     @Test("An accepted close remains durable when the following tmux read fails", arguments: [false, true])

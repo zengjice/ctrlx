@@ -415,6 +415,9 @@ public struct MainView: View {
     @State private var isCreatingTerminal = false
     @State private var showingNewTabMenu = false
     @State private var showingRoomSwitcher = false
+    @State private var movingAgentTab = false
+    @State private var pendingRoomMove: (options: AgentTabMoveOptions, pairID: String?)?
+    @State private var moveRoomName = ""
     @State private var pendingAgentFork: AgentForkConfiguration?
     @State private var isQuickForkPending = false
     @State private var pendingTerminalRename: (@MainActor (String) -> Void)?
@@ -608,7 +611,7 @@ public struct MainView: View {
                     coordinator.detachedWindows.mainRequest = nil
                 }
             }
-            .onChange(of: coordinator.detachedWindows.sourcePaneRequest?.id) { consumeSourcePaneRequest() }
+            .onChange(of: coordinator.detachedWindows.sourcePaneRequest?.id, initial: true) { consumeSourcePaneRequest() }
             .onChange(of: selectedWindow?.id) { pendingFileLink = nil }
             .onChange(of: selectedRemoteWindowId) { pendingFileLink = nil }
             .onChange(of: selectedRemoteRoom) { pendingFileLink = nil }
@@ -865,6 +868,24 @@ public struct MainView: View {
                 }
             )
         }
+        .modifier(TextEntryPresentation(
+            isPresented: Binding(
+                get: { pendingRoomMove != nil },
+                set: {
+                    if !$0 {
+                        pendingRoomMove = nil
+                    }
+                }
+            ),
+            title: "Move to New Room",
+            message: pendingRoomMove?.options.explanation ?? "",
+            placeholder: "Room Name",
+            text: $moveRoomName,
+            onSave: { name in
+                guard let pendingRoomMove else { return }
+                moveAgentTab(pendingRoomMove.options.request(.newRoom(name)), pairID: pendingRoomMove.pairID)
+            }
+        ))
         .sheet(item: $pendingAgentFork) { configuration in
             AgentForkPanel(configuration: configuration)
         }
@@ -946,6 +967,10 @@ public struct MainView: View {
                 // stale-session cleanup below can interpret the old key as deleted.
                 for rename in RoomRenameMapping.detect(from: oldPanes, to: newPanes) {
                     migrateLocalSessionState(rename)
+                }
+
+                if tmuxService.hasAuthoritativePaneSnapshot {
+                    coordinator.detachedWindows.releaseMovedWindows(hostID: nil, session: terminalSession)
                 }
 
                 // A reorder changes executable `session:index` targets even when
@@ -1048,6 +1073,11 @@ public struct MainView: View {
                 }
 
                 guard let sessionName = currentLocalRoom()?.sessionName ?? selectedWindow?.sessionName else { return }
+                if selectedWasClosed, !currentSessionNames.contains(sessionName), tmuxService.hasAuthoritativePaneSnapshot {
+                    selectedWindow = nil
+                    selectedLocalRoomName = nil
+                    return
+                }
                 // Metadata refreshes must not overwrite a restored or optimistic
                 // selection with tmux's unchanged active-window value.
                 let previousActive = oldPanes.first { $0.sessionName == sessionName && $0.isWindowActive }?.stableWindowId
@@ -3529,7 +3559,7 @@ public struct MainView: View {
             session == sidebarRoomSelection.wrappedValue,
             tabStore.pendingPaneSelection?.id == requestID,
             let request = tabStore.takePaneSelection(in: session) else { return }
-        showSourcePane(request.pane, hostID: request.hostID)
+        showSourcePane(request.pane, hostID: request.hostID, localOnly: request.isRoomMove)
     }
 
     // MARK: - Actions
@@ -3943,10 +3973,24 @@ public struct MainView: View {
             let request = coordinator.detachedWindows.sourcePaneRequest,
             ownsTerminal(hostID: request.hostID, windowID: request.pane.stableWindowId) else { return }
         coordinator.detachedWindows.sourcePaneRequest = nil
+        if request.isRoomMove {
+            let name = request.pane.sessionName
+            if let hostID = request.hostID {
+                selectRemoteRoom(.init(hostId: hostID, hostName: settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID, sessionName: name))
+                selectedWindow = nil
+            } else if let session = tmuxService.room(named: name) {
+                selectLocalRoom(session)
+            } else {
+                return
+            }
+            tabStore.requestPaneSelection(hostID: request.hostID, pane: request.pane)
+            tabStore.pendingPaneSelection?.isRoomMove = true
+            return
+        }
         showSourcePane(request.pane, hostID: request.hostID)
     }
 
-    private func showSourcePane(_ pane: PaneState, hostID: String?) {
+    private func showSourcePane(_ pane: PaneState, hostID: String?, localOnly: Bool = false) {
         let live = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: pane.paneId, hostId: $0) }
             ?? (hostID == nil ? windowManager.paneStates[pane.paneId] : nil)
         guard
@@ -3967,12 +4011,16 @@ public struct MainView: View {
         }
         let onRight = currentRoomTabs?.rightSide.contains(.window(pane.stableWindowId)) == true
         currentRoomTabs?.isRightPaneFocused = onRight
-        if onRight {
+        if onRight, localOnly {
+            recordUserTabSelection(onRight: true)
+            currentRoomTabs?.selectedRight = .window(pane.stableWindowId)
+        } else if onRight {
             selectRightTab(.window(pane.stableWindowId))
         } else {
-            selectTerminalWindow(stableId: pane.stableWindowId)
+            selectTerminalWindow(stableId: pane.stableWindowId, localOnly: localOnly)
         }
         terminalQuickActions.requestFocus(hostID: hostID, paneID: pane.paneId)
+        guard !localOnly else { return }
         let client = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient }
         let binding = client?.workspaceInputState.binding(paneID: pane.paneId)
         Task {
@@ -4262,6 +4310,9 @@ public struct MainView: View {
             } : nil
         )
         var sessionItems: [ContextMenuItem] = []
+        if available, panes.count == 1, let move = moveAgentTabMenu(pane, pairID: hostID) {
+            sessionItems.append(move)
+        }
         if pane.agentSession != nil {
             let enabled = hostID.map { store?.isYoloModeEnabled(paneId: pane.paneId, hostId: $0) == true }
                 ?? windowManager.isYoloModeEnabled(for: pane.paneId)
@@ -4289,6 +4340,69 @@ public struct MainView: View {
         })
         return restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + items
             + terminalItems + (hooks.isEmpty ? [] : [.divider] + hooks) + [.divider, closeTab]
+    }
+
+    private func moveAgentTabMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
+        let options: AgentTabMoveOptions?
+        if let pairID {
+            guard let client = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient, client.isHostConnected else { return nil }
+            options = client.workspaceInputState.agentTabMoveOptions(for: pane)
+        } else {
+            guard let hostID = coordinator.workspaceRecovery?.hostID else { return nil }
+            options = .init(pane: pane, hostID: hostID, rooms: coordinator.resourceRooms.availableSessions, moves: coordinator.agentTabMoveCatalog)
+        }
+        guard let options else { return nil }
+        var items: [ContextMenuItem] = options.rooms.map { room in
+            if room.id == options.source.sessionID {
+                return .button(title: room.name, symbol: .checkmark, isEnabled: false) { }
+            }
+            return .button(title: room.name) {
+                moveAgentTab(options.request(.room(room.id)), pairID: pairID)
+            }
+        }
+        items.append(.divider)
+        items.append(.button(title: "New Room…", symbol: .plus) {
+            moveRoomName = ""
+            pendingRoomMove = (options, pairID)
+        })
+        items.append(.divider)
+        items.append(.button(title: options.explanation, isEnabled: false) { })
+        return .submenu(title: "Move to Room…", isEnabled: !movingAgentTab, items: items)
+    }
+
+    private func moveAgentTab(_ request: MoveAgentTab, pairID: String?) {
+        guard !movingAgentTab else { return }
+        movingAgentTab = true
+        Task {
+            defer { movingAgentTab = false }
+            do {
+                if let pairID {
+                    guard let connections = coordinator.viewerConnectionManager, let store = coordinator.remoteRoomStore else {
+                        throw ViewerRelayClientError.notConnected
+                    }
+                    _ = try await connections.moveAgentTab(request, pairID: pairID, store: store)
+                } else {
+                    try await coordinator.moveAgentTab(request)
+                }
+                let pane = pairID.flatMap { coordinator.remoteRoomStore?.paneState(for: request.paneID, hostId: $0) }
+                    ?? (pairID == nil ? windowManager.paneStates[request.paneID] : nil)
+                guard
+                    let pane, let identity = pane.workspaceIdentity,
+                    request.matchesDestination(identity, name: pane.sessionName) else {
+                    throw TmuxError.commandFailed(message: "The Agent moved again. Check its current room.")
+                }
+                let windows = coordinator.detachedWindows
+                if let target = DetachedTerminalTarget(hostID: pairID, windowID: pane.stableWindowId) {
+                    windows.returnToMain(target)
+                }
+                windows.sourcePaneRequest = .init(hostID: pairID, pane: pane, isRoomMove: true)
+                if !windows.focusNativeWindow(workspaceID: nil) {
+                    NotificationCenter.default.post(name: .openPanesWindow, object: nil)
+                }
+            } catch {
+                attachError = error.localizedDescription
+            }
+        }
     }
 
     private struct TerminalPhotoDestination: Identifiable {
@@ -4819,7 +4933,7 @@ public struct MainView: View {
         }
     }
 
-    private func selectTerminalWindow(stableId: String, synchronizeLayout: Bool = true) {
+    private func selectTerminalWindow(stableId: String, synchronizeLayout: Bool = true, localOnly: Bool = false) {
         guard ownsTerminal(hostID: selectedRemoteRoom?.hostId, windowID: stableId) else {
             coordinator.detachedWindows.focus(hostID: selectedRemoteRoom?.hostId, windowID: stableId)
             return
@@ -4837,6 +4951,7 @@ public struct MainView: View {
             tabs?.recordRemoteLeftTerminalSelection(target.stableId)
             selectedRemoteWindowId = target.id
             requestAutomaticTabFit(windowID: target.stableId)
+            guard !localOnly else { return }
             let binding = connection.relayClient.workspaceInputState.windowBinding(target: target.id)
             Task {
                 _ = await connection.relayClient.sendCommand(
@@ -4860,6 +4975,10 @@ public struct MainView: View {
 
         recordUserTabSelection(onRight: false)
         selectedWindow = target
+        if localOnly {
+            requestAutomaticTabFit(windowID: target.stableId)
+            return
+        }
         if synchronizeLayout {
             commitLocalTerminalSelection(target.stableId, onRight: false, sessionName: session.sessionName, tabs: tabs)
         }
@@ -7188,6 +7307,9 @@ public struct MainView: View {
         var reportingHosts: Set<String> = []
         for host in settings.pairedHosts where roomStore.hasRooms(for: host.id) {
             reportingHosts.insert(host.id)
+            if coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.agentTabMoves != nil {
+                coordinator.detachedWindows.releaseMovedWindows(hostID: host.id, session: terminalSession)
+            }
             for session in roomStore.rooms(for: host.id) {
                 liveKeys.insert(RemoteRoomTabsKey(hostId: host.id, sessionName: session.sessionName))
             }
@@ -7196,6 +7318,16 @@ public struct MainView: View {
 
         func isStale(_ key: RemoteRoomTabsKey) -> Bool {
             reportingHosts.contains(key.hostId) && !liveKeys.contains(key)
+        }
+
+        if
+            let selected = selectedRemoteRoom,
+            isStale(remoteTabsKey(hostId: selected.hostId, sessionName: selected.sessionName)),
+            coordinator.viewerConnectionManager?.connection(for: selected.hostId)?.relayClient.workspaceInputState.agentTabMoves != nil {
+            selectedRemoteWindowId = nil
+            selectedRemoteRoom = nil
+            selectedLocalRoomName = nil
+            selectedWindow = nil
         }
 
         for key in seededRemoteSessions where isStale(key) {

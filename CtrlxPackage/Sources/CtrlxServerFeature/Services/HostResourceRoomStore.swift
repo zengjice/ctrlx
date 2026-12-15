@@ -8,6 +8,10 @@ final class HostResourceRoomStore {
     private(set) var sessions: [ResourceRoom] = []
     @ObservationIgnored private var terminalIDs: Set<UUID> = []
     @ObservationIgnored private var resourceIDs: Set<UUID> = []
+    // The first refresh after a move can still return cached panes. Detect
+    // the actual transfer when the new route arrives, independently of its receipt.
+    @ObservationIgnored private var paneRoutes: [UUID: WorkspacePaneIdentity] = [:]
+    @ObservationIgnored private var noteOnlyIDs: Set<UUID> = []
     @ObservationIgnored private var reservations: [UUID: Int] = [:]
     @ObservationIgnored private var closedIDs: Set<UUID> = []
 
@@ -17,13 +21,23 @@ final class HostResourceRoomStore {
 
     func update(_ panes: [PaneInfo]) {
         var live: [UUID: ResourceRoom] = [:]
+        var routes: [UUID: WorkspacePaneIdentity] = [:]
         for pane in panes {
-            guard let id = pane.workspaceIdentity?.sessionID, !closedIDs.contains(id) else { continue }
+            guard let identity = pane.workspaceIdentity, !closedIDs.contains(identity.sessionID) else { continue }
+            let id = identity.sessionID
+            if pane.orbieHostID == nil {
+                routes[identity.paneID] = identity
+                if let old = paneRoutes[identity.paneID], old.sessionID != id, old.isSameWindow(as: identity) {
+                    noteOnlyIDs.insert(old.sessionID)
+                }
+            }
             if live[id]?.directory.hasPrefix("/") != true {
                 live[id] = .init(id: id, name: pane.sessionName, directory: pane.currentPath, orbieHostID: pane.orbieHostID)
             }
         }
+        paneRoutes = routes
         terminalIDs = Set(live.keys)
+        noteOnlyIDs.subtract(terminalIDs)
         var names = Set(live.values.map(\.name))
         live = live.compactMapValues { session in
             guard !session.directory.hasPrefix("/") else { return session }
@@ -33,7 +47,9 @@ final class HostResourceRoomStore {
             retained.directory = previous.directory
             return retained
         }
-        var retained = sessions.filter { !terminalIDs.contains($0.id) && (resourceIDs.contains($0.id) || reservations[$0.id] != nil) }
+        var retained = sessions.filter {
+            !terminalIDs.contains($0.id) && (resourceIDs.contains($0.id) || noteOnlyIDs.contains($0.id) || reservations[$0.id] != nil)
+        }
         // Reserve names even while their new session's directory is unavailable.
         // A later tmux session with a reused name cannot inherit human resources.
         for index in retained.indices {
@@ -45,8 +61,9 @@ final class HostResourceRoomStore {
         sessions = (Array(live.values) + retained).sorted { $0.name < $1.name }
     }
 
-    func retainResources(in ids: Set<UUID>) {
-        resourceIDs = ids
+    func retainResources(in ids: Set<UUID>, roomsWithNotes: Set<UUID> = []) {
+        noteOnlyIDs.formIntersection(roomsWithNotes)
+        resourceIDs = ids.union(noteOnlyIDs)
         prune()
     }
 
@@ -56,6 +73,7 @@ final class HostResourceRoomStore {
                 session.name += " · " + session.id.uuidString.prefix(8)
             }
             sessions.append(session)
+            noteOnlyIDs.insert(session.id)
         }
     }
 
@@ -97,6 +115,7 @@ final class HostResourceRoomStore {
         sessions.removeAll { $0.id == id }
         terminalIDs.remove(id)
         resourceIDs.remove(id)
+        noteOnlyIDs.remove(id)
         reservations.removeValue(forKey: id)
     }
 

@@ -240,6 +240,12 @@ terminal bytes are never dropped and total ingress capacity is unchanged.
 
 `TmuxControlClientManager` coalesces concurrent connection creation per owning session. A stable pane target such as `%7` is **not** a session lookup key: subscription, capture and unsubscribe all use the reader's `sessionName`. An on-demand reader resolves the session from tmux before connecting. This prevents separate snapshot/output connections and leftover enabled sources when a pane is reopened.
 
+When a live Agent Tab moves between rooms, the reader keeps its subscribers,
+transfers output and dimension tracking to the destination session, and takes
+an ordered snapshot there to cover the handover. Moving the last window can
+leave the pane set unchanged. Only a session rename preserves the same session
+identity and allows the entire control connection to follow the new name.
+
 ### Host scheduling diagnostics
 
 Mac **Settings → General → Diagnostics → Debug Mode** enables content-free

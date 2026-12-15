@@ -155,6 +155,7 @@
                 system.read = { _ in throw CocoaError(.fileReadNoSuchFile) }
                 system.write = { _, _ in }
                 system.remove = { _ in }
+                system.nativeTUIParent = { _ in nil }
                 system.inspect = { pid in
                     if probe.exitedPID.withLock({ $0 }) == pid {
                         throw SimulatorFailure("Owner exited")
@@ -486,6 +487,27 @@
             try fixture.service.revokeResourceGrant(tabID: state.id, sessionID: session.id)
             #expect(!(await fixture.action("status", parameters)).ok)
             #expect(!state.isClosed && state.owner == nil)
+            await fixture.service.shutdown()
+        }
+
+        @Test("A room transfer revokes simulator access without closing the human device")
+        func agentTabMoveSimulatorGrant() async throws {
+            let fixture = try Fixture()
+            fixture.workspace.acceptsSession = { $0 == "work" }
+            let session = ResourceRoom(id: UUID(), name: "work", directory: "/fixture")
+            var identity = WorkspacePaneIdentity(serverID: "1:2", sessionID: session.id, windowID: UUID(), paneID: UUID())
+            let descriptor = try await fixture.service.openResourceSimulator(session: session, validateSession: { })
+            let state = try #require(fixture.created.first)
+            let owner = SimulatorOwner(pid: 10, uid: getuid(), startSeconds: 100, startMicros: 1)
+            let agent = ResourceAgent(id: owner.key, title: "dev · Codex", paneID: "%1")
+            try await fixture.service.setResourceGrant(tabID: state.id, sessionID: session.id, agent: agent, owner: owner)
+            fixture.service.updateSimulatorRoutes([Fixture.pane(session: session.name, window: 1, identity: identity)])
+            #expect(state.grant?.canWrite == true)
+            identity.sessionID = UUID()
+            fixture.service.updateSimulatorRoutes([Fixture.pane(session: "other", window: 1, identity: identity)])
+            #expect(state.grant == nil && state.writer == nil)
+            #expect(!state.isClosed && state.id == descriptor.id && state.resourceRoom?.id == session.id)
+            #expect(!(await fixture.action("status", ["device": .string(descriptor.id.uuidString)])).ok)
             await fixture.service.shutdown()
         }
 

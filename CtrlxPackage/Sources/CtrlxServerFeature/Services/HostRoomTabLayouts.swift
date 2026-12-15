@@ -88,6 +88,35 @@ final class HostRoomTabLayouts {
         try save(updated)
     }
 
+    func beginMove(between rooms: Set<UUID>) throws {
+        guard editsInFlight.isDisjoint(with: rooms) else {
+            throw FileBrowserError.message("A room's tab layout is already being updated. Try again shortly.")
+        }
+        editsInFlight.formUnion(rooms)
+    }
+
+    func endMove(between rooms: Set<UUID>) {
+        editsInFlight.subtract(rooms)
+    }
+
+    func recordMove(from source: UUID, to target: UUID, window: UUID, catalogs: [UUID: [RoomTabID]]) throws {
+        guard let destination = catalogs[target], destination.contains(.window(window)) else {
+            throw FileBrowserError.message("Could not confirm the moved tab in the destination room.")
+        }
+        var updated = layouts
+        for id in [source, target] {
+            guard let catalog = catalogs[id] else {
+                updated.removeValue(forKey: id)
+                continue
+            }
+            // Discard stale membership from an earlier visit to this room.
+            let remaining = snapshot(sessionID: id, catalog: catalog.filter { $0 != .window(window) })
+            let layout = remaining.reconciled(with: catalog)
+            updated[id] = RoomTabLayout(order: layout.order, groups: layout.groups, revision: layout.revision + 1, ordersGroups: layout.ordersGroups)
+        }
+        try save(updated)
+    }
+
     func remove(_ sessionID: UUID) throws {
         editsInFlight.remove(sessionID)
         var updated = layouts

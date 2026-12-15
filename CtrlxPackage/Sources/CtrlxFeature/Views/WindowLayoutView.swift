@@ -18,6 +18,7 @@
         @Binding var initialSessionFit: NewRoomSizing.InitialFit?
         let automaticallyFitOnEntry: Bool
         let restoresSelection: Bool
+        let onMoveAgentTab: ((MoveAgentTab) -> Void)?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
@@ -194,7 +195,8 @@
             initialSessionFit: Binding<NewRoomSizing.InitialFit?>,
             automaticallyFitOnEntry: Bool = true,
             restoresSelection: Bool = false,
-            initialPaneSelection: Binding<InitialPaneSelection> = .constant(.init(paneID: nil))
+            initialPaneSelection: Binding<InitialPaneSelection> = .constant(.init(paneID: nil)),
+            onMoveAgentTab: ((MoveAgentTab) -> Void)? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
@@ -207,6 +209,7 @@
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self.restoresSelection = restoresSelection
+            self.onMoveAgentTab = onMoveAgentTab
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
@@ -911,7 +914,13 @@
                         onReorderLinkedTabs: fileWorkspace.recordLinkedTabOrder,
                         sharedSessionID: sharedTabSessionID,
                         sharedTabLayout: sharedTabLayout,
-                        onEditSharedTabs: editSharedTabs
+                        onEditSharedTabs: editSharedTabs,
+                        moveOptions: { window in
+                            guard
+                                onMoveAgentTab != nil, relayClient.isHostConnected, window.panes.count == 1,
+                                let pane = window.panes.first else { return nil }
+                            return relayClient.workspaceInputState.agentTabMoveOptions(for: pane)
+                        }
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
@@ -1712,6 +1721,8 @@
             switch action {
             case let .newResource(kind):
                 openResource(kind, returnPane: returnPane)
+            case let .moveAgentTab(request):
+                onMoveAgentTab?(request)
             case let .restartAgent(source):
                 restartAgent(source)
             case let .window(_, operation):

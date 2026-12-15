@@ -8,6 +8,22 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct DetachedTerminalWindowsTests {
+    @Test("Moving a detached tab elsewhere leaves the original workbench on its remaining window", arguments: [nil, "pair"] as [String?])
+    func agentTabMoveDetached(host: String?) throws {
+        let manager = DetachedTerminalWindows()
+        let one = try #require(DetachedTerminalTarget(hostID: host, windowID: "@1"))
+        let two = try #require(DetachedTerminalTarget(hostID: host, windowID: "@2"))
+        let workspace = try #require(manager.detach(one, position: nil, session: { _ in "from" }))
+        try #require(manager.merge(two, into: workspace.id, session: { _ in "from" }))
+        manager.releaseMovedWindows(hostID: "other") { _ in "to" }
+        manager.releaseMovedWindows(hostID: host) { _ in nil }
+        #expect(workspace.members == [one, two])
+        manager.releaseMovedWindows(hostID: host) { $0 == two ? "to" : "from" }
+        #expect(workspace.members == [one])
+        #expect(workspace.selection == .window(one.windowID))
+        #expect(manager.owner(hostID: host, windowID: two.windowID) == nil)
+    }
+
     @Test("Files catalog refresh leaves returning left selection for scene reconciliation", arguments: [false, true])
     func filesCatalogPreservesLeftRestoration(explicitSelection: Bool) {
         let manager = DetachedTerminalWindows()
