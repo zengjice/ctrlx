@@ -5,6 +5,17 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func pendingDelegationsUseOnlyPagination() throws {
+        let page = try #require(CtrlxCLI.parseAsRoot(["orbie", "agents", "pending", "--limit", "4", "--offset", "8"]) as? OrbieAgentsPendingCommand)
+        #expect(page.method == "orbie.agents.pending")
+        #expect(try page.parameters() == ["limit": .int(4), "offset": .int(8)])
+        let invalid = try OrbieAgentsPendingCommand.parse(["--limit", "13"])
+        #expect(throws: ValidationError.self) { try invalid.parameters() }
+        let override = try OrbieAgentsPendingCommand.parse(["--pane", "%2"])
+        #expect(throws: ValidationError.self) { try override.run() }
+    }
+
+    @Test
     func tabListingAndHistoryAreReadOnlyAndUseSeparateCursors() throws {
         let list = try #require(CtrlxCLI.parseAsRoot(["orbie", "tabs", "list", "--room", "notes", "--offset", "12"]) as? OrbieTabsListCommand)
         #expect(try list.parameters() == ["room": .string("notes"), "limit": .int(12), "offset": .int(12)])

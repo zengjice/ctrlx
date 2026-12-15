@@ -3261,6 +3261,16 @@ For a saved Orbiter use `agents history`. Only its persisted message IDs
 can supply `--source-message-id`. A native chat cursor is for reading only.
 For Workflow outcomes use the run list and explicit run details.
 
+The Host writes the default Orbie role to `AGENTS.md` and `CLAUDE.md` before
+launch. It upgrades only exact previous defaults in the owned role directory
+when loading an enabled binding or re-enabling a previously disabled one.
+Ordinary messages carry the user text and final `[CtrlX message: UUID]` marker.
+The Mac toolbar can also supply a one-time launch context. The Host does not
+append the role or a list of delegations. To inspect unfinished work,
+`orbie.agents.pending` pages through the current Orbie's tracked requests,
+newest first. It uses the same receipt and retry checks as the panel and
+does not consume notifications. Completed outcomes remain in saved history.
+
 `orbie.agents.delegate` requires the latest accepted Orbie message and
 authenticated runtime. It reserves a stable request ID, argument digest and
 child message ID on that parent before launching or sending. Existing targets

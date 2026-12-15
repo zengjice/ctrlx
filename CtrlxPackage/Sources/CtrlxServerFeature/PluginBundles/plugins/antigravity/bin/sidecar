@@ -13,13 +13,14 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse, unquote
 
-VERSION = "0.2.4"
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = json.loads((ROOT/'plugin.json').read_text(encoding='utf-8'))['version']
 SETTINGS = {}
 ENV = {}
 SUBMITTED = {}
 PROJECTS = {}
 QUESTIONS = {}
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
+sys.path.insert(0, str(ROOT/'scripts'))
 from hook import current_turn, user_text
 
 

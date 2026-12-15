@@ -106,6 +106,19 @@ extension AgentMessageStore {
         return retry
     }
 
+    func pendingDelegations(in parentIDs: [UUID]) throws -> [(parentID: UUID, report: OrbieDelegationReport)] {
+        // On a cold start the shared recovery scan populates trackedParents.
+        _ = try recoverableReplies()
+        var pending: [(UUID, OrbieDelegationReport)] = []
+        for id in parentIDs.reversed() where trackedParents.contains(id) {
+            guard let parent = try message(id) else { continue }
+            for report in try delegationReports(parent) where !report.finished {
+                pending.append((id, report))
+            }
+        }
+        return pending
+    }
+
     func delegationReports(_ parent: AgentMessage) throws -> [OrbieDelegationReport] {
         try (parent.delegations ?? []).map { link in
             let destination = link.target.map { "\($0.hostID.uuidString)/\($0.paneID.uuidString)" }

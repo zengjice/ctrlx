@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct OrbieTests {
-    @Test(arguments: ["codex", "claude-code"])
+    @Test(arguments: ["codex", "claude-code", "traex", "antigravity"])
     func twentyRepliesUseOneAgentAndNeverCreateWorkflows(plugin: String) async throws {
         let f = try await AgentInteractionTestSupport()
         let service = await f.orbie()
@@ -15,8 +15,8 @@ struct OrbieTests {
             service.draft = "message \(i)"
             await service.send()
             let message = try #require(service.messages.last)
-            #expect(!message.prompt.contains("workflow invocation"))
-            #expect(!message.prompt.contains("workflow complete-step --invocation"))
+            #expect(message.prompt == "message \(i)\n\n[CtrlX message: \(message.id.uuidString)]")
+            #expect(f.writes.last == message.prompt)
             try await f.complete(message, answer: "answer \(i)")
             await service.refresh()
             #expect(service.availability == nil)
@@ -27,6 +27,9 @@ struct OrbieTests {
         #expect(!FileManager.default.fileExists(atPath: f.paths.stateRoot.appendingPathComponent("Workflows").path))
         let reopened = await f.orbie()
         #expect(reopened.messages.count == 20 && reopened.record?.target == service.record?.target)
+        let next = UUID()
+        try await reopened.send(text: "继续", id: next)
+        #expect(f.writes.last == "继续\n\n[CtrlX message: \(next.uuidString)]")
         try await f.cleanup()
     }
 

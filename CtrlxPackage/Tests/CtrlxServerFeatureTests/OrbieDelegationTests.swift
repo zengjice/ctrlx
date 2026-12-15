@@ -196,11 +196,19 @@ struct OrbieDelegationTests {
         #expect(try await !store.isDelegatedProgress(agentID: child.agentID, runtimeID: "different", conversationID: child.instance.conversationID))
         let report = try #require(try await store.messages([parent]).first?.delegationReports.last)
         #expect(!report.finished && !report.text.contains("old answer"))
-        var human = child.instance
-        human.readiness = .awaitingHuman
-        #expect(report.displayText(waitingForUser: [human]).contains("approval"))
-        human.conversationID = UUID().uuidString
-        #expect(report.displayText(waitingForUser: [human]) == report.text)
+        x.f.observations[1].readiness = .awaitingHuman
+        for sameConversation in [true, false] {
+            if !sameConversation {
+                x.f.observations[1].conversationID = UUID().uuidString
+            }
+            let pending = await x.call("agents.pending")
+            guard case let .array(rows) = pending.result?["delegations"], case let .object(row) = rows.first else {
+                throw AgentWorkflowError("Missing pending approval")
+            }
+            #expect(rows.count == 1 && row["messageID"] == .string(child.id.uuidString))
+            let summary = try #require(row["summary"]?.stringValue)
+            #expect(sameConversation ? summary.contains("approval") : summary == report.text)
+        }
         try await x.f.cleanup()
     }
 
@@ -217,6 +225,41 @@ struct OrbieDelegationTests {
         try await finish(x, parent)
         try await x.main.send(text: "A separate request", id: UUID())
         #expect(x.f.writes.last?.contains("/Notes") == false)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func pendingDelegationsAreQueriedOnDemandAndNeverAppendedToPrompts() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let first = try await delegate(x, request(x, parent, title: "Audio"))
+        let second = try await delegate(x, request(x, parent, title: "Login"))
+        try await finish(x, parent)
+        let next = UUID()
+        try await x.main.send(text: "继续", id: next)
+        #expect(x.f.writes.last == "继续\n\n[CtrlX message: \(next.uuidString)]")
+        #expect(await !x.query.handle(.init(id: "test", method: "orbie.agents.pending", params: [:]), peer: nil).ok)
+        #expect(await !x.call("agents.pending", ["id": .string("other")]).ok)
+        #expect(await !x.call("agents.pending", ["offset": .int(-1)]).ok)
+        #expect(await !x.call("agents.pending", ["limit": .string("1")]).ok)
+        for (offset, child) in [first, second].enumerated() {
+            let page = await x.call("agents.pending", ["limit": .int(1), "offset": .int(offset)])
+            guard case let .array(rows) = page.result?["delegations"], case let .object(row) = rows.first else {
+                throw AgentWorkflowError("Missing pending delegation")
+            }
+            #expect(rows.count == 1 && row["parentMessageID"] == .string(parent.uuidString))
+            #expect(row["messageID"] == .string(child.id.uuidString))
+            #expect(row["id"] == .string("\(child.agentID.hostID)/\(child.agentID.paneID)"))
+            #expect(page.result?["nextOffset"] == (offset == 0 ? .int(1) : .null))
+        }
+        try await x.f.complete(second, answer: "Already delivered")
+        let restored = AgentMessageStore(directory: x.f.root.appendingPathComponent("messages"))
+        let active = try await restored.pendingDelegations(in: [parent, next])
+        #expect(active.map { $0.report.messageID } == [first.id])
+        #expect(try await restored.pendingDelegations(in: [next]).isEmpty)
+        try await x.f.complete(first)
+        #expect(await x.call("agents.pending").result?["delegations"] == .array([]))
+        #expect(x.f.writes.count == 4)
         try await x.f.cleanup()
     }
 

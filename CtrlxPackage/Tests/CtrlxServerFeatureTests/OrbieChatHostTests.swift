@@ -37,6 +37,7 @@ struct OrbieChatHostTests {
         #expect(service.draft == "same text" && f.writes.count == 1)
         let retry = try await host.handleOrbieChat(request)
         #expect(retry.acceptedMessageID == id && f.writes.count == 1)
+        #expect(f.writes == ["same text\n\n[CtrlX message: \(id.uuidString)]"])
         let message = try #require(try await f.interaction.store.message(id))
         try await f.complete(message)
         await service.refresh()

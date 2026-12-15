@@ -183,7 +183,7 @@ final class AgentInteractionTestSupport {
     }
 
     func orbie(recovery: AgentRoleRecovery? = nil) async -> OrbieService {
-        let service = OrbieService(store: .init(paths: paths, hostID: hostID), interaction: interaction, recovery: recovery, queryCommand: "ctrlx", launch: { [self] creation in
+        let service = OrbieService(store: .init(paths: paths, hostID: hostID), interaction: interaction, recovery: recovery, launch: { [self] creation in
             try create(creation.id, pluginID: creation.pluginID, title: "Orbie", directory: creation.directory)
         }, locateCreation: { [self] in launches[$0] })
         await service.refresh()

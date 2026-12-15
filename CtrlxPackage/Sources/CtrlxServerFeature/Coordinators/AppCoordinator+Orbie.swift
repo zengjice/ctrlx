@@ -26,7 +26,7 @@ extension AppCoordinator {
         if orbieSessionPlacement?.hostID != hostID {
             orbieSessionPlacement = OrbieSessionPlacement(hostID: hostID, tmux: tmuxService)
         }
-        orbie = OrbieService(store: OrbieStore(paths: paths, hostID: hostID), interaction: interaction, recovery: agentRoleRecovery, queryCommand: Bundle.main.url(forAuxiliaryExecutable: "CtrlXCLI")?.path.posixSingleQuoted) { [weak self] intent in
+        orbie = OrbieService(store: OrbieStore(paths: paths, hostID: hostID), interaction: interaction, recovery: agentRoleRecovery) { [weak self] intent in
             guard let self, let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Host is shutting down.") }
             let pane = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
                 let creation = try await workflowAgentCreation(hostID: hostID, creationID: intent.id, firstWindowName: "Orbie", sessionOptions: placement.sessionOptions)

@@ -5,7 +5,7 @@ import Foundation
 /// OS peer ancestry and the current native conversation authorize every operation.
 actor OrbieQueryService {
     static let methods = [
-        "orbie.tabs.list", "orbie.tabs.content", "orbie.agents.delegate",
+        "orbie.tabs.list", "orbie.tabs.content", "orbie.agents.delegate", "orbie.agents.pending",
         "orbie.agents.list", "orbie.agents.show", "orbie.agents.discover", "orbie.agents.history", "orbie.agents.receipt",
         "orbie.agents.create", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
@@ -64,14 +64,14 @@ actor OrbieQueryService {
             }
             let index = try await orbiters.load()
             guard index.hostID == record.hostID else { return denied(request.id) }
-            let result = try await read(request, index: index, instances: instances, caller: verified)
+            let result = try await read(request, record: record, index: index, instances: instances, caller: verified)
             return .init(id: request.id, result: result)
         } catch {
             return .init(id: request.id, error: .init(code: "orbie_operation_failed", message: error.localizedDescription))
         }
     }
 
-    private func read(_ request: JSONRPCRequest, index: OrbiterIndex, instances: [AgentWorkflowInstance], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
+    private func read(_ request: JSONRPCRequest, record: OrbieRecord, index: OrbiterIndex, instances: [AgentWorkflowInstance], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         let method = request.method
         if method == "orbie.tabs.list" {
@@ -80,6 +80,23 @@ actor OrbieQueryService {
         }
         if method == "orbie.tabs.content" {
             return try await OrbieTabs.content(p, caller: caller, instances: instances, inspect: inspect, history: tabHistory)
+        }
+        if method == "orbie.agents.pending" {
+            try OrbieAPIParameters.only(p, ["limit", "offset"])
+            guard
+                p["limit"] == nil || (1...12).contains(p["limit"]?.intValue ?? -1),
+                p["offset"] == nil || (0...100_000).contains(p["offset"]?.intValue ?? -1) else {
+                throw AgentWorkflowError("Use limit 1–12 and a nonnegative offset.")
+            }
+            let pending = try await interaction.store.pendingDelegations(in: record.messageIDs)
+            let waiting = instances.filter { $0.readiness == .awaitingHuman }
+            return page(pending.map { parent, report in
+                .object([
+                    "parentMessageID": .string(parent.uuidString), "messageID": .string(report.messageID.uuidString),
+                    "id": report.destination.map(JSONValue.string) ?? .null,
+                    "summary": .string(report.displayText(waitingForUser: waiting)),
+                ])
+            }, key: "delegations", offset: p["offset"]?.intValue ?? 0, limit: p["limit"]?.intValue ?? 8)
         }
         if method == "orbie.agents.list" || method == "orbie.agents.discover" || method == "orbie.workflows.list" || method == "orbie.workflows.runs" {
             var allowed: Set = ["query", "limit", "offset"]

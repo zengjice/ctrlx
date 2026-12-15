@@ -1020,6 +1020,7 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | --- | --- | --- |
 | `tabs list` | `orbie.tabs.list` | optional exact `room` name, `limit` (default 12, max 50), `offset`. Returns one entry per local Agent pane, including unassociated tabs, excluding Orbie. Follow `nextOffset` |
 | `tabs content ID` | `orbie.tabs.content` | listed `id`, `conversationID`, `runtimeID`, optional exclusive `before` UUID, `limit` (default 6, max 12). Returns public turns in chronological order, latest page first. Follow `olderPageBeforeID` and check `syncing`, `issue` and per-turn `truncated` |
+| `agents pending` | `orbie.agents.pending` | optional `limit` (default 8, max 12) and `offset`. Returns unfinished `delegations` newest parent first with `parentMessageID`, `messageID`, Agent `id` (null before binding), `summary` and page-level `nextOffset`. Verify outcomes with receipts or history |
 | `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify`, `summarize`. Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID` or `title`, `pluginID` and optional `providerID` |
 | `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
 | `vocabulary preset` | `orbie.vocabulary.preset` | none; bundled Vocabulary Orbiter instructions and input example |

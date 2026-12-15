@@ -22,15 +22,19 @@ For closed Orbiters or Workflow runs use saved history or run details below.
 
 ## Tracked delegation
 
-Only on request. Recheck the same associated target via `agents show`. PARENT is
-this accepted turn's final `[CtrlX message: UUID]`. Retain one REQUEST per task.
+`ctrlx orbie agents pending` lists unfinished delegations. Page via `--offset`
+and `nextOffset`. Use `id` (null until bound) and `messageID` for receipts.
+Check history for completed work.
+
+Delegate only on request. Recheck the target via `agents show`. PARENT is the
+current turn's final `[CtrlX message: UUID]`. Retain one REQUEST per task.
 
 `ctrlx orbie agents delegate --parent-message-id PARENT --request-id REQUEST --id HOST_UUID/PANE_UUID --conversation-id NATIVE --runtime-id RUNTIME --directory /project --text 'Brief and expected evidence'`
 
-Only use `--source-message-id` from saved `agents history`, never native tab rows.
-For a new Agent replace ID and binding with `--title Review --plugin-id codex`.
-Add `--notify` or `--summarize` only on request. Retry unchanged arguments only.
-Check native acceptance, linked retries and evidence before claiming success.
+Only `agents history` supplies `--source-message-id`. For a new Agent replace ID
+and binding with `--title Review --plugin-id codex`. Use `--notify` or
+`--summarize` only on request. Retry unchanged arguments only. Verify native
+acceptance, linked retries and evidence before claiming success.
 
 ## Manual operations and older Hosts
 

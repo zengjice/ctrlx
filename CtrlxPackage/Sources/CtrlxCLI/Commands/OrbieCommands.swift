@@ -7,7 +7,7 @@ struct OrbieCommand: ParsableCommand {
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsDelegateCommand.self, OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
+    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsDelegateCommand.self, OrbieAgentsPendingCommand.self, OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
@@ -183,6 +183,23 @@ struct OrbieTabsContentCommand: OrbieRPCCommand {
             p["before"] = .string(before.uuidString)
         }
         return p
+    }
+}
+
+struct OrbieAgentsPendingCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "pending", abstract: "List unfinished Orbie delegations and their receipt IDs, newest request first")
+    @Option var limit = 8
+    @Option var offset = 0
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.pending"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard (1...12).contains(limit), (0...100_000).contains(offset) else {
+            throw ValidationError("Use limit 1–12 and a nonnegative offset.")
+        }
+        return ["limit": .int(limit), "offset": .int(offset)]
     }
 }
 
