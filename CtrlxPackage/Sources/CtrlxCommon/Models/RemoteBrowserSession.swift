@@ -42,6 +42,7 @@ final public class RemoteBrowserSession {
     @ObservationIgnored private let controlReleases: RemoteBrowserControlReleases
     @ObservationIgnored public var frameMaxDimension: Int?
     @ObservationIgnored private let previewPoller = RemotePreviewPoller()
+    @ObservationIgnored private var interaction: (until: ContinuousClock.Instant, moving: Bool)?
 
     public convenience init(
         tab: RemoteBrowserTab,
@@ -102,6 +103,22 @@ final public class RemoteBrowserSession {
         self.unregisterAudio = { [weak client] id in client?.unregisterBrowserAudio(id) }
     }
 
+    private func wakePreview(for operation: RemoteBrowserOperation) {
+        if !managesExtensions {
+            let moving = switch operation {
+            case let .pointer(event): event.kind == .scroll || (event.kind == .move && event.buttons != 0)
+            default: false
+            }
+            interaction = (.now.advanced(by: .milliseconds(240)), moving)
+        }
+        previewPoller.wake()
+    }
+
+    private var previewDimension: Int? {
+        guard interaction?.moving == true, let frameMaxDimension else { return frameMaxDimension }
+        return min(frameMaxDimension, 1_280)
+    }
+
     private func request(_ operation: RemoteBrowserOperation, generation: UInt64? = nil) -> BrowseBrowser {
         BrowseBrowser(
             sessionName: tab.sessionName,
@@ -109,7 +126,7 @@ final public class RemoteBrowserSession {
             surfaceID: surfaceID,
             controlID: controlID,
             generation: generation ?? frame?.generation,
-            frameMaxDimension: operation == .frame ? frameMaxDimension : nil,
+            frameMaxDimension: operation == .frame ? previewDimension : nil,
             selectMenus: managesExtensions ? nil : true,
             operation: scoped(operation),
             knownFrameID: operation == .frame ? frame?.contentID : nil
@@ -192,6 +209,10 @@ final public class RemoteBrowserSession {
                 do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
                 continue
             }
+            let started = ContinuousClock.now
+            if let interaction, started >= interaction.until {
+                self.interaction = nil
+            }
             let cachedFrame = frame
             let sent = request(.frame)
             let sentInputEpoch = inputEpoch
@@ -215,8 +236,9 @@ final public class RemoteBrowserSession {
                     return
                 }
                 guard let frame = response.frame, frame.isValid else { return }
-                previewPoller.received(unchanged: self.frame == frame)
-                if self.frame != frame {
+                let unchanged = self.frame == frame
+                previewPoller.received(unchanged: unchanged && interaction == nil && response.tab?.isLoading != true)
+                if !unchanged {
                     self.frame = frame
                 }
                 if selectMenu?.generation != frame.generation {
@@ -250,7 +272,16 @@ final public class RemoteBrowserSession {
                     }
                 }
             }
-            await previewPoller.wait()
+            guard watching, epoch == current, !Task.isCancelled else { return }
+            // Input can arrive while a pre-input frame is in flight. Never let
+            // that reply put us back to sleep. Pace by start time and take a
+            // final full-resolution frame when motion stops, even on slow links.
+            if interaction != nil, frameError == nil {
+                do { try await Task.sleep(until: started.advanced(by: .milliseconds(80)), clock: .continuous) }
+                catch { return }
+            } else {
+                await previewPoller.wait()
+            }
         }
     }
 
@@ -434,6 +465,7 @@ final public class RemoteBrowserSession {
     }
 
     private func invalidateInput() {
+        interaction = nil
         selectMenu = nil
         clipboardMessage = nil
         inputEpoch = UUID()
@@ -499,7 +531,6 @@ final public class RemoteBrowserSession {
     }
 
     public func submit(_ operation: RemoteBrowserOperation, generation: UInt64) {
-        previewPoller.wake()
         guard watching, let controlID else { return }
         if selectMenu != nil, case let .pointer(pointer) = operation, pointer.kind != .up {
             return
@@ -555,11 +586,12 @@ final public class RemoteBrowserSession {
                 self.controlID == controlID, !self.inputs.isEmpty {
                 let (operation, generation) = self.inputs.removeFirst()
                 do {
+                    wakePreview(for: operation)
                     let response = try await self.send(self.request(operation, generation: generation))
-                    previewPoller.wake()
                     guard
                         !Task.isCancelled, self.epoch == current, self.inputEpoch == inputGeneration,
                         self.controlID == controlID else { return }
+                    wakePreview(for: operation)
                     if operation == .copy || operation.isClipboardPaste {
                         guard response.controlID == controlID else { throw WorkspaceClipboardError.message("Browser control changed before clipboard transfer completed.") }
                     }

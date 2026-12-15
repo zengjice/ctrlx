@@ -40,6 +40,15 @@ inline RemoteBrowserPreview RemotePreviewFrame(NSString* encoded, double pixelsP
       cssWidth > 8192 || cssHeight > 8192) {
     CFRelease(source); return {};
   }
+  // Chromium already encodes adaptive captures at the target quality. Reuse
+  // the JPEG only after validating the actual image and CSS dimensions.
+  if (maximumBytes == kRemotePreviewMaximumBytes && bytes.length <= maximumBytes &&
+      std::max(width, height) <= maximumDimension && CGImageSourceGetType(source) &&
+      CFEqual(CGImageSourceGetType(source), CFSTR("public.jpeg")) &&
+      CGImageSourceGetStatusAtIndex(source, 0) == kCGImageStatusComplete) {
+    CFRelease(source);
+    return {bytes, cssWidth, cssHeight};
+  }
   auto image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)@{
       (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
       (id)kCGImageSourceCreateThumbnailWithTransform: @YES,

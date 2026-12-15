@@ -55,6 +55,12 @@ int main() {
     CheckSize(SourceJPEG(1600, 2400, false, true), 2400, 1 / 1.5, 2560, kRemotePreviewMaximumBytes);
     CheckSize(SourceJPEG(3200, 1600, false, true), 2560, 2, 2560, kRemotePreviewMaximumBytes);
     CheckSize(SourceJPEG(320, 200), 320, 1.6, 2560, kRemotePreviewMaximumBytes);
+    NSString* ready = SourceJPEG(960, 640);
+    NSData* original = [[NSData alloc] initWithBase64EncodedString:ready options:0];
+    auto reused = RemotePreviewFrame(ready, 2, 960, kRemotePreviewMaximumBytes);
+    assert([reused.jpeg isEqualToData:original] && reused.width == 480 && reused.height == 320);
+    assert(![RemotePreviewFrame(ready, 2).jpeg isEqualToData:original]);
+    CheckSize(ready, 768, 1.5, 768, kRemotePreviewMaximumBytes);
     CheckSize(SourceJPEG(2400, 1600), 768, 1.5, 768);
     NSString* large = SourceJPEG(3200, 1600, true);
     assert(large.length > 512 * 1024);

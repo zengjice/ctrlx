@@ -631,17 +631,19 @@ the Viewer does not load a second copy of the URL or receive browser credentials
   command channel; the opaque Relay requires no browser-specific deployment.
 - The native surface exposes only bounded capture/navigation/input operations,
   never a raw remote CDP/JavaScript gateway. There is at most one outstanding
-  frame per visible surface, a 180 ms delay between replies, JPEG quality 82
-  and a 512 KiB encoded-image budget. Viewer canvas size, letterboxing and screen
+  frame per visible surface, JPEG quality 82 and a 512 KiB encoded-image budget.
+  Viewer canvas size, letterboxing and screen
   scale determine the requested longest side, in 128-pixel buckets up to 2560.
   Images never upscale beyond the source; oversized JPEGs resample the decoded
   image in bounded 75% steps down to 256 pixels, without lowering text quality.
   Four captures globally and four requests per Viewer bound work. Congested terminal output
   pauses new captures; this is interactive page sharing, not a video stream.
   Capture uses the existing render surface without CDP `clip`/scale, which would
-  temporarily resize the live Host renderer on every frame. ImageIO generates
-  the bounded JPEG on a CEF worker; unscaled screenshots stay on the Host (8 MiB
-  private response limit, 64-megapixel image limit). Concurrent requests for the
+  temporarily resize the live Host renderer on every frame. A CEF worker checks
+  the image and CSS dimensions, with an 8 MiB private response limit and a
+  64-megapixel image limit. Adaptive JPEGs already within both requested limits
+  pass through without a second lossy encode. ImageIO resizes or recompresses
+  larger captures and produces legacy previews. Concurrent requests for the
   same tab and requested size coalesce, with at most four waiting replies. A small
   phone Viewer cannot force a Mac Viewer to receive its smaller thumbnail.
   Frame CSS dimensions cover the full captured image, including scrollbars: the paired CDP physical/CSS
@@ -689,6 +691,15 @@ the Viewer does not load a second copy of the URL or receive browser credentials
   with the page ID and the actual reason (active human/extension control, Agent
   operation/capture, missing page or unavailable runtime), without control tokens,
   URLs or page content, in the existing Browser diagnostics log.
+- Hidden Chromium pages can defer mouse movement and wheel acknowledgements
+  until a compositor update. The first valid Viewer pointer input enables
+  Chromium focus emulation for that page and lease only. This lets the page
+  render between captures without raising the Host window. The document can
+  observe visibility and focus changes during control. Release, expiry or
+  disconnect removes emulation. Read-only previews and extension management
+  do not enable it. The five-second native request deadline still applies.
+  Debug Mode records `viewer-request-timeout` with the tab ID and method name
+  only. An input timeout never triggers a resend.
 - Viewers scale the existing viewport by default. **Fit to This Device** is an
   explicit shared Host viewport change. Inputs carry the last displayed page /
   geometry generation and an exact surface/control identity. Stale inputs fail,
@@ -841,7 +852,9 @@ Validation scope and outstanding physical-device acceptance are tracked in
 processes, **not real Codex or an end-to-end iPhone UI test**.
 The native test calibrates transient child-view resize detection against the old
 clipped screenshot path, then checks continuous visible capture, shared concurrent
-frames, background capture and remote input. It also forces both scrollbars and
+frames, background capture and remote input. It hides the native view, verifies
+trusted movement and scrolling without any concurrent screenshots, and checks
+that the page returns to hidden on release. It also forces both scrollbars and
 clicks a target located from the JPEG through the Viewer coordinate mapping,
 including browser zoom, pinch zoom and Fit. Image-only regression is available
 without launching CEF: build the CMake `remote_browser_frame_tests` target and run
@@ -1420,8 +1433,14 @@ Host hashes the captured JPEG together with its dimensions and navigation/input
 generation; matching requests receive an explicit unchanged marker plus current
 metadata/control information. Older requests still receive JPEGs. The Viewer
 requires the exact cached base and keeps normal geometry and lease checks. Idle
-polls back off from 180 ms to at most 2 seconds; input and its completion wake
-the poller. Existing scene/visibility cancellation still stops watching. This
+polls back off from 180 ms to at most 2 seconds. An actively loading browser
+page keeps the 180 ms interval. Page input and its acknowledgement each wake
+the Viewer and start a 240 ms interaction period. During that period captures
+start at least 80 ms apart, including request time. An earlier capture returning
+unchanged cannot put the Viewer back into idle polling. Scrolling and dragging
+temporarily cap the requested long side at 1280 pixels. The next capture after
+motion uses the latest display size, with no change to Host geometry or the
+control lease. Existing scene/visibility cancellation still stops watching. This
 reduces captures while idle and avoids retransmitting identical images; it does
 not introduce a CEF paint subscription or skip the capture needed for comparison.
 The 2-second idle ceiling retains frequent renewal of the existing 20-second lease.

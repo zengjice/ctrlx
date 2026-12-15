@@ -88,9 +88,9 @@ class RemoteBrowser(Managed):
         self.passed('continuous visible capture preserves native bounds, CSS viewport, scroll and pixel ratio')
 
         geometry = await view('start')
-        concurrent = await asyncio.gather(*(remote(action='frame') for _ in range(4)))
+        concurrent = await self.request(run, 'probe.remote-frames', tab=tab, sizes=[None] * 4)
         grouped = await view('stop')
-        assert grouped['captures'] - geometry['captures'] < 4, grouped
+        assert grouped['captures'] - geometry['captures'] == 1, grouped
         assert all(value == concurrent[0] for value in concurrent), 'Concurrent Viewers received different capture state'
         assert grouped['sizeChanges'] == 0
         self.passed('concurrent Viewers share bounded frames without resizing the Host')
@@ -111,13 +111,13 @@ class RemoteBrowser(Managed):
 
         geometry = await view('start')
         sizes = (768, 2560, 768, 2560)
-        concurrent = await asyncio.gather(*(remote(action='frame', maximumDimension=size) for size in sizes))
+        concurrent = await self.request(run, 'probe.remote-frames', tab=tab, sizes=sizes)
         grouped = await view('stop')
         images = [Image.open(io.BytesIO(base64.b64decode(value['jpeg']))) for value in concurrent]
         assert max(images[0].size) <= 768 and max(images[2].size) <= 768
         assert max(images[1].size) > 1024 and max(images[3].size) > 1024
         assert concurrent[0] == concurrent[2] and concurrent[1] == concurrent[3]
-        assert grouped['captures'] - geometry['captures'] < 4 and grouped['sizeChanges'] == 0
+        assert grouped['captures'] - geometry['captures'] == 2 and grouped['sizeChanges'] == 0, grouped
         self.passed('mixed-resolution Viewers coalesce within their own size and keep independent image quality')
 
         await evaluate("""const dense=document.createElement('div');dense.id='remote-dense-text';
@@ -155,10 +155,42 @@ class RemoteBrowser(Managed):
 
         shot = await frame()
         self.passed('background Host tab produces a bounded, nonblank native frame')
+        lease = str(uuid.uuid4())
+
+        async def scrolled():
+            return await evaluate('scrollY') > 0
+
+        async def hidden():
+            return await evaluate('document.hidden')
+
+        # A parked NSWindow can still have a visible Chromium compositor.
+        # Hide the native view itself and send no frames to unblock input.
+        await evaluate("""window.hiddenInput=[];
+            for (const type of ['mousemove','wheel'])
+                document.addEventListener(type, e => hiddenInput.push([type, e.isTrusted]), {once:true, passive:true})""")
+        await view('hide')
+        try:
+            await self.wait(hidden, 5)
+            assert (await self.request(run, 'probe.remote-control', tab=tab, lease=lease))['accepted']
+            try:
+                for event in ('mouseMoved', 'mouseWheel'):
+                    started = time.monotonic()
+                    await remote(action='mouse', lease=lease, generation=shot['generation'], type=event,
+                                 x=83, y=97, button='none', buttons=0, deltaX=0, deltaY=80 if event == 'mouseWheel' else 0)
+                    assert time.monotonic() - started < 4, event
+            finally:
+                await self.request(run, 'probe.remote-control', tab=tab)
+            await self.wait(hidden, 5)
+            assert await evaluate('hiddenInput') == [['mousemove', True], ['wheel', True]]
+            await self.wait(scrolled, 5)
+        finally:
+            await view('unhide')
+        await evaluate('scrollTo(0,0)')
+        self.passed('hidden page accepts movement and scrolling without frames and returns to hidden on release')
+
         rect = await self.request(run, 'probe.cdp', tab=tab, method='Runtime.evaluate',
             params={'expression': "JSON.stringify((()=>{const r=document.querySelector('#message').getBoundingClientRect();return {x:r.x+8,y:r.y+8}})())", 'returnByValue': True})
         point = json.loads(rect['result']['value'])
-        lease = str(uuid.uuid4())
         assert (await self.request(run, 'probe.remote-control', tab=tab, lease=lease))['accepted']
         for action in ('read', 'show', 'close'):
             denied = await asyncio.to_thread(call, self.endpoint['socket'], dict(run, command=action, tab=tab), False)
@@ -316,8 +348,6 @@ class RemoteBrowser(Managed):
         await remote(action='mouse', lease=lease, generation=shot['generation'], type='mouseWheel',
                      x=shot['width'] / 2, y=shot['height'] / 2, deltaX=0, deltaY=360)
         await self.request(run, 'probe.remote-control', tab=tab)
-        async def scrolled():
-            return await evaluate('scrollY') > 0
         await self.wait(scrolled, 5)
         keys = await evaluate('remoteKeys')
         assert [key['key'] for key in keys] == ['Tab', 'Tab'] and all(key['trusted'] for key in keys), keys
