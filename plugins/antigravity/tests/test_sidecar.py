@@ -356,7 +356,13 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(version, json.loads((ROOT/'plugin.json').read_text())['version'])
                     bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
                     self.assertEqual(version, json.loads((bundled/'plugin.json').read_text())['version'])
-                    self.assertEqual((stage/'rules/AGENTS.md').read_text(), skill.split('\n---\n', 1)[1].strip()+'\n')
+                    rule = (stage/'rules/AGENTS.md').read_text()
+                    self.assertEqual(rule, skill.split('\n---\n', 1)[1].strip()+'\n')
+                    # Markdown autolinks lose their delimiters in agy's terminal.
+                    examples = rule.split('```text\n', 1)[1].split('```', 1)[0].splitlines()
+                    self.assertGreaterEqual(len(examples), 2)
+                    for line in examples:
+                        self.assertRegex(line, r'^- [^`<>]*`<repo:[^\s`<>]+>`$')
                     self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), skill)
                     self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),

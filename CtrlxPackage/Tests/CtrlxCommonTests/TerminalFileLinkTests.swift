@@ -42,6 +42,185 @@ struct TerminalFileLinkTests {
         #expect(RepositoryFileLink.path(linkTarget: text) == "output/file.txt")
     }
 
+    @Test("Antigravity renders Markdown autolinks as underlined footnotes and inline targets without OSC 8")
+    func antigravityAutolinks() throws {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 149, rows: 8))
+        let movie = "outputs/ctrlx-launch-kinetic/CtrlX-Kinetic-X-EN-16x9-60fps.mp4"
+        let document = "outputs/ctrlx-launch-kinetic/发布文案.md"
+        terminal.feed(text: "  \u{1b}[1m[1]: \u{1b}[0m \u{1b}[4mrepo:\(movie)\u{1b}[0m\r\n"
+            + "  • 三平台随片发布文案与置顶评论：\u{1b}[4mrepo:\(document)\u{1b}[0m。\r\n"
+            + "  • \u{1b}[4mrepo:John%27s%20report.pdf\u{1b}[0m \u{1b}[4mrepo:outputs/a%2520b\u{1b}[0m\r\n"
+            + "  • \u{1b}[94m<repo:\(document)>\u{1b}[39m\r\n$ \u{1b}[4mrepo:draft\u{1b}[0m")
+        var snapshot = TerminalFileLinkSnapshot()
+        let links = snapshot.links(terminal: terminal, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == [movie, document, "John's report.pdf", "outputs/a%20b", document])
+        #expect(links.first?.spans == [.init(row: 0, columns: 8..<(8 + 5 + movie.count))])
+        let chinese = try #require(links.first { $0.path == document })
+        #expect(chinese.spans == [.init(row: 1, columns: 34..<79)])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("Antigravity's narrow terminal wraps only the underlined path cells")
+    func antigravityWrappedAutolink() {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 42, rows: 8))
+        terminal.feed(text: "  三平台随片发布文案与置顶评论：\u{1b}[4mrepo:ou\u{1b}[0m\r\n"
+            + "  \u{1b}[4mtputs/ctrlx-launch-kinetic/发布文案.m\u{1b}[0m\r\n"
+            + "  \u{1b}[4md\u{1b}[0m\r\n  \u{1b}[4mrepo:next.md\u{1b}[0m\r\n$ ")
+        let links = TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<8, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["outputs/ctrlx-launch-kinetic/发布文案.md", "next.md"])
+        #expect(links.first?.spans == [
+            .init(row: 0, columns: 32..<39), .init(row: 1, columns: 2..<39), .init(row: 2, columns: 2..<3),
+        ])
+        #expect(TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<2, cellPayload: { _, _ in nil }).isEmpty)
+        terminal.resize(cols: 80, rows: 8)
+        // History may still have the old layout. Never open only its first fragment.
+        #expect(!TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<8, cellPayload: { _, _ in nil })
+            .contains { $0.path == "ou" })
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("A fresh target at the wrap margin stays separate and losing its underline invalidates the snapshot")
+    func adjacentAntigravityAutolinks() {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 20, rows: 6))
+        terminal.feed(text: "  \u{1b}[4mrepo:report.pdf\u{1b}[0m\r\n  \u{1b}[4mrepo:second.md\u{1b}[0m\r\n$ ")
+        var snapshot = TerminalFileLinkSnapshot()
+        #expect(snapshot.links(terminal: terminal, cellPayload: { _, _ in nil }).map(\.path) == ["report.pdf", "second.md"])
+        terminal.feed(text: "\u{1b}[1;3Hrepo:report.pdf\u{1b}[3;3H")
+        #expect(snapshot.links(terminal: terminal, cellPayload: { _, _ in nil }).map(\.path) == ["second.md"])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("Soft wraps preserve encoded paths and reject unencoded spaces at the margin")
+    func styledSoftWrap() {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 16, rows: 8))
+        terminal.feed(text: "\u{1b}[4mrepo:outputs/a%20b.pdf\u{1b}[0m\r\n"
+            + "\u{1b}[4mrepo:outputs/aa b.pdf\u{1b}[0m\r\n$ ")
+        let links = TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<8, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["outputs/a b.pdf"])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("Resizing agy links preserves single- and double-width separators", arguments: [73, 74, 75, 76])
+    func resizedAutolink(columns: Int) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 149, rows: 8))
+        let path = "outputs/ctrlx-launch-kinetic/CtrlX-Kinetic-X-EN-16x9-60fps.mp4"
+        let video = "  • A: \u{1b}[4mrepo:\(path)\u{1b}[0m"
+        terminal.feed(text: "\(video) and more\r\n\(video)\u{3000}\u{1b}[4mrepo:report.md\u{1b}[0m\r\n$ ")
+        let expected = [path, path, "report.md"]
+        var snapshot = TerminalFileLinkSnapshot()
+        #expect(snapshot.links(terminal: terminal, cellPayload: { _, _ in nil }).map(\.path) == expected)
+        terminal.resize(cols: columns, rows: 8)
+        #expect(snapshot.links(terminal: terminal, cellPayload: { _, _ in nil }).map(\.path) == expected)
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("A real separator on either side of a soft wrap keeps adjoining styled runs separate", arguments: [16, 17])
+    func separatedAutolinks(columns: Int) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 149, rows: 8))
+        terminal.feed(text: "  \u{1b}[4mrepo:report.md\u{1b}[0m \u{1b}[4mother\u{1b}[0m\r\n"
+            + "0123456789abcdef \u{1b}[4mrepo:two.md\u{1b}[0m\r\n$ ")
+        terminal.resize(cols: columns, rows: 8)
+        let links = TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<8, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["report.md", "two.md"])
+        #expect(links.first?.spans == [.init(row: 0, columns: 2..<16)])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("An underlined web URL below an agy file is an independent link", arguments: ["https", "http", "ftp"])
+    func webLinkAfterAutolink(scheme: String) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 42, rows: 8))
+        let url = "\(scheme)://example.com/download"
+        terminal.feed(text: "  \u{1b}[4mrepo:report.md\u{1b}[0m\r\n  \u{1b}[4m\(url)\u{1b}[0m\r\n$ ")
+        let links = TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<8, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["report.md"])
+        #expect(links.first?.spans == [.init(row: 0, columns: 2..<16)])
+        #expect(TerminalURLDetector.urlAt(col: 3, row: 1, lineText: { terminal.getLine(row: $0)?.translateToString(trimRight: true) }) == url)
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("Punctuation outside agy autolinks stays outside the hit cells", arguments: [
+        ".", "!", "?", ". Next", "（19.2 MiB）", "（第 42 行）",
+    ])
+    func punctuatedAutolinks(suffix: String) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 80, rows: 4))
+        terminal.feed(text: "\u{1b}[4mrepo:a.md\u{1b}[0m，\u{1b}[4mrepo:b.md\u{1b}[0m\(suffix)\r\n$ ")
+        let links = TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<4, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["a.md", "b.md"])
+        #expect(links.map(\.spans) == [[.init(row: 0, columns: 0..<9)], [.init(row: 0, columns: 11..<20)]])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("Full-width parentheses delimit agy links only outside the underline", arguments: [42, 75, 80, 100, 149])
+    func parenthesizedAutolinks(columns: Int) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: columns, rows: 6))
+        terminal.feed(text: "（\u{1b}[4mrepo:报告（终稿）.md\u{1b}[0m）\r\n"
+            + "（\u{1b}[4mrepo:left.md\u{1b}[0m only）\r\n"
+            + "（see \u{1b}[4mrepo:right.md\u{1b}[0m）\r\n$ ")
+        var snapshot = TerminalFileLinkSnapshot()
+        let links = snapshot.links(terminal: terminal, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["报告（终稿）.md", "left.md", "right.md"])
+        #expect(links.map(\.spans) == [
+            [.init(row: 0, columns: 2..<22)],
+            [.init(row: 1, columns: 2..<14)],
+            [.init(row: 2, columns: 6..<19)],
+        ])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("ASCII parentheses can enclose an agy link and explanatory text", arguments: [42, 80, 149])
+    func asciiParenthesizedAutolinks(columns: Int) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: columns, rows: 8))
+        terminal.feed(text: "Summary (see \u{1b}[4mrepo:report.md\u{1b}[0m).\r\n"
+            + "Summary (\u{1b}[4mrepo:left.md\u{1b}[0m only).\r\n"
+            + "Summary (\u{1b}[4mrepo:direct.md\u{1b}[0m).\r\n"
+            + "  • Summary (\u{1b}[4mrepo:source%28v2%29.md\u{1b}[0m"
+            + (columns == 42 ? "\r\n  only)." : " only).") + "\r\n$ ")
+        var snapshot = TerminalFileLinkSnapshot()
+        let links = snapshot.links(terminal: terminal, cellPayload: { _, _ in nil })
+        #expect(links.map(\.path) == ["report.md", "left.md", "direct.md", "source(v2).md"])
+        #expect(links.map(\.spans) == [
+            [.init(row: 0, columns: 13..<27)],
+            [.init(row: 1, columns: 9..<21)],
+            [.init(row: 2, columns: 9..<23)],
+            [.init(row: 3, columns: 13..<35)],
+        ])
+        withExtendedLifetime(delegate) { }
+    }
+
+    @Test("Underlining cannot turn partial or ambiguous targets into file links", arguments: [
+        "  [1]:  \u{1b}[4mrepo:outputs/truncated…\u{1b}[0m", "\u{1b}[4mrepo:a...\u{1b}[0m",
+        "（\u{1b}[4mrepo:truncated…\u{1b}[0m）", "（repo:unmarked.md）",
+        "(\u{1b}[4mrepo:unclosed.md\u{1b}[0m", "(\u{1b}[4mrepo:unclosed.md\u{1b}[0m only",
+        "(\u{1b}[4mrepo:unclosed.md\u{1b}[0m\r\n  unrelated)", "(\u{1b}[4mrepo:unclosed.md\u{1b}[0m (other)",
+        "(see \u{1b}[4mrepo:truncated…\u{1b}[0m)", "(\u{1b}[4mrepo:truncated...\u{1b}[0m)",
+        "(\u{1b}[4mrepo:cut\u{1b}[0m.bak)", "(see repo:unmarked.md)",
+        "\u{1b}[4mrepo:a\u{1b}[0m.md", "\u{1b}[4mrepo:a\u{1b}[0m…",
+        "\u{1b}[4mrepo:a\u{1b}[0m...", "\u{1b}[4mrepo:a\u{1b}[0m?q=foo",
+        "\u{1b}[4mrepo:bad file\u{1b}[0m", "\u{1b}[4mrepo:%2e%2e/secret\u{1b}[0m",
+        "\u{1b}[4mrepo:bad%GG\u{1b}[0m", "\u{1b}[4mrepo:/tmp/report\u{1b}[0m",
+        "my\u{1b}[4mrepo:file\u{1b}[0m", "<\u{1b}[4mrepo:partial\u{1b}[0m",
+        "https://example.com/?q=\u{1b}[4mrepo:embedded\u{1b}[0m",
+        "\u{1b}]8;;https://example.com\u{1b}\\\u{1b}[4mrepo:label\u{1b}[0m\u{1b}]8;;\u{1b}\\",
+        "  [1]:  repo:outputs/unmarked.mp4",
+    ])
+    func invalidAutolink(text: String) {
+        let delegate = Delegate()
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 80, rows: 4))
+        terminal.feed(text: "\(text)\r\n$ ")
+        #expect(TerminalFileLinkDetector.links(terminal: terminal, rows: 0..<4, cellPayload: { _, _ in nil }).isEmpty)
+        withExtendedLifetime(delegate) { }
+    }
+
     @Test("Markdown-rendered parenthesized references use the existing Host path contract")
     func markdownReference() async throws {
         let text = "视频: repo:outputs/movie.mp4 (repo:outputs/movie.mp4)"

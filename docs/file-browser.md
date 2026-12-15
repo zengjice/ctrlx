@@ -474,10 +474,18 @@ Ordinary paths, slash commands, local Markdown targets and `file://`/OSC 8
 file targets are not inferred or opened. Web links retain their own handling.
 For compatibility with Agent Markdown rendering, complete `(repo:relative/path)`
 references and explicit OSC 8 `repo:relative/path` targets use the same path
-validation and source-pane routing. Bare `repo:relative/path` text without a
-closing delimiter remains ordinary text. This does not register a system URL
-scheme or enable arbitrary filesystem paths; canonical Agent output remains
-the inline-code `<repo:relative/path>` marker.
+validation and source-pane routing. Ordinary unstyled `repo:relative/path` text
+remains plain text. This does not register a system URL scheme.
+
+Antigravity CLI 1.5.30 renders an angle-bracket marker without backticks as a
+Markdown autolink. In the terminal this can be an underlined target following
+`[1]:` below a table or an inline target beside a label. Neither has visible
+brackets or an OSC 8 payload. CtrlX accepts a complete, separately underlined
+`repo:` target in these positions. Only the target cells are clickable. OSC 8
+retains precedence and live input remains excluded. Soft wraps and agy's
+hard wraps (three cells of right margin, two of indent) can span rows.
+Truncated table footnotes ending in an ellipsis are unavailable. Widen the
+terminal to display the full link or use the original reply in Chat.
 
 Paths are relative to the **current source Agent's workspace root**. Inside Git,
 this is the worktree root: a nested launch directory resolves to its worktree,
@@ -501,7 +509,7 @@ the same column, and underlines/hit targets cover only those fragments. Table
 separators, blank cells/rows and text crossing a column boundary stop a partial
 marker; columns are not inferred from ordinary whitespace-aligned prose. The
 divider and complete marker must be within the bounded scan window below.
-Missing delimiters, whitespace, malformed escapes,
+Missing boundaries, whitespace, malformed escapes,
 control characters and paths exceeding 4096 UTF-8 bytes are rejected. No filename
 or continuation is guessed.
 
@@ -581,14 +589,16 @@ the [Codex](https://learn.chatgpt.com/docs/hooks#sessionstart) and
 Other events only forward lifecycle data: there is no per-turn reminder, Stop
 blocking, repository instruction-file edit, extra CLI call or path inference.
 
-Antigravity native plugin 0.1.2 generates `rules/AGENTS.md` from that same skill
+Since 0.1.2 the Antigravity native plugin generates `rules/AGENTS.md` from that same skill
 body during installation. It resolves the shared skills through the Host's
 `session-skills-root` pointer beside the ingress socket, as the startup hooks do;
 `marketplaceSource` for a sidecar still points to that sidecar's own resources.
 Its native loader includes the rule whenever the
-plugin is enabled, independently of on-demand skill selection. Reinstall from
-the updated Host and restart `agy` to refresh the cached rule. This does not
-edit the user's global or workspace instruction files or add per-turn hooks.
+plugin is enabled, independently of on-demand skill selection. Version 0.2.4
+includes raw Markdown examples showing the two literal backticks around each
+marker and asks for one deliverable per line outside tables. Update the native
+plugin from the updated Host. Restart `agy` if it has cached the previous rule.
+This leaves global and workspace instruction files and per-turn hooks unchanged.
 The shared guidance covers local-file output from other skills, including
 `file://` links and absolute-path image embeds. For an image or QR code generated
 outside the workspace, copy the specific preview file into the workspace's output
