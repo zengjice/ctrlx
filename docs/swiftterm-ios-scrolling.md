@@ -90,6 +90,17 @@ the conversation. A horizontal drag in a wide code block or table stays with
 WebKit. Text selection, the composer, question forms and attachment controls
 keep their own gestures. Only the visible mode handles the drag.
 Keyboard controls and Files/browser/simulator content are not Window-swipe targets.
+
+While the visible screen's active pane is in Agent Chat, SwiftUI's
+`defersSystemGestures(on: .bottom)` requests bottom-edge protection. An initial
+upward edge swipe activates the Home indicator; a subsequent swipe leaves the app.
+iOS controls the gesture's recognition area; this does not change its height or
+the bottom safe-area inset. Terminal mode and other resource tabs use the default
+system gesture behavior, and the request is cleared when the screen disappears.
+The active pane must also belong to the currently visible window. A disconnected
+Host or a missing pane cancels protection even if the saved Chat selection remains;
+restoring that pane on reconnect enables it again.
+
 For pane-linked content, the top title button provides a separate horizontal swipe:
 64 points on release selects the adjacent child as shown in Tabs, and either
 outer boundary of a source group returns to its exact pane. Children moved to a

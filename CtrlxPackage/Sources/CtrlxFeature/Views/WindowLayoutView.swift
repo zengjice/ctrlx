@@ -538,6 +538,10 @@
                     )
                 }
             }
+            .defersSystemGestures(on: AgentInputPresentation.defersHomeGesture(
+                isViewVisible: isViewVisible, visibleWindow: visibleTerminalWindow,
+                activePaneID: activePaneId, chatPaneIDs: chatPaneIDs
+            ) ? .bottom : [])
             // Measure the full-width content area to learn the navigation bar's
             // width, which `principalTitleMaxWidth` uses to keep a long title
             // from overflowing behind the bar buttons.
