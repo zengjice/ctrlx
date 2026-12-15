@@ -6,6 +6,7 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
     let sessions: [Session]
     let sessionName: KeyPath<Session, String>
     let selection: (Session) -> SidebarRoomSelection
+    let roomID: (Session) -> UUID?
     let onMove: (String, RoomDropTarget) -> Void
     let rowBackground: (Session) -> Color?
     var onDetach: ((Session, CGPoint?) -> Void)? = nil
@@ -40,7 +41,7 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
                 }
             }
             .background(rowBackground(session) ?? .clear, in: .rect(cornerRadius: 5))
-            .background(SidebarSelectionBackground().accessibilityHidden(true))
+            .background(SidebarSelectionBackground(room: selection(session), roomID: roomID(session)).accessibilityHidden(true))
             .listRowBackground(Color.clear)
             .overlay(alignment: dropTarget?.insertAfter == true ? .bottom : .top) {
                 Rectangle()

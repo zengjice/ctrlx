@@ -72,6 +72,9 @@ struct WindowTabDragSource: NSViewRepresentable {
         var label = ""
         var sessionName: String?
         var dragContext: WorkbenchTabContext?
+        private(set) weak static var activeTab: DragView?
+        private(set) var roomDrag: SidebarTabDrag?
+        weak var sidebar: SidebarAgentTabDrop.DropView?
         var detach: ((CGPoint) -> Void)?
         private var monitor: Any?
         private var mouseDown: NSEvent?
@@ -161,7 +164,7 @@ struct WindowTabDragSource: NSViewRepresentable {
                     if let drag {
                         try item.setData(JSONEncoder().encode(drag), forType: NSPasteboard.PasteboardType(UTType.ctrlxWorkbenchTab.identifier))
                     }
-                    WorkbenchTabDrag.active = (tab, drag)
+                    beginTabDrag(drag)
                 }
             } catch {
                 assertionFailure("Cannot encode a workbench tab: \(error)")
@@ -185,6 +188,14 @@ struct WindowTabDragSource: NSViewRepresentable {
             dragSession?.animatesToStartingPositionsOnCancelOrFail = false
         }
 
+        func beginTabDrag(_ drag: WorkbenchTabDrag?) {
+            if let drag, let options = dragContext?.roomMoveOptions(drag) {
+                roomDrag = SidebarTabDrag(drag: drag, options: options)
+            }
+            Self.activeTab = self
+            WorkbenchTabDrag.active = (tab, drag)
+        }
+
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
             guard context == .withinApplication else { return [] }
             return sessionName == nil ? [.move, .copy] : .move
@@ -192,18 +203,33 @@ struct WindowTabDragSource: NSViewRepresentable {
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             dragSession = nil
-            if sessionName == nil {
+            let mouseUp = NSApp.currentEvent.flatMap { $0.type == .leftMouseUp ? WindowTabDragSource.screenPoint(for: $0) : nil }
+            let release = mouseReleasePoint ?? mouseUp
+            finishDrag(at: release ?? screenPoint, operation: operation, mouseReleased: release != nil)
+        }
+
+        func finishDrag(at release: CGPoint, operation: NSDragOperation, mouseReleased: Bool) {
+            if Self.activeTab === self {
+                Self.activeTab = nil
                 WorkbenchTabDrag.active = nil
+                roomDrag = nil
+                let overSidebar = sidebar?.containsScreenPoint(release) == true
+                sidebar?.clear()
+                sidebar = nil
+                // AppKit also reports an empty operation for a forbidden sidebar drop.
+                if overSidebar {
+                    return
+                }
             }
             if
                 WindowTabDragSource.shouldDetach(
                     operation: operation,
                     cancelled: cancelled,
-                    mouseReleased: mouseReleasePoint != nil || NSApp.currentEvent?.type == .leftMouseUp,
-                    point: mouseReleasePoint ?? screenPoint,
+                    mouseReleased: mouseReleased,
+                    point: release,
                     tabStripFrame: tabStripFrame
                 ) {
-                detach?(mouseReleasePoint ?? screenPoint)
+                detach?(release)
             }
         }
     }

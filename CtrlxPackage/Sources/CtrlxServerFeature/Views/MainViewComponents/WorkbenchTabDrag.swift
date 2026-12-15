@@ -115,6 +115,7 @@ struct WorkbenchTabContext {
     var detach: ((WorkbenchTabDrag, CGPoint?) -> Void)? = nil
     var returnToMain: ((WorkbenchTabDrag) -> Void)? = nil
     var sharedTabLayout: SharedWorkbenchTabLayout? = nil
+    var roomMoveOptions: (WorkbenchTabDrag) -> AgentTabMoveOptions? = { _ in nil }
     var sourcePaneGroup: (WorkbenchTabDrag) -> String? = { _ in nil }
     var sourcePaneID: (WorkbenchTabDrag) -> String? = { _ in nil }
     var incomingSharedTabID: (WorkbenchTabDrag) -> RoomTabID? = { _ in nil }

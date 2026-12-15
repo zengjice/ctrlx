@@ -2499,7 +2499,7 @@ private struct ListScrollPreserver: NSViewRepresentable {
             for _ in 0..<10 {
                 try? await Task.sleep(for: .milliseconds(50))
                 guard let view, coordinator != nil, !Task.isCancelled else { return }
-                scrollView = Self.findListScrollView(near: view)
+                scrollView = ListScrollViewLocator.find(near: view)
                 if scrollView != nil {
                     break
                 }
@@ -2525,41 +2525,6 @@ private struct ListScrollPreserver: NSViewRepresentable {
                 coordinator.savedScrollY?.wrappedValue = scrollView.contentView.bounds.origin.y
             }
         }
-    }
-
-    /// Locates the `NSScrollView` SwiftUI created for the backgrounded
-    /// `List`. The background view is hosted as a sibling of the List's
-    /// platform view with the same frame, so this walks up the ancestor
-    /// chain and breadth-first searches each subtree for the nearest
-    /// table-backed scroll view whose window-space frame overlaps ours —
-    /// the geometry check keeps a flat hosting arrangement from matching
-    /// some other list in the window (e.g. the sessions sidebar).
-    private static func findListScrollView(near view: NSView) -> NSScrollView? {
-        guard view.window != nil else { return nil }
-        let target = view.convert(view.bounds, to: nil)
-        var ancestor = view.superview
-        while let current = ancestor {
-            if let scrollView = firstListScrollView(in: current, overlapping: target) {
-                return scrollView
-            }
-            ancestor = current.superview
-        }
-        return nil
-    }
-
-    private static func firstListScrollView(in root: NSView, overlapping target: NSRect) -> NSScrollView? {
-        var queue: [NSView] = [root]
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
-            if
-                let scrollView = current as? NSScrollView,
-                scrollView.documentView is NSTableView,
-                scrollView.convert(scrollView.bounds, to: nil).intersects(target) {
-                return scrollView
-            }
-            queue.append(contentsOf: current.subviews)
-        }
-        return nil
     }
 
     private func attachObserver(scrollView: NSScrollView, coordinator: Coordinator) {

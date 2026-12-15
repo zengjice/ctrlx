@@ -1,22 +1,32 @@
 import AppKit
 import SwiftUI
 
-// Keep native List selection for navigation, but let the existing theme-aware
-// row background be the only highlight (and obey the sidebar appearance setting).
+/// Keep native List selection for navigation, but let the existing theme-aware
+/// row background be the only highlight (and obey the sidebar appearance setting).
 @MainActor
 struct SidebarSelectionBackground: NSViewRepresentable {
+    let room: SidebarRoomSelection
+    let roomID: UUID?
+
     func makeNSView(context: Context) -> SidebarSelectionBackgroundView {
         SidebarSelectionBackgroundView()
     }
 
     func updateNSView(_ view: SidebarSelectionBackgroundView, context: Context) {
+        view.room = room
+        view.roomID = roomID
         view.suppressNativeHighlight()
     }
 }
 
 @MainActor
 final class SidebarSelectionBackgroundView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    var room: SidebarRoomSelection?
+    var roomID: UUID?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
 
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
