@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.38 — Remote terminal switching and Workflow recovery
+
+- Reuse recently viewed remote terminals and skip unnecessary refreshes when
+  the terminal size stays the same.
+- Reconcile native Agent failures before automatic recovery. Recover accepted
+  Workflow results when a Stop hook is missed.
+- Keep Codex YOLO replies responsive when other hooks are slow.
+- Make Agent Chat resources more compact on iOS.
+
 ## 3.1.37 — Native Codex input in Agent Chat
 
 - Send messages from Agent Chat through the native Codex runtime and answer
