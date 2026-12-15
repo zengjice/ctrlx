@@ -38,3 +38,28 @@ extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
         CodexWorkflowTranscript(conversationID: conversationID, nativeTurnID: nativeTurnID, agentName: distribution.displayName)
     }
 }
+
+extension CodexPluginCore: AgentStartupFolderTrustProviding {
+    public nonisolated func isStartupFolderTrust(_ lines: [String], directory: String) -> Bool {
+        guard distribution == .codex, directory.hasPrefix("/") else { return false }
+        // Unlike an update, Enter persists a decision. Keep the path and selection
+        // exact, allowing the warning to wrap only between words.
+        let rows = lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard
+            rows.count >= 6, rows[0] == "Folder access", rows[1].utf8.elementsEqual(directory.utf8),
+            let selection = rows.firstIndex(of: "› 1. Trust and continue"), selection > 2 else { return false }
+        return rows[2..<selection].joined(separator: " ") ==
+            "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved."
+            && rows[(selection + 1)...].joined(separator: " ") == "2. Back to Agent Command Center enter continue · esc back · ⌃c quit"
+    }
+
+    public nonisolated func isFolderTrustResume(_ invocation: AgentResumeInvocation, conversationID: String, directory: String) -> Bool {
+        // The Host removes only a verified local native Chat socket from argv.
+        guard
+            distribution == .codex, UUID(uuidString: conversationID) != nil,
+            invocation.arguments.starts(with: ["resume", conversationID, "-C", directory]) else { return false }
+        return !invocation.arguments.dropFirst(4).contains {
+            $0.hasPrefix("-C") || $0 == "--cd" || $0.hasPrefix("--cd=") || $0 == "--remote" || $0.hasPrefix("--remote=")
+        }
+    }
+}

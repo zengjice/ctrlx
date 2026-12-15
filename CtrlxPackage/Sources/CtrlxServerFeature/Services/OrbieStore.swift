@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import Darwin
 import Foundation
 
 struct OrbieRecord: Codable, Equatable, Sendable {
@@ -88,6 +89,29 @@ actor OrbieStore {
         let record = try JSONDecoder().decode(OrbieRecord.self, from: Data(contentsOf: paths.orbieBinding))
         try validate(record)
         return record
+    }
+
+    func authorizesFolderTrust(messageID: UUID, original: AgentWorkflowInstance, process: AgentProcessBinding) throws -> Bool {
+        let record = try load()
+        let folder = paths.orbieDirectory
+        guard
+            record.enabled, record.hostID == original.hostID, record.messageIDs.last == messageID,
+            let creation = record.creation, creation.pluginID == original.pluginID,
+            original.workspacePane.isSamePane(as: creation.pane),
+            creation.directory == folder.path, original.workingDirectory == folder.path,
+            let binding = record.binding, binding.workingDirectory == folder.path,
+            // The first receipt can bind the message before the role refreshes.
+            binding.matchesProcess(original) || process.matches(binding),
+            !original.conversationID.isEmpty,
+            binding.conversationID.isEmpty || binding.matchesConversation(original) else { return false }
+        // Never grant persistent trust through a redirected or shared directory.
+        for url in [paths.ctrlxRoot, folder.deletingLastPathComponent(), folder] {
+            var info = stat()
+            guard
+                lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { return false }
+        }
+        return true
     }
 
     func save(_ record: OrbieRecord) throws {

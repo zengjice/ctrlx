@@ -3092,8 +3092,24 @@ conversation discovery, then recaptures the screen inside the original input
 claim and sends one Escape. It does not choose Update or permanently dismiss
 future versions. Stale startup rendering cannot cause repeated keys; any human
 input, changed role, process or dialog revokes the action. Other plugins default
-to manual handling until they provide a verified rule. Login, trust and permission
-dialogs stay manual. Message retry still requires the original native conversation
+to manual handling until they provide a verified rule.
+
+Only **Orbie** can also accept Codex's **Folder access** prompt during automatic
+Exit and Resume. Codex saves this trust decision and can load folder settings
+that execute code. The Host checks the enabled Orbie's latest message and saved
+creation pane, the new process's `resume` arguments for the original conversation,
+and the exact CtrlX-managed `~/.ctrlx/agents/main` directory. The first native
+receipt can identify the conversation before the panel refreshes. The saved
+role must match either the original process or the verified resumed process,
+and any conversation ID in that role must match the receipt.
+The CtrlX root, agents directory and Orbie folder must be user-owned directories without
+symlinks or group/other write access. The complete prompt must show this exact
+path with **Trust and continue** selected. The Host uses the same input claim
+and second screen capture as for updates, then sends Enter once in the alternate
+screen. The update and folder prompts each have their own one-key limit.
+Other folders, Orbiters, Workflows, ordinary tabs, manual restarts and initial
+setup keep manual folder confirmation. Login and other permission prompts remain
+manual. Retrying the message still requires the original native conversation
 and a verified empty composer after startup completes.
 
 For an ordinary message with an authenticated submission receipt, the verifier

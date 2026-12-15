@@ -54,9 +54,16 @@ extension AppCoordinator {
                 throw AgentRestartError(issue)
             }
         }
-        let live = try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, skipStartupUpdate: { [weak self] in
+        var prompts: Set<AgentStartupPrompt> = [.skipUpdate]
+        if instance.workingDirectory == paths.orbieDirectory.path, orbie?.record?.messageIDs.last == message.id {
+            prompts.insert(.trustOrbieFolder)
+        }
+        let live = try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, startupPrompts: prompts, handleStartup: { [weak self] pending in
             guard let self else { throw CancellationError() }
-            return try await skipAutomaticResumeUpdate(instance, gate: gate, claim: claim, validate: validateResumed)
+            return try await handleAutomaticResumePrompt(instance, pending: pending, gate: gate, claim: claim, validate: validateResumed, authorizeFolder: { binding in
+                let store = OrbieStore(paths: paths, hostID: instance.hostID)
+                return try await store.authorizesFolderTrust(messageID: message.id, original: instance, process: binding)
+            })
         }, snapshot: { [weak self] in
             guard let self else { throw CancellationError() }
             return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []
@@ -75,14 +82,14 @@ extension AppCoordinator {
         }
     }
 
-    func skipAutomaticResumeUpdate(
-        _ original: AgentWorkflowInstance, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
-        validate: @escaping @MainActor @Sendable () async throws -> Void
-    ) async throws -> Bool {
+    func handleAutomaticResumePrompt(
+        _ original: AgentWorkflowInstance, pending: Set<AgentStartupPrompt>, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
+        validate: @escaping @MainActor @Sendable () async throws -> Void, authorizeFolder: AgentStartupPrompt.AuthorizeFolder? = nil
+    ) async throws -> AgentStartupPrompt? {
         guard let registry = pluginRegistry, let provider = registry.core(original.pluginID) as? any AgentWorkflowProviding else {
             throw AgentRestartError("The Agent plugin is unavailable.")
         }
-        return try await AgentStartupUpdateSkipper.skipIfPresent(original: original, provider: provider, gate: gate, claim: claim, validate: validate, capture: { [weak self] in
+        return try await AgentStartupPrompt.handleIfPresent(original: original, provider: provider, pending: pending, authorizeFolder: authorizeFolder, gate: gate, claim: claim, validate: validate, capture: { [weak self] in
             guard let self else { throw CancellationError() }
             guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true) else {
                 throw AgentWorkflowInspectionUnavailable()
@@ -93,15 +100,15 @@ extension AppCoordinator {
             catch is AgentForkError { throw AgentWorkflowInspectionUnavailable() }
             let terminal = try await tmuxService.captureAgentTerminal(paneID: original.paneID, identity: captured.binding.workspacePane)
             return .init(binding: captured.binding, directory: captured.info.currentPath, terminal: terminal)
-        }, send: { [weak self] snapshot, claim in
+        }, send: { [weak self] action, snapshot, claim in
             guard let self else { throw CancellationError() }
-            let commands = try AgentStartupUpdateSkipper.commands(paneID: snapshot.binding.paneID, capture: snapshot.terminal)
+            let commands = try action.commands(paneID: snapshot.binding.paneID, capture: snapshot.terminal)
             _ = try await tmuxService.runWorkspaceCommand(commands, target: snapshot.binding.paneID, identity: snapshot.binding.workspacePane) { launch in
                 @Dependency(AgentSessionIdentityClient.self) var identities
                 try Task.checkCancellation()
                 try gate.perform(claim) {
                     guard identities.runtimeID(snapshot.binding.processID) == snapshot.binding.runtimeID else {
-                        throw AgentRestartError("The Agent process changed before skipping its update.")
+                        throw AgentRestartError("The Agent process changed before handling its startup prompt.")
                     }
                     try launch()
                 }

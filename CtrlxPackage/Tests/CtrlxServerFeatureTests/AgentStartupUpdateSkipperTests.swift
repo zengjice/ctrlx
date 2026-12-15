@@ -38,7 +38,7 @@ struct AgentStartupUpdateSkipperTests {
             _ = try await gate.human(paneID: original.paneID) { }
         }
         do {
-            let skipped = try await AgentStartupUpdateSkipper.skipIfPresent(original: original, provider: CodexPluginCore(), gate: gate, claim: claim, validate: {
+            let action = try await AgentStartupPrompt.handleIfPresent(original: original, provider: CodexPluginCore(), pending: [.skipUpdate], gate: gate, claim: claim, validate: {
                 if kind == "newer-message" {
                     throw AgentRestartError("The latest message changed")
                 }
@@ -51,14 +51,15 @@ struct AgentStartupUpdateSkipperTests {
                 let live = try kind == "process-changed" && changed ? binding(original, runtime: "another-process") : process
                 let screen = kind == "screen-changed" && changed ? AgentWorkflowTerminalCapture(ansi: "Please log in", width: 80, height: 12, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: "codex") : terminal
                 return .init(binding: live, directory: kind == "wrong-directory" ? "/other" : "/project", terminal: screen)
-            }, send: { _, inputClaim in
+            }, send: { action, _, inputClaim in
+                #expect(action == .skipUpdate)
                 try gate.perform(inputClaim) { }
                 f.sends += 1
                 if kind == "lost-write" {
                     throw AgentRestartError("The write result is unknown")
                 }
             })
-            #expect(skipped == (kind == "skip"))
+            #expect(action == (kind == "skip" ? .skipUpdate : nil))
         } catch {
             #expect(["human-input", "human-during-capture", "newer-message", "lost-write"].contains(kind))
         }
@@ -81,9 +82,10 @@ struct AgentStartupUpdateSkipperTests {
         f.observations[0].processRuntimeID = "resumed"
         let current = try #require(try await f.catalog.snapshot(refresh: true).first)
         let checks = LockIsolated(0), skips = LockIsolated(0)
-        let live = try await AgentMessageAutoResume.waitForReady(original, timeout: .seconds(2), validate: { }, skipStartupUpdate: {
+        let live = try await AgentMessageAutoResume.waitForReady(original, timeout: .seconds(2), validate: { }, handleStartup: { pending in
+            #expect(pending == [.skipUpdate])
             skips.withValue { $0 += 1 }
-            return skips.value > delay
+            return skips.value > delay ? .skipUpdate : nil
         }, snapshot: {
             checks.withValue { $0 += 1 }
             return checks.value < delay + 3 ? [] : [current]
