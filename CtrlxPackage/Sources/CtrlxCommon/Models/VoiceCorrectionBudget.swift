@@ -38,11 +38,13 @@ enum VoiceCorrectionBudget {
         guard fixedTokens < contextSize else { return nil }
 
         var evidence = recognition
+        var clueTerms = contextualTerms
         var contextLimit = terminalContext?.formatted()?.count ?? 0
         while true {
             try Task.checkCancellation()
             let prompt = VoiceTranscriptCorrectionPrompt.make(
-                recognition: evidence, terminalContext: terminalContext, maximumContextCount: contextLimit
+                recognition: evidence, terminalContext: terminalContext,
+                contextualTerms: clueTerms, maximumContextCount: contextLimit
             )
             let promptTokens = try await countTokens(prompt)
             try Task.checkCancellation()
@@ -62,6 +64,8 @@ enum VoiceCorrectionBudget {
                     diagnosticID: recognition.diagnosticID,
                     localeIdentifier: recognition.localeIdentifier
                 )
+            } else if !clueTerms.isEmpty {
+                clueTerms = []
             } else {
                 return nil
             }

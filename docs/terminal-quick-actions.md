@@ -1032,7 +1032,8 @@ The selected locale is resolved once at recording start and used by live recogni
 the accurate pass, provider prompts and on-device correction availability. Changing
 settings during a recording does not change that recording's language.
 
-The shared vocabulary includes short Chinese UI terms (`会话`, `标签页`, `自适应`,
+The shared vocabulary includes CtrlX terms (`Orbie`, `Orbiter`, `Question`,
+`Workflow`, `Workflow Run`), short Chinese UI terms (`会话`, `标签页`, `自适应`,
 `语音输入`) and common Git terms such as `main`, `master`, `develop`,
 `diff` and `rebase`, and adds at most eight short, deduplicated terms from the captured
 session/window names and the current directory's basename. It never mines arbitrary
@@ -1064,6 +1065,18 @@ relationship of the whole sentence. English-looking spans are not automatically
 literal code. Captured context can supply spelling, but cannot invent intent or
 force an unrelated project name. These rules do not add a per-project substitution
 dictionary or globally rewrite the user's words.
+
+The accurate recognizer retains up to three distinct drafts. Presentation
+variants compete for the same slot before pruning, so changing punctuation,
+spacing or case alone cannot crowd out a different spoken word in ordinary
+prose. The first spelling wins and technical literals remain distinct. Both
+correction routes highlight an alternative vocabulary term with up to six
+spoken characters on each side. They also suggest `Question` near a question
+mark and `Mac` in a platform phrase. These optional clues share the existing
+request and never trigger a direct replacement. The model
+benchmark includes the two examples and checks preservation of names such as
+`Max`, `Pro Max` and `Creation`.
+
 Provider correction explicitly disables thinking (`thinking.type=disabled`) and
 omits `reasoning.effort`, following the
 [Ark reasoning contract](https://docs.volcengine.com/docs/ark/responses-api-deep-thinking?lang=zh).
@@ -1119,6 +1132,17 @@ Repeated identical clauses alone do not force the longer result. Both recognitio
 versions remain available as evidence for correction and for the recovery menu.
 This is an omission guard, not proof that the live recognizer is always right.
 
+One narrow exception covers `现在没工作区已经提交了`. An aligned second
+recognition of `main` in a Git subject can resolve the ambiguous `没`. The
+selected branch stays protected during model correction. Commas between
+Chinese clauses may vary, but moving the negation to a different action
+invalidates the match during both selection and correction. When
+only an approximate sound such as `may` or `ma` is available, the original
+remains the fallback. A model may restore `main` only with matching speech
+evidence, the vocabulary term and unchanged surrounding content. A terminal
+mention alone cannot authorize this change. Real negations such as `还没提交`
+and `没工作区可以用` stay protected.
+
 Mac and iOS **Settings → Voice Input** use the same component
 for provider credentials, model choices and bundled-sample model tests. Existing
 iOS preference keys (`voiceCorrectionProvider`, `voiceCorrectionModelID`,
@@ -1155,6 +1179,9 @@ input was enqueued, with one recording ID. Accepted corrections log whether text
 changed; rejected corrections log a reason, distinct from unavailable/error cases.
 New stage/outcome logs contain no audio or transcript. Enqueued means accepted by
 the local FIFO, not acknowledgement that a remote Agent received the text.
+An explicitly copied debug report records `transcription.usedLiveFallback`
+and, for a rejected correction, `correction.rejectionReason`. The rejected
+model response is never used as the inserted text.
 
 Regression coverage lives in `CtrlxCommonTests/Voice*` (including injected
 recognition/correction through the production controller),
@@ -1207,7 +1234,7 @@ calling them omissions. `configuredCorrectionModel` records the requested model;
 (`on-device` for Apple Intelligence), and is absent if no candidate was evaluated.
 `correctionDidFallback` records whether an unavailable provider led to an on-device
 attempt, including when that fallback was also unavailable. A rejected candidate
-retains the original transcript; it is not a successful correction.
+retains the original transcript and sets `correctionRejectionReason`.
 Replay timings measure file processing, not real-time
 microphone latency. Export JSON to retain the report; it includes reference,
 transcripts and optional context, but no API key or audio. Reports are otherwise

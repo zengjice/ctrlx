@@ -50,7 +50,7 @@ struct VoiceCorrectionBudgetTests {
             localeIdentifier: "zh-Hans-CN", contextSize: 4_096, countTokens: { $0.utf8.count }
         ))
         #expect(input.instructions.utf8.count + input.prompt.utf8.count + input.maximumResponseTokens + 128 <= 4_096)
-        #expect(input.prompt.contains("Primary draft:\n" + sample.recognition.primaryTranscript))
+        #expect(input.prompt.contains("Primary draft:\n" + sample.recognition.bestAvailableTranscript))
         #expect(input.prompt.contains("Session: ctrlx"))
         #expect(input.instructions.contains("Chinese phonetic text"))
     }
@@ -98,6 +98,20 @@ struct VoiceCorrectionBudgetTests {
             terminalContext: nil, contextualTerms: [], localeIdentifier: "zh-Hans-CN",
             contextSize: 4_096, countTokens: { $0.utf8.count }
         ) == nil)
+    }
+
+    @Test("Optional spelling clues give way to the complete utterance at the budget limit")
+    func tightClueBudget() async throws {
+        let recognition = VoiceRecognitionResult(primaryTranscript: "能在 Max 上做吗？")
+        let terms = ["Mac"]
+        let instructions = VoiceTranscriptCorrectionPrompt.instructions(localeIdentifier: "zh-Hans-CN", contextualTerms: terms)
+        let bare = VoiceTranscriptCorrectionPrompt.make(recognition: recognition, terminalContext: nil, contextualTerms: [])
+        let budget = instructions.utf8.count + bare.utf8.count + 256 + 128
+        let input = try #require(try await VoiceCorrectionBudget.onDeviceInput(
+            recognition: recognition, terminalContext: nil, contextualTerms: terms,
+            localeIdentifier: "zh-Hans-CN", contextSize: budget, countTokens: { $0.utf8.count }
+        ))
+        #expect(input.prompt == bare)
     }
 
     @Test("The budget uses the supplied tokenizer instead of treating characters as tokens")
@@ -183,7 +197,7 @@ struct VoiceInputContextualVocabularyTests {
     @Test("Shared vocabulary includes common Git terms without duplication or exceeding the speech hint limit")
     func gitTerms() {
         let terms = VoiceInputVocabulary.terms
-        for term in ["branch", "commit", "develop", "diff", "main", "master", "merge", "rebase", "worktree"] {
+        for term in ["branch", "commit", "develop", "diff", "main", "master", "merge", "rebase", "worktree", "Question", "Workflow", "Orbie"] {
             #expect(terms.contains(term))
         }
         #expect(Set(terms.map { $0.lowercased() }).count == terms.count)

@@ -1,3 +1,5 @@
+import ConcurrencyExtras
+import CtrlxEncryption
 import Dependencies
 import Foundation
 import Speech
@@ -161,6 +163,71 @@ struct VoiceInputDeliveryTests {
             isInputAvailable: ready,
             hasBlockingForm: blocking
         )
+    }
+
+    @Test("A mixed-language recording uses one provider request, validates and inserts once", arguments: [
+        ("mixed-question-icon", "Question", false),
+        ("mixed-mac-development", "Mac", false),
+        ("mixed-main-workspace", "may/ma", false),
+        ("mixed-main-workspace", "may/ma", true),
+    ])
+    func mixedLanguageDelivery(id: String, clue: String, unsafe: Bool) async throws {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let sample = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == id })
+        let requests = LockIsolated(0)
+        let client = VoiceCorrectionProviderClient { request in
+            requests.withValue { $0 += 1 }
+            let data = try #require(request.httpBody)
+            let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let input = try #require(body["input"] as? String)
+            #expect(input.contains("Possible spellings"))
+            #expect(input.contains(clue))
+            #expect(!input.contains("Live phonetic hint"))
+            let text = unsafe ? "现在 main 工作区已经提交了，不要合入。" : sample.referenceTranscript
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return try (JSONEncoder().encode(["output_text": text]), response)
+        }
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+        } operation: {
+            @Dependency(PreferencesService.self) var preferences
+            @Dependency(SecretsService.self) var secrets
+            preferences.setBool(true, "debugModeEnabled")
+            let settings = VoiceCorrectionSettings()
+            settings.allowsProviderCorrection = true
+            settings.modelID = "fixture-model"
+            try await secrets.storeSecret("fixture-key", VoiceCorrectionCredentials.apiKeyAccount(for: settings.provider))
+            let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in
+                Recorder(result: sample.recognition)
+            }, correct: { result, terms, context, selection, onStage in
+                await VoiceTranscriptCorrector.correct(
+                    result, contextualTerms: terms, terminalContext: context,
+                    providerSelection: selection, providerClient: client, onStage: onStage
+                )
+            })
+            let session = TerminalVoiceInputSession(voice: voice)
+            let snapshot = VoiceInputContextSnapshot(terminalText: sample.terminalContext)
+            session.toggle(in: context(), snapshot: snapshot, selection: settings.selection)
+            try await wait { voice.phase == .recording }
+            session.toggle(in: context(), snapshot: snapshot, selection: settings.selection)
+            try await wait { voice.completedTranscript != nil }
+            var inserted: [String] = []
+            for _ in 0..<2 {
+                session.deliver(in: context()) { inserted.append($0)
+                    return true
+                }
+            }
+            #expect(requests.value == 1)
+            #expect(inserted == [unsafe ? sample.recognition.liveTranscript : sample.referenceTranscript])
+            let report = try #require(voice.debugReport)
+            #expect(report.transcription.usedLiveFallback == (id == "mixed-main-workspace"))
+            #expect(report.correction.outcome == (unsafe ? .rejected : .accepted))
+            #expect(!report.correction.didFallback)
+            #expect(try report.json().contains("changedIntent") == unsafe)
+        }
     }
 
     @Test("Each recording inserts once, with no Return, Backspace or replacement of earlier text")

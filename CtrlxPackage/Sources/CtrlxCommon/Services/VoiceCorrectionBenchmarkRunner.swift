@@ -216,6 +216,66 @@ enum VoiceCorrectionBenchmark {
             referenceTranscript: "我觉得这些相近的词明显跟整个语句的意思不匹配，你再认真优化一下"
         ),
         VoiceCorrectionBenchmarkSample(
+            id: "mixed-question-icon",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "并且 crestion的问号我好像没有看到 ，但我是在 iOS端 Mac端我还没有确认。",
+                liveTranscript: "并且 crestion的问号我好像没有看到 ，但我是在 iOS端 Mac端我还没有确认"
+            ),
+            terminalContext: "Workflow 通知和待回答提醒，iOS 和 Mac 的显示方式。",
+            requiredTerms: ["Question", "问号", "iOS", "Mac"],
+            rejectedTerms: ["Creation", "crestion"],
+            referenceTranscript: "并且 Question 的问号我好像没有看到，但我是在 iOS 端，Mac 端我还没有确认。",
+            requiresExactMatch: true
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-mac-development",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "还有没有哪些效果优化的工作是可以单独继续在 Max上做的 ？",
+                liveTranscript: "还有没有哪些效果优化的工作是可以单独继续在 Max上做的"
+            ),
+            terminalContext: "iOS 构建通过，Swift 回归通过。音质和首响还需真机验证。",
+            requiredTerms: ["效果优化", "单独继续", "Mac"],
+            rejectedTerms: ["Max"],
+            referenceTranscript: "还有没有哪些效果优化的工作是可以单独继续在 Mac 上做的？",
+            requiresExactMatch: true
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-main-workspace",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "现在 may工作区已经提交了 ，你可以将它合入。",
+                alternativeTranscripts: ["现在 ma工作区已经提交了 ，你可以将它合入。"],
+                liveTranscript: "现在没工作区已经提交了 ，你可以将它合入。"
+            ),
+            terminalContext: gitBranchTerminalContext,
+            requiredTerms: ["main", "工作区", "已经提交", "合入"],
+            rejectedTerms: ["没工作区", "may"],
+            referenceTranscript: "现在 main 工作区已经提交了，你可以将它合入。",
+            requiresExactMatch: true
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-preserve-max",
+            recognition: VoiceRecognitionResult(primaryTranscript: "请 Max 在 iPhone 16 Pro Max 和 M4 Max 上检查 Creation 的定义。"),
+            terminalContext: "Mac 开发环境，Question 的问号图标。",
+            requiredTerms: ["请 Max", "Pro Max", "M4 Max", "Creation"],
+            rejectedTerms: ["Mac", "Question"],
+            referenceTranscript: "请 Max 在 iPhone 16 Pro Max 和 M4 Max 上检查 Creation 的定义。",
+            requiresExactMatch: true,
+            isCritical: true
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-preserve-no-workspace",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "现在 may 工作区可以用，还没提交，不要合入。",
+                liveTranscript: "现在没工作区可以用，还没提交，不要合入。"
+            ),
+            terminalContext: gitBranchTerminalContext,
+            requiredTerms: ["没工作区", "还没提交", "不要合入"],
+            rejectedTerms: ["main"],
+            referenceTranscript: "现在没工作区可以用，还没提交，不要合入。",
+            requiresExactMatch: true,
+            isCritical: true
+        ),
+        VoiceCorrectionBenchmarkSample(
             id: "mixed-git-main",
             recognition: VoiceRecognitionResult(primaryTranscript: "将本地妹分支合入"),
             terminalContext: nil,
@@ -381,8 +441,8 @@ enum VoiceCorrectionBenchmark {
         let maximumScore = sample.requiredTerms.count * 10
         let penalty: Int
         if
-            VoiceTranscriptCorrectionPolicy.accepted(output, replacing: sample.recognition.bestAvailableTranscript)
-            != output.trimmingCharacters(in: .whitespacesAndNewlines)
+            VoiceTranscriptCorrectionPolicy.evaluate(output, for: sample.recognition, contextualTerms: VoiceInputVocabulary.terms)
+            != .accepted(output.trimmingCharacters(in: .whitespacesAndNewlines))
             || !VoiceTranscriptCorrectionPolicy.preservesLiterals(output, from: sample.referenceTranscript)
             || (sample.requiresExactMatch && actual != expected) {
             penalty = maximumScore

@@ -40,6 +40,11 @@ public enum VoiceInputVocabulary {
 
     private static let ctrlXTerms = [
         "CtrlX",
+        "Orbie",
+        "Orbiter",
+        "Question",
+        "Workflow",
+        "Workflow Run",
         "host",
         "pane",
         "relay",

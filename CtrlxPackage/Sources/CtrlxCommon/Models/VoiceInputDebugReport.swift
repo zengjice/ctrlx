@@ -7,6 +7,7 @@ struct VoiceInputDebugReport: Encodable, Sendable {
         let primary: String
         let live: String
         let alternatives: [String]
+        let usedLiveFallback: Bool
     }
 
     let diagnosticID: String
@@ -26,7 +27,8 @@ struct VoiceInputDebugReport: Encodable, Sendable {
         self.transcription = Transcription(
             original: recognition.bestAvailableTranscript,
             primary: recognition.primaryTranscript, live: recognition.liveTranscript,
-            alternatives: recognition.alternativeTranscripts
+            alternatives: recognition.alternativeTranscripts,
+            usedLiveFallback: recognition.prefersLiveTranscript
         )
         self.context = context ?? .init()
         self.contextualTerms = contextualTerms
