@@ -177,11 +177,7 @@ struct AgentWorkflowAgentListView: View {
         .sheet(item: $reviewingBackgroundResult) { invocation in
             if let run = featuredRun, let overview {
                 NavigationStack {
-                    AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: overview.hostID, runID: run.summary.id, invocationID: invocation.id, openAgent: {
-                        if let instance = run.nodes.first(where: { $0.invocation?.id == invocation.id })?.instance {
-                            openAgent(instance)
-                        }
-                    }, accepted: { updated in
+                    AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: overview.hostID, runID: run.summary.id, invocationID: invocation.id, accepted: { updated in
                         featuredRun = updated
                         refreshGeneration += 1
                     })
