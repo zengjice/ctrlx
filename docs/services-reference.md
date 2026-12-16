@@ -2049,6 +2049,20 @@ Continue. Exit and Resume binds the verified replacement process after it
 restores the original conversation. Run summaries expose the Host's
 earliest retry time or the reason for waiting alongside the original error.
 
+A pending-work Stop remains evidence for its original process and native turn.
+If a complete process scan confirms that this writer has exited or changed
+process/conversation, the Host pauses the run with an unverified-result reason.
+It retains the original receipt and never assigns a later user turn's error to
+that task. Temporary inspection failures and moving the same live pane do not
+invalidate its writer. A verified empty, idle Agent also starts the normal
+60-second final-result grace period despite an earlier pending-work hint;
+expiry pauses for manual verification without success, failure or resend.
+Antigravity's native-state observer can restore Idle after a lost final Stop,
+requiring a fully idle summary, the same latest explicit input and stable
+process/revision checks. A missing JSONL error row additionally requires the
+corresponding committed native ERROR step. This reconciles readiness only;
+failure settlement and automatic retry retain their existing evidence checks.
+
 Known native login-expiry messages have the separate bounded **Exit and Resume**
 recovery described below; enabling a retry rule does not broaden that matcher.
 

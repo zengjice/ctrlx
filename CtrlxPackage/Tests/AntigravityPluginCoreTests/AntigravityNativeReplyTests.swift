@@ -79,6 +79,48 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.permissionDenyIndex(["Allow creation of this file?"], tool: "write_file") == nil)
     }
 
+    @Test(arguments: ["settled", "error", "pending", "running", "stale-summary", "new-input", "implicit", "partial", "uncommitted-error", "unfinished-error"])
+    func nativeIdleRequiresASettledMatchingTail(kind: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-idle-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cli = root.appendingPathComponent("antigravity-cli")
+        let id = UUID().uuidString
+        let log = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let error = ["error", "uncommitted-error", "unfinished-error"].contains(kind)
+        let source = kind == "implicit" ? "USER_IMPLICIT" : "USER_EXPLICIT"
+        var rows = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"\(source)\"}\n"
+        if !error {
+            rows += #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Final"}"# + "\n"
+        }
+        if kind == "new-input" {
+            rows += #"{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT"}"# + "\n"
+        }
+        if kind == "partial" {
+            rows.removeLast()
+        }
+        try Data(rows.utf8).write(to: log)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(cli.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let status = kind == "running" ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE"
+        let count = kind == "stale-summary" ? 1 : 2
+        try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,last_user_input_step_index,step_count,last_modified_time);INSERT INTO conversation_summaries VALUES('\(id)','\(status)',\(kind == "pending" ? 1 : 0),0,\(count),'r1')", nil, nil, nil) == SQLITE_OK)
+        let native = cli.appendingPathComponent("conversations/\(id).db")
+        if error, kind != "uncommitted-error" {
+            try FileManager.default.createDirectory(at: native.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var steps: OpaquePointer?
+            try #require(sqlite3_open(native.path, &steps) == SQLITE_OK)
+            defer { sqlite3_close(steps) }
+            try #require(sqlite3_exec(steps, "CREATE TABLE steps(idx,step_type,status);INSERT INTO steps VALUES(1,17,\(kind == "unfinished-error" ? 1 : 3))", nil, nil, nil) == SQLITE_OK)
+        }
+        let revision = try await AntigravityNativeStateClient.liveValue.idleRevision(root.path, id)
+        #expect(revision == (["settled", "error"].contains(kind) ? "0:2:r1" : nil))
+        if kind == "uncommitted-error" {
+            #expect(!FileManager.default.fileExists(atPath: native.path))
+        }
+    }
+
     @Test
     func interruptionMustBeTheLatestVisibleNativeOutcome() {
         let interrupted = ["⎿  Interrupted · What should Antigravity CLI do instead?", "────────────", ">", "────────────", "? for shortcuts"]

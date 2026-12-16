@@ -120,7 +120,6 @@ actor AgentWorkflowService {
                 guard
                     let bound = run.instance(for: invocation),
                     invocation.hasAskedQuestion != true, !run.hasAskedQuestion(for: bound),
-                    archive.pendingReceipts?[invocation.id]?.backgroundTurn == nil,
                     instances.contains(where: {
                         $0.readiness == .ready && (bound.matchesBinding($0)
                             || (invocation.nativeTurnID != nil && bound.matchesConversation($0)))
@@ -129,8 +128,8 @@ actor AgentWorkflowService {
                 let since = idleSince[invocation.id] ?? timestamp
                 idleSince[invocation.id] = since
                 guard timestamp.timeIntervalSince(since) >= completionGrace else { continue }
-                // A submission hook can reject a task after emitting a receipt,
-                // or a final hook may be missing. Idle is never success evidence.
+                // Verified idle also bounds an earlier pending-work hint when
+                // the final Stop is missing. It never proves success or failure.
                 try await store.update(runID: run.id) { execution in
                     guard
                         execution.run.status == run.status, execution.run.controlRevision == run.controlRevision,

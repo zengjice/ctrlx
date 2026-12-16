@@ -1063,6 +1063,44 @@ struct AgentWorkflowServiceTests {
         #expect(completed.invocations[0].result?.text == "Final")
     }
 
+    @Test(arguments: [AgentWorkflowReadiness.ready, .busy, .draft, .awaitingHuman, .unavailable], [false, true])
+    func staleBackgroundEvidenceCannotHideAVerifiedIdleAfterCompletion(readiness: AgentWorkflowReadiness, explicit: Bool) async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value }, completion: explicit ? .explicit : .replyEnded, pluginID: "antigravity")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        let writer = run.instances[0]
+        let accepted = try await f.store.update(runID: run.id) {
+            let call = try $0.prepareInvocation(nodeID: run.definition.entryNodeID, now: now)
+            try $0.beginWriting(invocationID: call.id, instance: writer, now: now)
+            try $0.accept(invocationID: call.id, instance: writer, nativeTurnID: "original", transcriptPath: "/fixture/turn.jsonl")
+            if explicit {
+                try $0.requestStepCompletion(invocationID: call.id, instance: writer, turnID: "original", now: now)
+            }
+        }
+        let call = try #require(accepted.invocations.first)
+        _ = try await f.store.recordCompletionEvidence(.init(
+            runID: run.id, invocation: call, instance: writer,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "original", transcriptPath: "/fixture/turn.jsonl", text: "Background task", hasPendingWork: true)
+        ))
+        f.backend.observations[0].readiness = readiness
+        try await f.service.checkActiveRuns()
+        clock.setValue(now.addingTimeInterval(59))
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        clock.setValue(now.addingTimeInterval(60))
+        try await f.service.checkActiveRuns()
+        let current = try await f.store.snapshot().runs[0]
+        #expect(current.status == (readiness == .ready ? .paused : .running))
+        #expect(current.invocations[0].status == (readiness == .ready ? .uncertain : .running))
+        #expect(current.invocations.count == 1 && current.invocations[0].result == nil)
+        #expect(f.backend.scheduled == [run.id])
+        #expect(AgentWorkflowRetryPolicy.candidate(in: current) == nil)
+        if readiness == .ready {
+            #expect(current.issue?.contains("without a verified final result") == true)
+        }
+    }
+
     @Test
     func terminalRunsAvoidScansAndExpiryKeepsPausedCatalogFresh() async throws {
         let clock = LockIsolated(now)

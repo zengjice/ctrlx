@@ -906,6 +906,17 @@ actor AgentWorkflowStore {
                     try validateAutomaticInputs(saved.inputs, in: execution.run, instances: updated.instances)
                 }
                 try execution.refreshBindings(instances: updated.instances)
+                for call in execution.run.invocations where call.round == execution.run.round && call.status == .running {
+                    guard
+                        let background = updated.pendingReceipts?[call.id]?.backgroundTurn,
+                        background.nativeTurnID == call.resultTurnID, background.transcriptPath == call.resultTranscriptPath,
+                        let writer = execution.run.instance(for: call),
+                        !updated.instances.contains(where: writer.matchesBinding) else { continue }
+                    execution.waitForResult(
+                        invocationID: call.id, turnID: call.resultTurnID,
+                        reason: "\(writer.displayName)'s original background turn lost its Agent process or conversation. Verify the previous result and continue manually; this task will not be resent automatically."
+                    )
+                }
             } catch let error as AgentWorkflowError { execution.pause(reason: error.localizedDescription) }
             updated.runs[index] = execution.run
         }

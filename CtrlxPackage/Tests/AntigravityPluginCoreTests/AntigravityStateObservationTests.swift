@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -12,9 +13,11 @@ private actor StateObservationHost: PluginHost {
     var origins = 0
     var events: [PluginEvent] = []
     let replaceDuringSnapshot: Bool
+    let lines: [String]
 
-    init(replaceDuringSnapshot: Bool) {
+    init(replaceDuringSnapshot: Bool, lines: [String] = ["Working on the private fixture"]) {
         self.replaceDuringSnapshot = replaceDuringSnapshot
+        self.lines = lines
     }
 
     func eventOrigin(paneID: String) -> PluginEventOrigin? {
@@ -30,7 +33,7 @@ private actor StateObservationHost: PluginHost {
         if replaceDuringSnapshot {
             changedRuntime = true
         }
-        return ["Working on the private fixture"]
+        return lines
     }
 
     func agentPanesIfAvailable() -> [String]? {
@@ -55,6 +58,45 @@ private extension AntigravityPluginCore {
 }
 
 struct AntigravityStateObservationTests {
+    @Test(arguments: ["idle", "working", "replaced", "changed", "unavailable", "form"])
+    func idleReconciliationRequiresTheSameProcessAndNativeRevision(kind: String) async throws {
+        let reads = LockIsolated(0)
+        try await withDependencies {
+            $0[AntigravityNativeStateClient.self].workingRevision = { _, _ in kind == "working" ? "4:working" : nil }
+            $0[AntigravityNativeStateClient.self].idleRevision = { _, _ in
+                let count = reads.withValue { $0 += 1
+                    return $0
+                }
+                if kind == "unavailable" {
+                    return nil
+                }
+                return kind == "changed" && count > 1 ? "4:new" : "4:idle"
+            }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: MockSidecarForObservation())
+            let host = StateObservationHost(replaceDuringSnapshot: kind == "replaced", lines: kind == "form" ? ["Requesting permission for:"] : [">", "? for shortcuts"])
+            await core.startObservationFixture(host)
+            for _ in 0..<100 {
+                let events = await host.events, origins = await host.origins
+                if !events.isEmpty || origins >= 2 || reads.value >= 2 {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            await core.shutdown()
+            let events = await host.events
+            if kind == "idle" || kind == "working" {
+                #expect(events.count == 1)
+                let event = try #require(events.first)
+                #expect(event.state == (kind == "working" ? .working : .idle))
+                #expect(event.workflow == nil)
+                #expect(event.nativeStateRevision == 4)
+            } else {
+                #expect(events.isEmpty)
+            }
+        }
+    }
+
     @Test("Resume with missing SessionStart still reports a verified active turn")
     func lostStartHook() async throws {
         try await withDependencies {

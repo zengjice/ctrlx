@@ -132,7 +132,7 @@ struct AgentWorkflowStoreTests {
         let definition: AgentWorkflowDefinition
     }
 
-    private func fixture() async throws -> Fixture {
+    private func fixture(completion: AgentWorkflowNode.Completion = .replyEnded) async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-tests-\(UUID())")
         let file = directory.appendingPathComponent("state/workflows.json")
         let hostID = UUID()
@@ -152,7 +152,7 @@ struct AgentWorkflowStoreTests {
             )
         }
         let instances = try await store.reconcile(observations)
-        let nodes = instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
+        let nodes = instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id, completion: completion) }
         let definition = try await store.saveDefinition(
             .init(
                 name: "Review",
@@ -281,6 +281,49 @@ struct AgentWorkflowStoreTests {
         #expect(current.map(\.id) == fixture.instances.map(\.id))
         let resumed = try await fixture.store.snapshot().runs[0]
         #expect(resumed.status == .running && resumed.issue == nil)
+    }
+
+    @Test(arguments: ["same", "moving", "unavailable", "process", "conversation", "exited"])
+    func backgroundTurnLosingItsWriterPausesWithoutAttributingAnotherTurn(change: String) async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let run = try await start(f)
+        let writer = f.instances[0]
+        let accepted = try await f.store.update(runID: run.id) {
+            let call = try $0.prepareInvocation(nodeID: run.definition.entryNodeID, now: now)
+            try $0.beginWriting(invocationID: call.id, instance: writer, now: now)
+            try $0.accept(invocationID: call.id, instance: writer, nativeTurnID: "original", transcriptPath: "/fixture/turn.jsonl")
+            try $0.requestStepCompletion(invocationID: call.id, instance: writer, turnID: "original", now: now)
+        }
+        let call = try #require(accepted.invocations.first)
+        _ = try await f.store.recordCompletionEvidence(.init(
+            runID: run.id, invocation: call, instance: writer,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "original", transcriptPath: "/fixture/turn.jsonl", text: "Still working", hasPendingWork: true)
+        ))
+        var observations = f.observations
+        switch change {
+        case "moving": observations[0].workspacePane.windowID = UUID()
+        case "unavailable": observations[0].readiness = .unavailable
+        case "process": observations[0].processRuntimeID = "replacement"
+        case "conversation": observations[0].conversationID = "another-turns-conversation"
+        case "exited": observations.removeFirst()
+        default: break
+        }
+        _ = try await f.store.reconcile(observations)
+        let archive = try await f.store.snapshot()
+        let current = try #require(archive.runs.first)
+        let lost = ["process", "conversation", "exited"].contains(change)
+        #expect(current.status == (lost ? .paused : .running))
+        #expect(current.invocations[0].status == (lost ? .uncertain : .running))
+        #expect(current.invocations[0].instance == writer)
+        #expect(current.invocations[0].nativeTurnID == "original")
+        #expect(current.invocations.count == 1 && current.invocations[0].result == nil)
+        #expect(archive.pendingReceipts?[call.id]?.backgroundTurn?.nativeTurnID == "original")
+        #expect(AgentWorkflowRetryPolicy.candidate(in: current) == nil)
+        if lost {
+            #expect(current.issue?.contains("background turn") == true)
+            #expect(current.issue?.contains("not be resent") == true)
+        }
     }
 
     @Test
