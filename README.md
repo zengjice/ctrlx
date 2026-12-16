@@ -8,7 +8,7 @@
 
 Native Swift · **tmux-backed Cross-Agent Control Protocol** · **Cross-Agent Handoff** · Open `ctrlx` CLI · End-to-end encrypted · Open source (AGPL-3.0)
 
-[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#5-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
+[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#6-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
 
 <sub>**Requirements:** Mac Host needs **Apple Silicon · macOS 26+ · tmux** ｜ Mobile Viewer needs **iOS / iPadOS 18+**. Uses your existing CLI logins or model providers — works completely standalone on a single Mac.</sub>
 
@@ -23,8 +23,8 @@ Start however fits the task — directly from a project terminal, via the global
 | How to start | Best for | Entry point |
 | --- | --- | --- |
 | **New Room / Agent terminal** | Day-to-day coding, repo changes, multi-tab & split-tool work | Open a project directory as a **Room** (or pick up an existing `tmux` session) to launch Codex, Claude Code, or Antigravity — and hand off context across agents mid-task anytime |
-| **Summon Orbie globally** | Quick delegation from any Mac app, status checks, rich reports | Press your hotkey from any Mac app (or open on iOS) to chat with **Orbie** and inspect interactive HTML results |
-| **Start an Agent Workflow** | Dev + review + repair with explicit roles and acceptance gates | Launch a saved **Workflow** or built-in template with per-step roles, models, and verified handoffs |
+| **Start an Agent Workflow** | Dev + review + repair with clear roles and cost control | Launch a saved **Workflow** or built-in template mixing agents, API Providers, and per-step model tiers with verified handoffs |
+| **Advanced: Summon Orbie globally** | Cross-project delegation, live status checks, rich reports | Press your hotkey from any Mac app (or open on iOS) to chat with **Orbie**, orchestrate local agents & Workflows, and inspect interactive HTML results |
 
 This **66-second walkthrough** starts from an **Orbie** conversation and follows an agent testing a live web page and native iOS app, then hands off to iOS for takeover and annotated feedback:
 
@@ -52,7 +52,7 @@ This **66-second walkthrough** starts from an **Orbie** conversation and follows
 
 Most AI coding tools either lock you inside a closed chat box (stripping away native CLI workflows) or scatter your work across a dozen disconnected bare terminal tabs. Once you run multiple agents, want to inspect live web or mobile builds, need to switch models mid-task, or step away from your desk, tool sprawl breaks down fast.
 
-CtrlX **never wraps agents in a proprietary chat box**. Instead, it builds a **cross-agent control protocol and open CLI workbench on top of real `tmux`**, connecting the entire loop in six core capabilities:
+CtrlX **never wraps agents in a proprietary chat box**. Instead, it builds a **cross-agent control protocol and open CLI workbench on top of real `tmux`**, connecting the entire loop in seven core capabilities:
 
 ### 1. Beyond bare terminals: agents test what they build, and you take over anytime
 
@@ -112,13 +112,34 @@ Your agents, source files, browser, and simulator stay running in `tmux` on your
 
 ---
 
-### 4. From solo sessions to coordinated teams: Orbie + Multi-Agent Workflows
+### 4. Multi-Agent Workflows: pair each agent’s strengths for optimal quality and cost
 
-When you’re juggling multiple streams — or want development and code review cleanly separated — CtrlX gives you two layers of orchestration:
+Instead of relying on one agent to both write and judge its own code, save repeatable engineering flows as a **Workflow** (all steps in a run currently execute on the same Host Mac) — engineered to hit the sweet spot between **output quality and token cost**:
 
-#### Global Assistant Orbie & Side-Task Orbiters
+<table>
+<tr>
+<td width="60%" valign="middle">
+<ul>
+<li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
+<li><strong>Mix API Providers &amp; per-step model tiers to cut costs:</strong> Bind roles to existing or newly launched agents across <strong>official subscriptions or cost-effective third-party compatible API Providers</strong> (with per-process Mac Keychain isolation), and configure <code>Model / Effort</code> independently on every step — heavy reasoning models for architecture, coding, and review, lower-cost Providers and lighter tiers for routine checks, summaries, or commits, plus zero-token <strong>content nodes</strong> for pure fan-in forwarding.</li>
+<li><strong>Reliable handoffs &amp; automatic recovery:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>human acceptance gates</strong>, fan-out / join / bounded loops (with explicit exit-loop commands), <strong>per-agent automatic retry rules</strong>, <strong>login-expiry auto-resume &amp; retry</strong>, mid-run input, and <strong>Host-restart recovery</strong>.</li>
+</ul>
+<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
+</td>
+<td width="40%" align="center" valign="middle">
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Visual Workflow map showing development, review, triage, repeat loop, and approval paths" width="260" /></a><br />
+<sub><strong>Visual Workflow Map</strong><br />Shared across setup, live runs, and history</sub>
+</td>
+</tr>
+</table>
 
-- **Orbie (summon anywhere):** Bind a global Mac hotkey to open the same conversation from any app (and continue it on iOS). Delegate tasks, inspect local agent progress, manage Workflows, and view replies with Markdown, SVG, Mermaid, and **sandboxed interactive HTML result cards**.
+---
+
+### 5. Go further: Global Assistant Orbie & Side-Task Orbiters
+
+Once you’re running multiple Rooms, agents, and Workflows in parallel, **Orbie** acts as your advanced global command layer — pulling cross-project delegation, live progress tracking, Workflow control, and rich reports into one conversation you can summon from anywhere:
+
+- **Orbie (summon anywhere):** Bind a global Mac hotkey to open the same conversation from any app (and continue it on iOS). Discover local agents, delegate tracked work, start or inspect Workflows, and view replies with Markdown, SVG, Mermaid, and **sandboxed interactive HTML result cards**.
 - **Orbiters (focused side conversations):** Spin up an independent conversation for research or side tasks, or fork an idle, supported conversation into an Orbiter with its context intact. Includes a built-in **Vocabulary Orbiter** to curate your voice-input glossary.
 
 <table>
@@ -138,30 +159,9 @@ When you’re juggling multiple streams — or want development and code review 
 </tr>
 </table>
 
-#### Multi-Agent Workflows: play to each agent’s strengths with reliable, cost-aware handoffs
-
-Instead of relying on one agent to both write and judge its own code, save repeatable engineering flows as a **Workflow** (all steps in a run currently execute on the same Host Mac):
-
-<table>
-<tr>
-<td width="60%" valign="middle">
-<ul>
-<li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
-<li><strong>Control quality and cost per step:</strong> Configure <code>Model / Effort</code> independently on each agent step (strong reasoning models for architecture and implementation, lighter tiers for routine checks or commits), and use zero-token <strong>content nodes</strong> to join and forward upstream outputs without invoking a model.</li>
-<li><strong>Reliable handoffs &amp; automatic recovery:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>human acceptance gates</strong>, fan-out / join / bounded loops (with explicit exit-loop commands), <strong>per-agent automatic retry rules</strong>, <strong>login-expiry auto-resume &amp; retry</strong>, mid-run input, and <strong>Host-restart recovery</strong>.</li>
-</ul>
-<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
-</td>
-<td width="40%" align="center" valign="middle">
-<a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Visual Workflow map showing development, review, triage, repeat loop, and approval paths" width="260" /></a><br />
-<sub><strong>Visual Workflow Map</strong><br />Shared across setup, live runs, and history</sub>
-</td>
-</tr>
-</table>
-
 ---
 
-### 5. tmux-backed Cross-Agent Control Protocol & Open `ctrlx` CLI
+### 6. tmux-backed Cross-Agent Control Protocol & Open `ctrlx` CLI
 
 Most multi-agent tools force a trade-off between a **closed chat wrapper** (losing native CLI power) and **raw terminal tabs** (reduced to brittle screen scraping). CtrlX builds a **structured, authenticated, extensible cross-agent control plane on top of real `tmux`**, and exposes the entire workbench through an open `ctrlx` CLI for both humans and agents:
 
@@ -194,7 +194,7 @@ ctrlx workflow status --invocation <UUID> --json           # Inspect verified Wo
 
 ---
 
-### 6. Thoughtful details built for heavy daily agent use
+### 7. Thoughtful details built for heavy daily agent use
 
 Beyond the core loop and open control plane, CtrlX removes the everyday friction of running coding agents all day:
 
@@ -303,10 +303,10 @@ The Mac running your agents is the **Host**; any paired iPhone, iPad, or second 
 
 > For local development or an IPA already signed for your device, Xcode builds and **File → Install IPA on iPhone…** on Mac are supported. [Local build & installation](RELEASE.md#local-overwrite-installation)
 
-### Step 3 (next): Enable Orbie and try a Workflow
+### Step 3 (next): Try a Multi-Agent Workflow and go further with Orbie
 
-- **Enable Orbie:** Open **Orbie** from the Mac toolbar, then choose **Set Up Orbie…** or **Enable Orbie** in its panel. Configure your global shortcut under **Settings → Keyboard Shortcuts → Orbie** to summon the same conversation from any app.
-- **Try the Dev + Review Workflow:** In Workflows, pick **Quick start → Develop, review and repair…**, bind existing or new agents to the Developer and Reviewer roles, fill in your task, and inspect or edit the steps before running (including optional commit/merge steps). [Template details](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+- **Try the Dev + Review Workflow:** In Workflows, pick **Quick start → Develop, review and repair…**, bind existing or newly launched agents to the Developer and Reviewer roles (choosing different compatible API Providers and model tiers per role if you like), fill in your task, and inspect or edit the steps before running (including optional commit/merge steps). [Template details](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+- **Go further with Orbie:** Open **Orbie** from the Mac toolbar, then choose **Set Up Orbie…** or **Enable Orbie** in its panel. Configure your global shortcut under **Settings → Keyboard Shortcuts → Orbie** to summon one cross-project conversation from any app to manage local agents and Workflows.
 
 ---
 
@@ -386,7 +386,7 @@ Expand any area below for the complete capability checklist:
 | --- | --- |
 | Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; run on Codex, Claude Code, or Antigravity to discover local agents, delegate tracked work, control Workflows, render interactive HTML outputs, and show live recovery progress while auto-resuming and retrying once after recognized auth failures. |
 | Side-task Orbiters | Start an independent conversation or fork an idle conversation into an Orbiter with existing context. |
-| Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, fan out/join/loop, and use zero-model content nodes — with one unified visual map across editor, live runs, and history, accessible from the Agent list and tab toolbar. |
+| Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, bind roles to official subscriptions or cost-effective compatible API Providers, set `Model / Effort` per step, fan out/join/loop, and use zero-token content nodes — with one unified visual map across editor, live runs, and history. |
 | Acceptance gates, auto-retry &amp; resume | Pause at explicit-completion steps for human verification, configure per-agent automatic retry rules (connection/timeout/rate-limit), reconcile native failures and automatically Exit &amp; Resume workflow agents once per round on login expiry, recover accepted Workflow results even when a Stop hook is missed, resume interrupted steps from the terminal banner, step in mid-run, and recover runs after a Host restart. |
 | Actionable notifications | Receive notifications only for approvals, questions, or completion; tap an iPhone lock-screen notification to land on the exact agent tab. |
 

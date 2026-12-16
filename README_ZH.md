@@ -8,7 +8,7 @@
 
 原生 Swift · **基于 `tmux` 的跨 Agent 控制协议** · **跨 Agent 上下文交接** · 开放 `ctrlx` CLI · 端到端加密 · 开源（AGPL-3.0）
 
-[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [控制协议与 CLI](#5-基于-tmux-的跨-agent-控制协议与开放-ctrlx-cli) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
+[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [控制协议与 CLI](#6-基于-tmux-的跨-agent-控制协议与开放-ctrlx-cli) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
 
 <sub>**系统要求**：Mac（Host）需 **Apple Silicon · macOS 26+ · tmux** ｜ 移动端（Viewer）需 **iOS / iPadOS 18+**。使用你已有的 CLI 账号或模型服务，单台 Mac 即可完整使用。</sub>
 
@@ -23,8 +23,8 @@
 | 开工方式 | 适合场景 | 怎么开始 |
 | --- | --- | --- |
 | **新建 Room / Agent 终端** | 日常编码、改仓库、需要多标签与工具分屏 | 打开项目目录建 **Room**（或接管已有 `tmux`），启动 Codex / Claude Code / Antigravity 等真实终端 Agent，中途可随时跨 Agent 交接上下文 |
-| **唤起全局助理 Orbie** | 随时一句话派活、跨项目查进度、看交互式报告 | 在任意 Mac App 按快捷键（或在手机上）打开 **Orbie** 对话，安排任务、查阅彩色 HTML 结果 |
-| **启动多 Agent Workflow** | 开发 + 评审 + 修复、需要明确分工与验收关口 | 选择模板或已保存的 **Workflow**，一键按角色、模型档位和交接条件启动协作流 |
+| **启动多 Agent Workflow** | 开发 + 评审 + 修复、需要明确分工与成本控制 | 选择模板或已保存的 **Workflow**，按角色混搭不同 Agent、API Provider 与模型档位一键启动协作流 |
+| **进阶：唤起全局助理 Orbie** | 跨项目派活、统一查进度、看交互式报告 | 在任意 Mac App 按快捷键（或在手机上）打开 **Orbie** 对话，调度本机 Agent 与 Workflow、查阅彩色 HTML 结果 |
 
 下面这段 **66 秒演示**以 **Orbie 对话**开场，连贯展示 Agent 亲自操作内置浏览器与 iOS 模拟器，以及从手机接管验收并圈红标注回传的全过程：
 
@@ -52,7 +52,7 @@
 
 大多数 AI 编程工具要么把你锁在封闭聊天框里（丢掉原生 CLI 能力与交互体验），要么只给你一堆互不相通的黑框终端标签。当你同时跑着多个 Agent、想亲眼验收网页或原生 App、需要中途换模型接力，或者离开工位想用手机接着拍板时，工具割裂就会迅速失控。
 
-CtrlX **不做封闭聊天套壳**，而是在真实 `tmux` 之上构建了一套**跨 Agent 控制协议与开放 CLI 工作台**，用六个核心能力把整条开发闭环串在一起：
+CtrlX **不做封闭聊天套壳**，而是在真实 `tmux` 之上构建了一套**跨 Agent 控制协议与开放 CLI 工作台**，用七个核心能力把整条开发闭环串在一起：
 
 ### 1. 不止是黑框：让 Agent 亲自验收，你随时接管
 
@@ -112,13 +112,34 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 ---
 
-### 4. 从单兵到编队：全局助理 Orbie + 可复用多 Agent Workflow
+### 4. 多 Agent Workflow：发挥各自所长，在效果与成本间取得最优
 
-当你同时推进多个任务，或者希望把“开发、评审、修复、提交”固定成靠谱的协作机制，CtrlX 提供了两层编排能力：
+与其靠单一 Agent “既当运动员又当裁判”，不如把可复用的研发流程固化成 **Workflow**（当前同一工作流的步骤在同一台 Host Mac 上运行），把**产出质量与 Token 成本**同时做到最优：
 
-#### 全局助理 Orbie & 任务分身 Orbiter
+<table>
+<tr>
+<td width="60%" valign="middle">
+<ul>
+<li><strong>发挥不同 Agent 的长处</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——例如内置模板用 <strong>Codex</strong> 负责开发与修复、<strong>Claude Code</strong> 负责只读评审；同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
+<li><strong>多 Provider 混搭 + 按步骤控模型，把成本降下来</strong>：不同角色可直接绑定或新建在<strong>官方订阅或高性价比第三方兼容 API Provider</strong>（凭据由本机 Keychain 进程级隔离注入）上的 Agent，且每个步骤独立配置 <code>Model / Effort</code>——关键架构、编码与评审用强模型高推理，常规检查、汇总或收尾切低成本 Provider 与轻量档位；多路汇合与模板转发还可交给零 Token 消耗的<strong>内容节点</strong>。</li>
+<li><strong>可靠的协作流转与自动恢复</strong>：Host 核验原生对话回执与最终回复后才触发下游，支持<strong>人工验收门禁</strong>、分发 / 汇合 / 有界循环（需显式退出命令），以及<strong>按 Agent 定制自动重试</strong>、<strong>登录过期自动恢复原对话并重试</strong>、中途插话与 <strong>Host 重启断点续跑</strong>。</li>
+</ul>
+<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a></p>
+</td>
+<td width="40%" align="center" valign="middle">
+<a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Workflow 可视化流程图：展示开发、评审、判断修复以及循环与批准分支" width="260" /></a><br />
+<sub><strong>Workflow 可视化流程图</strong><br />配置、运行与历史共用同一张图</sub>
+</td>
+</tr>
+</table>
 
-- **Orbie（随时唤起的全局入口）**：在 Mac 任意 App 里按快捷键唤起同一段对话（iOS 端同步可用），直接安排任务、查询本机 Agent 进度或管理 Workflow；回复支持 Markdown、SVG、Mermaid，以及**沙盒隔离的可交互彩色 HTML 结果卡片/报告**。
+---
+
+### 5. 进阶编排：全局助理 Orbie 与任务分身 Orbiter
+
+当你习惯了多 Room、多 Agent 与 Workflow 并行后，**Orbie** 作为进阶全局入口，把跨项目的派活、查进度、控 Workflow 和看报告收口到一段随时唤起的对话里：
+
+- **Orbie（随时唤起的全局入口）**：在 Mac 任意 App 里按快捷键唤起同一段对话（iOS 端同步可用），发现本机 Agent、委派任务、追踪进度或直接启停 Workflow；回复支持 Markdown、SVG、Mermaid，以及**沙盒隔离的可交互彩色 HTML 结果卡片/报告**。
 - **Orbiter（独立支线分身）**：临时要查个问题或做独立调研？新建一个 Orbiter，或从空闲且支持 Fork 的对话带上上下文分出 Orbiter，不污染主线；内置 **Vocabulary Orbiter** 专门帮你整理语音个人词库。
 
 <table>
@@ -138,30 +159,9 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 </tr>
 </table>
 
-#### 多 Agent Workflow：发挥各自所长、可控成本的可靠协作流
-
-与其靠单一 Agent “既当运动员又当裁判”，不如把可复用的研发流程固化成 **Workflow**（当前同一工作流的步骤在同一台 Host Mac 上运行）：
-
-<table>
-<tr>
-<td width="60%" valign="middle">
-<ul>
-<li><strong>发挥不同 Agent 的长处</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——例如内置模板用 <strong>Codex</strong> 负责开发与修复、<strong>Claude Code</strong> 负责只读评审；同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
-<li><strong>按步骤选模型与推理强度，兼顾效果与成本</strong>：每个 Agent 步骤可独立配置 <code>Model / Effort</code>（架构与核心开发用强模型高推理，常规检查、汇总或提交切轻量档位）；多路汇总与模板转发还可交给零模型消耗的<strong>内容节点</strong>。</li>
-<li><strong>可靠的协作流转与自动恢复</strong>：Host 核验原生对话回执与最终回复后才触发下游，支持<strong>人工验收门禁</strong>、分发 / 汇合 / 有界循环（需显式退出命令），以及<strong>按 Agent 定制自动重试</strong>、<strong>登录过期自动恢复原对话并重试</strong>、中途插话与 <strong>Host 重启断点续跑</strong>。</li>
-</ul>
-<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a></p>
-</td>
-<td width="40%" align="center" valign="middle">
-<a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Workflow 可视化流程图：展示开发、评审、判断修复以及循环与批准分支" width="260" /></a><br />
-<sub><strong>Workflow 可视化流程图</strong><br />配置、运行与历史共用同一张图</sub>
-</td>
-</tr>
-</table>
-
 ---
 
-### 5. 基于 `tmux` 的跨 Agent 控制协议与开放 `ctrlx` CLI
+### 6. 基于 `tmux` 的跨 Agent 控制协议与开放 `ctrlx` CLI
 
 大多数多 Agent 工具在「封闭聊天外壳」和「原始终端窗口」之间二选一：前者阉割了原生 CLI 体验，后者只能靠盲抓终端文字猜 Agent 在干嘛。CtrlX 在真实 `tmux` 之上建立了一套**结构化、可鉴权、可扩展的跨 Agent 控制平面**，并把全部能力通过开放的 `ctrlx` CLI 暴露给脚本与 Agent 本身：
 
@@ -194,7 +194,7 @@ ctrlx workflow status --invocation <UUID> --json           # 查询当前经核�
 
 ---
 
-### 6. 为每天重度跑 Agent 打磨的顺手细节
+### 7. 为每天重度跑 Agent 打磨的顺手细节
 
 除了核心闭环与开放控制面，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
 
@@ -303,10 +303,10 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 > 开发者调试或已有适用于设备的签名 IPA 时，也可通过 Xcode 本地构建，或使用 Mac 菜单 **File → Install IPA on iPhone…** 安装。[本地构建与安装指南](RELEASE.md#local-overwrite-installation)
 
-### 第三步（进阶）：开启 Orbie 与多 Agent Workflow
+### 第三步（进阶）：试用多 Agent Workflow 与全局助理 Orbie
 
-- **启用 Orbie**：从 Mac 工具栏打开 **Orbie** 面板，选择 **Set Up Orbie…** 或 **Enable Orbie**。然后到 **Settings → Keyboard Shortcuts → Orbie** 设置全局快捷键，即可在任意 Mac App 中唤起同一段对话。
-- **一键试用开发 + 评审 Workflow**：在 Workflow 界面选择 **Quick start → Develop, review and repair…**，为 Developer、Reviewer 角色绑定已有或新建的 Agent，填写任务并确认步骤即可运行（模板里的提交/合并步骤可按需编辑或删减）。[查看模板详情](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+- **一键试用开发 + 评审 Workflow**：在 Workflow 界面选择 **Quick start → Develop, review and repair…**，为 Developer、Reviewer 角色绑定已有或新建的 Agent（可按角色选择不同兼容 API Provider 与模型档位），填写任务并确认步骤即可运行（模板里的提交/合并步骤可按需编辑或删减）。[查看模板详情](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
+- **进阶启用全局助理 Orbie**：从 Mac 工具栏打开 **Orbie** 面板，选择 **Set Up Orbie…** 或 **Enable Orbie**。然后到 **Settings → Keyboard Shortcuts → Orbie** 设置全局快捷键，即可在任意 Mac App 中唤起同一段对话统筹本机 Agent 与 Workflow。
 
 ---
 
@@ -386,7 +386,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | --- | --- |
 | 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持选用 Codex / Claude Code / Antigravity，发现本机 Agent、追踪委派、控 Workflow、渲染交互式 HTML 结果，并在登录/认证失败时展示恢复进度并自动续接原对话重试一次。 |
 | 任务分身 Orbiter | 为独立调查或支线任务新建对话，或从空闲对话 Fork 上下文创建 Orbiter。 |
-| Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持分发、汇合、循环与无 Agent 内容节点；配置、运行与历史共用统一流程图，可从 Agent 列表与标签工具栏直接管理。 |
+| Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持为不同角色绑定官方账号或高性价比兼容 API Provider，并按步骤独立配置 `Model / Effort` 与零模型消耗内容节点平衡效果与成本；支持分发、汇合与循环，配置、运行与历史共用统一流程图。 |
 | 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、登录过期前核验原生错误并自动退出恢复原对话重试失败步骤、Stop Hook 丢失时找回已接受的 Workflow 结果、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
 | 提问、审批与完成通知 | 仅在需要你决策或任务结束时推通知，点开 iPhone 锁屏通知直达对应 Agent 标签。 |
 
