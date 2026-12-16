@@ -29,6 +29,36 @@ struct AgentWorkflowScenarioTests {
     }
 
     @Test(arguments: AgentWorkflowScenario.allCases)
+    func defaultStepsKeepFullReportingAtDelivery(_ scenario: AgentWorkflowScenario) throws {
+        let draft = try scenario.definition(hostID: hostID)
+        let final = try #require(draft.nodes.last)
+        let reportSteps = draft.nodes.filter { $0.input.text.contains(scenario.deliverable) }
+        #expect(reportSteps.map(\.id) == [final.id])
+        for node in draft.nodes {
+            #expect(node.input.text.split(whereSeparator: \.isWhitespace).count <= 40, "\(node.name)")
+        }
+        guard scenario.group == .development else { return }
+        #expect(draft.nodes.allSatisfy { $0.input.text.contains("Read only") || $0.input.text.contains("Do not commit") })
+        let withCommit = try scenario.definition(hostID: hostID, commit: true)
+        #expect(withCommit.nodes.dropLast().map(\.input.text) == draft.nodes.dropLast().map(\.input.text))
+        let commit = try #require(withCommit.nodes.last)
+        #expect(commit.input.text.contains("re-review") && commit.input.text.contains(scenario.deliverable))
+    }
+
+    @Test
+    func publicationPromptKeepsTheManifestRequiredByTheApprovalGate() throws {
+        let draft = try AgentWorkflowScenario.release.definition(hostID: hostID, publish: true)
+        let gate = try #require(draft.nodes.first { $0.requiresArtifacts == true })
+        let verifier = try #require(draft.upstream(of: gate.id).first)
+        #expect(verifier.completion == .explicit)
+        let example = try #require(verifier.input.text.split(separator: "\n").first { $0.hasPrefix("{") })
+        let candidate = try JSONDecoder().decode(AgentWorkflowCandidate.self, from: Data(example.utf8))
+        #expect(!candidate.artifacts.isEmpty)
+        let action = try #require(draft.approvalAction(for: gate.id))
+        #expect(action.input.text.contains("Never retry"))
+    }
+
+    @Test(arguments: AgentWorkflowScenario.allCases)
     func saveReloadBindAndStart(_ scenario: AgentWorkflowScenario) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("ledger.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
