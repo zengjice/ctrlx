@@ -2,6 +2,41 @@
 import Base from "../layouts/Base.astro";
 import Hero from "../components/Hero.astro";
 
+const macScreenshots = [
+  {
+    src: "/screenshots/macos/01-orbie-working.png",
+    title: "Orbie, at work",
+    description: "Keep your request and its execution state in the same conversation.",
+    alt: "Orbie on Mac with a user message, Working status and a Stop button.",
+    width: 2000,
+    height: 1600,
+  },
+  {
+    src: "/screenshots/macos/02-orbie-result.png",
+    title: "Results with room to shine",
+    description: "Open a rich HTML result directly from your conversation.",
+    alt: "An Orbie HTML result displaying colorful Design, Build and Ship cards.",
+    width: 2544,
+    height: 1600,
+  },
+  {
+    src: "/screenshots/macos/03-agent-browser.png",
+    title: "Agent result + Browser",
+    description: "Keep the agent's answer visible while exploring a page in the built-in browser.",
+    alt: "CtrlX split view with a completed Codex task-tracker answer on the left and the Orbit Notes demo website on the right.",
+    width: 3600,
+    height: 2000,
+  },
+  {
+    src: "/screenshots/macos/04-agent-simulator.png",
+    title: "Agent result + iOS Simulator",
+    description: "Put a running native app beside the terminal, in the same workbench.",
+    alt: "CtrlX split view with the Codex answer on the left and an iPhone simulator running the native Orbit Notes demo app on the right.",
+    width: 3600,
+    height: 2000,
+  },
+];
+
 const features = [
   {
     kicker: "Notifications",
@@ -99,304 +134,39 @@ const faqs = [
     </div>
   </Hero>
 
-  <div class="container" style="padding:0 var(--space-4) var(--space-8);">
-    <div
-      aria-hidden="true"
-      style="border-radius:12px;overflow:hidden;box-shadow:var(--shadow-lg);border:1px solid var(--color-divider);background:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
-    >
-      <div
-        style="display:flex;align-items:center;gap:14px;padding:12px 16px;background:#fff;"
-      >
-        <span style="display:flex;gap:8px;">
-          <span
-            style="width:12px;height:12px;border-radius:50%;background:#FF5F57;"
-          ></span>
-          <span
-            style="width:12px;height:12px;border-radius:50%;background:#FEBC2E;"
-          ></span>
-          <span
-            style="width:12px;height:12px;border-radius:50%;background:#28C840;"
-          ></span>
-        </span>
-        <span
-          style="width:18px;height:14px;border:1.5px solid #6b6b70;border-radius:3px;position:relative;"
-          ><span
-            style="position:absolute;left:0;top:0;bottom:0;width:5px;background:#6b6b70;"
-          ></span></span
-        >
-        <span style="font-size:13px;color:#3c3c43;">~/work/api-server</span>
-        <span
-          style="margin-left:auto;display:flex;align-items:center;gap:10px;"
-        >
-          <span
-            style="background:#F5F3F2;border-radius:999px;padding:6px 14px;font-size:12.5px;color:#3c3c43;box-shadow:var(--shadow-sm);"
-            >Generate Pair</span
-          >
-          <span style="font-size:13px;color:#8E8E93;letter-spacing:4px;"
-            >⤢ ✕ ⟳</span
-          >
-        </span>
-      </div>
-      <div
-        style="display:grid;grid-template-columns:150px 1fr;border-top:1px solid #E8E6E4;"
-      >
-        <div
-          style="background:#F6F4F3;border-right:1px solid #E8E6E4;padding:10px 0;"
-        >
-          <div
-            style="display:flex;align-items:center;gap:8px;padding:6px 12px 10px;font-size:13px;font-weight:700;color:#1c1c1e;"
-          >
-            ⌂ Local<span style="margin-left:auto;color:#8E8E93;">+</span>
-          </div>
-          <div
-            style="background:#F2E1D7;padding:8px 12px;display:flex;gap:8px;align-items:center;"
-          >
-            <span
-              class="mono"
-              style="width:22px;height:17px;border:1.5px solid #6b6b70;border-radius:4px;display:grid;place-items:center;font-size:8px;color:#6b6b70;"
-              >›_</span
-            >
-            <span
-              ><span
-                style="display:block;font-size:12.5px;font-weight:600;color:#1c1c1e;"
-                >api-server</span
-              ><span style="display:block;font-size:11px;color:#8E8E93;"
-                >claude</span
-              ></span
-            >
-          </div>
-          <div style="padding:8px 12px;display:flex;gap:8px;align-items:center;">
-            <span
-              class="mono"
-              style="width:22px;height:17px;border:1.5px solid #6b6b70;border-radius:4px;display:grid;place-items:center;font-size:8px;color:#6b6b70;"
-              >›_</span
-            >
-            <span
-              ><span
-                style="display:block;font-size:12.5px;font-weight:600;color:#1c1c1e;"
-                >~</span
-              ><span style="display:block;font-size:11px;color:#8E8E93;"
-                >zsh</span
-              ></span
-            >
-          </div>
-        </div>
-        <div>
-          <div
-            style="display:flex;align-items:center;gap:10px;padding:7px 12px;border-bottom:1px solid #E8E6E4;font-size:12.5px;color:#6b6b70;"
-          >
-            <span>+</span>
-            <span
-              style="background:#F2E1D7;border-radius:6px;padding:3px 10px;display:flex;gap:7px;align-items:center;color:#1c1c1e;"
-              >claude <span style="color:#8E8E93;">✕</span></span
-            >
-            <span>▤</span>
-            <span style="position:relative;"
-              >◈<span
-                style="position:absolute;top:-5px;right:-11px;background:#c4622f;color:#fff;font-size:9px;font-weight:700;border-radius:999px;padding:1px 5px;"
-                >7</span
-              ></span
-            >
-            <span style="margin-left:6px;">←</span>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 300px;">
-            <div
-              class="mono"
-              style="background:#161514;padding:12px 14px;font-size:12px;line-height:1.75;color:#EAEAEA;box-shadow:inset 0 0 0 1px #c4622f;min-height:320px;position:relative;"
-            >
-              <span
-                style="position:absolute;top:8px;right:10px;display:flex;gap:3px;"
-                ><span
-                  style="width:13px;height:10px;background:#3a3a3a;border-radius:2px;"
-                ></span><span
-                  style="width:13px;height:10px;background:#3a3a3a;border-radius:2px;"
-                ></span></span
-              >
-              <div>
-                <span style="color:#30D158;font-weight:700;">┌ci@MacMini</span>
-                <span style="color:#7D7DE8;">~/work/api-server</span>
-              </div>
-              <div>└$ claude</div>
-              <div style="color:#CA7852;">
-                ✳ Refactoring auth middleware…
-                <span style="color:#7c7c7c;">(esc to interrupt)</span>
-              </div>
-              <div style="color:#9a9a9a;">  ⎿ Updated src/auth/session.ts</div>
-              <div style="color:#30D158;">  ✓ 42 tests passed</div>
-              <div>
-                <span style="color:#30D158;font-weight:700;">┌ci@MacMini</span>
-                <span style="color:#7D7DE8;">~/work/api-server</span>
-              </div>
-              <div>
-                └$ <span
-                  style="display:inline-block;width:8px;height:14px;background:#8E8E93;vertical-align:-2px;animation:blink 1.1s infinite;"
-                ></span>
-              </div>
-            </div>
-            <div
-              style="background:#FAF9F8;border-left:1px solid #E8E6E4;font-size:12px;"
-            >
-              <div
-                style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #E8E6E4;"
-              >
-                <span
-                  style="font-weight:700;color:#1c1c1e;font-size:12.5px;"
-                  >api-server</span
-                >
-                <span style="margin-left:auto;color:#3c3c43;"
-                  >↓ Pull
-                  <span
-                    style="background:#E8E6E4;border-radius:999px;padding:0 6px;font-size:10px;"
-                    >1</span
-                  ></span
-                >
-                <span style="color:#3c3c43;"
-                  >↑ Push
-                  <span
-                    style="background:#E8E6E4;border-radius:999px;padding:0 6px;font-size:10px;"
-                    >2</span
-                  ></span
-                >
-              </div>
-              <div style="display:grid;grid-template-columns:118px 1fr;">
-                <div
-                  style="padding:10px 0;border-right:1px solid #E8E6E4;"
-                >
-                  <div
-                    style="font-size:9.5px;letter-spacing:0.08em;color:#8E8E93;font-weight:700;padding:0 10px 6px;"
-                  >
-                    WORKSPACE
-                  </div>
-                  <div
-                    style="display:flex;justify-content:space-between;padding:5px 10px;color:#3c3c43;"
-                  >
-                    Changes<span style="color:#8E8E93;">7</span>
-                  </div>
-                  <div
-                    style="display:flex;justify-content:space-between;padding:5px 10px;background:#c4622f;color:#fff;font-weight:600;"
-                  >
-                    History<span>6</span>
-                  </div>
-                  <div
-                    style="display:flex;justify-content:space-between;padding:5px 10px;color:#3c3c43;"
-                  >
-                    Stashes<span style="color:#8E8E93;">2</span>
-                  </div>
-                  <div
-                    style="font-size:9.5px;letter-spacing:0.08em;color:#8E8E93;font-weight:700;padding:12px 10px 6px;"
-                  >
-                    BRANCHES
-                  </div>
-                  <div
-                    style="display:flex;justify-content:space-between;padding:5px 10px;color:#3c3c43;"
-                  >
-                    ⑂ main<span style="color:#8E8E93;">3↓</span>
-                  </div>
-                  <div
-                    style="display:flex;justify-content:space-between;padding:5px 10px;color:#3c3c43;"
-                  >
-                    ⑂ develop<span style="color:#8E8E93;">1↑</span>
-                  </div>
-                  <div
-                    style="display:flex;justify-content:space-between;padding:5px 10px;background:#c4622f;color:#fff;font-weight:600;"
-                  >
-                    ⑂ auth-fix<span
-                      style="font-size:9px;align-self:center;background:#fff;color:#c4622f;border-radius:3px;padding:0 4px;font-weight:700;"
-                      >HEAD</span
-                    >
-                  </div>
-                </div>
-                <div style="padding:10px 0;">
-                  <div
-                    style="font-size:9.5px;letter-spacing:0.08em;color:#8E8E93;font-weight:700;padding:0 10px 6px;"
-                  >
-                    HISTORY · 6
-                  </div>
-                  <div style="padding:6px 10px;border-bottom:1px solid #EFEDEC;">
-                    <div style="font-size:11.5px;font-weight:600;color:#1c1c1e;">
-                      Fix flaky session refresh
-                      <span
-                        style="background:#E8E6E4;color:#6b6b70;border-radius:3px;font-size:8.5px;padding:1px 4px;font-weight:700;"
-                        >HEAD</span
-                      >
-                    </div>
-                    <div
-                      style="display:flex;gap:5px;align-items:center;font-size:10.5px;color:#8E8E93;margin-top:2px;"
-                    >
-                      <span
-                        style="width:13px;height:13px;border-radius:50%;background:#c4622f;color:#fff;font-size:7px;display:grid;place-items:center;font-weight:700;"
-                        >GA</span
-                      >Gustavo · 3 hours ago
-                    </div>
-                  </div>
-                  <div style="padding:6px 10px;border-bottom:1px solid #EFEDEC;">
-                    <div style="font-size:11.5px;font-weight:600;color:#1c1c1e;">
-                      Add structured logger
-                    </div>
-                    <div
-                      style="display:flex;gap:5px;align-items:center;font-size:10.5px;color:#8E8E93;margin-top:2px;"
-                    >
-                      <span
-                        style="width:13px;height:13px;border-radius:50%;background:#c4622f;color:#fff;font-size:7px;display:grid;place-items:center;font-weight:700;"
-                        >GA</span
-                      >Gustavo · 1 day ago
-                    </div>
-                  </div>
-                  <div style="padding:6px 10px;border-bottom:1px solid #EFEDEC;">
-                    <div style="font-size:11.5px;font-weight:600;color:#1c1c1e;">
-                      Bump CLI to 0.5.0-rc.1
-                      <span
-                        style="background:#DDEEDD;color:#2E7D32;border-radius:3px;font-size:8.5px;padding:1px 4px;font-weight:700;"
-                        >v0.5.0</span
-                      >
-                    </div>
-                    <div
-                      style="display:flex;gap:5px;align-items:center;font-size:10.5px;color:#8E8E93;margin-top:2px;"
-                    >
-                      <span
-                        style="width:13px;height:13px;border-radius:50%;background:#7D7DE8;color:#fff;font-size:7px;display:grid;place-items:center;font-weight:700;"
-                        >MP</span
-                      >Mira Patel · 3 days ago
-                    </div>
-                  </div>
-                  <div style="padding:6px 10px;">
-                    <div style="font-size:11.5px;font-weight:600;color:#1c1c1e;">
-                      Scaffold sync retry loop
-                    </div>
-                    <div
-                      style="display:flex;gap:5px;align-items:center;font-size:10.5px;color:#8E8E93;margin-top:2px;"
-                    >
-                      <span
-                        style="width:13px;height:13px;border-radius:50%;background:#c4622f;color:#fff;font-size:7px;display:grid;place-items:center;font-weight:700;"
-                        >GA</span
-                      >Gustavo · 4 days ago
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div
-            class="mono"
-            style="display:flex;gap:14px;padding:6px 12px;border-top:1px solid #E8E6E4;font-size:11px;color:#8E8E93;"
-          >
-            <span>api-server:0</span><span>│</span><span>160×50</span>
-          </div>
-        </div>
-      </div>
+  <section class="container mac-showcase" aria-labelledby="mac-showcase-title">
+    <div class="mac-showcase-heading">
+      <p class="eyebrow">Inside CtrlX · Mac</p>
+      <h2 id="mac-showcase-title">A conversation. A result. Room to explore.</h2>
+      <p class="text-muted">Follow Orbie's work, open a colorful result, and keep your agent beside the tools you use.</p>
     </div>
-    <div
-      class="mono"
-      style="display:flex;gap:var(--space-6);align-items:baseline;flex-wrap:wrap;font-size:13px;padding-top:var(--space-4);"
-    >
-      <span class="text-muted">works with</span>
-      <span>Claude Code</span>
-      <span>Codex CLI</span>
-      <span>opencode</span>
-      <span>pi</span>
-      <span>omp</span>
+    <div class="mac-showcase-grid">
+      {
+        macScreenshots.map((shot, index) => (
+          <figure class:list={["mac-shot", { "mac-shot-wide": index > 1 }]}>
+            <a class="mac-shot-image" href={shot.src} aria-label={`View full-size screenshot: ${shot.title}`}>
+              <img
+                src={shot.src}
+                alt={shot.alt}
+                width={shot.width}
+                height={shot.height}
+                loading={index === 0 ? "eager" : "lazy"}
+                decoding="async"
+              />
+            </a>
+            <figcaption>
+              <span class="mac-shot-number mono">0{index + 1}</span>
+              <div>
+                <h3>{shot.title}</h3>
+                <p>{shot.description}</p>
+              </div>
+            </figcaption>
+          </figure>
+        ))
+      }
     </div>
-  </div>
+    <p class="mac-showcase-note text-muted">Actual CtrlX captures. The split views show independent demo projects: a Python task tracker and Orbit Notes, a sample website and app.</p>
+  </section>
 
   <div class="container section-rule"><hr class="hr" /></div>
 
@@ -777,3 +547,87 @@ const faqs = [
     </div>
   </section>
 </Base>
+
+<style>
+  .mac-showcase {
+    padding: 0 var(--space-4) var(--space-8);
+  }
+
+  .mac-showcase-heading {
+    max-width: 720px;
+    margin-bottom: var(--space-8);
+  }
+
+  .mac-showcase-heading .eyebrow {
+    color: var(--color-accent);
+  }
+
+  .mac-showcase-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-8);
+  }
+
+  .mac-shot-wide {
+    grid-column: 1 / -1;
+  }
+
+  .mac-shot-image {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    aspect-ratio: 6 / 5;
+    padding: var(--space-4);
+    border: 1px solid var(--color-divider);
+    border-radius: var(--radius-lg);
+    background: var(--color-surface);
+    cursor: zoom-in;
+  }
+
+  .mac-shot-wide .mac-shot-image {
+    aspect-ratio: auto;
+  }
+
+  .mac-shot-image img {
+    width: 100%;
+    height: auto;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
+  }
+
+  .mac-shot figcaption {
+    display: flex;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+    font-size: 14px;
+    color: var(--color-text);
+  }
+
+  .mac-shot-number {
+    color: var(--color-accent);
+  }
+
+  .mac-shot h3 {
+    font-size: 20px;
+  }
+
+  .mac-shot p {
+    margin-bottom: 0;
+  }
+
+  .mac-showcase-note {
+    margin-top: var(--space-6);
+    font-size: 13px;
+  }
+
+  @media (max-width: 640px) {
+    .mac-showcase-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .mac-shot-image {
+      aspect-ratio: auto;
+      padding: var(--space-2);
+    }
+  }
+</style>
