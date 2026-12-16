@@ -7,7 +7,6 @@ struct AgentWorkflowBackgroundResultView: View {
     let hostID: UUID
     let runID: UUID
     let invocationID: UUID
-    let openAgent: () -> Void
     let accepted: (AgentWorkflowRunState) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var reviewed: (descriptor: AgentWorkflowBackgroundResult, text: String)?
@@ -20,12 +19,7 @@ struct AgentWorkflowBackgroundResultView: View {
         List {
             Section {
                 Text("Background completion has not been verified. A saved reply can be adopted only after the original Agent has exited.")
-                Text("Review the saved reply and check the Agent terminal before deciding whether to use it as this step's result.")
-                Button("Open Agent terminal") {
-                    dismiss()
-                    openAgent()
-                }
-                .disabled(!endpoint.isReady || changing)
+                Text("Review the saved reply before deciding whether to use it as this step's result.")
             }
             if let reviewed {
                 Section("Saved reply · needs your confirmation") {

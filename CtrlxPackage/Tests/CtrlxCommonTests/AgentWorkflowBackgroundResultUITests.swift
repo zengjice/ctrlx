@@ -136,7 +136,7 @@
                 return response
             }
             let host = NSHostingView(rootView: NavigationStack {
-                AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: callID, openAgent: { }, accepted: { _ in Issue.record("Review alone must not confirm a result") })
+                AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: callID, accepted: { _ in Issue.record("Review alone must not confirm a result") })
             }.environment(\.scenePhase, .active))
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 720), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false

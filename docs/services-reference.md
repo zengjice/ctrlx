@@ -2086,11 +2086,12 @@ text against the original native turn; a later user turn or error cannot supply
 the result. Multi-reply steps use their selected reply's input and submission
 boundary, rather than assuming the initial delivery is still the selected turn.
 Explicit-completion steps still require their saved completion
-request. Missing evidence produces a specific error with a terminal entry point,
-without resending or treating the task as failed.
+request. Missing evidence produces a specific error without resending or treating
+the task as failed. The review screen focuses on the saved reply and confirmation;
+users can switch to the Agent tab separately if they need its terminal.
 
 Review is read-only and paginated, bound to the run revision and reply SHA-256.
-An operator may explicitly adopt that reply after checking the terminal, despite
+An operator may explicitly adopt that reply after reviewing it, despite
 the unverified background completion. Confirmation rechecks the process,
 conversation, receipt, transcript revision and displayed reply before atomically
 recording the result. The result retains an operator-confirmation timestamp;
