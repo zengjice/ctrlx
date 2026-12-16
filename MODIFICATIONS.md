@@ -7,6 +7,13 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.41 — Review saved Workflow replies
+
+- Review a saved reply from an uncertain background Workflow step and confirm
+  whether to use it. Choose Continue separately to start the next step.
+- Open the reply review directly when continuing a Workflow that needs
+  confirmation.
+
 ## 3.1.40 — Orbie work history and Workflow retry limits
 
 - Ask Orbie to search prior work, inspect Agent tabs and their conversations,
