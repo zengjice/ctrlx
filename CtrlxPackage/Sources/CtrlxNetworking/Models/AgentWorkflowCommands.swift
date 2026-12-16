@@ -64,6 +64,8 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case runDefinition(UUID)
         case invocations(runID: UUID, offset: Int)
         case text(runID: UUID, invocationID: UUID, part: TextPart, offset: Int)
+        case backgroundResult(runID: UUID, invocationID: UUID, offset: Int)
+        case acceptBackgroundResult(runID: UUID, invocationID: UUID, expectedRevision: Int, sha256: String)
         case pause(UUID, expectedRevision: Int)
         case resume(UUID, expectedRevision: Int, roundLimit: Int?)
         case renewAndResume(UUID, expectedRevision: Int, roundLimit: Int?, authorizationExpiresAt: Date)
@@ -82,6 +84,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .start,
                  .pause,
                  .resume,
+                 .acceptBackgroundResult,
                  .renewAndResume,
                  .end,
                  .deleteRun,
@@ -210,6 +213,7 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
     public let awaitingStepCompletion: Bool
     public let createdAt: Date
     public let completedAt: Date?
+    public let operatorConfirmedAt: Date?
     public let issue: String?
     public let inputAttachmentIDs: [UUID]
     public let resultAttachmentIDs: [UUID]
@@ -222,6 +226,7 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
         self.awaitingStepCompletion = invocation.status == .running && invocation.stepTurn?.stopped == true && invocation.stepTurn?.completionRequested == false
         self.createdAt = invocation.createdAt
         self.completedAt = invocation.result?.completedAt
+        self.operatorConfirmedAt = invocation.result?.operatorConfirmedAt
         self.issue = invocation.issue
         self.inputAttachmentIDs = invocation.delivery.input.attachmentIDs
         self.resultAttachmentIDs = invocation.result?.attachmentIDs ?? []
@@ -286,6 +291,19 @@ public struct AgentWorkflowTextPage: Codable, Equatable, Sendable {
     }
 }
 
+/// Identifies the exact saved reply reviewed by an operator, not a native final Stop.
+public struct AgentWorkflowBackgroundResult: Codable, Equatable, Sendable {
+    public let invocationID: UUID
+    public let revision: Int
+    public let sha256: String
+
+    public init(invocationID: UUID, revision: Int, sha256: String) {
+        self.invocationID = invocationID
+        self.revision = revision
+        self.sha256 = sha256
+    }
+}
+
 /// A Host decision made before creating a run, not a transport/response failure.
 public struct AgentWorkflowStartRejection: Codable, Equatable, Sendable, LocalizedError {
     public struct Conflict: Codable, Equatable, Identifiable, Sendable {
@@ -324,6 +342,9 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var startRejection: AgentWorkflowStartRejection?
     public var invocations: AgentWorkflowPage<AgentWorkflowInvocationSummary>?
     public var text: AgentWorkflowTextPage?
+    /// Only these invocations advertise the operator background-result operations.
+    public var backgroundResultInvocationIDs: [UUID]?
+    public var backgroundResult: AgentWorkflowBackgroundResult?
     public var attachments: [AgentWorkflowAttachment]?
     public var supportsAttachmentReading: Bool?
     public var supportsNotificationRead: Bool?

@@ -147,7 +147,7 @@ extension AppCoordinator {
                 let recovered = try await recovery.recover(original)
                 await self?.agentWorkflowEvents?.discardRecoveredSubmissions(in: recovered)
                 return recovered
-            }, models: { [weak self] instance, refresh in
+            }, backgroundRecovery: recovery, models: { [weak self] instance, refresh in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 _ = try await inspectWorkflowInstance(instance)
                 let snapshot = try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)

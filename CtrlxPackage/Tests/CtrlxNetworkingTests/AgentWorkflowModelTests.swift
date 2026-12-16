@@ -4,6 +4,24 @@ import Testing
 
 struct AgentWorkflowModelTests {
     @Test
+    func backgroundReviewIsAdditiveAndConfirmationIsAnOperatorMutation() throws {
+        let runID = UUID(), callID = UUID()
+        let read = ManageAgentWorkflows.Operation.backgroundResult(runID: runID, invocationID: callID, offset: 0)
+        let confirm = ManageAgentWorkflows.Operation.acceptBackgroundResult(runID: runID, invocationID: callID, expectedRevision: 7, sha256: "digest")
+        #expect(!read.isMutation && confirm.isMutation)
+        for operation in [read, confirm] {
+            #expect(try JSONDecoder().decode(ManageAgentWorkflows.Operation.self, from: JSONEncoder().encode(operation)) == operation)
+        }
+        let old = AgentWorkflowResponse(hostID: UUID())
+        let decoded = try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(old))
+        #expect(decoded.backgroundResultInvocationIDs == nil && decoded.backgroundResult == nil)
+        let original = AgentWorkflowResult(invocationID: callID, nativeTurnID: "turn", text: "Reply", completedAt: Date())
+        #expect(try JSONDecoder().decode(AgentWorkflowResult.self, from: JSONEncoder().encode(original)).operatorConfirmedAt == nil)
+        let confirmed = AgentWorkflowResult(invocationID: callID, nativeTurnID: "turn", text: "Reply", completedAt: Date(), operatorConfirmedAt: Date())
+        #expect(try JSONDecoder().decode(AgentWorkflowResult.self, from: JSONEncoder().encode(confirmed)) == confirmed)
+    }
+
+    @Test
     func notificationReadsAreAdditiveAndScopedToOneEvent() throws {
         let node = AgentWorkflowNode(name: "Task", content: .init(text: "Task"))
         let definition = AgentWorkflowDefinition(name: "Work", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id)

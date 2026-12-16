@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxNetworking
 import Foundation
 
@@ -65,6 +66,40 @@ public extension AgentWorkflowEndpoint {
                 throw AgentWorkflowError("The workflow text cursor is invalid. Reload it.")
             }
             offset = nextOffset
+        }
+    }
+
+    func backgroundResult(runID: UUID, invocationID: UUID, hostID: UUID) async throws -> (descriptor: AgentWorkflowBackgroundResult, text: String) {
+        var output = ""
+        var offset = 0
+        var descriptor: AgentWorkflowBackgroundResult?
+        var total: Int?
+        while true {
+            try Task.checkCancellation()
+            let response = try await request(.backgroundResult(runID: runID, invocationID: invocationID, offset: offset), hostID: hostID)
+            guard
+                let current = response.backgroundResult, current.invocationID == invocationID,
+                descriptor == nil || descriptor == current,
+                let page = response.text, (offset...AgentWorkflowWire.maximumContentBytes).contains(page.totalBytes),
+                total == nil || total == page.totalBytes,
+                page.text.utf8.count <= page.totalBytes - offset else {
+                throw AgentWorkflowError("The saved reply changed or could not be loaded completely. Review it again.")
+            }
+            descriptor = current
+            total = page.totalBytes
+            output += page.text
+            let next = offset + page.text.utf8.count
+            guard let cursor = page.nextOffset else {
+                let digest = SHA256.hash(data: Data(output.utf8)).map { String(format: "%02x", $0) }.joined()
+                guard next == page.totalBytes, current.sha256 == digest else {
+                    throw AgentWorkflowError("The saved reply is incomplete or changed. Review it again.")
+                }
+                return (current, output)
+            }
+            guard cursor == next, cursor > offset, cursor < page.totalBytes else {
+                throw AgentWorkflowError("The saved reply cursor is invalid. Review it again.")
+            }
+            offset = cursor
         }
     }
 

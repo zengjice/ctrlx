@@ -83,6 +83,17 @@ extension AgentWorkflowService {
             response.text = try Self.textPage(text, offset: offset)
         case let .pause(id, revision):
             response.run = try AgentWorkflowRunState(await pause(runID: id, expectedRevision: revision), currentInstances: archive.instances)
+        case let .backgroundResult(runID, invocationID, offset):
+            guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
+            _ = try await refreshInstancesCatalog()
+            let proof = try await backgroundRecovery.backgroundResult(runID: runID, invocationID: invocationID)
+            response.backgroundResult = proof.descriptor
+            response.text = try Self.textPage(proof.text, offset: offset)
+        case let .acceptBackgroundResult(runID, invocationID, revision, sha256):
+            guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
+            _ = try await refreshInstancesCatalog()
+            let run = try await backgroundRecovery.acceptBackgroundResult(runID: runID, invocationID: invocationID, expectedRevision: revision, sha256: sha256)
+            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .resume(id, revision, roundLimit):
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit)
             response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
@@ -108,7 +119,13 @@ extension AgentWorkflowService {
             response.attachments = try await linkConversion(sourceID: sourceID, outputs: outputs)
         }
         if let runID = response.run?.summary.id {
-            response.run?.notification = try await snapshot().notifications?[runID]
+            let current = try await snapshot()
+            response.run?.notification = current.notifications?[runID]
+            if backgroundRecovery != nil, let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
+                response.backgroundResultInvocationIDs = run.invocations.filter { call in
+                    call.round == run.round && call.status == .uncertain && current.pendingReceipts?[call.id]?.backgroundTurn != nil
+                }.map(\.id)
+            }
         }
         guard try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes else {
             throw AgentWorkflowError("The workflow response is too large. Read its input or result separately.")

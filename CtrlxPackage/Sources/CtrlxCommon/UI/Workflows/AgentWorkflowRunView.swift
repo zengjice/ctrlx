@@ -23,6 +23,8 @@ struct AgentWorkflowRunView: View {
     @State private var taskRefresh = 0
     @State private var detailVisible = false
     @State private var supportsNotificationRead = false
+    @State private var backgroundResultIDs: [UUID] = []
+    @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
     @State private var notificationReadError: String?
     @Dependency(\.continuousClock) private var clock
 
@@ -95,6 +97,11 @@ struct AgentWorkflowRunView: View {
                             } label: { nodeLabel(node, state: state) }
                         } else {
                             nodeLabel(node, state: state)
+                        }
+                        if let call = node.invocation, state.summary.status == .paused, backgroundResultIDs.contains(call.id) {
+                            Button("Review saved background reply…") { reviewingBackgroundResult = call }
+                                .disabled(changing || !endpoint.isReady)
+                                .accessibilityIdentifier("workflow-review-background-\(call.id)")
                         }
                     }
                 }
@@ -204,6 +211,19 @@ struct AgentWorkflowRunView: View {
                 change(.renewAndResume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt))
             })
         }
+        .sheet(item: $reviewingBackgroundResult) { invocation in
+            NavigationStack {
+                AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: invocation.id, openAgent: {
+                    if let instance = state?.nodes.first(where: { $0.invocation?.id == invocation.id })?.instance {
+                        openAgent(instance)
+                    }
+                }, accepted: { updated in
+                    state = updated
+                    backgroundResultIDs.removeAll { $0 == invocation.id }
+                    taskRefresh += 1
+                })
+            }
+        }
         .task(id: "\(endpoint.id):\(hostID):\(runID):\(scenePhase):\(endpoint.isReady)") {
             guard scenePhase == .active else { return }
             guard endpoint.isReady else { error = nil
@@ -247,6 +267,9 @@ struct AgentWorkflowRunView: View {
             if let issue = node.invocation?.issue {
                 Text(issue).foregroundStyle(.orange)
             }
+            if node.invocation?.operatorConfirmedAt != nil {
+                Text("Saved reply confirmed by operator").font(.caption).foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
@@ -277,6 +300,7 @@ struct AgentWorkflowRunView: View {
             try Task.checkCancellation()
             guard !changing, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
             supportsNotificationRead = response.supportsNotificationRead == true
+            backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
             if let seen = state?.notification, seen.viewedAt != nil, seen.target == updated.notification?.target {
                 updated.notification?.viewedAt = seen.viewedAt
             }
@@ -473,6 +497,10 @@ private struct AgentWorkflowInvocationView: View {
                     Text("Attachments").font(.headline)
                     ForEach(attachments) { AgentWorkflowAttachmentLabel(attachment: $0) }
                     Divider()
+                }
+                if part == .result, invocation.operatorConfirmedAt != nil {
+                    Text("Saved reply confirmed by operator; original background completion was not verified.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if let error {
                     Text(error).foregroundStyle(.red)

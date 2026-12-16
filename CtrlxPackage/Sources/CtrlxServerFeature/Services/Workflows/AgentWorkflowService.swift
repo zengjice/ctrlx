@@ -12,6 +12,7 @@ actor AgentWorkflowService {
     private let resumeStep: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
     private let resumeMonitoring: @Sendable (AgentWorkflowRun) async throws -> Void
     private let recoverResults: @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun
+    let backgroundRecovery: AgentWorkflowResultRecovery?
     private let now: @Sendable () -> Date
     let retryConfiguration: @Sendable () async -> AgentWorkflowRetryConfiguration
     private let skipRetryFeedback: AgentWorkflowRetryFeedback.Skip
@@ -35,6 +36,7 @@ actor AgentWorkflowService {
         resumeStep: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void = { _, _ in throw AgentWorkflowError("Workflow continuation input is unavailable.") },
         resumeMonitoring: @escaping @Sendable (AgentWorkflowRun) async throws -> Void = { _ in },
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
+        backgroundRecovery: AgentWorkflowResultRecovery? = nil,
         models: @escaping @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot = { _, _ in throw AgentWorkflowError("This Agent does not support model selection.") },
         now: @escaping @Sendable () -> Date = { Date() },
         automaticResume: AgentWorkflowAutoResume? = nil,
@@ -51,6 +53,7 @@ actor AgentWorkflowService {
         self.resumeStep = resumeStep
         self.resumeMonitoring = resumeMonitoring
         self.recoverResults = recoverResults
+        self.backgroundRecovery = backgroundRecovery
         self.models = models
         self.now = now
         self.automaticResume = automaticResume
@@ -391,6 +394,10 @@ actor AgentWorkflowService {
                 retryBlocker(in: verified, candidate: automaticRetry, instances: instances) == nil else { return verified }
         }
         try Task.checkCancellation()
+        if let call = verified.invocations.first(where: { $0.status == .uncertain && preflight.pendingReceipts?[$0.id]?.backgroundTurn != nil }) {
+            let name = verified.instance(for: call)?.displayName ?? "The Agent"
+            throw AgentWorkflowError("\(name): The original background task has no verified completion. Open this run's details to review its saved reply. Nothing was resent.")
+        }
         let run = try await store.resume(runID: runID, expectedRevision: verified.revision, roundLimit: roundLimit, now: now(), retry: automaticRetry)
         guard run.status != .paused else { return run }
         do {

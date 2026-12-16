@@ -1,5 +1,6 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 
 /// Continue reconciles saved evidence for the original delivery.
@@ -10,6 +11,10 @@ struct AgentWorkflowResultRecovery: Sendable {
     var synchronizeIngress: @Sendable () async throws -> Void = { }
     let readers = AgentWorkflowTranscriptReaders()
     var transcriptPath: @Sendable (AgentWorkflowInstance) async throws -> String? = { _ in nil }
+    var originalProcessHasExited: @Sendable (AgentWorkflowInstance) -> Bool = { instance in
+        @Dependency(AgentProcessExitClient.self) var process
+        return process.hasExited(instance.processID, instance.processRuntimeID)
+    }
 
     func recover(_ original: AgentWorkflowRun) async throws -> AgentWorkflowRun {
         guard original.status == .paused, !original.definition.agentInstanceIDs.isEmpty else { return original }

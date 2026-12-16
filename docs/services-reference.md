@@ -2074,6 +2074,29 @@ process/revision checks. A missing JSONL error row additionally requires the
 corresponding committed native ERROR step. This reconciles readiness only;
 failure settlement and automatic retry retain their existing evidence checks.
 
+For an uncertain task with a saved pending-work Stop, updated Host/Viewer run
+details advertise **Review saved background reply**. The Host must confirm the
+original process instance has exited and authenticate a replacement in the same
+Agent tab and conversation. It verifies the original submission and saved Stop
+text against the original native turn; a later user turn or error cannot supply
+the result. Multi-reply steps use their selected reply's input and submission
+boundary, rather than assuming the initial delivery is still the selected turn.
+Explicit-completion steps still require their saved completion
+request. Missing evidence produces a specific error with a terminal entry point,
+without resending or treating the task as failed.
+
+Review is read-only and paginated, bound to the run revision and reply SHA-256.
+An operator may explicitly adopt that reply after checking the terminal, despite
+the unverified background completion. Confirmation rechecks the process,
+conversation, receipt, transcript revision and displayed reply before atomically
+recording the result. The result retains an operator-confirmation timestamp;
+it does not fabricate a native final Stop. The original invocation and input
+remain unchanged, the run stays paused with automatic retry suppressed, and a
+separate Continue is required to schedule downstream work. This operator action
+is unavailable to Agent sockets. Additive capability IDs in run responses gate
+the new commands; older Hosts omit the review controls and older Viewers ignore
+the additional metadata.
+
 Known native login-expiry messages have the separate bounded **Exit and Resume**
 recovery described below; enabling a retry rule does not broaden that matcher.
 

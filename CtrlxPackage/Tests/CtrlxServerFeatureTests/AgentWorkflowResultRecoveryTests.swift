@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import ClaudeCodePluginCore
 import CodexPluginCore
 import ConcurrencyExtras
@@ -8,6 +9,217 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct AgentWorkflowResultRecoveryTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_BACKGROUND_FIXTURE"] != nil))
+    func frozenBackgroundLedgerCanBeConfirmedInAnIsolatedCopy() async throws {
+        let source = try URL(fileURLWithPath: #require(ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_BACKGROUND_FIXTURE"]))
+        let data = try Data(contentsOf: source)
+        let archive = try JSONDecoder().decode(AgentWorkflowArchive.self, from: data)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-background-replay-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let copy = root.appendingPathComponent("ledger.json")
+        try data.write(to: copy)
+        let store = AgentWorkflowStore(fileURL: copy, hostID: archive.hostID)
+        _ = try await store.reconcile(archive.instances.map(AgentWorkflowObservation.init))
+        let run = try #require(await store.snapshot().runs.first)
+        let call = try #require(run.invocations.first { $0.status == .uncertain })
+        let recovery = AgentWorkflowResultRecovery(store: store, inspect: { $0 }, provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) }, originalProcessHasExited: { _ in true })
+        let proof = try await recovery.backgroundResult(runID: run.id, invocationID: call.id)
+        let accepted = try await recovery.acceptBackgroundResult(runID: run.id, invocationID: call.id, expectedRevision: proof.run.revision, sha256: proof.descriptor.sha256)
+        #expect(accepted.status == .paused && accepted.invocations.map(\.id) == run.invocations.map(\.id))
+        let result = try #require(accepted.invocations.first { $0.id == call.id }?.result)
+        #expect(result.text == proof.text && result.operatorConfirmedAt != nil)
+        #expect(try Data(contentsOf: source) == data)
+        print("Frozen background replay confirmed \(proof.text.utf8.count) bytes for \(call.resultTurnID ?? "unknown") in an isolated ledger; no terminal writes.")
+    }
+
+    @Test(arguments: [false, true])
+    func operatorCanAdoptOnlyTheOriginalVerifiedBackgroundReplyWithoutResuming(continuation: Bool) async throws {
+        let f = try await backgroundFixture(continuation: continuation)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let call = try #require(f.run.invocations.first)
+        let recovery = backgroundRecovery(f)
+        let before = try await f.store.snapshot().runs[0]
+        #expect(try await recovery.recover(before) == before)
+        let proof = try await recovery.backgroundResult(runID: f.run.id, invocationID: call.id)
+        #expect(proof.text == (continuation ? "Continuation findings" : "Original findings"))
+        #expect(proof.turn.nativeTurnID == (continuation ? "step-3" : "step-1"))
+        #expect(proof.run == before)
+        #expect(try await f.store.snapshot().runs[0].invocations[0].result == nil)
+        let accepted = try await recovery.acceptBackgroundResult(
+            runID: f.run.id, invocationID: call.id, expectedRevision: proof.descriptor.revision, sha256: proof.descriptor.sha256
+        )
+        #expect(accepted.status == .paused && accepted.automaticRetrySuppressed == true)
+        #expect(accepted.invocations.map(\.id) == before.invocations.map(\.id))
+        #expect(accepted.invocations[0].delivery == before.invocations[0].delivery)
+        #expect(accepted.invocations[0].result?.text == proof.text)
+        #expect(accepted.invocations[0].result?.operatorConfirmedAt != nil)
+        #expect(accepted.invocations[0].stepTurn?.stopped == false)
+        #expect(accepted.invocations[0].instance?.processID == f.instance.processID)
+        #expect(try await f.store.snapshot().pendingReceipts?[call.id] == nil)
+        let reopened = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: f.instance.hostID)
+        #expect(try await reopened.snapshot().runs[0].invocations[0].result == accepted.invocations[0].result)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await recovery.acceptBackgroundResult(runID: f.run.id, invocationID: call.id, expectedRevision: proof.descriptor.revision, sha256: proof.descriptor.sha256)
+        }
+    }
+
+    @Test(arguments: ["alive", "wrong-input", "wrong-continuation-input", "wrong-answer", "wrong-conversation", "proposal", "inspection-failure", "failure", "changed-during-read"])
+    func backgroundReplyReviewFailsClosed(scenario: String) async throws {
+        let f = try await backgroundFixture(completeStep: scenario != "proposal", continuation: scenario == "wrong-continuation-input")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let call = try #require(f.run.invocations.first)
+        if scenario == "wrong-input" || scenario == "wrong-answer" {
+            try backgroundRecords(input: scenario == "wrong-input" ? "Other task" : f.input, answer: scenario == "wrong-answer" ? "Unrelated answer" : "Original findings").write(to: f.transcript)
+        }
+        if scenario == "wrong-continuation-input" {
+            try backgroundRecords(input: f.input, continuation: true, continuationInput: "Other task").write(to: f.transcript)
+        }
+        if scenario == "wrong-conversation" {
+            var other = AgentWorkflowObservation(f.instance)
+            other.processID = 20
+            other.processRuntimeID = "replacement"
+            other.conversationID = "other"
+            _ = try await f.store.reconcile([other])
+        }
+        if scenario == "failure" {
+            var archive = try await f.store.snapshot()
+            archive.pendingReceipts?[call.id]?.completion = .init(kind: .failed, nativeTurnID: "step-1", transcriptPath: f.transcript.path, text: "Unsupported location")
+            try await f.store.commit(archive)
+        }
+        let inspections = LockIsolated(0)
+        var recovery = backgroundRecovery(f)
+        recovery.originalProcessHasExited = { _ in scenario != "alive" }
+        let checked = AgentWorkflowResultRecovery(store: f.store, inspect: { instance in
+            if scenario == "inspection-failure" {
+                throw AgentWorkflowInspectionUnavailable()
+            }
+            let count = inspections.withValue { $0 += 1
+                return $0
+            }
+            if scenario == "changed-during-read", count == 2 {
+                _ = try await f.store.update(runID: f.run.id) { $0.pause(reason: "Operator changed this run", operatorInitiated: true) }
+            }
+            return instance
+        }, provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) }, originalProcessHasExited: recovery.originalProcessHasExited)
+        await #expect(throws: (any Error).self) {
+            try await checked.backgroundResult(runID: f.run.id, invocationID: call.id)
+        }
+        #expect(try await f.store.snapshot().runs[0].invocations[0].result == nil)
+    }
+
+    @Test(arguments: ["revision", "digest", "transcript", "process", "receipt", "catalog"])
+    func backgroundConfirmationRechecksEveryEvidenceBoundary(scenario: String) async throws {
+        let f = try await backgroundFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let call = try #require(f.run.invocations.first)
+        let recovery = backgroundRecovery(f)
+        let proof = try await recovery.backgroundResult(runID: f.run.id, invocationID: call.id)
+        if scenario == "revision" || scenario == "digest" {
+            await #expect(throws: AgentWorkflowError.self) {
+                try await recovery.acceptBackgroundResult(
+                    runID: f.run.id, invocationID: call.id,
+                    expectedRevision: proof.run.revision + (scenario == "revision" ? 1 : 0),
+                    sha256: scenario == "digest" ? "wrong" : proof.descriptor.sha256
+                )
+            }
+        } else {
+            if scenario == "transcript" {
+                try (Data(contentsOf: f.transcript) + Data([10])).write(to: f.transcript)
+            }
+            if scenario == "receipt" {
+                var archive = try await f.store.snapshot()
+                archive.pendingReceipts?[call.id]?.backgroundTurn = nil
+                try await f.store.commit(archive)
+            }
+            if scenario == "catalog" {
+                var other = AgentWorkflowObservation(proof.live)
+                other.conversationID = "other"
+                _ = try await f.store.reconcile([other])
+            }
+            await #expect(throws: AgentWorkflowError.self) {
+                try await f.store.acceptBackgroundResult(proof, originalProcessHasExited: { _ in scenario != "process" }, now: Date())
+            }
+        }
+        #expect(try await f.store.snapshot().runs[0].invocations[0].result == nil)
+    }
+
+    @Test
+    func backgroundOperatorAPIAdvertisesCapabilityAndNeverSchedulesWork() async throws {
+        let f = try await backgroundFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let call = try #require(f.run.invocations.first)
+        let live = try #require(await f.store.snapshot().instances.first)
+        let scheduled = LockIsolated(0)
+        let service = AgentWorkflowService(store: f.store, scan: { _ in [.init(live)] }, schedule: { _ in scheduled.withValue { $0 += 1 } }, backgroundRecovery: backgroundRecovery(f))
+        let page = try await service.handle(.init(.run(f.run.id), expectedHostID: f.instance.hostID))
+        #expect(page.backgroundResultInvocationIDs == [call.id])
+        let preview = try await service.handle(.init(.backgroundResult(runID: f.run.id, invocationID: call.id, offset: 0), expectedHostID: f.instance.hostID))
+        let descriptor = try #require(preview.backgroundResult)
+        #expect(preview.text?.text == "Original findings")
+        let operation = ManageAgentWorkflows.Operation.acceptBackgroundResult(runID: f.run.id, invocationID: call.id, expectedRevision: descriptor.revision, sha256: descriptor.sha256)
+        await #expect(throws: AgentWorkflowError.self) { try await service.handle(.init(operation, expectedHostID: UUID())) }
+        let accepted = try await service.handle(.init(operation, expectedHostID: f.instance.hostID))
+        #expect(accepted.run?.summary.status == .paused)
+        #expect(accepted.run?.nodes.first?.invocation?.operatorConfirmedAt != nil)
+        #expect(accepted.backgroundResultInvocationIDs == [])
+        #expect(scheduled.value == 0)
+        let continued = try await service.resume(runID: f.run.id, expectedRevision: #require(accepted.run?.summary.revision))
+        #expect(continued.status == .running && continued.invocations.map(\.id) == [call.id])
+        #expect(try AgentWorkflowExecution(validating: continued).readyNodeIDs == [f.downstream])
+        #expect(scheduled.value == 1)
+    }
+
+    private func backgroundFixture(completeStep: Bool = true, continuation: Bool = false) async throws -> Fixture {
+        let f = try await fixture(plugin: "antigravity", explicit: true, completeStep: !continuation && completeStep, restart: false, turnID: "step-1")
+        try backgroundRecords(input: f.input, continuation: continuation).write(to: f.transcript)
+        var call = try #require(f.run.invocations.first)
+        if continuation {
+            let firstStop = try #require(f.event(.stopCandidate, text: "Proposal", turn: "step-1").workflow)
+            _ = try await f.store.recordCompletionEvidence(.init(runID: f.run.id, invocation: call, instance: f.instance, candidate: firstStop))
+            _ = try await f.store.observeStepTurn(runID: f.run.id, invocationID: call.id, instance: f.instance, turn: .init(id: "step-3", transcriptPath: f.transcript.path, prompt: "Continue original task"))
+            let callID = call.id
+            _ = try await f.store.update(runID: f.run.id) {
+                try $0.requestStepCompletion(invocationID: callID, instance: f.instance, turnID: "step-3", now: Date())
+            }
+            call = try #require(await f.store.snapshot().runs[0].invocations.first)
+        }
+        let callID = call.id
+        let turn = continuation ? "step-3" : "step-1"
+        let stop = try #require(f.event(.stopCandidate, text: continuation ? "Continuation findings" : "Original findings", hasPendingWork: true, turn: turn).workflow)
+        _ = try await f.store.recordCompletionEvidence(.init(runID: f.run.id, invocation: call, instance: f.instance, candidate: stop))
+        _ = try await f.store.update(runID: f.run.id) {
+            $0.waitForResult(invocationID: callID, turnID: turn, reason: "Original background writer exited")
+        }
+        var replacement = AgentWorkflowObservation(f.instance)
+        replacement.processID = 20
+        replacement.processRuntimeID = "replacement"
+        _ = try await f.store.reconcile([replacement])
+        return f
+    }
+
+    private func backgroundRecovery(_ f: Fixture) -> AgentWorkflowResultRecovery {
+        .init(store: f.store, inspect: { $0 }, provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) }, originalProcessHasExited: { _ in true })
+    }
+
+    private func backgroundRecords(input: String, answer: String = "Original findings", continuation: Bool = false, continuationInput: String = "Continue original task") throws -> Data {
+        var records: [[String: Any]] = [
+            ["step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(input)\n</USER_REQUEST>"],
+            ["step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": continuation ? "Proposal" : answer],
+        ]
+        if continuation {
+            records += [
+                ["step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(continuationInput)\n</USER_REQUEST>"],
+                ["step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Continuation findings"],
+            ]
+        }
+        records += [
+            ["step_index": continuation ? 5 : 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nHow is it going?\n</USER_REQUEST>"],
+            ["step_index": continuation ? 6 : 4, "type": "ERROR", "status": "DONE", "content": "FAILED_PRECONDITION (code 400): User location is not supported for the API use."],
+        ]
+        return try records.reduce(into: Data()) { try $0.append(JSONSerialization.data(withJSONObject: $1) + Data([10])) }
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CTRLX_WORKFLOW_RECOVERY_LEDGER"] != nil))
     func savedLegacyLedgerRecoversInAnIsolatedCopy() async throws {
         let env = ProcessInfo.processInfo.environment

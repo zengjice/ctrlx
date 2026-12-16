@@ -30,6 +30,7 @@ public struct AgentWorkflowResult: Codable, Equatable, Identifiable, Sendable {
     public let text: String
     public let attachmentIDs: [UUID]
     public let completedAt: Date
+    public let operatorConfirmedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -37,7 +38,8 @@ public struct AgentWorkflowResult: Codable, Equatable, Identifiable, Sendable {
         nativeTurnID: String?,
         text: String,
         attachmentIDs: [UUID] = [],
-        completedAt: Date
+        completedAt: Date,
+        operatorConfirmedAt: Date? = nil
     ) {
         self.id = id
         self.invocationID = invocationID
@@ -45,6 +47,7 @@ public struct AgentWorkflowResult: Codable, Equatable, Identifiable, Sendable {
         self.text = text
         self.attachmentIDs = attachmentIDs
         self.completedAt = completedAt
+        self.operatorConfirmedAt = operatorConfirmedAt
     }
 }
 

@@ -19,6 +19,10 @@ struct AgentWorkflowRunOutputView: View {
             Text("\(nodeName) · Round \(invocation.round)")
                 .font(.caption).foregroundStyle(.secondary)
                 .accessibilityIdentifier("workflow-run-output-source")
+            if invocation.operatorConfirmedAt != nil {
+                Text("Saved reply confirmed by operator; original background completion was not verified.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let text {
                 if text.isEmpty {
                     Text("This step returned no text.").foregroundStyle(.secondary)
