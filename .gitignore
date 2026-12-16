@@ -35,6 +35,8 @@ playground.xcworkspace
 .build/
 .build-local/
 /dist/
+/outputs/
+/tmp/
 /deploy2home.sh
 
 # CocoaPods
@@ -94,6 +96,7 @@ Config/Local-macOS.xcconfig
 /.claude/swiftDevelopment.json
 
 # git worktrees for subagent-driven execution
+/.worktrees/
 .claude/worktrees/
 
 # Python bytecode (scripts/ and bundled E2E Scripts import as modules in tests)
