@@ -6,6 +6,14 @@ import Testing
 struct AgentWorkflowRetryPolicyTests {
     static let agyEOF = #"generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
 
+    @Test
+    func overlappingRulesUseTheFirstEnabledRuleInSettingsOrder() {
+        let reason = "Network error: timed out"
+        #expect(AgentWorkflowRetryPolicy.matchingRule(reason) == .connection)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(reason, configuration: .init(enabledRules: [.timeout])) == .timeout)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.agyEOF) == .antigravityNetwork)
+    }
+
     @Test(arguments: [
         "Error running remote compact task: Connection failed: error sending request",
         "Connection reset by peer", "Network error: timed out", "HTTP 429: Too many requests",

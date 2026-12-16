@@ -19,6 +19,8 @@ struct SettingsSearchTests {
         ("workflow retry", .workflow, .workflowRetry),
         ("workflow agent types", .workflow, .workflowRetry),
         ("agy location", .workflow, .workflowRetry),
+        ("无限", .workflow, .workflowRetry),
+        ("retry count", .workflow, .workflowRetry),
         ("telemetry", .agents, .agentAdvanced),
         ("  LOG   level  ", .agents, .agentAdvanced),
         ("reconnect", .relay, .reconnection),

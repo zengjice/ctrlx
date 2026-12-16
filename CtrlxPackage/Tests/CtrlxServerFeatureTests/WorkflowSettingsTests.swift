@@ -9,6 +9,56 @@ import Testing
 @MainActor
 struct WorkflowSettingsTests {
     @Test
+    func retryLimitsPersistPerRuleAndDefaultsPreserveExistingInstalls() throws {
+        let preferences = PreferencesService.inMemory()
+        try withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let settings = AppSettings()
+            #expect(AgentWorkflowRetryRule.allCases.allSatisfy { settings.workflowRetryLimit(for: $0) == 3 })
+            settings.setWorkflowRetryLimit(8, for: .connection)
+            settings.setWorkflowRetryLimit(nil, for: .antigravityNetwork)
+            settings.workflowRetryLimits["future-rule"] = 9
+            let reopened = AppSettings()
+            #expect(reopened.workflowRetryLimit(for: .connection) == 8)
+            #expect(reopened.workflowRetryLimit(for: .antigravityNetwork) == nil)
+            #expect(reopened.workflowRetryLimit(for: .timeout) == 3)
+            #expect(reopened.workflowRetryLimits["future-rule"] == 9)
+            let data = try #require(preferences.data(AppSettings.Keys.workflowRetryLimits.rawValue))
+            #expect(try JSONDecoder().decode([String: Int].self, from: data)["antigravityNetwork"] == 0)
+            reopened.workflowRetryLimits = [:]
+            #expect(AppSettings().workflowRetryConfiguration == .init())
+            reopened.workflowRetryLimits["connection"] = -1
+            #expect(AppSettings().workflowRetryLimit(for: .connection) == 3)
+            reopened.setWorkflowRetryLimit(-2, for: .connection)
+            #expect(reopened.workflowRetryLimit(for: .connection) == 1)
+        }
+    }
+
+    @Test(arguments: [3, 8, 0])
+    func retryLimitControlsFitTheSettingsRow(limit: Int) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            _ = NSApplication.shared
+            let settings = AppSettings()
+            settings.setWorkflowRetryLimit(limit == 0 ? nil : limit, for: .connection)
+            let host = NSHostingView(rootView: Form {
+                WorkflowRetryLimitView(rule: .connection)
+            }.formStyle(.grouped).frame(width: 500, height: 120).environment(settings))
+            host.setFrameSize(.init(width: 500, height: 120))
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            #expect(host.fittingSize.width <= 500 && host.fittingSize.height <= 120)
+            if let folder = ProcessInfo.processInfo.environment["CTRLX_SETTINGS_UI_SNAPSHOTS"] {
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: folder).appendingPathComponent("retry-limit-\(limit).png"))
+            }
+        }
+    }
+
+    @Test
     func existingInstallDefaultsAndSavedOverrides() throws {
         let preferences = PreferencesService.inMemory()
         try withDependencies {

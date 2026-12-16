@@ -22,6 +22,8 @@ struct WorkflowSettingsView: View {
                             }
                         }
                         .accessibilityIdentifier("workflow-retry-\(rule.rawValue)")
+                        WorkflowRetryLimitView(rule: rule)
+                            .disabled(!settings.isWorkflowRetryEnabled(rule))
                         DisclosureGroup {
                             WorkflowRetryAgentTypesView(rule: rule, agents: agentTypes(for: rule))
                         } label: {
@@ -38,12 +40,13 @@ struct WorkflowSettingsView: View {
                 Button("Restore Defaults") {
                     settings.workflowRetryRuleOverrides = [:]
                     settings.workflowRetryAgentTypes = [:]
+                    settings.workflowRetryLimits = [:]
                 }
                 .accessibilityIdentifier("workflow-retry-restore-defaults")
             } header: {
                 Text("Automatic Retry")
             } footer: {
-                Text("Applies to workflows run on this Mac. Verified failed steps retry after 10, 30 and 60 seconds, up to three times. Manual pauses, pending replies and unconfirmed submissions are not retried. Authentication, permission and quota failures remain excluded. Unsupported location is disabled by default.")
+                Text("Applies to workflows run on this Mac. Each rule has a retry limit (default 3) or unlimited retries. Delays repeat 10, 30, 60 seconds. Limits apply per step and round. Manual pauses, pending replies, unconfirmed submissions and expired authorization stop automatic retries. Authentication, permission and quota failures remain excluded. Unsupported location is disabled by default.")
             }
             .settingsAnchor(.workflowRetry)
         }
@@ -63,6 +66,43 @@ struct WorkflowSettingsView: View {
         let known = Set(agents.map(\.id))
         let unavailable = (settings.workflowRetryAgentTypes(for: rule) ?? []).subtracting(known).sorted()
         return agents + unavailable.map { .init(id: $0, name: $0) }
+    }
+}
+
+struct WorkflowRetryLimitView: View {
+    let rule: AgentWorkflowRetryRule
+    @Environment(AppSettings.self) private var settings
+
+    private var count: Binding<Int> {
+        .init(
+            get: { settings.workflowRetryLimit(for: rule) ?? AgentWorkflowRetryConfiguration.defaultLimit },
+            set: { settings.setWorkflowRetryLimit($0, for: rule) }
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Toggle("Unlimited retries", isOn: Binding(
+                get: { settings.workflowRetryLimit(for: rule) == nil },
+                set: { settings.setWorkflowRetryLimit($0 ? nil : AgentWorkflowRetryConfiguration.defaultLimit, for: rule) }
+            ))
+            .toggleStyle(.checkbox)
+            .accessibilityIdentifier("workflow-retry-unlimited-\(rule.rawValue)")
+            Spacer()
+            if settings.workflowRetryLimit(for: rule) != nil {
+                Text("Retries")
+                TextField("Retries", value: count, format: .number.grouping(.never))
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+                    .frame(width: 72)
+                    .accessibilityLabel("\(rule.title) retry count")
+                    .accessibilityIdentifier("workflow-retry-limit-\(rule.rawValue)")
+                Stepper("Retries", value: count, in: 1...Int.max)
+                    .labelsHidden()
+                    .accessibilityIdentifier("workflow-retry-stepper-\(rule.rawValue)")
+            }
+        }
+        .font(.caption)
     }
 }
 

@@ -295,7 +295,23 @@ final public class AppSettings {
     }
 
     var workflowRetryConfiguration: AgentWorkflowRetryConfiguration {
-        .init(enabledRules: enabledWorkflowRetryRules, agentTypesByRule: workflowRetryAgentTypes.mapValues { Set($0) })
+        .init(enabledRules: enabledWorkflowRetryRules, agentTypesByRule: workflowRetryAgentTypes.mapValues { Set($0) }, limitsByRule: workflowRetryLimits)
+    }
+
+    var workflowRetryLimits: [String: Int] = [:] {
+        didSet {
+            if let data = try? JSONEncoder().encode(workflowRetryLimits) {
+                preferences.setData(data, Keys.workflowRetryLimits)
+            }
+        }
+    }
+
+    func workflowRetryLimit(for rule: AgentWorkflowRetryRule) -> Int? {
+        workflowRetryConfiguration.retryLimit(for: rule)
+    }
+
+    func setWorkflowRetryLimit(_ limit: Int?, for rule: AgentWorkflowRetryRule) {
+        workflowRetryLimits[rule.rawValue] = limit.map { max(1, $0) } ?? 0
     }
 
     func workflowRetryAgentTypes(for rule: AgentWorkflowRetryRule) -> Set<String>? {
@@ -593,6 +609,9 @@ final public class AppSettings {
     // MARK: - Initialization
 
     public init() {
+        if let data = preferences.data(Keys.workflowRetryLimits), let saved = try? JSONDecoder().decode([String: Int].self, from: data) {
+            self.workflowRetryLimits = saved
+        }
         if let data = preferences.data(Keys.workflowRetryAgentTypes), let saved = try? JSONDecoder().decode([String: [String]].self, from: data) {
             self.workflowRetryAgentTypes = saved
         }
@@ -733,6 +752,7 @@ final public class AppSettings {
     public enum Keys: String {
         case workflowRetryAgentTypes
         case workflowRetryRuleOverrides
+        case workflowRetryLimits
         case yoloModeDefaultPluginIDs
         case orbieShortcut
         case debugModeEnabled

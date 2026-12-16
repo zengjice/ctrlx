@@ -421,6 +421,109 @@ struct AgentWorkflowServiceTests {
         #expect(status.message.contains("limit reached") && status.notBefore == nil)
     }
 
+    @Test(arguments: [1, 5, 0])
+    func configuredRetryLimitsCycleDelaysAndPreserveHistory(limit: Int) async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value }, retryConfiguration: { .init(limitsByRule: ["connection": limit]) })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        let attempts = limit == 0 ? 8 : limit + 1
+        for attempt in 1...attempts {
+            _ = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+            try await f.service.checkActiveRuns()
+            let status = try #require(try await f.service.handle(.init(.run(run.id))).run?.summary.automaticRetry)
+            if limit > 0, attempt > limit {
+                #expect(status.message.contains("limit reached") && status.notBefore == nil)
+                #expect(f.backend.scheduled.count == limit + 1)
+                break
+            }
+            let delay = AgentWorkflowRetryPolicy.delays[(attempt - 1) % 3]
+            #expect(status.notBefore == clock.value.addingTimeInterval(delay))
+            #expect(status.message.contains("\(attempt)/\(limit == 0 ? "∞" : String(limit))"))
+            clock.withValue { $0 = $0.addingTimeInterval(delay) }
+            try await f.service.checkActiveRuns()
+            let resumed = try await f.store.snapshot().runs[0]
+            #expect(resumed.status == .running && resumed.round == 1)
+            #expect(resumed.invocations.count == attempt && resumed.invocations.allSatisfy { $0.status == .failed })
+            #expect(f.backend.scheduled.count == attempt + 1)
+        }
+    }
+
+    @Test
+    func differentRulesHaveIndependentCountersInTheSameStep() async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value }, retryConfiguration: { .init(limitsByRule: ["connection": 1, "timeout": 2]) })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        for (reason, delay) in [("Connection failed", 10.0), ("HTTP 408", 10.0), ("HTTP 408", 30.0)] {
+            _ = try await failEntry(f, runID: run.id, reason: reason, at: clock.value)
+            try await f.service.checkActiveRuns()
+            let status = try #require(try await f.service.handle(.init(.run(run.id))).run?.summary.automaticRetry)
+            #expect(status.notBefore == clock.value.addingTimeInterval(delay))
+            clock.withValue { $0 = $0.addingTimeInterval(delay) }
+            try await f.service.checkActiveRuns()
+            #expect(try await f.store.snapshot().runs[0].status == .running)
+        }
+        _ = try await failEntry(f, runID: run.id, reason: "HTTP 408", at: clock.value)
+        try await f.service.checkActiveRuns()
+        let status = try #require(try await f.service.handle(.init(.run(run.id))).run?.summary.automaticRetry)
+        #expect(status.message.contains("limit reached for Request timeouts"))
+        #expect(f.backend.scheduled.count == 4)
+    }
+
+    @Test
+    func reducingAnUnlimitedLimitDuringPreflightPreventsResubmission() async throws {
+        let clock = LockIsolated(now)
+        let configuration = LockIsolated(AgentWorkflowRetryConfiguration(limitsByRule: ["connection": 0]))
+        let f = try await fixture(clock: { clock.value }, retryConfiguration: { configuration.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        _ = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        _ = try await failEntry(f, runID: run.id, reason: "Connection failed", at: clock.value)
+        try await f.service.checkActiveRuns()
+        let changeAt = f.backend.scans + 2
+        f.backend.beforeScan = {
+            if f.backend.scans == changeAt {
+                configuration.withValue { $0.limitsByRule["connection"] = 1 }
+            }
+        }
+        clock.withValue { $0 = $0.addingTimeInterval(30) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(f.backend.scheduled.count == 2)
+        f.backend.beforeScan = nil
+        configuration.withValue { $0.limitsByRule["connection"] = 5 }
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(30) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(f.backend.scheduled.count == 3)
+    }
+
+    @Test
+    func parallelRulesKeepTheirOwnLimitsAndReportMixedBudgets() async throws {
+        let clock = LockIsolated(now)
+        let f = try await fixture(clock: { clock.value }, retryConfiguration: { .init(limitsByRule: ["connection": 1, "timeout": 0]) })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await startParallelBranches(f, at: now)
+        _ = try await f.store.update(runID: run.id) { execution in
+            for call in run.invocations where call.status == .running {
+                let writer = try #require(call.instance)
+                try execution.fail(invocationID: call.id, instance: writer, nativeTurnID: #require(call.nativeTurnID), reason: writer == run.instances[0] ? "Connection failed" : "HTTP 408")
+            }
+        }
+        try await f.service.checkActiveRuns()
+        let status = try #require(try await f.service.handle(.init(.run(run.id))).run?.summary.automaticRetry)
+        #expect(status.message == "Automatic retry · 2 steps")
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(f.backend.scheduled.count == 2)
+    }
+
     @Test
     func retryStatusFollowsTheHostWaitAndNeverChangesTheFailure() async throws {
         let clock = LockIsolated(now)
@@ -535,10 +638,11 @@ struct AgentWorkflowServiceTests {
         #expect(throws: AgentWorkflowError.self) { try authorization.perform { Issue.record("Unexpected key") } }
     }
 
-    @Test(arguments: ["pause", "end", "restart", "uncertain", "permanent"])
-    func automaticRetryDoesNotOverrideManualOrUnverifiedStates(scenario: String) async throws {
+    @Test(arguments: ["pause", "end", "restart", "uncertain", "permanent", "expired"], [false, true])
+    func automaticRetryDoesNotOverrideManualOrUnverifiedStates(scenario: String, unlimited: Bool) async throws {
         let clock = LockIsolated(now)
-        let f = try await fixture(clock: { clock.value })
+        let configuration = AgentWorkflowRetryConfiguration(limitsByRule: unlimited ? Dictionary(uniqueKeysWithValues: AgentWorkflowRetryRule.allCases.map { ($0.rawValue, 0) }) : [:])
+        let f = try await fixture(clock: { clock.value }, retryConfiguration: { configuration })
         defer { try? FileManager.default.removeItem(at: f.root) }
         let run = try await start(f)
         if scenario == "uncertain" {
@@ -561,9 +665,10 @@ struct AgentWorkflowServiceTests {
         switch scenario {
         case "pause": _ = try await f.service.pause(runID: run.id, expectedRevision: failed.revision)
         case "end": _ = try await f.service.end(runID: run.id, expectedRevision: failed.revision)
+        case "expired": clock.withValue { $0 = $0.addingTimeInterval(3_601) }
         case "restart":
             let restarted = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: run.definition.hostID)
-            let service = AgentWorkflowService(store: restarted, scan: { _ in await f.backend.observations }, schedule: { _ in Issue.record("Restart must require manual Continue") }, now: { clock.value })
+            let service = AgentWorkflowService(store: restarted, scan: { _ in await f.backend.observations }, schedule: { _ in Issue.record("Restart must require manual Continue") }, now: { clock.value }, retryConfiguration: { configuration })
             clock.withValue { $0 = $0.addingTimeInterval(300) }
             try await service.checkActiveRuns()
             try await service.checkActiveRuns()

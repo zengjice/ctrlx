@@ -223,7 +223,7 @@ actor AgentWorkflowService {
         case let .eligible(candidate):
             guard run.authorizationExpiresAt > now() else { return .init("Renew authorization to continue this workflow.") }
             guard archive.pendingFailure(in: run) == nil else { return .init("Waiting for the Host to verify a failed step.") }
-            let label = "Automatic retry \(candidate.attempt)/\(AgentWorkflowRetryPolicy.delays.count)"
+            let label = candidate.label
             if retrying.contains(run.id) {
                 return .init("\(label) · Checking the Agent…")
             }

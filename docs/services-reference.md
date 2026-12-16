@@ -2029,11 +2029,22 @@ scope: **All types (default)** includes current and future plugins, or users can
 select individual types. The two Antigravity message rules use this same scope,
 not a hard-coded Agent restriction. Empty type selections match no Agents.
 Selections persist as per-rule overrides; missing preferences retain the defaults.
+Each rule also has an independent retry count, defaulting to three, with an
+explicit Unlimited option. Limits persist on the Host and apply per step, round
+and matching rule. Existing failed invocations remain the history used for the
+counter. Specific Antigravity errors use their dedicated rule; overlapping
+generic errors use the first enabled, applicable rule in Settings order.
+Settings changes affect existing runs when their next retry is evaluated.
 The scheduler reads the current selection again before resuming a failed step,
 including after asynchronous preflight. Disabling rules does not disable manual
 Continue. Existing safeguards still require a verified failed native turn, a
-ready Agent and valid authorization, with at most three retries after 10, 30 and
-60 seconds. Manual pauses, uncertain submissions, authentication/permission
+ready Agent and valid authorization. Delays repeat 10, 30 and 60 seconds for
+each rule's successive retries. Parallel failures keep independent counters;
+their joint retry waits for the largest applicable delay and requires every
+failed branch to remain eligible. The status shows the attempt and limit, or
+an infinity symbol for Unlimited; mixed parallel budgets show a step count.
+Unlimited retries still stop on manual Pause/End or authorization expiry.
+Manual pauses, uncertain submissions, authentication/permission
 failures and exhausted quotas remain excluded from these transient-error retries.
 The Antigravity network rule covers both its friendly warning and the raw
 `generating and executing: request failed: Post "https://…": EOF` Stop error,

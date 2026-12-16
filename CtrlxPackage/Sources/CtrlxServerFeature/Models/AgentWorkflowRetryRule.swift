@@ -42,9 +42,18 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct AgentWorkflowRetryConfiguration: Equatable, Sendable {
+    static let defaultLimit = 3
+
     var enabledRules: Set<AgentWorkflowRetryRule> = AgentWorkflowRetryRule.defaultEnabled
     /// Missing entries mean every current and future Agent type; an empty set means none.
     var agentTypesByRule: [String: Set<String>] = [:]
+    /// Zero means unlimited. Missing or invalid values retain the default limit.
+    var limitsByRule: [String: Int] = [:]
+
+    func retryLimit(for rule: AgentWorkflowRetryRule) -> Int? {
+        let value = limitsByRule[rule.rawValue] ?? Self.defaultLimit
+        return value == 0 ? nil : value > 0 ? value : Self.defaultLimit
+    }
 
     func enabledRules(for pluginID: String?) -> Set<AgentWorkflowRetryRule> {
         Set(enabledRules.filter { rule in
