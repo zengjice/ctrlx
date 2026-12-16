@@ -2075,9 +2075,13 @@ corresponding committed native ERROR step. This reconciles readiness only;
 failure settlement and automatic retry retain their existing evidence checks.
 
 For an uncertain task with a saved pending-work Stop, updated Host/Viewer run
-details advertise **Review saved background reply**. The Host must confirm the
-original process instance has exited and authenticate a replacement in the same
-Agent tab and conversation. It verifies the original submission and saved Stop
+details advertise **Review saved background reply**. Continue from the Agent
+panel or run details first reads the current Host state and opens that review
+directly when needed, ahead of authorization renewal. If the task becomes
+uncertain during the resume request, the client rechecks and opens the review
+instead of presenting only the resume error. Ordinary errors remain visible.
+The Host must confirm the original process instance has exited and authenticate
+a replacement in the same Agent tab and conversation. It verifies the original submission and saved Stop
 text against the original native turn; a later user turn or error cannot supply
 the result. Multi-reply steps use their selected reply's input and submission
 boundary, rather than assuming the initial delivery is still the selected turn.

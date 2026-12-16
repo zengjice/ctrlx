@@ -206,9 +206,8 @@ struct AgentWorkflowRunView: View {
             AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isReady, cancel: {
                 renewingAuthorization = false
             }, confirm: { expiresAt in
-                guard let state else { return }
                 renewingAuthorization = false
-                change(.renewAndResume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt))
+                continueRun(authorizationExpiresAt: expiresAt)
             })
         }
         .sheet(item: $reviewingBackgroundResult) { invocation in
@@ -355,11 +354,32 @@ struct AgentWorkflowRunView: View {
     }
 
     private func continueRun() {
+        continueRun(authorizationExpiresAt: nil)
+    }
+
+    private func continueRun(authorizationExpiresAt: Date?) {
         guard let state, !changing else { return }
-        if state.summary.authorizationExpiresAt <= Date() {
-            renewingAuthorization = true
-        } else {
-            change(.resume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit))
+        guard state.summary.status == .paused else { return }
+        let requestedRoundLimit = roundLimit == state.summary.roundLimit ? nil : roundLimit
+        changing = true
+        Task {
+            defer { changing = false }
+            do {
+                let response = try await endpoint.continueWorkflow(runID: runID, hostID: hostID, roundLimit: requestedRoundLimit, authorizationExpiresAt: authorizationExpiresAt)
+                try Task.checkCancellation()
+                self.state = response.run
+                backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+                error = nil
+                if let invocation = response.backgroundResultInvocation {
+                    reviewingBackgroundResult = invocation
+                } else if let updated = response.run, updated.summary.status == .paused, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
+                    renewingAuthorization = true
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
 

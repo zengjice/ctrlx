@@ -25,6 +25,7 @@ struct AgentWorkflowAgentListView: View {
     @State private var featuredRun: AgentWorkflowRunState?
     @State private var changing = false
     @State private var authorizationRun: AgentWorkflowRunState?
+    @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
     @State private var refreshGeneration = 0
     @State private var error: String?
     @State private var controlError: String?
@@ -173,26 +174,31 @@ struct AgentWorkflowAgentListView: View {
         })) {
             Button("OK") { controlError = nil }
         } message: { Text(controlError ?? "") }
+        .sheet(item: $reviewingBackgroundResult) { invocation in
+            if let run = featuredRun, let overview {
+                NavigationStack {
+                    AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: overview.hostID, runID: run.summary.id, invocationID: invocation.id, openAgent: {
+                        if let instance = run.nodes.first(where: { $0.invocation?.id == invocation.id })?.instance {
+                            openAgent(instance)
+                        }
+                    }, accepted: { updated in
+                        featuredRun = updated
+                        refreshGeneration += 1
+                    })
+                }
+            }
+        }
         .sheet(isPresented: Binding(get: { authorizationRun != nil }, set: {
             if !$0 {
                 authorizationRun = nil
             }
         })) {
-            if let target = authorizationRun, let overview {
+            if authorizationRun != nil {
                 AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isConnected, cancel: {
                     authorizationRun = nil
                 }, confirm: { expiresAt in
                     authorizationRun = nil
-                    changing = true
-                    refreshGeneration += 1
-                    Task {
-                        do {
-                            featuredRun = try await endpoint.request(.renewAndResume(target.summary.id, expectedRevision: target.summary.revision, roundLimit: nil, authorizationExpiresAt: expiresAt), hostID: overview.hostID).run
-                            error = nil
-                        } catch { controlError = error.localizedDescription }
-                        changing = false
-                        await refresh()
-                    }
+                    continueRun(authorizationExpiresAt: expiresAt)
                 })
             }
         }
@@ -206,7 +212,7 @@ struct AgentWorkflowAgentListView: View {
     }
 
     private func refresh() async {
-        guard !loading, !changing, authorizationRun == nil, configurationAction == nil else { return }
+        guard !loading, !changing, authorizationRun == nil, configurationAction == nil, reviewingBackgroundResult == nil else { return }
         refreshGeneration += 1
         let generation = refreshGeneration
         loading = true
@@ -244,8 +250,8 @@ struct AgentWorkflowAgentListView: View {
 
     private func change() {
         guard !changing, let run = featuredRun, let overview else { return }
-        if run.summary.status == .paused, run.summary.authorizationExpiresAt <= Date() {
-            authorizationRun = run
+        if run.summary.status == .paused {
+            continueRun()
             return
         }
         changing = true
@@ -257,6 +263,31 @@ struct AgentWorkflowAgentListView: View {
             } catch { controlError = error.localizedDescription }
             changing = false
             await refresh()
+        }
+    }
+
+    private func continueRun(authorizationExpiresAt: Date? = nil) {
+        guard !changing, let run = featuredRun, let overview else { return }
+        changing = true
+        refreshGeneration += 1
+        Task {
+            defer { changing = false }
+            do {
+                let response = try await endpoint.continueWorkflow(runID: run.summary.id, hostID: overview.hostID, authorizationExpiresAt: authorizationExpiresAt)
+                try Task.checkCancellation()
+                featuredRun = response.run
+                controlError = nil
+                error = nil
+                if let invocation = response.backgroundResultInvocation {
+                    reviewingBackgroundResult = invocation
+                } else if let updated = response.run, updated.summary.status == .paused, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
+                    authorizationRun = updated
+                }
+            } catch {
+                if !Task.isCancelled {
+                    controlError = error.localizedDescription
+                }
+            }
         }
     }
 }

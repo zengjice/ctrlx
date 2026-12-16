@@ -53,31 +53,34 @@ struct AgentWorkflowBackgroundResultView: View {
             }
         }
         .navigationTitle("Review background reply")
-        .toolbar { Button("Close") { dismiss() }.disabled(changing) }
-        .confirmationDialog("Use this saved reply as the step's result?", isPresented: $confirming) {
-            Button("Confirm saved reply") { confirm() }
-                .disabled(reviewed == nil || changing || !endpoint.isReady)
-                .accessibilityIdentifier("workflow-background-confirm")
-        } message: {
-            Text("Confirm only if this is the result you want to hand off. This does not verify the unfinished background work. The workflow remains paused until you choose Continue.")
-        }
-        .task(id: "\(endpoint.isReady):\(refresh)") {
-            reviewed = nil
-            error = nil
-            guard endpoint.isReady else {
-                error = "Reconnect to the Host to review this reply."
-                return
+        #if os(macOS)
+            .frame(minWidth: 480, idealWidth: 600, minHeight: 480, idealHeight: 650)
+        #endif
+            .toolbar { Button("Close") { dismiss() }.disabled(changing) }
+            .confirmationDialog("Use this saved reply as the step's result?", isPresented: $confirming) {
+                Button("Confirm saved reply") { confirm() }
+                    .disabled(reviewed == nil || changing || !endpoint.isReady)
+                    .accessibilityIdentifier("workflow-background-confirm")
+            } message: {
+                Text("Confirm only if this is the result you want to hand off. This does not verify the unfinished background work. The workflow remains paused until you choose Continue.")
             }
-            do {
-                let value = try await endpoint.backgroundResult(runID: runID, invocationID: invocationID, hostID: hostID)
-                try Task.checkCancellation()
-                reviewed = value
-            } catch is CancellationError {
-                return
-            } catch {
-                self.error = error.localizedDescription
+            .task(id: "\(endpoint.isReady):\(refresh)") {
+                reviewed = nil
+                error = nil
+                guard endpoint.isReady else {
+                    error = "Reconnect to the Host to review this reply."
+                    return
+                }
+                do {
+                    let value = try await endpoint.backgroundResult(runID: runID, invocationID: invocationID, hostID: hostID)
+                    try Task.checkCancellation()
+                    reviewed = value
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.error = error.localizedDescription
+                }
             }
-        }
     }
 
     private func confirm() {

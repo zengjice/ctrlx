@@ -76,6 +76,36 @@ public struct AgentWorkflowEndpoint: Identifiable {
 }
 
 extension AgentWorkflowEndpoint {
+    func continueWorkflow(runID: UUID, hostID: UUID, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil) async throws -> AgentWorkflowResponse {
+        let current = try await request(.run(runID), hostID: hostID)
+        try Task.checkCancellation()
+        guard let state = current.run, state.summary.id == runID else { throw AgentWorkflowError("The Host did not return this workflow.") }
+        guard state.summary.status == .paused, current.backgroundResultInvocation == nil else { return current }
+        let operation: ManageAgentWorkflows.Operation
+        if let authorizationExpiresAt {
+            operation = .renewAndResume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit, authorizationExpiresAt: authorizationExpiresAt)
+        } else {
+            guard state.summary.authorizationExpiresAt > Date() else { return current }
+            operation = .resume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit)
+        }
+        do {
+            let response = try await request(operation, hostID: hostID)
+            try Task.checkCancellation()
+            guard response.run?.summary.id == runID else { throw AgentWorkflowError("The Host did not return this workflow.") }
+            return response
+        } catch {
+            try Task.checkCancellation()
+            // A background Stop can become uncertain after the preflight read.
+            if
+                let latest = try? await request(.run(runID), hostID: hostID),
+                latest.run?.summary.id == runID, latest.backgroundResultInvocation != nil {
+                try Task.checkCancellation()
+                return latest
+            }
+            throw error
+        }
+    }
+
     func setWorkflowPaused(_ paused: Bool, runID: UUID, hostID: UUID) async throws -> AgentWorkflowRunState {
         let current = try await request(.run(runID), hostID: hostID)
         guard let state = current.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
@@ -91,5 +121,15 @@ extension AgentWorkflowEndpoint {
             throw AgentWorkflowError("The Host did not return this workflow.")
         }
         return updated
+    }
+}
+
+extension AgentWorkflowResponse {
+    var backgroundResultInvocation: AgentWorkflowInvocationSummary? {
+        guard let run, run.summary.status == .paused else { return nil }
+        let ids = backgroundResultInvocationIDs ?? []
+        return run.nodes.compactMap(\.invocation).first {
+            $0.round == run.summary.round && $0.status == .uncertain && ids.contains($0.id)
+        }
     }
 }
