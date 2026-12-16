@@ -4,6 +4,13 @@ import SwiftUI
 
 @MainActor
 struct AgentWorkflowRunView: View {
+    private struct ApprovalReview: Identifiable {
+        let snapshot: AgentWorkflowRunState
+        var id: UUID {
+            snapshot.summary.id
+        }
+    }
+
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
     let runID: UUID
@@ -16,6 +23,7 @@ struct AgentWorkflowRunView: View {
     @State private var history: [AgentWorkflowInvocationSummary] = []
     @State private var error: String?
     @State private var changing = false
+    @State private var reviewingAction: ApprovalReview?
     @State private var confirmingEnd = false
     @State private var confirmingDelete = false
     @State private var renewingAuthorization = false
@@ -50,6 +58,15 @@ struct AgentWorkflowRunView: View {
                     .id("\(endpoint.id):\(hostID):\(runID)")
             }
             if let state {
+                if state.summary.pendingApprovalID != nil {
+                    Section("Human approval required") {
+                        Button("Review proposed action…") { reviewingAction = ApprovalReview(snapshot: state) }
+                            .disabled(changing || !endpoint.isReady)
+                            .accessibilityIdentifier("workflow-review-action")
+                    }
+                } else if state.summary.blockedApprovedAction == true {
+                    Text("Check the approved action directly. It cannot be repeated in this run.").foregroundStyle(.orange)
+                }
                 if let output = latestOutput {
                     AgentWorkflowRunOutputView(
                         endpoint: endpoint, hostID: hostID, runID: runID, invocation: output,
@@ -108,10 +125,12 @@ struct AgentWorkflowRunView: View {
                 if !state.summary.status.isTerminal {
                     Section {
                         if state.summary.status == .paused {
-                            if state.summary.isLooping {
-                                TextField("Maximum rounds", value: $roundLimit, format: .number)
+                            if !state.summary.requiresActionReview {
+                                if state.summary.isLooping {
+                                    TextField("Maximum rounds", value: $roundLimit, format: .number)
+                                }
+                                Button(state.summary.authorizationExpiresAt <= Date() ? "Renew authorization and continue…" : "Continue", action: continueRun)
                             }
-                            Button(state.summary.authorizationExpiresAt <= Date() ? "Renew authorization and continue…" : "Continue", action: continueRun)
                         } else {
                             Button("Pause workflow") { change(.pause(runID, expectedRevision: state.summary.revision)) }
                                 .accessibilityIdentifier("workflow-pause")
@@ -165,7 +184,7 @@ struct AgentWorkflowRunView: View {
                     } label: {
                         Label(title, symbol: paused ? .play : .pause).labelStyle(.iconOnly)
                     }
-                    .disabled(changing || !endpoint.isReady)
+                    .disabled(changing || !endpoint.isReady || state.summary.requiresActionReview)
                     .help(title)
                     .accessibilityValue(state.summary.status.title)
                     .accessibilityIdentifier("workflow-run-control")
@@ -202,6 +221,15 @@ struct AgentWorkflowRunView: View {
                 Button("Delete run", role: .destructive) { change(.deleteRun(runID, expectedRevision: state.summary.revision)) }
             }
         } message: { Text("The configuration and Agent tabs stay available.") }
+        .sheet(item: $reviewingAction) { review in
+            let snapshot = review.snapshot
+            if let id = snapshot.summary.pendingApprovalID, let approval = snapshot.approvals?[id] {
+                AgentWorkflowApprovalView(endpoint: endpoint, hostID: hostID, summary: snapshot.summary, invocationID: id, approval: approval) { updated in
+                    state = updated
+                    taskRefresh += 1
+                }
+            }
+        }
         .sheet(isPresented: $renewingAuthorization) {
             AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isReady, cancel: {
                 renewingAuthorization = false
@@ -245,15 +273,22 @@ struct AgentWorkflowRunView: View {
     private func nodeLabel(_ node: AgentWorkflowRunState.Node, state: AgentWorkflowRunState) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label(node.name, symbol: node.kind == .content ? .docTextFill : .terminal).font(.headline)
+                Label(node.name, symbol: node.kind.stepSymbol).font(.headline)
                 Spacer()
                 Text(nodeStatus(node, state: state))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let instance = node.instance {
                 Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
-            } else if node.kind == .content {
-                Text("Content node").font(.caption).foregroundStyle(.secondary)
+            } else if node.kind == .approval, let id = node.invocation?.id, let approval = state.approvals?[id] {
+                if let decision = approval.approved, let date = approval.decidedAt {
+                    Text("\(decision ? "Approved once" : "Rejected") · \(approval.decidedBy ?? "Operator") · \(date.formatted()) · \(approval.target.displayName)")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(node.invocation?.status == .cancelled ? "Cancelled" : "Waiting for human approval")
+                }
+            } else if node.kind != .agent {
+                Text(node.kind.stepTitle).font(.caption).foregroundStyle(.secondary)
             }
             if let selection = node.modelSelection {
                 Text(selection.model + (selection.effort.map { " · \($0)" } ?? ""))
@@ -266,7 +301,7 @@ struct AgentWorkflowRunView: View {
             if let issue = node.invocation?.issue {
                 Text(issue).foregroundStyle(.orange)
             }
-            if node.invocation?.operatorConfirmedAt != nil {
+            if node.kind == .agent, node.invocation?.operatorConfirmedAt != nil {
                 Text("Saved reply confirmed by operator").font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -286,7 +321,7 @@ struct AgentWorkflowRunView: View {
     }
 
     private var latestOutput: AgentWorkflowInvocationSummary? {
-        history.filter { $0.status == .succeeded }.max {
+        history.filter { $0.status == .succeeded && state?.approvals?[$0.id] == nil }.max {
             ($0.completedAt ?? $0.createdAt) < ($1.completedAt ?? $1.createdAt)
         }
     }
@@ -372,7 +407,7 @@ struct AgentWorkflowRunView: View {
                 error = nil
                 if let invocation = response.backgroundResultInvocation {
                     reviewingBackgroundResult = invocation
-                } else if let updated = response.run, updated.summary.status == .paused, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
+                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
                     renewingAuthorization = true
                 }
             } catch {

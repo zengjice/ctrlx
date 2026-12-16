@@ -399,6 +399,7 @@ struct AgentWorkflowResultRecoveryTests {
     private func fixture(
         plugin: String, accepted: Bool = true, explicit: Bool = false, completeStep: Bool = true,
         conversation: String = "conversation", parallel: Bool = false, restart: Bool = true, turnID: String = "turn",
+        protectedAction: Bool = false,
         onCompleted: @escaping @Sendable (AgentWorkflowRun) -> Void = { _ in }
     ) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-recovery-\(UUID())")
@@ -432,12 +433,21 @@ struct AgentWorkflowResultRecoveryTests {
         let edges: [AgentWorkflowEdge] = parallel
             ? [.init(source: entry.id, target: node.id), .init(source: entry.id, target: sibling.id), .init(source: node.id, target: next.id)]
             : [.init(source: node.id, target: next.id)]
-        let definition = try await store.saveDefinition(.init(
+        var draft = AgentWorkflowDefinition(
             name: "Recovery", hostID: hostID, nodes: nodes, edges: edges,
             entryNodeID: parallel ? entry.id : node.id, initialInput: .init(text: "Review the changes")
-        ), expectedRevision: nil)
+        )
+        if protectedAction {
+            draft.nodes[0].input.text = "Perform the approved action once"
+            try draft.insertApproval(before: node.id)
+        }
+        let definition = try await store.saveDefinition(draft, expectedRevision: nil)
         let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
         let written = try await store.update(runID: run.id) {
+            if protectedAction {
+                let request = try $0.prepareInvocation(nodeID: definition.entryNodeID, now: Date())
+                try $0.decideApproval(id: request.id, approve: true, live: instance, now: Date())
+            }
             if parallel {
                 _ = try $0.prepareInvocation(nodeID: entry.id, now: Date())
                 let call = try $0.prepareInvocation(nodeID: sibling.id, now: Date())
@@ -499,6 +509,38 @@ struct AgentWorkflowResultRecoveryTests {
             data.append(10)
         }
         return data
+    }
+
+    @Test(arguments: ["codex", "claude-code"])
+    func protectedActionAfterRestartRequiresNativeEvidenceAndNeverResends(plugin: String) async throws {
+        let f = try await fixture(plugin: plugin, protectedAction: true)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let call = try #require(f.run.invocations.last)
+        #expect(call.status == .uncertain && f.run.hasUnresolvedApprovedAction)
+        #expect(AgentWorkflowRunSummary(f.run).blockedApprovedAction != true)
+        #expect(AgentWorkflowAutoResume.candidate(in: f.run) == nil)
+        #expect(AgentWorkflowRetryPolicy.candidate(in: f.run) == nil)
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(
+            store: f.store, scan: { _ in [.init(f.instance)] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            resumeStep: { _, _ in Issue.record("The protected action must not be resent.") },
+            recoverResults: { try await f.recovery.recover($0) }
+        )
+        try records(plugin: plugin, input: f.input, finished: false).write(to: f.transcript)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await service.resume(runID: f.run.id, expectedRevision: f.run.revision)
+        }
+        let paused = try #require(await f.store.snapshot().runs.first)
+        #expect(paused.status == .paused && scheduled.value.isEmpty)
+        #expect(paused.invocations.last?.status == .uncertain)
+        try records(plugin: plugin, input: f.input).write(to: f.transcript)
+        let resumed = try await service.resume(runID: f.run.id, expectedRevision: paused.revision)
+        #expect(resumed.status == .running && !resumed.hasUnresolvedApprovedAction)
+        #expect(resumed.invocations.count == 2 && resumed.invocations.last?.id == call.id)
+        #expect(resumed.invocations.last?.result?.nativeTurnID == "turn")
+        #expect(try AgentWorkflowExecution(validating: resumed).readyNodeIDs == [f.downstream])
+        #expect(scheduled.value == [resumed.id])
     }
 
     @Test(arguments: ["codex", "claude-code"], [false, true])

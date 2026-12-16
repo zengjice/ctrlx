@@ -7,6 +7,7 @@ struct AgentWorkflowStartView: View {
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
     let definitionID: UUID
+    var expectedRevision: Int?
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -57,6 +58,18 @@ struct AgentWorkflowStartView: View {
                     } header: { Text("Initial task") } footer: { Text("Used for this run. The saved configuration stays available for the next task.") }
                     Section {
                         Text("\(definition.name) · \(definition.nodes.count) steps")
+                        LabeledContent("Host", value: endpoint.name)
+                        DisclosureGroup("Workflow map and actions") {
+                            AgentWorkflowDiagram(definition: definition)
+                            ForEach(definition.nodes) { node in
+                                DisclosureGroup(node.name) { Text(verbatim: node.input.text).textSelection(.enabled) }
+                            }
+                        }
+                        ForEach(definition.agents) { role in
+                            if let agent = definition.instance(for: role.id, in: instances) {
+                                LabeledContent(role.name, value: agent.workingDirectory).textSelection(.enabled)
+                            }
+                        }
                         DisclosureGroup("Run options") {
                             DatePicker("Authorization expires", selection: $expiresAt, in: Date()..., displayedComponents: [.date, .hourAndMinute])
                                 .disabled(busy || pendingStart != nil)
@@ -144,6 +157,9 @@ struct AgentWorkflowStartView: View {
             do {
                 let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
                 guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
+                guard expectedRevision == nil || expectedRevision == value.revision else {
+                    throw AgentWorkflowError("The configuration changed. Reopen it to review the latest revision before starting.")
+                }
                 let metadata = try await endpoint.attachments(Array(value.attachmentIDs), hostID: hostID)
                 try Task.checkCancellation()
                 definition = value

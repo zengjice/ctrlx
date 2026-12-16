@@ -29,8 +29,19 @@ public enum AgentWorkflowPrompt {
         definition: AgentWorkflowDefinition, node: AgentWorkflowNode,
         answers: [Answer], invocationReference: String
     ) -> AgentWorkflowInput {
-        if node.kind == .content {
-            return contentOutput(definition: definition, node: node, answers: answers)
+        if node.kind != .agent {
+            var input = contentOutput(definition: definition, node: node, answers: answers)
+            if node.kind == .approval, let action = definition.approvalAction(for: node.id) {
+                let task = definition.initialTask(for: action)
+                if task != .omit && definition.initialTask(for: node) == .omit {
+                    input.text += "\n\nInitial task:\n\(definition.initialInput.text)"
+                }
+                input.text = "Action: \(action.name)\n\(action.input.text)\n\n\(input.text)"
+            }
+            return input
+        }
+        if let approved = answers.first, approved.kind == .approval {
+            return .init(text: "Operator approved this action once:\n\(approved.text)\n\n[CtrlX workflow invocation: \(invocationReference)]")
         }
         let initial = definition.initialTask(for: node)
         var sections = [node.input.text]
@@ -107,7 +118,9 @@ public enum AgentWorkflowPrompt {
         }
         for answer in answers {
             sections.append("Output from \(answer.role) (round \(answer.round)):\n\(answer.text)")
-            attachments += answer.attachmentIDs
+            if node.kind == .content {
+                attachments += answer.attachmentIDs
+            }
         }
         var seen: Set<UUID> = []
         return .init(text: sections.filter { !$0.isEmpty }.joined(separator: "\n\n"), attachmentIDs: attachments.filter { seen.insert($0).inserted })
@@ -127,10 +140,13 @@ public enum AgentWorkflowPrompt {
             sources = definition.nodes.filter { sourceIDs.contains($0.id) }
             sourceRound = round
         }
+        let placeholder = node.kind == .approval || node.approvalID != nil
+            ? "<The full text will be inserted here without attachments.>"
+            : "<Full output and attachments will be inserted here after this node completes.>"
         return compose(
             definition: definition, node: node,
             answers: sources.map {
-                .init(role: $0.name, round: sourceRound, text: "<Full output and attachments will be inserted here after this node completes.>", kind: $0.kind)
+                .init(role: $0.name, round: sourceRound, text: placeholder, kind: $0.kind)
             }, invocationReference: "<assigned when this task is created>"
         )
     }

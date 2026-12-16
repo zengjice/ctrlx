@@ -197,6 +197,19 @@ actor AgentWorkflowRunner {
                 }
                 try Task.checkCancellation()
                 try await transport.prepare(invocation, live)
+                if let request = run.approvalRequest(for: invocation.nodeID) {
+                    do {
+                        try run.validateApprovedAction(invocation, instance: live, now: now())
+                        try await run.verifyCandidate(for: request)
+                    } catch {
+                        guard !halted, !Task.isCancelled else { return }
+                        let reason = error.localizedDescription
+                        try await store.update(runID: runID) {
+                            try $0.invalidateProtectedAction(invocationID: invocationID, reason: reason)
+                        }
+                        return
+                    }
+                }
                 try Task.checkCancellation()
             } catch {
                 if !halted {

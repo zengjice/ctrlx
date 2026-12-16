@@ -23,7 +23,7 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    public enum Kind: String, Codable, Sendable { case agent, content }
+    public enum Kind: String, Codable, Sendable { case agent, content, approval }
     public enum InitialTask: String, Codable, CaseIterable, Sendable {
         case omit
         case text
@@ -48,6 +48,20 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
     public var modelSelection: AgentModelSelection?
     /// Nil preserves the input policy of configurations saved before steps.
     public var initialTask: InitialTask?
+    public var requiresArtifacts: Bool?
+    /// Keep the protected action paired when an editor rewires or removes steps.
+    public var approvalID: UUID?
+
+    public init(id: UUID = UUID(), name: String, approval: String, requiresArtifacts: Bool = false) {
+        self.id = id
+        self.name = name
+        self.kind = .approval
+        self.input = .init(text: approval)
+        self.allowsFinish = false
+        self.completion = .replyEnded
+        self.initialTask = .omit
+        self.requiresArtifacts = requiresArtifacts
+    }
 
     public init(
         id: UUID = UUID(),
@@ -82,7 +96,7 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         self.modelSelection = nil
     }
 
-    private enum CodingKeys: String, CodingKey { case id, kind, name, agentInstanceID, input, allowsFinish, initialTask, completion, modelSelection }
+    private enum CodingKeys: String, CodingKey { case id, kind, name, agentInstanceID, input, allowsFinish, initialTask, completion, modelSelection, requiresArtifacts, approvalID }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -94,6 +108,8 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         self.allowsFinish = try values.decode(Bool.self, forKey: .allowsFinish)
         self.completion = try values.decodeIfPresent(Completion.self, forKey: .completion) ?? .replyEnded
         self.initialTask = try values.decodeIfPresent(InitialTask.self, forKey: .initialTask)
+        self.requiresArtifacts = try values.decodeIfPresent(Bool.self, forKey: .requiresArtifacts)
+        self.approvalID = try values.decodeIfPresent(UUID.self, forKey: .approvalID)
         self.modelSelection = try values.decodeIfPresent(AgentModelSelection.self, forKey: .modelSelection)
     }
 }
@@ -359,7 +375,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             throw AgentWorkflowError("Choose an entry and distinct workflow nodes.")
         }
         guard nodes.allSatisfy({ $0.kind == .agent ? $0.agentInstanceID != nil : $0.agentInstanceID == nil && !$0.allowsFinish && $0.completion == .replyEnded }) else {
-            throw AgentWorkflowError("Agent steps need a role. Content steps cannot bind a role or request completion.")
+            throw AgentWorkflowError("Agent steps need a role. Content and approval steps cannot bind a role or request completion.")
         }
         guard
             Set(agents.map(\.id)).count == agents.count,
@@ -405,6 +421,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             remaining.removeAll { visited.contains($0) }
         }
 
+        try validateApprovals()
         let afterLoop = afterLoopNodeIDs
         for id in agentInstanceIDs {
             let steps = nodes.filter { $0.agentInstanceID == id }

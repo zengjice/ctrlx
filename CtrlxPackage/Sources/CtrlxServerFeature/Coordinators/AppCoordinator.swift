@@ -3898,9 +3898,9 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .manageAgentWorkflows(spec) = command.command {
-                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    guard let self, let senderKeyID = connectionManager?.connection(for: viewerId)?.e2eeService.keyId else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
-                        return try await CommandResponseMessage(commandId: command.id, success: true, agentWorkflow: handleAgentWorkflowRequest(spec))
+                        return try await CommandResponseMessage(commandId: command.id, success: true, agentWorkflow: handleAgentWorkflowRequest(spec, operatorName: "Viewer \(senderKeyID.prefix(8))"))
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .trustAgentHooks(spec) = command.command {

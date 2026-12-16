@@ -4,7 +4,7 @@ import Foundation
 extension AgentWorkflowService {
     /// Called only by local operator UI or an authenticated paired Viewer. Agent
     /// sockets expose the separately authorized finish operation, not this API.
-    func handle(_ request: ManageAgentWorkflows) async throws -> AgentWorkflowResponse {
+    func handle(_ request: ManageAgentWorkflows, operatorName: String = "Host") async throws -> AgentWorkflowResponse {
         guard request.version == AgentWorkflowWire.version else {
             throw AgentWorkflowError("Update CtrlX to use this workflow protocol version.")
         }
@@ -81,6 +81,9 @@ extension AgentWorkflowService {
                 text = result.text
             }
             response.text = try Self.textPage(text, offset: offset)
+        case let .decideApproval(runID, invocationID, revision, approve):
+            let run = try await decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve, operatorName: operatorName)
+            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .pause(id, revision):
             response.run = try AgentWorkflowRunState(await pause(runID: id, expectedRevision: revision), currentInstances: archive.instances)
         case let .backgroundResult(runID, invocationID, offset):

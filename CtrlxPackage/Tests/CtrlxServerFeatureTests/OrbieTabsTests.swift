@@ -196,6 +196,8 @@ struct OrbieTabsTests {
         let role = String(decoding: fresh, as: UTF8.self)
         #expect(role.contains("orbie tabs list") && role.contains("orbie tabs content") && role.contains("orbie agents pending"))
         #expect(role.contains("Room and tab title") && role.contains("associated Agents only") && role.contains("orbie agents delegate"))
+        #expect(role.contains("workflows templates") && role.contains("Only a human may approve"))
+        #expect(role.contains("Never start duplicate work") && role.contains("report gaps even after completion"))
         let compact = """
         # Orbie
 

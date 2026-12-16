@@ -82,7 +82,7 @@ struct AgentWorkflowDiagram: View {
                     Text(Self.statusTitle(current, in: state))
                         .font(.caption2).foregroundStyle(statusColor).lineLimit(2)
                 } else {
-                    Label(node.kind == .content ? "Content" : "Agent", symbol: node.kind == .content ? .docTextFill : .terminal)
+                    Label(node.kind.stepTitle, symbol: node.kind.stepSymbol)
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }

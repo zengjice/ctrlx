@@ -96,6 +96,9 @@ final class AgentInputWriter {
                     throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
                 }
                 let authorization = try await authorize()
+                guard authorization.approval?.matches(live) != false else {
+                    throw AgentWorkflowError("The approved target changed before submission.")
+                }
                 if let validate {
                     try await validate()
                     let current = try await self.inspect(instance)
@@ -105,16 +108,16 @@ final class AgentInputWriter {
                 }
                 if let configure {
                     try authorization.beginConfiguration()
-                    do {
-                        try await configure(live, authorization)
-                        authorization.endConfiguration()
-                    } catch {
-                        authorization.endConfiguration()
-                        throw error
-                    }
-                    let configured = try await self.inspect(instance)
-                    guard configured.matchesBinding(instance), configured.paneID == claim.paneID, configured.capabilityIssue == nil, configured.readiness == .ready else {
-                        throw AgentWorkflowError("The Agent changed or its input is no longer empty after switching models. Nothing was sent.")
+                    defer { authorization.endConfiguration() }
+                    try await configure(live, authorization)
+                }
+                // Model configuration can outlast the runner's preflight. Recheck the
+                // approved evidence, then inspect the target again before submitting.
+                if configure != nil || authorization.validateBeforeSubmit != nil {
+                    try await authorization.validateBeforeSubmit?()
+                    let current = try await self.inspect(instance)
+                    guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.capabilityIssue == nil, current.readiness == .ready else {
+                        throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
                     }
                 }
                 try Task.checkCancellation()

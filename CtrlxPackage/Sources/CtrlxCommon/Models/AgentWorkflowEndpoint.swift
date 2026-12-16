@@ -80,7 +80,7 @@ extension AgentWorkflowEndpoint {
         let current = try await request(.run(runID), hostID: hostID)
         try Task.checkCancellation()
         guard let state = current.run, state.summary.id == runID else { throw AgentWorkflowError("The Host did not return this workflow.") }
-        guard state.summary.status == .paused, current.backgroundResultInvocation == nil else { return current }
+        guard state.summary.status == .paused, !state.summary.requiresActionReview, current.backgroundResultInvocation == nil else { return current }
         let operation: ManageAgentWorkflows.Operation
         if let authorizationExpiresAt {
             operation = .renewAndResume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit, authorizationExpiresAt: authorizationExpiresAt)
@@ -114,6 +114,9 @@ extension AgentWorkflowEndpoint {
         if (state.summary.status == .paused) == paused {
             return state
         }
+        if state.summary.requiresActionReview {
+            throw AgentWorkflowError("Open the workflow and review the protected action.")
+        }
         let operation: ManageAgentWorkflows.Operation = paused
             ? .pause(runID, expectedRevision: state.summary.revision)
             : .resume(runID, expectedRevision: state.summary.revision, roundLimit: nil)
@@ -131,5 +134,11 @@ extension AgentWorkflowResponse {
         return run.nodes.compactMap(\.invocation).first {
             $0.round == run.summary.round && $0.status == .uncertain && ids.contains($0.id)
         }
+    }
+}
+
+extension AgentWorkflowRunSummary {
+    var requiresActionReview: Bool {
+        pendingApprovalID != nil || blockedApprovedAction == true
     }
 }
