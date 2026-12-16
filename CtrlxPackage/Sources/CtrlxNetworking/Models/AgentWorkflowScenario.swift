@@ -74,14 +74,14 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
 
     public var deliverable: String {
         switch self {
-        case .feature: "Report each acceptance check, test evidence, usage and remaining gaps."
-        case .bugfix: "Report trigger, root cause, the same failing and passing case, a normal path and any unverified environment."
-        case .hotfix: "Report patch scope, verification, rollback triggers, monitoring and follow-up integration. Distinguish patch readiness from deployment and recovery."
-        case .refactor: "Compare interfaces, saved data, errors and normal behavior with the baseline. Explain the maintenance benefit."
-        case .performance: "Compare matched samples, latency, timeouts including the denominator, quality and resource costs. Distinguish local metrics from end-to-end results."
-        case .release: "Report the candidate commit, artifact paths and hashes, channel, checks, blockers, risks and rollback plan."
-        case .investigation: "Separate facts, hypotheses and unknowns. Report impact, evidence, the smallest next check and recommended action."
-        case .codeReview: "Report findings by severity with location, trigger, impact and evidence. Separate existing failures, new regressions and untested areas."
+        case .feature: "Report delivered behavior, usage, acceptance results and gaps."
+        case .bugfix: "Report trigger, root cause, fix, before/after results, normal behavior and remaining risks."
+        case .hotfix: "Report patch scope, checks, monitoring, rollback triggers and merge target. Distinguish readiness, deployment and recovery."
+        case .refactor: "Report behavior comparisons, compatibility gaps and maintenance benefits."
+        case .performance: "Compare matched results, sample sizes, failures, costs and measurement limits."
+        case .release: "Report readiness, verified candidate details, supporting evidence, blockers and rollback plan."
+        case .investigation: "Separate facts, hypotheses and unknowns. Report evidence, impact and next checks."
+        case .codeReview: "Rank findings by severity with location, trigger, impact and evidence. Separate regressions, existing issues and coverage gaps."
         }
     }
 
@@ -113,57 +113,59 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             if definition.nodes.last?.kind == .approval {
                 node.approvalID = definition.nodes.last?.id
             }
-            if group == .development, !review {
-                node.input.text += " Keep changes local and uncommitted. Do not merge, push, install, publish or deploy."
-            }
             append(node)
             return node.id
         }
-        let inspect = "Check the working directory, version and scope. Preserve existing changes and record the original baseline."
-        let readOnly = "Read only. Do not modify project files, send input to live tasks, change services or perform fixes. Use isolated checks where appropriate."
+        let readOnly = "Read only. Leave files, services and live tasks untouched."
+        let localOnly = "Do not commit, merge, push, install, publish or deploy."
+        let baseline = "Preserve existing changes. Record the baseline."
         switch self {
         case .investigation:
-            step("Collect evidence", "\(readOnly) Establish the scope and timeline. Collect available evidence and identify missing access or facts. Ask before affecting a live environment.", discuss: true)
-            step("Test hypotheses", "\(readOnly) Compare plausible causes and counterexamples. \(deliverable)")
+            step("Collect evidence", "\(readOnly) Establish scope and timeline. Gather evidence and identify gaps.", discuss: true)
+            step("Test hypotheses", "\(readOnly) Test competing explanations. \(deliverable)")
         case .codeReview:
-            step("Inspect changes", "\(readOnly) Identify the precise change range and intended behavior. Clarify ambiguous scope before reviewing. Review the implementation and tests independently.")
-            step("Verify findings", "\(readOnly) Verify suspected issues against the baseline when possible and merge duplicate findings. \(deliverable) Report even severe issues without repairing them.")
+            step("Inspect changes", "\(readOnly) Confirm scope and intent. Independently inspect the changes and tests.")
+            step("Verify findings", "\(readOnly) Verify findings against the baseline and merge duplicates. \(deliverable)")
         case .release:
-            step("Confirm scope", "Confirm source range, version, selected components and channel. Summarize changes and risks. Only prepare a candidate. Do not publish. Clarify missing decisions before proceeding.", discuss: true)
-            step("Prepare candidate", "Check release notes and version. Confirm scope before version edits, committing or signing. Pin the exact candidate commit after changes. Build only selected components and serialize work sharing caches or signing resources. Run relevant tests, build and record artifact paths and SHA-256 hashes. Do not publish or deploy.", discuss: true)
+            let candidateOnly = "Do not publish or deploy."
+            step("Confirm scope", "Confirm version, source range, components, channel and authorization. Summarize changes and risks. \(candidateOnly)", discuss: true)
+            step("Prepare candidate", "Confirm authorization before version edits, commits or signing. Check release notes. Pin the final commit. Test and build only selected components. Record paths and SHA-256 hashes. \(candidateOnly)", discuss: true)
             let manifest = """
-            Before requesting approval, verify every artifact and require the publisher's working directory to be at the candidate Git HEAD. If blocked, explain why and wait. Complete the step only with a verified candidate. Return ONLY one JSON object with these fields in the final reply:
+            Confirm the publisher's Git HEAD matches the candidate. If blocked, explain and wait.
+            List 1–32 regular files relative to the publisher's working directory. After verification return only one JSON object without credentials.
             {"target":"channel, version and components","commit":"full Git HEAD hash","artifacts":[{"path":"relative/path","sha256":"64 hex digits"}],"evidence":"checks and release notes","risk":"impact","rollback":"recovery steps"}
-            Paths must be regular files relative to the publisher's working directory. Never include credentials.
             """
-            step("Verify candidate", "Independently verify the commit, requested scope, channel, signatures where applicable, artifact hashes, tests, risks and rollback plan. Do not publish. \(publish ? manifest : deliverable)", review: true, discuss: publish, task: .text)
+            step("Verify candidate", "Independently verify scope, commit, channel, applicable signatures, artifact paths and hashes, tests, risks and rollback. \(candidateOnly) \(publish ? manifest : deliverable)", review: true, discuss: publish, task: .text)
             if publish {
                 append(.init(name: "Approve publication", approval: "Authorize one publication of only the verified artifacts to the specified target.", requiresArtifacts: true))
-                step("Publish once", "Only publish the approved candidate to the exact approved target. Immediately recheck commit and file hashes before use. If anything changed, stop. Use the established release process. Never retry an uncertain publication. Report the approved target, commit and artifact hashes together with receipts and observed outcome.")
-                step("Verify publication", "Read only. Check the actual target against the approved candidate and receipts. If a receipt is missing, inspect the target first and report uncertainty. Do not publish again. Report confirmed outcomes, unverified items and any recovery needed.", review: true)
+                step("Publish once", "Recheck the commit and hashes immediately before publication. Stop on mismatch. Publish only approved artifacts once to the approved target. Never retry an uncertain publication. Report target, commit, hashes, receipts and outcome.")
+                step("Verify publication", "Read only. Check the actual target against approved artifacts and receipts. Report verified results, uncertainty and recovery needs. Never republish.", review: true)
             }
         case .feature:
-            step("Define acceptance", "\(inspect) List observable acceptance criteria, exclusions and a minimal design. Reuse an existing design. Resolve consequential open choices with the user.", discuss: true)
-            step("Review design", "\(readOnly) Check interactions, compatibility, failures and testability. Return concrete recommendations.", review: true, task: .textAndAttachments)
-            step("Implement and verify", "Resolve any open decisions with the user. Implement the agreed behavior and relevant tests. \(deliverable)", discuss: true)
+            step("Define acceptance", "\(baseline) Define acceptance criteria, exclusions and design. Clarify key decisions with the user. \(localOnly)", discuss: true)
+            step("Review design", "\(readOnly) Check interactions, compatibility, failure handling and testability. Suggest improvements.", review: true, task: .textAndAttachments)
+            step("Implement and verify", "Implement the agreed design. Test each acceptance criterion and report results. \(localOnly)", discuss: true)
         case .bugfix:
-            step("Reproduce", "\(inspect) Capture the failing version, trigger and expected behavior. Isolate the root cause with evidence. If inconclusive, ask for missing context before proceeding.", discuss: true)
-            step("Fix and retest", "Establish a failing regression case before editing where possible. For intermittent failures use isolated evidence or fault injection. Fix the cause, replay that case and a previously working path. \(deliverable)", discuss: true)
+            step("Reproduce", "\(baseline) Reproduce the failure and establish its root cause. Ask for missing evidence if inconclusive. \(localOnly)", discuss: true)
+            step("Fix and retest", "Capture a failing case. Fix the cause. Retest that case and a working path. Report results. \(localOnly)", discuss: true)
         case .hotfix:
-            step("Check affected release", "\(inspect) Verify the affected production version and compare rollback with patching. Never merge unrelated changes. Stop for clarification on an ambiguous or mixed baseline.", discuss: true)
-            step("Prepare minimal patch", "Only address the confirmed incident on the affected baseline. Record the release target, monitoring and the follow-up merge destination. Reproduce, patch and run focused checks. Do not publish or deploy. \(deliverable)", discuss: true)
+            step("Check affected release", "\(baseline) Verify the affected release. Stop on a mixed or unclear baseline. Compare rollback with patching. \(localOnly)", discuss: true)
+            step("Prepare minimal patch", "Reproduce the incident on that release. Patch only the affected path and report focused test results. \(localOnly)", discuss: true)
         case .refactor:
-            step("Capture contract", "\(inspect) Identify interfaces, saved formats, error paths and invariants. Establish representative before-change checks.", discuss: true)
-            step("Refactor and compare", "Simplify in small verifiable steps. Compare identical inputs and legacy data. Stop for a decision if behavior must change. \(deliverable)", discuss: true)
+            step("Capture contract", "\(baseline) Identify observable behavior and establish compatibility checks. \(localOnly)", discuss: true)
+            step("Refactor and compare", "Simplify without changing behavior. Compare results for identical inputs, including legacy data. Ask before changing the contract. \(localOnly)", discuss: true)
         case .performance:
-            step("Measure baseline", "\(inspect) Define metrics, environment, sample size, workload and constraints. Record baseline samples including failures. Isolate the bottleneck.", discuss: true)
-            step("Optimize and measure", "Address the measured cause. Repeat the same workload and check side effects, variability and timeouts. Include median and tail latency for sufficient samples. State when changes fall within measurement noise. Avoid claims beyond the evidence. \(deliverable)", discuss: true)
+            step("Measure baseline", "\(baseline) Measure representative workloads, including failures. Identify the bottleneck with evidence. \(localOnly)", discuss: true)
+            step("Optimize and measure", "Optimize the measured bottleneck. Retest under identical conditions. Report variability, failures and trade-offs. \(localOnly)", discuss: true)
         }
         if group == .development {
-            let review = step("Review", "\(readOnly) Independently check implementation and tests against the goal. \(deliverable) Approve loop exit only when no blocking defects remain and acceptance evidence is sufficient. Otherwise report concrete findings with severity, location, trigger and evidence.", review: true, task: .text)
-            step("Judge findings", "Judge each finding as accepted or rejected with reasons. Do not modify files in this step.")
-            let repair = step("Repair", "Fix accepted findings only and repeat the affected checks against the original baseline. If all findings were rejected, return the supporting evidence without editing. \(deliverable)", discuss: true)
-            let final = AgentWorkflowNode(name: commit ? "Commit" : "Delivery", agentInstanceID: lead, input: .init(text: (commit ? "Stop and request re-review if the reviewed diff changed. Otherwise commit only those changes locally and report the commit. Do not push, install, publish or deploy." : "Summarize the goal, reviewed changes, checks, gaps and next actions. Do not commit, push, install, publish or deploy.") + " \(deliverable)"), initialTask: .omit)
+            let review = step("Review", "\(readOnly) Independently verify changes and tests. Approve only with sufficient acceptance evidence and no blockers. Otherwise report severity, location, trigger and evidence.", review: true, task: .text)
+            step("Judge findings", "Read only. Accept or reject each finding with reasons.")
+            let repair = step("Repair", "Fix accepted findings only. Rerun affected checks against the baseline. If all were rejected, return evidence without edits. \(localOnly)", discuss: true)
+            let instructions = commit
+                ? "If the diff changed, stop for re-review. Otherwise commit only reviewed changes locally and report the hash. Do not merge, push, install, publish or deploy."
+                : localOnly
+            let final = AgentWorkflowNode(name: commit ? "Commit" : "Delivery", agentInstanceID: lead, input: .init(text: "\(instructions) \(deliverable)"), initialTask: .omit)
             definition.nodes.append(final)
             definition.edges.append(.init(source: review, target: final.id))
             definition.loop = .init(finalNodeID: repair, maximumRounds: self == .hotfix ? 2 : 5, entryNodeID: review, exitNodeID: final.id)
