@@ -13,9 +13,16 @@ final class AgentWorkflowWriteAuthorization: Sendable {
     private let state: Mutex<State>
     private let numberOfWrites: Int
     private let expiresAt: Date
+    let approval: AgentWorkflowApproval?
+    let validateBeforeSubmit: (@Sendable () async throws -> Void)?
 
-    init(expiresAt: Date, numberOfWrites: Int = 1) {
-        self.expiresAt = expiresAt
+    init(
+        expiresAt: Date, numberOfWrites: Int = 1, approval: AgentWorkflowApproval? = nil,
+        validateBeforeSubmit: (@Sendable () async throws -> Void)? = nil
+    ) {
+        self.approval = approval
+        self.validateBeforeSubmit = validateBeforeSubmit
+        self.expiresAt = min(expiresAt, approval?.expiresAt ?? expiresAt)
         self.numberOfWrites = numberOfWrites
         self.state = Mutex(State(remaining: numberOfWrites))
     }

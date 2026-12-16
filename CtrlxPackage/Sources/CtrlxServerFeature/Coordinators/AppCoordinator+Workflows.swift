@@ -18,11 +18,11 @@ extension AppCoordinator {
         }
     }
 
-    func handleAgentWorkflowRequest(_ request: ManageAgentWorkflows) async throws -> AgentWorkflowResponse {
+    func handleAgentWorkflowRequest(_ request: ManageAgentWorkflows, operatorName: String = "Host") async throws -> AgentWorkflowResponse {
         guard let agentWorkflowService else {
             throw AgentWorkflowError(agentWorkflowStartupError ?? "Workflows are still starting on this Mac. Try again shortly.")
         }
-        return try await agentWorkflowService.handle(request)
+        return try await agentWorkflowService.handle(request, operatorName: operatorName)
     }
 
     func setupAgentWorkflows() async {

@@ -327,6 +327,31 @@ actor AgentWorkflowService {
         return run
     }
 
+    func decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool, operatorName: String = "Host") async throws -> AgentWorkflowRun {
+        guard
+            let original = try await store.snapshot().runs.first(where: { $0.id == runID }),
+            original.revision == expectedRevision, let request = original.pendingApproval,
+            request.id == invocationID, let approval = request.approval else {
+            throw AgentWorkflowError("The approval changed. Reload the workflow.")
+        }
+        let instance: AgentWorkflowInstance?
+        if approve {
+            guard approval.expiresAt > now() else { throw AgentWorkflowError("This approval expired. Review a new proposal.") }
+            try await original.verifyCandidate(for: request)
+            instance = try await refreshInstancesCatalog().first(where: approval.matches)
+            try await checkInputOwner(approval.target.agentID)
+        } else {
+            instance = nil
+        }
+        let run = try await store.update(runID: runID, expectedRevision: expectedRevision) {
+            try $0.decideApproval(id: invocationID, approve: approve, live: instance, now: now(), operatorName: operatorName)
+        }
+        if approve {
+            await schedule(run.id)
+        }
+        return run
+    }
+
     func pause(runID: UUID, expectedRevision: Int) async throws -> AgentWorkflowRun {
         try await store.update(runID: runID, expectedRevision: expectedRevision) {
             $0.pause(reason: "Paused by a workflow operator. New tasks will not be sent.", operatorInitiated: true)
@@ -340,6 +365,7 @@ actor AgentWorkflowService {
             automaticRetry.map({ AgentWorkflowRetryPolicy.candidate(in: original, configuration: configuration) == $0 }) ?? (original.revision == expectedRevision) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
+        try original.checkApprovalBeforeResume()
         if let authorizationExpiresAt {
             original = try await store.update(runID: runID, expectedRevision: expectedRevision) {
                 try $0.renewAuthorization(until: authorizationExpiresAt, now: now())

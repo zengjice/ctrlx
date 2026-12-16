@@ -11,7 +11,7 @@ struct OrbieAgentsCommand: ParsableCommand {
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
+    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsTemplatesCommand.self, OrbieWorkflowsTemplateCommand.self, OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
 }
 
 struct OrbieVocabularyCommand: ParsableCommand {
@@ -260,6 +260,34 @@ struct OrbieAgentsListCommand: ParsableCommand {
 
     func run() throws {
         try printResponse(executeRequest(method: "orbie.agents.list", params: parameters(), options: queryOptions.options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
+    }
+}
+
+struct OrbieWorkflowsTemplatesCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "templates", abstract: "List scenario goals, roles, effects and expected evidence")
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.templates"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        [:]
+    }
+}
+
+struct OrbieWorkflowsTemplateCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "template", abstract: "Preview an unbound definition without saving or starting it")
+    @Argument(help: "Scenario ID from workflows templates") var scenario: String
+    @Flag(help: "Include a local commit after review for development scenarios") var commit = false
+    @Flag(help: "Include human approval, publication and verification for Release") var publish = false
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.template"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard !scenario.isEmpty, !(commit && publish) else { throw ValidationError("Choose a scenario and at most one optional action.") }
+        return ["scenario": .string(scenario), "commit": .bool(commit), "publish": .bool(publish)]
     }
 }
 

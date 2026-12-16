@@ -69,7 +69,7 @@ struct AgentWorkflowAgentListView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }
                             .accessibilityIdentifier("workflow-agent-\(run.summary.status.isTerminal ? "recent" : "run")-\(run.summary.id)")
-                            if !run.summary.status.isTerminal {
+                            if !run.summary.status.isTerminal, !run.summary.requiresActionReview {
                                 let paused = run.summary.status == .paused
                                 Button(action: change) {
                                     Label(paused ? "Continue workflow" : "Pause workflow", symbol: paused ? .play : .pause)
@@ -276,7 +276,7 @@ struct AgentWorkflowAgentListView: View {
                 error = nil
                 if let invocation = response.backgroundResultInvocation {
                     reviewingBackgroundResult = invocation
-                } else if let updated = response.run, updated.summary.status == .paused, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
+                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
                     authorizationRun = updated
                 }
             } catch {

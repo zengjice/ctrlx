@@ -24,7 +24,7 @@ enum AgentWorkflowRetryPolicy {
     }
 
     static func decision(in run: AgentWorkflowRun, configuration: AgentWorkflowRetryConfiguration) -> Decision {
-        guard run.status == .paused, let issue = run.issue else { return .inactive }
+        guard run.status == .paused, run.pendingApproval == nil, !run.hasUnresolvedApprovedAction, let issue = run.issue else { return .inactive }
         var latest: [UUID: AgentWorkflowInvocation] = [:]
         for call in run.invocations where call.round == run.round && run.activeNodeIDs.contains(call.nodeID) {
             latest[call.nodeID] = call

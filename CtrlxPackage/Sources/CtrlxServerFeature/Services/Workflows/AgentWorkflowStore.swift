@@ -190,7 +190,7 @@ extension PluginWorkflowEvent {
 }
 
 struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 14
+    static let currentSchemaVersion = 15
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
@@ -1060,12 +1060,25 @@ actor AgentWorkflowStore {
             let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
             run.status == .running, run.authorizationExpiresAt > Date(),
             archive.pendingFailure(in: run) == nil,
-            run.invocations.contains(where: { $0.id == invocation.id && $0.status == .writing }),
+            let stored = run.invocations.first(where: { $0.id == invocation.id && $0.status == .writing }),
+            stored.delivery == invocation.delivery,
             writeAuthorizations[invocation.id] == nil,
             (1...(AgentWorkflowWire.maximumAttachments + 1)).contains(numberOfWrites) else {
             throw AgentWorkflowError("The workflow is no longer authorized to submit this input.")
         }
-        let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt, numberOfWrites: numberOfWrites)
+        let request = run.approvalRequest(for: stored.nodeID)
+        var validateBeforeSubmit: (@Sendable () async throws -> Void)?
+        if run.definition.requiresApproval(stored.nodeID) {
+            guard let request, let live = archive.instances.first(where: { request.approval?.matches($0) == true }), numberOfWrites == 1 else {
+                throw AgentWorkflowError("The approved target is no longer available.")
+            }
+            try run.validateApprovedAction(stored, instance: live, now: Date())
+            validateBeforeSubmit = { try await run.verifyCandidate(for: request) }
+        }
+        let authorization = AgentWorkflowWriteAuthorization(
+            expiresAt: run.authorizationExpiresAt, numberOfWrites: numberOfWrites,
+            approval: request?.approval, validateBeforeSubmit: validateBeforeSubmit
+        )
         writeAuthorizations[invocation.id] = authorization
         return authorization
     }

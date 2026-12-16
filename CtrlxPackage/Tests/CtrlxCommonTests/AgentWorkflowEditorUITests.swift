@@ -138,6 +138,50 @@
             try capture(hosting, name: "workflow-map-\(mode)")
         }
 
+        @Test
+        func scenarioSelectionPreservesTaskAndStartsOnlyTheSavedRevision() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let image = AgentWorkflowAttachment(id: UUID(), name: "failure.png", mediaType: "image/png", byteCount: 900, sha256: String(repeating: "a", count: 64))
+            let task = AgentWorkflowInput(text: "Reproduce the issue", attachmentIDs: [image.id])
+            let blank = AgentWorkflowDefinition(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: task)
+            var saved: AgentWorkflowDefinition?
+            var start: AgentWorkflowDefinitionSummary?
+            let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .attachments: response.attachments = [image]
+                case let .save(definition, expectedRevision):
+                    #expect(expectedRevision == nil && saved == nil)
+                    saved = definition
+                    saved?.revision = 7
+                    response.definition = saved
+                default: Issue.record("Preview must not start a run or write any other state")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: blank, isNew: true, createAgent: nil, onStart: { start = $0 }))
+            window.orderBack(nil)
+            defer { window.close() }
+            try await click("workflow-scenarios", in: window)
+            try await wait { !window.sheets.isEmpty }
+            let library = try #require(window.sheets.first)
+            try await click("workflow-scenario-bugfix", in: library)
+            try await click("workflow-apply-scenario", in: library)
+            try await wait { window.sheets.isEmpty }
+            #expect(saved == nil && start == nil)
+            try await click("workflow-save-and-run", in: window)
+            try await wait { start != nil }
+            let definition = try #require(saved)
+            #expect(definition.initialInput == task)
+            #expect(definition.name == AgentWorkflowScenario.bugfix.title && definition.loop?.maximumRounds == 5)
+            #expect(start?.id == definition.id && start?.revision == 7)
+        }
+
         @Test(arguments: [
             "pending", "save-legacy-pending", "save-after-timeout", "cancel-after-timeout", "save-timeout-in-editor", "cancel-timeout-in-editor",
             "save-catalog-timeout-in-editor", "cancel-catalog-timeout-in-editor",

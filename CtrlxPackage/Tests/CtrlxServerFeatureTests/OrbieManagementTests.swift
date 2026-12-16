@@ -55,6 +55,31 @@ struct OrbieManagementTests {
         }
     }
 
+    @Test
+    func scenarioDiscoveryReturnsLocalEditableDraftsWithoutMutations() async throws {
+        let x = try await Fixture()
+        let list = await x.call("workflows.templates")
+        guard case let .array(templates)? = list.result?["templates"] else {
+            Issue.record("Missing template catalog")
+            return
+        }
+        #expect(templates.count == 8)
+        for scenario in AgentWorkflowScenario.allCases {
+            let response = await x.call("workflows.template", ["scenario": .string(scenario.id), "publish": .bool(scenario == .release)])
+            let value = try #require(response.result?["definition"])
+            let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(value))
+            #expect(draft.hostID == x.f.hostID && draft.agentTargets == nil)
+            #expect(await x.call("workflows.validate", ["definition": value]).ok)
+            #expect(draft.nodes.contains(where: { $0.kind == .approval }) == (scenario == .release))
+        }
+        #expect(await !x.call("workflows.template", ["scenario": .string("code-review"), "commit": .bool(true)]).ok)
+        #expect(await !x.call("workflows.template", ["scenario": .string("release"), "autoApprove": .bool(true)]).ok)
+        #expect(await !x.call("workflows.decideApproval").ok)
+        let snapshot = try await x.workflow.snapshot()
+        #expect(snapshot.definitions.isEmpty && snapshot.runs.isEmpty)
+        try await x.f.cleanup()
+    }
+
     @Test(arguments: ["none", "native-failure", "auth-reply"])
     func builtInVocabularyOwnsInstructionsAndVerifiesResultBeforeApplying(recoveryMode: String) async throws {
         let x = try await Fixture()

@@ -157,6 +157,8 @@ Workflow participants. Inspect task, assignments, loop limits and expiry before
 starting a run. Agent drafts, Questions and existing work can block execution;
 report that evidence rather than bypassing the input gate.
 
+See [scenario selection and human approval](workflow-scenarios.md).
+
 - `workflows list --query 'keywords' [--tag label]` returns definition IDs and
   revisions. `workflows show DEFINITION_UUID` returns the complete definition.
 - `workflows runs [--id DEFINITION_UUID]` returns runs ordered newest first.

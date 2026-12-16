@@ -1038,6 +1038,8 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | `agents history` | `orbie.agents.history` | `id`, optional `endingAt`, `limit` |
 | `agents restore/open` | `orbie.agents.restore/open` | `id` |
 | `agents stop-waiting` | `orbie.agents.stopWaiting` | `id`, `messageID` |
+| `workflows templates` | `orbie.workflows.templates` | No parameters. Returns eight scenario IDs with goals, role names, effects, task hints and expected evidence |
+| `workflows template SCENARIO` | `orbie.workflows.template` | `scenario`, optional boolean `commit` (development) or `publish` (release with human approval). Returns a new editable `definition` on this Host without saving, binding or starting it |
 | `workflows list` | `orbie.workflows.list` | `query`, `limit`, `offset`, `since`, `tag` |
 | `workflows show/run` | `orbie.workflows.show/run` | `id` (definition/run respectively) |
 | `workflows runs` | `orbie.workflows.runs` | optional definition `id`, `query`, `limit`, `offset`, `since` |
@@ -1185,6 +1187,11 @@ Results: `connection_ms`, average `latency_ms`, `latency_samples_ms`, `jitter_ms
 TLS credential checks are inherited from the existing Settings implementation.
 
 ## Workflow start overrides
+
+Orbie can read pending approvals in `workflows run`. Only a human using the
+Host or a paired Viewer can authorize the exact proposal. Continue and renewal
+cannot approve it. Query the original run after a lost reply. A failed protected
+action requires checking the actual outcome before planning a new run.
 
 Verified Orbie may extend `orbie workflows start` with `--task TEXT` or
 `--task-file FILE`, and `--bindings FILE`. Initial task text is bounded to 128 KiB;

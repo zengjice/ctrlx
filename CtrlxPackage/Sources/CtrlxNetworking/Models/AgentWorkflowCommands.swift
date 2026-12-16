@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentWorkflowWire {
-    public static let version = 11
+    public static let version = 12
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -66,6 +66,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case text(runID: UUID, invocationID: UUID, part: TextPart, offset: Int)
         case backgroundResult(runID: UUID, invocationID: UUID, offset: Int)
         case acceptBackgroundResult(runID: UUID, invocationID: UUID, expectedRevision: Int, sha256: String)
+        case decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool)
         case pause(UUID, expectedRevision: Int)
         case resume(UUID, expectedRevision: Int, roundLimit: Int?)
         case renewAndResume(UUID, expectedRevision: Int, roundLimit: Int?, authorizationExpiresAt: Date)
@@ -85,6 +86,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .pause,
                  .resume,
                  .acceptBackgroundResult,
+                 .decideApproval,
                  .renewAndResume,
                  .end,
                  .deleteRun,
@@ -174,6 +176,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let status: AgentWorkflowRunStatus
     public let issue: String?
     public let automaticRetry: AgentWorkflowRetryStatus?
+    public let pendingApprovalID: UUID?
+    public let blockedApprovedAction: Bool?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -197,6 +201,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.status = run.status
         self.issue = run.issue
         self.automaticRetry = automaticRetry
+        self.pendingApprovalID = run.pendingApproval?.id
+        self.blockedApprovedAction = run.hasBlockedApprovedAction ? true : nil
         self.agentNames = run.instances.map(\.displayName)
         self.agentIDs = includingAgents ? run.instances.map(\.agentID) : nil
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
@@ -253,8 +259,11 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
     public let loopExitRequest: AgentWorkflowFinishRequest?
     public let hasExitedLoop: Bool?
     public var notification: AgentWorkflowNotification?
+    public let approvals: [UUID: AgentWorkflowApproval]?
 
     public init(_ run: AgentWorkflowRun, currentInstances: [AgentWorkflowInstance], automaticRetry: AgentWorkflowRetryStatus? = nil) {
+        let decisions = run.invocations.compactMap { call in call.approval.map { (call.id, $0) } }
+        self.approvals = decisions.isEmpty ? nil : Dictionary(uniqueKeysWithValues: decisions)
         self.summary = .init(run, includingAgents: false, automaticRetry: automaticRetry)
         self.finishRequest = run.finishRequest
         self.loopExitRequest = run.loopExitRequest

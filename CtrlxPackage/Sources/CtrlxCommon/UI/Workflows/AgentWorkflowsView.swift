@@ -113,6 +113,7 @@ private struct AgentWorkflowHostView: View {
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
     @State private var tagFilter = ""
+    @State private var savedForStart: AgentWorkflowDefinitionSummary?
     @State private var starting: AgentWorkflowDefinitionSummary?
     @State private var configurations: (hostID: UUID, items: [AgentWorkflowDefinitionSummary])?
     @State private var runs: [AgentWorkflowRunSummary]?
@@ -269,12 +270,16 @@ private struct AgentWorkflowHostView: View {
                     .disabled(configurations == nil || duplicating || !endpoint.isConnected || !endpoint.isSupported)
             }
         }
-        .sheet(item: $editing, onDismiss: { Task { await refresh() } }) { draft in
-            AgentWorkflowEditor(endpoint: endpoint, definition: draft, isNew: true, createAgent: createAgent)
+        .sheet(item: $editing, onDismiss: {
+            starting = savedForStart
+            savedForStart = nil
+            Task { await refresh() }
+        }) { draft in
+            AgentWorkflowEditor(endpoint: endpoint, definition: draft, isNew: true, createAgent: createAgent, onStart: { savedForStart = $0 })
         }
         .sheet(item: $starting, onDismiss: { Task { await refresh() } }) { definition in
             if let hostID = configurations?.hostID {
-                AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: definition.id, navigation: navigation, openAgent: openAgent)
+                AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: definition.id, expectedRevision: definition.revision, navigation: navigation, openAgent: openAgent)
             }
         }
         .confirmationDialog("Delete this run and its handoff history?", isPresented: $confirmingDelete, presenting: pendingDeletion) { run in
@@ -509,9 +514,9 @@ struct AgentWorkflowConfigurationView: View {
 
     private func nodeLabel(_ node: AgentWorkflowNode, definition: AgentWorkflowDefinition) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label(node.name, symbol: node.kind == .content ? .docTextFill : .terminal).font(.headline)
-            if node.kind == .content {
-                Text("Content node").font(.caption).foregroundStyle(.secondary)
+            Label(node.name, symbol: node.kind.stepSymbol).font(.headline)
+            if node.kind != .agent {
+                Text(node.kind.stepTitle).font(.caption).foregroundStyle(.secondary)
             } else if let instance = definition.instance(for: node.agentInstanceID, in: instances ?? []) {
                 if let role = definition.agents.first(where: { $0.id == node.agentInstanceID }) {
                     Text(role.name).font(.caption).foregroundStyle(.secondary)

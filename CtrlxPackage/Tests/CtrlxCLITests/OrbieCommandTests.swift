@@ -5,6 +5,17 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func scenarioPreviewDoesNotStartOrApprove() throws {
+        let list = try #require(CtrlxCLI.parseAsRoot(["orbie", "workflows", "templates"]) as? OrbieWorkflowsTemplatesCommand)
+        #expect(list.method == "orbie.workflows.templates")
+        let draft = try #require(CtrlxCLI.parseAsRoot(["orbie", "workflows", "template", "release", "--publish"]) as? OrbieWorkflowsTemplateCommand)
+        #expect(try draft.parameters() == ["scenario": .string("release"), "commit": .bool(false), "publish": .bool(true)])
+        let invalid = try OrbieWorkflowsTemplateCommand.parse(["release", "--commit", "--publish"])
+        #expect(throws: ValidationError.self) { try invalid.parameters() }
+        #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(["orbie", "workflows", "approve"]) }
+    }
+
+    @Test
     func pendingDelegationsUseOnlyPagination() throws {
         let page = try #require(CtrlxCLI.parseAsRoot(["orbie", "agents", "pending", "--limit", "4", "--offset", "8"]) as? OrbieAgentsPendingCommand)
         #expect(page.method == "orbie.agents.pending")

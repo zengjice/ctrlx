@@ -84,7 +84,7 @@ struct AgentWorkflowExecution: Sendable {
                 invocation.delivery.invocationID == invocation.id,
                 invocation.delivery.runID == run.id,
                 invocation.delivery.round == invocation.round,
-                node.kind == .content ? invocation.delivery.toAgentID == nil && invocation.instance == nil
+                node.kind != .agent ? invocation.delivery.toAgentID == nil && invocation.instance == nil
                 : invocation.instance.map({ $0.id == invocation.delivery.toAgentID
                         && $0.agentID == run.definition.instance(for: node.agentInstanceID, in: run.instances)?.agentID }) == true,
                 attachments.count <= AgentWorkflowWire.maximumAttachments,
@@ -92,6 +92,13 @@ struct AgentWorkflowExecution: Sendable {
                 (invocation.status == .succeeded) == (invocation.result != nil),
                 invocation.result.map({ $0.invocationID == invocation.id && $0.nativeTurnID == invocation.resultTurnID }) ?? true else {
                 throw AgentWorkflowError("The saved workflow contains an invalid invocation.")
+            }
+            if run.definition.requiresApproval(node.id) {
+                guard
+                    run.approvalRequest(for: node.id)?.approval?.approved == true,
+                    slots["\(invocation.round):\(invocation.nodeID)"] == nil else {
+                    throw AgentWorkflowError("A protected action requires a unique approved request.")
+                }
             }
             slots["\(invocation.round):\(invocation.nodeID)"] = invocation.status
             if let turn = invocation.stepTurn {
@@ -102,7 +109,24 @@ struct AgentWorkflowExecution: Sendable {
                     throw AgentWorkflowError("The saved step completion has no matching native turn.")
                 }
             }
-            if node.kind == .content {
+            guard (node.kind == .approval) == (invocation.approval != nil) else {
+                throw AgentWorkflowError("Missing or unexpected approval record.")
+            }
+            if let approval = invocation.approval {
+                guard
+                    let action = run.definition.approvalAction(for: node.id), action.id == approval.actionID,
+                    approval.target.hostID == run.definition.hostID,
+                    invocation.nativeTurnID == nil, invocation.stepTurn == nil, invocation.delivery.input.attachmentIDs.isEmpty,
+                    (approval.approved == nil) == (approval.decidedAt == nil),
+                    (approval.approved == nil) == (approval.decidedBy == nil),
+                    approval.approved != true || (approval.decidedAt ?? approval.expiresAt) < approval.expiresAt,
+                    (approval.approved == true) == (invocation.status == .succeeded),
+                    invocation.status == .succeeded || (invocation.status == .pending && run.status == .paused && approval.approved == nil)
+                    || (invocation.status == .cancelled && run.status == .ended),
+                    invocation.result.map({ $0.text == invocation.delivery.input.text && $0.attachmentIDs.isEmpty }) ?? true else {
+                    throw AgentWorkflowError("Inconsistent saved approval decision.")
+                }
+            } else if node.kind == .content {
                 guard
                     invocation.status == .succeeded, invocation.nativeTurnID == nil, invocation.nativeTranscriptPath == nil,
                     invocation.result?.text == invocation.delivery.input.text,
@@ -153,7 +177,7 @@ struct AgentWorkflowExecution: Sendable {
             }
             self.run.status = .paused
             self.run.automaticRetrySuppressed = true
-            self.run.issue = "Host restarted. Verify Agent identities and pending tasks before continuing."
+            self.run.issue = self.run.pendingApproval == nil ? "Host restarted. Verify Agent identities and pending tasks before continuing." : "Waiting for human approval."
             changed()
         }
     }
@@ -162,6 +186,9 @@ struct AgentWorkflowExecution: Sendable {
         guard canSchedule else { return [] }
         let active = run.activeNodeIDs
         return run.definition.nodes.compactMap { node in
+            if run.definition.requiresApproval(node.id), invocation(nodeID: node.id, round: run.round) != nil {
+                return nil
+            }
             guard active.contains(node.id), invocation(nodeID: node.id, round: run.round).map({ $0.status == .failed }) ?? true else { return nil }
             if node.id == run.definition.entryNodeID(round: run.round) {
                 if run.round == 1 {
@@ -217,7 +244,7 @@ struct AgentWorkflowExecution: Sendable {
             throw AgentWorkflowError("The combined input exceeds 32 attachments. Nothing was sent.")
         }
         let limit: Int
-        if node.kind == .content {
+        if node.kind != .agent {
             limit = AgentWorkflowWire.maximumContentBytes
         } else {
             guard let capabilities = run.definition.instance(for: node.agentInstanceID, in: run.instances)?.capabilities else {
@@ -244,7 +271,18 @@ struct AgentWorkflowExecution: Sendable {
             createdAt: now
         )
         created.instance = run.definition.instance(for: node.agentInstanceID, in: run.instances)
-        if node.kind == .content {
+        if node.kind == .approval {
+            guard
+                let action = run.definition.approvalAction(for: node.id),
+                let target = run.definition.instance(for: action.agentInstanceID, in: run.instances),
+                input.attachmentIDs.isEmpty else {
+                throw AgentWorkflowError("Approval needs a bound Agent and a text-only proposal. Exclude images from the action.")
+            }
+            created.approval = .init(actionID: action.id, target: target, expiresAt: run.authorizationExpiresAt)
+            run.status = .paused
+            run.automaticRetrySuppressed = true
+            run.issue = "Waiting for human approval: \(node.name)"
+        } else if node.kind == .content {
             created.status = .succeeded
             created.result = .init(invocationID: invocationID, nativeTurnID: nil, text: input.text, attachmentIDs: input.attachmentIDs, completedAt: now)
         }
@@ -254,6 +292,39 @@ struct AgentWorkflowExecution: Sendable {
         }
         changed()
         return created
+    }
+
+    mutating func decideApproval(id: UUID, approve: Bool, live: AgentWorkflowInstance?, now: Date, operatorName: String = "Host") throws {
+        let index = try index(of: id)
+        let call = run.invocations[index]
+        guard
+            run.status == .paused, run.pendingApproval?.id == id, var approval = call.approval,
+            approval.approved == nil, call.round == run.round else {
+            throw AgentWorkflowError("This approval is no longer pending. Reload the workflow.")
+        }
+        if approve {
+            guard now < approval.expiresAt, now < run.authorizationExpiresAt else {
+                throw AgentWorkflowError("This approval expired. Review a fresh proposal in a new run.")
+            }
+            guard let live, approval.matches(live), live.readiness == .ready else {
+                throw AgentWorkflowError("The target Agent, directory or conversation changed or is not ready. Nothing was authorized.")
+            }
+            run.invocations[index].status = .succeeded
+            run.invocations[index].result = .init(invocationID: id, nativeTurnID: nil, text: call.delivery.input.text, completedAt: now)
+            run.status = .running
+            run.issue = nil
+            run.automaticRetrySuppressed = nil
+            run.controlRevision = (run.controlRevision ?? 0) + 1
+            changed()
+        } else {
+            end()
+            run.issue = "The operator rejected this action."
+            run.invocations[index].issue = run.issue
+        }
+        approval.approved = approve
+        approval.decidedAt = now
+        approval.decidedBy = operatorName
+        run.invocations[index].approval = approval
     }
 
     mutating func beginWriting(invocationID: UUID, instance: AgentWorkflowInstance, now: Date) throws {
@@ -268,6 +339,9 @@ struct AgentWorkflowExecution: Sendable {
                 $0.id != invocationID && run.instance(for: $0)?.agentID == instance.agentID
                     && [.writing, .awaitingAcceptance, .running, .uncertain].contains($0.status)
             }) else { throw AgentWorkflowError("Another step is still using this Agent. Resolve it before sending more input.") }
+        if run.definition.requiresApproval(run.invocations[index].nodeID) {
+            try run.validateApprovedAction(run.invocations[index], instance: instance, now: now)
+        }
         run.invocations[index].status = .writing
         run.invocations[index].hasAskedQuestion = nil
         changed()
@@ -294,9 +368,26 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    mutating func invalidateProtectedAction(invocationID: UUID, reason: String) throws {
+        let index = try index(of: invocationID)
+        guard
+            !run.status.isTerminal, run.definition.requiresApproval(run.invocations[index].nodeID),
+            [.pending, .writing].contains(run.invocations[index].status) else { return }
+        run.invocations[index].status = .failed
+        run.invocations[index].issue = reason
+        run.status = .paused
+        run.issue = reason
+        run.automaticRetrySuppressed = true
+        changed()
+    }
+
     mutating func didNotWrite(invocationID: UUID, reason: String) throws {
         let index = try index(of: invocationID)
         guard run.invocations[index].status == .writing else { return }
+        if !run.status.isTerminal, run.definition.requiresApproval(run.invocations[index].nodeID) {
+            try invalidateProtectedAction(invocationID: invocationID, reason: reason)
+            return
+        }
         run.invocations[index].status = run.status.isTerminal ? .cancelled : .pending
         run.invocations[index].issue = reason
         if !run.status.isTerminal {
@@ -750,6 +841,7 @@ struct AgentWorkflowExecution: Sendable {
     }
 
     mutating func resume(instances: [AgentWorkflowInstance], roundLimit: Int? = nil, now: Date) throws {
+        try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
             throw AgentWorkflowError("Only a paused workflow with valid authorization can continue.")
         }

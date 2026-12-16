@@ -8,6 +8,7 @@ actor OrbieQueryService {
         "orbie.tabs.list", "orbie.tabs.content", "orbie.agents.delegate", "orbie.agents.pending",
         "orbie.agents.list", "orbie.agents.show", "orbie.agents.discover", "orbie.agents.history", "orbie.agents.receipt",
         "orbie.agents.create", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
+        "orbie.workflows.templates", "orbie.workflows.template",
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
         "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
         "orbie.workflows.save", "orbie.workflows.validate", "orbie.engines",
@@ -74,6 +75,27 @@ actor OrbieQueryService {
     private func read(_ request: JSONRPCRequest, record: OrbieRecord, index: OrbiterIndex, instances: [AgentWorkflowInstance], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let p = request.params
         let method = request.method
+        if method == "orbie.workflows.templates" {
+            try OrbieAPIParameters.only(p, [])
+            return try ["templates": .array(AgentWorkflowScenario.allCases.map { scenario in
+                let definition = try scenario.definition(hostID: caller.hostID)
+                return .object([
+                    "id": .string(scenario.id), "title": .string(scenario.title), "group": .string(scenario.group.rawValue),
+                    "goal": .string(scenario.goal), "impact": .string(scenario.impact), "taskHint": .string(scenario.taskHint),
+                    "deliverable": .string(scenario.deliverable), "roles": .array(definition.agents.map { .string($0.name) }),
+                ])
+            })]
+        }
+        if method == "orbie.workflows.template" {
+            try OrbieAPIParameters.only(p, ["scenario", "commit", "publish"])
+            guard
+                let scenario = try AgentWorkflowScenario(rawValue: OrbieAPIParameters.string(p, "scenario")),
+                ["commit", "publish"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else {
+                throw AgentWorkflowError("Choose a supported scenario and boolean action flags.")
+            }
+            let definition = try scenario.definition(hostID: caller.hostID, commit: p["commit"]?.boolValue ?? false, publish: p["publish"]?.boolValue ?? false)
+            return try ["definition": OrbieAPIParameters.encode(definition)]
+        }
         if method == "orbie.tabs.list" {
             let tabs = try OrbieTabs.list(p, caller: caller, instances: instances, panes: await tabPanes(), index: index)
             return try page(tabs.map(OrbieAPIParameters.encode), key: "tabs", offset: p["offset"]?.intValue ?? 0, limit: p["limit"]?.intValue ?? 12)
@@ -182,7 +204,7 @@ actor OrbieQueryService {
             }
             if method == "orbie.workflows.run", let run = archive.runs.first(where: { $0.id == id }) {
                 return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunState(run, currentInstances: archive.instances)), "results": .array(run.invocations.filter { $0.round == run.round }.compactMap { invocation in
-                    guard let result = invocation.result else { return nil }
+                    guard invocation.approval == nil, let result = invocation.result else { return nil }
                     return .object(["invocationID": .string(invocation.id.uuidString), "text": .string(OrbieAgentCatalog.replyExcerpt(result.text)), "truncated": .bool(result.text.utf8.count > 6_000)])
                 })]
             }

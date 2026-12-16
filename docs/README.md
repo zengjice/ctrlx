@@ -124,6 +124,10 @@ has all six implementation stages landed in source and governed by the
 [Identity contract](agent-identity.md); physical-device and full performance
 comparisons remain tracked in [ACCEPTANCE.md](v3.1.0/agent-identity/ACCEPTANCE.md).
 
+[Workflow scenario templates](workflow-scenario-templates-design.md) covers the
+eight built-in engineering workflows, Orbie selection, human approval and
+candidate verification. Users maintain project conventions independently.
+
 The [multi-agent collaboration design](multi-agent-design.md) separates fixed Agent
 participants from execution steps. Ordered steps can reuse one Agent, dependencies
 can wait without forwarding output, and a loop can restart at review after one-time
