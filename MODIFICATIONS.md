@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.40 — Orbie work history and Workflow retry limits
+
+- Ask Orbie to search prior work, inspect Agent tabs and their conversations,
+  and follow up on delegated work. Manage role instructions in role files.
+- Resume pending Codex folder-trust prompts when the Mac Host restarts.
+- Set a retry limit for each Workflow rule. Reconcile stale statuses for
+  Workflows that continue in the background.
+- Keep Viewer input responsive while the browser page is hidden on the Host.
+
 ## 3.1.39 — Agent tab moves and more reliable Workflows
 
 - On Mac, drag a running Agent tab onto another Room in the sidebar on the
