@@ -311,6 +311,7 @@ actor AgentWorkflowStore {
     private let onNotificationPending: @Sendable () -> Void
     private let inputGate: AgentWorkflowInputGate?
     private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
+    private var folderTrustWrites: [UUID: (candidate: AgentWorkflowAutoResume.Candidate, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var feedbackWrites: [UUID: (revision: Int, instance: AgentWorkflowInstance, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var resumedInputs: [UUID: (controlRevision: Int?, round: Int, inputs: [UUID: AutomaticInput])] = [:]
     private var archive: AgentWorkflowArchive?
@@ -336,6 +337,22 @@ actor AgentWorkflowStore {
 
     func automaticResumeClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
         automaticResumeClaims[invocationID]
+    }
+
+    func authorizeResumeFolderTrust(
+        _ call: AgentWorkflowInvocation, candidate: AgentWorkflowAutoResume.Candidate, now: Date
+    ) throws -> AgentWorkflowWriteAuthorization {
+        let archive = try load()
+        guard
+            let run = archive.runs.first(where: { $0.id == call.delivery.runID }),
+            run.authorizationExpiresAt > now, archive.pendingFailure(in: run) == nil,
+            candidate.calls.contains(call), AgentWorkflowAutoResume.owns(candidate, in: run),
+            run.instance(for: call)?.pluginID == "codex", folderTrustWrites[call.id] == nil else {
+            throw AgentWorkflowError("The workflow is no longer authorized to confirm folder access.")
+        }
+        let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
+        folderTrustWrites[call.id] = (candidate, authorization)
+        return authorization
     }
 
     func feedbackClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
@@ -1530,6 +1547,17 @@ actor AgentWorkflowStore {
             attributes: [.posixPermissions: 0o700]
         )
         try data.write(to: fileURL, options: .atomic)
+        // Automatic recovery already runs while paused. An operator pause changes
+        // the control revision even though the run's status stays the same.
+        for (id, pending) in folderTrustWrites {
+            let valid = updated.runs.contains { run in
+                AgentWorkflowAutoResume.owns(pending.candidate, in: run) && updated.pendingFailure(in: run) == nil
+            }
+            if !valid {
+                pending.authorization.revoke()
+                folderTrustWrites.removeValue(forKey: id)
+            }
+        }
         archive = updated
         automaticResumeClaims = claims.filter { failedIDs.contains($0.key) }
         resumedInputs = resumedInputs.filter { id, saved in

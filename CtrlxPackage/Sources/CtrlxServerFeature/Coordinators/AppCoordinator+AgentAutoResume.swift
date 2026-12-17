@@ -1,6 +1,5 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
-import Dependencies
 import Foundation
 import Logging
 
@@ -57,7 +56,7 @@ extension AppCoordinator {
         }
         var prompts: Set<AgentStartupPrompt> = [.skipUpdate]
         if instance.workingDirectory == paths.orbieDirectory.path, orbie?.record?.messageIDs.last == message.id {
-            prompts.insert(.trustOrbieFolder)
+            prompts.insert(.trustFolder)
         }
         let recovery = agentMessageAutoResume
         let live = try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, startupPrompts: prompts, handleStartup: { [weak self] pending in
@@ -104,12 +103,12 @@ extension AppCoordinator {
         do {
             try await validate()
             let action = try await handleAutomaticResumePrompt(
-                message.instance, pending: [.trustOrbieFolder], gate: gate, claim: claim, validate: validate,
+                message.instance, pending: [.trustFolder], gate: gate, claim: claim, validate: validate,
                 authorizeFolder: { process in
                     try await recovery.claimFolderTrust(for: message, process: process, orbie: store, startup: startup)
                 }
             )
-            if action == .trustOrbieFolder {
+            if action == .trustFolder {
                 await role.refresh()
             }
         } catch {
@@ -119,7 +118,8 @@ extension AppCoordinator {
 
     func handleAutomaticResumePrompt(
         _ original: AgentWorkflowInstance, pending: Set<AgentStartupPrompt>, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
-        validate: @escaping @MainActor @Sendable () async throws -> Void, authorizeFolder: AgentStartupPrompt.AuthorizeFolder? = nil
+        validate: @escaping @MainActor @Sendable () async throws -> Void, authorizeFolder: AgentStartupPrompt.AuthorizeFolder? = nil,
+        authorizeTrust: AgentWorkflowAutoResume.AuthorizeTrust? = nil
     ) async throws -> AgentStartupPrompt? {
         guard let registry = pluginRegistry, let provider = registry.core(original.pluginID) as? any AgentWorkflowProviding else {
             throw AgentRestartError("The Agent plugin is unavailable.")
@@ -137,17 +137,7 @@ extension AppCoordinator {
             return .init(binding: captured.binding, directory: captured.info.currentPath, terminal: terminal)
         }, send: { [weak self] action, snapshot, claim in
             guard let self else { throw CancellationError() }
-            let commands = try action.commands(paneID: snapshot.binding.paneID, capture: snapshot.terminal)
-            _ = try await tmuxService.runWorkspaceCommand(commands, target: snapshot.binding.paneID, identity: snapshot.binding.workspacePane) { launch in
-                @Dependency(AgentSessionIdentityClient.self) var identities
-                try Task.checkCancellation()
-                try gate.perform(claim) {
-                    guard identities.runtimeID(snapshot.binding.processID) == snapshot.binding.runtimeID else {
-                        throw AgentRestartError("The Agent process changed before handling its startup prompt.")
-                    }
-                    try launch()
-                }
-            }
+            try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, authorizeTrust: authorizeTrust)
         })
     }
 }

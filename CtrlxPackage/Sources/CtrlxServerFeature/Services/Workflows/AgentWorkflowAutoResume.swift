@@ -1,9 +1,16 @@
 import CtrlxNetworking
+import Dependencies
 import Foundation
 
 /// Authentication recovery is separate from transient-error retries. Only a
 /// verified failed turn authorizes restarting its original native conversation.
 actor AgentWorkflowAutoResume {
+    typealias AuthorizeTrust = @Sendable () async throws -> AgentWorkflowWriteAuthorization
+    typealias Restart = @Sendable (
+        AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowInputGate.Claim,
+        @escaping AuthorizeTrust, @escaping @Sendable () async throws -> Void
+    ) async throws -> AgentWorkflowInstance
+
     struct Candidate: Equatable, Sendable {
         let calls: [AgentWorkflowInvocation]
         let controlRevision: Int?
@@ -15,7 +22,7 @@ actor AgentWorkflowAutoResume {
 
     private let store: AgentWorkflowStore
     private let gate: AgentWorkflowInputGate
-    private let restart: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowInputGate.Claim, @escaping @Sendable () async throws -> Void) async throws -> AgentWorkflowInstance
+    private let restart: Restart
     private let refresh: @Sendable () async throws -> [AgentWorkflowInstance]
     private let schedule: @Sendable (AgentWorkflowRun) async -> Void
     private let now: @Sendable () -> Date
@@ -23,7 +30,7 @@ actor AgentWorkflowAutoResume {
 
     init(
         store: AgentWorkflowStore, gate: AgentWorkflowInputGate,
-        restart: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowInputGate.Claim, @escaping @Sendable () async throws -> Void) async throws -> AgentWorkflowInstance,
+        restart: @escaping Restart,
         refresh: @escaping @Sendable () async throws -> [AgentWorkflowInstance],
         schedule: @escaping @Sendable (AgentWorkflowRun) async -> Void,
         now: @escaping @Sendable () -> Date = { Date() }
@@ -34,6 +41,35 @@ actor AgentWorkflowAutoResume {
         self.refresh = refresh
         self.schedule = schedule
         self.now = now
+    }
+
+    private nonisolated static func authenticationFailed(_ call: AgentWorkflowInvocation, on instance: AgentWorkflowInstance) -> Bool {
+        guard
+            call.status == .failed, let turn = call.resultTurnID, !turn.isEmpty, let reason = call.issue,
+            !instance.conversationID.isEmpty else { return false }
+        return AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: reason)
+    }
+
+    /// Pin the project before exit. Only the live attempt that passed the workflow's
+    /// ownership checks can use it, even if the same path is later reused.
+    nonisolated static func folderAuthorization(
+        for call: AgentWorkflowInvocation, original: AgentWorkflowInstance, source: AgentForkSource
+    ) async -> AgentStartupPrompt.AuthorizeFolder? {
+        @Dependency(RoomDirectoryClient.self) var directories
+        let identify = directories.folderTrustIdentity
+        guard
+            original.pluginID == "codex", authenticationFailed(call, on: original),
+            source.pluginID == original.pluginID, source.sessionID == original.conversationID,
+            source.paneID == original.paneID, original.workspacePane.isSamePane(as: source.workspaceIdentity),
+            source.workingDirectory.utf8.elementsEqual(original.workingDirectory.utf8),
+            let folder = await identify(original.workingDirectory) else { return nil }
+        return { process in
+            guard
+                process.pluginID == original.pluginID, process.paneID == original.paneID,
+                process.workspacePane.isSamePane(as: original.workspacePane),
+                process.runtimeID != original.processRuntimeID else { return false }
+            return await identify(original.workingDirectory) == folder
+        }
     }
 
     private nonisolated static func failures(in run: AgentWorkflowRun) -> [AgentWorkflowInvocation]? {
@@ -51,10 +87,8 @@ actor AgentWorkflowAutoResume {
         let failures = calls.filter { $0.status == .failed }
         guard
             !failures.isEmpty, failures.allSatisfy({ call in
-                guard
-                    let turn = call.resultTurnID, !turn.isEmpty, let reason = call.issue,
-                    let instance = run.instance(for: call), !instance.conversationID.isEmpty else { return false }
-                return AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: reason)
+                guard let instance = run.instance(for: call) else { return false }
+                return authenticationFailed(call, on: instance)
             }) else { return nil }
         return failures
     }
@@ -68,7 +102,7 @@ actor AgentWorkflowAutoResume {
         return .init(calls: calls, controlRevision: run.controlRevision)
     }
 
-    private nonisolated static func owns(_ candidate: Candidate, in run: AgentWorkflowRun) -> Bool {
+    nonisolated static func owns(_ candidate: Candidate, in run: AgentWorkflowRun) -> Bool {
         let expected = candidate.calls.map { call in
             var call = call
             call.automaticResumeAttempted = true
@@ -110,7 +144,9 @@ actor AgentWorkflowAutoResume {
                     guard let original = saved.instance(for: call), let claim = claims[call.nodeID] else {
                         throw AgentWorkflowError("The failed Agent has no saved terminal identity.")
                     }
-                    let live = try await restart(call, original, claim, validate)
+                    let live = try await restart(call, original, claim, { [store, now] in
+                        try await store.authorizeResumeFolderTrust(call, candidate: candidate, now: now())
+                    }, validate)
                     guard
                         live.matchesConversation(original), live.workingDirectory == original.workingDirectory,
                         live.workspacePane.isSamePane(as: original.workspacePane), live.paneID == original.paneID,

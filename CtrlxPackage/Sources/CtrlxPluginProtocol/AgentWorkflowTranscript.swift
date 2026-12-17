@@ -212,7 +212,7 @@ public protocol AgentWorkflowRetryFeedbackProviding: AgentWorkflowProviding {
     nonisolated func isSkippableRetryFeedback(_ lines: [String]) -> Bool
 }
 
-/// Recognition only. The Host must independently authorize the managed Orbie folder.
+/// Recognition only. The Host must independently authorize the folder for this recovery.
 public protocol AgentStartupFolderTrustProviding: AgentWorkflowProviding {
     nonisolated func isStartupFolderTrust(_ lines: [String], directory: String) -> Bool
     nonisolated func isFolderTrustResume(_ invocation: AgentResumeInvocation, conversationID: String, directory: String) -> Bool

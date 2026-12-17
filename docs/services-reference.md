@@ -3199,20 +3199,37 @@ future versions. Stale startup rendering cannot cause repeated keys; any human
 input, changed role, process or dialog revokes the action. Other plugins default
 to manual handling until they provide a verified rule.
 
-Only **Orbie** can also accept Codex's **Folder access** prompt during automatic
-Exit and Resume. Codex saves this trust decision and can load folder settings
-that execute code. The Host checks the enabled Orbie's latest message and saved
-creation pane, the new process's `resume` arguments for the original conversation,
-and the exact CtrlX-managed `~/.ctrlx/agents/main` directory. The first native
+During automatic Exit and Resume, **Workflows** and **Orbie** can also accept
+Codex's **Folder access** prompt. Codex saves this trust decision and can load
+folder settings that execute code. The new process's `resume` arguments must
+identify the original conversation and directory. The complete prompt must show
+that exact path with **Trust and continue** selected. The Host uses the same
+input claim and second screen capture as for updates, then sends Enter once
+in the alternate screen. The two prompts have separate one-key limits.
+
+For a **Workflow**, only an automatic restart of a verified turn that failed
+authentication qualifies. Before exit, the Host matches the source pane,
+conversation and project directory to the failed invocation. It checks the
+directory's device and inode again before confirming. Both checks require a
+Host-user-owned directory with no symlink at the project path, no group/other
+write bits and no extended ACL granting modification to anyone else. Unclear
+permissions leave the prompt for manual confirmation.
+
+After the last screen check, the Host reserves one write for that invocation.
+It checks and consumes this authorization at tmux launch, alongside the input
+claim and process identity. An operator pause or End revokes an unlaunched
+confirmation even when recovery already has the run paused. Expiration, human
+input and Host restart also prevent the pending confirmation.
+
+For **Orbie**, the Host checks the enabled role's latest message, saved creation
+pane and exact CtrlX-managed `~/.ctrlx/agents/main` directory. The first native
 receipt can identify the conversation before the panel refreshes. The saved
 role must match either the original process or the verified resumed process,
 and any conversation ID in that role must match the receipt.
 The CtrlX root, agents directory and Orbie folder must be user-owned directories without
-symlinks or group/other write access. The complete prompt must show this exact
-path with **Trust and continue** selected. The Host uses the same input claim
-and second screen capture as for updates, then sends Enter once in the alternate
-screen. The update and folder prompts each have their own one-key limit.
-Other folders, Orbiters, Workflows, ordinary tabs, manual restarts and initial
+symlinks or group/other write access.
+
+Other folders, Orbiters, ordinary tabs, manual restarts and initial
 setup keep manual folder confirmation. Login and other permission prompts remain
 manual. Retrying the message still requires the original native conversation
 and a verified empty composer after startup completes.

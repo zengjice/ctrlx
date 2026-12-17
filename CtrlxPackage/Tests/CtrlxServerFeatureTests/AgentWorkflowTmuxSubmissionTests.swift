@@ -156,7 +156,7 @@ struct AgentWorkflowTmuxSubmissionTests {
         let commands = if feedback {
             try AgentWorkflowRetryFeedback.commands(paneID: pane, capture: capture)
         } else {
-            try (kind == "folder" ? AgentStartupPrompt.trustOrbieFolder : .skipUpdate).commands(paneID: pane, capture: capture)
+            try (kind == "folder" ? AgentStartupPrompt.trustFolder : .skipUpdate).commands(paneID: pane, capture: capture)
         }
         let expected: UInt8 = feedback ? 48 : (kind == "folder" ? 13 : 27)
         _ = try run(tmux, ["-S", socket] + commands.flatMap { $0 })

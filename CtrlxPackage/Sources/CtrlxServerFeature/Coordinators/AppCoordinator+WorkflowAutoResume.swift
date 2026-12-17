@@ -5,6 +5,7 @@ extension AppCoordinator {
     func automaticallyResumeWorkflowAgent(
         _ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance,
         gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
+        authorizeTrust: @escaping AgentWorkflowAutoResume.AuthorizeTrust,
         validate: @escaping @Sendable () async throws -> Void
     ) async throws -> AgentWorkflowInstance {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -41,16 +42,21 @@ extension AppCoordinator {
             throw AgentRestartError("The workflow Agent's original terminal is unavailable.")
         }
         let request = RestartAgentSession(requestID: invocation.id, source: source, runtimeID: instance.processRuntimeID)
+        let authorizeFolder = await AgentWorkflowAutoResume.folderAuthorization(for: invocation, original: instance, source: source)
         try await makeAgentRestartService(inputClaim: claim, validate: validateIdle).restart(request, expectedWorkspacePane: instance.workspacePane)
         let validateResumed: @MainActor @Sendable () async throws -> Void = { [weak self] in
-            guard let self else { throw CancellationError() }
+            guard let self, tmuxService.workflowInputGate === gate else { throw CancellationError() }
             try await validate()
             try gate.validate(claim)
             try await checkAgentMessageOccupancy(instance.agentID)
         }
-        return try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, handleStartup: { [weak self] pending in
+        let prompts: Set<AgentStartupPrompt> = authorizeFolder == nil ? [.skipUpdate] : [.skipUpdate, .trustFolder]
+        return try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, startupPrompts: prompts, handleStartup: { [weak self] pending in
             guard let self else { throw CancellationError() }
-            return try await handleAutomaticResumePrompt(instance, pending: pending, gate: gate, claim: claim, validate: validateResumed)
+            return try await handleAutomaticResumePrompt(
+                instance, pending: pending, gate: gate, claim: claim, validate: validateResumed,
+                authorizeFolder: authorizeFolder, authorizeTrust: authorizeTrust
+            )
         }, snapshot: { [weak self] in
             guard let self else { throw CancellationError() }
             return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []

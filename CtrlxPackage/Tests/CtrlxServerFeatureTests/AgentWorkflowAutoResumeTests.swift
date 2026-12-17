@@ -1,12 +1,14 @@
 import ConcurrencyExtras
+import CtrlxCommon
 import CtrlxNetworking
+import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
 
 @MainActor
 struct AgentWorkflowAutoResumeTests {
-    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let now = Date()
     private nonisolated static let codexError = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
 
     @MainActor
@@ -16,6 +18,7 @@ struct AgentWorkflowAutoResumeTests {
         var scheduled: [AgentWorkflowRun] = []
         var beforeRestart: (@MainActor @Sendable () async throws -> Void)?
         var beforeReturn: (@MainActor @Sendable () async throws -> Void)?
+        var confirmFolder: (@MainActor @Sendable (@escaping AgentWorkflowAutoResume.AuthorizeTrust, AgentWorkflowInputGate.Claim) async throws -> Void)?
 
         init(pluginID: String) {
             self.observations = (0..<2).map { index in
@@ -23,7 +26,7 @@ struct AgentWorkflowAutoResumeTests {
                     pluginID: pluginID,
                     processID: Int32(100 + index),
                     processRuntimeID: "old-\(index)",
-                    workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                    workspacePane: .init(serverID: "42:100", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
                     paneID: "%\(index)",
                     conversationID: "conversation-\(index)",
                     displayName: "Agent \(index)",
@@ -59,7 +62,7 @@ struct AgentWorkflowAutoResumeTests {
             initialInput: .init(text: "Original task")
         ), expectedRevision: nil)
         let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
-        let recovery = AgentWorkflowAutoResume(store: store, gate: gate, restart: { call, original, claim, validate in
+        let recovery = AgentWorkflowAutoResume(store: store, gate: gate, restart: { call, original, claim, authorizeTrust, validate in
             let saved = try await store.snapshot().runs[0]
             #expect(saved.invocations.first { $0.id == call.id }?.automaticResumeAttempted == true)
             try await validate()
@@ -72,6 +75,7 @@ struct AgentWorkflowAutoResumeTests {
                 backend.observations[index].processID += 100
                 backend.observations[index].processRuntimeID = "resumed-\(backend.restarts)"
             }
+            try await backend.confirmFolder?(authorizeTrust, claim)
             try await backend.beforeReturn?()
             return try await MainActor.run {
                 let observation = try #require(backend.observations.first { $0.paneID == original.paneID })
@@ -188,6 +192,53 @@ struct AgentWorkflowAutoResumeTests {
         }
         try await f.recovery.check()
         #expect(f.backend.restarts <= 1)
+    }
+
+    @Test(arguments: ["normal", "pause", "end", "human"])
+    func workflowTrustIsRevocableUntilTmuxLaunch(scenario: String) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let failed = try await fail(f)
+        let gate = f.gate, store = f.store
+        let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in })
+        let prepared = LockIsolated(0), writes = LockIsolated(0)
+        let original = try #require(failed.invocations.first?.instance)
+        let binding = try #require(AgentProcessBinding(
+            paneID: original.paneID, workspacePane: original.workspacePane,
+            detected: .init(path: original.workingDirectory, pluginID: "codex", processIDs: ["200"]),
+            runtimeID: { _ in "resumed-1" }
+        ))
+        let screen = AgentWorkflowTerminalCapture(ansi: "", width: 80, height: 32, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: "codex")
+        let snapshot = AgentStartupPrompt.Snapshot(binding: binding, directory: original.workingDirectory, terminal: screen)
+        f.backend.confirmFolder = { authorize, claim in
+            try await withDependencies {
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in binding.runtimeID }
+                $0[ProcessRunner.self].runWithLaunch = { _, args, _, _, launch in
+                    #expect(args.contains { $0.contains("send-keys") && $0.contains("Enter") })
+                    prepared.withValue { $0 += 1 }
+                    let revision = try await store.snapshot().runs[0].revision
+                    switch scenario {
+                    case "pause": _ = try await service.pause(runID: failed.id, expectedRevision: revision)
+                    case "end": _ = try await service.end(runID: failed.id, expectedRevision: revision)
+                    case "human": _ = gate.admitEdit(paneID: binding.paneID)
+                    default: break
+                    }
+                    try await launch { writes.withValue { $0 += 1 } }
+                    await #expect(throws: AgentWorkflowError.self) {
+                        try await launch { writes.withValue { $0 += 1 } }
+                    }
+                    return .init(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                try await AgentStartupPrompt.trustFolder.send(snapshot, tmuxService: TmuxService(), gate: gate, claim: claim, authorizeTrust: authorize)
+            }
+        }
+        try await f.recovery.check()
+        #expect(prepared.value == 1)
+        #expect(writes.value == (scenario == "normal" ? 1 : 0))
+        #expect(f.backend.scheduled.count == (scenario == "normal" ? 1 : 0))
+        let run = try await store.snapshot().runs[0]
+        #expect(run.status == (scenario == "normal" ? .running : scenario == "end" ? .ended : .paused))
     }
 
     @Test(arguments: ["quota", "api-key", "network", "quoted", "unsupported", "manual", "question", "uncertain"])

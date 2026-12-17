@@ -51,7 +51,7 @@ struct AgentWorkflowAutoResumeConcurrencyTests {
         defer { entered.continuation.finish()
             release.continuation.finish()
         }
-        let recovery = AgentWorkflowAutoResume(store: store, gate: gate, restart: { _, original, claim, validate in
+        let recovery = AgentWorkflowAutoResume(store: store, gate: gate, restart: { _, original, claim, _, validate in
             try await validate()
             try gate.validate(claim)
             return observations.withValue {

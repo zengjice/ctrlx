@@ -117,9 +117,9 @@ extension AppCoordinator {
             }, transcriptPath: { instance in
                 await recoveryTranscripts.transcriptPath(processID: String(instance.processID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID)
             })
-            let automaticResume = AgentWorkflowAutoResume(store: store, gate: gate, restart: { [weak self] call, instance, claim, validate in
+            let automaticResume = AgentWorkflowAutoResume(store: store, gate: gate, restart: { [weak self] call, instance, claim, authorizeTrust, validate in
                 guard let self else { throw CancellationError() }
-                return try await automaticallyResumeWorkflowAgent(call, instance: instance, gate: gate, claim: claim, validate: validate)
+                return try await automaticallyResumeWorkflowAgent(call, instance: instance, gate: gate, claim: claim, authorizeTrust: authorizeTrust, validate: validate)
             }, refresh: { [weak self] in
                 guard let service = await self?.agentWorkflowService else { throw CancellationError() }
                 return try await service.refreshInstancesCatalog()

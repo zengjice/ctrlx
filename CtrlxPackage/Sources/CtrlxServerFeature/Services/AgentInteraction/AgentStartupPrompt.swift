@@ -6,7 +6,7 @@ import Foundation
 /// Startup menus can precede conversation discovery. Their keys never authorize a message paste.
 enum AgentStartupPrompt: Sendable {
     case skipUpdate
-    case trustOrbieFolder
+    case trustFolder
 
     typealias AuthorizeFolder = @Sendable (AgentProcessBinding) async throws -> Bool
 
@@ -19,7 +19,7 @@ enum AgentStartupPrompt: Sendable {
             let screen = terminal
             return binding.paneID == original.paneID && binding.workspacePane.isSamePane(as: original.workspacePane)
                 && binding.pluginID == original.pluginID && !binding.runtimeID.isEmpty && binding.runtimeID != original.processRuntimeID
-                && directory == original.workingDirectory && !screen.inCopyMode && !screen.cursorVisible
+                && directory.utf8.elementsEqual(original.workingDirectory.utf8) && !screen.inCopyMode && !screen.cursorVisible
                 && (20...4_096).contains(screen.width) && (1...512).contains(screen.height)
                 && (0..<screen.width).contains(screen.cursorX) && (0..<screen.height).contains(screen.cursorY)
         }
@@ -46,13 +46,13 @@ enum AgentStartupPrompt: Sendable {
             action = .skipUpdate
         } else {
             guard
-                pending.contains(.trustOrbieFolder), authorizeFolder != nil,
+                pending.contains(.trustFolder), authorizeFolder != nil,
                 let recognizer = provider as? any AgentStartupFolderTrustProviding,
                 recognizer.isStartupFolderTrust(visible, directory: first.directory) else { return nil }
             @Dependency(WorkspaceAgentProcessClient.self) var processes
             let invocation = try await processes.invocation(first.binding.processID, first.binding.runtimeID)
             guard recognizer.isFolderTrustResume(invocation, conversationID: original.conversationID, directory: first.directory) else { return nil }
-            action = .trustOrbieFolder
+            action = .trustFolder
         }
         return try await gate.workflow(claim) { @MainActor in
             try await validate()
@@ -61,13 +61,38 @@ enum AgentStartupPrompt: Sendable {
                 current.binding.processID == first.binding.processID, current.binding.runtimeID == first.binding.runtimeID,
                 current.terminal == first.terminal else { return nil }
             try await validate()
-            if action == .trustOrbieFolder {
+            if action == .trustFolder {
                 guard try await authorizeFolder?(current.binding) == true else { return nil }
+                // Directory checks can suspend while the user pauses the workflow.
+                try await validate()
             }
             try Task.checkCancellation()
             try gate.validate(claim)
             try await send(action, current, claim)
             return action
+        }
+    }
+
+    @MainActor
+    func send(
+        _ snapshot: Snapshot, tmuxService: TmuxService, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
+        authorizeTrust: AgentWorkflowAutoResume.AuthorizeTrust?
+    ) async throws {
+        let commands = try commands(paneID: snapshot.binding.paneID, capture: snapshot.terminal)
+        let authorization = self == .trustFolder ? try await authorizeTrust?() : nil
+        _ = try await tmuxService.runWorkspaceCommand(commands, target: snapshot.binding.paneID, identity: snapshot.binding.workspacePane) { launch in
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            try Task.checkCancellation()
+            try gate.perform(claim) {
+                guard identities.runtimeID(snapshot.binding.processID) == snapshot.binding.runtimeID else {
+                    throw AgentRestartError("The Agent process changed before handling its startup prompt.")
+                }
+                if let authorization {
+                    try authorization.perform(launch)
+                } else {
+                    try launch()
+                }
+            }
         }
     }
 
@@ -82,7 +107,7 @@ enum AgentStartupPrompt: Sendable {
             "#{==:#{cursor_x},\(capture.cursorX)}", "#{==:#{cursor_y},\(capture.cursorY)}",
             "#{==:#{pane_width},\(capture.width)}", "#{==:#{pane_height},\(capture.height)}",
         ]
-        if self == .trustOrbieFolder {
+        if self == .trustFolder {
             conditions.append("#{==:#{alternate_on},1}")
         }
         let condition = conditions.dropFirst().reduce(conditions[0]) { "#{&&:\($0),\($1)}" }

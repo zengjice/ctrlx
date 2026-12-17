@@ -1,5 +1,6 @@
 import CodexPluginCore
 import ConcurrencyExtras
+import CtrlxCommon
 import CtrlxNetworking
 import Dependencies
 import Foundation
@@ -26,7 +27,7 @@ struct AgentStartupFolderTrustTests {
     }
 
     @Test(arguments: [
-        "original", "starting", "workflow", "orbiter", "disabled", "newer", "other-pane", "other-directory",
+        "original", "starting", "unauthorized", "orbiter", "disabled", "newer", "other-pane", "other-directory",
         "redirected", "shared", "other-resume", "other-conversation", "original-conflict", "unrelated-runtime", "changed-screen", "human-input",
     ])
     func onlyOriginalOrbieResumeCanConfirmTheManagedFolder(kind: String) async throws {
@@ -87,7 +88,7 @@ struct AgentStartupFolderTrustTests {
         } operation: {
             do {
                 return try await AgentStartupPrompt.handleIfPresent(
-                    original: original, provider: CodexPluginCore(), pending: [.trustOrbieFolder], authorizeFolder: kind == "workflow" ? nil : authorize,
+                    original: original, provider: CodexPluginCore(), pending: [.trustFolder], authorizeFolder: kind == "unauthorized" ? nil : authorize,
                     gate: f.gate, claim: claim, validate: { }, capture: {
                         captures.withValue { $0 += 1 }
                         if kind == "human-input", captures.value == 1 {
@@ -96,7 +97,7 @@ struct AgentStartupFolderTrustTests {
                         let changed = kind == "changed-screen" && captures.value > 1
                         return .init(binding: binding, directory: workingDirectory, terminal: menu(changed ? "/other" : workingDirectory))
                     }, send: { action, _, claim in
-                        #expect(action == .trustOrbieFolder)
+                        #expect(action == .trustFolder)
                         try f.gate.perform(claim) { sends.withValue { $0 += 1 } }
                     }
                 )
@@ -106,7 +107,111 @@ struct AgentStartupFolderTrustTests {
             }
         }
         let expected = ["original", "starting"].contains(kind)
-        #expect(action == (expected ? .trustOrbieFolder : nil))
+        #expect(action == (expected ? .trustFolder : nil))
+        #expect(sends.value == (expected ? 1 : 0))
+        try await f.cleanup()
+    }
+
+    @Test(arguments: [
+        "original", "other-failure", "unaccepted", "other-source", "other-resume", "other-prompt",
+        "replaced", "symlink", "shared", "paused", "writable-acl", "added-acl", "read-only-acl", "owner-acl",
+    ])
+    func workflowTrustRequiresTheSameFailedTurnAndProject(kind: String) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let project = f.root.appendingPathComponent("sample project")
+        let files = FileManager.default
+        try files.createDirectory(at: project, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        func grant(_ rule: String) async throws {
+            let result = try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                try await ProcessRunner.liveValue.run("/bin/chmod", ["+a", rule, project.path], nil, 5)
+            }
+            try #require(result.isSuccess)
+            let mode = try files.attributesOfItem(atPath: project.path)[.posixPermissions] as? NSNumber
+            #expect(mode?.intValue == 0o755)
+        }
+        switch kind {
+        case "writable-acl": try await grant("everyone allow add_file,add_subdirectory")
+        case "read-only-acl": try await grant("everyone allow list,search")
+        case "owner-acl": try await grant("\(NSUserName()) allow add_file")
+        case "added-acl": try await grant("everyone allow list")
+        default: break
+        }
+        let pane = try f.create(UUID(), pluginID: "codex", title: "Development", directory: project.path)
+        let original = try #require(try await f.catalog.snapshot(refresh: true).first)
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: original.paneID, sessionName: "Projects", tmuxWindowId: "@0", currentPath: project.path,
+            agentSession: .init(paneId: original.paneID, pluginID: "codex"),
+            claudeSessionID: kind == "other-source" ? UUID().uuidString : original.conversationID, workspaceIdentity: pane
+        )))
+        let id = UUID()
+        let delivery = AgentWorkflowDelivery(runID: UUID(), round: 1, invocationID: id, toAgentID: original.id, sources: [], input: .init(text: "Task"))
+        var call = AgentWorkflowInvocation(id: id, nodeID: UUID(), round: 1, delivery: delivery, createdAt: Date())
+        call.instance = original
+        call.status = .failed
+        call.nativeTurnID = kind == "unaccepted" ? nil : "turn"
+        call.issue = kind == "other-failure" ? "Network unavailable" : "Your access token could not be refreshed. Please log out and sign in again."
+        let paused = LockIsolated(false)
+        let authorize = await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+        } operation: {
+            await AgentWorkflowAutoResume.folderAuthorization(for: call, original: original, source: source)
+        }
+        #expect((authorize == nil) == ["other-failure", "unaccepted", "other-source", "writable-acl"].contains(kind))
+
+        if kind == "replaced" || kind == "symlink" {
+            let moved = f.root.appendingPathComponent("previous")
+            try files.moveItem(at: project, to: moved)
+            if kind == "symlink" {
+                try files.createSymbolicLink(at: project, withDestinationURL: moved)
+            } else {
+                try files.createDirectory(at: project, withIntermediateDirectories: false)
+            }
+        } else if kind == "shared" {
+            try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: project.path)
+        } else if kind == "added-acl" {
+            try await grant("everyone allow add_subdirectory")
+        }
+        f.observations[0].processID += 1
+        f.observations[0].processRuntimeID = "resumed"
+        let current = try #require(try await f.catalog.snapshot(refresh: true).first)
+        let process = try #require(AgentProcessBinding(paneID: current.paneID, workspacePane: pane, detected: .init(path: project.path, pluginID: "codex", processIDs: [String(current.processID)]), runtimeID: { _ in current.processRuntimeID }))
+        let gate = f.gate, claim = gate.claim(paneID: current.paneID)
+        let screen = menu(kind == "other-prompt" ? f.root.path : project.path)
+        let sends = LockIsolated(0)
+        let expected = ["original", "read-only-acl", "owner-acl"].contains(kind)
+        try await withDependencies {
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/bin/codex", arguments: ["resume", kind == "other-resume" ? UUID().uuidString : original.conversationID, "-C", project.path, "--no-daemon"])
+            }
+        } operation: {
+            do {
+                let action = try await AgentStartupPrompt.handleIfPresent(
+                    original: original, provider: CodexPluginCore(), pending: [.skipUpdate, .trustFolder],
+                    authorizeFolder: { process in
+                        if kind == "paused" {
+                            paused.setValue(true)
+                        }
+                        return try await authorize?(process) == true
+                    },
+                    gate: gate, claim: claim, validate: {
+                        if paused.value {
+                            throw CancellationError()
+                        }
+                    },
+                    capture: { .init(binding: process, directory: project.path, terminal: screen) },
+                    send: { action, _, claim in
+                        #expect(action == .trustFolder)
+                        try gate.perform(claim) { sends.withValue { $0 += 1 } }
+                    }
+                )
+                #expect(action == (expected ? .trustFolder : nil))
+                #expect(kind != "paused")
+            } catch is CancellationError where kind == "paused" {
+                #expect(paused.value)
+            }
+        }
         #expect(sends.value == (expected ? 1 : 0))
         try await f.cleanup()
     }
@@ -147,13 +252,13 @@ struct AgentStartupFolderTrustTests {
                 .init(executable: "/bin/codex", arguments: ["resume", conversationID, "-C", directory])
             }
         } operation: {
-            try await AgentMessageAutoResume.waitForReady(original, timeout: .seconds(1), validate: { try gate.validate(claim) }, startupPrompts: [.trustOrbieFolder], handleStartup: { pending in
+            try await AgentMessageAutoResume.waitForReady(original, timeout: .seconds(1), validate: { try gate.validate(claim) }, startupPrompts: [.trustFolder], handleStartup: { pending in
                 try await AgentStartupPrompt.handleIfPresent(original: original, provider: CodexPluginCore(), pending: pending, authorizeFolder: {
                     try await store.authorizesFolderTrust(messageID: message.id, original: original, process: $0)
                 }, gate: gate, claim: claim, validate: { try gate.validate(claim) }, capture: {
                     .init(binding: process, directory: directory, terminal: screen)
                 }, send: { action, _, claim in
-                    #expect(action == .trustOrbieFolder)
+                    #expect(action == .trustFolder)
                     try gate.perform(claim) { confirmations.withValue { $0 += 1 } }
                 })
             }, snapshot: { confirmations.value == 1 ? [current] : [] }, inspect: { $0 })
@@ -173,7 +278,7 @@ struct AgentStartupFolderTrustTests {
         f.observations[0].processID += 1
         f.observations[0].processRuntimeID = "resumed"
         let current = try #require(try await f.catalog.snapshot(refresh: true).first)
-        let order: [AgentStartupPrompt] = updateFirst ? [.skipUpdate, .trustOrbieFolder] : [.trustOrbieFolder, .skipUpdate]
+        let order: [AgentStartupPrompt] = updateFirst ? [.skipUpdate, .trustFolder] : [.trustFolder, .skipUpdate]
         let checks = LockIsolated(0), sent = LockIsolated<[AgentStartupPrompt]>([])
         let live = try await AgentMessageAutoResume.waitForReady(original, timeout: .seconds(3), validate: { }, startupPrompts: Set(order), handleStartup: { pending in
             let displayed = checks.value < 2 ? order[0] : order[1]
@@ -330,14 +435,14 @@ extension AgentStartupFolderTrustTests {
             } operation: {
                 do {
                     _ = try await AgentStartupPrompt.handleIfPresent(
-                        original: original, provider: CodexPluginCore(), pending: [.trustOrbieFolder], authorizeFolder: {
+                        original: original, provider: CodexPluginCore(), pending: [.trustFolder], authorizeFolder: {
                             try await host.claimFolderTrust(for: candidate.message, process: $0, orbie: test.role, startup: candidate)
                         }, gate: gate, claim: claim, validate: {
                             try await candidate.validate(gate: gate, claim: claim, messages: interaction)
                         }, capture: {
                             .init(binding: process, directory: original.workingDirectory, terminal: screen)
                         }, send: { action, _, claim in
-                            #expect(action == .trustOrbieFolder)
+                            #expect(action == .trustFolder)
                             try gate.perform(claim) { sends.withValue { $0 += 1 } }
                         }
                     )

@@ -1,13 +1,20 @@
 import CtrlxCommon
 import CtrlxNetworking
 import Darwin
+import Darwin.membership
 import Dependencies
 import DependenciesMacros
 import Foundation
 
 @DependencyClient
 struct RoomDirectoryClient: Sendable {
+    struct FolderIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
     var resolve: @Sendable (_ path: String) async throws -> String
+    var folderTrustIdentity: @Sendable (_ path: String) async -> FolderIdentity?
     var list: @Sendable (_ request: ListRoomDirectories) async throws -> RoomDirectoryListing
     var create: @Sendable (_ request: CreateRoomDirectory) async throws -> String
 }
@@ -15,6 +22,7 @@ struct RoomDirectoryClient: Sendable {
 extension RoomDirectoryClient: DependencyKey {
     static let liveValue = Self(
         resolve: { try await RoomDirectoryResolver.shared.resolve($0) },
+        folderTrustIdentity: { await RoomDirectoryResolver.shared.folderTrustIdentity($0) },
         list: { try await RoomDirectoryResolver.shared.list($0) },
         create: { try await RoomDirectoryResolver.shared.create($0) }
     )
@@ -24,19 +32,66 @@ extension RoomDirectoryClient: DependencyKey {
 actor RoomDirectoryResolver {
     static let shared = RoomDirectoryResolver()
     static let maximumResults = 200
-    static let maximumEntryBytes = 128 * 1024
+    static let maximumEntryBytes = 128 * 1_024
+
+    /// A persistent trust decision must not follow a replacement or a shared writable folder.
+    func folderTrustIdentity(_ path: String) -> RoomDirectoryClient.FolderIdentity? {
+        guard path.hasPrefix("/"), path != "/", !path.utf8.contains(0) else { return nil }
+        let directory = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { return nil }
+        defer { close(directory) }
+        var info = stat()
+        guard
+            fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
+            onlyOwnerCanModify(directory, owner: info.st_uid) else { return nil }
+        return .init(device: info.st_dev, inode: info.st_ino)
+    }
+
+    private func onlyOwnerCanModify(_ directory: Int32, owner: uid_t) -> Bool {
+        // Darwin returns ENOENT for an open directory with no extended ACL.
+        guard let acl = acl_get_fd(directory) else { return errno == ENOENT }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        let readOnly = [ACL_LIST_DIRECTORY, ACL_SEARCH, ACL_READ_ATTRIBUTES, ACL_READ_EXTATTRIBUTES, ACL_READ_SECURITY, ACL_SYNCHRONIZE]
+            .reduce(acl_permset_mask_t(0)) { $0 | acl_permset_mask_t($1.rawValue) }
+        var position = ACL_FIRST_ENTRY
+        var entry: acl_entry_t?
+        while acl_get_entry(acl, position.rawValue, &entry) == 0 {
+            position = ACL_NEXT_ENTRY
+            var tag = ACL_UNDEFINED_TAG
+            var mask: acl_permset_mask_t = 0
+            guard let entry, acl_get_tag_type(entry, &tag) == 0 else { return false }
+            if tag == ACL_EXTENDED_DENY {
+                continue
+            }
+            guard tag == ACL_EXTENDED_ALLOW, acl_get_permset_mask_np(entry, &mask) == 0 else { return false }
+            if mask & ~readOnly == 0 {
+                continue
+            }
+            guard let principal = acl_get_qualifier(entry) else { return false }
+            defer { acl_free(principal) }
+            var id: id_t = 0
+            var type: Int32 = 0
+            guard
+                mbr_uuid_to_id(principal.assumingMemoryBound(to: UInt8.self), &id, &type) == 0,
+                type == ID_TYPE_UID, id == owner else { return false }
+        }
+        // ACL_NEXT_ENTRY reports EINVAL after the last valid entry.
+        return position == ACL_NEXT_ENTRY && errno == EINVAL
+    }
 
     func create(_ request: CreateRoomDirectory) throws -> String {
         try Task.checkCancellation()
         guard RoomDirectoryName.isValid(request.name) else { throw DirectoryError.invalidName }
-        guard request.parentDirectory.utf8.count <= 4096 else { throw DirectoryError.invalidPath }
+        guard request.parentDirectory.utf8.count <= 4_096 else { throw DirectoryError.invalidPath }
         let parent = try resolve(request.parentDirectory)
         let directory = (parent as NSString).appendingPathComponent(request.name)
         // mkdir is exclusive: an existing directory, file or symlink must fail.
         // No shell, intermediate parents, or overwriting an existing item.
         guard mkdir(directory, 0o777) == 0 else {
             let code = errno
-            if code == EEXIST { throw DirectoryError.alreadyExists(request.name) }
+            if code == EEXIST {
+                throw DirectoryError.alreadyExists(request.name)
+            }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: directory])
         }
         return directory
@@ -56,7 +111,7 @@ actor RoomDirectoryResolver {
         try Task.checkCancellation()
         let files = FileManager.default
         guard
-            request.path.utf8.count <= 4096,
+            request.path.utf8.count <= 4_096,
             let path = RoomDirectoryPath.expanded(request.path, hostHome: files.homeDirectoryForCurrentUser.path)
         else { throw DirectoryError.invalidPath }
 
@@ -126,7 +181,9 @@ actor RoomDirectoryResolver {
     static func isDirectoryEntry(type: UInt8, name: String, descriptor: Int32) -> Bool {
         // Statting a mount point can wait indefinitely for a broken NFS server.
         // readdir already provides the type; inspect only links/unknown entries.
-        if type == UInt8(DT_DIR) { return true }
+        if type == UInt8(DT_DIR) {
+            return true
+        }
         guard type == UInt8(DT_LNK) || type == UInt8(DT_UNKNOWN) else { return false }
         var value = stat()
         return fstatat(descriptor, name, &value, 0) == 0 && value.st_mode & S_IFMT == S_IFDIR
