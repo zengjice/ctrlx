@@ -3078,6 +3078,15 @@ resending input. A verified native failure ends the message immediately with its
 original reason, without waiting for a successful transcript. Workflow retains
 its existing wait policy.
 
+Antigravity ordinary-message recovery accepts the receipt's `transcript.jsonl`
+or `transcript_full.jsonl` inside the verified conversation. It requires a fully
+idle native summary, a matching complete log tail and stable file/summary revisions.
+A newer explicit input can close an earlier turn's span; recovery uses that
+earlier turn's own final response, preserving each reply's attribution after a
+busy follow-up. A visible terminal interruption applies only to the latest turn.
+Workflow handoff still requires its matching Stop, and incomplete turns remain
+unverified.
+
 Orbie and Orbiters automatically try **Exit and Resume** for a verified final
 reply/native failure matching a known login-expiry message. Rules cover Codex and
 Traex's stale-account token-refresh errors, Claude Code's revoked/expired OAuth

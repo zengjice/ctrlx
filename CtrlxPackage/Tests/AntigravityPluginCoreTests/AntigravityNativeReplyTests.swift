@@ -1,5 +1,7 @@
 import CSQLite
+import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Testing
 @testable import AntigravityPluginCore
@@ -21,12 +23,12 @@ struct AntigravityNativeReplyTests {
         #expect(!accepts(["--conversation", "conversation"], roots: ["ANTIGRAVITY_GEMINI_DIR": "/elsewhere"]))
     }
 
-    @Test
-    func settledNativeReplyRequiresTheSameFinalTurnAndSummary() throws {
+    @Test(arguments: ["transcript.jsonl", "transcript_full.jsonl"])
+    func settledNativeReplyRequiresTheSameFinalTurnAndSummary(fileName: String) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-reply-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let id = UUID().uuidString.lowercased()
-        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/\(fileName)")
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         let records = #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Task"}"# + "\n" + #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Final","tool_calls":[]}"# + "\n"
         try Data(records.utf8).write(to: log)
@@ -40,6 +42,58 @@ struct AntigravityNativeReplyTests {
         #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path) == nil)
         #expect(sqlite3_exec(db, "UPDATE conversation_summaries SET not_fully_idle=0,step_count=3", nil, nil, nil) == SQLITE_OK)
         #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path) == nil)
+    }
+
+    @Test(arguments: ["transcript.jsonl", "transcript_full.jsonl"], ["settled", "unfinished", "tools", "system", "implicit", "partial", "stale", "pending", "running", "wrong-turn"])
+    func earlierTurnUsesItsOwnSettledAnswer(fileName: String, change: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-earlier-reply-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/\(fileName)")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let status = change == "unfinished" ? "RUNNING" : "DONE"
+        let tools = change == "tools" ? #"[{"name":"run_command"}]"# : "[]"
+        var rows = #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Original"}"# + "\n"
+        rows += "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"\(status)\",\"content\":\"Original reply\",\"tool_calls\":\(tools)}\n"
+        if change == "system" {
+            rows += #"{"step_index":2,"type":"USER_INPUT","source":"SYSTEM_SDK","content":"Continue original"}"# + "\n"
+        }
+        let offset = change == "system" ? 3 : 2
+        let source = change == "implicit" ? "USER_IMPLICIT" : "USER_EXPLICIT"
+        rows += "{\"step_index\":\(offset),\"type\":\"USER_INPUT\",\"source\":\"\(source)\",\"content\":\"Follow-up\"}\n"
+        rows += "{\"step_index\":\(offset + 1),\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Follow-up reply\",\"tool_calls\":[]}\n"
+        rows += "{\"step_index\":\(offset + 2),\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"Another follow-up\"}\n"
+        rows += "{\"step_index\":\(offset + 3),\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Latest reply\",\"tool_calls\":[]}\n"
+        if change == "partial" {
+            rows.removeLast()
+        }
+        try Data(rows.utf8).write(to: log)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let nativeStatus = change == "running" ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE"
+        let count = offset + (change == "stale" ? 3 : 4)
+        try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(id)','\(nativeStatus)',\(change == "pending" ? 1 : 0),\(count),'r1');", nil, nil, nil) == SQLITE_OK)
+        let answer = try AntigravityNativeReplyReader.read(id: id, turn: change == "wrong-turn" ? "step-99" : "step-0", path: log.path)?.answer
+        #expect(answer == (change == "settled" ? "Original reply" : nil))
+        if change == "settled" {
+            #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-2", path: log.path)?.answer == "Follow-up reply")
+            #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-4", path: log.path)?.answer == "Latest reply")
+            #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path)?.isLatestTurn == false)
+            #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-4", path: log.path)?.isLatestTurn == true)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func latestTerminalInterruptionOnlyBelongsToTheLatestTurn(latest: Bool) async throws {
+        let host = NativeReplyHost(), core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        await core.setReplyHost(host)
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .init(read: { _, _, _ in .init(answer: "Original reply", idle: true, isLatestTurn: latest) })
+        } operation: {
+            let result = try await core.recoverNativeReply(conversationID: host.conversation, nativeTurnID: "step-0", transcriptPath: "/fixture")
+            #expect(result == (latest ? .interrupted("The native Antigravity turn was interrupted.") : .succeeded("Original reply")))
+        }
     }
 
     @Test
@@ -157,5 +211,33 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.selectedMenuIndex(lines) == 1)
         #expect(AntigravityPluginCore.questionPosition(Array(lines.dropLast()), questions: request) == nil)
         #expect(AntigravityPluginCore.permissionDenyIndex(lines, tool: "edit_file") == nil)
+    }
+}
+
+private actor NativeReplyHost: PluginHost {
+    let conversation = UUID().uuidString
+    let pane = WorkspacePaneIdentity(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+    func eventOrigin(paneID: String) -> PluginEventOrigin? {
+        .init(pluginID: "antigravity", paneID: paneID, workspacePane: pane, conversationID: conversation, processID: "123", runtimeID: "fixture")
+    }
+
+    func agentPanesIfAvailable() -> [String]? {
+        ["%1"]
+    }
+
+    func terminalSnapshot(paneID _: String) -> [String]? {
+        ["⎿  Interrupted · What should Antigravity CLI do instead?", "────────────", ">", "────────────"]
+    }
+
+    func setProjects(_: [AgentProject]) { }
+    func emit(_: PluginEvent) { }
+    func sendText(sessionID _: String, _: String) { }
+    func sendKeys(sessionID _: String, _: [PluginTmuxKey]) { }
+    func log(_: LogLine) { }
+}
+
+private extension AntigravityPluginCore {
+    func setReplyHost(_ host: any PluginHost) {
+        self.host = host
     }
 }
