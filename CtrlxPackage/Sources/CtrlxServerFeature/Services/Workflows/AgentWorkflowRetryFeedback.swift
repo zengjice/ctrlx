@@ -5,7 +5,7 @@ import Foundation
 /// A retry may dismiss a rating survey, never submit the task through it.
 @MainActor
 enum AgentWorkflowRetryFeedback {
-    typealias Authorize = @Sendable () async throws -> AgentWorkflowWriteAuthorization
+    typealias Authorize = AgentPromptAction.AuthorizeWrite
     typealias Skip = @Sendable (AgentWorkflowInstance, AgentWorkflowInputGate.Claim, @escaping Authorize) async throws -> Bool
 
     static func skipIfPresent(
@@ -14,38 +14,37 @@ enum AgentWorkflowRetryFeedback {
         capture: @escaping @MainActor @Sendable () async throws -> AgentWorkflowTerminalCapture,
         inspect: @escaping @MainActor @Sendable () async throws -> AgentWorkflowInstance,
         authorize: @escaping Authorize,
-        send: @escaping @MainActor @Sendable ([[String]], AgentWorkflowWriteAuthorization) async throws -> Void
+        send: @escaping @MainActor @Sendable (AgentPromptAction.Snapshot, AgentWorkflowWriteAuthorization) async throws -> Void
     ) async throws -> Bool {
-        guard
-            let provider = provider as? any AgentWorkflowRetryFeedbackProviding,
-            claim.paneID == instance.paneID, !instance.conversationID.isEmpty else { return false }
-        let first = try await capture()
-        let lines = first.plainLines
-        guard
-            !first.inCopyMode, first.bracketedPaste != false,
-            (20...4_096).contains(first.width), (1...512).contains(first.height),
-            (0..<first.width).contains(first.cursorX), (0..<first.height).contains(first.cursorY),
-            first.cursorX != provider.workflowComposer.prompt.count || !first.cursorVisible,
-            lines.count >= first.height,
-            provider.isSkippableRetryFeedback(Array(lines.prefix(first.height))) else { return false }
-        return try await gate.workflow(claim) { @MainActor in
-            let live = try await inspect()
-            guard
-                live.matchesBinding(instance), live.paneID == instance.paneID,
-                live.readiness == .unavailable, live.capabilityIssue == nil,
-                try await capture() == first else { return false }
-            let commands = try commands(paneID: instance.paneID, capture: first)
-            try Task.checkCancellation()
-            try gate.validate(claim)
-            let authorization = try await authorize()
-            try await send(commands, authorization)
-            return true
+        guard let recognizer = provider as? any AgentPromptProviding, !instance.conversationID.isEmpty else { return false }
+        let action: AgentPromptAction?
+        do {
+            action = try await AgentPromptAction.handleIfPresent(
+                original: instance, provider: recognizer, pending: [.skipFeedback], resuming: false, authorize: { _ in
+                    try await authorize()
+                },
+                gate: gate, claim: claim, validate: {
+                    let live = try await inspect()
+                    guard live.matchesBinding(instance), live.readiness == .unavailable, live.capabilityIssue == nil else {
+                        throw AgentWorkflowInspectionUnavailable()
+                    }
+                }, capture: {
+                    let terminal = try await capture()
+                    guard
+                        let binding = AgentProcessBinding(
+                            paneID: instance.paneID, workspacePane: instance.workspacePane,
+                            detected: .init(path: instance.workingDirectory, pluginID: instance.pluginID, processIDs: [String(instance.processID)]),
+                            runtimeID: { _ in instance.processRuntimeID }
+                        ) else { return nil }
+                    return .init(binding: binding, directory: instance.workingDirectory, terminal: terminal)
+                }, send: { _, snapshot, _, prepared in
+                    guard let authorization = prepared else { throw AgentWorkflowError("The feedback write was not authorized.") }
+                    try await send(snapshot, authorization)
+                }
+            )
+        } catch is AgentWorkflowInspectionUnavailable {
+            return false
         }
-    }
-
-    nonisolated static func commands(paneID: String, capture: AgentWorkflowTerminalCapture) throws -> [[String]] {
-        try AgentWorkflowTmuxSubmission.guardedCommands(
-            [["send-keys", "-t", paneID, "-l", "0"]], paneID: paneID, capture: capture
-        )
+        return action == .skipFeedback
     }
 }

@@ -1,5 +1,6 @@
 import CodexPluginCore
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 
@@ -60,8 +61,8 @@ actor AgentMessageAutoResume {
     static func waitForReady(
         _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
         validate: @Sendable () async throws -> Void,
-        startupPrompts: Set<AgentStartupPrompt> = [.skipUpdate],
-        handleStartup: @Sendable (Set<AgentStartupPrompt>) async throws -> AgentStartupPrompt? = { _ in nil },
+        startupPrompts: Set<AgentPromptAction> = [.skipUpdate],
+        handleStartup: @Sendable (Set<AgentPromptAction>) async throws -> AgentPromptAction? = { _ in nil },
         snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
         inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     ) async throws -> AgentWorkflowInstance {

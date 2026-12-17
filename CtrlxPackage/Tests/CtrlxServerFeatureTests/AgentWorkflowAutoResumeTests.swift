@@ -1,6 +1,8 @@
+import CodexPluginCore
 import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 import Testing
@@ -47,9 +49,12 @@ struct AgentWorkflowAutoResumeTests {
         let run: AgentWorkflowRun
     }
 
-    private func fixture(pluginID: String = "codex", explicit: Bool = false, clock: (@Sendable () -> Date)? = nil) async throws -> Fixture {
+    private func fixture(pluginID: String = "codex", explicit: Bool = false, clock: (@Sendable () -> Date)? = nil, conversationID: String? = nil) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-auto-resume-\(UUID())")
         let host = UUID(), gate = AgentWorkflowInputGate(), backend = Backend(pluginID: pluginID)
+        if let conversationID {
+            backend.observations[0].conversationID = conversationID
+        }
         let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: host, inputGate: gate)
         let instances = try await store.reconcile(backend.observations)
         let nodes = instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id, completion: explicit ? .explicit : .replyEnded) }
@@ -194,6 +199,71 @@ struct AgentWorkflowAutoResumeTests {
         #expect(f.backend.restarts <= 1)
     }
 
+    @Test(arguments: ["stable", "resize", "lost-ack"])
+    func folderTrustReservationSurvivesOnlyBeforeDispatch(_ scenario: String) async throws {
+        let f = try await fixture(conversationID: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let failed = try await fail(f)
+        let candidate = try #require(AgentWorkflowAutoResume.candidate(in: failed))
+        let call = try #require(candidate.calls.first)
+        let original = try #require(call.instance)
+        let claim = try #require(await f.store.automaticResumeClaim(for: call.id))
+        _ = try await f.store.update(runID: failed.id) { try $0.beginAutomaticResume(candidate) }
+        let process = try #require(AgentProcessBinding(
+            paneID: original.paneID, workspacePane: original.workspacePane,
+            detected: .init(path: original.workingDirectory, pluginID: "codex", processIDs: ["200"]), runtimeID: { _ in "resumed" }
+        ))
+        let captures = LockIsolated(0), writes = LockIsolated(0)
+        let menu = """
+        Folder access
+        /work
+        Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved.
+        › 1. Trust and continue
+        2. Back to Agent Command Center
+        enter continue · esc back · ⌃c quit
+        """
+        try await withDependencies {
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/bin/codex", arguments: ["resume", original.conversationID, "-C", original.workingDirectory])
+            }
+        } operation: {
+            for attempt in 0..<3 {
+                do {
+                    let action = try await AgentPromptAction.handleIfPresent(
+                        original: original, provider: CodexPluginCore(), pending: [.trustFolder], authorizeFolder: { _ in true }, authorize: { _ in
+                            try await f.store.authorizeResumeFolderTrust(call, candidate: candidate, now: now)
+                        }, gate: f.gate, claim: claim, validate: { }, capture: {
+                            captures.withValue { $0 += 1 }
+                            return .init(binding: process, directory: original.workingDirectory, terminal: .init(
+                                ansi: menu + String(repeating: "\n", count: 20), width: scenario == "resize" && captures.value > 1 ? 220 : 212,
+                                height: 20, cursorX: 0, cursorY: 10, cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: "codex"
+                            ))
+                        }, send: { _, _, claim, authorization in
+                            let permit = try #require(authorization)
+                            try f.gate.perform(claim) {
+                                try permit.perform {
+                                    writes.withValue { $0 += 1 }
+                                    if scenario == "lost-ack" {
+                                        throw AgentWorkflowError("Lost acknowledgement")
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    if attempt == 0, scenario == "resize" {
+                        #expect(action == nil && writes.value == 0)
+                    }
+                } catch is AgentWorkflowError {
+                    #expect(writes.value == 1)
+                }
+            }
+        }
+        #expect(writes.value == 1)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await f.store.authorizeResumeFolderTrust(call, candidate: candidate, now: now)
+        }
+    }
+
     @Test(arguments: ["normal", "pause", "end", "human"])
     func workflowTrustIsRevocableUntilTmuxLaunch(scenario: String) async throws {
         let f = try await fixture()
@@ -209,7 +279,7 @@ struct AgentWorkflowAutoResumeTests {
             runtimeID: { _ in "resumed-1" }
         ))
         let screen = AgentWorkflowTerminalCapture(ansi: "", width: 80, height: 32, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: "codex")
-        let snapshot = AgentStartupPrompt.Snapshot(binding: binding, directory: original.workingDirectory, terminal: screen)
+        let snapshot = AgentPromptAction.Snapshot(binding: binding, directory: original.workingDirectory, terminal: screen)
         f.backend.confirmFolder = { authorize, claim in
             try await withDependencies {
                 $0[AgentSessionIdentityClient.self].runtimeID = { _ in binding.runtimeID }
@@ -230,7 +300,7 @@ struct AgentWorkflowAutoResumeTests {
                     return .init(exitCode: 0, stdout: Data(), stderr: Data())
                 }
             } operation: {
-                try await AgentStartupPrompt.trustFolder.send(snapshot, tmuxService: TmuxService(), gate: gate, claim: claim, authorizeTrust: authorize)
+                try await AgentPromptAction.trustFolder.send(snapshot, tmuxService: TmuxService(), gate: gate, claim: claim, authorization: await authorize())
             }
         }
         try await f.recovery.check()

@@ -196,9 +196,6 @@ public protocol AgentWorkflowProviding: Actor {
     nonisolated var workflowComposer: AgentWorkflowComposer { get }
     nonisolated var workflowCLIVersionSupport: String? { get }
     nonisolated func supportsWorkflowCLI(_ version: String) -> Bool
-    /// True only for a complete startup update menu where Escape means Skip.
-    /// The Host owns process verification, input serialization and the single key.
-    nonisolated func isSkippableStartupUpdate(_ lines: [String]) -> Bool
     nonisolated func workflowTranscript(
         conversationID: String,
         nativeTurnID: String,
@@ -207,22 +204,13 @@ public protocol AgentWorkflowProviding: Actor {
     ) -> any AgentWorkflowTranscriptParser
 }
 
-/// Only opt in when a single "0" skips a recognizable post-failure survey.
-public protocol AgentWorkflowRetryFeedbackProviding: AgentWorkflowProviding {
-    nonisolated func isSkippableRetryFeedback(_ lines: [String]) -> Bool
-}
-
 /// Recognition only. The Host must independently authorize the folder for this recovery.
-public protocol AgentStartupFolderTrustProviding: AgentWorkflowProviding {
+public protocol AgentStartupFolderTrustProviding: AgentPromptProviding {
     nonisolated func isStartupFolderTrust(_ lines: [String], directory: String) -> Bool
     nonisolated func isFolderTrustResume(_ invocation: AgentResumeInvocation, conversationID: String, directory: String) -> Bool
 }
 
 public extension AgentWorkflowProviding {
-    nonisolated func isSkippableStartupUpdate(_: [String]) -> Bool {
-        false
-    }
-
     nonisolated var workflowCLIVersionSupport: String? {
         nil
     }

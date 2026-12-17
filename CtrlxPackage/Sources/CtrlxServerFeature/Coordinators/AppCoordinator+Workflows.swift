@@ -209,6 +209,9 @@ extension AppCoordinator {
     }
 
     func stopAgentWorkflows() async {
+        tmuxService.onAgentPromptLaunch = nil
+        await agentPromptMonitor?.shutdown()
+        agentPromptMonitor = nil
         agentMessageAutoResume = nil
         await agentChatIndex?.stop()
         agentChatIndex = nil
@@ -320,20 +323,11 @@ extension AppCoordinator {
                 throw AgentWorkflowError("Answer the Agent's questions before retrying.")
             }
             return live
-        }, authorize: authorize, send: { commands, authorization in
-            let result = try await self.tmuxService.runWorkspaceCommand(commands, target: instance.paneID, identity: instance.workspacePane) { launch in
-                @Dependency(AgentSessionIdentityClient.self) var identities
-                try Task.checkCancellation()
-                try gate.perform(claim) {
-                    guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
-                        throw AgentWorkflowError("The Agent changed before skipping feedback.")
-                    }
-                    try authorization.perform(launch)
-                }
-            }
-            guard result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != AgentWorkflowTmuxSubmission.rejection else {
-                throw AgentWorkflowError("The terminal changed before skipping feedback.")
-            }
+        }, authorize: authorize, send: { snapshot, authorization in
+            try await AgentPromptAction.skipFeedback.send(
+                snapshot, tmuxService: self.tmuxService, gate: gate, claim: claim,
+                authorization: authorization
+            )
         })
     }
 

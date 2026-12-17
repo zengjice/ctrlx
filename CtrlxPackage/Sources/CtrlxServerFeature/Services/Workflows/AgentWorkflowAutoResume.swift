@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 
@@ -54,7 +55,7 @@ actor AgentWorkflowAutoResume {
     /// ownership checks can use it, even if the same path is later reused.
     nonisolated static func folderAuthorization(
         for call: AgentWorkflowInvocation, original: AgentWorkflowInstance, source: AgentForkSource
-    ) async -> AgentStartupPrompt.AuthorizeFolder? {
+    ) async -> AgentPromptAction.AuthorizeFolder? {
         @Dependency(RoomDirectoryClient.self) var directories
         let identify = directories.folderTrustIdentity
         guard

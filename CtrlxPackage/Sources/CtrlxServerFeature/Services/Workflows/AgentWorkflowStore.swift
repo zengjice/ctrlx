@@ -343,12 +343,17 @@ actor AgentWorkflowStore {
         _ call: AgentWorkflowInvocation, candidate: AgentWorkflowAutoResume.Candidate, now: Date
     ) throws -> AgentWorkflowWriteAuthorization {
         let archive = try load()
+        let pending = folderTrustWrites[call.id]
         guard
             let run = archive.runs.first(where: { $0.id == call.delivery.runID }),
             run.authorizationExpiresAt > now, archive.pendingFailure(in: run) == nil,
             candidate.calls.contains(call), AgentWorkflowAutoResume.owns(candidate, in: run),
-            run.instance(for: call)?.pluginID == "codex", folderTrustWrites[call.id] == nil else {
+            run.instance(for: call)?.pluginID == "codex",
+            pending == nil || (pending?.candidate == candidate && pending?.authorization.isUnused == true) else {
             throw AgentWorkflowError("The workflow is no longer authorized to confirm folder access.")
+        }
+        if let pending {
+            return pending.authorization
         }
         let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
         folderTrustWrites[call.id] = (candidate, authorization)
@@ -356,10 +361,11 @@ actor AgentWorkflowStore {
     }
 
     func feedbackClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
-        feedbackWrites[invocationID] == nil ? automaticResumeClaims[invocationID] : nil
+        guard feedbackWrites[invocationID]?.authorization.isUnused != false else { return nil }
+        return automaticResumeClaims[invocationID]
     }
 
-    /// Reserve the single Skip only after the survey has been confirmed twice.
+    /// Preparation is reusable until the single Skip reaches command launch.
     /// A lost acknowledgement must not deliver a second "0" to the composer.
     func authorizeFeedbackSkip(
         runID: UUID, invocationID: UUID, candidate: AgentWorkflowRetryPolicy.Candidate,
@@ -379,6 +385,9 @@ actor AgentWorkflowStore {
             throw AgentWorkflowError("The rating prompt could not be safely skipped. Check the Agent terminal.")
         }
         try inputGate.validate(claim)
+        if let pending = feedbackWrites[invocationID] {
+            return pending.authorization
+        }
         let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
         feedbackWrites[invocationID] = (run.revision, live, authorization)
         return authorization
@@ -1581,10 +1590,16 @@ actor AgentWorkflowStore {
         }
         for (id, pending) in feedbackWrites {
             // A slow redraw must not authorize another Skip on the next poll.
+            // Transient input feedback and labels do not revoke an unspent Skip.
             let valid = updated.runs.contains { run in
                 run.status == .paused && run.revision == pending.revision && updated.pendingFailure(in: run) == nil
                     && run.invocations.contains { $0.id == id && $0.status == .failed }
-                    && updated.instances.contains(pending.instance)
+                    && updated.instances.contains {
+                        $0.matchesBinding(pending.instance) && $0.paneID == pending.instance.paneID
+                            && $0.workingDirectory.utf8.elementsEqual(pending.instance.workingDirectory.utf8)
+                            && $0.capabilities == pending.instance.capabilities
+                            && $0.readiness == .unavailable && $0.capabilityIssue == nil
+                    }
             }
             if !valid {
                 pending.authorization.revoke()

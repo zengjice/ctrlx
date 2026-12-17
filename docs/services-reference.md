@@ -3196,8 +3196,33 @@ Continue. Host restart never replays a saved automatic restart. Mixed failures
 which include a different error remain manual; authentication recovery does not
 broaden the configurable transient-error retry rules.
 
-During automatic recovery only, a native plugin can recognize a complete startup
-update menu via `AgentWorkflowProviding.isSkippableStartupUpdate`. Codex's known
+Native plugins recognize complete menus through `AgentPromptProviding.promptAction`.
+The returned `AgentPromptAction` describes skipping an update, skipping feedback,
+or trusting a folder. The Host selects allowed actions for each caller and owns
+process verification, screen recapture, input serialization and terminal writes.
+The prompt interface is independent of Workflow support.
+
+New Host-launched Agent panes and manual **Exit and Resume** watch for update
+and feedback menus for up to one minute. A watch retains the launch's input claim,
+persistent pane and working directory, pins the first recognized process, and
+stops on process replacement, terminal input, or an available
+composer. Each action can be sent only once during that launch. Shutdown cancels
+the watches. Opening an existing terminal or starting the Host does not arm them.
+Folder trust is excluded from these watches.
+
+Every observed startup screen is checked for an available composer before menu
+recognition, including captures made inside the input queue. Reaching the input
+phase ends that launch's watch. Slow readiness checks and write authorization
+preparation finish before the final exact menu comparison. A reserved Workflow
+prompt write remains reusable while no native command has been launched; a
+screen mismatch does not spend it. A launched, revoked or expired authorization
+cannot be reused, including after a lost acknowledgement. Copy-mode feedback or
+an Agent label change does not revoke an unspent reservation. Native binding,
+directory, capabilities, readiness and run authorization still have to match.
+Watches check their monotonic
+deadline after capture, inside the queue and at the native command launch.
+
+Workflow and Orbie automatic recovery use the same handler. Codex's known
 menu uses Escape for **Skip**, as defined by its
 [native update prompt](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/update_prompt.rs).
 The Host verifies the new process, original pane and directory before native
@@ -3212,8 +3237,10 @@ Codex's **Folder access** prompt. Codex saves this trust decision and can load
 folder settings that execute code. The new process's `resume` arguments must
 identify the original conversation and directory. The complete prompt must show
 that exact path with **Trust and continue** selected. The Host uses the same
-input claim and second screen capture as for updates, then sends Enter once
-in the alternate screen. The two prompts have separate one-key limits.
+input claim and second screen capture as for updates, then rechecks the directory
+and caller authorization before sending Enter once in the alternate screen.
+Orbie records its one-shot confirmation only after the screens match.
+The two prompts have separate one-key limits.
 
 For a **Workflow**, only an automatic restart of a verified turn that failed
 authentication qualifies. Before exit, the Host matches the source pane,
@@ -3223,7 +3250,7 @@ Host-user-owned directory with no symlink at the project path, no group/other
 write bits and no extended ACL granting modification to anyone else. Unclear
 permissions leave the prompt for manual confirmation.
 
-After the last screen check, the Host reserves one write for that invocation.
+The Host reserves one write for that invocation while verifying the prompt.
 It checks and consumes this authorization at tmux launch, alongside the input
 claim and process identity. An operator pause or End revokes an unlaunched
 confirmation even when recovery already has the run paused. Expiration, human

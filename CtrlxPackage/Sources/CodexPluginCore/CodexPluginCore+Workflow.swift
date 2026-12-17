@@ -40,6 +40,16 @@ extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
 }
 
 extension CodexPluginCore: AgentStartupFolderTrustProviding {
+    public nonisolated func promptAction(in lines: [String], directory: String) -> AgentPromptAction? {
+        if isSkippableStartupUpdate(lines) {
+            return .skipUpdate
+        }
+        if isStartupFolderTrust(lines, directory: directory) {
+            return .trustFolder
+        }
+        return nil
+    }
+
     public nonisolated func isStartupFolderTrust(_ lines: [String], directory: String) -> Bool {
         guard distribution == .codex, directory.hasPrefix("/") else { return false }
         // Unlike an update, Enter persists a decision. Keep the path and selection

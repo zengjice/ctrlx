@@ -387,6 +387,7 @@ final public class TmuxService {
     }
 
     @ObservationIgnored var workspaceCloseHandler: WorkspaceRecoveryCloseHandler?
+    @ObservationIgnored var onAgentPromptLaunch: (@MainActor (WorkspacePaneIdentity, String, AgentWorkflowInputGate.Claim, String?, String?) -> Void)?
     @ObservationIgnored private var restartedAgentSessions: [String: AgentSessionIdentity] = [:]
 
     func shouldCloseAgentPane(after context: AgentSessionEndContext, eligible: Bool) -> Bool {
@@ -404,6 +405,9 @@ final public class TmuxService {
         let launch = try await prepareAgentRestart(command, source: proof.source)
         try await gate.restart(paneID: proof.source.paneID, inputClaim: inputClaim) { @MainActor claim in
             try await self.performAgentRestart(proof, launch: launch, gate: gate, claim: claim, validate: validate)
+            if inputClaim == nil, let workspace = proof.source.workspaceIdentity {
+                self.onAgentPromptLaunch?(workspace, proof.source.workingDirectory, claim, proof.runtimeID, proof.source.pluginID)
+            }
         }
     }
 
@@ -4023,6 +4027,16 @@ final public class TmuxService {
     private func runInitialCommand(_ runCommand: String?, in created: TmuxCreatedPane) async throws {
         let paneId = created.paneID
         if let runCommand, !runCommand.isEmpty {
+            var promptScope: (workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim)?
+            if onAgentPromptLaunch != nil, let gate = workflowInputGate {
+                let claim = gate.claim(paneID: paneId)
+                do {
+                    let pane = try await captureWorkspacePane(target: paneId, expectedServerID: created.serverID)
+                    promptScope = (pane.identity, pane.info.currentPath, claim)
+                } catch {
+                    logger.notice("Could not watch startup prompts for the new terminal: \(error.localizedDescription)")
+                }
+            }
             // App-launched agents are typed into a login shell that has already
             // sourced the user's rc files — so when the override is active we
             // chain `export VISUAL=…` onto the same line (issue #591 §5) rather
@@ -4034,6 +4048,9 @@ final public class TmuxService {
             try await runCreatedPaneCommand([[
                 "send-keys", "-t", paneId, line, "Enter",
             ]], created: created)
+            if let promptScope {
+                onAgentPromptLaunch?(promptScope.workspace, promptScope.directory, promptScope.claim, nil, nil)
+            }
             // The override is now asserted on this pane's command line; mark it so
             // the new-pane injector never also types into it.
             if overrideVisualInShellPanes {

@@ -163,6 +163,14 @@ struct TmuxAgentRestartTests {
                 }
                 let gate = try #require(tmux.workflowInputGate)
                 let claim = mode.hasPrefix("automatic") ? gate.claim(paneID: info.paneId) : nil
+                var promptStarts = 0
+                tmux.onAgentPromptLaunch = { target, directory, inputClaim, previousRuntime, pluginID in
+                    #expect(target.isSamePane(as: workspace))
+                    #expect(directory == source.workingDirectory)
+                    #expect(inputClaim.paneID == source.paneID && previousRuntime == runtime)
+                    #expect(pluginID == source.pluginID)
+                    promptStarts += 1
+                }
                 let editing = LockIsolated<Task<Void, Error>?>(nil)
                 if mode == "automatic-input" {
                     try await gate.human(paneID: info.paneId) { }
@@ -251,6 +259,7 @@ struct TmuxAgentRestartTests {
                 if usesPreflight {
                     #expect(try String(contentsOf: startupLoads, encoding: .utf8) == "loaded\n")
                 }
+                #expect(promptStarts == (["direct", "shell", "environment", "preflight-ready", "cli-error", "successor-exit", "successor-cached-exit"].contains(mode) ? 1 : 0))
                 if ["normal-exit", "terminate-error", "successor-exit", "successor-cached-exit"].contains(mode) {
                     if mode.hasPrefix("successor") {
                         // Same conversation and pane, but the resumed process's
@@ -301,6 +310,9 @@ struct TmuxAgentRestartTests {
                 #expect(after.count == 1 && after.first?.paneId == info.paneId && after.first?.workspaceIdentity == workspace)
                 #expect(try await run(["display-message", "-p", "-t", info.paneId, "#{pane_dead}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) == "0")
                 #expect(try await run(["show-options", "-p", "-q", "-t", info.paneId, "remain-on-exit"]).stdoutString.isEmpty)
+                if mode == "direct" {
+                    try await verifyNewLaunches(tmux: tmux, gate: gate, workspace: workspace, directory: directory.path, session: info.sessionName)
+                }
             }
         } catch {
             _ = try? await run(["kill-server"])
@@ -309,5 +321,30 @@ struct TmuxAgentRestartTests {
         }
         _ = try? await run(["kill-server"])
         try FileManager.default.removeItem(at: directory)
+    }
+
+    private func verifyNewLaunches(tmux: TmuxService, gate: AgentWorkflowInputGate, workspace: WorkspacePaneIdentity, directory: String, session: String) async throws {
+        var launches: [(workspace: WorkspacePaneIdentity, directory: String)] = []
+        tmux.onAgentPromptLaunch = { target, path, inputClaim, previousRuntime, pluginID in
+            #expect(previousRuntime == nil)
+            #expect(pluginID == nil)
+            #expect(throws: Never.self) { try gate.validate(inputClaim) }
+            launches.append((target, path))
+        }
+        let window = try await tmux.newWindow(
+            sessionName: session, workingDirectory: directory,
+            runCommand: "/bin/sleep 60", expectedWorkspacePane: workspace
+        )
+        let room = try await tmux.createSession(
+            baseName: "new-agent", width: 80, height: 24,
+            workingDirectory: directory, runCommand: "/bin/sleep 60"
+        )
+        let windowScope = try await tmux.captureWorkspacePane(target: window)
+        let roomScope = try await tmux.captureWorkspacePane(target: room.paneId)
+        try #require(launches.count == 2)
+        #expect(launches[0].workspace.isSamePane(as: windowScope.identity))
+        #expect(launches[0].directory == windowScope.info.currentPath)
+        #expect(launches[1].workspace.isSamePane(as: roomScope.identity))
+        #expect(launches[1].directory == roomScope.info.currentPath)
     }
 }

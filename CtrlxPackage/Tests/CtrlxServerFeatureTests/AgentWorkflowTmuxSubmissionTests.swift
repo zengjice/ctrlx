@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -154,9 +155,9 @@ struct AgentWorkflowTmuxSubmissionTests {
         let capture = AgentWorkflowTerminalCapture(ansi: "", width: 80, height: 20, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: pasteMode.isEmpty ? nil : pasteMode == "1", inCopyMode: false, foregroundCommand: command)
         let feedback = kind == "feedback"
         let commands = if feedback {
-            try AgentWorkflowRetryFeedback.commands(paneID: pane, capture: capture)
+            try AgentPromptAction.skipFeedback.commands(paneID: pane, capture: capture)
         } else {
-            try (kind == "folder" ? AgentStartupPrompt.trustFolder : .skipUpdate).commands(paneID: pane, capture: capture)
+            try (kind == "folder" ? AgentPromptAction.trustFolder : .skipUpdate).commands(paneID: pane, capture: capture)
         }
         let expected: UInt8 = feedback ? 48 : (kind == "folder" ? 13 : 27)
         _ = try run(tmux, ["-S", socket] + commands.flatMap { $0 })

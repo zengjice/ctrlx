@@ -1,5 +1,6 @@
 import AntigravityPluginCore
 import CodexPluginCore
+import ConcurrencyExtras
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -18,7 +19,7 @@ struct AgentWorkflowRetryFeedbackTests {
     ? for shortcuts                         auto · Gemini 4 Neon · high
     """
 
-    @Test(arguments: ["skip", "other-plugin", "other-choice", "scrollback", "no-error", "different-footer", "visible-input", "copy", "changed", "draft", "question", "process", "conversation", "human", "revoked"])
+    @Test(arguments: ["skip", "other-plugin", "other-choice", "scrollback", "no-error", "different-footer", "visible-input", "copy", "changed", "late-change", "authorize-change", "draft", "question", "process", "conversation", "human", "revoked"])
     func skipOnlyCompleteCurrentSurvey(_ scenario: String) async throws {
         let provider: any AgentWorkflowProviding = scenario == "other-plugin"
             ? CodexPluginCore() : AntigravityPluginCore(sidecar: EchoPluginCore())
@@ -38,6 +39,8 @@ struct AgentWorkflowRetryFeedbackTests {
         let claim = gate.claim(paneID: instance.paneID)
         var captures = 0
         var writes = 0
+        var inspections = 0
+        let changedAfterInspection = LockIsolated(false)
         let skip = {
             try await AgentWorkflowRetryFeedback.skipIfPresent(instance: instance, provider: provider, gate: gate, claim: claim, capture: {
                 captures += 1
@@ -50,10 +53,13 @@ struct AgentWorkflowRetryFeedbackTests {
                 case "changed" where captures > 1: ansi = ansi.replacingOccurrences(of: "1390", with: "1400")
                 default: break
                 }
+                if changedAfterInspection.value {
+                    ansi = "Choose an option\n[1] Retry [2] Cancel" + String(repeating: "\n", count: screen.components(separatedBy: "\n").count - 2)
+                }
                 return .init(
                     ansi: ansi,
                     width: 100,
-                    height: ansi.components(separatedBy: "\n").count,
+                    height: changedAfterInspection.value ? screen.components(separatedBy: "\n").count : ansi.components(separatedBy: "\n").count,
                     cursorX: scenario == "visible-input" ? 2 : 0,
                     cursorY: 4,
                     cursorVisible: scenario == "visible-input",
@@ -62,6 +68,10 @@ struct AgentWorkflowRetryFeedbackTests {
                     foregroundCommand: "zsh"
                 )
             }, inspect: {
+                inspections += 1
+                if scenario == "late-change", inspections == 2 {
+                    changedAfterInspection.setValue(true)
+                }
                 var live = instance
                 switch scenario {
                 case "draft": live.readiness = .draft
@@ -72,12 +82,16 @@ struct AgentWorkflowRetryFeedbackTests {
                 }
                 return live
             }, authorize: {
+                if scenario == "authorize-change" {
+                    changedAfterInspection.setValue(true)
+                }
                 let authorization = AgentWorkflowWriteAuthorization(expiresAt: .now.addingTimeInterval(60))
                 if scenario == "revoked" {
                     authorization.revoke()
                 }
                 return authorization
-            }, send: { commands, authorization in
+            }, send: { snapshot, authorization in
+                let commands = try AgentPromptAction.skipFeedback.commands(paneID: instance.paneID, capture: snapshot.terminal)
                 #expect(commands.count == 1)
                 #expect(commands[0].contains { $0 == "'send-keys' '-t' '%2' '-l' '0'" })
                 try gate.perform(claim) { try authorization.perform { writes += 1 } }

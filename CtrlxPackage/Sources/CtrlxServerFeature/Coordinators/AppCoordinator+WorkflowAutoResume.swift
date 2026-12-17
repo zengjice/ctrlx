@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 
 extension AppCoordinator {
@@ -50,7 +51,7 @@ extension AppCoordinator {
             try gate.validate(claim)
             try await checkAgentMessageOccupancy(instance.agentID)
         }
-        let prompts: Set<AgentStartupPrompt> = authorizeFolder == nil ? [.skipUpdate] : [.skipUpdate, .trustFolder]
+        let prompts: Set<AgentPromptAction> = authorizeFolder == nil ? [.skipUpdate, .skipFeedback] : [.skipUpdate, .skipFeedback, .trustFolder]
         return try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, startupPrompts: prompts, handleStartup: { [weak self] pending in
             guard let self else { throw CancellationError() }
             return try await handleAutomaticResumePrompt(

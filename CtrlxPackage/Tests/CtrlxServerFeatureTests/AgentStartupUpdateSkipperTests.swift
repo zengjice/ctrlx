@@ -1,6 +1,7 @@
 import CodexPluginCore
 import ConcurrencyExtras
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -38,7 +39,7 @@ struct AgentStartupUpdateSkipperTests {
             _ = try await gate.human(paneID: original.paneID) { }
         }
         do {
-            let action = try await AgentStartupPrompt.handleIfPresent(original: original, provider: CodexPluginCore(), pending: [.skipUpdate], gate: gate, claim: claim, validate: {
+            let action = try await AgentPromptAction.handleIfPresent(original: original, provider: CodexPluginCore(), pending: [.skipUpdate], gate: gate, claim: claim, validate: {
                 if kind == "newer-message" {
                     throw AgentRestartError("The latest message changed")
                 }
@@ -51,7 +52,7 @@ struct AgentStartupUpdateSkipperTests {
                 let live = try kind == "process-changed" && changed ? binding(original, runtime: "another-process") : process
                 let screen = kind == "screen-changed" && changed ? AgentWorkflowTerminalCapture(ansi: "Please log in", width: 80, height: 12, cursorX: 0, cursorY: 0, cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: "codex") : terminal
                 return .init(binding: live, directory: kind == "wrong-directory" ? "/other" : "/project", terminal: screen)
-            }, send: { action, _, inputClaim in
+            }, send: { action, _, inputClaim, _ in
                 #expect(action == .skipUpdate)
                 try gate.perform(inputClaim) { }
                 f.sends += 1

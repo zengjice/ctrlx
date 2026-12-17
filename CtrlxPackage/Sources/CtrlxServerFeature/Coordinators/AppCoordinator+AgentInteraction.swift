@@ -24,6 +24,23 @@ extension AppCoordinator {
         try await catalog.loadBridges()
         tmuxService.workflowInputGate = gate
         controlClientManager.workflowInputGate = gate
+        let prompts = AgentPromptMonitor(hostID: hostID, gate: gate, provider: { [weak self] id in
+            self?.pluginRegistry?.core(id) as? any AgentPromptProviding
+        }, capture: { [weak self] paneID in
+            guard let self else { throw CancellationError() }
+            return try await captureAgentPrompt(paneID: paneID)
+        }, validate: { [weak self] _ in
+            guard let self, tmuxService.workflowInputGate === gate else { throw CancellationError() }
+        }, send: { [weak self] action, snapshot, claim, checkWrite in
+            guard let self else { throw CancellationError() }
+            try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, checkWrite: checkWrite)
+        }, onFailure: { error in
+            Logger(label: "com.ctrlx.agent-prompts").notice("Automatic prompt handling stopped: \(error.localizedDescription)")
+        })
+        agentPromptMonitor = prompts
+        tmuxService.onAgentPromptLaunch = { [weak prompts] workspace, directory, claim, previousRuntime, pluginID in
+            prompts?.start(workspace: workspace, directory: directory, claim: claim, previousRuntime: previousRuntime, pluginID: pluginID)
+        }
         let writer = AgentInputWriter(gate: gate, inspect: { [weak self] instance in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await inspectWorkflowInput(instance)

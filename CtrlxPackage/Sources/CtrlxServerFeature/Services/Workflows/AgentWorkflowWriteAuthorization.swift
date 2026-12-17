@@ -63,6 +63,12 @@ final class AgentWorkflowWriteAuthorization: Sendable {
         state.withLock { $0.remaining > 0 && ($0.configuring || $0.remaining < numberOfWrites) && expiresAt > Date() }
     }
 
+    /// A prepared prompt may be checked again until its first command launch.
+    /// Revocation and uncertain launch failures must never restore this right.
+    var isUnused: Bool {
+        state.withLock { $0.remaining == numberOfWrites && !$0.configuring && expiresAt > Date() }
+    }
+
     func revoke() {
         state.withLock { $0.remaining = 0
             $0.configuring = false

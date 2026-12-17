@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import ConcurrencyExtras
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -610,10 +611,120 @@ struct AgentWorkflowServiceTests {
         }
     }
 
-    @Test(arguments: ["pause", "end", "draft"])
+    @Test(arguments: ["stable", "resize", "lost-ack"])
+    func retrySurveyReservationSurvivesOnlyBeforeDispatch(_ scenario: String) async throws {
+        let clock = LockIsolated(Date()), writes = LockIsolated(0), captures = LockIsolated(0)
+        let gate = AgentWorkflowInputGate()
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let f = try await fixture(clock: { clock.value }, pluginID: "antigravity", inputGate: gate, skipRetryFeedback: { instance, claim, authorize in
+            try await AgentWorkflowRetryFeedback.skipIfPresent(
+                instance: instance, provider: core, gate: gate, claim: claim, capture: {
+                    captures.withValue { $0 += 1 }
+                    let menu = "Error ID: 01234567-89ab-4cde-8fab-0123456789ab-1390\nHow's the CLI experience so far? Help us improve:\n[1] Good [2] Fine [3] Bad [0] Skip\n? for shortcuts"
+                    return .init(
+                        ansi: menu + String(repeating: "\n", count: 12), width: scenario == "resize" && captures.value > 1 ? 110 : 100,
+                        height: 12, cursorX: 0, cursorY: 1, cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: "agy"
+                    )
+                }, inspect: { instance }, authorize: authorize, send: { _, authorization in
+                    try gate.perform(claim) { try authorization.perform { writes.withValue { $0 += 1 } } }
+                    if scenario == "lost-ack" {
+                        throw AgentWorkflowError("Lost acknowledgement")
+                    }
+                }
+            )
+        })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f, at: clock.value)
+        let failed = try await failEntry(f, runID: run.id, reason: AgentWorkflowRetryPolicyTests.agyEOF, at: clock.value)
+        let call = try #require(failed.invocations.first)
+        let agent = try #require(call.instance)
+        let index = try #require(f.backend.observations.firstIndex { $0.matchesProcess(agent) })
+        f.backend.observations[index].readiness = .unavailable
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(writes.value == (scenario == "resize" ? 0 : 1))
+        #expect((await f.store.feedbackClaim(for: call.id) != nil) == (scenario == "resize"))
+        for _ in 0..<3 {
+            clock.withValue { $0 = $0.addingTimeInterval(12) }
+            try await f.service.checkActiveRuns()
+        }
+        #expect(writes.value == 1)
+        #expect(await f.store.feedbackClaim(for: call.id) == nil)
+    }
+
+    @Test(arguments: ["copy", "rename"], [false, true])
+    func retrySurveySurvivesDisplayChangesAcrossCatalogRefresh(_ change: String, lostAcknowledgement: Bool) async throws {
+        let clock = LockIsolated(Date()), writes = LockIsolated(0), captures = LockIsolated(0)
+        let changed = LockIsolated(false), copyMode = LockIsolated(false)
+        let gate = AgentWorkflowInputGate(), core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let frame: @Sendable () -> AgentWorkflowTerminalCapture = {
+            let menu = "Error ID: 01234567-89ab-4cde-8fab-0123456789ab-1390\nHow's the CLI experience so far? Help us improve:\n[1] Good [2] Fine [3] Bad [0] Skip\n? for shortcuts"
+            return .init(
+                ansi: menu + String(repeating: "\n", count: 12), width: change == "rename" && changed.value ? 110 : 100,
+                height: 12, cursorX: 0, cursorY: 1, cursorVisible: false, bracketedPaste: true, inCopyMode: copyMode.value, foregroundCommand: "agy"
+            )
+        }
+        let f = try await fixture(clock: { clock.value }, pluginID: "antigravity", inputGate: gate, skipRetryFeedback: { instance, claim, authorize in
+            try await AgentWorkflowRetryFeedback.skipIfPresent(
+                instance: instance, provider: core, gate: gate, claim: claim, capture: {
+                    captures.withValue { $0 += 1 }
+                    if captures.value == 2, !lostAcknowledgement {
+                        changed.setValue(true)
+                        copyMode.setValue(change == "copy")
+                    }
+                    return frame()
+                }, inspect: { instance }, authorize: authorize, send: { _, authorization in
+                    try gate.perform(claim) { try authorization.perform { writes.withValue { $0 += 1 } } }
+                    if lostAcknowledgement {
+                        throw AgentWorkflowError("Lost acknowledgement")
+                    }
+                }
+            )
+        })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f, at: clock.value)
+        let failed = try await failEntry(f, runID: run.id, reason: AgentWorkflowRetryPolicyTests.agyEOF, at: clock.value)
+        let call = try #require(failed.invocations.first), agent = try #require(call.instance)
+        let index = try #require(f.backend.observations.firstIndex { $0.matchesProcess(agent) })
+        f.backend.beforeScan = { [weak backend = f.backend] in
+            guard let backend else { return }
+            var live = backend.observations[index].instance(hostID: agent.hostID, id: agent.id)
+            AgentWorkflowComposerInspection.apply(frame(), composer: core.workflowComposer, to: &live)
+            backend.observations[index].readiness = writes.value > 0 && !lostAcknowledgement ? .ready : live.readiness
+            backend.observations[index].inputIssue = live.inputIssue
+            if change == "rename", changed.value {
+                backend.observations[index].displayName = "Renamed Agent"
+            }
+        }
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(writes.value == (lostAcknowledgement ? 1 : 0))
+        if lostAcknowledgement {
+            changed.setValue(true)
+            copyMode.setValue(change == "copy")
+        }
+        try await f.service.checkActiveRuns()
+        if change == "copy" {
+            #expect(writes.value == (lostAcknowledgement ? 1 : 0))
+            #expect((await f.store.feedbackClaim(for: call.id) != nil) == !lostAcknowledgement)
+        }
+        copyMode.setValue(false)
+        for _ in 0..<3 {
+            clock.withValue { $0 = $0.addingTimeInterval(12) }
+            try await f.service.checkActiveRuns()
+        }
+        #expect(writes.value == 1)
+        #expect(try await f.store.snapshot().runs[0].status == (lostAcknowledgement ? .paused : .running))
+        #expect(await f.store.feedbackClaim(for: call.id) == nil)
+    }
+
+    @Test(arguments: ["pause", "end", "draft", "process", "conversation", "directory", "capability", "capabilities", "human"])
     func feedbackWriteIsRevokedBeforeLaunch(_ action: String) async throws {
         let timestamp = Date()
-        let f = try await fixture(clock: { timestamp }, pluginID: "antigravity", inputGate: .init())
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(clock: { timestamp }, pluginID: "antigravity", inputGate: gate)
         defer { try? FileManager.default.removeItem(at: f.root) }
         let run = try await start(f, at: timestamp)
         let failed = try await failEntry(f, runID: run.id, reason: AgentWorkflowRetryPolicyTests.agyEOF, at: timestamp)
@@ -627,15 +738,30 @@ struct AgentWorkflowServiceTests {
         let authorization = try await f.store.authorizeFeedbackSkip(
             runID: run.id, invocationID: id, candidate: candidate, configuration: .init(), now: timestamp
         )
+        let claim = try #require(await f.store.feedbackClaim(for: id))
         if action == "pause" {
             _ = try await f.service.pause(runID: run.id, expectedRevision: current.revision)
         } else if action == "end" {
             _ = try await f.service.end(runID: run.id, expectedRevision: current.revision)
+        } else if action == "human" {
+            _ = gate.admitEdit(paneID: agent.paneID)
         } else {
-            f.backend.observations[index].readiness = .draft
+            switch action {
+            case "process": f.backend.observations[index].processRuntimeID = "replacement"
+            case "conversation": f.backend.observations[index].conversationID = UUID().uuidString
+            case "directory": f.backend.observations[index].workingDirectory = "/other"
+            case "capability": f.backend.observations[index].capabilityIssue = "No longer supported"
+            case "capabilities": f.backend.observations[index].capabilities = nil
+            default: f.backend.observations[index].readiness = .draft
+            }
             _ = try await f.service.refreshInstancesCatalog()
         }
-        #expect(throws: AgentWorkflowError.self) { try authorization.perform { Issue.record("Unexpected key") } }
+        #expect(throws: AgentWorkflowError.self) {
+            try gate.perform(claim) { try authorization.perform { Issue.record("Unexpected key") } }
+        }
+        await #expect(throws: AgentWorkflowError.self) {
+            try await f.store.authorizeFeedbackSkip(runID: run.id, invocationID: id, candidate: candidate, configuration: .init(), now: timestamp)
+        }
     }
 
     @Test(arguments: ["pause", "end", "restart", "uncertain", "permanent", "expired"], [false, true])

@@ -234,6 +234,7 @@
 
         @ObservationIgnored private lazy var agentForkService = makeAgentForkService()
         @ObservationIgnored lazy var agentRestartService = makeAgentRestartService()
+        @ObservationIgnored var agentPromptMonitor: AgentPromptMonitor?
 
         private func makeAgentForkService() -> AgentForkService {
             AgentForkService(

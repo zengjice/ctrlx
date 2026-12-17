@@ -54,7 +54,7 @@ extension AppCoordinator {
                 throw AgentRestartError(issue)
             }
         }
-        var prompts: Set<AgentStartupPrompt> = [.skipUpdate]
+        var prompts: Set<AgentPromptAction> = [.skipUpdate, .skipFeedback]
         if instance.workingDirectory == paths.orbieDirectory.path, orbie?.record?.messageIDs.last == message.id {
             prompts.insert(.trustFolder)
         }
@@ -117,27 +117,32 @@ extension AppCoordinator {
     }
 
     func handleAutomaticResumePrompt(
-        _ original: AgentWorkflowInstance, pending: Set<AgentStartupPrompt>, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
-        validate: @escaping @MainActor @Sendable () async throws -> Void, authorizeFolder: AgentStartupPrompt.AuthorizeFolder? = nil,
+        _ original: AgentWorkflowInstance, pending: Set<AgentPromptAction>, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
+        validate: @escaping @MainActor @Sendable () async throws -> Void, authorizeFolder: AgentPromptAction.AuthorizeFolder? = nil,
         authorizeTrust: AgentWorkflowAutoResume.AuthorizeTrust? = nil
-    ) async throws -> AgentStartupPrompt? {
-        guard let registry = pluginRegistry, let provider = registry.core(original.pluginID) as? any AgentWorkflowProviding else {
-            throw AgentRestartError("The Agent plugin is unavailable.")
-        }
-        return try await AgentStartupPrompt.handleIfPresent(original: original, provider: provider, pending: pending, authorizeFolder: authorizeFolder, gate: gate, claim: claim, validate: validate, capture: { [weak self] in
+    ) async throws -> AgentPromptAction? {
+        guard let provider = pluginRegistry?.core(original.pluginID) as? any AgentPromptProviding else { return nil }
+        return try await AgentPromptAction.handleIfPresent(original: original, provider: provider, pending: pending, authorizeFolder: authorizeFolder, authorize: { action in
+            action == .trustFolder ? try await authorizeTrust?() : nil
+        }, gate: gate, claim: claim, validate: validate, capture: { [weak self] in
             guard let self else { throw CancellationError() }
-            guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true, onlyPaneID: original.paneID) else {
-                throw AgentWorkflowInspectionUnavailable()
-            }
-            guard let current = detected[original.paneID], current.pluginID == original.pluginID else { return nil }
-            let captured: (binding: AgentProcessBinding, info: PaneInfo)
-            do { captured = try await captureAgentBinding(paneID: original.paneID, detected: current) }
-            catch is AgentForkError { throw AgentWorkflowInspectionUnavailable() }
-            let terminal = try await tmuxService.captureAgentTerminal(paneID: original.paneID, identity: captured.binding.workspacePane)
-            return .init(binding: captured.binding, directory: captured.info.currentPath, terminal: terminal)
-        }, send: { [weak self] action, snapshot, claim in
+            return try await captureAgentPrompt(paneID: original.paneID)
+        }, send: { [weak self] action, snapshot, claim, authorization in
             guard let self else { throw CancellationError() }
-            try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, authorizeTrust: authorizeTrust)
+            try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, authorization: authorization)
         })
+    }
+
+    func captureAgentPrompt(paneID: String) async throws -> AgentPromptAction.Snapshot? {
+        guard let registry = pluginRegistry else { return nil }
+        guard let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true, onlyPaneID: paneID) else {
+            throw AgentWorkflowInspectionUnavailable()
+        }
+        guard let current = detected[paneID] else { return nil }
+        let captured: (binding: AgentProcessBinding, info: PaneInfo)
+        do { captured = try await captureAgentBinding(paneID: paneID, detected: current) }
+        catch is AgentForkError { throw AgentWorkflowInspectionUnavailable() }
+        let terminal = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: captured.binding.workspacePane)
+        return .init(binding: captured.binding, directory: captured.info.currentPath, terminal: terminal)
     }
 }

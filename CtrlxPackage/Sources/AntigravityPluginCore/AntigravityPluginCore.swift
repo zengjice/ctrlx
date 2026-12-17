@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowRetryFeedbackProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery {
+public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentPromptProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore
@@ -256,6 +256,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowRetryFe
         let survey = rows.dropFirst(error + 1).dropLast().joined()
         let expected = "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip"
         return survey.filter { !$0.isWhitespace } == expected.filter { !$0.isWhitespace }
+    }
+
+    public nonisolated func promptAction(in lines: [String], directory _: String) -> AgentPromptAction? {
+        isSkippableRetryFeedback(lines) ? .skipFeedback : nil
     }
 
     public nonisolated func workflowTranscript(conversationID: String, nativeTurnID: String, prompt: String, candidate: String) -> any AgentWorkflowTranscriptParser {
