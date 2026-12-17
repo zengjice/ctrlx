@@ -128,6 +128,7 @@ actor AgentReplyMonitor {
     private let verifyFinalTranscript: Bool
     private let matchesAnswer: @Sendable (PluginWorkflowEvent, String) -> Bool
     private let activityChanged: (@Sendable (AgentReplyContext, AgentActivitySnapshot) async throws -> AgentMessage?)?
+    private let verificationRecovered: (@Sendable (AgentReplyContext, AgentWorkflowInstance) async throws -> Void)?
     private var watches: [UUID: Watch] = [:]
     private var activityDrains: [UUID: ActivityRecovery] = [:]
 
@@ -144,6 +145,7 @@ actor AgentReplyMonitor {
         prepareTranscript: (@Sendable (AgentReplyContext, any AgentWorkflowProviding, AgentWorkflowTranscriptFile) async throws -> Void)? = nil,
         matchesAnswer: @escaping @Sendable (PluginWorkflowEvent, String) -> Bool = { _, _ in true },
         activityChanged: (@Sendable (AgentReplyContext, AgentActivitySnapshot) async throws -> AgentMessage?)? = nil,
+        verificationRecovered: (@Sendable (AgentReplyContext, AgentWorkflowInstance) async throws -> Void)? = nil,
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.state = state
@@ -158,6 +160,7 @@ actor AgentReplyMonitor {
         self.prepareTranscript = prepareTranscript
         self.matchesAnswer = matchesAnswer
         self.activityChanged = activityChanged
+        self.verificationRecovered = verificationRecovered
         self.onFailure = onFailure
     }
 
@@ -321,6 +324,7 @@ actor AgentReplyMonitor {
             var inspectionDeadline: ContinuousClock.Instant?
             var missingDeadline: ContinuousClock.Instant?
             var nextInspection = clock.now
+            var inspected: AgentWorkflowInstance?
             var partialEnd: (outcome: AgentWorkflowTranscriptOutcome, version: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd)?
             var publishedActivity: [AgentTurnActivity] = []
             var activityWriteFailed = false
@@ -368,6 +372,7 @@ actor AgentReplyMonitor {
                         guard live.matchesBinding(current) else {
                             throw AgentWorkflowError("The Agent identity changed while verifying its final answer.")
                         }
+                        inspected = live
                         nextInspection = clock.now.advanced(by: .seconds(10))
                     }
                     guard isCurrent(id, token: token, revision: revision) else { continue }
@@ -533,6 +538,13 @@ actor AgentReplyMonitor {
                             } catch let error as CocoaError where error.code == .fileNoSuchFile {
                                 // A new file may be briefly absent during rotation.
                             }
+                        }
+                        if
+                            let verificationRecovered, let inspected, inspected.matchesBinding(current),
+                            try await file.isAtCompleteBoundary(at: context.candidate.transcriptPath) {
+                            guard isCurrent(id, token: token, revision: revision) else { continue }
+                            try await verificationRecovered(context, inspected)
+                            guard isCurrent(id, token: token, revision: revision) else { continue }
                         }
                         try await Task.sleep(for: .milliseconds(200))
                     } else {

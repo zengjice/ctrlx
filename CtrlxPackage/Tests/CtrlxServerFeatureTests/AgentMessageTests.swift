@@ -10,6 +10,89 @@ import Testing
 
 @MainActor
 struct AgentMessageTests {
+    @Test(arguments: [false, true])
+    func recoveredInspectionClearsOnlyTheTemporaryWarning(restart: Bool) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let message = try await savedReply(f)
+        try await f.interaction.store.update(message.id) {
+            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: "turn", transcriptPath: message.nativeEvent?.transcriptPath ?? "", text: message.prompt)
+            $0.issue = restart ? AgentWorkflowInspectionUnavailable().localizedDescription : nil
+        }
+        let available = LockIsolated(restart)
+        f.inspectReply = { instance in
+            guard available.value else { throw AgentWorkflowInspectionUnavailable() }
+            return instance
+        }
+        try await f.restartInteraction()
+        if !restart {
+            for _ in 0..<100 {
+                if try await f.interaction.store.message(message.id)?.issue != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let issue = try #require(try await f.interaction.store.message(message.id)?.issue)
+            #expect(issue.contains("temporarily unavailable") && !issue.contains("Handoffs"))
+            available.setValue(true)
+        }
+        for _ in 0..<100 {
+            if try await f.interaction.store.message(message.id)?.issue == nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let saved = try #require(try await f.interaction.store.message(message.id))
+        #expect(saved.status == .running && saved.issue == nil)
+        #expect(saved.answer == nil && saved.completedAt == nil)
+        #expect(f.writes.isEmpty)
+        try await f.cleanup()
+    }
+
+    @Test(arguments: ["same-conversation", "resumed", "uncertain", "other-error", "unaccepted", "other-conversation", "other-pane", "other-candidate"])
+    func inspectionRecoveryPreservesUnrelatedOrUncertainIssues(scenario: String) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let message = try await savedReply(f)
+        try await f.interaction.store.update(message.id) {
+            $0.issue = scenario == "other-error" ? "The submitted write could not be confirmed." : AgentWorkflowInspectionUnavailable.messageWaitReason
+            if scenario == "uncertain" {
+                $0.status = .uncertain
+            }
+            if scenario == "unaccepted" {
+                $0.nativeEvent = nil
+            }
+            if scenario == "other-candidate", let native = $0.nativeEvent {
+                $0.nativeEvent = .init(kind: native.kind, nativeTurnID: "other-turn", transcriptPath: native.transcriptPath, text: native.text)
+            }
+        }
+        let before = try #require(try await f.interaction.store.message(message.id))
+        var live = message.instance
+        if scenario == "resumed" {
+            var observation = AgentWorkflowObservation(live)
+            observation.processID += 1
+            observation.processRuntimeID = "resumed"
+            live = observation.instance(hostID: live.hostID, id: live.id)
+        }
+        if scenario == "other-conversation" {
+            live.conversationID = UUID().uuidString
+        }
+        if scenario == "other-pane" {
+            live.workspacePane = .init(serverID: live.workspacePane.serverID, sessionID: live.workspacePane.sessionID, windowID: live.workspacePane.windowID, paneID: UUID())
+        }
+        let context = try AgentReplyContext(id: message.id, instance: message.instance, prompt: message.prompt, candidate: #require(message.nativeEvent))
+        try await f.interaction.store.clearInspectionIssue(for: context, instance: live)
+        let after = try #require(try await f.interaction.store.message(message.id))
+        if ["same-conversation", "resumed"].contains(scenario) {
+            #expect(after.issue == nil)
+            var expected = before
+            expected.issue = nil
+            #expect(after == expected)
+        } else {
+            #expect(after == before)
+        }
+        #expect(f.writes.isEmpty)
+        try await f.cleanup()
+    }
+
     @Test
     func targetBecomingBusyDuringHandoffValidationIsNotWritten() async throws {
         let f = try await AgentInteractionTestSupport()

@@ -3145,8 +3145,15 @@ without any open panel or active Workflow. Temporary scan failures use the same
 200 ms retry interval and 60-second budget as process inspection; a failed scan
 does not permit reuse of the old directory. The production scanner reports an
 unavailable tmux/ps snapshot as `AgentWorkflowInspectionUnavailable`; a successful
-empty snapshot still means no Agents were found. Missing runtime verification times out and retains
-an unverified result; refreshing Orbie/Orbiters can retry saved evidence without
+empty snapshot still means no Agents were found. After a verification pass reaches
+a complete, current transcript boundary without a temporary failure, the monitor
+clears only that candidate's temporary warning on its accepted, running message.
+An identity precheck alone does not clear a warning while event synchronization
+or final inspection still fails. This includes warnings saved before a Host
+restart or Agent Resume. Temporary warnings never replace an uncertain submission
+or another verification error, and one message's recovery does not clear another's.
+Uncertain writes and other verification failures remain visible. Missing runtime
+verification times out and retains an unverified result; refreshing Orbie/Orbiters can retry saved evidence without
 resending input. A verified native failure ends the message immediately with its
 original reason, without waiting for a successful transcript. Workflow retains
 its existing wait policy.
@@ -3157,8 +3164,11 @@ idle native summary, a matching complete log tail and stable file/summary revisi
 A newer explicit input can close an earlier turn's span; recovery uses that
 earlier turn's own final response, preserving each reply's attribution after a
 busy follow-up. A visible terminal interruption applies only to the latest turn.
-Workflow handoff still requires its matching Stop, and incomplete turns remain
-unverified.
+If a later explicit input closed an earlier span without its own final response,
+the stable idle snapshot ends that old wait as interrupted, without adopting a
+later answer or resending input. Workflow also treats this as an interruption,
+never a successful handoff. Workflow handoff still requires its matching Stop;
+the latest incomplete turn continues waiting for native completion.
 
 Orbie and Orbiters automatically try **Exit and Resume** for a verified final
 reply/native failure matching a known login-expiry message. Rules cover Codex and

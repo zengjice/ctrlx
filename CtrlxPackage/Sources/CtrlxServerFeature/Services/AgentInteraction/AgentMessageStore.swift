@@ -331,6 +331,16 @@ actor AgentMessageStore {
         try save(message)
     }
 
+    func clearInspectionIssue(for context: AgentReplyContext, instance: AgentWorkflowInstance) throws {
+        guard
+            var message = try message(context.id), message.status == .running,
+            message.instance.matchesConversation(context.instance), message.instance.matchesConversation(instance),
+            message.nativeEvent == context.candidate,
+            AgentWorkflowInspectionUnavailable.isMessageWaitReason(message.issue) else { return }
+        message.issue = nil
+        try save(message)
+    }
+
     func updateActivity(_ activity: AgentActivitySnapshot, for context: AgentReplyContext) throws -> AgentMessage? {
         guard
             var message = try message(context.id), message.isPending,

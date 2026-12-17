@@ -10,6 +10,83 @@ import Testing
 
 @MainActor
 struct AntigravityReplyRecoveryTests {
+    @Test(arguments: [true, false])
+    func unansweredWorkflowTurnCannotSucceedFromALaterReply(ordinary: Bool) async throws {
+        let outcomes = LockIsolated<[AgentWorkflowTranscriptOutcome]>([])
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "antigravity", processID: 42, processRuntimeID: "fixture", workspacePane: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: UUID().uuidString, displayName: "Fixture", workingDirectory: "/fixture", capabilities: .init(maximumInputBytes: 1_000), readiness: .ready)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-closed-turn-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("transcript.jsonl")
+        try Data((#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Task"}"# + "\n").utf8).write(to: file)
+        let synchronize: (@Sendable (UUID) async throws -> Void)? = ordinary ? { @Sendable _ in } : nil
+        let monitor = AgentReplyMonitor(state: { context in .init(isPending: true, instance: context.instance) }, completed: { _, _, outcome, _, _ in outcomes.withValue { $0.append(outcome) } }, waiting: { _, reason, _ in Issue.record(Comment(rawValue: reason)) }, inspect: { $0 }, synchronizeRecovery: synchronize, verifyFinalTranscript: !ordinary, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .init(read: { _, _, _ in .init(answer: nil, idle: true, isLatestTurn: false) })
+        } operation: {
+            await monitor.verify(.init(id: UUID(), instance: instance, prompt: "Task", candidate: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: file.path, text: "Task")), provider: AntigravityPluginCore(sidecar: EchoPluginCore()))
+            try await wait { !outcomes.value.isEmpty }
+            #expect(outcomes.value.count == 1)
+            guard case .interrupted = outcomes.value.first else {
+                Issue.record("An unanswered old turn must not provide a successful handoff")
+                return
+            }
+        }
+        await monitor.shutdown()
+    }
+
+    @Test(arguments: ["transcript.jsonl", "transcript_full.jsonl"], [false, true])
+    func laterExplicitInputReleasesAnUnansweredLegacyWait(fileName: String, resumed: Bool) async throws {
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let f = try await AgentInteractionTestSupport()
+            do {
+                f.replyProvider = { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) }
+                _ = try f.create(UUID(), pluginID: "antigravity", title: "Chat", directory: f.root.path)
+                let instance = try #require(try await f.catalog.snapshot(refresh: true).first)
+                let path = f.root.appendingPathComponent("brain/\(instance.conversationID)/.system_generated/logs/\(fileName)")
+                try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+                var message = AgentMessage(instance: instance, text: "Original")
+                message.status = .running
+                message.issue = AgentWorkflowInspectionUnavailable().localizedDescription
+                message.nativeEvent = .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: path.path, text: message.prompt)
+                try await f.interaction.store.insert(message)
+                let rows: [[String: Any]] = [
+                    ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": message.prompt],
+                    ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Working", "tool_calls": [["name": "run_command"]]],
+                    ["step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Later input"],
+                    ["step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Later reply", "tool_calls": []],
+                ]
+                try rows.reduce(into: Data()) { data, row in
+                    try data.append(JSONSerialization.data(withJSONObject: row))
+                    data.append(10)
+                }.write(to: path)
+                var db: OpaquePointer?
+                try #require(sqlite3_open(f.root.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
+                defer { sqlite3_close(db) }
+                try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(instance.conversationID)','CASCADE_RUN_STATUS_IDLE',0,4,'r1');", nil, nil, nil) == SQLITE_OK)
+                if resumed {
+                    f.observations[0].processID += 1
+                    f.observations[0].processRuntimeID = "resumed"
+                }
+                try await f.restartInteraction()
+                try await wait { try await f.interaction.store.message(message.id)?.status == .failed }
+                let settled = try #require(try await f.interaction.store.message(message.id))
+                #expect(settled.answer == nil && settled.completedAt != nil)
+                #expect(settled.issue?.contains("later input") == true)
+                #expect(settled.instance == instance && settled.nativeEvent == message.nativeEvent)
+                #expect(try await f.interaction.chatInputStatus(for: instance.agentID).pending == nil)
+                #expect(try await f.interaction.availability(instance.agentID) == nil)
+                #expect(f.writes.isEmpty)
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
     @Test(arguments: [true, false], ["transcript.jsonl", "transcript_full.jsonl"])
     func onlyOrdinaryMessagesRecoverSuccessWithoutStop(ordinary: Bool, fileName: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-native-recovery-\(UUID())")
@@ -81,7 +158,9 @@ struct AntigravityReplyRecoveryTests {
                 try await f.interaction.receive(event(.submitted, turn: 0, text: message.prompt), peer: peer)
                 try await wait { try await f.interaction.store.message(id)?.status == .running }
                 f.observations[0].readiness = .busy
+                try await wait { try await f.catalog.snapshot(refresh: true).first?.readiness == .busy }
                 let busy = try #require(try await f.catalog.snapshot(refresh: true).first)
+                #expect(busy.readiness == .busy)
                 var receipts: [UUID] = []
                 rows += try record(["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Original reply", "tool_calls": []])
                 for index in 1...followUps {
@@ -108,6 +187,7 @@ struct AntigravityReplyRecoveryTests {
                 #expect(try await f.interaction.availability(instance.agentID) == nil)
                 for receipt in receipts {
                     let accepted = try #require(try await f.interaction.store.message(receipt))
+                    #expect(accepted.issue == nil)
                     #expect(accepted.status == .succeeded && accepted.answer == nil)
                 }
                 try await f.interaction.receive(event(.stopCandidate, turn: 0, text: "Original reply"), peer: peer)

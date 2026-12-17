@@ -86,9 +86,16 @@ actor AgentMessageService {
             await self?.notifyCompletion(context.id)
         }, waiting: { [store] context, reason, temporary in
             try await store.update(context.id) { message in
-                guard message.isPending else { return }
-                message.issue = reason
-                if !temporary {
+                guard
+                    message.isPending, message.instance.matchesConversation(context.instance),
+                    message.nativeEvent == context.candidate else { return }
+                if temporary {
+                    guard
+                        message.status == .running,
+                        message.issue == nil || AgentWorkflowInspectionUnavailable.isMessageWaitReason(message.issue) else { return }
+                    message.issue = AgentWorkflowInspectionUnavailable.messageWaitReason
+                } else {
+                    message.issue = reason
                     message.status = .uncertain
                 }
             }
@@ -97,6 +104,8 @@ actor AgentMessageService {
             try await self.synchronizeReplyEvents(id)
         }, activityChanged: { [store] context, activity in
             try await store.updateActivity(activity, for: context)
+        }, verificationRecovered: { [store] context, live in
+            try await store.clearInspectionIssue(for: context, instance: live)
         }, onFailure: onFailure)
         for message in try await store.recoverableReplies() {
             // A process restart is never evidence that a saved write was unsent.

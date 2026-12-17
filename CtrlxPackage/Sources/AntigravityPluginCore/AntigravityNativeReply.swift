@@ -33,7 +33,13 @@ extension AntigravityPluginCore: AgentNativeReplyVerifying {
                 return .interrupted("The native Antigravity turn was interrupted.")
             }
         }
-        return snapshot.answer.flatMap { $0.isEmpty ? nil : .succeeded($0) }
+        if let answer = snapshot.answer, !answer.isEmpty {
+            return .succeeded(answer)
+        }
+        if !snapshot.isLatestTurn {
+            return .interrupted("This Antigravity turn was continued by a later input before its final answer could be verified. Its message was not sent again.")
+        }
+        return nil
     }
 
     static func isInterrupted(_ lines: [String]) -> Bool {

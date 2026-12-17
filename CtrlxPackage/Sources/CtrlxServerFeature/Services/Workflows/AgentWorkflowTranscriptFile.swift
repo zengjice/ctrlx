@@ -305,6 +305,12 @@
             readRevision.isCurrent(at: path)
         }
 
+        func isAtCompleteBoundary(at path: String) throws -> Bool {
+            let info = try fileInfo()
+            return !locating && !readingStart && pending.retained.isEmpty && buffered.isEmpty
+                && offset == UInt64(info.st_size) && stillAtPath(path)
+        }
+
         /// Seek only after the submission was correlated with this file version.
         func start(at proof: VerifiedSubmission) async throws -> Bool {
             guard let start = proof.nativeStart, proof.isCurrent else { return false }

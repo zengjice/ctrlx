@@ -96,6 +96,25 @@ struct AntigravityNativeReplyTests {
         }
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func unansweredTurnClosesOnlyAfterLaterInputAndNativeIdle(latest: Bool, idle: Bool) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .init(read: { _, _, _ in .init(answer: nil, idle: idle, isLatestTurn: latest) })
+        } operation: {
+            let result = try await core.recoverNativeReply(conversationID: UUID().uuidString, nativeTurnID: "step-0", transcriptPath: "/fixture")
+            if idle, !latest {
+                guard case let .interrupted(reason) = result else {
+                    Issue.record("A closed unanswered turn must release its old wait without adopting a later answer")
+                    return
+                }
+                #expect(reason.contains("later input"))
+            } else {
+                #expect(result == nil)
+            }
+        }
+    }
+
     @Test
     func menuCursorIgnoresUserPromptsAboveTheNativeMenu() {
         #expect(AntigravityPluginCore.selectedMenuIndex(["> Old task", "Question", "> 2. Two"]) == 2)
