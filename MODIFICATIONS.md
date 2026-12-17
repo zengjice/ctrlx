@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.42 — Workflow templates and approval gates
+
+- Start Workflows from scenario templates and pause at human approval gates
+  before handing work to downstream steps.
+- Let Orbie choose or fork Agent conversations for an individual Workflow run.
+- Improve Agent Chat quick actions and default presentation. Recover delayed
+  Antigravity permission prompts and replies after follow-ups sent while busy.
+- Keep long notes scrollable in iOS sheets.
+
 ## 3.1.41 — Review saved Workflow replies
 
 - Review a saved reply from an uncertain background Workflow step and confirm
