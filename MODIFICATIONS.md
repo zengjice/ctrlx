@@ -7,6 +7,13 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.44 — Agent restart and chat recovery
+
+- Restart and resume Agents in stopped terminal panes on tmux 3.8.
+- Clear temporary Agent Chat warnings after reply verification recovers.
+- Stop waiting for an unanswered Antigravity request once later input closes
+  that turn. Replies stay with their original requests.
+
 ## 3.1.43 — Agent recovery and room notes
 
 - Keep the existing terminal pane when restarting an Agent. Reject delayed
