@@ -8,6 +8,66 @@ import Testing
 
 @MainActor @Suite(.serialized)
 struct RoomNotesKeyboardTests {
+    @Test("New and saved notes keep the same toolbar layout and copy unsaved drafts")
+    func consistentEditorToolbar() async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.continuousClock = ContinuousClock()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            let panel = try await f.open(newNote: true)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            let editor = try #require(Self.editor(panel.contentView))
+            let identifiers = ["agent-note-add-images", "agent-note-editor-done", "agent-note-editor-copy", "agent-note-editor-delete", "agent-note-editor-save"]
+            let controls = try identifiers.map { try #require(Self.node($0, in: panel)) }
+            #expect(!Self.enabled(controls[2]) && !Self.enabled(controls[3]))
+            editor.insertText("An unsaved draft", replacementRange: .init(location: 0, length: 0))
+            try await Self.wait { Self.enabled(controls[1]) && Self.enabled(controls[2]) }
+            let before = try controls.map { try #require($0 as? NSAccessibilityElementProtocol).accessibilityFrame() }
+            #expect(zip(before, before.dropFirst()).allSatisfy { $0.maxX <= $1.minX })
+            let selector = NSSelectorFromString("accessibilityPerformPress")
+            let method = try #require(controls[2].method(for: selector))
+            #expect(unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(controls[2], selector))
+            try await Self.wait { copied?.plainText == "An unsaved draft" }
+            #expect(f.store.notes(for: f.scope).isEmpty && panel.firstResponder === editor)
+            try Self.command("s", code: 1, in: panel)
+            try await Self.wait { f.store.notes(for: f.scope).count == 1 && Self.enabled(Self.node("agent-note-editor-delete", in: panel)) }
+            let after = try identifiers.map { try #require(Self.node($0, in: panel) as? NSAccessibilityElementProtocol).accessibilityFrame() }
+            #expect(zip(before, after).allSatisfy { abs($0.minX - $1.minX) < 1 && abs($0.midY - $1.midY) < 1 })
+            #expect(Self.editor(panel.contentView) === editor && panel.isVisible)
+        }
+    }
+
+    @Test("Moving a Notes panel keeps it above its parent and preserves its position across modes and reopening")
+    func movablePanelKeepsPositionAndStacking() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            let panel = try await f.open(newNote: true)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            #expect(panel.isMovable && panel.parent === f.parent)
+            let parentFrame = f.parent.frame
+            let level = panel.level
+            let origin = NSPoint(x: panel.frame.minX + 45, y: panel.frame.minY - 30)
+            panel.setFrameOrigin(origin)
+            await f.controller.show(scope: f.scope, access: f.store.access(for: f.scope), title: "Fixture", newNote: false)
+            try await Self.wait { Self.editor(panel.contentView) == nil }
+            #expect(panel.frame.origin == origin && f.parent.frame == parentFrame)
+            #expect(panel.parent === f.parent && f.parent.childWindows?.contains(panel) == true && panel.level == level)
+            try Self.command("j", code: 38, in: panel)
+            try await Self.wait { !panel.isVisible }
+            await f.controller.show(scope: f.scope, access: f.store.access(for: f.scope), title: "Fixture", newNote: true)
+            #expect(f.controller.window === panel && panel.frame.origin == origin)
+            #expect(panel.parent === f.parent && panel.isVisible && panel.level == level)
+        }
+    }
+
     @Test("Long notes scroll to the last line and remain editable in the bounded Mac panel", arguments: [false, true])
     func longNoteScrolling(existing: Bool) async throws {
         try await withDependencies {
@@ -338,6 +398,12 @@ struct RoomNotesKeyboardTests {
     private static func attribute(_ name: String, _ object: NSObject) -> Any? {
         let selector = NSSelectorFromString(name)
         return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+    }
+
+    private static func enabled(_ object: NSObject?) -> Bool {
+        let selector = NSSelectorFromString("isAccessibilityEnabled")
+        guard let object, let method = object.method(for: selector) else { return false }
+        return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
     }
 
     private static func nodes(_ object: NSObject) -> [NSObject] {

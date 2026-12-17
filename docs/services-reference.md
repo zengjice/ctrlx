@@ -1449,6 +1449,27 @@ The shared Mac/iOS **Fork** panel offers Codex, Claude Code and Antigravity in
 verified, attributed history followed by the continuation instruction. Existing
 same-Agent native Fork and Quick Fork remain unchanged.
 
+An Antigravity native Fork can copy the original steps into its database while
+starting a new public transcript at the next step. For Context Fork and handoff,
+the Host follows verified native parent references (up to 16 ancestors) within
+the same Gemini root. Each ancestor contributes only the public log entries it
+owns through the inclusive fork point. The Host checks the conversation and
+trajectory IDs, copied native steps and public log coverage. Committed native
+errors may be absent from the log. Missing or ambiguous ancestry, changed
+history or an active ancestor blocks the handoff with an explanation before
+creating a target. Wait for the original conversation to settle or restore its
+local history, then reopen Fork.
+
+The joined history keeps the original item and conversation IDs. Normal
+explicit-turn filtering, full-log recovery, deduplication and context selection
+apply across the whole branch. A line cursor still refers to the current
+conversation's transcript. A Fork with no new turns can receive incremental
+continuation from its verified inherited history; missing or changed native
+frontiers still block delivery. Tool-result states are checked against native
+steps, including recovered and cross-Fork results; a failed tool cannot become
+successful because its public output contains a zero exit code. Live Chat and
+native Fork use their existing paths.
+
 A newly launched Claude target can report SessionStart before creating its first
 transcript. Only a confirmed missing-history result may be treated as empty for
 that first handoff; native pane/process/conversation identity is still verified
@@ -1467,7 +1488,13 @@ Older Hosts omit the return-target list and retain their original Fork UI.
 Return targets must still have their original persistent pane and verified
 native conversation, be idle, and have no conflicting message, question or
 Workflow. The original exported frontier must remain on the active native
-branch. Closed tabs, changed conversations, rewinds and compactions that make
+branch. Its native identity, content and execution state are saved before portable
+history is merged; losing an ancestor cannot move that boundary backwards.
+Both frontier and overlapping-item checks require the execution state to match,
+so a completed tool result rewound to an incomplete call blocks continuation.
+Older snapshots without a saved
+frontier must prove one owned by the target itself; inherited-only history
+requires a fresh handoff. Closed tabs, changed conversations, rewinds and compactions that make
 this frontier unverifiable are refused; they never silently become a fresh
 conversation. Use a new-conversation handoff for those cases. Accepted native
 receipts and stable source item keys track delivered history across returns;

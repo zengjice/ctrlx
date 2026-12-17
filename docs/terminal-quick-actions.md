@@ -373,6 +373,12 @@ is cancelled. Existing per-image and note-size limits still apply.
 The editor's Copy and **Save & Close** actions are matching icon-only buttons:
 two documents for Copy and a downward arrow into a tray for saving and closing.
 They retain accessible labels and Mac tooltips.
+New and saved notes share the same toolbar order: Add Images, Status, Copy,
+Delete, then Save & Close. Copy works on an unsaved draft; Delete becomes
+available after its first save. On Mac, drag the note window by its title or
+the empty part of its header. It stays above its owning workbench window and
+keeps its position when switching between the list and editor or reopening it
+for the same Room.
 After the editor successfully copies a note, a **Copied** bubble appears above
 the Copy button and its icon briefly changes to a checkmark on Mac and iOS.
 The feedback clears after two seconds; another click restarts that interval.
@@ -428,11 +434,13 @@ lower-right button shows a hollow circle, clock, or filled checkmark for the
 current state. The first click keeps the note in the active list with a
 **Pending Acceptance** label and gray paper (red while its reminder is due); the second moves it to Done. The editor and card
 context menu offer the same next-state action alongside Copy.
-New notes show the same **Active** status button immediately left of **Save & Close**.
+New notes show the same **Active** status button in the shared editor toolbar.
 It is disabled for an empty draft. Clicking it saves the new note and advances to
 **Pending Acceptance** (or **Done** on an older Host supporting only completion).
 Saving normally keeps the default **Active** status. A failed save or status change
 keeps the draft available for retry without creating a second note.
+If another device deletes an open note, its status becomes **Unavailable** and
+cannot be changed; the editor keeps its draft available to copy.
 Changing status saves any editor changes first. Done moves the note out of the active list;
 it never deletes text or images. **Delete Note** in the editor and **Delete** in
 the card context menu permanently remove a saved note, including its images,

@@ -133,12 +133,19 @@ public struct RoomNotesView: View {
                     Button { changeFilter(showingDone: false) } label: { Symbols.chevronLeft.image }
                         .help("Show active notes").accessibilityLabel("Show Active Notes")
                 }
-                Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Room Notes")).font(.headline)
-                    Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 10) {
+                    Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Room Notes")).font(.headline)
+                        Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
                 }
-                Spacer()
+                .contentShape(Rectangle())
+                #if os(macOS)
+                    .gesture(WindowDragGesture())
+                    .help("Drag to move Notes")
+                #endif
                 if editing {
                     Button { Task { await showList() } } label: { Symbols.rectangleStack.image }
                         .help("Show Notes").accessibilityLabel("Show Notes")
@@ -367,6 +374,7 @@ public struct RoomNotesView: View {
                 }
             }
             HStack(spacing: 6) {
+                let note = notes.first(where: { $0.id == noteID })
                 Menu {
                     Button("Photo Library…") { chooseImages(photos: true) }
                     Button("Choose image files…") { chooseImages(photos: false) }
@@ -379,44 +387,39 @@ public struct RoomNotesView: View {
                 .accessibilityLabel("Add Images")
                 .accessibilityIdentifier("agent-note-add-images")
                 .disabled(!access.supportsImages() || !didLoad || loading || importingImages || choosingImages)
-                if let note = notes.first(where: { $0.id == noteID }) {
-                    statusButton(note)
-                    Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
-                        Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
-                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless).disabled(!hasContent)
-                    .help(copyFeedbackID == nil ? "Copy Note" : "Copied").accessibilityLabel("Copy Note")
-                    .accessibilityValue(copyFeedbackID == nil ? "" : "Copied")
-                    .accessibilityIdentifier("agent-note-editor-copy")
-                    .overlay(alignment: .top) {
-                        if copyFeedbackID != nil {
-                            Label("Copied", symbol: .checkmark)
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(.regularMaterial, in: Capsule())
-                                .fixedSize().offset(y: -36)
-                                .allowsHitTesting(false)
-                                .accessibilityIdentifier("agent-note-copy-feedback")
-                                .transition(.opacity)
-                        }
-                    }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copyFeedbackID)
-                    Button(role: .destructive) { deleting = note } label: {
-                        Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Delete Note").accessibilityLabel("Delete Note")
-                    .accessibilityIdentifier("agent-note-editor-delete")
-                    .disabled(importingImages)
+                statusButton(note)
+                Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
+                    Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless).disabled(!hasContent)
+                .help(copyFeedbackID == nil ? "Copy Note" : "Copied").accessibilityLabel("Copy Note")
+                .accessibilityValue(copyFeedbackID == nil ? "" : "Copied")
+                .accessibilityIdentifier("agent-note-editor-copy")
+                .overlay(alignment: .top) {
+                    if copyFeedbackID != nil {
+                        Label("Copied", symbol: .checkmark)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.regularMaterial, in: Capsule())
+                            .fixedSize().offset(y: -36)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("agent-note-copy-feedback")
+                            .transition(.opacity)
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copyFeedbackID)
+                Button(role: .destructive) { deleting = note } label: {
+                    Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("Delete Note").accessibilityLabel("Delete Note")
+                .accessibilityIdentifier("agent-note-editor-delete")
+                .disabled(note == nil || importingImages)
                 Spacer()
                 #if os(macOS)
                     Text("Esc saves and closes").font(.caption).foregroundStyle(.secondary)
                 #endif
-                if noteID == nil {
-                    statusButton(nil)
-                }
                 Button { Task { _ = await finish(animated: true) } } label: {
                     Label("Save & Close", symbol: .trayAndArrowDown).labelStyle(.iconOnly)
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -431,14 +434,17 @@ public struct RoomNotesView: View {
     }
 
     private func statusButton(_ note: RoomNoteSummary?) -> some View {
+        let unavailable = noteID != nil && note == nil
         let status = note?.status ?? .active
-        return Button { Task { await advanceStatus(note) } } label: { Label(status.title, symbol: status.symbol) }
+        let title = unavailable ? "Unavailable" : status.title
+        let hint = unavailable ? "This note is no longer available. You can still copy your draft." : nextStatus(for: note).actionTitle
+        return Button { Task { await advanceStatus(note) } } label: { Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol) }
             .buttonStyle(.bordered).tint(.secondary)
-            .disabled(!canChangeStatus || !hasContent || loading || importingImages || choosingImages)
-            .help(nextStatus(for: note).actionTitle)
+            .disabled(unavailable || !canChangeStatus || !hasContent || loading || importingImages || choosingImages)
+            .help(hint)
             .accessibilityLabel("Note Status")
-            .accessibilityValue(status.title)
-            .accessibilityHint(nextStatus(for: note).actionTitle)
+            .accessibilityValue(title)
+            .accessibilityHint(hint)
             .accessibilityIdentifier("agent-note-editor-done")
     }
 
