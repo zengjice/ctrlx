@@ -138,6 +138,10 @@ extension AntigravityPluginCore {
                     verifiedResumes = verifiedResumes.filter { panes.contains($0.key) }
                 }
                 for pane in panes {
+                    if await self?.hasNativeForm(pane) == true {
+                        observed.removeValue(forKey: pane)
+                        continue
+                    }
                     guard let origin = await host.eventOrigin(paneID: pane) else { continue }
                     let known = await self?.knowsDefaultConfiguration(origin.conversationID) == true
                     let process = origin.runtimeID + ":" + origin.conversationID

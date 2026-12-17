@@ -1,12 +1,14 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Testing
 @testable import AntigravityPluginCore
 
 private actor FormHost: PluginHost {
-    let lines: [String]
+    var lines: [String]
     var batches: [[PluginTmuxKey]] = []
+    var acceptsPermissionKeys = true
     init(_ lines: [String]) {
         self.lines = lines
     }
@@ -15,8 +17,22 @@ private actor FormHost: PluginHost {
         lines
     }
 
+    func setLines(_ lines: [String]) {
+        self.lines = lines
+    }
+
     func sendKeys(sessionID: String, _ keys: [PluginTmuxKey]) {
         batches.append(keys)
+    }
+
+    func sendPermissionKeys(sessionID _: String, _ keys: [PluginTmuxKey]) -> Bool {
+        guard acceptsPermissionKeys else { return false }
+        batches.append(keys)
+        return true
+    }
+
+    func rejectPermissionKeys() {
+        acceptsPermissionKeys = false
     }
 
     func setProjects(_: [AgentProject]) { }
@@ -33,6 +49,55 @@ private extension AntigravityPluginCore {
 }
 
 struct AntigravityFormDeliveryTests {
+    @Test(arguments: ["current", "missingEvidence", "replaced", "amended", "policyChanged", "navigated", "deliveryRefused"])
+    func automaticFallbackRechecksNativeEvidenceAndTheMenu(scenario: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let lines = ["Reason: the auto-run safety check did not reach a decision", "Requesting permission for:", "  printf fixture", "Run this command?", "> 1. Yes, run command", "2. Allow conversation", "3. Always allow", "4. No, cancel", "↑/↓ Navigate"]
+        let host = FormHost(lines)
+        if scenario == "deliveryRefused" {
+            await host.rejectPermissionKeys()
+        }
+        let native = try #require(AntigravityNativePermissionContext(payload: [
+            "conversationId": AntigravityNativePermissionFixtures.conversationID,
+            "artifactDirectoryPath": "/private/fixture/brain/\(AntigravityNativePermissionFixtures.conversationID)", "stepIdx": 2,
+        ], callID: AntigravityNativePermissionFixtures.callID))
+        let form = AntigravityNativeForm(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "run_command", permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(lines, tool: "run_command"), nativePermission: native, inconclusiveAutoReview: true)
+        await core.seed(form, host: host)
+        await withDependencies {
+            $0[AntigravityNativePermissionClient.self].isInconclusiveAutoReview = { _, _ in
+                if scenario == "replaced" {
+                    await core.seed(.init(requestID: "replacement", conversationID: "conversation", sequence: 2, callID: "replacement", nativeTool: "run_command", permission: true, questions: .init(questions: [])), host: host)
+                } else if scenario == "amended" {
+                    await host.setLines(lines.map { $0 == "  printf fixture" ? "  printf amended" : $0 })
+                } else if scenario == "policyChanged" {
+                    await host.setLines(lines.map { $0.hasPrefix("Reason:") ? "Reason: explicit Ask rule" : $0 })
+                } else if scenario == "navigated" {
+                    await host.setLines(lines.map { $0 == "> 1. Yes, run command" ? "1. Yes, run command" : $0 == "4. No, cancel" ? "> 4. No, cancel" : $0 })
+                }
+                return scenario != "missingEvidence"
+            }
+        } operation: {
+            #expect(await core.autoApprovePermission(sessionID: "%1", requestID: "request") == (scenario == "current"))
+            #expect(await core.autoApprovePermission(sessionID: "%1", requestID: "request") == false)
+        }
+        #expect(await host.batches == (scenario == "current" ? [[.enter]] : []))
+        if scenario == "deliveryRefused" {
+            #expect(await core.deliverNativeForm(sessionID: "%1", requestID: "request", .permission(decision: .allow, appliedSuggestionID: nil)))
+            #expect(await host.batches == [[.enter]])
+        }
+        await core.shutdown()
+    }
+
+    @Test
+    func visibleFallbackTextAloneCannotAuthorizeAForm() async {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let host = FormHost(["Reason: the auto-run safety check did not reach a decision", "Run this command?", "> 1. Yes, run command", "4. No, cancel"])
+        await core.seed(.init(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "run_command", permission: true, questions: .init(questions: [])), host: host)
+        #expect(await core.autoApprovePermission(sessionID: "%1", requestID: "request") == false)
+        #expect(await host.batches.isEmpty)
+        await core.shutdown()
+    }
+
     @Test
     func concurrentViewerAnswersCannotSubmitTheQuestionTwice() async throws {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())

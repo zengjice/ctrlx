@@ -56,7 +56,8 @@
 
     private func makeDispatcher(
         _ recorder: DispatchRecorder,
-        yolo: Bool = false
+        yolo: Bool = false,
+        autoApprovalSucceeds: Bool = true
     ) -> PluginEventDispatcher {
         PluginEventDispatcher(
             onState: { pluginID, sessionID, state, tmuxPane, projectPath, permissionMode in
@@ -84,6 +85,7 @@
                     sessionID: sessionID,
                     requestID: requestID
                 ))
+                return autoApprovalSucceeds
             },
             onAppAction: { action, _, _, _ in
                 await recorder.recordAction(action)
@@ -225,6 +227,17 @@
             #expect(states.first?.state == .working)
             // The notification is suppressed for the silent approval.
             #expect(notifications.isEmpty)
+        }
+
+        @Test("a declined native fallback retains its manual form and notification")
+        func declinedAutomaticPermissionStaysVisible() async {
+            let recorder = DispatchRecorder()
+            let dispatcher = makeDispatcher(recorder, yolo: true, autoApprovalSucceeds: false)
+            let state = AgentState.awaitingPermission(.init(title: "Run command", description: "fixture", isAutoApprovable: true), requestID: "request")
+            await dispatcher.dispatch(.init(pluginID: "antigravity", sessionID: "conversation", state: state, notification: .init(title: "Permission", body: "Review the native action", kind: .approval), tmuxPane: "%1"))
+            #expect(await recorder.states.last?.state == state)
+            #expect(await recorder.notifications.count == 1)
+            #expect(await recorder.autoApprovals.count == 1)
         }
 
         @Test("an auto-approvable permission WITHOUT yolo opens the form and does not auto-approve")

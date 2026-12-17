@@ -55,9 +55,44 @@ private extension AntigravityPluginCore {
         self.host = host
         startNativeStateObservation()
     }
+
+    func setObservationPermission(_ visible: Bool) {
+        nativeForms["%1"] = visible ? .init(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "run_command", permission: true, questions: .init(questions: [])) : nil
+    }
 }
 
 struct AntigravityStateObservationTests {
+    @Test(.timeLimit(.minutes(1)))
+    func clearingAFormRestoresTheUnchangedNativeWorkingRevision() async throws {
+        try await withDependencies {
+            $0[AntigravityNativeStateClient.self].workingRevision = { _, _ in "4:fixture-time" }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: MockSidecarForObservation())
+            let host = StateObservationHost(replaceDuringSnapshot: false)
+            await core.startObservationFixture(host)
+            for _ in 0..<100 {
+                if await !host.events.isEmpty {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(await host.events.count == 1)
+            await core.setObservationPermission(true)
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(await host.events.count == 1)
+            await core.setObservationPermission(false)
+            for _ in 0..<100 {
+                if await host.events.count == 2 {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(await host.events.count == 2)
+            #expect(await host.events.last?.state == .working)
+            await core.shutdown()
+        }
+    }
+
     @Test(arguments: ["idle", "working", "replaced", "changed", "unavailable", "form"])
     func idleReconciliationRequiresTheSameProcessAndNativeRevision(kind: String) async throws {
         let reads = LockIsolated(0)

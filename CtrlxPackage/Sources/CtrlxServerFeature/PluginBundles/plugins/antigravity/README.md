@@ -50,12 +50,21 @@ underlined targets. Explicit reinstall refreshes same-version native skills.
   waits for both fields to match; no prompt or `/effort` command is injected.
   Fixed-effort models have no Effort buttons. Model IDs, names and available
   efforts come from the native catalog.
+  The Mac/iOS Fork panel displays the native model family name (for example,
+  `Gemini 4 Neon`) alongside the source effort. Its internal canonical `-low`
+  family ID does not select low effort: Fork resolves the source effort to the
+  exact native variant (for example, `gemini-4-neon-xhigh`).
   Existing workflow variant IDs remain valid: an omitted effort preserves the
   ID's native variant, while an explicit effort takes precedence.
 - Exit and Resume / workspace recovery using `agy --conversation`, preserving
   verified model, effort, mode, agent and safety options. A custom
   `ANTIGRAVITY_GEMINI_DIR` is retained. Recovery verifies the native SQLite file
   before allowing the original process to exit.
+  An idle Resume does not need to submit another message to register its native
+  identity. The Host verifies the new process's unique locked native presence
+  handle in its effective Gemini root and saves the current PID/incarnation.
+  Recovery remains pending when ownership or the identity write is unavailable;
+  it never substitutes the launch arguments for current-session evidence.
 - Per-pane YOLO mode uses the native `PreToolUse` hook decision `auto_approve`.
   The updated Host verifies the hook process, current conversation and pane, waits
   for earlier ingress updates, then reads that pane's current YOLO setting. Each
@@ -64,8 +73,27 @@ underlined targets. Explicit reinstall refreshes same-version native skills.
   keeps its native interaction. A missing/old Host or unverified identity never
   grants approval. Bridge 0.1.5 is required: update the Host, reinstall the native
   CtrlX plugin; restart an older CLI at a safe task boundary if needed.
-  Changing YOLO does not answer an existing permission dialog. A verified dialog
-  can be answered explicitly through the remote form introduced in bridge 0.2.0.
+  The initial Hook reply cannot answer an already displayed permission dialog.
+  A verified dialog can be answered through the remote form introduced in bridge 0.2.0.
+  In native `auto` mode, agy can run its safety classifier after the hook and
+  ask again when that classifier has no verdict. The Host recognizes this
+  fallback from the pending native step-format-0 record, including its cause,
+  exact conversation/step/tool call, original command and decision history.
+  It also requires a single pending native permission and the complete displayed
+  command to match that record (including ordinary terminal wrapping).
+  With current YOLO enabled it uses the existing verified native menu to approve
+  **once**, after re-reading that record and checking the unchanged menu. It never
+  selects a conversation or persistent allow rule. Explicit Ask/Deny, force-ask
+  hooks, substantive safety denials, truncated/multiline commands, unknown record
+  formats and missing evidence
+  remain manual. Terminal text alone cannot authorize this fallback. A refused
+  or stale delivery retains the manual form and notification.
+  Permission-menu discovery follows the current tool request rather than
+  expiring after 15 seconds; polling slows after that initial interval. Matching
+  completion/cancellation, a new turn, a verified process replacement/exit or
+  plugin shutdown ends it. Native completion/answer evidence can retire the
+  watcher when a completion hook is lost. Unavailable process/native evidence
+  is preserved as unknown. The existing question-notification fallback is unchanged.
 - The installed native plugin includes CtrlX CLI, file-link, browser and iOS
   skills from the application's bundled skill source.
   Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared
@@ -283,7 +311,15 @@ CTRLX_AGY_NATIVE_PLUGIN_MAINTENANCE=1 python3 -m unittest discover \
 CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover \
   -s plugins/antigravity/tests -p test_native_bridge.py -v
 ./scripts/unit-tests.sh -- --no-parallel --filter 'Antigravity'
+CTRLX_AGY_NATIVE_IDENTITY_TESTS=1 ./scripts/unit-tests.sh -- --no-parallel \
+  --filter 'AntigravityProcessSessionReaderTests|AntigravityIdentityRecoveryTests'
 ```
+
+The opt-in native identity test uses an isolated HOME/Gemini root, a fixture-only
+key and a closed loopback proxy. It seeds a local error transcript, resumes it in
+an idle native TUI without installing CtrlX hooks, verifies its presence handle,
+then checks `/new` changes the discovered UUID while argv still names the old
+conversation. It does not operate personal accounts, the installed App or HK.
 
 The native plugin-maintenance test installs an old version, updates to the bundled
 version, checks status and uninstalls using the real agy plugin manager in both

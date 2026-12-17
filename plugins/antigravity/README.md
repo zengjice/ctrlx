@@ -73,8 +73,27 @@ underlined targets. Explicit reinstall refreshes same-version native skills.
   keeps its native interaction. A missing/old Host or unverified identity never
   grants approval. Bridge 0.1.5 is required: update the Host, reinstall the native
   CtrlX plugin; restart an older CLI at a safe task boundary if needed.
-  Changing YOLO does not answer an existing permission dialog. A verified dialog
-  can be answered explicitly through the remote form introduced in bridge 0.2.0.
+  The initial Hook reply cannot answer an already displayed permission dialog.
+  A verified dialog can be answered through the remote form introduced in bridge 0.2.0.
+  In native `auto` mode, agy can run its safety classifier after the hook and
+  ask again when that classifier has no verdict. The Host recognizes this
+  fallback from the pending native step-format-0 record, including its cause,
+  exact conversation/step/tool call, original command and decision history.
+  It also requires a single pending native permission and the complete displayed
+  command to match that record (including ordinary terminal wrapping).
+  With current YOLO enabled it uses the existing verified native menu to approve
+  **once**, after re-reading that record and checking the unchanged menu. It never
+  selects a conversation or persistent allow rule. Explicit Ask/Deny, force-ask
+  hooks, substantive safety denials, truncated/multiline commands, unknown record
+  formats and missing evidence
+  remain manual. Terminal text alone cannot authorize this fallback. A refused
+  or stale delivery retains the manual form and notification.
+  Permission-menu discovery follows the current tool request rather than
+  expiring after 15 seconds; polling slows after that initial interval. Matching
+  completion/cancellation, a new turn, a verified process replacement/exit or
+  plugin shutdown ends it. Native completion/answer evidence can retire the
+  watcher when a completion hook is lost. Unavailable process/native evidence
+  is preserved as unknown. The existing question-notification fallback is unchanged.
 - The installed native plugin includes CtrlX CLI, file-link, browser and iOS
   skills from the application's bundled skill source.
   Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared

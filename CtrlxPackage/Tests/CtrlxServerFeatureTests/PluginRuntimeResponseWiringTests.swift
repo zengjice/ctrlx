@@ -1,7 +1,7 @@
 #if os(macOS)
     import CtrlxNetworking
-    import Foundation
     import CtrlxPluginProtocol
+    import Foundation
     import Testing
     @testable import CtrlxServerFeature
 
@@ -44,7 +44,10 @@
         private func makeDispatcher(_ recorder: StateRecorder, yolo: Bool) -> PluginEventDispatcher {
             PluginEventDispatcher(
                 onState: { _, sid, state, _, _, _ in await recorder.recordState(sid, state) },
-                onAutoApprove: { _, sid, rid in await recorder.recordApproval(sid, rid) },
+                onAutoApprove: { _, sid, rid in
+                    await recorder.recordApproval(sid, rid)
+                    return true
+                },
                 isYoloModeEnabled: { _ in yolo }
             )
         }

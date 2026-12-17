@@ -31,6 +31,7 @@
         private let onSetProjects: SetProjectsSink
         private let onSendText: SendTextSink
         private let onSendKeys: SendKeysSink
+        private let onPermissionKeys: @Sendable (String, String, [PluginTmuxKey]) async -> Bool
         private let onAgentPanes: AgentPanesSink
         private let captureObservedPeer: @Sendable (PluginEventOrigin) async -> PluginIngressPeer?
         private let captureTerminal: @Sendable (String) async -> [String]?
@@ -44,6 +45,7 @@
             onSetProjects: @escaping SetProjectsSink = { _, _ in },
             onSendText: @escaping SendTextSink = { _, _, _ in },
             onSendKeys: @escaping SendKeysSink = { _, _, _ in },
+            onPermissionKeys: @escaping @Sendable (String, String, [PluginTmuxKey]) async -> Bool = { _, _, _ in false },
             onAgentPanes: @escaping AgentPanesSink = { _ in nil },
             captureObservedPeer: @escaping @Sendable (PluginEventOrigin) async -> PluginIngressPeer? = { _ in nil },
             captureTerminal: @escaping @Sendable (String) async -> [String]? = { _ in nil },
@@ -56,6 +58,7 @@
             self.onSetProjects = onSetProjects
             self.onSendText = onSendText
             self.onSendKeys = onSendKeys
+            self.onPermissionKeys = onPermissionKeys
             self.onAgentPanes = onAgentPanes
             self.captureOrigin = captureOrigin
             self.captureInvocation = captureInvocation
@@ -100,6 +103,10 @@
 
         public func sendKeys(sessionID: String, _ keys: [PluginTmuxKey]) async {
             await onSendKeys(pluginID, sessionID, keys)
+        }
+
+        public func sendPermissionKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> Bool {
+            await onPermissionKeys(pluginID, sessionID, keys)
         }
 
         public func terminalSnapshot(paneID: String) async -> [String]? {

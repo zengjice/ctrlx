@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowRetryFeedbackProviding, AgentSessionRenaming, PluginDeferredIngress {
+public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowRetryFeedbackProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
     public nonisolated let sidecar: any PluginCore

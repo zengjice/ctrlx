@@ -1,5 +1,7 @@
+import CSQLite
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Testing
 @testable import AntigravityPluginCore
@@ -57,6 +59,11 @@ private actor FormTranslationSidecar: PluginCore {
 private actor FormIngressHost: PluginHost {
     var lines: [String]?
     var events: [PluginEvent] = []
+    var origin: PluginEventOrigin?
+    var panes: [String]?
+    var snapshotCount = 0
+    var settled = false
+    var permissionKeys: [[PluginTmuxKey]] = []
 
     init(_ lines: [String]?) {
         self.lines = lines
@@ -66,8 +73,29 @@ private actor FormIngressHost: PluginHost {
         self.lines = lines
     }
 
+    func setOrigin(_ origin: PluginEventOrigin?) {
+        self.origin = origin
+    }
+
+    func setPanes(_ panes: [String]?) {
+        self.panes = panes
+    }
+
+    func setSettled() {
+        settled = true
+    }
+
+    func eventOrigin(paneID _: String) -> PluginEventOrigin? {
+        origin
+    }
+
+    func agentPanesIfAvailable() -> [String]? {
+        panes
+    }
+
     func terminalSnapshot(paneID _: String) -> [String]? {
-        lines
+        snapshotCount += 1
+        return lines
     }
 
     func emit(_ event: PluginEvent) {
@@ -76,6 +104,11 @@ private actor FormIngressHost: PluginHost {
 
     func setProjects(_: [AgentProject]) { }
     func sendKeys(sessionID _: String, _: [PluginTmuxKey]) { }
+    func sendPermissionKeys(sessionID _: String, _ keys: [PluginTmuxKey]) -> Bool {
+        permissionKeys.append(keys)
+        return true
+    }
+
     func sendText(sessionID _: String, _: String) { }
     func log(_: LogLine) { }
 }
@@ -111,11 +144,186 @@ enum NativeFormIngressKind: CaseIterable, Sendable {
 }
 
 struct AntigravityFormIngressTests {
-    private func frame(_ event: String, sequence: UInt64, permission: Bool = false, nativeTool: String? = nil) throws -> IngressFrame {
-        try .init(pluginID: "antigravity", context: ["TMUX_PANE": "%1"], payload: JSONSerialization.data(withJSONObject: [
-            "hookEventName": event, "sourceSequence": sequence, "conversationId": "conversation", "nativeTurnID": "step-0",
-            "toolCall": ["id": "call-\(sequence)", "name": nativeTool ?? (permission ? "run_command" : "ask_question"), "args": ["questions": [["question": "Which?", "options": ["One", "Two"]]]]],
-        ]))
+    private func frame(_ event: String, sequence: UInt64, permission: Bool = false, nativeTool: String? = nil, callID: String? = nil, nativeContext: Bool = false) throws -> IngressFrame {
+        var payload: [String: Any] = [
+            "hookEventName": event, "sourceSequence": sequence, "conversationId": nativeContext ? AntigravityNativePermissionFixtures.conversationID : "conversation", "nativeTurnID": "step-0",
+            "toolCall": ["id": callID ?? "call-\(sequence)", "name": nativeTool ?? (permission ? "run_command" : "ask_question"), "args": ["questions": [["question": "Which?", "options": ["One", "Two"]]]]],
+        ]
+        if nativeContext {
+            payload["artifactDirectoryPath"] = "/private/fixture/brain/\(AntigravityNativePermissionFixtures.conversationID)"
+            payload["stepIdx"] = 2
+        }
+        return try .init(pluginID: "antigravity", context: ["TMUX_PANE": "%1"], payload: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    private func waitForSnapshot(_ host: FormIngressHost) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await host.snapshotCount == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await host.snapshotCount > 0)
+    }
+
+    private func waitForEvents(_ host: FormIngressHost) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await host.events.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await host.events.isEmpty == false)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["inconclusive", "explicitAsk", "forceAsk", "hookAsk", "otherCommand"], [false, true])
+    func nativeRecordFlowsThroughTheFormAndAllowOnce(scenario: String, yolo: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-form-chain-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try frame("PreToolUse", sequence: 10, permission: true, callID: AntigravityNativePermissionFixtures.callID, nativeContext: true)
+        var payload = try #require(JSONSerialization.jsonObject(with: original.payload) as? [String: Any])
+        payload["artifactDirectoryPath"] = root.appendingPathComponent("brain/\(AntigravityNativePermissionFixtures.conversationID)").path
+        let context = try #require(AntigravityNativePermissionContext(payload: payload, callID: AntigravityNativePermissionFixtures.callID))
+        try FileManager.default.createDirectory(at: context.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoded: String = switch scenario {
+        case "explicitAsk": AntigravityNativePermissionFixtures.explicitAsk
+        case "forceAsk": AntigravityNativePermissionFixtures.forceAsk
+        case "hookAsk": AntigravityNativePermissionFixtures.hookAsk
+        default: AntigravityNativePermissionFixtures.inconclusive
+        }
+        let bytes = try #require(Data(base64Encoded: encoded))
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        var connection: OpaquePointer?
+        #expect(sqlite3_open(context.database.path, &connection) == SQLITE_OK)
+        let database = try #require(connection)
+        defer { sqlite3_close(database) }
+        #expect(sqlite3_exec(database, "CREATE TABLE steps(idx,step_type,status,step_format,step_payload); INSERT INTO steps VALUES(2,132,9,0,X'\(hex)')", nil, nil, nil) == SQLITE_OK)
+
+        let arrivals = AsyncStream<UInt64>.makeStream()
+        let published = AsyncStream<PluginEvent>.makeStream()
+        defer { arrivals.continuation.finish()
+            published.continuation.finish()
+        }
+        let sidecar = FormTranslationSidecar(arrivals.continuation)
+        let core = AntigravityPluginCore(sidecar: sidecar)
+        let host = FormIngressHost(AntigravityNativePermissionFixtures.lines.map {
+            scenario == "otherCommand" && $0 == "  " + AntigravityNativePermissionFixtures.command ? "  printf another-command" : $0
+        })
+        await core.setFormIngressHost(host)
+        try await withDependencies {
+            $0[AntigravityNativePermissionClient.self] = .liveValue
+        } operation: {
+            let nativeFrame = try IngressFrame(pluginID: "antigravity", context: original.context, payload: JSONSerialization.data(withJSONObject: payload))
+            let handled = await core.deferIngress(nativeFrame, emit: { event in
+                await host.emit(event)
+                if yolo, case let .awaitingPermission(permission, requestID) = event.state, permission.isAutoApprovable {
+                    #expect(await core.autoApprovePermission(sessionID: "%1", requestID: requestID))
+                    #expect(await core.autoApprovePermission(sessionID: "%1", requestID: requestID) == false)
+                }
+                published.continuation.yield(event)
+            })
+            #expect(handled)
+            let task = try #require(await core.pendingFormTask())
+            var arrival = arrivals.stream.makeAsyncIterator()
+            #expect(await arrival.next() == 10)
+            await sidecar.release(10)
+            var publication = published.stream.makeAsyncIterator()
+            let event = try #require(await publication.next())
+            guard case let .awaitingPermission(permission, _) = event.state else {
+                Issue.record("Native permission must reach the Host policy check")
+                await core.shutdown()
+                return
+            }
+            #expect(permission.isAutoApprovable == (scenario == "inconclusive"))
+            #expect(await host.permissionKeys == (yolo && scenario == "inconclusive" ? [[.enter]] : []))
+            await core.shutdown()
+            await task.value
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func nativeSettlementRetiresDetectionWithoutTheCompletionHook(published: Bool) async throws {
+        let arrivals = AsyncStream<UInt64>.makeStream()
+        defer { arrivals.continuation.finish() }
+        let sidecar = FormTranslationSidecar(arrivals.continuation)
+        let core = AntigravityPluginCore(sidecar: sidecar)
+        let host = FormIngressHost(published ? NativeFormIngressKind.permission.lines : nil)
+        await core.setFormIngressHost(host)
+        try await withDependencies {
+            $0[AntigravityNativePermissionClient.self].isSettled = { _ in await host.settled }
+        } operation: {
+            #expect(try await core.deferIngress(frame("PreToolUse", sequence: 10, permission: true, nativeContext: true), emit: { await host.emit($0) }))
+            let task = try #require(await core.pendingFormTask())
+            try await waitForSnapshot(host)
+            if published {
+                var iterator = arrivals.stream.makeAsyncIterator()
+                #expect(await iterator.next() == 10)
+                await sidecar.release(10)
+                try await waitForEvents(host)
+            }
+            await host.setSettled()
+            await task.value
+            #expect(await core.pendingFormTask() == nil)
+            #expect(await core.pendingFormRequest() == nil)
+        }
+        await core.shutdown()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func permissionDetectionSurvivesTheOldTimeout() async throws {
+        let arrivals = AsyncStream<UInt64>.makeStream()
+        defer { arrivals.continuation.finish() }
+        let sidecar = FormTranslationSidecar(arrivals.continuation)
+        let core = AntigravityPluginCore(sidecar: sidecar)
+        let host = FormIngressHost(nil)
+        await core.setFormIngressHost(host)
+        #expect(try await core.deferIngress(frame("PreToolUse", sequence: 10, permission: true), emit: { await host.emit($0) }))
+        let task = try #require(await core.pendingFormTask())
+        try await waitForSnapshot(host)
+        try await Task.sleep(for: .seconds(16))
+        #expect(await sidecar.pending.isEmpty)
+        #expect(await host.events.isEmpty)
+        #expect(await core.pendingFormRequest() == "conversation:step-0:call-10")
+        try await host.setLines(#require(NativeFormIngressKind.permission.lines))
+        var iterator = arrivals.stream.makeAsyncIterator()
+        #expect(await iterator.next() == 10)
+        await sidecar.release(10)
+        try await waitForEvents(host)
+        guard case let .awaitingPermission(_, requestID) = await host.events.last?.state else {
+            Issue.record("A late native permission must still be published")
+            await core.shutdown()
+            return
+        }
+        #expect(requestID == "conversation:step-0:call-10")
+        await core.shutdown()
+        await task.value
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["PostToolUse", "PreInvocation", "SessionStart", "Stop", "shutdown", "replacement", "exit"])
+    func pendingPermissionDetectionEndsWithItsOwner(scenario: String) async throws {
+        let arrivals = AsyncStream<UInt64>.makeStream()
+        defer { arrivals.continuation.finish() }
+        let core = AntigravityPluginCore(sidecar: FormTranslationSidecar(arrivals.continuation))
+        let host = FormIngressHost(nil)
+        let pane = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        func origin(_ runtime: String) -> PluginEventOrigin {
+            .init(pluginID: "antigravity", paneID: "%1", workspacePane: pane, conversationID: "conversation", processID: "1", runtimeID: runtime)
+        }
+        await host.setOrigin(origin("original"))
+        await core.setFormIngressHost(host)
+        #expect(try await core.deferIngress(frame("PreToolUse", sequence: 10, permission: true), emit: { await host.emit($0) }))
+        let task = try #require(await core.pendingFormTask())
+        try await waitForSnapshot(host)
+        switch scenario {
+        case "shutdown": await core.shutdown()
+        case "replacement": await host.setOrigin(origin("replacement"))
+        case "exit":
+            await host.setOrigin(nil)
+            await host.setPanes([])
+        default:
+            _ = try await core.deferIngress(frame(scenario, sequence: 20, permission: true, callID: "call-10"), emit: { await host.emit($0) })
+        }
+        await task.value
+        #expect(await core.pendingFormTask() == nil)
+        #expect(await core.pendingFormRequest() == nil)
+        #expect(await host.events.allSatisfy { $0.state?.openForm == nil })
+        await core.shutdown()
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: NativeFormIngressKind.allCases, ["current", "cancelled", "replaced"])
@@ -144,7 +352,11 @@ struct AntigravityFormIngressTests {
         }
 
         await sidecar.release(10)
-        await firstTask.value
+        if scenario == "current", kind == .permission || kind == .fileEdit {
+            try await waitForEvents(host)
+        } else {
+            await firstTask.value
+        }
         if scenario == "cancelled" {
             #expect(await host.events.map(\.state) == [.working])
             #expect(await host.events.first?.notification == nil)
@@ -177,7 +389,9 @@ struct AntigravityFormIngressTests {
                 #expect(await core.pendingFormRequest() == "conversation:step-0:call-10")
             }
         }
-        #expect(await core.pendingFormTask() == nil)
+        let shouldRemain = scenario == "current" && (kind == .permission || kind == .fileEdit)
+        #expect(await (core.pendingFormTask() != nil) == shouldRemain)
         await core.shutdown()
+        await firstTask.value
     }
 }

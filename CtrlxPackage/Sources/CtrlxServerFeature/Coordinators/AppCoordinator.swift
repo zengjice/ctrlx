@@ -945,8 +945,9 @@
                         sessionID: sessionID,
                         requestID: requestID,
                         response: .permission(decision: .allow, appliedSuggestionID: nil),
-                        requiresOpenForm: false
-                    )
+                        requiresOpenForm: false,
+                        automatic: true
+                    ) ?? false
                 },
                 onAppAction: { [weak self] action, event, peer, origin in
                     await self?.handlePluginAppAction(action, event: event, peer: peer, origin: origin)
@@ -1269,7 +1270,10 @@
                     await self?.handlePluginSendText(pluginID: pluginID, sessionID: sessionID, text: text)
                 },
                 onSendKeys: { [weak self] pluginID, sessionID, keys in
-                    await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys)
+                    _ = await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys)
+                },
+                onPermissionKeys: { [weak self] pluginID, sessionID, keys in
+                    await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys) ?? false
                 },
                 onAgentPanes: { [weak self] pluginID in
                     await self?.handlePluginAgentPanes(pluginID: pluginID)
@@ -2604,27 +2608,35 @@
 
         // MARK: - Plugin Runtime Host Send Sinks
 
+        @discardableResult
         func deliverPluginResponse(
             pluginID: String,
             sessionID: String,
             requestID: String,
             response: AgentResponse,
             expectedWorkspacePane: WorkspacePaneIdentity? = nil,
-            requiresOpenForm: Bool = true
-        ) async {
-            guard currentPluginEventIsValid, let core = pluginRegistry?.core(pluginID), let pane = windowManager.paneStates[sessionID] else { return }
+            requiresOpenForm: Bool = true,
+            automatic: Bool = false
+        ) async -> Bool {
+            guard currentPluginEventIsValid, let core = pluginRegistry?.core(pluginID), let pane = windowManager.paneStates[sessionID] else { return false }
             let blocking: Bool = switch response {
             case .prompt,
                  .replyAfterStop: false
             default: requiresOpenForm
             }
             do {
-                let context = try PluginResponseContext(pluginID: pluginID, pane: pane, requestID: blocking ? requestID : nil, expectedWorkspacePane: expectedWorkspacePane)
-                await PluginResponseContext.$current.withValue(context) {
+                let context = try PluginResponseContext(pluginID: pluginID, pane: pane, requestID: blocking ? requestID : nil, expectedWorkspacePane: expectedWorkspacePane, requiresYolo: automatic)
+                return await PluginResponseContext.$current.withValue(context) {
+                    if automatic, let native = core as? any PluginAutomaticPermissionDelivery {
+                        let delivered = await native.autoApprovePermission(sessionID: sessionID, requestID: requestID)
+                        return delivered && self.currentPluginEventIsValid && self.windowManager.isYoloModeEnabled(for: sessionID)
+                    }
                     await core.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+                    return true
                 }
             } catch {
                 logger.info("Dropping retired Agent response: \(error)")
+                return false
             }
         }
 
@@ -2632,6 +2644,7 @@
             guard let pane = windowManager.paneStates[sessionID] else { throw PluginResponseContext.Failure.changed }
             let context = try captured ?? PluginResponseContext.current ?? PluginResponseContext(pluginID: pluginID, pane: pane, requestID: nil)
             try context.validate(pluginID: pluginID, paneID: sessionID, pane: pane)
+            guard !context.requiresYolo || windowManager.isYoloModeEnabled(for: sessionID) else { throw PluginResponseContext.Failure.changed }
             guard
                 currentPluginEventIsValid,
                 let live = windowManager.currentAgentBinding(forPane: sessionID),
@@ -2658,8 +2671,8 @@
         /// SendKeysSink → send a key sequence to the pane backing the session.
         /// Reuses the shared `TmuxKey` vocabulary (`PluginTmuxKey` is its alias)
         /// and the batching `send-keys` path (`TmuxService.sendKeystrokes`).
-        private func handlePluginSendKeys(pluginID: String, sessionID: String, keys: [PluginTmuxKey]) async {
-            guard !keys.isEmpty else { return }
+        private func handlePluginSendKeys(pluginID: String, sessionID: String, keys: [PluginTmuxKey]) async -> Bool {
+            guard !keys.isEmpty else { return false }
             do {
                 guard let pane = windowManager.paneStates[sessionID] else { throw PluginResponseContext.Failure.changed }
                 let context = try PluginResponseContext.current ?? PluginResponseContext(pluginID: pluginID, pane: pane, requestID: nil)
@@ -2668,8 +2681,10 @@
                     _ = try pluginInputIdentity(pluginID: pluginID, sessionID: sessionID, captured: context)
                     try launch()
                 }
+                return true
             } catch {
                 logger.warning("Plugin sendKeys failed for \(sessionID): \(error)")
+                return false
             }
         }
 
@@ -4134,14 +4149,16 @@
                         case let .awaitingPermission(permission, requestID) = session.state,
                         permission.isAutoApprovable {
                         let originalPane = winManager.paneStates[command.paneId]
-                        await self?.deliverPluginResponse(
+                        let delivered = await self?.deliverPluginResponse(
                             pluginID: session.pluginID,
                             sessionID: command.paneId,
                             requestID: requestID,
                             response: .permission(decision: .allow, appliedSuggestionID: nil),
-                            expectedWorkspacePane: command.expectedWorkspacePane
-                        )
+                            expectedWorkspacePane: command.expectedWorkspacePane,
+                            automatic: true
+                        ) ?? false
                         if
+                            delivered,
                             let originalPane,
                             let context = try? PluginResponseContext(pluginID: session.pluginID, pane: originalPane, requestID: requestID),
                             (try? context.validate(pluginID: session.pluginID, paneID: command.paneId, pane: winManager.paneStates[command.paneId])) != nil {

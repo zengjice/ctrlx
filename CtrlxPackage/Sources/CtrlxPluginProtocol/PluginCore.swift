@@ -72,6 +72,11 @@ public protocol PluginNativePermissionIngress: PluginCore {
     func finishNativePermission(requestID: String, autoApproved: Bool) async
 }
 
+/// Native fallbacks can decline a stale approval without hiding its manual form.
+public protocol PluginAutomaticPermissionDelivery: Sendable {
+    func autoApprovePermission(sessionID: String, requestID: String) async -> Bool
+}
+
 // MARK: - PluginHost
 
 /// The callback channel the app hands each core at `initialize`. `Sendable` so a
@@ -98,6 +103,8 @@ public protocol PluginHost: Sendable {
     /// Send a key sequence to the pane (e.g. `[.down, .down, .space, .enter]`).
     /// Used to drive in-terminal menus (AskUserQuestion, permission prompts).
     func sendKeys(sessionID: String, _ keys: [PluginTmuxKey]) async
+    /// A native automatic approval needs a delivery receipt before hiding its form.
+    func sendPermissionKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> Bool
 
     /// The tmux pane ids currently running THIS plugin's agent process (matched
     /// against the manifest's `process_names`). Legacy listing API: empty when
@@ -119,6 +126,10 @@ public protocol PluginHost: Sendable {
 }
 
 public extension PluginHost {
+    func sendPermissionKeys(sessionID _: String, _: [PluginTmuxKey]) async -> Bool {
+        false
+    }
+
     func emit(_ event: PluginEvent, origin: PluginEventOrigin?) async {
         await emit(event)
     }

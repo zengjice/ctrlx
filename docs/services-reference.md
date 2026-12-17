@@ -1028,7 +1028,14 @@ conversation switches and Host restarts while the exact process instance is
 still alive. Recovery is keyed by workspace pane, plugin, PID and process birth. Exiting or replacing the Agent clears its flag; the next
 Agent takes its own type's current default. The setting does not change native
 CLI permission flags. Plugin-declared auto-approvable permissions and agy's
-verified native `PreToolUse` decisions use it. The Codex bridge uses the
+verified native `PreToolUse` decisions use it. AGY's inconclusive native `auto`
+review can additionally use an allow-once fallback after corroborating the
+pending native record's cause, call identity, command and decision history.
+Explicit native policies and unknown evidence remain manual. Approval delivery
+rechecks YOLO at the input boundary; a refused delivery retains its form and
+notification. Native permission discovery follows the tool's lifetime, including
+late menus and completion with a lost hook. See `plugins/antigravity/README.md`.
+The Codex bridge uses the
 native `PermissionRequest` decision response with kernel identity and current
 Yolo revalidation. Version 1.1.1 waits for a slow decision on the original
 connection within the shared retry deadline. Lost native request

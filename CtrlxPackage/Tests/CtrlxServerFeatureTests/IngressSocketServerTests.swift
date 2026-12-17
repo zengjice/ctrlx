@@ -255,7 +255,10 @@
                 let core = EchoPluginCore()
                 let dispatcher = PluginEventDispatcher(
                     onState: { _, _, state, _, _, _ in states.withLock { $0.append(state) } },
-                    onAutoApprove: { _, _, _ in keys.withLock { $0 += 1 } },
+                    onAutoApprove: { _, _, _ in
+                        keys.withLock { $0 += 1 }
+                        return true
+                    },
                     isYoloModeEnabled: { _ in mode != "off" },
                     withCurrentEvent: { _, _, operation in
                         guard mode != "stale" else { return false }

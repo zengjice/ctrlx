@@ -113,7 +113,10 @@ struct AgentYoloDefaultsTests {
                 onState: { plugin, session, state, pane, path, _ in
                     await manager.applyState(pluginID: plugin, sessionID: session, state: state, tmuxPane: pane, projectPath: path)
                 },
-                onAutoApprove: { _, _, requestID in approvals.withValue { $0.append(requestID) } },
+                onAutoApprove: { _, _, requestID in
+                    approvals.withValue { $0.append(requestID) }
+                    return true
+                },
                 isYoloModeEnabled: { await manager.isYoloModeEnabled(for: $0) },
                 withCurrentEvent: { event, _, operation in
                     guard await manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: event.sessionID) != nil else { return false }

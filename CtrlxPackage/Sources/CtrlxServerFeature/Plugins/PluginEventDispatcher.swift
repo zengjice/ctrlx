@@ -53,7 +53,7 @@
             _ pluginID: String,
             _ sessionID: String,
             _ requestID: String
-        ) async -> Void
+        ) async -> Bool
 
         /// One discrete agent-blind Mac-side trigger (markdown suggestion, pane close…).
         public typealias AppActionSink = @Sendable (_ action: AppAction, _ event: PluginEvent, _ peer: PluginIngressPeer?, _ origin: PluginEventOrigin?) async -> Void
@@ -87,7 +87,7 @@
             onState: @escaping StateSink = { _, _, _, _, _, _ in },
             onNotification: @escaping NotificationSink = { _, _, _, _ in },
             onQuestions: @escaping @Sendable (PluginEvent) async -> Void = { _ in },
-            onAutoApprove: @escaping AutoApproveSink = { _, _, _ in },
+            onAutoApprove: @escaping AutoApproveSink = { _, _, _ in false },
             onAppAction: @escaping AppActionSink = { _, _, _, _ in },
             isYoloModeEnabled: @escaping AutoApproveCheck = { _ in false },
             onWorkflow: @escaping WorkflowSink = { _, _ in },
@@ -235,8 +235,8 @@
                 if
                     case let .awaitingPermission(permission, requestID) = state,
                     permission.isAutoApprovable,
-                    await isYoloModeEnabled(paneID) {
-                    await onAutoApprove(event.pluginID, paneID, requestID)
+                    await isYoloModeEnabled(paneID),
+                    await onAutoApprove(event.pluginID, paneID, requestID) {
                     effectiveState = .working
                     suppressNotification = true
                 }

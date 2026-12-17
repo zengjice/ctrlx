@@ -1,5 +1,6 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 
 struct AntigravityNativeForm: Sendable {
@@ -12,6 +13,8 @@ struct AntigravityNativeForm: Sendable {
     let questions: AskUserQuestionRequest
     var permissionSignature: String?
     var permissionSuggestions: [PermissionSuggestionOption] = []
+    var nativePermission: AntigravityNativePermissionContext?
+    var inconclusiveAutoReview = false
 }
 
 extension AntigravityPluginCore {
@@ -52,21 +55,69 @@ extension AntigravityPluginCore {
             return true
         }
         formTasks.removeValue(forKey: pane)?.cancel()
-        let form = AntigravityNativeForm(requestID: requestID, conversationID: conversation, sequence: payload["sourceSequence"] as? UInt64 ?? 0, callID: callID, nativeTool: name, permission: permission, questions: questions)
+        let form = AntigravityNativeForm(requestID: requestID, conversationID: conversation, sequence: payload["sourceSequence"] as? UInt64 ?? 0, callID: callID, nativeTool: name, permission: permission, questions: questions, nativePermission: permission ? .init(payload: payload, callID: callID, tool: name) : nil)
         nativeForms[pane] = form
         formTasks[pane] = Task { [weak self] in
             let deadline = ContinuousClock.now.advanced(by: .seconds(15))
-            while !Task.isCancelled, ContinuousClock.now < deadline {
-                if let lines = await host.terminalSnapshot(paneID: pane), permission ? Self.permissionDenyIndex(lines, tool: name) != nil : Self.questionPosition(lines, questions: questions) == 0 {
+            var origin: PluginEventOrigin?
+            var nextOriginCheck = ContinuousClock.now
+            var published = false
+            while !Task.isCancelled {
+                guard await self?.isCurrentNativeForm(form, pane: pane) == true else { return }
+                if ContinuousClock.now >= nextOriginCheck {
+                    let current = await host.eventOrigin(paneID: pane)
+                    let panes = await host.agentPanesIfAvailable()
+                    if
+                        let current, current.pluginID != Self.pluginID || current.conversationID != conversation
+                        || origin.map({ $0.runtimeID != current.runtimeID || !$0.workspacePane.isSamePane(as: current.workspacePane) }) == true {
+                        await self?.retireNativeForm(form, pane: pane)
+                        return
+                    }
+                    if let panes, !panes.contains(pane) {
+                        await self?.retireNativeForm(form, pane: pane)
+                        return
+                    }
+                    @Dependency(AntigravityNativePermissionClient.self) var native
+                    if let context = form.nativePermission, await native.isSettled(context) {
+                        await self?.retireNativeForm(form, pane: pane)
+                        return
+                    }
+                    origin = origin ?? current
+                    nextOriginCheck = ContinuousClock.now.advanced(by: .seconds(1))
+                }
+                if !published, let lines = await host.terminalSnapshot(paneID: pane), permission ? Self.permissionDenyIndex(lines, tool: name) != nil : Self.questionPosition(lines, questions: questions) == 0 {
                     await self?.emitNativeForm(frame, form: form, pane: pane, lines: lines, emit: emit)
+                    if !permission {
+                        return
+                    }
+                    published = await self?.isPublishedNativePermission(form, pane: pane) == true
+                }
+                if !permission, ContinuousClock.now >= deadline {
+                    // Preserve the question notification when inspection is unavailable.
+                    await self?.emitNativeQuestionAlert(frame, requestID: requestID, pane: pane, emit: emit)
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(100))
+                do {
+                    try await Task.sleep(for: !published && ContinuousClock.now < deadline ? .milliseconds(100) : .seconds(1))
+                } catch { return }
             }
-            // Preserve the existing question alert when terminal inspection is unavailable.
-            await self?.emitNativeQuestionAlert(frame, requestID: requestID, pane: pane, emit: emit)
         }
         return true
+    }
+
+    private func isCurrentNativeForm(_ form: AntigravityNativeForm, pane: String) -> Bool {
+        nativeForms[pane]?.requestID == form.requestID
+    }
+
+    private func isPublishedNativePermission(_ form: AntigravityNativeForm, pane: String) -> Bool {
+        isCurrentNativeForm(form, pane: pane) && nativeForms[pane]?.permissionSignature != nil
+    }
+
+    private func retireNativeForm(_ form: AntigravityNativeForm, pane: String) {
+        guard isCurrentNativeForm(form, pane: pane) else { return }
+        nativeForms.removeValue(forKey: pane)
+        nativeFormResponses.removeValue(forKey: pane)
+        formTasks.removeValue(forKey: pane)
     }
 
     private func emitNativeQuestionAlert(_ frame: IngressFrame, requestID: String, pane: String, emit: @Sendable (PluginEvent) async -> Void) async {
@@ -85,16 +136,26 @@ extension AntigravityPluginCore {
             !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID,
             let base = await sidecar.handleIngress(frame),
             !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID else { return }
-        formTasks.removeValue(forKey: pane)
+        if !form.permission {
+            formTasks.removeValue(forKey: pane)
+        }
         let suggestions = form.permission ? Self.permissionSuggestions(lines, tool: form.nativeTool) : []
+        @Dependency(AntigravityNativePermissionClient.self) var native
+        let inconclusive: Bool = if let context = form.nativePermission {
+            await native.isInconclusiveAutoReview(context, lines)
+        } else {
+            false
+        }
+        guard !Task.isCancelled, isCurrentNativeForm(form, pane: pane) else { return }
         if form.permission {
             nativeForms[pane]?.permissionSignature = Self.permissionSignature(lines, tool: form.nativeTool)
             nativeForms[pane]?.permissionSuggestions = suggestions
+            nativeForms[pane]?.inconclusiveAutoReview = inconclusive
         }
         await emit(.init(
             pluginID: Self.pluginID,
             sessionID: form.conversationID,
-            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: false, suggestions: suggestions), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
+            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: inconclusive, suggestions: suggestions), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
             notification: base.notification ?? (form.permission ? .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval) : nil),
             tmuxPane: pane,
             projectPath: base.projectPath,
@@ -121,13 +182,12 @@ extension AntigravityPluginCore {
     static func permissionDescription(_ lines: [String], tool: String) -> String {
         let endTitle = permissionTitle(tool: tool)
         guard let end = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == endTitle }) else { return "Review this action in the Antigravity terminal." }
-        let start: Int
-        if tool == "run_command", let marker = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") }) {
-            start = marker + 1
+        let start: Int = if tool == "run_command", let marker = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") }) {
+            marker + 1
         } else if let rule = lines[..<end].lastIndex(where: { !$0.isEmpty && $0.allSatisfy { $0 == "─" } }) {
-            start = rule + 1
+            rule + 1
         } else {
-            start = max(0, end - 8)
+            max(0, end - 8)
         }
         let text = lines[start..<end].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return String(text.prefix(2_000)) + "\n\nReview the full command or diff in the terminal if it is truncated."
@@ -164,7 +224,10 @@ extension AntigravityPluginCore {
         guard let denyIndex = permissionDenyIndex(lines, tool: tool) else { return nil }
         let title = permissionTitle(tool: tool)
         guard let end = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == title }) else { return nil }
-        let start = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") || (!$0.isEmpty && $0.allSatisfy { $0 == "─" }) }) ?? 0
+        var start = lines[..<end].lastIndex(where: { $0.contains("Requesting permission for:") || (!$0.isEmpty && $0.allSatisfy { $0 == "─" }) }) ?? 0
+        if tool == "run_command", let reason = lines[..<start].lastIndex(where: { $0.hasPrefix("Reason:") }) {
+            start = reason
+        }
         let footer = lines[(end + 1)...].firstIndex(where: { $0.contains("↑/↓ Navigate") }) ?? lines.endIndex
         return (start..<footer).map { index in
             let line = lines[index]
@@ -216,26 +279,7 @@ extension AntigravityPluginCore {
         guard let form = nativeForms[sessionID], form.requestID == requestID else { return false }
         guard nativeFormResponses[sessionID] != requestID else { return true }
         if form.permission {
-            guard
-                case let .permission(decision, suggestionID) = response, let host,
-                let lines = await host.terminalSnapshot(paneID: sessionID), let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
-                let signature = form.permissionSignature, signature == Self.permissionSignature(lines, tool: form.nativeTool),
-                let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1, nativeForms[sessionID]?.requestID == requestID, nativeFormResponses[sessionID] != requestID else { return true }
-            let target: Int
-            switch decision { case .allow:
-                if let suggestionID {
-                    guard
-                        form.permissionSuggestions.contains(where: { $0.id == suggestionID }),
-                        Self.permissionSuggestions(lines, tool: form.nativeTool).contains(where: { $0.id == suggestionID }),
-                        let choice = Int(suggestionID.dropFirst("native-choice-".count)), (2...3).contains(choice) else { return true }
-                    target = choice - 1
-                } else {
-                    target = 0
-                }
-            case .deny: target = denyIndex
-            case .denyWithFeedback: return true }
-            nativeFormResponses[sessionID] = requestID
-            await host.sendKeys(sessionID: sessionID, Self.paced(Array(repeating: .up, count: cursor - 1) + Array(repeating: .down, count: target) + [.enter]))
+            _ = await deliverNativePermission(form, pane: sessionID, response: response, automatic: false)
             return true
         }
         guard
@@ -271,6 +315,58 @@ extension AntigravityPluginCore {
                 }
             }
         }
+        return true
+    }
+
+    public func autoApprovePermission(sessionID: String, requestID: String) async -> Bool {
+        guard let form = nativeForms[sessionID], form.requestID == requestID, form.permission, form.nativeTool == "run_command", form.inconclusiveAutoReview else { return false }
+        return await deliverNativePermission(form, pane: sessionID, response: .permission(decision: .allow, appliedSuggestionID: nil), automatic: true)
+    }
+
+    private func deliverNativePermission(_ form: AntigravityNativeForm, pane: String, response: AgentResponse, automatic: Bool) async -> Bool {
+        let requestID = form.requestID
+        guard
+            case let .permission(decision, suggestionID) = response, let host,
+            let lines = await host.terminalSnapshot(paneID: pane), let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
+            let signature = form.permissionSignature, signature == Self.permissionSignature(lines, tool: form.nativeTool),
+            let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1,
+            nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
+        if automatic {
+            @Dependency(AntigravityNativePermissionClient.self) var native
+            guard
+                cursor == 1, let context = form.nativePermission, await native.isInconclusiveAutoReview(context, lines),
+                !Task.isCancelled, nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
+            // A user may amend the native menu while its persisted cause is read.
+            guard
+                let current = await host.terminalSnapshot(paneID: pane),
+                Self.permissionSignature(current, tool: form.nativeTool) == signature,
+                Self.selectedMenuIndex(current) == cursor,
+                nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
+        }
+        let target: Int
+        switch decision {
+        case .allow:
+            if let suggestionID {
+                guard
+                    form.permissionSuggestions.contains(where: { $0.id == suggestionID }),
+                    Self.permissionSuggestions(lines, tool: form.nativeTool).contains(where: { $0.id == suggestionID }),
+                    let choice = Int(suggestionID.dropFirst("native-choice-".count)), (2...3).contains(choice) else { return false }
+                target = choice - 1
+            } else {
+                target = 0
+            }
+        case .deny: target = denyIndex
+        case .denyWithFeedback: return false
+        }
+        nativeFormResponses[pane] = requestID
+        if automatic {
+            let delivered = await host.sendPermissionKeys(sessionID: pane, [.enter])
+            if !delivered, nativeForms[pane]?.requestID == requestID {
+                nativeFormResponses.removeValue(forKey: pane)
+            }
+            return delivered
+        }
+        await host.sendKeys(sessionID: pane, Self.paced(Array(repeating: .up, count: cursor - 1) + Array(repeating: .down, count: target) + [.enter]))
         return true
     }
 
