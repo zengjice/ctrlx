@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.43 — Agent recovery and room notes
+
+- Keep the existing terminal pane when restarting an Agent. Reject delayed
+  input from the previous process after the restart.
+- Verify Workflow submissions while the transcript is still growing. Recover
+  pending Codex folder-trust prompts and handle Agent prompts consistently.
+- Preserve Codex hook state across plugin upgrades and retain verified
+  Antigravity fork history when handing off context.
+- Use the same editor for room notes and allow dragging the Mac notes panel
+  by its header.
+
 ## 3.1.42 — Workflow templates and approval gates
 
 - Start Workflows from scenario templates and pause at human approval gates
