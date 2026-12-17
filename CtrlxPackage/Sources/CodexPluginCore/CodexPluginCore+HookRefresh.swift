@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxPluginProtocol
 import Foundation
 
@@ -24,8 +25,8 @@ extension CodexPluginCore {
             guard !disabled.enabled else {
                 throw AgentHookTrustError("Codex did not save the temporary hook setting.")
             }
-            try await toggleHook(original, enabled: true, terminal: terminal)
-            let persisted = try await reopenHook(original, terminal: terminal)
+            try await toggleHook(disabled, enabled: true, terminal: terminal)
+            let persisted = try await reopenHook(disabled, terminal: terminal)
             guard persisted.enabled else { throw AgentHookTrustError("Codex did not save the restored hook setting.") }
             needsRestore = false
             try await leaveHookDetails(terminal)
@@ -34,9 +35,9 @@ extension CodexPluginCore {
                 do {
                     let persisted = try await reopenHook(original, terminal: terminal)
                     if !persisted.enabled {
-                        try await toggleHook(original, enabled: true, terminal: terminal)
+                        try await toggleHook(persisted, enabled: true, terminal: terminal)
                     }
-                    guard try await reopenHook(original, terminal: terminal).enabled else {
+                    guard try await reopenHook(persisted, terminal: terminal).enabled else {
                         throw AgentHookTrustError("The hook is still disabled.")
                     }
                     try await leaveHookDetails(terminal)
@@ -68,7 +69,7 @@ extension CodexPluginCore {
             let lines = try await waitForHookScreen(terminal) { self.hookDetails($0) != nil }
             guard let index = selectedHookIndex(lines), selections.insert(index).inserted else { break }
             if let original, index == original.index {
-                guard let hook = selectedHook(lines), hook.matches(original), hook.canRefresh else {
+                guard let hook = selectedHook(lines), hook.matchesAfterReload(original), hook.canRefresh else {
                     throw AgentHookTrustError("The CtrlX hook changed during refresh. Check /hooks before trying again.")
                 }
                 return hook
@@ -78,7 +79,7 @@ extension CodexPluginCore {
             }
             try await terminal.perform(.press(.next, screen: lines))
         }
-        throw AgentHookTrustError("No enabled, trusted CtrlX UserPromptSubmit hook is available to refresh. Existing disabled hooks were kept off.")
+        throw AgentHookTrustError("No enabled, trusted CtrlX UserPromptSubmit hook with a complete command is available to refresh. Existing disabled hooks were kept off.")
     }
 
     private func toggleHook(_ original: HookHandler, enabled: Bool, terminal: AgentHookTrustTerminal) async throws {
@@ -164,13 +165,44 @@ extension CodexPluginCore {
             sourceStart < commandStart, commandStart < modeStart,
             rows.contains("Event UserPromptSubmit"),
             let trust = rows.first(where: { $0.hasPrefix("Trust ") }) else { return nil }
+        let path = hookCommandPath(lines)
         return HookHandler(
             index: index,
             enabled: selected.hasPrefix("› [x] "),
             source: rows[sourceStart..<commandStart].joined(separator: " "),
             command: rows[commandStart..<modeStart].joined(separator: " "),
-            canRefresh: trust == "Trust Trusted" && ["Source Plugin - ctrlx-hooks@ctrlx", "Source Plugin - ctrlx@ctrlx"].contains(rows[sourceStart..<commandStart].joined(separator: " ")) && rows.last == "space/enter toggle · esc back"
+            path: path,
+            canRefresh: path != nil && trust == "Trust Trusted" && ["Source Plugin - ctrlx-hooks@ctrlx", "Source Plugin - ctrlx@ctrlx"].contains(rows[sourceStart..<commandStart].joined(separator: " ")) && rows.last == "space/enter toggle · esc back"
         )
+    }
+
+    private nonisolated func hookCommandPath(_ lines: [String]) -> String? {
+        guard
+            let title = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "UserPromptSubmit hooks" }),
+            let start = lines.indices.dropFirst(title + 1).first(where: { lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("Command ") }),
+            let end = lines.indices.dropFirst(start + 1).first(where: { lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("Mode ") }),
+            let label = lines[start].range(of: "Command"),
+            let value = lines[start][label.upperBound...].firstIndex(where: { !$0.isWhitespace }) else { return nil }
+        let column = lines[start].distance(from: lines[start].startIndex, to: value)
+        var command = String(lines[start][value...]).trimmingCharacters(in: .whitespaces)
+        // Host capture preserves cell padding (-N). Trim each row's end before
+        // joining, retaining literal spaces within the path and the raw identity.
+        for line in lines[(start + 1)..<end] {
+            guard line.count > column, line.prefix(column).allSatisfy(\.isWhitespace) else { return nil }
+            let fragment = line.dropFirst(column)
+            guard let end = fragment.lastIndex(where: { !$0.isWhitespace }) else { return nil }
+            command += fragment[...end]
+        }
+        command = command.trimmingCharacters(in: .whitespaces)
+        if command.hasPrefix("\"") {
+            guard command.hasSuffix("\""), command.count > 2 else { return nil }
+            command = String(command.dropFirst().dropLast())
+            guard !command.contains(where: { "\"\\$`".contains($0) }) else { return nil }
+        } else if command.contains(where: { $0.isWhitespace || "\"'\\$`;&|<>()*?[]{}".contains($0) }) {
+            return nil
+        }
+        guard command.hasPrefix("/"), !command.contains("…"), !command.hasSuffix("..."), !command.contains(where: \.isNewline) else { return nil }
+        return command
     }
 
     private nonisolated func hookRows(_ lines: [String]) -> [String] {
@@ -183,9 +215,43 @@ private struct HookHandler: Sendable {
     let enabled: Bool
     let source: String
     let command: String
+    let path: String?
     let canRefresh: Bool
 
     func matches(_ other: Self) -> Bool {
-        index == other.index && source == other.source && command == other.command
+        index == other.index && source == other.source && command == other.command && path == other.path
+    }
+
+    func matchesAfterReload(_ previous: Self) -> Bool {
+        if matches(previous) {
+            return true
+        }
+        guard
+            index == previous.index, source == previous.source,
+            let current = versionedBridge, let original = previous.versionedBridge,
+            current.root == original.root,
+            AgentPluginResourceClient.updateAvailable(installed: original.version, bundled: current.version) else { return false }
+        return true
+    }
+
+    private var versionedBridge: (root: String, version: String)? {
+        let plugin: String
+        switch source {
+        case "Source Plugin - ctrlx-hooks@ctrlx": plugin = "ctrlx-hooks"
+        case "Source Plugin - ctrlx@ctrlx": plugin = "ctrlx"
+        default: return nil
+        }
+        guard let path else { return nil }
+        let marker = "/plugins/cache/ctrlx/\(plugin)/"
+        let script = "/scripts/hook.py"
+        guard
+            path.hasPrefix("/"), path.hasSuffix(script),
+            let range = path.range(of: marker, options: .backwards),
+            range.upperBound <= path.index(path.endIndex, offsetBy: -script.count) else { return nil }
+        let version = String(path[range.upperBound..<path.index(path.endIndex, offsetBy: -script.count)])
+        guard AgentPluginResourceClient.isVersion(version) else { return nil }
+        // Only the native cache's version segment may change after a reload.
+        // Commands used for a key press still require an exact screen match.
+        return (String(path[..<range.upperBound]), version)
     }
 }

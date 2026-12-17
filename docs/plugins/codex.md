@@ -224,6 +224,21 @@ The dedicated `ctrlx-hooks@ctrlx` source is recognized alongside the old
 leave subsequent hook execution unconfirmed. A fresh native hook receipt is
 execution evidence; the panel's Trusted label and OTEL updates alone are not.
 
+An upgrade can change the native bridge's versioned cache path while `/hooks`
+reloads. Refresh reidentifies the same trusted handler after each reload and
+uses that fresh selection for the next toggle and restoration readback. The
+only accepted command change is a newer numeric version directory for
+`scripts/hook.py` under the same CtrlX plugin cache and source; handler position
+must also stay unchanged. A different source, cache, script, shell suffix,
+downgrade or untrusted handler remains a manual-recovery case. Key presses still
+require the exact captured source and command, including after an upgrade.
+Complete native command continuations are read at their original value-column
+indent, removing each row's trailing cell padding retained by the Host's
+`capture-pane -p -e -N` before joining the fragments. Literal path spaces are
+preserved. This parsed path is separate from the captured command used for
+keypress identity checks. Truncated, incomplete or unsupported commands are
+rejected before temporarily disabling the hook.
+
 After a failed or ambiguous toggle, restoration first reads the persisted state
 and only re-enables the same hook if it is disabled. Human takeover, changed
 selection/process, an unknown panel, or unconfirmed restoration leaves a clear
