@@ -174,6 +174,10 @@ import SwiftUI
             editor.supportsImages = supportsImages
             editor.onError = onError
             editor.backgroundColor = .clear
+            editor.isScrollEnabled = true
+            editor.alwaysBounceVertical = true
+            editor.keyboardDismissMode = .interactive
+            editor.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
             editor.font = .preferredFont(forTextStyle: .body)
             editor.adjustsFontForContentSizeCategory = true
             editor.textContainerInset = .init(top: 12, left: 10, bottom: 12, right: 10)
@@ -181,6 +185,12 @@ import SwiftUI
             editor.typingAttributes = RoomNoteRichText.textAttributes
             editor.delegate = context.coordinator
             return editor
+        }
+
+        func sizeThatFits(_ proposal: ProposedViewSize, uiView _: AgentNoteNativeTextView, context _: Context) -> CGSize? {
+            guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
+            // Long text grows the scroll content, not the editor's viewport.
+            return .init(width: width, height: height)
         }
 
         func updateUIView(_ editor: AgentNoteNativeTextView, context: Context) {

@@ -343,6 +343,7 @@ public struct RoomNotesView: View {
                 RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
                     .frame(width: 32, height: 4).padding(.horizontal, 14).padding(.top, 14)
                 AgentNoteTextEditor(content: $draft, selectAll: noteID != nil, supportsImages: access.supportsImages(), onError: { error = $0 }, onEscape: { Task { _ = await finish(animated: true) } })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .id(editorID)
                     .disabled(importingImages)
                     .overlay(alignment: .topLeading) {

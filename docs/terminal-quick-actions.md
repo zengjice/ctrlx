@@ -392,6 +392,11 @@ Closing only the notes panel preserves saved notes. The list fans out colored
 cards, with a short opening animation that respects Reduce Motion.
 The editor uses the selected card's colored paper and accent stripe; new notes
 start with the leading card's pink. Both surfaces adapt to light and dark mode.
+Long note text and inline images scroll inside the editor's available viewport;
+the title, reminder and save controls remain outside it. On iOS, content scrolling
+takes priority within the notes sheet, and the viewport shrinks with the keyboard
+instead of growing with the note. The sheet's header/drag indicator still offers
+the existing save-and-close dismissal.
 
 On Mac and iOS, click **Remind on** in an editor without a date to add today;
 there is no separate Add date button. Use the native date picker to choose

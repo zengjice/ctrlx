@@ -872,6 +872,7 @@
                     )
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.scrolls)
                     .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(item: $artifactPreview, onDismiss: artifactPreviewDidDismiss) { preview in

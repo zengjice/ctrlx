@@ -8,6 +8,48 @@ import Testing
 
 @MainActor @Suite(.serialized)
 struct RoomNotesKeyboardTests {
+    @Test("Long notes scroll to the last line and remain editable in the bounded Mac panel", arguments: [false, true])
+    func longNoteScrolling(existing: Bool) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            let content = (0..<400).map { "Line \($0): a long Room note must remain scrollable and editable." }.joined(separator: "\n")
+            if existing {
+                _ = try f.store.save(content, for: f.scope)
+            }
+            let panel = try await f.open(newNote: !existing)
+            if existing {
+                let id = try #require(f.store.notes(for: f.scope).first).id
+                try await Self.wait { Self.node("agent-note-open-\(id)", in: panel) != nil }
+                try Self.key("\r", code: 36, in: panel)
+            }
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            let editor = try #require(Self.editor(panel.contentView))
+            if !existing {
+                editor.insertText(content, replacementRange: .init(location: 0, length: 0))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let scroll = try #require(editor.enclosingScrollView)
+            let container = try #require(editor.textContainer)
+            editor.layoutManager?.ensureLayout(for: container)
+            #expect(scroll.contentView.bounds.height > 50)
+            #expect(scroll.frame.height < (panel.contentView?.bounds.height ?? 0))
+            #expect(editor.bounds.height > scroll.contentView.bounds.height * 5)
+            let end = NSRange(location: (editor.string as NSString).length, length: 0)
+            editor.setSelectedRange(end)
+            editor.scrollRangeToVisible(end)
+            #expect(editor.visibleRect.minY > 0)
+            editor.insertText("\nEdited at the bottom", replacementRange: end)
+            try Self.command("s", code: 1, in: panel)
+            try await Self.wait { f.store.notes(for: f.scope).first?.text.hasSuffix("Edited at the bottom") == true && editor.isEditable }
+            #expect(Self.editor(panel.contentView) === editor && panel.isVisible)
+        }
+    }
+
     @Test("Native shortcuts copy image notes, save in place, create continuously and toggle the retained panel")
     func keyboardFlow() async throws {
         var copied: RoomNoteContent?
