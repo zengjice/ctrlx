@@ -68,7 +68,7 @@ struct AgentWorkflowSubmissionReadingTests {
 
     @Test(arguments: [false, true])
     func deliveryPositionWaitsForTheActualInput(contextOnly: Bool) async throws {
-        let f = try fixture(historyBytes: 512)
+        let f = try fixture(historyBytes: 1_024 * 1_024)
         defer { try? FileManager.default.removeItem(at: f.directory) }
         let turn = PluginWorkflowTurn(nativeTurnID: f.original, transcriptPath: f.file.path)
         let reader = try AgentWorkflowTranscriptFile(path: f.file.path, parser: CodexWorkflowTranscript(conversationID: "session", nativeTurnID: f.original))
@@ -77,6 +77,7 @@ struct AgentWorkflowSubmissionReadingTests {
         let parsed = await reader.submissionBytesRead
         #expect(try await reader.verifyDelivery(turn, input: prompt) == nil)
         #expect(await reader.submissionBytesRead == parsed)
+        let before = await reader.bytesRead
         let offset = try UInt64(Data(contentsOf: f.file).count)
         if contextOnly {
             try f.append("{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"\(f.original)\"}}\n")
@@ -90,6 +91,7 @@ struct AgentWorkflowSubmissionReadingTests {
         let proof = try #require(await reader.verifyDelivery(turn, input: prompt))
         #expect(proof.nativeStart?.offset == offset)
         #expect(proof.nativeStart?.inputOffset != nil && proof.matchedInput == prompt)
+        #expect(await reader.bytesRead - before < 512 * 1_024)
     }
 
     @Test
@@ -304,6 +306,94 @@ struct AgentWorkflowSubmissionReadingTests {
     }
 
     @Test
+    func outputDuringColdDeliveryLookupDoesNotRestartTheHistoryScan() async throws {
+        let f = try fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let prompt = "Task [CtrlX workflow invocation: growing]"
+        try f.append(input(prompt))
+        let parser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: f.current)
+        let reply = try AgentWorkflowTranscriptFile(path: f.file.path, parser: parser)
+        let progress = "{\"progress\":1}\n"
+        let reader = try AgentWorkflowTranscriptFile(path: f.file.path, parser: AppendingSubmissionParser(
+            parser: parser, target: f.current, append: { try f.append(progress) }
+        ))
+        let proof = try #require(await reader.verifyDelivery(f.turn, input: prompt))
+        #expect(proof.nativeStart?.offset == f.currentStart)
+        #expect(try await reply.start(at: proof))
+        #expect(await reader.bytesRead < f.currentEnd + 512 * 1_024)
+
+        let before = await reader.bytesRead
+        for _ in 0..<3 {
+            try f.append(progress)
+            let current = try #require(await reader.verifyDelivery(f.turn, input: prompt))
+            #expect(current.nativeStart == proof.nativeStart)
+        }
+        #expect(await reader.bytesRead - before < 512 * 1_024)
+        #expect(!proof.isCurrent)
+        #expect(try await reply.verifiedOutcome(at: f.file.path) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func growthRechecksTheRecordBoundaryBeforeSeeking(warmed: Bool) async throws {
+        let f = try fixture(historyBytes: 512)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let reader = try AgentWorkflowTranscriptFile(path: f.file.path, parser: CodexWorkflowTranscript(conversationID: "session", nativeTurnID: f.current))
+        try f.append(input("Task A"))
+        #expect(try await reader.verifyDelivery(f.turn, input: "Task A")?.nativeStart?.offset == f.currentStart)
+        if warmed {
+            try f.append("{\"progress\":1}\n")
+            _ = try #require(await reader.verifyDelivery(f.turn, input: "Task A"))
+        }
+        // Leading JSON whitespace moves the start of the row without
+        // changing a byte at or after the old seek position.
+        let writer = try FileHandle(forWritingTo: f.file)
+        try writer.seek(toOffset: f.originalEnd)
+        try writer.write(contentsOf: Data(repeating: 32, count: Int(f.currentStart - f.originalEnd)))
+        try writer.close()
+        try f.append("{\"progress\":2}\n")
+        #expect(try await reader.verifyDelivery(f.turn, input: "Task A")?.nativeStart?.offset == f.originalEnd)
+    }
+
+    @Test(arguments: ["header", "turn", "input", "truncate", "replace"], [false, true])
+    func growthCannotHideAChangedDelivery(change: String, warmed: Bool) async throws {
+        let f = try fixture(historyBytes: 256 * 1_024)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        try f.append(input("Task A"))
+        let parser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: f.current)
+        let reader = try AgentWorkflowTranscriptFile(path: f.file.path, parser: parser)
+        let reply = try AgentWorkflowTranscriptFile(path: f.file.path, parser: parser)
+        let proof = try #require(await reader.verifyDelivery(f.turn, input: "Task A"))
+        if warmed {
+            try f.append("{\"progress\":1}\n")
+            _ = try #require(await reader.verifyDelivery(f.turn, input: "Task A"))
+        }
+        let writer = try FileHandle(forWritingTo: f.file)
+        defer { try? writer.close() }
+        switch change {
+        case "header":
+            try writer.write(contentsOf: Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"another\"}}\n".utf8))
+        case "turn":
+            try writer.seek(toOffset: f.currentStart)
+            try writer.write(contentsOf: Data(start(String(repeating: "z", count: f.current.utf8.count)).utf8))
+        case "input":
+            try writer.seek(toOffset: f.currentEnd)
+            try writer.write(contentsOf: Data(input("Task B").utf8))
+        case "truncate":
+            try writer.truncate(atOffset: f.currentStart)
+        default:
+            try Data(contentsOf: f.file).write(to: f.file, options: .atomic)
+        }
+        try f.append("{\"progress\":2}\n")
+        #expect(try await reader.verifyDelivery(f.turn, input: "Task A") == nil)
+        #expect(try await reply.start(at: proof) == false)
+        if change == "replace" {
+            let fresh = try AgentWorkflowTranscriptFile(path: f.file.path, parser: parser)
+            let replacement = try #require(await fresh.verifyDelivery(f.turn, input: "Task A"))
+            #expect(try await reply.start(at: replacement) == false)
+        }
+    }
+
+    @Test
     func incompleteAppendedSubmissionWaitsForItsRemainingBytes() async throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.directory) }
@@ -481,6 +571,10 @@ private struct AppendingSubmissionParser: AgentWorkflowTranscriptParser {
 
     mutating func submittedTurnID(in line: Data) throws -> String? {
         try parser.submittedTurnID(in: line)
+    }
+
+    func submittedInput(in line: Data) throws -> String? {
+        try parser.submittedInput(in: line)
     }
 
     mutating func resumedTurnID(in line: Data) throws -> String? {

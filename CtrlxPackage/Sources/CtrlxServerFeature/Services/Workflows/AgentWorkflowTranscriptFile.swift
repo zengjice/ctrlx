@@ -307,7 +307,15 @@
 
         /// Seek only after the submission was correlated with this file version.
         func start(at proof: VerifiedSubmission) async throws -> Bool {
-            guard let start = proof.nativeStart, proof.isCurrent, proof.revision == readRevision else { return false }
+            guard let start = proof.nativeStart, proof.isCurrent else { return false }
+            // The reply reader opens before delivery verification. Only an unread
+            // descriptor can adopt a newer, freshly verified version of that file.
+            if proof.revision != readRevision {
+                guard
+                    bytesRead == 0, proof.revision.referencesSameFile(as: readRevision),
+                    proof.revision.size > readRevision.size else { return false }
+                readRevision = proof.revision
+            }
             fixedReadRevision = true
             locating = false
             readingStart = false
@@ -565,6 +573,17 @@
                     }
                     return $0.canLocate(query.turn, hookStartedAt: query.hookStartedAt, nativeStart: query.nativeStart) ? $0 : nil
                 }
+                // Recheck a cold delivery from its turn, even if the input was
+                // only partially written. This is a seek hint, never a receipt.
+                // Order queries still need the full submission history.
+                if
+                    query.input != nil, let cached = cachedSubmissionScan, cached.query == query,
+                    cached.hashStart == 0, revision.size > cached.scan.revision.size,
+                    let start = cached.scan.nativeStart ?? cached.scan.firstStart,
+                    start.identity == revision.identity, start.offset > 0 {
+                    anchor = SubmissionAnchor(turnID: query.turn.nativeTurnID, boundary: start)
+                    cachedSubmissionScan = nil
+                }
                 if
                     let cached = cachedSubmissionScan, cached.query == query,
                     try validates(cached, at: query.turn.transcriptPath, revision: revision) {
@@ -599,7 +618,8 @@
                     scan = SubmissionScan(revision: revision)
                     if
                         let start = anchor, start.boundary.identity == revision.identity,
-                        start.boundary.offset < start.boundary.end, start.boundary.end <= revision.size {
+                        start.boundary.offset < start.boundary.end, start.boundary.end <= revision.size,
+                        isRecordStart(start.boundary.offset) {
                         if parser.readsSessionHeader, start.boundary.offset > 0 {
                             locating = false
                             readingStart = false
@@ -622,7 +642,9 @@
                         buffered = Data()
                         recordStart = offset
                         scan.previousEnd = offset
-                        scan.inputBoundary = query.input == nil ? nil : start.boundary
+                        if query.input != nil, start.boundary.inputOffset != nil {
+                            scan.inputBoundary = start.boundary
+                        }
                         locating = false
                         readingStart = false
                         submissionHasher = SHA256()
@@ -812,12 +834,20 @@
             return FileRevision(info)
         }
 
+        private func isRecordStart(_ position: UInt64) -> Bool {
+            guard position > 0 else { return true }
+            var previous: UInt8 = 0
+            guard pread(handle.fileDescriptor, &previous, 1, off_t(position - 1)) == 1 else { return false }
+            bytesRead += 1
+            return previous == 10
+        }
+
         private func validates(_ cached: CachedSubmissionScan, at path: String, revision: FileRevision) throws -> Bool {
             guard cached.scan.revision.identity == revision.identity, revision.size >= cached.scan.revision.size else { return false }
             if revision == cached.scan.revision {
                 return revision.isCurrent(at: path)
             }
-            guard revision.size > cached.scan.revision.size else { return false }
+            guard revision.size > cached.scan.revision.size, isRecordStart(cached.hashStart) else { return false }
             if let header = cached.header, try fingerprint(from: header.start, through: header.end) != header.digest {
                 return false
             }
@@ -1081,7 +1111,7 @@
             let start = offset - UInt64(buffered.count)
             var remaining = buffered[...]
             while !remaining.isEmpty {
-                let newline = remaining.firstIndex(of: 10)
+                let newline = remaining.range(of: Self.newline)?.lowerBound
                 let part = remaining[..<(newline ?? remaining.endIndex)]
                 let search = markerTail + part
                 if markers.contains(where: { search.range(of: $0) != nil }) {
@@ -1106,6 +1136,8 @@
             }
             buffered = Data()
         }
+
+        private static let newline = Data([10])
 
         private func fileInfo() throws -> stat {
             var info = stat()

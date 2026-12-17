@@ -2264,6 +2264,14 @@ submission receipt. Codex may compact its context before emitting that receipt;
 terminal input being written alone does not confirm acceptance. Missing receipts
 still pause the run without resending. A late receipt/result does not resume a
 paused run; the operator uses Continue after verification.
+
+While an Agent is writing output, the Host can reuse the original submission's
+position to check the session header, turn and exact input again without
+rereading unrelated history. A position alone never confirms a submission.
+The reply reader must use the same file and a current proof. A rewrite,
+truncation or replacement invalidates stale evidence. Checks for a later
+submission and for a final reply still cover the relevant transcript tail.
+
 Both Workflow alerts and actionable questions/approvals can display in foreground
 iOS. Question attention uses a question mark on session/tab rows, the iOS attention
 entry and Mac menu rows. Tool questions have their own pending IDs alongside
