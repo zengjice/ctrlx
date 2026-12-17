@@ -69,6 +69,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.isMovable = true
         panel.collectionBehavior = [.fullScreenAuxiliary]
         panel.appearance = parent.effectiveAppearance
         panel.delegate = self

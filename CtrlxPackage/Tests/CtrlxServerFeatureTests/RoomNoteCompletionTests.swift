@@ -116,7 +116,7 @@ struct RoomNoteCompletionTests {
         }
     }
 
-    @Test("New notes expose Active beside Save and save before advancing status", arguments: ["new", "legacy", "save-only", "save-failure", "status-failure"])
+    @Test("New notes expose Active in the shared editor toolbar and save before advancing status", arguments: ["new", "legacy", "save-only", "save-failure", "status-failure"])
     func newNoteStatus(entry: String) async throws {
         try await withMainSerialExecutor {
             try await withDependencies {
@@ -150,6 +150,7 @@ struct RoomNoteCompletionTests {
                 }
                 let status = try await waitFor("agent-note-editor-done", in: window)
                 let save = try await waitFor("agent-note-editor-save", in: window)
+                let copy = try await waitFor("agent-note-editor-copy", in: window)
                 _ = try await waitFor("agent-note-add-images", in: window)
                 let enabledSelector = NSSelectorFromString("isAccessibilityEnabled")
                 let enabledMethod = try #require(status.method(for: enabledSelector))
@@ -157,7 +158,8 @@ struct RoomNoteCompletionTests {
                 #expect(status.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Active")
                 let statusFrame = try #require(status as? NSAccessibilityElementProtocol).accessibilityFrame()
                 let saveFrame = try #require(save as? NSAccessibilityElementProtocol).accessibilityFrame()
-                #expect(statusFrame.maxX <= saveFrame.minX)
+                let copyFrame = try #require(copy as? NSAccessibilityElementProtocol).accessibilityFrame()
+                #expect(statusFrame.maxX <= copyFrame.minX && copyFrame.maxX <= saveFrame.minX)
                 func editor(_ view: NSView) -> AgentNoteNativeTextView? {
                     (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor($0) }.first
                 }
@@ -202,6 +204,83 @@ struct RoomNoteCompletionTests {
                         true
                     } else {
                         false
+                    }
+                })
+            }
+        }
+    }
+
+    @Test("Externally deleted notes disable status changes while keeping drafts copyable", arguments: [false, true])
+    func externallyDeletedEditor(edited: Bool) async throws {
+        try await withMainSerialExecutor {
+            var copied: RoomNoteContent?
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0.continuousClock = ContinuousClock()
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+                $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+            } operation: {
+                _ = NSApplication.shared
+                NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+                let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+                let id = try #require(try store.save("Saved note", for: scope))
+                _ = try store.apply(.setStatus(id: id, status: .pendingAcceptance), for: scope)
+                let observed = RevisionProbe()
+                observed.value = store.revision
+                var operations: [ManageRoomNotes.Operation] = []
+                let access = RoomNotesAccess.remote(roomID: scope.roomID, revision: { observed.value }, supportsStatus: { true }, supportsSync: { true }) { request in
+                    operations.append(request.operation)
+                    return try store.handle(request, senderID: "viewer")
+                }
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 480), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: RoomNotesView(access: access, title: "Deleted Note Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await press("agent-note-open-\(id)", in: window)
+                let initialStatus = try await waitFor("agent-note-editor-done", in: window)
+                #expect(initialStatus.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Pending Acceptance")
+                func editor(_ view: NSView) -> AgentNoteNativeTextView? {
+                    (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor($0) }.first
+                }
+                let text = try #require(editor(host))
+                let draft = edited ? "Unsaved draft" : "Saved note"
+                if edited {
+                    text.insertText(draft, replacementRange: .init(location: 0, length: (text.string as NSString).length))
+                    await Task.megaYield()
+                }
+                _ = try store.apply(.delete(id: id), for: scope)
+                observed.value = store.revision
+                for _ in 0..<100 {
+                    let status = element("agent-note-editor-done", in: window)
+                    if status?.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String != "Pending Acceptance" {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let status = try await waitFor("agent-note-editor-done", in: window)
+                #expect(status.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Unavailable")
+                let enabledSelector = NSSelectorFromString("isAccessibilityEnabled")
+                let enabledMethod = try #require(status.method(for: enabledSelector))
+                #expect(!unsafeBitCast(enabledMethod, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(status, enabledSelector))
+                let pressSelector = NSSelectorFromString("accessibilityPerformPress")
+                let pressMethod = try #require(status.method(for: pressSelector))
+                _ = unsafeBitCast(pressMethod, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(status, pressSelector)
+                await Task.megaYield()
+                try await press("agent-note-editor-copy", in: window)
+                #expect(copied?.plainText == draft && text.string == draft && store.notes(for: scope).isEmpty)
+                #expect(!operations.contains(where: isStatusChange))
+                #expect(!operations.contains {
+                    switch $0 {
+                    case .save,
+                         .saveContent,
+                         .savePatch,
+                         .writeChunk,
+                         .setReminderDate: true
+                    default: false
                     }
                 })
             }
