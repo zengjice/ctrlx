@@ -5,6 +5,10 @@ import os.lock
 /// Serializes terminal mutations from local keys, Viewer input and workflow
 /// submissions. Human input remains available while workflows run.
 final class AgentWorkflowInputGate: Sendable {
+    /// Host receipt time follows the whole input batch, including a delayed
+    /// Return, through either tmux transport. Never use a Viewer timestamp.
+    @TaskLocal static var receivedAt: ContinuousClock.Instant?
+
     struct Claim: Sendable {
         let paneID: String
         let generation: UInt64
@@ -15,9 +19,13 @@ final class AgentWorkflowInputGate: Sendable {
         let task: Task<Void, Never>
     }
 
+    private enum RestartPhase { case preparing, exiting }
+
     private struct State {
         var generations: [String: UInt64] = [:]
         var tails: [String: Tail] = [:]
+        var restarts: [String: RestartPhase] = [:]
+        var lastExit: [String: ContinuousClock.Instant] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -26,21 +34,59 @@ final class AgentWorkflowInputGate: Sendable {
         state.withLock { .init(paneID: paneID, generation: $0.generations[paneID, default: 0]) }
     }
 
+    /// Revoke a pending exit before the edit can be held behind an earlier
+    /// event in the keyboard or Viewer queue. SIGTERM uses this same lock.
+    func admitEdit(paneID: String, receivedAt: ContinuousClock.Instant = .now) -> Bool {
+        state.withLock { state in
+            // A delayed request for the previous reader must not revoke a fresh claim.
+            if let lastExit = state.lastExit[paneID], receivedAt <= lastExit {
+                return false
+            }
+            state.generations[paneID, default: 0] &+= 1
+            return state.restarts[paneID] != .exiting
+        }
+    }
+
+    static let rejectedInput = AgentRestartError("The Agent terminal is changing. Input was not sent. Check the terminal before trying again.")
+
     func human<Value: Sendable>(
         paneID: String,
         editsInput: Bool = true,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        return try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, operation: operation)
+        try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt) { _ in try await operation() }
     }
 
     func workflow<Value: Sendable>(
         _ claim: Claim,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await enqueue(paneID: claim.paneID) {
+        try await enqueue(paneID: claim.paneID) { _ in
             try self.validate(claim)
             return try await operation()
+        }
+    }
+
+    func restart(
+        paneID: String, inputClaim: Claim?,
+        operation: @escaping @Sendable (Claim) async throws -> Void
+    ) async throws {
+        if let inputClaim, inputClaim.paneID != paneID {
+            throw AgentRestartError("The recovery input claim belongs to another terminal.")
+        }
+        try await enqueue(paneID: paneID, invalidatesGeneration: inputClaim == nil) { queued in
+            // A manual restart must not adopt edits queued behind it while it waited.
+            let claim = inputClaim ?? queued
+            try self.validate(claim)
+            self.state.withLock { $0.restarts[paneID] = .preparing }
+            defer {
+                self.state.withLock { state in
+                    if state.restarts.removeValue(forKey: paneID) == .exiting {
+                        state.lastExit[paneID] = .now
+                    }
+                }
+            }
+            try await operation(claim)
         }
     }
 
@@ -50,7 +96,7 @@ final class AgentWorkflowInputGate: Sendable {
         }
     }
 
-    func perform(_ claim: Claim, write: () throws -> Void) throws {
+    func perform(_ claim: Claim, beginsAgentExit: Bool = false, write: () throws -> Void) throws {
         // This nonescaping callback runs on its caller's executor while the
         // lock keeps the generation check and actual write indivisible.
         try state.withLockUnchecked { state in
@@ -58,24 +104,45 @@ final class AgentWorkflowInputGate: Sendable {
                 throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
             }
             try write()
+            if beginsAgentExit {
+                state.restarts[claim.paneID] = .exiting
+            }
         }
     }
 
     private func enqueue<Value: Sendable>(
         paneID: String,
         invalidatesGeneration: Bool = false,
-        operation: @escaping @Sendable () async throws -> Value
+        receivedAt: ContinuousClock.Instant? = nil,
+        operation: @escaping @Sendable (Claim) async throws -> Value
     ) async throws -> Value {
         let id = UUID()
-        let work = state.withLock { state in
+        let work = try state.withLock { state in
+            if let receivedAt {
+                if let previousExit = state.lastExit[paneID], receivedAt <= previousExit {
+                    throw Self.rejectedInput
+                }
+                // A focus/scroll report must neither cancel a restart nor
+                // block subsequent edits in the Viewer's ordered input queue.
+                if !invalidatesGeneration, state.restarts[paneID] != nil {
+                    throw Self.rejectedInput
+                }
+            }
             if invalidatesGeneration {
                 state.generations[paneID, default: 0] &+= 1
+                // Revoke Resume, but never let the tty buffer this edit for the
+                // next reader, even if the signalled Agent is still alive.
+                guard state.restarts[paneID] != .exiting else { throw Self.rejectedInput }
             }
+            let queued = Claim(paneID: paneID, generation: state.generations[paneID, default: 0])
             let previous = state.tails[paneID]?.task
             let work = Task {
                 await previous?.value
                 try Task.checkCancellation()
-                return try await operation()
+                if let receivedAt, let lastExit = self.state.withLock({ $0.lastExit[paneID] }), receivedAt <= lastExit {
+                    throw Self.rejectedInput
+                }
+                return try await operation(queued)
             }
             state.tails[paneID] = Tail(id: id, task: Task { _ = await work.result })
             return work

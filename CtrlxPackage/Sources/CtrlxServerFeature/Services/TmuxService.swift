@@ -402,14 +402,8 @@ final public class TmuxService {
     func restartAgent(_ proof: AgentSessionIdentity, command: AgentRestartLaunch, inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
         let launch = try await prepareAgentRestart(command, source: proof.source)
-        let operation: @Sendable () async throws -> Void = { @MainActor in
-            try await self.performAgentRestart(proof, process: launch.process, environment: launch.environment, payload: launch.payload, inputClaim: inputClaim, validate: validate)
-        }
-        if let inputClaim {
-            guard inputClaim.paneID == proof.source.paneID else { throw AgentRestartError("The recovery input claim belongs to another terminal.") }
-            try await gate.workflow(inputClaim, operation: operation)
-        } else {
-            try await gate.human(paneID: proof.source.paneID, operation: operation)
+        try await gate.restart(paneID: proof.source.paneID, inputClaim: inputClaim) { @MainActor claim in
+            try await self.performAgentRestart(proof, launch: launch, gate: gate, claim: claim, validate: validate)
         }
     }
 
@@ -518,79 +512,157 @@ final public class TmuxService {
     private func restartTerminal(_ source: AgentForkSource) async throws -> AgentRestartTerminal.Snapshot {
         let result = try await runWorkspaceCommand([
             ["display-message", "-p", "-t", source.paneID, AgentRestartTerminal.format],
-            ["show-options", "-p", "-q", "-t", source.paneID, "remain-on-exit"],
+            AgentRestartTerminal.readExitSetting(paneID: source.paneID),
         ], target: source.paneID, identity: source.workspaceIdentity)
-        return try AgentRestartTerminal.Snapshot(output: result.stdoutString)
+        guard let output = AgentRestartTerminal.reply(result) else {
+            throw AgentRestartError("The Agent terminal could not be inspected.")
+        }
+        return try AgentRestartTerminal.Snapshot(output: output)
     }
 
-    private func performAgentRestart(_ proof: AgentSessionIdentity, process: [String], environment: [String], payload: String?, inputClaim: AgentWorkflowInputGate.Claim?, validate: @MainActor @Sendable () async throws -> Void) async throws {
+    private func performAgentRestart(
+        _ proof: AgentSessionIdentity, launch: (process: [String], environment: [String], payload: String?),
+        gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim, validate: @MainActor @Sendable () async throws -> Void
+    ) async throws {
         let source = proof.source
+        let paneID = source.paneID
         guard let workspace = source.workspaceIdentity else { throw AgentRestartError("The Agent terminal identity is not verified.") }
         let original = try await restartTerminal(source)
-        let retain = AgentRestartTerminal.guardedCommands(paneID: source.paneID, snapshot: original, commands: [["set-option", "-p", "-t", source.paneID, "remain-on-exit", "on"]])
-        let retained = try await runWorkspaceCommand(retain, target: source.paneID, identity: workspace)
-        guard retained.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != AgentRestartTerminal.rejection else {
+        let retain = AgentRestartTerminal.guardedCommands(paneID: paneID, snapshot: original, commands: [
+            ["set-option", "-p", "-t", paneID, "remain-on-exit", "on"],
+            AgentRestartTerminal.readExitSetting(paneID: paneID),
+        ])
+        let retained = try await runWorkspaceCommand(retain, target: paneID, identity: workspace)
+        if AgentRestartTerminal.reply(retained) == AgentRestartTerminal.rejection {
             throw AgentRestartError("The terminal process changed before restart.")
         }
-        @Dependency(AgentSessionIdentityClient.self) var identities
         @Dependency(AgentRestartProcessClient.self) var processes
+        var stage = "retain"
+        var exitDeadline: ContinuousClock.Instant?
         do {
-            // Recheck after taking the input queue, immediately before signalling.
-            try await validate()
-            if let inputClaim {
-                guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
-                try gate.perform(inputClaim) { try processes.terminate(proof.processID, proof.runtimeID) }
-            } else {
-                try processes.terminate(proof.processID, proof.runtimeID)
+            guard AgentRestartTerminal.reply(retained) == "remain-on-exit on" else {
+                throw AgentRestartError("Could not confirm terminal retention. The Agent was kept running.")
             }
+            stage = "exit"
+            try await validate()
+            try Task.checkCancellation()
+            guard workflowInputGate === gate else { throw AgentRestartError("The terminal input queue changed before restart.") }
+            try gate.perform(claim, beginsAgentExit: true) { try processes.terminate(proof.processID, proof.runtimeID) }
             // No suspension between SIGTERM and recording its owner. Keep this
             // through timeouts/launch failures until that process's end is handled.
-            restartedAgentSessions[source.paneID] = proof
+            restartedAgentSessions[paneID] = proof
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-            var ready: AgentRestartTerminal.Snapshot
-            while true {
-                ready = try await restartTerminal(source)
-                guard ready.processID == original.processID, ready.tty == original.tty else {
-                    throw AgentRestartError("The terminal process changed during restart. Its current process was kept.")
+            exitDeadline = deadline
+            logger.info("Agent restart \(paneID): sent SIGTERM")
+            var attempts = 0
+            while ContinuousClock.now < deadline {
+                stage = "wait"
+                let ready = try await waitForRestartTerminal(proof, original: original, gate: gate, claim: claim, deadline: deadline)
+                stage = "resume"
+                let commands = try AgentRestartTerminal.launchCommands(paneID: paneID, original: original, ready: ready, directory: source.workingDirectory, process: launch.process, environment: launch.environment, payload: launch.payload)
+                let guarded = try WorkspaceTerminalInputGuard.arguments(target: paneID, identity: workspace, commands: commands)
+                var arguments = ["source-file", "-"]
+                if let socketPath {
+                    arguments = ["-S", socketPath] + arguments
                 }
-                if identities.runtimeID(proof.processID) != proof.runtimeID {
-                    let occupants = try await processRunner.run(executable: "/bin/ps", arguments: ["-t", ready.tty, "-o", "pid="], environment: nil, timeout: 5)
-                    let pids = Set(occupants.stdoutString.split(whereSeparator: \.isWhitespace).map(String.init))
-                    guard occupants.isSuccess || (occupants.exitCode == 1 && pids.isEmpty) else {
-                        throw AgentRestartError("Could not verify that the Agent terminal is free.")
+                // Provider secrets stay on stdin, never in tmux client arguments or logs.
+                let script = guarded.map(\.posixSingleQuoted).joined(separator: " ") + "\n"
+                try validateResumeInput(gate, claim: claim)
+                guard ContinuousClock.now < deadline else { break }
+                attempts += 1
+                let result = try await processRunner.runWithInput(executable: tmuxPath, arguments: arguments, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, input: Data(script.utf8))
+                let reply = AgentRestartTerminal.reply(result)
+                // Only the inner guard proves no payload was installed and no
+                // respawn ran. Revalidate from scratch without signalling again.
+                if reply == AgentRestartTerminal.rejection {
+                    logger.info("Agent restart \(paneID): target changed before launch, rechecking (attempt \(attempts))")
+                    continue
+                }
+                if reply == WorkspaceTerminalInputGuard.rejection {
+                    logger.warning("Agent restart \(paneID): workspace changed before launch")
+                    throw AgentRestartError("The workspace terminal changed. Resume was not sent.")
+                }
+                guard let reply, AgentRestartTerminal.confirmed(reply, original: original, marker: AgentRestartTerminal.success) else {
+                    if reply?.split(separator: "\n").last == Substring(AgentRestartTerminal.success) {
+                        stage = "verify exit setting"
+                        throw AgentRestartError("Resume started, but the terminal exit setting was not restored. Check the original tab.")
                     }
-                    if ready.isDead ? pids.isEmpty : (pids == [ready.processID] && Self.knownShells.contains(ready.command)) {
-                        break
-                    }
+                    logger.warning("Agent restart \(paneID): unconfirmed launch (status \(result.exitCode))")
+                    throw AgentRestartError("Resume could not be confirmed. Check the original tab before retrying.")
                 }
-                guard ContinuousClock.now < deadline else {
-                    throw AgentRestartError("The Agent or one of its tools has not exited. Check the terminal before resuming manually.")
-                }
-                try await Task.sleep(for: .milliseconds(100))
+                logger.info("Agent restart \(paneID): confirmed launch and exit setting (attempt \(attempts))")
+                return
             }
-            let commands = try AgentRestartTerminal.launchCommands(paneID: source.paneID, original: original, ready: ready, directory: source.workingDirectory, process: process, environment: environment, payload: payload)
-            let guarded = try WorkspaceTerminalInputGuard.arguments(target: source.paneID, identity: workspace, commands: commands)
-            var arguments = ["source-file", "-"]
-            if let socketPath {
-                arguments = ["-S", socketPath] + arguments
-            }
-            // Provider secrets stay on stdin, never in tmux client arguments.
-            let script = guarded.map(\.posixSingleQuoted).joined(separator: " ") + "\n"
-            let result = try await processRunner.runWithInput(executable: tmuxPath, arguments: arguments, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, input: Data(script.utf8))
-            guard result.isSuccess, result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) == AgentRestartTerminal.success else {
-                throw AgentRestartError("Could not resume the Agent in its original terminal. Check the tab before retrying. \(result.stderrString)")
-            }
+            throw AgentRestartError("The terminal did not settle in time. Check the original tab before resuming manually.")
         } catch {
-            do {
-                let current = try await restartTerminal(source)
-                // Keep a dead pane for recovery; never alter a replacement process.
-                if !current.isDead, current.processID == original.processID {
-                    let restore = AgentRestartTerminal.guardedCommands(paneID: source.paneID, snapshot: current, commands: AgentRestartTerminal.restoreCommands(paneID: source.paneID, snapshot: original))
-                    _ = try await runWorkspaceCommand(restore, target: source.paneID, identity: workspace)
+            logger.warning("Agent restart \(paneID): stopped at \(stage)")
+            // Keep rejecting input during shutdown even if the caller cancelled.
+            await Task {
+                if let exitDeadline {
+                    @Dependency(AgentSessionIdentityClient.self) var identities
+                    while ContinuousClock.now < exitDeadline, identities.runtimeID(proof.processID) == proof.runtimeID {
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                    // A signalled pane root can still exit after the deadline.
+                    // Only a surviving wrapper can safely return to its old setting.
+                    if original.processID == proof.processID {
+                        return
+                    }
                 }
-            } catch { logger.warning("Could not restore terminal exit settings after Agent restart: \(error)") }
+                await restoreRestartSetting(paneID: paneID, workspace: workspace, original: original)
+            }.value
             throw error
         }
+    }
+
+    private func restoreRestartSetting(paneID: String, workspace: WorkspacePaneIdentity, original: AgentRestartTerminal.Snapshot) async {
+        do {
+            let restore = AgentRestartTerminal.guardedRestore(paneID: paneID, original: original)
+            let result = try await runWorkspaceCommand(restore, target: paneID, identity: workspace)
+            let reply = AgentRestartTerminal.reply(result)
+            if reply == AgentRestartTerminal.rejection {
+                logger.info("Agent restart \(paneID): left dead or changed terminal untouched")
+            } else if let reply, AgentRestartTerminal.confirmed(reply, original: original, marker: AgentRestartTerminal.restored) {
+                logger.info("Agent restart \(paneID): restored exit setting")
+            } else {
+                logger.warning("Agent restart \(paneID): exit setting restoration not confirmed")
+            }
+        } catch { logger.warning("Agent restart \(paneID): could not verify exit setting cleanup") }
+    }
+
+    private func validateResumeInput(_ gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim) throws {
+        try Task.checkCancellation()
+        guard workflowInputGate === gate, (try? gate.validate(claim)) != nil else {
+            throw AgentRestartError("Terminal input changed during restart. Neither the input nor Resume was sent. Check the original tab before trying again.")
+        }
+    }
+
+    private func waitForRestartTerminal(
+        _ proof: AgentSessionIdentity, original: AgentRestartTerminal.Snapshot,
+        gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim, deadline: ContinuousClock.Instant
+    ) async throws -> AgentRestartTerminal.Snapshot {
+        @Dependency(AgentSessionIdentityClient.self) var identities
+        var previous: AgentRestartTerminal.Snapshot?
+        while ContinuousClock.now < deadline {
+            try validateResumeInput(gate, claim: claim)
+            let current = try await restartTerminal(proof.source)
+            guard current.processID == original.processID, current.tty == original.tty, current.remainOnExit == "on" else {
+                throw AgentRestartError("The terminal process or exit setting changed during restart. Its current process was kept.")
+            }
+            var idle = false
+            if identities.runtimeID(proof.processID) != proof.runtimeID {
+                let occupants = try await processRunner.run(executable: "/bin/ps", arguments: ["-t", current.tty, "-o", "pid="], environment: nil, timeout: 5)
+                idle = try AgentRestartTerminal.isFree(current, occupants: occupants)
+            }
+            // A wrapper can briefly be the only process before exec'ing the
+            // login shell. Require two matching idle samples for a live shell.
+            if idle, current.isDead || previous == current {
+                return current
+            }
+            previous = idle ? current : nil
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw AgentRestartError("The Agent terminal did not become idle. Check it before resuming manually.")
     }
 
     @ObservationIgnored private nonisolated let processDependencies = TmuxProcessDependencies()

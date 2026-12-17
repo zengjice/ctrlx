@@ -1180,14 +1180,40 @@ shared account for that configuration, not a private per-tab account. Explicit
 custom API Providers are rejected before exit with a "Do not log out" message;
 their keys belong in Provider settings and the running Agent is kept.
 
-The Host uses the shared live process binding and rechecks the conversation after
-acquiring the pane's input queue. It sends SIGTERM only to that process incarnation,
-waits for exit and an empty terminal or idle shell, then replaces that shell with
-the prepared Resume command. It checks for unrelated foreground/background jobs
-before replacement and never types a shell command into a live Agent. A timeout
-reports the remaining process rather than force-killing it. Provider payloads use
-tmux stdin and the existing scoped launch option. Failed CLI startup returns to a shell; a dead pane
-is retained if the replacement cannot be launched.
+The Host rechecks the conversation inside the pane's input queue and sends
+SIGTERM once to the verified process incarnation. It allows up to ten seconds
+for that process and its tools to exit. A live shell must be the only process
+on the original tty in two consecutive matching samples, 100 ms apart. This
+allows a launch wrapper to switch to the login shell and run startup commands.
+An empty dead pane can be reused directly.
+
+Manual restarts take an input claim when queued. Automatic recovery keeps
+its original claim. Edits arriving before SIGTERM invalidate that claim and
+can still reach the original Agent. Once SIGTERM succeeds, the Host rejects
+edits for that pane and cancels pending Resume attempts. This also protects
+against the tty buffering text for a shell while the Agent is still exiting.
+On interruption the Host keeps this protection until the signalled process
+exits or the original deadline expires. Rejected input is never replayed.
+The Host checks Viewer input before it enters the serial command queue.
+The Mac terminal does the same for keys, quick phrases and pastes before
+batching. Each write retains the batch's Host receipt time, so even a delayed
+Return cannot cross a completed exit. CLI text, its optional Return and
+single keys retain the request time through target lookup. Viewer drops
+and image pastes retain the frame receipt time through pane lookup and
+file staging without blocking the keyboard queue. A rejected edit leaves the stream
+connected. Passive scroll and focus reports do not revoke Resume and can be
+dropped during a restart to keep the input queue moving.
+
+If tmux explicitly rejects the process check before installing the payload,
+the Host repeats these checks within the same deadline. A different workspace,
+pane process or tty, human input, or an uncertain launch result stops retries.
+Provider payloads stay on tmux stdin and the scoped launch option. The Host
+checks that the original pane-local `remain-on-exit` value (including inheritance)
+was restored. Failure cleanup restores the setting on the original live
+wrapper or if no signal was sent. If the signalled Agent itself was the pane
+root, the temporary retention stays on after failure so even a late exit
+leaves the pane available for manual recovery. Failed CLI startup returns
+to a shell.
 
 An explicit restart suppresses automatic pane closing for the signalled process's
 SessionEnd, including an end delivered after a timeout or failed Resume startup.
@@ -1210,7 +1236,9 @@ must not silently treat it as a plain restart. Legacy requests omit
 same UUID with a different logout choice is rejected.
 
 Regression entry points: `AgentRestartTests`, `AgentRestartAvailabilityTests`,
-`AgentRestartServiceTests`, `AgentRestartShellTests`, `TmuxAgentRestartTests`, and
+`AgentRestartServiceTests`, `AgentRestartShellTests`, `TmuxAgentRestartTests`,
+`AgentRestartTransitionTests`, `AgentWorkflowInputGateTests`,
+`WorkspaceStreamLifetimeTests/inputDuringAgentExit`, and
 `python3 scripts/verify-workspace-agent-resume.py --exit-and-resume --output <new-directory>`.
 The native CLI probe uses synthetic local replies, private configuration roots
 and a private tmux socket. Codex 0.167.0 and Claude Code 2.1.319 passed idle,

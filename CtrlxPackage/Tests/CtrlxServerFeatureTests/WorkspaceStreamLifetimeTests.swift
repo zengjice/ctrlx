@@ -206,6 +206,58 @@ struct WorkspaceStreamLifetimeTests {
         }
     }
 
+    @Test("A queued scroll cannot hide local keyboard or quick phrase input during restart", arguments: [false, true], [false, true])
+    func inputDuringAgentExit(beforeSignal: Bool, quickPhrase: Bool) async throws {
+        try await withFixture { fixture in
+            let identity = try await fixture.createSession("same")
+            let gate = AgentWorkflowInputGate()
+            fixture.tmux.workflowInputGate = gate
+            fixture.clients.workflowInputGate = gate
+            let coordinator = TerminalContainerView.Coordinator()
+            defer { coordinator.stop() }
+            var state = StreamState.disconnected
+            coordinator.start(
+                paneState: .init(paneId: "%0", sessionName: "same", tmuxWindowId: "@0", workspaceIdentity: identity),
+                tmuxService: fixture.tmux, paneStreamManager: fixture.panes, settings: AppSettings(),
+                onStateChange: { current, _, _ in state = current }, onTitleChange: nil
+            )
+            try await fixture.waitUntil { state == .connected }
+            // A raw Return can let the next edit overwrite the previous text on screen.
+            // Check the actual bytes echoed by the reader instead.
+            try await fixture.service.startStreaming(
+                paneId: "%0", target: "%0", viewerId: "viewer", leaseId: UUID(),
+                expectedWorkspacePane: identity
+            )
+            let view = coordinator.terminalView
+            let endpoint = try #require(coordinator.quickActionEndpoint)
+            try await gate.restart(paneID: "%0", inputClaim: nil) { @MainActor claim in
+                if !beforeSignal {
+                    try gate.perform(claim, beginsAgentExit: true) { }
+                }
+                view.onRawInput?(Data("\u{1b}[I\u{1b}[<64;1;1M".utf8))
+                try gate.validate(claim)
+                if quickPhrase {
+                    #expect(endpoint.send([.text("OLD_EDIT"), .delay(10), .enter]) == beforeSignal)
+                } else {
+                    view.onInput?([.text("OLD_EDIT"), .enter])
+                }
+                // No yield here. The callback must revoke the claim before the queue drains.
+                #expect(throws: AgentWorkflowError.self) { try gate.validate(claim) }
+                if !beforeSignal {
+                    for _ in 0..<3 {
+                        view.onInput?([.text("STALE_KEY"), .enter])
+                        view.onRawInput?(Data("STALE_RAW".utf8))
+                    }
+                }
+            }
+            view.onInput?([.text("FRESH_INPUT")])
+            try await fixture.waitUntil { fixture.sender.containsOutput("FRESH_INPUT") }
+            #expect(fixture.sender.containsOutput("OLD_EDIT") == beforeSignal)
+            #expect(!fixture.sender.containsOutput("STALE_"))
+            #expect(state == .connected)
+        }
+    }
+
     @Test("Destroying a native terminal before bootstrap does not leave a subscription behind")
     func cancelledNativeBootstrap() async throws {
         try await withFixture { fixture in

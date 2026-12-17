@@ -249,12 +249,14 @@ struct TerminalContainerView: NSViewRepresentable {
                 }
                 defer { self.removePendingInput(byteCount: byteCount, paneId: paneState.paneId) }
                 self.transportMetrics.recordLocalInput(token, stage: .sendStarted)
-                await self.sendKeysToTmux(
-                    batch.keys,
-                    paneId: paneState.paneId,
-                    target: paneState.target,
-                    metricsToken: token
-                )
+                await AgentWorkflowInputGate.$receivedAt.withValue(batch.acceptedAt) {
+                    await self.sendKeysToTmux(
+                        batch.keys,
+                        paneId: paneState.paneId,
+                        target: paneState.target,
+                        metricsToken: token
+                    )
+                }
             }
         }
 
@@ -314,6 +316,7 @@ struct TerminalContainerView: NSViewRepresentable {
                     guard let self else { return nil }
                     return VoiceInputContext.recentTerminalText(self.terminalView.getTerminal())
                 },
+                admitInput: { [weak self] in self?.admitEdit() == true },
                 enqueue: { [weak self] keys in
                     guard let self else { return }
                     self.keyCoalescer.enqueueImmediately(keys)
@@ -336,12 +339,14 @@ struct TerminalContainerView: NSViewRepresentable {
             // deletes one character; batched into a single `send-keys` they arrive
             // as the intended Meta combination (ESC DEL → delete word).
             terminalView.onInput = { [weak self] keys in
-                self?.quickActionEndpoint?.recordInput()
-                self?.keyCoalescer.enqueue(keys)
+                guard let self, !keys.isEmpty, self.admitEdit() else { return }
+                self.quickActionEndpoint?.recordInput()
+                self.keyCoalescer.enqueue(keys)
             }
 
             terminalView.onExpandCodexQuestions = { [weak self] count, questionID in
                 guard let self else { return false }
+                let receivedAt = ContinuousClock.now
                 self.keyCoalescer.flushPending()
                 let generation = self.inputGeneration
                 await self.pendingKeyTask?.value
@@ -353,7 +358,9 @@ struct TerminalContainerView: NSViewRepresentable {
                     let paneID = self.paneState?.paneId, let tmux = self.tmuxService
                 else { return false }
                 do {
-                    return try await tmux.expandCodexQuestions(paneID: paneID, expectedCount: count, expectedQuestionID: questionID)
+                    return try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                        try await tmux.expandCodexQuestions(paneID: paneID, expectedCount: count, expectedQuestionID: questionID)
+                    }
                 } catch {
                     // Optional convenience must not replace a healthy terminal
                     // with an error view. The manual shortcut still works.
@@ -368,10 +375,14 @@ struct TerminalContainerView: NSViewRepresentable {
             // chains them ahead of this raw send and keeps overall input FIFO.
             terminalView.onRawInput = { [weak self] data in
                 guard let self, let paneState = self.paneState else { return }
+                let receivedAt = ContinuousClock.now
+                if AgentWorkflowInputGate.editsInput(data), !self.admitEdit() {
+                    return
+                }
                 self.quickActionEndpoint?.recordInput()
                 self.keyCoalescer.flushPending()
                 let token = self.transportMetrics.beginLocalInput(
-                    paneId: paneState.paneId, acceptedAt: .now
+                    paneId: paneState.paneId, acceptedAt: receivedAt
                 )
                 let generation = self.inputGeneration
                 let byteCount = data.count
@@ -385,9 +396,11 @@ struct TerminalContainerView: NSViewRepresentable {
                     }
                     defer { self.removePendingInput(byteCount: byteCount, paneId: paneState.paneId) }
                     self.transportMetrics.recordLocalInput(token, stage: .sendStarted)
-                    await self.sendRawBytesToTmux(
-                        data, paneId: paneState.paneId, target: paneState.target, metricsToken: token
-                    )
+                    await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                        await self.sendRawBytesToTmux(
+                            data, paneId: paneState.paneId, target: paneState.target, metricsToken: token
+                        )
+                    }
                 }
             }
 
@@ -396,15 +409,19 @@ struct TerminalContainerView: NSViewRepresentable {
             // skip the SendDroppedFiles round-trip and paste the paths
             // straight into tmux's bracketed-paste buffer.
             terminalView.onFileDrop = { [weak self] urls in
-                guard let self, let paneState = self.paneState else { return }
+                guard let self, let paneState = self.paneState, self.admitEdit() else { return }
                 self.quickActionEndpoint?.recordInput()
+                let receivedAt = ContinuousClock.now
                 Task {
-                    await self.handleLocalFileDrop(urls: urls, target: paneState.target)
+                    await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                        await self.handleLocalFileDrop(urls: urls, target: paneState.target)
+                    }
                 }
             }
 
             terminalView.onNotePaste = { [weak self] content in
-                guard let self, let pane = self.paneState else { return }
+                guard let self, let pane = self.paneState, self.admitEdit() else { return }
+                let receivedAt = ContinuousClock.now
                 self.quickActionEndpoint?.recordInput()
                 self.keyCoalescer.flushPending()
                 let generation = self.inputGeneration
@@ -418,7 +435,9 @@ struct TerminalContainerView: NSViewRepresentable {
                         for part in parts {
                             try Task.checkCancellation()
                             guard self.inputGeneration == generation else { return }
-                            try await tmux.loadAndPasteBuffer(target: pane.paneId, content: part, bufferName: "ctrlx-note-\(UUID())", preserveLineFeeds: true, expectedWorkspacePane: pane.workspaceIdentity)
+                            try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                                try await tmux.loadAndPasteBuffer(target: pane.paneId, content: part, bufferName: "ctrlx-note-\(UUID())", preserveLineFeeds: true, expectedWorkspacePane: pane.workspaceIdentity)
+                            }
                         }
                     } catch is CancellationError {
                         return
@@ -439,6 +458,14 @@ struct TerminalContainerView: NSViewRepresentable {
         }
 
         // MARK: - Input Handling
+
+        private func admitEdit() -> Bool {
+            guard let paneState, tmuxService?.workflowInputGate?.admitEdit(paneID: paneState.paneId) == false else { return true }
+            if terminalView.window != nil {
+                NSSound.beep()
+            }
+            return false
+        }
 
         private func sendKeysToTmux(
             _ keys: [TmuxKey],
@@ -470,6 +497,9 @@ struct TerminalContainerView: NSViewRepresentable {
                 }
                 transportMetrics.recordLocalInput(metricsToken, stage: .tmuxAcknowledged)
                 consecutiveKeyFailures = 0
+            } catch is AgentRestartError {
+                // Exit started after the callback. The transport is still healthy.
+                transportMetrics.discardLocalInput(metricsToken)
             } catch {
                 transportMetrics.failLocalInput(metricsToken)
                 consecutiveKeyFailures += 1
@@ -512,6 +542,8 @@ struct TerminalContainerView: NSViewRepresentable {
                 }
                 transportMetrics.recordLocalInput(metricsToken, stage: .tmuxAcknowledged)
                 consecutiveKeyFailures = 0
+            } catch is AgentRestartError {
+                transportMetrics.discardLocalInput(metricsToken)
             } catch {
                 transportMetrics.failLocalInput(metricsToken)
                 consecutiveKeyFailures += 1

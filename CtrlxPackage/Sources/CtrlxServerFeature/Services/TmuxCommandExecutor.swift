@@ -35,6 +35,28 @@ public actor TmuxCommandExecutor {
         self.sendRawInputIfConnected = sendRawInputIfConnected
     }
 
+    /// Called synchronously on authenticated input, before waiting for a
+    /// previous command. Keep the actual tmux write in the ordered queue.
+    nonisolated func admitTerminalInput(_ command: CommandMessage, receivedAt: ContinuousClock.Instant) -> Bool {
+        guard let gate = tmuxService.workflowInputGate else { return true }
+        switch command.command {
+        case let .sendRawInput(spec):
+            guard let data = spec.data, !data.isEmpty, AgentWorkflowInputGate.editsInput(data) else { return true }
+        case let .sendKeystroke(spec):
+            guard !spec.keystrokes.isEmpty else { return true }
+        case let .pasteTerminalText(spec):
+            guard !spec.text.isEmpty else { return true }
+        case let .sendDroppedFiles(spec):
+            guard !spec.files.isEmpty else { return true }
+        case .cancelOperation:
+            break
+        default:
+            // Question probes are automatic. Only a verified opener writes a key.
+            return true
+        }
+        return gate.admitEdit(paneID: command.paneId, receivedAt: receivedAt)
+    }
+
     /// Terminal I/O has no dependency on an observable Host UI model refresh.
     func executeTerminal(_ command: CommandMessage) async -> (response: CommandResponseMessage, layoutChanged: Bool) {
         if case let .resizeTmuxPane(spec) = command.command {

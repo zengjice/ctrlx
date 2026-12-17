@@ -16,6 +16,7 @@ final class TerminalQuickActionEndpoint {
     @ObservationIgnored private(set) var isMounted = true
     private let isVisible: @MainActor () -> Bool
     let terminalText: @MainActor () -> String?
+    private let admitInput: @MainActor () -> Bool
     private let enqueue: @MainActor ([TmuxKey]) -> Void
 
     init(
@@ -23,12 +24,14 @@ final class TerminalQuickActionEndpoint {
         paneID: String,
         isVisible: @escaping @MainActor () -> Bool,
         terminalText: @escaping @MainActor () -> String? = { nil },
+        admitInput: @escaping @MainActor () -> Bool = { true },
         enqueue: @escaping @MainActor ([TmuxKey]) -> Void
     ) {
         self.hostID = hostID
         self.paneID = paneID
         self.isVisible = isVisible
         self.terminalText = terminalText
+        self.admitInput = admitInput
         self.enqueue = enqueue
     }
 
@@ -45,9 +48,11 @@ final class TerminalQuickActionEndpoint {
         isMounted = false
     }
 
-    func send(_ keys: [TmuxKey]) {
+    func send(_ keys: [TmuxKey]) -> Bool {
+        guard admitInput() else { return false }
         recordInput() // Consume the captured action before dispatch; reject double clicks.
         enqueue(keys)
+        return true
     }
 }
 
@@ -161,8 +166,7 @@ final class TerminalQuickActionRouter {
     @discardableResult
     func send(_ keys: [TmuxKey], to captured: Token) -> Bool {
         guard matches(captured), let active, active.isReady, !keys.isEmpty else { return false }
-        active.send(keys)
-        return true
+        return active.send(keys)
     }
 }
 

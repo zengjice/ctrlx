@@ -6,6 +6,7 @@ import Foundation
 enum AgentRestartTerminal {
     static let rejection = "ctrlx-agent-restart-target-changed"
     static let success = "ctrlx-agent-resumed"
+    static let restored = "ctrlx-agent-exit-setting-restored"
     static let format = "#{pane_pid}\u{1f}#{pane_tty}\u{1f}#{pane_dead}\u{1f}#{pane_current_command}"
 
     static func process(loginShell: String?, invocation: String, prefix: String?, shellCommand: String) -> [String] {
@@ -51,7 +52,7 @@ enum AgentRestartTerminal {
         return (variables, String(lines[0]))
     }
 
-    struct Snapshot: Sendable {
+    struct Snapshot: Equatable, Sendable {
         let processID: String
         let tty: String
         let isDead: Bool
@@ -76,7 +77,11 @@ enum AgentRestartTerminal {
         }
     }
 
-    static func restoreCommands(paneID: String, snapshot: Snapshot) -> [[String]] {
+    static func readExitSetting(paneID: String) -> [String] {
+        ["show-options", "-p", "-q", "-t", paneID, "remain-on-exit"]
+    }
+
+    private static func restoreCommands(paneID: String, snapshot: Snapshot) -> [[String]] {
         if let value = snapshot.remainOnExit {
             [["set-option", "-p", "-t", paneID, "remain-on-exit", value]]
         } else {
@@ -84,8 +89,34 @@ enum AgentRestartTerminal {
         }
     }
 
+    static func reply(_ result: ProcessResult) -> String? {
+        guard result.isSuccess, !result.outputTruncated, result.stderr.isEmpty else { return nil }
+        return String(data: result.stdout, encoding: .utf8)?.trimmingCharacters(in: .newlines)
+    }
+
+    static func confirmed(_ reply: String, original: Snapshot, marker: String) -> Bool {
+        let setting = original.remainOnExit.map { "remain-on-exit \($0)\n" } ?? ""
+        return reply == setting + marker
+    }
+
+    private static func terminalCondition(_ snapshot: Snapshot) -> String {
+        "#{&&:#{==:#{pane_pid},\(snapshot.processID)},#{==:#{pane_tty},\(snapshot.tty)}}"
+    }
+
+    /// Only undo our temporary pane option. The foreground command may still be
+    /// changing, but a dead or replaced pane must be left alone.
+    static func guardedRestore(paneID: String, original: Snapshot) -> [[String]] {
+        let condition = "#{&&:\(terminalCondition(original)),#{&&:#{==:#{pane_dead},0},#{==:#{remain-on-exit},on}}}"
+        let commands = restoreCommands(paneID: paneID, snapshot: original) + [readExitSetting(paneID: paneID), ["display-message", "-p", restored]]
+        return guardedCommands(paneID: paneID, condition: condition, commands: commands)
+    }
+
     static func guardedCommands(paneID: String, snapshot: Snapshot, commands: [[String]]) -> [[String]] {
-        let condition = "#{&&:#{==:#{pane_pid},\(snapshot.processID)},#{&&:#{==:#{pane_dead},\(snapshot.isDead ? 1 : 0)},#{==:#{pane_current_command},\(snapshot.command)}}}"
+        let condition = "#{&&:\(terminalCondition(snapshot)),#{&&:#{==:#{pane_dead},\(snapshot.isDead ? 1 : 0)},#{==:#{pane_current_command},\(snapshot.command)}}}"
+        return guardedCommands(paneID: paneID, condition: condition, commands: commands)
+    }
+
+    private static func guardedCommands(paneID: String, condition: String, commands: [[String]]) -> [[String]] {
         let body = commands.map { $0.map(\.posixSingleQuoted).joined(separator: " ") }.joined(separator: " ; ")
         return [["if-shell", "-F", "-t", paneID, condition, body, "display-message -p \(rejection)"]]
     }
@@ -106,16 +137,28 @@ enum AgentRestartTerminal {
             commands.append(["set-option", "-p", "-t", paneID, AgentRoleRecovery.launchTokenOption, roleResumeID.uuidString])
         }
         commands += restoreCommands(paneID: paneID, snapshot: original)
+        if roleResumeID == nil {
+            commands.append(readExitSetting(paneID: paneID))
+        }
         commands.append(["display-message", "-p", success])
         return guardedCommands(paneID: paneID, snapshot: ready, commands: commands)
     }
 
-    static func validateStopped(_ snapshot: Snapshot, occupants: ProcessResult) throws {
-        let pids = Set(occupants.stdoutString.split(whereSeparator: \.isWhitespace).map(String.init))
-        guard occupants.isSuccess || (occupants.exitCode == 1 && pids.isEmpty) else {
-            throw AgentRestartError("Could not inspect the terminal processes. Nothing was restarted.")
+    static func isFree(_ snapshot: Snapshot, occupants: ProcessResult) throws -> Bool {
+        // macOS removes the tty when the pane dies. ps then exits 1 with
+        // empty stdout and a diagnostic, sometimes before tmux reports death.
+        guard
+            !occupants.outputTruncated,
+            let output = String(data: occupants.stdout, encoding: .utf8),
+            (occupants.isSuccess && occupants.stderr.isEmpty) || (occupants.exitCode == 1 && output.isEmpty) else {
+            throw AgentRestartError("Could not verify that the Agent terminal is free.")
         }
-        guard snapshot.isDead ? pids.isEmpty : (pids == [snapshot.processID] && TmuxService.knownShells.contains(snapshot.command)) else {
+        let pids = Set(output.split(whereSeparator: \.isWhitespace).map(String.init))
+        return snapshot.isDead ? pids.isEmpty : (pids == [snapshot.processID] && TmuxService.knownShells.contains(snapshot.command))
+    }
+
+    static func validateStopped(_ snapshot: Snapshot, occupants: ProcessResult) throws {
+        guard try isFree(snapshot, occupants: occupants) else {
             throw AgentRestartError("A program is still using this terminal. Exit it before resuming the saved conversation.")
         }
     }

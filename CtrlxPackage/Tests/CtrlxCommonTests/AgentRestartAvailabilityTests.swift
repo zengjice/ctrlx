@@ -42,6 +42,11 @@ struct AgentRestartAvailabilityTests {
     }
 
     #if os(macOS)
+        init() {
+            // NSMenu dispatches actions through NSApp even in a standalone test run.
+            _ = NSApplication.shared
+        }
+
         private func isRed(_ item: NSMenuItem) -> Bool {
             item.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed
         }

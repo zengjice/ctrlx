@@ -1056,7 +1056,43 @@ struct WorkspaceTerminalInputTests {
         }
     }
 
-    @Test("Image drops reject replaced panes before receipt and immediately before paste", arguments: ["before", "during", "fresh", "legacy"], [false, true])
+    @Test("CLI input keeps its receipt across target lookup and an optional Return", arguments: [true, false])
+    func inputCrossingAgentExit(explicitPane: Bool) async throws {
+        try await withTmux { tmux, _, run in
+            _ = try await setup(run, paneID: UUID())
+            let gate = AgentWorkflowInputGate()
+            tmux.workflowInputGate = gate
+            let intercepted = LockIsolated(false)
+            let writes = LockIsolated([ContinuousClock.Instant?]())
+            try await withDependencies {
+                $0[ProcessRunner.self].run = { executable, arguments, environment, timeout in
+                    if arguments.contains(where: { $0.contains("send-keys") }) {
+                        writes.withValue { $0.append(AgentWorkflowInputGate.receivedAt) }
+                    }
+                    let result = try await ProcessRunner.liveValue.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+                    if arguments.contains("display-message"), !intercepted.value {
+                        intercepted.setValue(true)
+                        try await gate.restart(paneID: "%0", inputClaim: nil) { claim in
+                            try gate.perform(claim, beginsAgentExit: true) { }
+                        }
+                    }
+                    return result
+                }
+            } operation: {
+                await #expect(throws: AgentRestartError.self) {
+                    try await AppCoordinator.sendCLIInput(explicitPane ? "%0" : nil, tmux: tmux, text: explicitPane ? "old" : nil, key: "Enter")
+                }
+                #expect(intercepted.value)
+                #expect(writes.value.isEmpty)
+                try await AppCoordinator.sendCLIInput("%0", tmux: tmux, text: "fresh", key: "Enter")
+                let receipts = writes.value
+                #expect(receipts.count == 2)
+                #expect(receipts.allSatisfy { $0 != nil && $0 == receipts.first })
+            }
+        }
+    }
+
+    @Test("Image drops reject replaced panes and Agent exits during lookup", arguments: ["before", "during", "exit", "fresh", "legacy"], [false, true])
     func droppedFilesIdentity(phase: String, restartServer: Bool) async throws {
         let filename = "identity-drop-\(UUID()).png"
         let temporaryDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -1082,9 +1118,17 @@ struct WorkspaceTerminalInputTests {
             if phase == "before" {
                 try await replace()
             }
+            let gate = AgentWorkflowInputGate()
+            tmux.workflowInputGate = gate
             let intercepted = LockIsolated(false)
             await withDependencies {
                 $0[ProcessRunner.self].run = { executable, arguments, environment, timeout in
+                    if phase == "exit", arguments.contains("list-panes"), !intercepted.value {
+                        intercepted.setValue(true)
+                        try await gate.restart(paneID: "%0", inputClaim: nil) { claim in
+                            try gate.perform(claim, beginsAgentExit: true) { }
+                        }
+                    }
                     if
                         phase == "during", arguments.contains(where: { $0.contains("load-buffer") }),
                         !intercepted.withValue({ value in
@@ -1099,13 +1143,16 @@ struct WorkspaceTerminalInputTests {
             } operation: {
                 let spec = SendDroppedFiles(files: [.init(name: filename, data: Data([1, 2, 3]))])
                 let result = await AppCoordinator.handleSendDroppedFiles(
-                    command: .init(paneId: "%0", command: spec.commandType, expectedWorkspacePane: phase == "legacy" ? nil : original),
+                    command: .init(paneId: "%0", command: spec.commandType, expectedWorkspacePane: phase == "legacy" || (phase == "exit" && !restartServer) ? nil : original),
                     spec: spec, tmuxService: tmux,
                     currentPane: { _ in .init(paneId: "%0", workspaceIdentity: original) }
                 )
                 #expect(result.success == (phase == "fresh" || phase == "legacy"))
+                if phase == "exit" {
+                    #expect(result.error == AgentWorkflowInputGate.rejectedInput.localizedDescription)
+                }
             }
-            #expect(intercepted.value == (phase == "during"))
+            #expect(intercepted.value == (phase == "during" || phase == "exit"))
             try await Task.sleep(for: .milliseconds(100))
             let screen = try await run(["capture-pane", "-p", "-J", "-t", "%0"]).stdoutString
             #expect(screen.contains(filename) == (phase == "fresh" || phase == "legacy"))

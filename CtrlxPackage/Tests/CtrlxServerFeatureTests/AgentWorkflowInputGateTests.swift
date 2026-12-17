@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -97,6 +98,78 @@ struct AgentWorkflowInputGateTests {
         try await first.value
         try await gate.human(paneID: "%1", editsInput: false) { @MainActor in }
         try gate.validate(claim)
+    }
+
+    @Test
+    func manualRestartCannotAdoptInputQueuedBehindIt() async throws {
+        let gate = AgentWorkflowInputGate()
+        let barrier = Barrier()
+        let first = Task { try await gate.human(paneID: "%1") { @MainActor in await barrier.wait() } }
+        await barrier.waitUntilEntered()
+        let before = gate.claim(paneID: "%1")
+        let restart = Task {
+            try await gate.restart(paneID: "%1", inputClaim: nil) { _ in
+                Issue.record("An edit arrived before the restart could begin")
+            }
+        }
+        while (try? gate.validate(before)) != nil {
+            await Task.yield()
+        }
+        let queued = gate.claim(paneID: "%1")
+        let edit = Task { try await gate.human(paneID: "%1") { "original" } }
+        while (try? gate.validate(queued)) != nil {
+            await Task.yield()
+        }
+        barrier.release()
+        try await first.value
+        await #expect(throws: AgentWorkflowError.self) { try await restart.value }
+        #expect(try await edit.value == "original")
+    }
+
+    @Test
+    func onlyEditsToTheExitingPaneAreRejected() async throws {
+        let gate = AgentWorkflowInputGate()
+        let barrier = Barrier()
+        let claim = gate.claim(paneID: "%1")
+        let restart = Task {
+            try await gate.restart(paneID: "%1", inputClaim: claim) { @MainActor owner in
+                try gate.perform(owner, beginsAgentExit: true) { }
+                await barrier.wait()
+            }
+        }
+        await barrier.waitUntilEntered()
+        let view = Task { try await gate.human(paneID: "%1", editsInput: false) { "scroll" } }
+        #expect(try await gate.human(paneID: "%2") { "other" } == "other")
+        try gate.validate(claim)
+        let edit = Task { try await gate.human(paneID: "%1") { Issue.record("Stale input was replayed") } }
+        while (try? gate.validate(claim)) != nil {
+            await Task.yield()
+        }
+        barrier.release()
+        try await restart.value
+        #expect(try await view.value == "scroll")
+        await #expect(throws: AgentRestartError.self) { try await edit.value }
+        #expect(try await gate.human(paneID: "%1") { "fresh" } == "fresh")
+    }
+
+    @Test
+    func delayedBatchCannotWriteToAnotherReaderOrRevokeAFreshClaim() async throws {
+        let gate = AgentWorkflowInputGate()
+        let received = ContinuousClock.now
+        try await gate.restart(paneID: "%1", inputClaim: nil) { claim in
+            try gate.perform(claim, beginsAgentExit: true) { }
+        }
+        let fresh = gate.claim(paneID: "%1")
+        #expect(!gate.admitEdit(paneID: "%1", receivedAt: received))
+        try await AgentWorkflowInputGate.$receivedAt.withValue(received) {
+            await #expect(throws: AgentRestartError.self) {
+                try await gate.human(paneID: "%1") { Issue.record("A delayed Return reached the new reader") }
+            }
+            let other = try await gate.human(paneID: "%2") { "other" }
+            #expect(other == "other")
+        }
+        try gate.validate(fresh)
+        #expect(try await gate.human(paneID: "%1") { "fresh" } == "fresh")
     }
 
     @Test

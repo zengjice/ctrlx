@@ -794,11 +794,11 @@ final public class ConnectedViewer: Identifiable {
                 executor: terminalExecutor,
                 pingInterval: pingIntervalSeconds,
                 pongTimeout: pongTimeoutSeconds,
-                deliver: { [weak self, weak task] message, epoch, deadline in
+                deliver: { [weak self, weak task] message, epoch, deadline, receivedAt in
                     guard let self, let task, self.webSocketTask === task else { return }
                     self.awaitingPong = false
                     self.terminalMessageEpoch = epoch
-                    await self.handleWebSocketMessage(message, admittedReadDeadline: deadline)
+                    await self.handleWebSocketMessage(message, receivedAt: receivedAt, admittedReadDeadline: deadline)
                 },
                 failed: { [weak self, weak task] in
                     guard let self, let task else { return }
@@ -865,6 +865,7 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func handleMessage(_ message: URLSessionWebSocketTask.Message) async {
+        let receivedAt = ContinuousClock.now
         // Any inbound frame proves the socket is alive; clear the keep-alive watchdog.
         awaitingPong = false
 
@@ -893,7 +894,7 @@ final public class ConnectedViewer: Identifiable {
                             do {
                                 guard self.relaySupportsTransport else { throw RelayTransportError.invalidFrame }
                                 if let assembled = try await self.peerTransport.receive(data) {
-                                    await self.handleWebSocketMessage(assembled)
+                                    await self.handleWebSocketMessage(assembled, receivedAt: receivedAt)
                                 }
                             } catch {
                                 self.logger.error("Invalid Relay transport frame: \(error)")
@@ -919,7 +920,7 @@ final public class ConnectedViewer: Identifiable {
             }
             guard
                 messageInbox.enqueue(wsMessage, bytes: size, handle: { [weak self] message in
-                    await self?.handleWebSocketMessage(message)
+                    await self?.handleWebSocketMessage(message, receivedAt: receivedAt)
                 }) else {
                 if let task = webSocketTask {
                     await handleDisconnection(failedTask: task)
@@ -931,7 +932,7 @@ final public class ConnectedViewer: Identifiable {
         }
     }
 
-    private func handleWebSocketMessage(_ message: WebSocketMessage, admittedReadDeadline: ContinuousClock.Instant? = nil) async {
+    private func handleWebSocketMessage(_ message: WebSocketMessage, receivedAt: ContinuousClock.Instant, admittedReadDeadline: ContinuousClock.Instant? = nil) async {
         let generation = connectionGeneration.current
         // Decrypt encrypted messages first
         let decryptedMessage: WebSocketMessage
@@ -1058,13 +1059,20 @@ final public class ConnectedViewer: Identifiable {
             if let onCommand {
                 // Acknowledged terminal actions still share the keyboard FIFO.
                 let isTerminalInput = switch command.command {
-                case .pasteTerminalText,
+                case .sendKeystroke,
+                     .cancelOperation,
+                     .pasteTerminalText,
                      .expandCodexQuestions: true
                 default: !command.command.requiresResponse
                 }
                 if !isTerminalInput {
                     let started = ContinuousClock.now
-                    let response = await onCommand(command)
+                    let response: CommandResponseMessage?
+                    if case .sendDroppedFiles = command.command {
+                        response = await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) { await onCommand(command) }
+                    } else {
+                        response = await onCommand(command)
+                    }
                     if case .setSharedTerminalLayout = command.command {
                         HostTerminalRequestMetrics.record(command, stage: "execution", since: started)
                     }
@@ -1084,6 +1092,7 @@ final public class ConnectedViewer: Identifiable {
                     let previous = pendingInputCommand
                     let generation = connectionGeneration.current
                     let queuedAt = ContinuousClock.now
+                    let admitted = terminalExecutor?.admitTerminalInput(command, receivedAt: receivedAt) ?? true
                     pendingInputCommand = Task { [weak self] in
                         _ = await previous?.value
                         guard
@@ -1095,7 +1104,14 @@ final public class ConnectedViewer: Identifiable {
                         if case .sendRawInput = command.command {
                             TerminalTransportMetrics.shared.recordDuration(.rawInputQueueWait, since: queuedAt)
                         }
-                        if let response = await handler(command), command.command.requiresResponse {
+                        // A connection without the dedicated terminal runtime
+                        // reaches its tmux gate only inside the callback.
+                        let response: CommandResponseMessage? = if admitted {
+                            await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) { await handler(command) }
+                        } else {
+                            .failure(for: command.id, error: AgentWorkflowInputGate.rejectedInput.localizedDescription)
+                        }
+                        if let response, command.command.requiresResponse {
                             await self.sendEncrypted(.commandResponse(response))
                         }
                     }

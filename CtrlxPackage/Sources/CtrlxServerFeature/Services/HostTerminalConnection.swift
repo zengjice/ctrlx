@@ -11,7 +11,7 @@ actor HostTerminalConnection {
     private let viewerID: String
     private let streams: TerminalStreamService?
     private let executor: TmuxCommandExecutor?
-    private let deliver: @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?) async -> Void
+    private let deliver: @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void
     private let failed: @MainActor @Sendable () async -> Void
     private var active = true
     private var suspension: Task<Void, Never>?
@@ -44,7 +44,7 @@ actor HostTerminalConnection {
     private var fitWorker: Task<Void, Never>?
     private var uiBytes = 0
     private var uiWorker: Task<Void, Never>?
-    private var commands: [(CommandMessage, ContinuousClock.Instant, Int)] = []
+    private var commands: [(CommandMessage, ContinuousClock.Instant, Int, Bool)] = []
     private var commandBytes = 0
     private var commandWorker: Task<Void, Never>?
     private var writes: Task<Bool, Never>?
@@ -62,7 +62,7 @@ actor HostTerminalConnection {
         executor: TmuxCommandExecutor?,
         pingInterval: Int,
         pongTimeout: Int,
-        deliver: @escaping @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?) async -> Void,
+        deliver: @escaping @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void,
         failed: @escaping @MainActor @Sendable () async -> Void,
         fitCommitted: @escaping @MainActor @Sendable () async -> Void
     ) {
@@ -93,7 +93,8 @@ actor HostTerminalConnection {
         do {
             while active, !Task.isCancelled {
                 let incoming = try await socket.receive()
-                lastReceived = .now
+                let receivedAt = ContinuousClock.now
+                lastReceived = receivedAt
                 let bytes: Data
                 switch incoming {
                 case let .data(data): bytes = data
@@ -148,12 +149,12 @@ actor HostTerminalConnection {
                 }
                 guard authenticated || !decrypted.shouldEncrypt else { throw RelayTransportError.invalidFrame }
                 if
-                    authenticated, ready, streams != nil, executor != nil, case let .command(command) = decrypted,
+                    authenticated, ready, streams != nil, let executor, case let .command(command) = decrypted,
                     Self.isTerminal(command.command) {
                     let size = try RelayPayloadLimits.encodeFrame(.command(command)).count
                     guard commands.count < 256, commandBytes + size <= 4 * 1_024 * 1_024 else { throw RelayTransportError.disconnected }
                     commandBytes += size
-                    commands.append((command, .now, size))
+                    commands.append((command, receivedAt, size, executor.admitTerminalInput(command, receivedAt: receivedAt)))
                     startCommands()
                 } else {
                     let size = try RelayPayloadLimits.encodeFrame(message).count
@@ -163,6 +164,14 @@ actor HostTerminalConnection {
                     let deadline: ContinuousClock.Instant?
                     let sharedLayoutCommand: CommandMessage?
                     if case let .command(command) = decrypted {
+                        // File transfer stays off the keyboard FIFO, but its eventual
+                        // paste must be admitted before waiting for the UI worker.
+                        if
+                            authenticated, ready, case .sendDroppedFiles = command.command, let executor,
+                            !executor.admitTerminalInput(command, receivedAt: receivedAt) {
+                            _ = enqueueEncrypted(.commandResponse(.failure(for: command.id, error: AgentWorkflowInputGate.rejectedInput.localizedDescription)))
+                            continue
+                        }
                         deadline = command.readDeadline
                         sharedLayoutCommand = if case .setSharedTerminalLayout = command.command {
                             command
@@ -175,7 +184,7 @@ actor HostTerminalConnection {
                     }
                     uiMessages.append(.init(
                         message: message, size: size, epoch: epoch, business: decrypted.shouldEncrypt,
-                        deadline: deadline, sharedLayoutCommand: sharedLayoutCommand, admittedAt: .now
+                        deadline: deadline, sharedLayoutCommand: sharedLayoutCommand, admittedAt: receivedAt
                     ))
                     uiBytes += size
                     startUI()
@@ -212,13 +221,14 @@ actor HostTerminalConnection {
 
     private func drainCommands(token: UUID) async {
         while active, ready, !commands.isEmpty, !Task.isCancelled {
-            let (command, queuedAt, size) = commands.removeFirst()
+            let (command, queuedAt, size, admitted) = commands.removeFirst()
             HostTerminalRequestMetrics.record(command, stage: "queue", since: queuedAt)
             let requestEpoch = epoch
             let started = ContinuousClock.now
             let response: CommandResponseMessage
             var layoutChanged = false
             do {
+                guard admitted else { throw AgentWorkflowInputGate.rejectedInput }
                 switch command.command {
                 case let .startTerminalStream(spec):
                     try await streams?.startStreaming(
@@ -233,7 +243,9 @@ actor HostTerminalConnection {
                     await streams?.stopStreaming(paneId: command.paneId, viewerId: viewerID, leaseId: spec.leaseId)
                     response = .success(for: command.id)
                 default:
-                    let result = await executor?.executeTerminal(command)
+                    let result = await AgentWorkflowInputGate.$receivedAt.withValue(queuedAt) {
+                        await executor?.executeTerminal(command)
+                    }
                     response = result?.response ?? .failure(for: command.id, error: "Host unavailable.")
                     layoutChanged = result?.layoutChanged == true
                 }
@@ -283,7 +295,7 @@ actor HostTerminalConnection {
         if let command = event.sharedLayoutCommand {
             HostTerminalRequestMetrics.record(command, stage: "queue", since: event.admittedAt)
         }
-        await deliver(event.message, event.epoch, event.deadline)
+        await deliver(event.message, event.epoch, event.deadline, event.admittedAt)
     }
 
     private func startFitProjection() {

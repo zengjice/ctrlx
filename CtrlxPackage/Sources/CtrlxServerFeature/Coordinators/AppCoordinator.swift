@@ -2783,6 +2783,27 @@
             return try await tmux.captureWorkspacePane(target: pane.paneId, expectedServerID: pane.tmuxServerID)
         }
 
+        nonisolated static func sendCLIInput(_ paneID: String?, tmux: TmuxService, text: String? = nil, key: String? = nil) async throws {
+            let receivedAt = AgentWorkflowInputGate.receivedAt ?? .now
+            // An explicit pane can veto exit even while the main actor is busy.
+            // Aliases and implicit targets still carry the original receipt through lookup.
+            if
+                let paneID, paneID.first == "%", UInt64(paneID.dropFirst()) != nil,
+                text?.isEmpty == false || key != nil,
+                tmux.workflowInputGate?.admitEdit(paneID: paneID, receivedAt: receivedAt) == false {
+                throw AgentWorkflowInputGate.rejectedInput
+            }
+            try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                let target = try await resolvePaneTarget(paneID, tmux: tmux)
+                if let text, !text.isEmpty {
+                    try await tmux.sendKeys(target.info.paneId, keys: text, literal: true, expectedWorkspacePane: target.identity)
+                }
+                if let key {
+                    try await tmux.sendKeys(target.info.paneId, keys: key, expectedWorkspacePane: target.identity)
+                }
+            }
+        }
+
         /// Starts the API socket server, wires router callbacks, and configures env vars.
         private func setupAPIServer() async {
             let manager = editorSessionManager
@@ -3166,17 +3187,10 @@
                     }
                 },
                 onSendText: { [tmux] text, paneId, appendEnter in
-                    let target = try await Self.resolvePaneTarget(paneId, tmux: tmux)
-                    if !text.isEmpty {
-                        try await tmux.sendKeys(target.info.paneId, keys: text, literal: true, expectedWorkspacePane: target.identity)
-                    }
-                    if appendEnter {
-                        try await tmux.sendKeys(target.info.paneId, keys: "Enter", expectedWorkspacePane: target.identity)
-                    }
+                    try await Self.sendCLIInput(paneId, tmux: tmux, text: text, key: appendEnter ? "Enter" : nil)
                 },
                 onSendKey: { [tmux] key, paneId in
-                    let target = try await Self.resolvePaneTarget(paneId, tmux: tmux)
-                    try await tmux.sendKeys(target.info.paneId, keys: key, expectedWorkspacePane: target.identity)
+                    try await Self.sendCLIInput(paneId, tmux: tmux, key: key)
                 },
                 onNotify: { [weak self, notificationService] title, body, paneId, push in
                     let agentID = await self?.agentID(forPane: paneId)
@@ -5194,6 +5208,7 @@
             tmuxService: TmuxService,
             currentPane: @MainActor (String) -> PaneState?
         ) async -> CommandResponseMessage {
+            let receivedAt = AgentWorkflowInputGate.receivedAt ?? .now
             func validateRecipient() throws {
                 if let target = spec.expectedAgent {
                     guard target.paneID == command.paneId else { throw AgentImageError.message("Image recipient does not match the target pane.") }
@@ -5204,6 +5219,10 @@
             catch { return .failure(for: command.id, error: error.localizedDescription) }
             guard !spec.files.isEmpty else {
                 return .failure(for: command.id, error: "No files in drop payload")
+            }
+            // Local uploads and legacy Viewers also enter here without the socket executor.
+            if tmuxService.workflowInputGate?.admitEdit(paneID: command.paneId, receivedAt: receivedAt) == false {
+                return .failure(for: command.id, error: AgentWorkflowInputGate.rejectedInput.localizedDescription)
             }
 
             // Decode each file's bytes once into a local array. `DroppedFile.data`
@@ -5306,12 +5325,14 @@
                 // a stable name can lose drops under rapid double-drop.
                 try Task.checkCancellation()
                 try validateRecipient()
-                try await tmuxService.loadAndPasteBuffer(
-                    target: command.paneId,
-                    content: spec.expectedAgent == nil ? content : " \(content) ",
-                    bufferName: "ctrlx-drop-\(UUID().uuidString.prefix(8))",
-                    expectedWorkspacePane: command.expectedWorkspacePane
-                )
+                try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                    try await tmuxService.loadAndPasteBuffer(
+                        target: command.paneId,
+                        content: spec.expectedAgent == nil ? content : " \(content) ",
+                        bufferName: "ctrlx-drop-\(UUID().uuidString.prefix(8))",
+                        expectedWorkspacePane: command.expectedWorkspacePane
+                    )
+                }
                 return .success(for: command.id)
             } catch {
                 return .failure(for: command.id, error: error.localizedDescription)

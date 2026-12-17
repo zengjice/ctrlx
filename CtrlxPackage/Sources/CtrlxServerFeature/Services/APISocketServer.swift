@@ -265,6 +265,7 @@
                 }
 
                 // Decode JSON-RPC request
+                let receivedAt = ContinuousClock.now
                 let response: JSONRPCResponse
                 do {
                     var request = try JSONDecoder().decode(JSONRPCRequest.self, from: data)
@@ -286,7 +287,13 @@
                         || ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "workflow.status", "handoff.read"].contains(request.method)
                     let peer = requiresPeer ? peers.capture(fd) : nil
                     if let handler {
-                        response = await handler(request, peer)
+                        if request.method == "input.send_text" || request.method == "input.send_key" {
+                            response = await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                                await handler(request, peer)
+                            }
+                        } else {
+                            response = await handler(request, peer)
+                        }
                     } else {
                         response = .internalError(id: request.id, "No request handler configured")
                     }
