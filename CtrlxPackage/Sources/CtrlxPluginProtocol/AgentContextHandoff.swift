@@ -202,6 +202,16 @@ public struct AgentHandoffExport: Equatable, Sendable {
     public let omittedAtSource: Int
     public let preCompactionUserDigests: [AgentHandoffUserDigest]
     public let contextUsage: AgentContextUsage?
+    /// Native ancestors whose copied history was verified in this export.
+    public let inheritedConversationIDs: Set<String>
+
+    /// Capture before merging portable handoff history into this native export.
+    public var nativeFrontier: AgentHandoffItem? {
+        items.last {
+            $0.sourcePluginID == pluginID && !$0.id.hasPrefix("handoff:") &&
+                ($0.sourceConversationID == conversationID || $0.sourceConversationID.map(inheritedConversationIDs.contains) == true)
+        }
+    }
 
     public init(
         pluginID: String,
@@ -210,7 +220,8 @@ public struct AgentHandoffExport: Equatable, Sendable {
         evidence: AgentHandoffFileEvidence,
         omittedAtSource: Int = 0,
         preCompactionUserDigests: [AgentHandoffUserDigest] = [],
-        contextUsage: AgentContextUsage? = nil
+        contextUsage: AgentContextUsage? = nil,
+        inheritedConversationIDs: Set<String> = []
     ) {
         self.pluginID = pluginID
         self.conversationID = conversationID
@@ -219,6 +230,7 @@ public struct AgentHandoffExport: Equatable, Sendable {
         self.omittedAtSource = omittedAtSource
         self.preCompactionUserDigests = preCompactionUserDigests
         self.contextUsage = contextUsage
+        self.inheritedConversationIDs = inheritedConversationIDs
     }
 }
 

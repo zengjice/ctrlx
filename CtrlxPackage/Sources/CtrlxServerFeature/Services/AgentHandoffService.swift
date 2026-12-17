@@ -159,7 +159,8 @@ final class AgentHandoffService {
             id: UUID(), createdAt: now(), sourcePluginID: exported.pluginID,
             sourceConversationID: exported.conversationID, sourceWorkingDirectory: inspection.identity.source.workingDirectory,
             parentSnapshotID: parentSnapshotID, evidence: exported.evidence,
-            omittedAtSource: exported.omittedAtSource, items: mergedItems
+            omittedAtSource: exported.omittedAtSource, items: mergedItems,
+            nativeFrontier: exported.nativeFrontier
         )
         var record = AgentHandoffRecord(
             id: UUID(), requestID: request.requestID, snapshotID: snapshot.id, parentHandoffID: parentHandoffID,
@@ -231,6 +232,8 @@ final class AgentHandoffService {
                 targetItems: exported.items,
                 targetPluginID: target.pluginID,
                 targetConversationID: target.sessionID,
+                inheritedConversationIDs: exported.inheritedConversationIDs,
+                baselineFrontier: baseline.nativeFrontier,
                 previouslyKnownKeys: previouslyKnown,
                 pinnedItemIDs: Set(record.pinnedItemIDs)
             )
@@ -552,7 +555,8 @@ final class AgentHandoffService {
                 parentSnapshotID: verifiedParentSnapshotID,
                 evidence: exported.evidence,
                 omittedAtSource: exported.omittedAtSource,
-                items: mergedItems
+                items: mergedItems,
+                nativeFrontier: exported.nativeFrontier
             )
             var record = AgentHandoffRecord(
                 id: handoffID,

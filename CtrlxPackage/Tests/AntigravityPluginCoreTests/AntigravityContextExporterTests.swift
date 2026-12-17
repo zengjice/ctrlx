@@ -6,6 +6,24 @@ import Testing
 @testable import AntigravityPluginCore
 
 struct AntigravityContextExporterTests {
+    @Test("Tool errors and running states take precedence over a zero exit code", arguments: ["ERROR", "FAILED", "RUNNING", "DONE"])
+    func toolResultStatePrecedence(status: String) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("agy-tool-state-\(UUID()).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try writeJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Task"],
+            ["step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                ["name": "run_command", "args": ["CommandLine": "swift test"]],
+                ["name": "edit_file", "args": ["Path": "file.swift"]],
+            ]],
+            ["step_index": 2, "type": "GENERIC", "status": status, "exit_code": 0, "content": "Command exited with code 0."],
+            ["step_index": 3, "type": "GENERIC", "status": status, "content": "Edit result"],
+        ], to: file)
+        let exported = try AntigravityContextExporter.export(sessionID: UUID().uuidString, filePath: file.path)
+        let expected = status == "DONE" ? "completed" : status == "RUNNING" ? "incomplete" : "failed"
+        #expect(exported.items.filter { $0.kind == .commandExecution || $0.kind == .fileChange }.map(\.status) == [expected, expected])
+    }
+
     @Test
     func incrementalChatMatchesFullExportAcrossTurnsAndPendingTools() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("agy-chat-incremental-\(UUID()).jsonl")
@@ -160,6 +178,24 @@ struct AntigravityContextExporterTests {
         }
     }
 
+    private func createConversationDB(at url: URL) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        // Metadata field 20 contains the owning conversation in field 4.
+        let id = url.deletingPathExtension().lastPathComponent
+        let metadata = (Data([0xA2, 1, 38, 34, 36]) + Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        let sql = """
+        CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+        INSERT INTO steps VALUES(0,x'\(metadata)');
+        """
+        guard
+            sqlite3_open(url.path, &db) == SQLITE_OK,
+            sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            throw AgentHandoffExportError("Failed to create test conversation database")
+        }
+    }
+
     private func writeJSONL(_ objects: [[String: Any]], to url: URL) throws {
         let lines = try objects.map { object -> String in
             let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
@@ -179,7 +215,7 @@ struct AntigravityContextExporterTests {
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        try Data("SQLite format 3\0padding".utf8).write(to: conversations.appendingPathComponent("\(sessionID).db"))
+        try createConversationDB(at: conversations.appendingPathComponent("\(sessionID).db"))
         let transcript = logs.appendingPathComponent("transcript.jsonl")
         try writeJSONL([
             ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nBuild handoff exporter\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>"],
@@ -287,7 +323,7 @@ struct AntigravityContextExporterTests {
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: outer) }
 
-        try Data("SQLite format 3\0padding".utf8).write(to: conversations.appendingPathComponent("\(sessionID).db"))
+        try createConversationDB(at: conversations.appendingPathComponent("\(sessionID).db"))
         let transcript = logs.appendingPathComponent("transcript.jsonl")
         try writeJSONL([
             ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Hello"],

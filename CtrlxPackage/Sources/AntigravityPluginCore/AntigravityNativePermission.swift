@@ -72,7 +72,7 @@ enum AntigravityNativePermission {
     static let inconclusiveReason = "the auto-run safety check did not reach a decision"
 
     static func status(_ data: Data) -> UInt64? {
-        Fields(data)?.integer(4)
+        AntigravityNativeFields(data)?.integer(4)
     }
 
     static func isSettled(_ data: Data, context: AntigravityNativePermissionContext) -> Bool {
@@ -80,9 +80,9 @@ enum AntigravityNativePermission {
         return step.integer(4).map { [3, 7].contains($0) } == true || step.message(147)?.values[2] != nil
     }
 
-    private static func matchingStep(_ data: Data, context: AntigravityNativePermissionContext) -> Fields? {
+    private static func matchingStep(_ data: Data, context: AntigravityNativePermissionContext) -> AntigravityNativeFields? {
         guard
-            let step = Fields(data), step.integer(1) == 132,
+            let step = AntigravityNativeFields(data), step.integer(1) == 132,
             let metadata = step.message(5), let call = metadata.message(4),
             call.text(1) == context.callID, call.text(2) == context.tool,
             let origin = metadata.message(20), origin.integer(2) == UInt64(context.step), origin.text(4) == context.conversationID else { return nil }
@@ -106,8 +106,8 @@ enum AntigravityNativePermission {
             resource.text(1) == "command", resource.text(2) == command,
             prompt.message(6)?.integer(1) == 5, prompt.text(4) == inconclusiveReason,
             let decisions = metadata.values[34], decisions.count == 2,
-            let first = Fields(decisions[0]), first.text(4) == "auto_approve",
-            let last = Fields(decisions[1]), last.text(4) == "ask", last.text(5) == inconclusiveReason else { return false }
+            let first = AntigravityNativeFields(decisions[0]), first.text(4) == "auto_approve",
+            let last = AntigravityNativeFields(decisions[1]), last.text(4) == "ask", last.text(5) == inconclusiveReason else { return false }
         return matchesCommand(command, lines: lines)
     }
 
@@ -139,68 +139,5 @@ enum AntigravityNativePermission {
             }
         }
         return remaining.isEmpty
-    }
-
-    private struct Fields {
-        var values: [Int: [Data]] = [:]
-        var integers: [Int: [UInt64]] = [:]
-
-        init?(_ data: Data) {
-            guard data.count <= 4_194_304 else { return nil }
-            let bytes = Array(data)
-            var index = 0
-            func varint() -> UInt64? {
-                var value: UInt64 = 0
-                for shift in stride(from: 0, through: 63, by: 7) {
-                    guard index < bytes.count else { return nil }
-                    let byte = bytes[index]
-                    index += 1
-                    guard shift < 63 || byte <= 1 else { return nil }
-                    value |= UInt64(byte & 127) << shift
-                    if byte < 128 {
-                        return value
-                    }
-                }
-                return nil
-            }
-            while index < bytes.count {
-                guard let tag = varint(), tag >> 3 > 0, tag >> 3 <= 536_870_911 else { return nil }
-                let field = Int(tag >> 3)
-                switch tag & 7 {
-                case 0:
-                    guard let value = varint() else { return nil }
-                    integers[field, default: []].append(value)
-                case 2:
-                    guard let count = varint(), count <= UInt64(bytes.count - index) else { return nil }
-                    let end = index + Int(count)
-                    values[field, default: []].append(Data(bytes[index..<end]))
-                    index = end
-                case 1,
-                     5:
-                    let count = tag & 7 == 1 ? 8 : 4
-                    guard count <= bytes.count - index else { return nil }
-                    index += count
-                default: return nil
-                }
-            }
-        }
-
-        func single(_ field: Int) -> Data? {
-            guard let values = values[field], values.count == 1 else { return nil }
-            return values[0]
-        }
-
-        func integer(_ field: Int) -> UInt64? {
-            guard let values = integers[field], values.count == 1 else { return nil }
-            return values[0]
-        }
-
-        func message(_ field: Int) -> Self? {
-            single(field).flatMap(Self.init)
-        }
-
-        func text(_ field: Int) -> String? {
-            single(field).flatMap { String(data: $0, encoding: .utf8) }
-        }
     }
 }

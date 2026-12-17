@@ -19,6 +19,8 @@ struct AgentContextSnapshot: Codable, Equatable, Sendable, Identifiable {
     let evidence: AgentHandoffFileEvidence
     let omittedAtSource: Int
     let items: [AgentHandoffItem]
+    /// The native boundary before portable history was merged into these items.
+    var nativeFrontier: AgentHandoffItem? = nil
 }
 
 enum AgentHandoffStage: String, Codable, Equatable, Sendable {

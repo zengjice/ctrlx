@@ -88,6 +88,7 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
     var preCompactionUserDigests: [AgentHandoffUserDigest] = []
     var exportError: (any Error)?
     var contextUsage: AgentContextUsage?
+    var inheritedConversationIDs: Set<String> = []
     let evidenceByteCount: UInt64
 
     init(
@@ -104,9 +105,10 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
         self.evidenceByteCount = evidenceByteCount
     }
 
-    func setItems(_ items: [AgentHandoffItem], preCompactionUserDigests: [AgentHandoffUserDigest] = []) {
+    func setItems(_ items: [AgentHandoffItem], preCompactionUserDigests: [AgentHandoffUserDigest] = [], inheritedConversationIDs: Set<String> = []) {
         self.items = items
         self.preCompactionUserDigests = preCompactionUserDigests
+        self.inheritedConversationIDs = inheritedConversationIDs
     }
 
     func setContextUsage(_ usage: AgentContextUsage) {
@@ -129,7 +131,8 @@ private actor FakeHandoffCore: AgentContextExporting, AgentWorkflowProviding {
             evidence: AgentHandoffFileEvidence(path: "/tmp/\(sessionID).jsonl", byteCount: evidenceByteCount, modifiedAt: Date(), contentSHA256: AgentHandoffBuilder.sha256Hex(items.map { $0.deduplicationKey + $0.text }.joined(separator: "\n"))),
             omittedAtSource: 0,
             preCompactionUserDigests: preCompactionUserDigests,
-            contextUsage: contextUsage
+            contextUsage: contextUsage,
+            inheritedConversationIDs: inheritedConversationIDs
         )
     }
 
@@ -363,15 +366,32 @@ struct AgentHandoffServiceTests {
         }
     }
 
-    @Test("A → B → A reuses the native conversation, sends a delta and remains idempotent")
-    func incrementalRoundTrip() async throws {
+    @Test("A → B → A reuses the native conversation, sends a delta and remains idempotent", arguments: [false, true])
+    func incrementalRoundTrip(inheritedHistory: Bool) async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = AgentHandoffStore(directory: dir)
         let a = try makeSource(paneID: "%1", pluginID: "codex")
         let b = try makeSource(paneID: "%2", pluginID: "antigravity")
-        let original = AgentHandoffItem(id: "item-1", sequence: 1, kind: .userMessage, role: .user, text: "Original task A", sourcePluginID: a.pluginID, sourceConversationID: a.sessionID)
-        let coreA = FakeHandoffCore(pluginID: a.pluginID, items: [original], maxInputBytes: 12_000)
+        let origin = inheritedHistory ? UUID().uuidString : a.sessionID
+        let ancestorOrigin = UUID().uuidString
+        let ancestor = AgentHandoffItem(id: "ancestor", sequence: 1, kind: .userMessage, role: .user, text: "Earlier ancestor", sourcePluginID: a.pluginID, sourceConversationID: ancestorOrigin)
+        let original = AgentHandoffItem(
+            id: "item-1",
+            sequence: inheritedHistory ? 2 : 1,
+            kind: inheritedHistory ? .fileChange : .userMessage,
+            role: inheritedHistory ? .assistant : .user,
+            text: inheritedHistory ? AgentHandoffItem.fileChangeText(paths: ["Original task A"]) : "Original task A",
+            sourcePluginID: a.pluginID,
+            sourceConversationID: origin,
+            filePaths: inheritedHistory ? ["Original task A"] : nil,
+            status: inheritedHistory ? "completed" : nil
+        )
+        let originalItems = inheritedHistory ? [ancestor, original] : [original]
+        let coreA = FakeHandoffCore(pluginID: a.pluginID, items: originalItems, maxInputBytes: 12_000)
+        if inheritedHistory {
+            await coreA.setItems(originalItems, inheritedConversationIDs: [ancestorOrigin, origin])
+        }
         let coreB = FakeHandoffCore(pluginID: b.pluginID)
         await coreA.setContextUsage(.init(model: "model-a", windowTokens: 128_000, usedTokens: 10_000))
         let box = TestMessageBox()
@@ -424,6 +444,9 @@ struct AgentHandoffServiceTests {
         await service.waitForDelivery(first.id)
         let delivered = try #require(try await store.record(id: first.id))
         #expect(delivered.stage == .accepted)
+        let reloadedStore = AgentHandoffStore(directory: dir)
+        let baseline = try #require(try await reloadedStore.snapshot(id: first.snapshotID))
+        #expect(baseline.nativeFrontier == original)
         #expect(!contextModes.isEmpty && contextModes.allSatisfy { $0 })
         contextModes.removeAll()
         let imported = AgentHandoffItem(id: "import", sequence: 1, kind: .userMessage, role: .user, text: delivered.renderedPrompt, nativeTurnID: "delivery", sourcePluginID: b.pluginID, sourceConversationID: b.sessionID)
@@ -436,6 +459,26 @@ struct AgentHandoffServiceTests {
         targetBusy = true
         await #expect(throws: AgentForkError.self) { try await service.execute(request) }
         targetBusy = false
+        if inheritedHistory {
+            await coreA.setItems([ancestor], inheritedConversationIDs: [ancestorOrigin])
+            await #expect(throws: AgentHandoffExportError.self) { try await service.execute(request) }
+            #expect(await box.sendAttempts == 1)
+            let incomplete = AgentHandoffItem(
+                id: original.id,
+                sequence: original.sequence,
+                kind: original.kind,
+                role: original.role,
+                text: original.text,
+                sourcePluginID: original.sourcePluginID,
+                sourceConversationID: original.sourceConversationID,
+                filePaths: original.filePaths,
+                status: "incomplete"
+            )
+            await coreA.setItems([ancestor, incomplete], inheritedConversationIDs: [ancestorOrigin, origin])
+            await #expect(throws: AgentHandoffExportError.self) { try await service.execute(request) }
+            #expect(await box.sendAttempts == 1)
+            await coreA.setItems(originalItems, inheritedConversationIDs: [ancestorOrigin, origin])
+        }
         let returnedPane = try await service.execute(request)
         #expect(returnedPane == a.paneID)
         let records = try await store.records()
@@ -452,7 +495,7 @@ struct AgentHandoffServiceTests {
         #expect(try await service.execute(request) == a.paneID)
         #expect(await box.sendAttempts == 2)
         let snapshot = try #require(try await store.snapshot(id: returning.snapshotID))
-        #expect(snapshot.items.contains { $0.text == "Original task A" })
+        #expect(snapshot.items.contains { $0.deduplicationKey == original.deduplicationKey && $0.text == original.text })
         #expect(snapshot.items.first { $0.text == "New work from B" }?.deduplicationKey == newWork.deduplicationKey)
         // A stale or unrelated record cannot redirect a continuation into an arbitrary pane.
         await #expect(throws: AgentForkError.self) {
@@ -462,8 +505,7 @@ struct AgentHandoffServiceTests {
         await #expect(throws: AgentHandoffExportError.self) {
             try await service.execute(.init(source: b, targetPluginID: a.pluginID, returnToHandoffID: first.id))
         }
-        await coreA.setItems([
-            original,
+        await coreA.setItems(originalItems + [
             .init(id: "return-import", sequence: 2, kind: .userMessage, role: .user, text: accepted.renderedPrompt, nativeTurnID: "delivery", sourcePluginID: a.pluginID, sourceConversationID: a.sessionID),
             .init(id: "a-new", sequence: 3, kind: .assistantMessage, role: .assistant, text: "New work after returning to A", sourcePluginID: a.pluginID, sourceConversationID: a.sessionID),
         ])
