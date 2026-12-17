@@ -11,12 +11,19 @@ struct OrbiterDraft: Codable, Equatable, Sendable {
     var directory = "~/"
 
     func validate() throws {
+        try validateDestination()
         guard
-            !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            title.utf8.count <= 128, !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
             !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             (goal + source + materials).utf8.count <= 32_000 else {
-            throw AgentWorkflowError("Enter a short Orbiter name and an initial message. Selected text must fit within 32 KB.")
+            throw AgentWorkflowError("Enter an initial message. Selected text must fit within 32 KB.")
+        }
+    }
+
+    func validateDestination() throws {
+        guard
+            !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            title.utf8.count <= 128, !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw AgentWorkflowError("Enter a short Orbiter name without line breaks or control characters.")
         }
         guard RoomDirectoryPath.isValid(directory) else { throw AgentWorkflowError("Choose an absolute project directory or ~/… on this Mac.") }
     }
@@ -29,6 +36,8 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
     let pluginID: String
     let providerID: String?
     let forkSource: AgentWorkflowInstance?
+    /// Only a targeted Orbie request can copy a working Agent's conversation.
+    var orbieForkCaller: AgentID? = nil
     var initialInput: String? = nil
     var vocabularyTask: VocabularyOrbiterTask? = nil
     var delegatedMessageID: UUID?
@@ -39,6 +48,8 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
 struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
     var agentID: AgentID?
     var creation: OrbiterCreation?
+    /// Set only on proof that neither a native Fork nor a tab was created.
+    var forkNotStarted: Bool?
     var binding: AgentWorkflowInstance?
     var pane: WorkspacePaneIdentity?
     var sourceAgentID: AgentID?

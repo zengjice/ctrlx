@@ -30,7 +30,7 @@ struct OrbieManagementTests {
             self.orbiters = orbiters
             let store = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("workflows.json"), hostID: f.hostID)
             self.workflowStore = store
-            let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in })
+            let service = AgentWorkflowService(store: store, scan: { _ in await f.observations }, schedule: { _ in })
             self.workflow = service
             let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service }, vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")))
             self.query = OrbieQueryService(orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID), interaction: f.interaction, workflows: { try await service.snapshot() }, inspect: { $0 }, manage: { request, caller in
@@ -52,6 +52,22 @@ struct OrbieManagementTests {
             let record = try #require(orbiters.record(forChatID: id))
             let instance = try #require(orbiters.currentInstance(record))
             return ["id": .string(id), "conversationID": .string(instance.conversationID), "runtimeID": .string(instance.processRuntimeID)]
+        }
+
+        func discover(_ title: String) async throws -> [String: JSONValue] {
+            let reply = await call("agents.discover", ["query": .string(title)])
+            guard case let .array(entries)? = reply.result?["agents"], entries.count == 1, case let .object(entry) = entries[0] else {
+                throw AgentWorkflowError("Expected one discovered Agent for \(title).")
+            }
+            return entry
+        }
+
+        func forkParameters(_ source: [String: JSONValue]) -> [String: JSONValue] {
+            var p = source.filter { ["id", "conversationID", "runtimeID"].contains($0.key) }
+            p["requestID"] = .string(UUID().uuidString)
+            p["title"] = .string("Child")
+            p["directory"] = .string(f.root.path)
+            return p
         }
     }
 
@@ -397,6 +413,285 @@ struct OrbieManagementTests {
         let retried = await x.call("agents.create", p)
         #expect(retried.ok && x.f.launches.count == 2 && x.f.writes.isEmpty)
         #expect(x.orbiters.agents.count == 1)
+        try await x.f.cleanup()
+    }
+
+    @Test(arguments: ["reuse", "fork", "new"])
+    func workflowBindsOnlyTheChosenAgentForThisRun(choice: String) async throws {
+        let x = try await Fixture()
+        let role = UUID(), step = AgentWorkflowNode(name: "Develop", agentInstanceID: role)
+        var definition = AgentWorkflowDefinition(name: "Fix", hostID: x.f.hostID, nodes: [step], edges: [], entryNodeID: step.id, initialInput: .init(text: "Fix the regression"), participants: [.init(agentInstanceID: role, name: "Developer")])
+        definition.usesRoles = true
+        let saved = try await x.workflow.save(definition, expectedRevision: nil)
+        let chosen: [String: JSONValue]
+        if choice == "new" {
+            _ = try await x.create()
+            chosen = try await x.discover("Expert")
+        } else {
+            let original = try x.f.create(UUID(), pluginID: "codex", title: "Original", directory: x.f.root.path)
+            if choice == "fork" {
+                x.f.observations[1].readiness = .busy
+                let source = try await x.discover("Original")
+                #expect(source["associated"] == .bool(false) && source["state"] == .string("busy"))
+                let args = x.forkParameters(source)
+                x.orbiters.draft.goal = "Keep my UI draft"
+                let fork = await x.call("agents.fork", args)
+                #expect(fork.ok && fork.result?["sent"] == .bool(false))
+                chosen = try await x.discover("Child")
+                #expect(chosen["id"] == fork.result?["id"] && chosen["id"] != source["id"])
+                let child = try #require(x.orbiters.agents.first)
+                #expect(child.creation?.forkSource?.workspacePane == original)
+                #expect(child.creation?.orbieForkCaller == x.main.instance?.agentID)
+                #expect(child.draft.isEmpty && x.orbiters.draft.goal == "Keep my UI draft")
+                #expect(x.f.observations[1].readiness == .busy && x.f.observations[1].workspacePane == original)
+            } else {
+                chosen = try await x.discover("Original")
+            }
+        }
+        let start: [String: JSONValue] = [
+            "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+            "roleBindings": .object([role.uuidString: .object(chosen)]),
+        ]
+        let response = await x.call("workflows.start", start)
+        #expect(response.ok, "\(response.error?.message ?? "")")
+        let archive = try await x.workflow.snapshot()
+        let run = try #require(archive.runs.first)
+        #expect(archive.definitions == [saved] && saved.agentTargets == nil)
+        #expect(run.instances.count == 1 && run.instances.first?.workingDirectory == x.f.root.path)
+        #expect(try OrbieAPIParameters.encode(run.definition.agentTargets?[role]) == chosen["target"])
+        #expect(x.f.writes.isEmpty && x.f.launches.count == (choice == "fork" ? 3 : 2))
+        x.f.observations.removeLast()
+        #expect(await x.call("workflows.start", start).ok)
+        #expect(try await x.workflow.snapshot().runs.count == 1)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func sameBugfixDefinitionCanRunWithTwoIndependentTeams() async throws {
+        let x = try await Fixture()
+        x.f.workflowStore = x.workflowStore
+        let definition = try AgentWorkflowScenario.bugfix.definition(hostID: x.f.hostID)
+        let saved = try await x.workflow.save(definition, expectedRevision: nil)
+        let developer = try #require(saved.agents.first?.id)
+        let reviewer = try #require(saved.agents.last?.id)
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Implementer", directory: x.f.root.path)
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Inspector", directory: x.f.root.path)
+        func start(_ author: String, review: String) async throws -> AgentWorkflowRun {
+            let bindings: [String: JSONValue] = try await [
+                developer.uuidString: .object(x.discover(author)),
+                reviewer.uuidString: .object(x.discover(review)),
+            ]
+            let token = UUID()
+            let reply = try await x.call("workflows.start", [
+                "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(token.uuidString),
+                "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+                "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "Fix for \(author)")), "roleBindings": .object(bindings),
+            ])
+            #expect(reply.ok, "\(reply.error?.message ?? "")")
+            return try #require(try await x.workflow.snapshot().runs.first { $0.id == token })
+        }
+        let first = try await start("Implementer", review: "Inspector")
+        let original = try await x.discover("Implementer")
+        #expect(original["availability"] != nil)
+        #expect(await x.call("agents.fork", x.forkParameters(original)).ok)
+        _ = try await x.create(title: "Independent")
+        let second = try await start("Child", review: "Independent")
+        #expect(first.definition.id == second.definition.id && first.id != second.id)
+        #expect(Set(first.instances.map(\.agentID)).isDisjoint(with: second.instances.map(\.agentID)))
+        #expect(second.definition.instance(for: developer, in: second.instances)?.displayName == "Child")
+        #expect(second.definition.instance(for: reviewer, in: second.instances)?.displayName == "Independent")
+        let archive = try await x.workflow.snapshot()
+        #expect(archive.definitions == [saved] && archive.runs.count == 2)
+        #expect(archive.runs.first(where: { $0.id == first.id })?.definition == first.definition)
+        #expect(x.f.writes.isEmpty)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func startRetryUsesOriginalDiscoveryEvenAfterRestart() async throws {
+        let x = try await Fixture()
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Original", directory: x.f.root.path)
+        let chosen = try await x.discover("Original")
+        let role = UUID(), node = AgentWorkflowNode(name: "Inspect", agentInstanceID: role)
+        var definition = AgentWorkflowDefinition(name: "Inspect", hostID: x.f.hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Inspect"), participants: [.init(agentInstanceID: role, name: "Inspector")])
+        definition.usesRoles = true
+        let saved = try await x.workflow.save(definition, expectedRevision: nil)
+        let requestID = UUID()
+        let start: [String: JSONValue] = [
+            "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(requestID.uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+            "roleBindings": .object([role.uuidString: .object(chosen)]),
+        ]
+        try #require(await x.call("workflows.start", start).ok)
+        let original = x.f.observations[1]
+        for key in ["conversationID", "project", "runtimeID"] {
+            x.f.observations[1] = original
+            switch key {
+            case "conversationID": x.f.observations[1].conversationID = UUID().uuidString
+            case "project": x.f.observations[1].workingDirectory += "/other"
+            default: x.f.observations[1].processRuntimeID += "-replaced"
+            }
+            let replacement = try await x.discover("Original")
+            #expect(replacement["target"] == chosen["target"] && replacement[key] != chosen[key])
+            var retry = start
+            retry["roleBindings"] = .object([role.uuidString: .object(replacement)])
+            #expect(await !x.call("workflows.start", retry).ok, "Changed \(key)")
+        }
+        var unpinned = start
+        unpinned["roleBindings"] = try .object([role.uuidString: #require(chosen["target"])])
+        #expect(await !x.call("workflows.start", unpinned).ok)
+        unpinned.removeValue(forKey: "roleBindings")
+        #expect(await !x.call("workflows.start", unpinned).ok)
+        x.f.observations.removeLast()
+        _ = try await x.f.catalog.snapshot(refresh: true)
+        let store = AgentWorkflowStore(fileURL: await x.workflowStore.fileURL, hostID: x.f.hostID)
+        let reopened = AgentWorkflowService(store: store, scan: { _ in throw CancellationError() }, schedule: { _ in Issue.record("Duplicate start") })
+        let manager = OrbieManagementService(orbiters: x.orbiters, interaction: x.f.interaction, workflows: { reopened })
+        let caller = try #require(x.main.instance)
+        _ = try await manager.handle(.init(id: "retry", method: "orbie.workflows.start", params: start), caller: caller)
+        #expect(try await store.snapshot().runs.map(\.id) == [requestID])
+        #expect(x.f.writes.isEmpty)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func discoveredRoleIsRecheckedAtSelectionAndAtStart() async throws {
+        let x = try await Fixture()
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Original", directory: x.f.root.path)
+        let chosen = try await x.discover("Original")
+        let role = UUID(), node = AgentWorkflowNode(name: "Investigate", agentInstanceID: role)
+        var definition = AgentWorkflowDefinition(name: "Inspect", hostID: x.f.hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Investigate"), participants: [.init(agentInstanceID: role, name: "Investigator")])
+        definition.usesRoles = true
+        let saved = try await x.workflow.save(definition, expectedRevision: nil)
+        var params: [String: JSONValue] = [
+            "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+        ]
+        for key in ["conversationID", "runtimeID", "project", "instanceID"] {
+            var stale = chosen
+            stale[key] = .string(UUID().uuidString)
+            params["roleBindings"] = .object([role.uuidString: .object(stale)])
+            let response = await x.call("workflows.start", params)
+            #expect(response.error?.message.contains("selected Agent changed") == true)
+        }
+        params["roleBindings"] = .object([role.uuidString: .object(chosen)])
+        let caller = try #require(x.main.instance)
+        for key in ["conversationID", "runtimeID", "project"] {
+            var changed = x.f.observations[1]
+            switch key {
+            case "conversationID": changed.conversationID = UUID().uuidString
+            case "runtimeID": changed.processRuntimeID += "-new"
+            default: changed.workingDirectory = "/another"
+            }
+            let service = AgentWorkflowService(store: x.workflowStore, scan: { [changed] _ in [changed] }, schedule: { _ in Issue.record("Stale Agent was scheduled") })
+            let manager = OrbieManagementService(orbiters: x.orbiters, interaction: x.f.interaction, workflows: { service })
+            await #expect(throws: AgentWorkflowStartRejection.self) {
+                try await manager.handle(.init(id: "start", method: "orbie.workflows.start", params: params), caller: caller)
+            }
+        }
+        #expect(try await x.workflow.snapshot().runs.isEmpty)
+        #expect(x.f.writes.isEmpty)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func targetedForkRetriesOnlyKnownPrelaunchFailures() async throws {
+        let x = try await Fixture()
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Original", directory: x.f.root.path)
+        let params = try await x.forkParameters(x.discover("Original"))
+        let caller = try #require(x.main.instance)
+        let store = OrbiterStore(paths: x.f.paths, hostID: x.f.hostID)
+        var attempts = 0
+        func manager() -> OrbieManagementService {
+            let service = OrbiterService(store: store, interaction: x.f.interaction, enabled: { true }, forkSource: { throw CancellationError() }, launch: { creation in
+                attempts += 1
+                if attempts == 1 {
+                    throw OrbieSessionPlacement.NotStarted(reason: "Room unavailable")
+                }
+                if attempts == 3 {
+                    throw AgentForkError("Lost launch reply")
+                }
+                return try x.f.create(creation.id, pluginID: creation.pluginID, title: creation.title, directory: creation.directory)
+            }, locateCreation: { x.f.launches[$0] })
+            return OrbieManagementService(orbiters: service, interaction: x.f.interaction, workflows: { nil })
+        }
+        func fork(_ params: [String: JSONValue]) async throws -> JSONValue? {
+            try await manager().handle(.init(id: "fork", method: "orbie.agents.fork", params: params), caller: caller)["id"]
+        }
+        await #expect(throws: OrbieSessionPlacement.NotStarted.self) { try await fork(params) }
+        var changed = params
+        changed["title"] = .string("Other")
+        await #expect(throws: AgentWorkflowError.self) { try await fork(changed) }
+        let child = try await fork(params)
+        #expect(child?.stringValue?.hasPrefix("creation/") == false)
+        #expect(try await fork(params) == child)
+        #expect(attempts == 2)
+        var uncertain = params
+        uncertain["requestID"] = .string(UUID().uuidString)
+        await #expect(throws: AgentForkError.self) { try await fork(uncertain) }
+        #expect(try await fork(uncertain)?.stringValue?.hasPrefix("creation/") == true)
+        #expect(attempts == 3 && x.f.writes.isEmpty)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func targetedForkReconcilesLostLaunchAfterSourceClosesAndKeepsUIRestrictions() async throws {
+        let x = try await Fixture()
+        let id = try await x.create()
+        let source = try #require(x.orbiters.agents.first?.binding)
+        x.f.workflowOccupied = true
+        let entry = try await x.discover("Expert")
+        #expect(entry["state"] == .string("ready") && entry["availability"] != nil)
+        let params = x.forkParameters(entry)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await x.orbiters.create(pluginID: "codex", providerID: nil, fork: true, requestedSource: source, configuration: .init(title: "UI", goal: "Draft", directory: x.f.root.path))
+        }
+        x.f.lostCreateReply = true
+        #expect(await !x.call("agents.fork", params).ok)
+        #expect(x.f.launches.count == 3)
+        x.f.lostCreateReply = false
+        x.f.observations.remove(at: 1)
+        let retry = await x.call("agents.fork", params)
+        #expect(retry.ok && retry.result?["id"] != .string(id))
+        #expect(await x.call("agents.fork", params).result == retry.result)
+        var changed = params
+        changed["title"] = .string("Different")
+        #expect(await !x.call("agents.fork", changed).ok)
+        #expect(x.f.launches.count == 3 && x.f.writes.isEmpty)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func targetedForkRejectsUnsafeOrStaleSourcesBeforeRecordingIntent() async throws {
+        let x = try await Fixture()
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Source", directory: x.f.root.path)
+        let params = try await x.forkParameters(x.discover("Source"))
+        #expect(await !x.query.handle(.init(id: "no-peer", method: "orbie.agents.fork", params: params), peer: nil).ok)
+        let caller = try #require(x.main.instance)
+        var own = params
+        own["id"] = .string("\(caller.hostID)/\(caller.agentID.paneID)")
+        own["runtimeID"] = .string(caller.processRuntimeID)
+        own["conversationID"] = .string(caller.conversationID)
+        own["directory"] = .string(caller.workingDirectory)
+        #expect(await !x.call("agents.fork", own).ok)
+        for (key, value) in ["id": "\(UUID())/\(UUID())", "conversationID": UUID().uuidString, "runtimeID": "stale", "directory": "/wrong", "title": "\n", "goal": "Do not send"] {
+            var invalid = params
+            invalid[key] = .string(value)
+            #expect(await !x.call("agents.fork", invalid).ok)
+        }
+        for state in [AgentWorkflowReadiness.draft, .awaitingHuman, .unavailable] {
+            x.f.observations[1].readiness = state
+            #expect(await !x.call("agents.fork", params).ok)
+        }
+        x.f.observations[1].readiness = .busy
+        x.f.inspectReply = { instance in
+            var changed = instance
+            changed.conversationID = UUID().uuidString
+            return changed
+        }
+        #expect(await !x.call("agents.fork", params).ok)
+        #expect(x.orbiters.agents.isEmpty && x.f.launches.count == 2 && x.f.writes.isEmpty)
         try await x.f.cleanup()
     }
 

@@ -199,9 +199,27 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     var attachments: [AgentWorkflowAttachment]?
     var bridgeEvidence: [AgentWorkflowBridgeEvidence]?
     var retainedRunIDs: [UUID]?
+    // Discovery uses the interaction catalog's instance IDs. Run instances
+    // use workflow IDs and may be rebound when an Agent resumes.
+    var startSelections: [UUID: [UUID: AgentWorkflowInstance]]?
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
+
+    func existingStart(
+        _ requestID: UUID, definitionID: UUID, revision: Int, initialInput: AgentWorkflowInput?,
+        roleBindings: [UUID: AgentWorkflowTarget]?, expectedInstances: [UUID: AgentWorkflowInstance]?
+    ) throws -> AgentWorkflowRun? {
+        guard let run = runs.first(where: { $0.id == requestID }) else { return nil }
+        guard
+            run.definition.id == definitionID, run.definition.revision == revision,
+            initialInput == nil || initialInput == run.definition.initialInput,
+            startSelections?[requestID] == expectedInstances,
+            roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key] == $0.value }) ?? true else {
+            throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
+        }
+        return run
+    }
 
     var instancesForNames: [AgentWorkflowInstance] {
         // Current locations win; history supplies names only for absent Agents.
@@ -966,15 +984,13 @@ actor AgentWorkflowStore {
     }
 
     @discardableResult
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [AgentWorkflowInstance]? = nil, retain: Bool = false) throws -> AgentWorkflowRun {
+    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false) throws -> AgentWorkflowRun {
         var updated = try load()
-        if let existing = updated.runs.first(where: { $0.id == requestID }) {
-            guard
-                existing.definition.id == definitionID, existing.definition.revision == expectedRevision,
-                initialInput == nil || initialInput == existing.definition.initialInput,
-                roleBindings?.allSatisfy({ existing.definition.agentTargets?[$0.key] == $0.value }) ?? true else {
-                throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
-            }
+        if
+            let existing = try updated.existingStart(
+                requestID, definitionID: definitionID, revision: expectedRevision,
+                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances
+            ) {
             return existing
         }
         guard var definition = updated.definitions.first(where: { $0.id == definitionID }), definition.revision == expectedRevision else {
@@ -1003,10 +1019,17 @@ actor AgentWorkflowStore {
         }
         if let expectedInstances {
             guard
-                instances.count == expectedInstances.count,
-                instances.allSatisfy({ live in expectedInstances.contains { $0.matchesBinding(live) } }) else {
-                throw AgentWorkflowStartRejection("The Agent process or conversation changed before submission. Nothing was sent.")
+                Set(expectedInstances.keys) == instanceIDs,
+                expectedInstances.allSatisfy({ role, expected in
+                    guard let live = definition.instance(for: role, in: instances) else { return false }
+                    return expected.target == live.target && expected.matchesBinding(live) && expected.workingDirectory == live.workingDirectory
+                }) else {
+                throw AgentWorkflowStartRejection("The Agent process, conversation or project changed before submission. Nothing was sent.")
             }
+            if updated.startSelections == nil {
+                updated.startSelections = [:]
+            }
+            updated.startSelections?[requestID] = expectedInstances
         }
         let execution = try AgentWorkflowExecution(
             definition: definition,
@@ -1196,6 +1219,7 @@ actor AgentWorkflowStore {
         }
         guard updated.runs[index].status.isTerminal else { throw AgentWorkflowError("End the workflow before deleting its history.") }
         let removed = updated.runs.remove(at: index)
+        updated.startSelections?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
     }

@@ -291,16 +291,14 @@ actor AgentWorkflowService {
         try await store.deleteDefinition(id: id, expectedRevision: expectedRevision)
     }
 
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [AgentWorkflowInstance]? = nil, retain: Bool = false) async throws -> AgentWorkflowRun {
+    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false) async throws -> AgentWorkflowRun {
         // A retry after a lost reply must return the original run even when the
         // Agent is now busy, the template changed, or a new scan is unavailable.
-        if let existing = try await store.snapshot().runs.first(where: { $0.id == requestID }) {
-            guard
-                existing.definition.id == definitionID, existing.definition.revision == expectedRevision,
-                initialInput == nil || initialInput == existing.definition.initialInput,
-                roleBindings?.allSatisfy({ existing.definition.agentTargets?[$0.key] == $0.value }) ?? true else {
-                throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
-            }
+        if
+            let existing = try await store.snapshot().existingStart(
+                requestID, definitionID: definitionID, revision: expectedRevision,
+                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances
+            ) {
             return existing
         }
         if try await store.snapshot().definitions.first(where: { $0.id == definitionID })?.agentInstanceIDs.isEmpty == false {

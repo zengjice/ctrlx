@@ -20,22 +20,28 @@ extension AppCoordinator {
             await connectedViewerManager?.pushSessionStateToAll()
             return try await interaction.inspectBinding(current)
         }, launch: { [weak self] task in
-            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            guard let self else { throw OrbieSessionPlacement.NotStarted(reason: "The Host is shutting down.") }
             let created: AgentWorkflowCreatedAgent
             if let expected = task.forkSource {
-                let current = try await readyRoleForkSource(expected)
+                let current = try await verifiedRoleForkSource(expected, task: task)
                 guard
-                    task.forkSource?.matchesBinding(current) == true,
+                    expected.matchesBinding(current),
                     let pane = windowManager.paneStates[current.paneID], let source = AgentForkSource(pane: pane),
-                    source.sessionID == current.conversationID, source.workspaceIdentity == current.workspacePane else {
-                    throw AgentWorkflowError("The Fork source changed. Review its conversation first.")
+                    source.sessionID == current.conversationID, source.workspaceIdentity == current.workspacePane,
+                    source.pluginID == current.pluginID, source.workingDirectory == current.workingDirectory else {
+                    throw OrbieSessionPlacement.NotStarted(reason: "The Fork source changed. Review its conversation first.")
                 }
-                _ = try await prepareAgentFork(source, expectedWorkspacePane: current.workspacePane)
-                let verified = try await readyRoleForkSource(expected)
-                guard current.matchesBinding(verified) else { throw AgentWorkflowError("The source conversation changed during Fork preparation.") }
+                // A targeted Fork inherits the invocation directly, like Quick Fork.
+                // It needs no provider choices, worktree scan or handoff preview.
+                if task.orbieForkCaller == nil {
+                    _ = try await prepareAgentFork(source, expectedWorkspacePane: current.workspacePane)
+                    let verified = try await verifiedRoleForkSource(expected, task: task)
+                    guard current.matchesBinding(verified) else { throw AgentWorkflowError("The source conversation changed during Fork preparation.") }
+                }
                 let paneID = try await forkAgentSession(.init(
                     requestID: task.id, source: source, windowName: task.title,
-                    workingDirectory: task.directory, targetProviderID: task.providerID
+                    workingDirectory: task.directory, targetProviderID: task.providerID,
+                    inheritsSourceConfiguration: task.orbieForkCaller == nil ? nil : true
                 ), expectedWorkspacePane: current.workspacePane, creationID: task.id)
                 created = .init(paneID: paneID, scope: .init(hostID: hostID, serverID: current.workspacePane.serverID), pluginID: task.pluginID)
             } else {
@@ -70,18 +76,30 @@ extension AppCoordinator {
     }
 
     func validateOrbiterFork(_ creationID: UUID, source: AgentForkSource) async throws {
-        guard let expected = orbiters?.agents.first(where: { $0.creation?.id == creationID })?.creation?.forkSource else {
-            throw AgentWorkflowError("The Fork creation is no longer available.")
+        guard let task = orbiters?.agents.first(where: { $0.creation?.id == creationID })?.creation, let expected = task.forkSource else {
+            throw OrbieSessionPlacement.NotStarted(reason: "The Fork creation is no longer available.")
         }
-        let current = try await readyRoleForkSource(expected)
+        let current = try await verifiedRoleForkSource(expected, task: task)
         guard
             expected.matchesBinding(current), current.paneID == source.paneID,
             current.conversationID == source.sessionID, current.workspacePane == source.workspaceIdentity else {
-            throw AgentWorkflowError("The source process or conversation changed before Fork. The draft is kept.")
+            throw OrbieSessionPlacement.NotStarted(reason: "The source process or conversation changed before Fork. The draft is kept.")
         }
     }
 
-    private func readyRoleForkSource(_ expected: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+    private func verifiedRoleForkSource(_ expected: AgentWorkflowInstance, task: OrbiterCreation) async throws -> AgentWorkflowInstance {
+        if let caller = task.orbieForkCaller {
+            guard
+                let orbiters, orbie?.record?.target?.agentID == caller,
+                task.directory == expected.workingDirectory, task.pluginID == expected.pluginID else {
+                throw OrbieSessionPlacement.NotStarted(reason: "Orbie or the Fork destination changed. Check the existing request.")
+            }
+            do {
+                return try await orbiters.verifiedOrbieForkSource(expected, caller: caller)
+            } catch {
+                throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
+            }
+        }
         let current: AgentWorkflowInstance
         if orbie?.record?.target?.agentID == expected.agentID {
             current = try await readyOrbieForkSource()

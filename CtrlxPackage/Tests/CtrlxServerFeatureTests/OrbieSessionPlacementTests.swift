@@ -248,6 +248,51 @@ struct OrbieSessionPlacementTests {
     }
 
     @Test
+    func targetedForkLeavesAssociatedSourceInItsProjectSplit() async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let main = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let project = try await tmux.createSession(baseName: "project", width: 120, height: 40)
+                let split = try await tmux.splitPane(project.paneId, horizontal: true)
+                let sibling = try await tmux.captureWorkspacePane(target: project.paneId)
+                let source = try await tmux.captureWorkspacePane(target: split)
+                _ = try f.create(UUID(), pluginID: "codex", title: "Working", directory: f.root.path)
+                f.observations[0].workspacePane = source.identity
+                f.observations[0].paneID = split
+                f.observations[0].readiness = .busy
+                let instance = f.observations[0].instance(hostID: f.hostID, id: UUID())
+                let record = OrbiterRecord(agentID: instance.agentID, binding: instance, pane: source.identity)
+                let store = OrbiterStore(paths: f.paths, hostID: f.hostID)
+                try await store.save(.init(hostID: f.hostID, agents: [record]))
+                let coordinator = makeCoordinator(f, socket: socket)
+                coordinator.orbieSessionPlacement = placement
+                let service = OrbiterService(store: store, interaction: f.interaction, enabled: { true }, forkSource: { throw CancellationError() }, launch: { intent in
+                    let pane = try await self.launchTestRole(placement, tmux: tmux, token: intent.id)
+                    await coordinator.refreshOrbiterForkPlacement(.init(hostID: f.hostID, paneID: pane.paneID), creationID: intent.id)
+                    return pane
+                }, locateCreation: { _ in nil })
+                coordinator.orbiters = service
+                let id = try await service.forkForOrbie(
+                    .init(title: "Child", directory: f.root.path), caller: .init(hostID: f.hostID, paneID: main.paneID),
+                    sourceID: record.id, conversationID: instance.conversationID, runtimeID: instance.processRuntimeID
+                )
+                let child = try #require(service.record(forChatID: id)?.pane)
+                #expect(child.isSameSession(as: main))
+                #expect(try await tmux.captureWorkspacePane(target: split).identity == source.identity)
+                #expect(try await tmux.captureWorkspacePane(target: project.paneId).identity == sibling.identity)
+                #expect(f.writes.isEmpty)
+                coordinator.orbiters = nil
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test
     func aLegacyMigrationFailureDoesNotInvalidateVerifiedCreation() async throws {
         try await withTmux { tmux, _, socket in
             let f = try await AgentInteractionTestSupport()
@@ -964,6 +1009,84 @@ struct OrbieSessionPlacementTests {
         }
     }
 
+    @Test
+    func targetedForkRecognizesConcurrentRoomOwnershipBeforeCreation() async throws {
+        try await withTmux { tmux, host, _ in
+            let placement = OrbieSessionPlacement(hostID: host, tmux: tmux)
+            let project = try await tmux.createSession(baseName: "project", width: 120, height: 40)
+            let source = try await tmux.captureWorkspacePane(target: project.paneId)
+            _ = try await launchTestRole(placement, tmux: tmux, token: UUID())
+            await #expect(throws: OrbieSessionPlacement.NotStarted.self) {
+                try await tmux.createSession(
+                    baseName: "Orbie", width: 120, height: 40, creationID: UUID(), sessionOptions: placement.sessionOptions,
+                    expectedSourcePaneID: project.paneId, expectedSourceIdentity: source.identity
+                )
+            }
+            #expect(try await tmux.readWorkspacePanes().count == 2)
+        }
+    }
+
+    @Test(arguments: ["missing", "mixed", "truncated", "failed"])
+    func ambiguousTmuxReplyDoesNotAuthorizeAnotherFork(reply: String) async {
+        let identity = WorkspacePaneIdentity(serverID: "123:456", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        await withDependencies {
+            $0[ProcessRunner.self].run = { _, _, _, _ in
+                let marker = WorkspaceTerminalInputGuard.rejection
+                let output = switch reply {
+                case "missing": ""
+                case "mixed": "123:456\u{1f}%42\n" + marker
+                default: marker
+                }
+                return .init(exitCode: reply == "failed" ? 1 : 0, stdout: Data(output.utf8), stderr: Data(), outputTruncated: reply == "truncated")
+            }
+        } operation: {
+            let tmux = TmuxService(tmuxPath: "/test/tmux")
+            await #expect(throws: TmuxError.self) {
+                try await tmux.newWindow(
+                    sessionName: "Orbie", expectedWorkspacePane: identity,
+                    expectedSourcePaneID: "%1", expectedSourceIdentity: identity, creationID: UUID()
+                )
+            }
+        }
+    }
+
+    @Test
+    func targetedForkCanRetryAfterDestinationRenamedBeforeCreation() async throws {
+        try await withTmux { tmux, host, _ in
+            let placement = OrbieSessionPlacement(hostID: host, tmux: tmux)
+            let main = try await launchTestRole(placement, tmux: tmux, token: UUID())
+            let project = try await tmux.createSession(baseName: "project", width: 120, height: 40)
+            let source = try await tmux.captureWorkspacePane(target: project.paneId)
+            let token = UUID()
+            func launch(rename: Bool) async throws -> WorkspacePaneIdentity {
+                try await placement.launch(anchor: main) { session in
+                    let target = try #require(session)
+                    if rename {
+                        let result = try await tmux.runTmuxCommand(["rename-session", "-t", TmuxService.sessionTarget(target.name), "renamed"])
+                        try #require(result.isSuccess)
+                    }
+                    let pane = try await tmux.newWindow(
+                        sessionName: target.name, expectedWorkspacePane: target.identity,
+                        expectedSourcePaneID: project.paneId, expectedSourceIdentity: source.identity, creationID: token
+                    )
+                    return .init(paneID: pane, scope: .init(hostID: host, serverID: target.identity.serverID), pluginID: "codex")
+                }
+            }
+            await #expect(throws: OrbieSessionPlacement.NotStarted.self) { try await launch(rename: true) }
+            #expect(try await tmux.readWorkspacePanes().count == 2)
+            func locate() async throws -> WorkspacePaneIdentity? {
+                let tokens = try await tmux.runTmuxCommand(["list-panes", "-a", "-F", OrbieCreationEvidence.format])
+                try #require(tokens.isSuccess)
+                return try OrbieCreationEvidence.locate(token, output: tokens.stdoutString, hostID: host)
+            }
+            #expect(try await locate() == nil)
+            let child = try await launch(rename: false)
+            #expect(child.isSameSession(as: main))
+            #expect(try await locate() == child)
+            #expect(try await tmux.readWorkspacePanes().count == 3)
+        }
+    }
+
     @Test(arguments: [false, true], [false, true])
     func forkLaunchChecksItsSourceAcrossSessionBoundaries(newRoom: Bool, replacedSource: Bool) async throws {
         try await withTmux { tmux, _, _ in
@@ -980,20 +1103,21 @@ struct OrbieSessionPlacementTests {
                 _ = try await tmux.runTmuxCommand(["set-option", "-p", "-t", source.paneId, WorkspaceTmuxRecovery.paneKey, UUID().uuidString])
             }
             let before = await tmux.refreshPanes()
-            func launch() async throws -> String {
+            func launch(token: UUID? = nil) async throws -> String {
                 if let destination {
                     return try await tmux.newWindow(
                         sessionName: destination.info.sessionName, expectedWorkspacePane: destination.identity,
-                        expectedSourcePaneID: source.paneId, expectedSourceIdentity: original.identity
+                        expectedSourcePaneID: source.paneId, expectedSourceIdentity: original.identity, creationID: token
                     )
                 }
                 return try await tmux.createSession(
-                    baseName: "Orbie", width: 120, height: 40,
+                    baseName: "Orbie", width: 120, height: 40, creationID: token,
                     expectedSourcePaneID: source.paneId, expectedSourceIdentity: original.identity
                 ).paneId
             }
             if replacedSource {
-                await #expect(throws: (any Error).self) { try await launch() }
+                await #expect(throws: TmuxError.self) { try await launch() }
+                await #expect(throws: OrbieSessionPlacement.NotStarted.self) { try await launch(token: UUID()) }
                 let after = await tmux.refreshPanes()
                 #expect(after.count == before.count)
             } else {

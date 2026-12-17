@@ -185,11 +185,11 @@ final class OrbiterService {
         }
         try await reconcile(inspect: true)
         try draft.validate()
-        guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
+        guard enabled(), index != nil else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
         let text = [draft.goal, draft.source, draft.materials].filter { !$0.isEmpty }.joined(separator: "\n\n")
         if let existing = agents.first(where: { $0.creation?.id == draft.id }) {
             guard
-                reuseCreation, let creation = existing.creation,
+                reuseCreation, let creation = existing.creation, creation.forkSource == nil,
                 creation.pluginID == pluginID, creation.providerID == providerID,
                 creation.title == draft.title, creation.directory == draft.directory,
                 creation.initialInput == text, creation.vocabularyTask == vocabularyTask, creation.delegatedMessageID == delegatedMessageID, !fork else {
@@ -213,20 +213,84 @@ final class OrbiterService {
             throw AgentWorkflowError("Fork requires a ready, verified conversation with the same engine. Choose New Conversation to use another engine.")
         }
         let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text, vocabularyTask: vocabularyTask, delegatedMessageID: delegatedMessageID)
-        var record = OrbiterRecord(creation: creation, sourceAgentID: source?.agentID, draft: text)
-        record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
+        return try await launchOrbiter(creation, resetDraft: configuration == nil)
+    }
+
+    func forkForOrbie(_ destination: OrbiterDraft, caller: AgentID, sourceID: String, conversationID: String, runtimeID: String) async throws -> String {
+        try await begin()
+        defer { finishOperation() }
+        try destination.validateDestination()
+        try await reconcile(inspect: true)
+        guard enabled(), index?.hostID == caller.hostID else { throw AgentWorkflowError("Enable Orbie on this Host first.") }
+        func matches(_ candidate: AgentWorkflowInstance) -> Bool {
+            sourceID == "\(candidate.hostID.uuidString)/\(candidate.agentID.paneID.uuidString)"
+                && candidate.conversationID == conversationID && candidate.processRuntimeID == runtimeID
+                && candidate.workingDirectory == destination.directory
+        }
+        // Resolve a lost reply even if the original Agent has since closed.
+        if let existing = agents.first(where: { $0.creation?.id == destination.id }) {
+            guard
+                let creation = existing.creation, creation.orbieForkCaller == caller,
+                creation.title == destination.title, let source = creation.forkSource, matches(source) else {
+                throw AgentWorkflowError("A Fork retry must keep the original source and destination.")
+            }
+            guard existing.forkNotStarted == true, existing.pane == nil else { return existing.id }
+            _ = try await verifiedOrbieForkSource(source, caller: caller)
+            var retry = existing
+            retry.forkNotStarted = nil
+            // Persist the in-flight intent before crossing the launch boundary again.
+            try await replace(retry)
+            return try await finishLaunch(retry, resetDraft: false)
+        }
+        guard let expected = instances.first(where: { matches($0) }) else {
+            throw AgentWorkflowError("Refresh agents discover and verify the source conversation and project directory.")
+        }
+        let source = try await verifiedOrbieForkSource(expected, caller: caller)
+        let creation = OrbiterCreation(id: destination.id, title: destination.title, directory: destination.directory, pluginID: source.pluginID, providerID: nil, forkSource: source, orbieForkCaller: caller)
+        return try await launchOrbiter(creation, resetDraft: false)
+    }
+
+    func verifiedOrbieForkSource(_ expected: AgentWorkflowInstance, caller: AgentID) async throws -> AgentWorkflowInstance {
+        guard
+            expected.hostID == caller.hostID, expected.agentID != caller,
+            AgentForkSource.isValidSessionID(expected.conversationID, pluginID: expected.pluginID) else {
+            throw AgentWorkflowError("Choose another verified Agent on this Host for Fork.")
+        }
+        let current = try await interaction.inspectBinding(expected)
+        guard
+            enabled(), current.workspacePane == expected.workspacePane, current.paneID == expected.paneID,
+            current.workingDirectory == expected.workingDirectory, current.capabilityIssue == nil,
+            current.readiness == .ready || current.readiness == .busy else {
+            throw AgentWorkflowError("The Fork source changed or cannot be copied. Check its project, conversation and input state.")
+        }
+        return current
+    }
+
+    private func launchOrbiter(_ creation: OrbiterCreation, resetDraft: Bool) async throws -> String {
+        guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
+        let text = creation.initialInput ?? ""
+        var record = OrbiterRecord(creation: creation, sourceAgentID: creation.forkSource?.agentID, draft: text)
+        if !text.isEmpty {
+            record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
+        }
         updated.agents.append(record)
         drafts[record.id] = text
         try await persist(updated)
+        return try await finishLaunch(record, resetDraft: resetDraft)
+    }
+
+    private func finishLaunch(_ intent: OrbiterRecord, resetDraft: Bool) async throws -> String {
+        guard let creation = intent.creation, let hostID = index?.hostID else { throw AgentWorkflowError("Missing Orbiter creation intent.") }
+        var record = intent
         do {
             let oldKey = record.id
             record.pane = try await launch(creation)
-            record.agentID = record.pane.map { AgentID(hostID: updated.hostID, paneID: $0.paneID) }
+            record.agentID = record.pane.map { AgentID(hostID: hostID, paneID: $0.paneID) }
             record.retainChatID(oldKey)
             drafts[record.id] = drafts.removeValue(forKey: oldKey)
             try await replace(record, previousID: oldKey)
-            if configuration == nil {
-                self.draft = OrbiterDraft()
+            if resetDraft {
+                draft = OrbiterDraft()
             }
             if let index {
                 try await persist(index)
@@ -234,7 +298,13 @@ final class OrbiterService {
             // The creation action opens the Agent with the captured material in
             // its draft. It never schedules hidden work or retries a lost write.
             try await reconcile(inspect: true)
+            issue = nil
             return record.id
+        } catch let error as OrbieSessionPlacement.NotStarted where creation.orbieForkCaller != nil && record.pane == nil {
+            record.forkNotStarted = true
+            try await replace(record)
+            issue = "Fork did not start: \(error.localizedDescription) Retry with the same request."
+            throw error
         } catch {
             issue = "Creation was not fully confirmed: \(error.localizedDescription) The draft and any created tab are kept."
             throw error

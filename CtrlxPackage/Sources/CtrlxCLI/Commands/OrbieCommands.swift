@@ -7,7 +7,7 @@ struct OrbieCommand: ParsableCommand {
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsDelegateCommand.self, OrbieAgentsPendingCommand.self, OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
+    static let configuration = CommandConfiguration(commandName: "agents", subcommands: [OrbieAgentsDelegateCommand.self, OrbieAgentsPendingCommand.self, OrbieAgentsListCommand.self, OrbieAgentsShowCommand.self, OrbieAgentsDiscoverCommand.self, OrbieAgentsCreateCommand.self, OrbieAgentsForkCommand.self, OrbieAgentsAssociateCommand.self, OrbieAgentsSendCommand.self, OrbieAgentsReceiptCommand.self, OrbieAgentsHistoryCommand.self, OrbieAgentsRestoreCommand.self, OrbieAgentsOpenCommand.self, OrbieAgentsStopWaitingCommand.self])
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
@@ -365,7 +365,7 @@ struct OrbieEnginesCommand: OrbieRPCCommand {
 }
 
 struct OrbieAgentsDiscoverCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "discover", abstract: "Find local Agents that can be associated")
+    static let configuration = CommandConfiguration(commandName: "discover", abstract: "Find local Agents, their current availability and Workflow targets")
     @OptionGroup var queryOptions: OrbieQueryOptions
     func run() throws {
         guard queryOptions.since == nil else { throw ValidationError("Discovery has no message timestamps; use agents list for --since.") }
@@ -400,9 +400,38 @@ struct OrbieExpectedAgent: ParsableArguments {
     @Argument var id: String
     @Option var conversationID: String
     @Option var runtimeID: String
+
+    var identity: [String: JSONValue] {
+        ["id": .string(id), "conversationID": .string(conversationID), "runtimeID": .string(runtimeID)]
+    }
+
     func parameters(allowsNewConversation: Bool = false) throws -> [String: JSONValue] {
         guard validOrbieAgentID(id), UUID(uuidString: conversationID) != nil || (allowsNewConversation && conversationID.isEmpty), !runtimeID.isEmpty else { throw ValidationError("Use the ID, conversation ID and runtime ID returned by discover or show. A new Agent may have an empty conversation ID.") }
-        return ["id": .string(id), "conversationID": .string(conversationID), "runtimeID": .string(runtimeID)]
+        return identity
+    }
+}
+
+struct OrbieAgentsForkCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "fork", abstract: "Fork a verified local conversation in its project, including a working Agent. Sends no task.")
+    @OptionGroup var target: OrbieExpectedAgent
+    @Option(transform: parseOrbieUUID) var requestID: UUID
+    @Option var title: String
+    @Option var directory: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.agents.fork"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        // The Host checks the native conversation format against the source engine.
+        guard validOrbieAgentID(target.id), !target.id.hasPrefix("creation/"), !target.runtimeID.isEmpty, !target.conversationID.isEmpty else {
+            throw ValidationError("Choose a live Agent with a verified conversation from discover.")
+        }
+        var p = target.identity
+        p["requestID"] = .string(requestID.uuidString)
+        p["title"] = .string(title)
+        p["directory"] = .string(directory)
+        return p
     }
 }
 
@@ -557,7 +586,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option var expiresAt: String
     @Option(help: "Initial task text for this run only") var task: String?
     @Option(help: "UTF-8 initial task file, at most 128 KiB") var taskFile: String?
-    @Option(help: "JSON object mapping role UUIDs to Host/window/pane targets, at most 64 KiB") var bindings: String?
+    @Option(help: "JSON object mapping role UUIDs to complete agents discover entries or Host/window/pane targets, at most 64 KiB") var bindings: String?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.start"
@@ -585,12 +614,22 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
             let value = try JSONDecoder().decode(JSONValue.self, from: readWorkflowCLIFile(bindings, maximumBytes: 64 * 1_024))
             guard case let .object(roles) = value, !roles.isEmpty else { throw ValidationError("Expected a nonempty role-to-target JSON object.") }
             var ids = Set<UUID>()
-            for (key, target) in roles {
+            var selections = 0
+            for (key, entry) in roles {
+                guard case let .object(agent) = entry else { throw ValidationError("Choose an Agent from discover.") }
+                if agent["target"] != nil {
+                    guard
+                        agent["instanceID"]?.stringValue.flatMap(UUID.init(uuidString:)) != nil,
+                        agent["runtimeID"]?.stringValue?.isEmpty == false, agent["conversationID"]?.stringValue != nil,
+                        agent["project"]?.stringValue?.isEmpty == false else { throw ValidationError("Use the complete Agent entry from discover.") }
+                    selections += 1
+                }
                 guard
                     let roleID = UUID(uuidString: key), ids.insert(roleID).inserted,
-                    case let .object(fields) = target, Set(fields.keys) == ["hostID", "windowID", "paneID"],
+                    case let .object(fields) = agent["target"] ?? entry, Set(fields.keys) == ["hostID", "windowID", "paneID"],
                     fields.values.allSatisfy({ $0.stringValue.flatMap(UUID.init(uuidString:)) != nil }) else { throw ValidationError("Each role UUID needs a target containing hostID, windowID and paneID UUIDs.") }
             }
+            guard selections == 0 || selections == roles.count else { throw ValidationError("Do not mix discover entries and targets.") }
             p["roleBindings"] = value
         }
         return p
