@@ -3,6 +3,7 @@
     import ConcurrencyExtras
     import CtrlxNetworking
     import Dependencies
+    import Observation
     import SwiftUI
     import Testing
     import WebKit
@@ -10,8 +11,16 @@
 
     @MainActor @Suite(.serialized)
     struct AgentChatPaneTests {
+        @MainActor @Observable
+        final class ConnectionState {
+            var supported = true
+            var connected = true
+            var ready = true
+        }
+
         @MainActor
         final class Fixture {
+            let connection = ConnectionState()
             let preferences = PreferencesService.inMemory()
             var instance: AgentWorkflowInstance
             var state: AgentChatSnapshot
@@ -21,7 +30,6 @@
             var terminalCreations = 0
             var terminalVisible = true
             var mode: Bool?
-            var supported = true
             var failSend = false
             var rejectSend = false
             var holdSend = false
@@ -75,7 +83,7 @@
 
             var endpoint: AgentChatEndpoint {
                 let captured = generation
-                return .init(id: "isolated-\(instance.pluginID)", title: instance.displayName, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { true }, supported: { self.supported }, generation: { self.generation }) { request in
+                return .init(id: "isolated-\(instance.pluginID)", title: instance.displayName, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { self.connection.connected }, supported: { self.connection.supported }, ready: { self.connection.ready }, generation: { self.generation }) { request in
                     guard captured == self.generation else { throw AgentWorkflowError("The old transport was closed") }
                     self.requests.append(request)
                     guard request.expectedHostID == nil || request.expectedHostID == self.instance.hostID else { throw AgentWorkflowError("The Host changed") }
@@ -156,11 +164,13 @@
             }
         }
 
-        @Test
-        func experimentalChatIsOffEvenWithSavedChatPreference() async throws {
+        @Test(arguments: [false, true])
+        func experimentalChatIsOffEvenWithSavedChatPreference(savedChoice: Bool) async throws {
             _ = NSApplication.shared
             let fixture = Fixture(plugin: "codex")
-            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            if savedChoice {
+                fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            }
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }.environment(\.scenePhase, .active))
                 let window = mount(host)
@@ -173,7 +183,33 @@
                 #expect(fixture.terminalVisible && fixture.terminalCreations == 1)
                 #expect(fixture.requests.isEmpty && fixture.sends == 0)
                 #expect(accessible("agent-display-mode", in: host) == nil && editor(in: host) == nil)
-                #expect(fixture.preferences.optionalBool(fixture.endpoint.preferenceKey) == true)
+                #expect(fixture.preferences.optionalBool(fixture.endpoint.preferenceKey) == (savedChoice ? true : nil))
+            }
+        }
+
+        @Test(arguments: [nil, false, true] as [Bool?])
+        func enabledExperimentalChatUsesDefaultAndKeepsExplicitChoices(savedChoice: Bool?) async throws {
+            _ = NSApplication.shared
+            let fixture = Fixture(plugin: "codex")
+            if let savedChoice {
+                fixture.preferences.setBool(value: savedChoice, forKey: fixture.endpoint.preferenceKey)
+            }
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let expected = savedChoice ?? true
+                try await wait { fixture.mode == expected && fixture.terminalVisible != expected }
+                if expected {
+                    _ = try await webView(in: host)
+                } else {
+                    #expect(editor(in: host) == nil && fixture.requests.isEmpty)
+                }
+                #expect(fixture.terminalCreations == 1 && fixture.sends == 0)
+                #expect(fixture.preferences.optionalBool(fixture.endpoint.preferenceKey) == savedChoice)
             }
         }
 
@@ -701,21 +737,92 @@
             }
         }
 
-        @Test
-        func unavailableHostKeepsTerminalInputAndDoesNotReadChat() async throws {
+        @Test(arguments: [nil, false, true] as [Bool?])
+        func unavailableHostKeepsTerminalInputAndDoesNotReadChat(savedChoice: Bool?) async throws {
             _ = NSApplication.shared
             let fixture = Fixture(plugin: "codex")
-            fixture.supported = false
-            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            fixture.connection.supported = false
+            if let savedChoice {
+                fixture.preferences.setBool(value: savedChoice, forKey: fixture.endpoint.preferenceKey)
+            }
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
-                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true))
+                @MainActor
+                func root() -> some View {
+                    AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }
+                        .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root())
                 let window = mount(host)
                 defer { window.contentView = nil
                     window.close()
                 }
-                try await wait { fixture.mode == false }
-                #expect(fixture.terminalVisible && fixture.sends == 0)
-                #expect(editor(in: host)?.focusID == nil)
+                for (connected, ready) in [(true, true), (true, false), (false, false), (true, true)] {
+                    fixture.connection.connected = connected
+                    fixture.connection.ready = ready
+                    host.rootView = root()
+                    try await Task.sleep(for: .milliseconds(200))
+                    #expect(fixture.mode == false && fixture.terminalVisible)
+                    #expect(editor(in: host) == nil)
+                    #expect(fixture.requests.isEmpty && fixture.sends == 0)
+                    #expect(fixture.terminalCreations == 1)
+                }
+                #expect(fixture.preferences.optionalBool(fixture.endpoint.preferenceKey) == savedChoice)
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func supportedChatRetainsRendererAndDraftAcrossDisconnect(lateCapability: Bool) async throws {
+            _ = NSApplication.shared
+            let fixture = Fixture(plugin: "codex")
+            fixture.connection.supported = !lateCapability
+            fixture.connection.ready = !lateCapability
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                @MainActor
+                func root() -> some View {
+                    AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }
+                        .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root()), window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                if lateCapability {
+                    try await Task.sleep(for: .milliseconds(200))
+                    #expect(fixture.mode == false && fixture.terminalVisible)
+                    #expect(fixture.requests.isEmpty && editor(in: host) == nil)
+                    fixture.connection.supported = true
+                    fixture.connection.ready = true
+                    host.rootView = root()
+                }
+                let web = try await webView(in: host)
+                try await wait { fixture.mode == true && !fixture.terminalVisible }
+                let field = try #require(editor(in: host))
+                field.insertText("Keep this draft", replacementRange: .init(location: NSNotFound, length: 0))
+
+                fixture.connection.connected = false
+                fixture.connection.ready = false
+                fixture.connection.supported = false
+                fixture.generation = UUID()
+                host.rootView = root()
+                try await Task.sleep(for: .milliseconds(200))
+                let offlineRequests = fixture.requests.count
+                #expect(fixture.mode == true && !fixture.terminalVisible)
+                #expect(try await webView(in: host) === web)
+                #expect(editor(in: host) === field && field.string == "Keep this draft")
+                try await Task.sleep(for: .milliseconds(800))
+                #expect(fixture.requests.count == offlineRequests)
+
+                fixture.connection.connected = true
+                fixture.connection.ready = true
+                fixture.connection.supported = true
+                fixture.generation = UUID()
+                host.rootView = root()
+                try await wait("Chat reads resume after reconnect") { fixture.requests.count > offlineRequests }
+                #expect(fixture.mode == true && !fixture.terminalVisible)
+                #expect(try await webView(in: host) === web)
+                #expect(editor(in: host) === field && field.string == "Keep this draft")
+                #expect(fixture.sends == 0 && fixture.terminalCreations == 1)
+                #expect(fixture.preferences.optionalBool(fixture.endpoint.preferenceKey) == nil)
             }
         }
 

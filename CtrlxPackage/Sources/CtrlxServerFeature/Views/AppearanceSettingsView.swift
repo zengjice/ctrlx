@@ -55,7 +55,7 @@ struct AppearanceSettingsView: View {
             } header: {
                 Text("Experimental")
             } footer: {
-                Text("Enable Chat/Terminal switching in Agent tabs on this device. Off by default. Turning it off returns tabs to Terminal and keeps chat drafts and display preferences.")
+                Text("Enable Chat/Terminal switching in Agent tabs on this device. Off by default. When enabled, new Agent tabs start in Chat unless a display mode was saved. Turning it off returns tabs to Terminal and keeps chat drafts and display preferences.")
             }
         }
         .formStyle(.grouped)

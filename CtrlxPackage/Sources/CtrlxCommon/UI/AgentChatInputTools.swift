@@ -69,6 +69,15 @@ struct AgentChatInputTools: View {
     @State private var task: Task<Void, Never>?
     @State private var busy = false
     @State private var operationID: UUID?
+    #if os(iOS)
+        private struct QuickActionPresentation: Identifiable {
+            let id = UUID()
+            let kind: AgentChatQuickActionList.Kind
+            let scope: AgentChatInputScope
+        }
+
+        @State private var quickAction: QuickActionPresentation?
+    #endif
     @Dependency(FileBrowserUploadReader.self) private var reader
 
     init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil) {
@@ -117,31 +126,48 @@ struct AgentChatInputTools: View {
             .frame(width: toolSize, height: toolSize)
             .disabled(!enabled && voice.phase == .idle)
             .accessibilityIdentifier("agent-chat-voice")
-            Menu {
-                ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: endpoint.target.pluginID))) { section in
-                    Section(section.id == .sessionActions ? "Session Actions" : "Native Commands") {
-                        ForEach(section.commands) { command in
-                            Button(command.text) { insertCommand(command) }
-                                .accessibilityHint("Insert into Terminal, then run it there.")
-                        }
+            Group {
+                #if os(iOS)
+                    Button { presentQuickAction(.commands) } label: {
+                        Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands")
                     }
-                }
-            } label: { Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands") }
-                .frame(width: toolSize, height: toolSize)
-                .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-commands")
-            Menu {
-                if let issue = sharedPhrases?.loadError {
-                    Text(issue)
-                }
-                if phrases.isEmpty {
-                    Text("No saved phrases")
-                }
-                ForEach(phrases) { phrase in
-                    Button(phrase.text) { append(phrase.text) }
-                }
-            } label: { Label("Quick Phrases", symbol: .textBubbleFill) }
-                .frame(width: toolSize, height: toolSize)
-                .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-phrases")
+                #else
+                    Menu {
+                        ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: endpoint.target.pluginID))) { section in
+                            Section(section.id == .sessionActions ? "Session Actions" : "Native Commands") {
+                                ForEach(section.commands) { command in
+                                    Button(command.text) { insertCommand(command) }
+                                        .accessibilityHint("Insert into Terminal, then run it there.")
+                                }
+                            }
+                        }
+                    } label: { Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands") }
+                #endif
+            }
+            .frame(width: toolSize, height: toolSize)
+            .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-commands")
+            Group {
+                #if os(iOS)
+                    Button { presentQuickAction(.phrases) } label: {
+                        Label("Quick Phrases", symbol: .textBubbleFill)
+                    }
+                #else
+                    Menu {
+                        if let issue = sharedPhrases?.loadError {
+                            Text(issue)
+                        }
+                        if phrases.isEmpty {
+                            Text("No saved phrases")
+                        }
+                        ForEach(phrases) { phrase in
+                            Button(phrase.text) { append(phrase.text) }
+                        }
+                    } label: { Label("Quick Phrases", symbol: .textBubbleFill) }
+
+                #endif
+            }
+            .frame(width: toolSize, height: toolSize)
+            .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-phrases")
         }
         .labelStyle(.iconOnly).buttonStyle(.plain)
         .controlSize(.small)
@@ -188,6 +214,27 @@ struct AgentChatInputTools: View {
                 VoiceInputPreview(voice: voice, cancel: { voice.cancel() }).offset(y: -44)
             }
         }
+        #if os(iOS)
+        .sheet(item: $quickAction) { selection in
+            AgentChatQuickActionList(
+                kind: selection.kind, pluginID: endpoint.target.pluginID,
+                phrases: phrases, loadError: sharedPhrases?.loadError,
+                isEnabled: isVisible && enabled && !busy,
+                chooseCommand: { command in
+                    guard selection.scope.matches(instance, draftID: draftID), isVisible, enabled, !busy else { return }
+                    quickAction = nil
+                    insertCommand(command)
+                },
+                choosePhrase: { phrase in
+                    guard selection.scope.matches(instance, draftID: draftID), isVisible, enabled, !busy else { return }
+                    quickAction = nil
+                    append(phrase.text)
+                },
+                close: { quickAction = nil }
+            )
+            .id(selection.id)
+        }
+        #endif
     }
 
     private var toolSize: CGFloat {
@@ -206,7 +253,17 @@ struct AgentChatInputTools: View {
         text += (text.isEmpty || text.last?.isWhitespace == true ? "" : " ") + value
     }
 
+    #if os(iOS)
+        private func presentQuickAction(_ kind: AgentChatQuickActionList.Kind) {
+            guard isVisible, enabled, !busy, let instance else { return }
+            quickAction = .init(kind: kind, scope: .init(instance: instance, draftID: draftID))
+        }
+    #endif
+
     private func cancel() {
+        #if os(iOS)
+            quickAction = nil
+        #endif
         task?.cancel()
         task = nil
         operationID = nil

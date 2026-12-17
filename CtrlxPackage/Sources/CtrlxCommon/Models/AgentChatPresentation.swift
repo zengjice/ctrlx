@@ -14,7 +14,7 @@ final public class AgentChatPresentation {
     }
 
     public func showsChat(for endpoint: AgentChatEndpoint) -> Bool {
-        modes[endpoint.preferenceKey] ?? (preferences.optionalBool(forKey: endpoint.preferenceKey) == true)
+        modes[endpoint.preferenceKey] ?? preferences.optionalBool(forKey: endpoint.preferenceKey) ?? true
     }
 
     public func setChat(_ value: Bool, for endpoint: AgentChatEndpoint) {

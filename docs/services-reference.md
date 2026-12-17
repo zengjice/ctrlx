@@ -2774,11 +2774,19 @@ selectors and uses Terminal, including panes with a saved Chat preference, witho
 clearing drafts or mode choices. Existing open Chat readers become inactive just
 as when switching back to Terminal. Host Chat capabilities remain available to
 other devices that opt in, and Orbie is independent of this setting.
-Terminal remains the initial presentation; the mode preference is local to this device and Host/pane.
+With the experiment enabled, panes without an explicit mode choice initially
+use Chat. Saved Terminal/Chat choices still take precedence. The experiment
+switch and mode preferences remain local to each device and Host/pane.
 Both presentations use the same native process and conversation. The terminal
 stream remains mounted when Chat is visible. In a split window only the active
 pane may take initial editor focus. Switching presentation preserves the chat
 renderer, reading position and device-local draft.
+
+On iOS, the Chat toolbar's command and phrase pickers use separate scrollable
+lists, opening at the top on every presentation. Choosing a phrase appends to
+the local Chat draft; choosing a command inserts it in Terminal without running
+it. Closing a picker leaves the draft intact. Picker actions remain bound to
+the original Agent and draft, and a replaced/hidden Agent dismisses the picker.
 
 While a Workflow owns the Agent, the ownership notice and navigation appear
 only above the conversation. The Chat composer remains unavailable.

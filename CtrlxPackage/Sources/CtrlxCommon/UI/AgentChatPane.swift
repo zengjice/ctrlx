@@ -36,6 +36,10 @@ public struct AgentChatPane<Terminal: View>: View {
         }
     }
 
+    private var isShowingChat: Bool {
+        showsChat && canPresentChat
+    }
+
     public init(endpoint: AgentChatEndpoint?, isActive: Bool = true, showsHeader: Bool = true, onActivate: @escaping () -> Void = { }, fileSource: ((AgentWorkflowInstance) throws -> FileBrowserSource)? = nil, onModeChange: @escaping (Bool) -> Void = { _ in }, @ViewBuilder terminal: @escaping (Bool) -> Terminal) {
         self.endpoint = endpoint
         self.isActive = isActive
@@ -58,29 +62,30 @@ public struct AgentChatPane<Terminal: View>: View {
                 Divider()
             }
             ZStack {
-                terminal(!showsChat || !canPresentChat)
-                    .environment(\.agentChatTerminalVisible, !showsChat || !canPresentChat)
-                    .opacity(showsChat && canPresentChat ? 0 : 1)
-                    .allowsHitTesting(!showsChat || !canPresentChat)
-                    .accessibilityHidden(showsChat && canPresentChat)
+                terminal(!isShowingChat)
+                    .environment(\.agentChatTerminalVisible, !isShowingChat)
+                    .opacity(isShowingChat ? 0 : 1)
+                    .allowsHitTesting(!isShowingChat)
+                    .accessibilityHidden(isShowingChat)
                 if openedChat, let endpoint {
-                    AgentChatConversationView(endpoint: endpoint, isVisible: showsChat && canPresentChat, isActive: isActive, onActivate: onActivate, fileSource: fileSource, openTerminal: { showsChat = false }, preferences: preferences)
+                    AgentChatConversationView(endpoint: endpoint, isVisible: isShowingChat, isActive: isActive, onActivate: onActivate, fileSource: fileSource, openTerminal: { showsChat = false }, preferences: preferences)
                         .id(endpoint.id)
-                        .opacity(showsChat && canPresentChat ? 1 : 0)
-                        .allowsHitTesting(showsChat && canPresentChat)
-                        .accessibilityHidden(!showsChat || !canPresentChat)
+                        .opacity(isShowingChat ? 1 : 0)
+                        .allowsHitTesting(isShowingChat)
+                        .accessibilityHidden(!isShowingChat)
                 }
             }
         }
         .task(id: endpoint?.preferenceKey) {
-            openedChat = openedChat || showsChat
-            onModeChange(showsChat && canPresentChat)
+            updatePresentation()
         }
-        .onChange(of: canPresentChat) { onModeChange(showsChat && canPresentChat) }
-        .onChange(of: showsChat) {
-            openedChat = openedChat || showsChat
-            onModeChange(showsChat && canPresentChat)
-        }
+        .onChange(of: isShowingChat) { updatePresentation() }
+    }
+
+    private func updatePresentation() {
+        // A mode preference alone must not retain an unsupported Host's Chat offline.
+        openedChat = openedChat || isShowingChat
+        onModeChange(isShowingChat)
     }
 }
 
