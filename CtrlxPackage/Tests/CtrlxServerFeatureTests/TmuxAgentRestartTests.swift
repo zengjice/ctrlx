@@ -21,7 +21,7 @@ struct TmuxAgentRestartTests {
         // Shell shutdown must not race fixture removal by writing history.
         try Data("unset HISTFILE\n".utf8).write(to: directory.appendingPathComponent(".zshrc"))
         let socket = directory.appendingPathComponent("tmux.sock").path
-        let binary = try #require(TmuxBinaryLocator.liveValue.find())
+        let binary = try #require(ProcessInfo.processInfo.environment["CTRLX_RESTART_TMUX"] ?? TmuxBinaryLocator.liveValue.find())
         let runner = ProcessRunner.liveValue
         let environment = ["HOME": directory.path, "ZDOTDIR": directory.path, "TMUX": "", "TMUX_PANE": ""]
         let execute: @Sendable (String, [String], [String: String]?, TimeInterval?) async throws -> ProcessResult = { path, arguments, supplied, timeout in

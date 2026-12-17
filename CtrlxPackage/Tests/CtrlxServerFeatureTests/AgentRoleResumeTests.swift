@@ -198,4 +198,31 @@ struct AgentRoleResumeTests {
             #expect(throws: AgentRestartError.self) { try AgentRestartTerminal.validateStopped(snapshot, occupants: result) }
         }
     }
+
+    @Test(arguments: ["", "100"], ["", "200\n"])
+    func stoppedRoleChecksDeadPaneOccupants(processID: String, occupants: String) async throws {
+        let workspace = WorkspacePaneIdentity(serverID: "123:456", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let pane = PaneInfo(paneId: "%0", target: "fixture:0.0", sessionName: "fixture", windowIndex: 0, paneIndex: 0, command: "sleep", currentPath: "/tmp", width: 80, height: 24, isActive: true, workspaceIdentity: workspace)
+        let inspections = LockIsolated(0)
+        try await withDependencies {
+            $0[ProcessRunner.self].run = { path, arguments, _, _ in
+                if path == "/bin/ps" {
+                    #expect(arguments == ["-t", "/dev/ttys999", "-o", "pid="])
+                    inspections.withValue { $0 += 1 }
+                    return ProcessResult(exitCode: occupants.isEmpty ? 1 : 0, stdout: Data(occupants.utf8), stderr: Data())
+                }
+                #expect(path == "/tmux")
+                return ProcessResult(exitCode: 0, stdout: Data("\(processID)\u{1f}/dev/ttys999\u{1f}1\u{1f}sleep\nremain-on-exit on\n".utf8), stderr: Data())
+            }
+        } operation: {
+            let tmux = TmuxService(tmuxPath: "/tmux", socketPath: "/private-test-socket")
+            if occupants.isEmpty {
+                let snapshot = try await tmux.stoppedRoleSnapshot(pane)
+                #expect(snapshot.isDead && snapshot.processID == processID)
+            } else {
+                await #expect(throws: AgentRestartError.self) { try await tmux.stoppedRoleSnapshot(pane) }
+            }
+            #expect(inspections.value == 1)
+        }
+    }
 }

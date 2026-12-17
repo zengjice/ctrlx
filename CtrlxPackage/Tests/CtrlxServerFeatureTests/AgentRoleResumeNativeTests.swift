@@ -14,7 +14,7 @@ struct AgentRoleResumeNativeTests {
         let directory = URL(fileURLWithPath: "/tmp/ctrlx-role-resume-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let socket = directory.appendingPathComponent("tmux.sock").path
-        let binary = try #require(TmuxBinaryLocator.liveValue.find())
+        let binary = try #require(ProcessInfo.processInfo.environment["CTRLX_RESTART_TMUX"] ?? TmuxBinaryLocator.liveValue.find())
         let runner = ProcessRunner.liveValue
         let environment = ["HOME": directory.path, "ZDOTDIR": directory.path, "TMUX": "", "TMUX_PANE": ""]
         let raceInjected = LockIsolated(false)

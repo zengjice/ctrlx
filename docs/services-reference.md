@@ -1181,11 +1181,17 @@ custom API Providers are rejected before exit with a "Do not log out" message;
 their keys belong in Provider settings and the running Agent is kept.
 
 The Host rechecks the conversation inside the pane's input queue and sends
-SIGTERM once to the verified process incarnation. It allows up to ten seconds
+SIGTERM once to the verified process incarnation. An already-dead initial pane
+is rejected before changing its exit setting, preserving both local values and
+inheritance. After signalling, the Host allows up to ten seconds
 for that process and its tools to exit. A live shell must be the only process
 on the original tty in two consecutive matching samples, 100 ms apart. This
 allows a launch wrapper to switch to the login shell and run startup commands.
-An empty dead pane can be reused directly.
+An empty dead pane can be reused directly. tmux 3.8 clears `pane_pid` on
+death; this is accepted only with `pane_dead=1`, the same workspace identity
+and tty, the original Agent runtime gone, and no tty occupants. Live panes
+still require a valid, unchanged root PID. The final tmux guard matches the
+current PID representation and dead flag before respawn.
 
 Manual restarts take an input claim when queued. Automatic recovery keeps
 its original claim. Edits arriving before SIGTERM invalidate that claim and
@@ -1237,7 +1243,7 @@ same UUID with a different logout choice is rejected.
 
 Regression entry points: `AgentRestartTests`, `AgentRestartAvailabilityTests`,
 `AgentRestartServiceTests`, `AgentRestartShellTests`, `TmuxAgentRestartTests`,
-`AgentRestartTransitionTests`, `AgentWorkflowInputGateTests`,
+`AgentRestartTransitionTests`, `AgentRestartTerminalTests`, `AgentWorkflowInputGateTests`,
 `WorkspaceStreamLifetimeTests/inputDuringAgentExit`, and
 `python3 scripts/verify-workspace-agent-resume.py --exit-and-resume --output <new-directory>`.
 The native CLI probe uses synthetic local replies, private configuration roots
@@ -1245,6 +1251,10 @@ and a private tmux socket. Codex 0.167.0 and Claude Code 2.1.319 passed idle,
 interrupted and pending-approval cases with the same history and pane, no approval
 execution and no new model request on Resume. This is local evidence for these
 versions, not an automatic-resume compatibility claim for other CLI versions.
+`CTRLX_RESTART_TMUX=/absolute/path/to/tmux` selects an isolated tmux binary for
+`TmuxAgentRestartTests`, `AgentRestartTransitionTests` and
+`AgentRoleResumeNativeTests`, allowing the same lifecycle and input guards to
+be checked against both retained and cleared dead-pane PIDs.
 
 ### Fork a native Agent conversation (Mac/iOS)
 

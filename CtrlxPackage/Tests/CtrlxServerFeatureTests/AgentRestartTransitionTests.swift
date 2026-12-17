@@ -37,6 +37,73 @@ struct AgentRestartTransitionTests {
         #expect(throws: AgentRestartError.self) { try AgentRestartTerminal.isFree(dead, occupants: truncated) }
     }
 
+    @Test(arguments: ["failed", "inherited"], [false, true])
+    func exitDuringPreparationKeepsOriginalExitSetting(setting: String, automatic: Bool) async throws {
+        let terminal = try Terminal()
+        defer { try? FileManager.default.removeItem(at: terminal.root) }
+        let tmux = terminal.tmux
+        let signals = LockIsolated(0)
+        let launches = LockIsolated(0)
+        try await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[AgentSessionIdentityClient.self].runtimeID = { AgentSessionIdentityClient.processRuntimeID($0) }
+            $0[AgentRestartProcessClient.self].terminate = { _, _ in
+                signals.withValue { $0 += 1 }
+                throw AgentRestartError("Unexpected signal")
+            }
+            $0[ProcessRunner.self].run = terminal.run
+            $0[ProcessRunner.self].runWithExactEnvironment = terminal.runner.runWithExactEnvironment
+            $0[ProcessRunner.self].runWithInput = { _, _, _, _, _ in
+                launches.withValue { $0 += 1 }
+                throw AgentRestartError("Unexpected Resume")
+            }
+        } operation: {
+            let command = "while ! test -f exit; do /bin/sleep 0.02; done; exit 7"
+            _ = try await tmux(["new-session", "-d", "-s", "fixture", "-c", terminal.root.path, "/bin/sh", "-c", command])
+            do {
+                let inherited = setting == "inherited"
+                _ = try await tmux(["set-option", inherited ? "-w" : "-p", "-t", "%0", "remain-on-exit", inherited ? "on" : "failed"])
+                let pid = try await tmux(["display-message", "-p", "-t", "%0", "#{pane_pid}"])
+                let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+                let gate = AgentWorkflowInputGate()
+                let (service, proof) = try await terminal.service(gate: gate, pid: pid, runtime: runtime)
+                let localSetting = ["show-options", "-p", "-q", "-t", "%0", "remain-on-exit"]
+                let original = try await tmux(localSetting)
+                try #require(original == (inherited ? "" : "remain-on-exit failed"))
+                let resume = AgentForkLaunch(command: .init(command: "/bin/cat"))
+                let launch = AgentRestartLaunch(resume: resume) { _ in
+                    try Data().write(to: terminal.root.appendingPathComponent("exit"))
+                    for _ in 0..<150 {
+                        if try await tmux(["display-message", "-p", "-t", "%0", "#{pane_dead}"]) == "1", AgentSessionIdentityClient.processRuntimeID(pid) == nil {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    try #require(try await tmux(["display-message", "-p", "-t", "%0", "#{pane_dead}"]) == "1")
+                    try #require(AgentSessionIdentityClient.processRuntimeID(pid) == nil)
+                }
+                let claim = automatic ? gate.claim(paneID: "%0") : nil
+                await #expect(throws: AgentRestartError.self) {
+                    try await service.restartAgent(proof, command: launch, inputClaim: claim) {
+                        guard AgentSessionIdentityClient.processRuntimeID(pid) == runtime else {
+                            throw AgentRestartError("The Agent exited before SIGTERM")
+                        }
+                    }
+                }
+                #expect(signals.value == 0 && launches.value == 0)
+                #expect(try await tmux(localSetting) == original)
+                if inherited {
+                    _ = try await tmux(["set-option", "-w", "-t", "%0", "remain-on-exit", "off"])
+                    #expect(try await tmux(["display-message", "-p", "-t", "%0", "#{remain-on-exit}"]) == "off")
+                }
+            } catch {
+                _ = try? await tmux(["kill-server"])
+                throw error
+            }
+            _ = try await tmux(["kill-server"])
+        }
+    }
+
     /// Pass an absolute native Codex binary path. No account or model request is used.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CTRLX_RESTART_CODEX"] != nil))
     func nativeCodexExitDuringShellTransition() async throws {
@@ -57,7 +124,7 @@ struct AgentRestartTransitionTests {
         }
 
         init() throws {
-            self.binary = try #require(TmuxBinaryLocator.liveValue.find())
+            self.binary = try #require(ProcessInfo.processInfo.environment["CTRLX_RESTART_TMUX"] ?? TmuxBinaryLocator.liveValue.find())
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         }
 
@@ -174,16 +241,18 @@ struct AgentRestartTransitionTests {
                 }
                 #expect(signals.value == 1 && launches.value == 0)
                 let status = ["display-message", "-p", "-t", "%0", "#{pane_pid}/#{pane_dead}/#{pane_current_command}"]
+                let deadPrefixes = ["\(pid)/1/", "/1/"]
                 for _ in 0..<100 {
                     let value = try await tmux(status)
-                    if direct ? value.hasPrefix("\(pid)/1/") : value == "\(rootPID)/0/zsh" {
+                    if direct ? deadPrefixes.contains(where: value.hasPrefix) : value == "\(rootPID)/0/zsh" {
                         break
                     }
                     try await Task.sleep(for: .milliseconds(20))
                 }
                 let setting = try await tmux(["show-options", "-p", "-q", "-t", "%0", "remain-on-exit"])
                 if direct {
-                    #expect(try await tmux(status).hasPrefix("\(pid)/1/"))
+                    let value = try await tmux(status)
+                    #expect(deadPrefixes.contains(where: value.hasPrefix))
                     #expect(setting == "remain-on-exit on")
                 } else {
                     #expect(try await tmux(status) == "\(rootPID)/0/zsh")

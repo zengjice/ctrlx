@@ -64,7 +64,8 @@ enum AgentRestartTerminal {
             let fields = (lines.first ?? "").components(separatedBy: "\u{1f}")
             let value = lines.dropFirst().first(where: { !$0.isEmpty })?.components(separatedBy: " ").last
             guard
-                fields.count == 4, Int32(fields[0]).map({ $0 > 1 }) == true,
+                fields.count == 4,
+                Int32(fields[0]).map({ $0 > 1 }) == true || (fields[2] == "1" && fields[0].isEmpty),
                 fields[1].hasPrefix("/dev/tty"), ["0", "1"].contains(fields[2]),
                 value == nil || ["on", "off", "failed"].contains(value) else {
                 throw AgentRestartError("The Agent terminal could not be inspected.")
@@ -74,6 +75,12 @@ enum AgentRestartTerminal {
             self.isDead = fields[2] == "1"
             self.command = fields[3]
             self.remainOnExit = value
+        }
+
+        func canFollow(_ original: Snapshot) -> Bool {
+            // tmux 3.8 clears pane_pid on death. Workspace identity, old runtime
+            // exit and tty occupants are verified separately before respawn.
+            tty == original.tty && (processID == original.processID || (isDead && processID.isEmpty))
         }
     }
 
@@ -123,7 +130,7 @@ enum AgentRestartTerminal {
 
     static func launchCommands(paneID: String, original: Snapshot, ready: Snapshot, directory: String, process: [String], environment: [String], payload: String?, roleResumeID: UUID? = nil) throws -> [[String]] {
         guard
-            original.processID == ready.processID, original.tty == ready.tty,
+            ready.canFollow(original),
             ready.isDead || TmuxService.knownShells.contains(ready.command),
             ready.command.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 47, 95].contains($0) }) else {
             throw AgentRestartError("Another process is using this terminal. Check it before resuming manually.")

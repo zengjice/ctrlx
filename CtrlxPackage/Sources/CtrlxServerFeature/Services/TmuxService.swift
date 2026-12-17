@@ -532,6 +532,9 @@ final public class TmuxService {
         let paneID = source.paneID
         guard let workspace = source.workspaceIdentity else { throw AgentRestartError("The Agent terminal identity is not verified.") }
         let original = try await restartTerminal(source)
+        guard !original.isDead else {
+            throw AgentRestartError("The Agent exited before restart. Resume was not sent.")
+        }
         let retain = AgentRestartTerminal.guardedCommands(paneID: paneID, snapshot: original, commands: [
             ["set-option", "-p", "-t", paneID, "remain-on-exit", "on"],
             AgentRestartTerminal.readExitSetting(paneID: paneID),
@@ -650,7 +653,7 @@ final public class TmuxService {
         while ContinuousClock.now < deadline {
             try validateResumeInput(gate, claim: claim)
             let current = try await restartTerminal(proof.source)
-            guard current.processID == original.processID, current.tty == original.tty, current.remainOnExit == "on" else {
+            guard current.canFollow(original), current.remainOnExit == "on" else {
                 throw AgentRestartError("The terminal process or exit setting changed during restart. Its current process was kept.")
             }
             var idle = false
