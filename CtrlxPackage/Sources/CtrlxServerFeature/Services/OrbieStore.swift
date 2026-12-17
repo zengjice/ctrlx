@@ -194,7 +194,7 @@ actor OrbieStore {
         Use [CtrlX Agent: HOST_UUID/PANE_UUID] for associated Agents only and
         [CtrlX Workflow: WORKFLOW_UUID] for workflows.
         """
-        let instructions = priorInstructions + """
+        let scenarioInstructions = priorInstructions + """
 
 
         Choose the smallest authorized action. Answer ordinary conversation directly.
@@ -215,7 +215,25 @@ actor OrbieStore {
         goal and report gaps even after completion. Follow up only within scope.
         A previous run's authorization never transfers to new work.
         """
-        let defaults = [Data(original.utf8), Data(previous.utf8), Data(compact.utf8), Data(priorInstructions.utf8)]
+        let instructions = scenarioInstructions + """
+
+
+        Select Agents for each authorized workflow run. Respect explicit choices,
+        Host, project and worktree. Use tab content and past results to prefer the
+        original implementer or likely source of a regression, then the same task,
+        then related work. Keep review and verification independent of the author.
+        Check `ctrlx orbie agents discover` and pending work. Reuse an available,
+        ready match. If the best match is busy, use `ctrlx orbie agents fork`
+        for a verified copy when safe. Fork shares files. Avoid concurrent writes.
+        Never interrupt, move, clear drafts or answer prompts to free an Agent.
+        If Fork is unsupported, try the next match. With no suitable Agent, use
+        `ctrlx orbie agents create` in the project directory. Ask before replacing
+        an explicit choice. Resolve uncertain creation IDs before doing more.
+        Wait for distinct ready Agents. Explain the evidence for each choice.
+        For `workflows start --bindings`, map role UUIDs to fresh complete discover
+        entries. Keep the saved definition intact. Let the workflow send tasks.
+        """
+        let defaults = [Data(original.utf8), Data(previous.utf8), Data(compact.utf8), Data(priorInstructions.utf8), Data(scenarioInstructions.utf8)]
         for name in ["AGENTS.md", "CLAUDE.md"] {
             let file = paths.orbieDirectory.appendingPathComponent(name)
             do {

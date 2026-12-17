@@ -88,6 +88,14 @@ final class OrbieManagementService {
             let draft = try OrbiterDraft(id: OrbieAPIParameters.uuid(p, "requestID"), title: OrbieAPIParameters.string(p, "title"), goal: OrbieAPIParameters.string(p, "goal"), directory: OrbieAPIParameters.string(p, "directory"))
             let id = try await orbiters.create(pluginID: OrbieAPIParameters.string(p, "pluginID"), providerID: p["providerID"]?.stringValue, configuration: draft, reuseCreation: true)
             return ["id": .string(id), "requestID": .string(draft.id.uuidString), "sent": .bool(false)]
+        case "orbie.agents.fork":
+            try OrbieAPIParameters.only(p, ["requestID", "title", "directory", "id", "conversationID", "runtimeID"])
+            let destination = try OrbiterDraft(id: OrbieAPIParameters.uuid(p, "requestID"), title: OrbieAPIParameters.string(p, "title"), directory: OrbieAPIParameters.string(p, "directory"))
+            let id = try await orbiters.forkForOrbie(
+                destination, caller: caller.agentID, sourceID: OrbieAPIParameters.string(p, "id"),
+                conversationID: OrbieAPIParameters.string(p, "conversationID"), runtimeID: OrbieAPIParameters.string(p, "runtimeID")
+            )
+            return ["id": .string(id), "requestID": .string(destination.id.uuidString), "sent": .bool(false)]
         case "orbie.agents.associate":
             try OrbieAPIParameters.only(p, ["id", "conversationID", "runtimeID"])
             let id = try OrbieAPIParameters.string(p, "id")
@@ -174,17 +182,11 @@ final class OrbieManagementService {
             let requestID = try OrbieAPIParameters.uuid(p, "requestID")
             guard let expires = p["expiresAt"]?.stringValue.flatMap({ ISO8601DateFormatter().date(from: $0) }) else { throw AgentWorkflowError("Provide an explicit ISO-8601 authorization expiry.") }
             let input = try p["initialInput"].map { try JSONDecoder().decode(AgentWorkflowInput.self, from: JSONEncoder().encode($0)) }
-            var bindings: [UUID: AgentWorkflowTarget]?
-            if let value = p["roleBindings"] {
-                guard case let .object(roles) = value, !roles.isEmpty else { throw AgentWorkflowError("Expected a nonempty role-to-target object.") }
-                var parsed: [UUID: AgentWorkflowTarget] = [:]
-                for (key, value) in roles {
-                    guard let roleID = UUID(uuidString: key), parsed[roleID] == nil else { throw AgentWorkflowError("Choose distinct role UUIDs.") }
-                    parsed[roleID] = try JSONDecoder().decode(AgentWorkflowTarget.self, from: JSONEncoder().encode(value))
-                }
-                bindings = parsed
-            }
-            run = try await service.start(definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires, initialInput: input, roleBindings: bindings)
+            let (bindings, expected) = try await resolveRoleBindings(p["roleBindings"], caller: caller.agentID, requestID: requestID, service: service)
+            run = try await service.start(
+                definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
+                initialInput: input, roleBindings: bindings, expectedInstances: expected
+            )
         case "orbie.workflows.pause": run = try await service.pause(runID: id, expectedRevision: revision)
         case "orbie.workflows.resume":
             let expires = p["expiresAt"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }
@@ -194,5 +196,44 @@ final class OrbieManagementService {
         default: throw AgentWorkflowError("Unsupported Orbie management command.")
         }
         return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunSummary(run))]
+    }
+
+    private func resolveRoleBindings(
+        _ value: JSONValue?, caller: AgentID, requestID: UUID, service: AgentWorkflowService
+    ) async throws -> (targets: [UUID: AgentWorkflowTarget]?, expected: [UUID: AgentWorkflowInstance]?) {
+        guard let value else { return (nil, nil) }
+        guard case let .object(roles) = value, !roles.isEmpty else { throw AgentWorkflowError("Expected a nonempty role-to-target object.") }
+        var targets: [UUID: AgentWorkflowTarget] = [:]
+        var selections: [UUID: OrbieDiscoveredAgent] = [:]
+        for (key, entry) in roles {
+            guard let role = UUID(uuidString: key), targets[role] == nil else { throw AgentWorkflowError("Choose distinct role UUIDs.") }
+            guard case let .object(fields) = entry else { throw AgentWorkflowError("Expected an Agent from discover or a Host target.") }
+            let data = try JSONEncoder().encode(entry)
+            if Set(fields.keys) == ["hostID", "windowID", "paneID"] {
+                targets[role] = try JSONDecoder().decode(AgentWorkflowTarget.self, from: data)
+            } else {
+                let selection = try JSONDecoder().decode(OrbieDiscoveredAgent.self, from: data)
+                guard selection.target.hostID == caller.hostID, selection.target.agentID != caller else {
+                    throw AgentWorkflowError("Choose another Agent on this Host for each role.")
+                }
+                targets[role] = selection.target
+                selections[role] = selection
+            }
+        }
+        guard !selections.isEmpty else { return (targets, nil) }
+        guard selections.count == targets.count else { throw AgentWorkflowError("Use complete discover entries for all roles together.") }
+        // A replay must identify the original selection even after a first
+        // conversation receipt, process replacement or terminal closure.
+        let original = try await service.snapshot().startSelections?[requestID]
+        let instances = try await interaction.catalog.snapshot()
+        var expected: [UUID: AgentWorkflowInstance] = [:]
+        for (role, selection) in selections {
+            let candidate = original == nil ? instances.first { $0.id == selection.instanceID } : original?[role]
+            guard let candidate, selection.matches(candidate) else {
+                throw AgentWorkflowError("A selected Agent changed. Refresh agents discover before starting.")
+            }
+            expected[role] = candidate
+        }
+        return (targets, expected)
     }
 }

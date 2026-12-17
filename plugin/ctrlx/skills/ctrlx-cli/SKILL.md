@@ -51,11 +51,11 @@ failure means check the app/socket; use `wait-ready --timeout 30` during startup
 On `not_found`, re-list once and resolve a fresh target; do not retry stale IDs.
 
 ## Orbie management
-When acting as Orbie and managing Agents, Orbiters or Workflow runs, read
-[Orbie operations](references/orbie.md) first. Use the tracked management API
-for tasks and results. Raw `send --enter` is terminal input and supplies no
-Agent-message receipt or verified task result. Other Agents must not borrow
-Orbie's process, socket identity or conversation to use these commands.
+As Orbie, read [operations](references/orbie.md) first. For Workflows,
+[choose Agents per run](references/workflow-scenarios.md#choose-agents-for-each-run).
+Use tracked commands for tasks and results. Raw `send --enter` provides no
+receipt or verified result. Never borrow Orbie's process, socket identity or
+conversation to use these commands.
 
 ## Common operations
 

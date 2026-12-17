@@ -1,5 +1,19 @@
 import Foundation
 
+/// An inherited Fork failed before the native copy was attempted. Once the
+/// copy is dispatched, even a lost reply must keep the request reserved.
+public struct AgentForkPreflightError: LocalizedError, Sendable {
+    public let underlying: any Error
+
+    public init(_ error: any Error) {
+        self.underlying = error
+    }
+
+    public var errorDescription: String? {
+        underlying.localizedDescription
+    }
+}
+
 /// Optional native capability. Sidecars keep the existing PluginCore wire contract.
 public protocol AgentSessionForking: PluginCore {
     nonisolated var forkHasSideEffects: Bool { get }

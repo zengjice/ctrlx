@@ -60,8 +60,22 @@ extension AppCoordinator {
         let agents = main + (orbiters?.agents.compactMap(\.agentID) ?? []) + additional
         guard !agents.isEmpty else { return }
         try await placement.consolidate(agents, anchor: orbieSessionAnchor)
-        let panes = await tmuxService.refreshPanes()
-        windowManager.updatePaneStates(from: panes)
+        await publishOrbiePanes()
+    }
+
+    func refreshOrbiterForkPlacement(_ child: AgentID, creationID: UUID) async {
+        let intent = orbiters?.agents.first { $0.creation?.id == creationID }?.creation
+        if let intent, intent.orbieForkCaller == nil {
+            await refreshOrbieSessionPlacement(additional: [child])
+        } else {
+            // launch already verified the child in Orbie. Grouping all roles
+            // here could pull the working source out of its project split.
+            await publishOrbiePanes()
+        }
+    }
+
+    private func publishOrbiePanes() async {
+        windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
         await connectedViewerManager?.pushSessionStateToAll()
         await workspaceRecovery?.checkpoint()
     }
@@ -73,9 +87,7 @@ extension AppCoordinator {
         } catch {
             orbieSessionPlacementIssue = "Some existing Orbie tabs could not be grouped: \(error.localizedDescription) Their processes are kept. Resolve their location, then use Retry Grouping on the Host."
             Logger(label: "com.jicezeng.ctrlx.orbie").warning("Could not group existing role tabs: \(error)")
-            windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
-            await connectedViewerManager?.pushSessionStateToAll()
-            await workspaceRecovery?.checkpoint()
+            await publishOrbiePanes()
         }
     }
 }

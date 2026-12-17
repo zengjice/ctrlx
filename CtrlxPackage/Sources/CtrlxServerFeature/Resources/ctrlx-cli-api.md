@@ -1029,9 +1029,10 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | `vocabulary show` | `orbie.vocabulary.show` | none; returns validated personal words and provenance |
 | `vocabulary apply --file JSON` | `orbie.vocabulary.apply` | `collection`: bounded explicit collection JSON |
 | `vocabulary snapshot` | `orbie.vocabulary.snapshot` | optional absolute project `directory`; next-recording terms and alias hints |
-| `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`; `since` only for list |
+| `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`, `since` only for list. Discover includes ordinary local Agents, terminal `state`, optional `availability` issue (pending message or workflow), `project`, live identity and `target` |
 | `agents show` | `orbie.agents.show` | `id` |
 | `agents create` | `orbie.agents.create` | `requestID`, `title`, `directory`, `goal`, `pluginID`, optional `providerID` |
+| `agents fork ID` | `orbie.agents.fork` | Stable `requestID`, `title`, `directory` matching `project` and source `id`, `runtimeID`, `conversationID` from discover. Creates a separate Orbiter in that directory with inherited configuration. Returns `id`, `requestID` and `sent: false` |
 | `agents associate` | `orbie.agents.associate` | `id`, `conversationID`, `runtimeID` |
 | `agents send` | `orbie.agents.send` | `id`, `conversationID`, `runtimeID`, `messageID`, `text` |
 | `agents receipt` | `orbie.agents.receipt` | `id`, `messageID` |
@@ -1044,7 +1045,7 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | `workflows show/run` | `orbie.workflows.show/run` | `id` (definition/run respectively) |
 | `workflows runs` | `orbie.workflows.runs` | optional definition `id`, `query`, `limit`, `offset`, `since` |
 | `workflows validate/save` | `orbie.workflows.validate/save` | `definition` JSON; save accepts expected `revision` |
-| `workflows start` | `orbie.workflows.start` | definition `id`, `revision`, `requestID`, `expiresAt` (ISO-8601) |
+| `workflows start` | `orbie.workflows.start` | definition `id`, `revision`, `requestID`, `expiresAt` (ISO-8601), optional `initialInput` and `roleBindings` |
 | `workflows pause/end` | `orbie.workflows.pause/end` | run `id`, `revision` |
 | `workflows resume` | `orbie.workflows.resume` | run `id`, `revision`, optional `expiresAt` |
 
@@ -1202,8 +1203,17 @@ request ID is rejected. Initial text overrides have no attachments; otherwise
 the saved initial input is retained. Stored attachment IDs remain managed by
 existing Workflow validation.
 
-Bindings are keyed by role UUID and contain `hostID`, `windowID` and `paneID`
-UUIDs. The Host verifies known roles and same-Host targets, then reuses ordinary
+For a verified local source, including one still working, use
+`ctrlx orbie agents fork ID --conversation-id NATIVE --runtime-id RUNTIME --directory /project --title Fix --request-id UUID`.
+The Host rechecks the source without sending input or moving it. The copy
+shares the project files. Reconcile a lost response with the same creation
+UUID and arguments. An unresolved `creation/UUID` requires inspection.
+
+Bindings are keyed by role UUID. Pass the complete entry from `agents discover`
+for every active role to check the process, conversation and directory again
+on start. The original format using just `hostID`, `windowID` and `paneID`
+UUIDs remains available for durable targets. Use one format per request.
+The Host verifies known roles and same-Host targets, then reuses ordinary
 Workflow launch/occupancy/native verification. Other control methods reject these
 start-only parameters. Step ordering, per-step initial-task switches and loop
 configuration remain supported through `workflows show`, `validate` and `save`

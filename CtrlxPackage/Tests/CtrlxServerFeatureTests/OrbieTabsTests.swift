@@ -198,6 +198,13 @@ struct OrbieTabsTests {
         #expect(role.contains("Room and tab title") && role.contains("associated Agents only") && role.contains("orbie agents delegate"))
         #expect(role.contains("workflows templates") && role.contains("Only a human may approve"))
         #expect(role.contains("Never start duplicate work") && role.contains("report gaps even after completion"))
+        #expect(role.contains("original implementer") && role.contains("review and verification independent"))
+        #expect(role.contains("agents discover") && role.contains("agents fork") && role.contains("agents create"))
+        #expect(role.contains("workflows start --bindings") && role.contains("Fork shares files"))
+        let previous = try #require(role.range(of: "\n\nSelect Agents for each authorized workflow run."))
+        try Data(role[..<previous.lowerBound].utf8).write(to: agent)
+        _ = try await OrbieStore(paths: x.f.paths, hostID: x.f.hostID).load()
+        #expect(try Data(contentsOf: agent) == fresh && Data(contentsOf: claude) == custom)
         let compact = """
         # Orbie
 

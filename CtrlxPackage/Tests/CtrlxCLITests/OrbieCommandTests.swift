@@ -5,6 +5,25 @@ import Testing
 
 struct OrbieCommandTests {
     @Test
+    func targetedForkRequiresLiveIdentityAndNeverSendsInput() throws {
+        let id = "\(UUID())/\(UUID())", conversation = UUID(), request = UUID()
+        let args = ["orbie", "agents", "fork", id, "--runtime-id", "runtime", "--conversation-id", conversation.uuidString, "--request-id", request.uuidString, "--directory", "/project", "--title", "Fix"]
+        let fork = try #require(CtrlxCLI.parseAsRoot(args) as? OrbieAgentsForkCommand)
+        #expect(fork.method == "orbie.agents.fork")
+        #expect(try fork.parameters() == [
+            "id": .string(id), "conversationID": .string(conversation.uuidString), "runtimeID": .string("runtime"),
+            "requestID": .string(request.uuidString), "directory": .string("/project"), "title": .string("Fix"),
+        ])
+        #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(args + ["--goal", "do it"]) }
+        let override = try OrbieAgentsForkCommand.parse(Array(args.dropFirst(3)) + ["--pane", "%1"])
+        #expect(throws: ValidationError.self) { try override.run() }
+        let invalid = try OrbieAgentsForkCommand.parse(["creation/\(UUID())"] + Array(args.dropFirst(4)))
+        #expect(throws: ValidationError.self) { try invalid.parameters() }
+        let native = try OrbieAgentsForkCommand.parse(args.dropFirst(3).map { $0 == conversation.uuidString ? "ses_123" : $0 })
+        #expect(try native.parameters()["conversationID"] == .string("ses_123"))
+    }
+
+    @Test
     func scenarioPreviewDoesNotStartOrApprove() throws {
         let list = try #require(CtrlxCLI.parseAsRoot(["orbie", "workflows", "templates"]) as? OrbieWorkflowsTemplatesCommand)
         #expect(list.method == "orbie.workflows.templates")
@@ -70,6 +89,15 @@ struct OrbieCommandTests {
         #expect(values["requestID"] == .string(request.uuidString))
         #expect(values["initialInput"] == .object(["text": .string("New initial task"), "attachmentIDs": .array([])]))
         #expect(values["roleBindings"] == .object([role.uuidString: .object(["hostID": .string(host.uuidString), "windowID": .string(window.uuidString), "paneID": .string(pane.uuidString)])]))
+        let entry: [String: JSONValue] = [
+            "id": .string("\(host)/\(pane)"), "target": .object(["hostID": .string(host.uuidString), "windowID": .string(window.uuidString), "paneID": .string(pane.uuidString)]),
+            "runtimeID": .string("rt"), "instanceID": .string(UUID().uuidString), "conversationID": .string(""),
+            "project": .string("/project"), "title": .string("Dev"), "pluginID": .string("codex"), "associated": .bool(false), "state": .string("ready"),
+        ]
+        try JSONEncoder().encode([role.uuidString: entry]).write(to: binding)
+        #expect(try command.parameters()["roleBindings"] == .object([role.uuidString: .object(entry)]))
+        try JSONEncoder().encode([role.uuidString: entry.filter { $0.key != "runtimeID" }]).write(to: binding)
+        #expect(throws: ValidationError.self) { try command.parameters() }
         let invalid = try OrbieWorkflowsStartCommand.parse(args + ["--task", "inline", "--task-file", task.path])
         #expect(throws: ValidationError.self) { try invalid.parameters() }
     }

@@ -7,7 +7,7 @@ actor OrbieQueryService {
     static let methods = [
         "orbie.tabs.list", "orbie.tabs.content", "orbie.agents.delegate", "orbie.agents.pending",
         "orbie.agents.list", "orbie.agents.show", "orbie.agents.discover", "orbie.agents.history", "orbie.agents.receipt",
-        "orbie.agents.create", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
+        "orbie.agents.create", "orbie.agents.fork", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
         "orbie.workflows.templates", "orbie.workflows.template",
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
         "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
@@ -146,9 +146,13 @@ actor OrbieQueryService {
                 p["tag"] == nil || tag.map({ $0.utf8.count <= 32 }) == true else { throw AgentWorkflowError("Use limit 1–12, a nonnegative offset and an ISO-8601 since date.") }
             if method == "orbie.agents.discover" {
                 let found = instances.filter { $0.agentID != caller.agentID && (query.isEmpty || "\($0.displayName) \($0.workingDirectory)".localizedStandardContains(query)) }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
-                return try page(found.map { instance in
-                    try OrbieAPIParameters.encode(OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID }))
-                }, key: "agents", offset: offset, limit: limit)
+                var results: [JSONValue] = []
+                for instance in found.dropFirst(offset).prefix(limit) {
+                    var candidate = OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID })
+                    candidate.availability = try await interaction.availability(instance.agentID)
+                    try results.append(OrbieAPIParameters.encode(candidate))
+                }
+                return pageResults(results, key: "agents", offset: offset, total: found.count)
             }
             if method == "orbie.agents.list" {
                 var summaries: [OrbieAgentSummary] = []
@@ -224,8 +228,11 @@ actor OrbieQueryService {
     }
 
     private func page(_ values: [JSONValue], key: String, offset: Int, limit: Int) -> [String: JSONValue] {
-        let items = Array(values.dropFirst(offset).prefix(limit))
-        return [key: .array(items), "nextOffset": offset + items.count < values.count ? .int(offset + items.count) : .null]
+        pageResults(Array(values.dropFirst(offset).prefix(limit)), key: key, offset: offset, total: values.count)
+    }
+
+    private func pageResults(_ items: [JSONValue], key: String, offset: Int, total: Int) -> [String: JSONValue] {
+        [key: .array(items), "nextOffset": offset + items.count < total ? .int(offset + items.count) : .null]
     }
 
     private func denied(_ id: String) -> JSONRPCResponse {
@@ -233,7 +240,7 @@ actor OrbieQueryService {
     }
 }
 
-struct OrbieDiscoveredAgent: Encodable {
+struct OrbieDiscoveredAgent: Codable {
     let id: String
     let title: String
     let project: String
@@ -241,9 +248,17 @@ struct OrbieDiscoveredAgent: Encodable {
     let conversationID: String
     let runtimeID: String
     let state: String
+    var availability: String?
     let associated: Bool
     let instanceID: UUID
     let target: AgentWorkflowTarget
+
+    func matches(_ instance: AgentWorkflowInstance) -> Bool {
+        target == instance.target && instanceID == instance.id && runtimeID == instance.processRuntimeID
+            && pluginID == instance.pluginID && conversationID == instance.conversationID
+            && project == instance.workingDirectory && id == "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
+    }
+
     init(instance: AgentWorkflowInstance, associated: Bool) {
         self.id = "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
         self.title = instance.displayName

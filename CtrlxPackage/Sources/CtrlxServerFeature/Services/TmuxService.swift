@@ -3020,8 +3020,8 @@ final public class TmuxService {
             guard let identity = expectedSourceIdentity ?? expectedWorkspacePane else { throw TmuxError.commandFailed(message: "The source terminal identity is unavailable. Reopen Fork.") }
             commands = try [WorkspaceTerminalInputGuard.arguments(target: expectedSourcePaneID, identity: identity, commands: commands)]
         }
-        let result = try await runWorkspaceCommand(commands, target: Self.sessionTarget(sessionName), identity: identity, scope: .session)
-        let created = try TmuxCreatedPane(output: result.stdoutString)
+        let arguments = try WorkspaceTerminalInputGuard.batch(commands, target: Self.sessionTarget(sessionName), identity: identity, scope: .session)
+        let created = try await runPaneCreation(arguments, guardedFork: creationID != nil && expectedSourcePaneID != nil)
         let paneId = created.paneID
 
         // Name the new window "terminal N" so the tab shows a stable label
@@ -3897,13 +3897,7 @@ final public class TmuxService {
             guard let hostID = UUID(uuidString: owner) else { throw TmuxError.commandFailed(message: "The Orbie Host identity is invalid.") }
             arguments = OrbieSessionOwnership.guarding(arguments, hostID: hostID, startServer: true)
         }
-        let result = try await runTmuxCommand(arguments)
-
-        guard result.isSuccess else {
-            throw TmuxError.commandFailed(message: result.stderrString)
-        }
-        try OrbieSessionOwnership.validate(output: result.stdoutString)
-        try WorkspaceTerminalInputGuard.validate(output: result.stdoutString)
+        let created = try await runPaneCreation(arguments, guardedFork: creationID != nil && expectedSourcePaneID != nil)
 
         // Apply server-wide options required for extended-key and truecolor
         // passthrough so Shift+Enter (and other modified keys) and 24-bit color
@@ -3913,7 +3907,6 @@ final public class TmuxService {
         // list).
         await applyTerminalFeatureOptions()
 
-        let created = try TmuxCreatedPane(output: result.stdoutString)
         let paneId = created.paneID
 
         do {
@@ -3937,6 +3930,20 @@ final public class TmuxService {
         }
 
         return CreatedRoom(sessionName: sessionName, paneId: paneId, serverID: created.serverID)
+    }
+
+    private func runPaneCreation(_ arguments: [String], guardedFork: Bool) async throws -> TmuxCreatedPane {
+        let result = try await runTmuxCommand(arguments)
+        guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
+        let output = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only the guard's exclusive rejection branch proves that new-window
+        // or new-session did not run. Missing or mixed replies are ambiguous.
+        if guardedFork, !result.outputTruncated, output == WorkspaceTerminalInputGuard.rejection || output == OrbieSessionOwnership.rejection {
+            throw OrbieSessionPlacement.NotStarted(reason: "The Fork source or destination changed before terminal creation.")
+        }
+        try OrbieSessionOwnership.validate(output: output)
+        try WorkspaceTerminalInputGuard.validate(output: output)
+        return try TmuxCreatedPane(output: output)
     }
 
     /// Both new sessions and agent windows must retain plugin arguments/env,

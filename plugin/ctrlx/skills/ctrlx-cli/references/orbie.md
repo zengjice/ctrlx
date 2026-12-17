@@ -45,7 +45,7 @@ acceptance, linked retries and evidence before claiming success.
    state and latest confirmed result. Never delegate to yourself.
 4. `ctrlx orbie agents create --request-id UUID --title Review --directory /project --goal 'Review changes' --plugin-id codex`
    creates a draft only. Retry identical arguments. Check `creation/UUID` before
-   acting again. Fork requires an idle verified source in the UI.
+   acting again. Manual Fork in the UI requires an idle verified source.
 5. To associate an existing Agent, use
    `agents associate HOST_UUID/PANE_UUID --conversation-id UUID --runtime-id VALUE`
    with values from `discover`. Association can move a tab and needs explicit authorization.
@@ -152,12 +152,9 @@ stop the native Agent. Do not describe it as terminating a task or process.
 
 ## Workflows
 
-These commands operate local Host definitions and runs; they do not impersonate
-Workflow participants. Inspect task, assignments, loop limits and expiry before
-starting a run. Agent drafts, Questions and existing work can block execution;
-report that evidence rather than bypassing the input gate.
-
-See [scenario selection and human approval](workflow-scenarios.md).
+Read [scenario choice, Agent selection, Fork and approval](workflow-scenarios.md).
+Check assignments, expiry, loops and blocking input. Never impersonate a
+participant or bypass a question or draft.
 
 - `workflows list --query 'keywords' [--tag label]` returns definition IDs and
   revisions. `workflows show DEFINITION_UUID` returns the complete definition.
@@ -173,17 +170,15 @@ See [scenario selection and human approval](workflow-scenarios.md).
   creates or updates it; an update requires the revision just read. Neither starts
   execution. Attachment IDs must already be valid Host-managed attachments.
 - `workflows start DEFINITION_UUID --revision N --request-id UUID --expires-at ISO8601`
-  starts exactly that revision. Set a finite expiry consistent with the user's
-  authorized scope; ask when that scope cannot be inferred. A retry uses the same
-  UUID; query `workflows run UUID` after a lost response.
-  Add `--task 'initial task'` or `--task-file /absolute/task.txt` to override
-  this run's initial text (without attachments), and `--bindings /absolute/roles.json`
-  to rebind roles for this run without changing the saved definition. Bindings
-  are a JSON object keyed by role UUID; each value contains `hostID`, `windowID`
-  and `paneID` UUIDs from a current Host snapshot. Task files are UTF-8, at most
-  128 KiB; bindings files are at most 64 KiB. Refresh role/Agent identities before
-  starting. These options do not bypass occupancy or native acceptance checks.
-  A retry must keep the same task and bindings as well as the request UUID.
+  starts that revision. Use a finite expiry within the user's authorization.
+  Override this run's text without attachments via `--task TEXT` or
+  `--task-file FILE` (UTF-8, max 128 KiB). Use `--bindings FILE` (max 64 KiB)
+  for this run only. Map role UUIDs to complete fresh `agents discover` entries
+  to verify each Agent's process, conversation and project. Older Hosts use
+  only each entry's `target` with `hostID`, `windowID` and `paneID` UUIDs.
+  Never mix formats or downgrade after a verification failure. Check
+  `workflows run UUID` after a lost reply. Retry only with the same request
+  UUID, task and bindings.
 - `workflows pause RUN_UUID --revision N` stops new handoffs; current work may finish.
 - `workflows resume RUN_UUID --revision N [--expires-at ISO8601]` rechecks uncertain
   submissions and results before scheduling. Refresh after a version conflict;

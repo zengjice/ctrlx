@@ -24,6 +24,13 @@ enum WorkspaceTerminalInputGuard {
     enum Scope { case pane, window, session }
     static let rejection = "ctrlx-workspace-input-target-changed"
 
+    static func batch(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity?, scope: Scope) throws -> [String] {
+        if let identity {
+            return try arguments(target: target, identity: identity, scope: scope, commands: commands)
+        }
+        return commands.enumerated().flatMap { ($0.offset == 0 ? [] : [";"]) + $0.element }
+    }
+
     static func arguments(target: String, identity: WorkspacePaneIdentity, scope: Scope = .pane, commands: [[String]]) throws -> [String] {
         let serverParts = identity.serverID.split(separator: ":", omittingEmptySubsequences: false)
         guard
@@ -76,12 +83,7 @@ extension TmuxService {
     }
 
     nonisolated func runWorkspaceCommand(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity?, scope: WorkspaceTerminalInputGuard.Scope = .pane, launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil) async throws -> ProcessResult {
-        let arguments: [String]
-        if let identity {
-            arguments = try WorkspaceTerminalInputGuard.arguments(target: target, identity: identity, scope: scope, commands: commands)
-        } else {
-            arguments = commands.enumerated().flatMap { ($0.offset == 0 ? [] : [";"]) + $0.element }
-        }
+        let arguments = try WorkspaceTerminalInputGuard.batch(commands, target: target, identity: identity, scope: scope)
         let result = try await runTmuxCommand(arguments, launch: launch)
         guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
         try WorkspaceTerminalInputGuard.validate(output: result.stdoutString)

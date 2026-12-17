@@ -257,7 +257,7 @@
                     return try await agentForkSourceInvocation(source)
                 },
                 launch: { [weak self] source, windowName, prepared, providerID, creationID, inheritsSource in
-                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    guard let self else { throw OrbieSessionPlacement.NotStarted(reason: "Host is shutting down.") }
                     if let creationID {
                         try await validateOrbiterFork(creationID, source: source)
                     }
@@ -267,10 +267,15 @@
                     let shortcutDefaults = inheritsSource
                         ? sourcePreferences?.defaults ?? sourcePreferences?.hidden ?? .init()
                         : forkAgentModelShortcuts(pluginID: source.pluginID, providerID: providerID)
-                    let agentLaunch = try tmuxService.agentLaunch(prepared)
+                    let agentLaunch: RoomLaunchPreparation.AgentLaunch?
+                    do {
+                        agentLaunch = try tmuxService.agentLaunch(prepared)
+                    } catch where creationID != nil {
+                        throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
+                    }
                     let paneID: String
                     if let creationID {
-                        guard let placement = orbieSessionPlacement else { throw AgentForkError("The Orbie room is unavailable.") }
+                        guard let placement = orbieSessionPlacement else { throw OrbieSessionPlacement.NotStarted(reason: "The Orbie room is unavailable.") }
                         let identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
                             try await validateOrbiterFork(creationID, source: source)
                             let created: String
@@ -295,7 +300,7 @@
                             }
                             return .init(paneID: created, scope: .init(hostID: placement.hostID, serverID: serverID), pluginID: source.pluginID)
                         }
-                        await refreshOrbieSessionPlacement(additional: [.init(hostID: placement.hostID, paneID: identity.paneID)])
+                        await refreshOrbiterForkPlacement(.init(hostID: placement.hostID, paneID: identity.paneID), creationID: creationID)
                         guard let current = tmuxService.panes.first(where: { $0.workspaceIdentity?.isSamePane(as: identity) == true }) else {
                             throw AgentForkError("The Fork tab may have started. Refresh before retrying.")
                         }

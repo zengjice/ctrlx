@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -5,9 +6,16 @@ import Dependencies
 import Foundation
 import PiPluginCore
 import Testing
+@testable import AntigravityPluginCore
 @testable import CtrlxServerFeature
 
 private actor ForkTestCore: AgentProviderForking {
+    nonisolated let forkHasSideEffects: Bool
+
+    init(forkHasSideEffects: Bool = false) {
+        self.forkHasSideEffects = forkHasSideEffects
+    }
+
     func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
         AgentForkLaunch(command: LaunchCommand(command: "codex", args: ["fork", sessionID, "-C", projectPath], env: ["CODEX_HOME": "/config"]))
     }
@@ -54,6 +62,7 @@ final private class ForkFixture {
     var inheritedSources: [AgentForkSource] = []
     var launchInheritance: [Bool] = []
     var changesDuringInheritance = false
+    var rejectPlacement = false
 
     init() throws {
         self.original = try #require(AgentForkSource(pane: PaneState(
@@ -63,8 +72,8 @@ final private class ForkFixture {
         self.current = original
     }
 
-    func service(failsLaunch: Bool = false) -> AgentForkService {
-        let core = ForkTestCore()
+    func service(failsLaunch: Bool = false, nativeCopy: Bool = false) -> AgentForkService {
+        let core = ForkTestCore(forkHasSideEffects: nativeCopy)
         return AgentForkService(
             source: {
                 MainActor.preconditionIsolated()
@@ -89,6 +98,9 @@ final private class ForkFixture {
                 return AgentForkLaunch(command: LaunchCommand(command: "source-agent", args: ["fork", source.sessionID, "-C", directory], env: ["CODEX_HOME": "/source/config"]))
             },
             launch: { source, name, preparation, providerID, _, inherited in
+                if self.rejectPlacement {
+                    throw OrbieSessionPlacement.NotStarted(reason: "Ambiguous destination")
+                }
                 self.launchInheritance.append(inherited)
                 MainActor.preconditionIsolated()
                 await Task.detached { }.value
@@ -502,6 +514,112 @@ struct AgentForkServiceTests {
                 await #expect(throws: AgentForkError.self) { try await service.fork(request) }
             }
             #expect(fixture.launches.count == 1)
+        }
+    }
+
+    @Test
+    func targetedForkEvictsOnlyKnownPrelaunchFailures() async throws {
+        let fixture = try ForkFixture()
+        let service = fixture.service()
+        let request = ForkAgentSession(source: fixture.original, workingDirectory: "/project", inheritsSourceConfiguration: true)
+        await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { _ in throw AgentForkError("Directory unavailable") }
+        } operation: {
+            await #expect(throws: OrbieSessionPlacement.NotStarted.self) {
+                try await service.fork(request, creationID: request.requestID)
+            }
+        }
+        #expect(fixture.launches.isEmpty)
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+        } operation: {
+            for _ in 0..<2 {
+                let pane = try await service.fork(request, creationID: request.requestID)
+                #expect(pane == "%99")
+            }
+        }
+        #expect(fixture.launches.count == 1)
+    }
+
+    @Test(arguments: ["version", "lostReply", "unverifiedChild"])
+    func targetedAntigravityForkRetriesOnlyBeforeACP(failure: String) async throws {
+        let source = try #require(AgentForkSource(pane: .init(
+            paneId: "%1", sessionName: "source", tmuxWindowId: "@1", currentPath: "/project",
+            agentSession: .init(paneId: "%1", pluginID: "antigravity"), claudeSessionID: UUID().uuidString
+        )))
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let request = ForkAgentSession(source: source, workingDirectory: "/project", inheritsSourceConfiguration: true)
+        let child = UUID().uuidString
+        let failing = LockIsolated(true)
+        let copies = LockIsolated(0)
+        var launches = 0
+        let service = AgentForkService(source: { _ in source }, core: { _ in core }, refresh: { }, inherit: { source, directory in
+            try await core.commandForFork(sessionID: source.sessionID, projectPath: directory, inheriting: .init(executable: "/fixture/agy", arguments: [], version: "1.5.26"))
+        }, launch: { _, _, _, _, _, _ in
+            launches += 1
+            return "%2"
+        })
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[ProcessRunner.self].run = { _, _, _, _ in
+                let version = failing.value && failure == "version" ? "1.5.25" : "1.5.26"
+                return .init(exitCode: 0, stdout: Data(version.utf8), stderr: Data())
+            }
+            $0[AntigravitySessionClient.self].verify = { _, id in
+                if id == child && failing.value && failure == "unverifiedChild" {
+                    throw AgentResumeConfigurationError("Child unavailable")
+                }
+            }
+            $0[AntigravityACPClient.self].fork = { _, _, _, _ in
+                copies.withValue { $0 += 1 }
+                if failing.value && failure == "lostReply" {
+                    throw AntigravityACPError.timeout
+                }
+                return child
+            }
+        } operation: {
+            func fork() async throws -> String {
+                try await service.fork(request, creationID: request.requestID)
+            }
+            if failure == "version" {
+                await #expect(throws: OrbieSessionPlacement.NotStarted.self) { try await fork() }
+                #expect(copies.value == 0 && launches == 0)
+                failing.setValue(false)
+                for _ in 0..<2 {
+                    let pane = try await fork()
+                    #expect(pane == "%2")
+                }
+                #expect(launches == 1)
+            } else {
+                await #expect(throws: (any Error).self) { try await fork() }
+                failing.setValue(false)
+                await #expect(throws: (any Error).self) { try await fork() }
+                #expect(launches == 0)
+            }
+            #expect(copies.value == 1)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func placementFailureIsRetryableOnlyBeforeNativeCopy(nativeCopy: Bool) async throws {
+        let fixture = try ForkFixture()
+        let service = fixture.service(nativeCopy: nativeCopy)
+        let request = ForkAgentSession(source: fixture.original, workingDirectory: "/project", inheritsSourceConfiguration: true)
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+        } operation: {
+            fixture.rejectPlacement = true
+            if nativeCopy {
+                await #expect(throws: AgentForkError.self) { try await service.fork(request, creationID: request.requestID) }
+                fixture.rejectPlacement = false
+                await #expect(throws: AgentForkError.self) { try await service.fork(request, creationID: request.requestID) }
+                #expect(fixture.inheritedSources.count == 1 && fixture.launches.isEmpty)
+            } else {
+                await #expect(throws: OrbieSessionPlacement.NotStarted.self) { try await service.fork(request, creationID: request.requestID) }
+                fixture.rejectPlacement = false
+                let pane = try await service.fork(request, creationID: request.requestID)
+                #expect(pane == "%99" && fixture.launches.count == 1)
+            }
         }
     }
 

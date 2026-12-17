@@ -22,11 +22,17 @@ extension AppCoordinator {
     }
 
     func inheritedAgentForkLaunch(_ source: AgentForkSource, projectPath: String) async throws -> AgentForkLaunch {
-        let (identity, invocation, _) = try await forkSourceInvocation(source)
+        let identity: AgentSessionIdentity
+        let invocation: AgentResumeInvocation
+        do {
+            (identity, invocation, _) = try await forkSourceInvocation(source)
+        } catch {
+            throw AgentForkPreflightError(error)
+        }
         guard
             let agent = pluginRegistry?.core(source.pluginID) as? any AgentSessionForking,
             identity.source.workspaceIdentity != nil else {
-            throw AgentForkError("This Agent cannot inherit its source configuration.")
+            throw AgentForkPreflightError(AgentForkError("This Agent cannot inherit its source configuration."))
         }
         let launch = try await agent.commandForFork(sessionID: source.sessionID, projectPath: projectPath, inheriting: invocation)
         try await validateForkProcess(identity)

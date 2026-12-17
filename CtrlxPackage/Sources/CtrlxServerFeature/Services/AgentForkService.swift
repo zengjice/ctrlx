@@ -120,7 +120,12 @@ final class AgentForkService {
             return try await executeHandoff(request, expectedWorkspacePane)
         }
         await refresh()
-        let captured = try validatedSource(request.source, identity: expectedWorkspacePane)
+        let captured: AgentForkSource
+        do {
+            captured = try validatedSource(request.source, identity: expectedWorkspacePane)
+        } catch where creationID != nil && request.inheritsSourceConfiguration == true && operations[request.requestID] == nil {
+            throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
+        }
         if let operation = operations[request.requestID] {
             guard operation.request == request else { throw AgentForkError("A Fork retry must use the same source and destination.") }
             guard operation.source == captured else { throw changedSource() }
@@ -128,53 +133,63 @@ final class AgentForkService {
         }
         let task = Task { try await perform(request, source: captured, creationID: creationID) }
         operations[request.requestID] = (request, captured, task)
-        defer {
+        let result = await task.result
+        if case let .failure(error) = result, error is OrbieSessionPlacement.NotStarted {
+            operations[request.requestID] = nil
+        } else {
             completed.append(request.requestID)
             if completed.count > 128 {
                 operations.removeValue(forKey: completed.removeFirst())
             }
         }
-        return try await task.value
+        return try result.get()
     }
 
     private func perform(_ request: ForkAgentSession, source: AgentForkSource, creationID: UUID?) async throws -> String {
-        let agent = try validate(source)
-        @Dependency(RoomDirectoryClient.self) var directories
-        let sourceDirectory: String?
-        var directory: String
-        if let workingDirectory = request.workingDirectory {
-            sourceDirectory = nil
-            directory = try await directories.resolve(workingDirectory)
-        } else {
-            let resolved = try await directories.resolve(source.workingDirectory)
-            sourceDirectory = resolved
-            directory = resolved
-        }
-        let prebuiltCommand: AgentForkLaunch?
-        if agent.forkHasSideEffects {
-            if request.worktree != nil {
-                try await validateForkPreflight(
-                    agent,
-                    source: source,
-                    projectPath: directory,
-                    targetProviderID: request.targetProviderID,
-                    inheriting: request.inheritsSourceConfiguration == true
-                )
-            }
-            prebuiltCommand = nil
-        } else {
-            prebuiltCommand = try await forkCommand(agent, source: source, projectPath: directory, request: request)
-        }
-        _ = try validate(source)
-        if let worktree = request.worktree {
-            @Dependency(AgentForkWorktreeClient.self) var worktrees
-            guard let sourceDirectory else { throw AgentForkError("The source directory is unavailable.") }
-            directory = try await worktrees.create(sourceDirectory, worktree)
-        }
+        var createdWorktree: String?
+        var preparing = true
+        let targetedFork = creationID != nil && request.inheritsSourceConfiguration == true && request.worktree == nil
+        var mayHaveCopied = false
         do {
+            let agent = try validate(source)
+            @Dependency(RoomDirectoryClient.self) var directories
+            let sourceDirectory: String?
+            var directory: String
+            if let workingDirectory = request.workingDirectory {
+                sourceDirectory = nil
+                directory = try await directories.resolve(workingDirectory)
+            } else {
+                let resolved = try await directories.resolve(source.workingDirectory)
+                sourceDirectory = resolved
+                directory = resolved
+            }
+            let prebuiltCommand: AgentForkLaunch?
+            if agent.forkHasSideEffects {
+                if request.worktree != nil {
+                    try await validateForkPreflight(
+                        agent,
+                        source: source,
+                        projectPath: directory,
+                        targetProviderID: request.targetProviderID,
+                        inheriting: request.inheritsSourceConfiguration == true
+                    )
+                }
+                prebuiltCommand = nil
+            } else {
+                prebuiltCommand = try await forkCommand(agent, source: source, projectPath: directory, request: request)
+            }
+            _ = try validate(source)
+            if let worktree = request.worktree {
+                @Dependency(AgentForkWorktreeClient.self) var worktrees
+                guard let sourceDirectory else { throw AgentForkError("The source directory is unavailable.") }
+                directory = try await worktrees.create(sourceDirectory, worktree)
+                createdWorktree = directory
+            }
             await refresh()
             _ = try validate(source)
-            // Only the new pane receives this command. Source state and keys are untouched.
+            // Some engines create a native conversation while building the command.
+            // A later failure to open the tmux window cannot undo that Fork.
+            mayHaveCopied = agent.forkHasSideEffects
             let forkCommand: AgentForkLaunch = if let prebuiltCommand, request.worktree == nil {
                 prebuiltCommand
             } else {
@@ -187,9 +202,20 @@ final class AgentForkService {
             }
             _ = try validate(source)
             let windowName = request.windowName ?? request.worktree?.name ?? (forkCommand.command.command as NSString).lastPathComponent.appending(" fork")
+            preparing = false
             return try await launch(source, windowName, RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
         } catch {
-            throw AgentForkError(error.localizedDescription + (request.worktree == nil ? "" : "\nThe new worktree is kept at \(directory). Check it before retrying."))
+            let beforeCopy = !mayHaveCopied || (preparing && error is AgentForkPreflightError)
+            if targetedFork && beforeCopy && (preparing || error is OrbieSessionPlacement.NotStarted) {
+                throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
+            }
+            if let createdWorktree {
+                throw AgentForkError(error.localizedDescription + "\nThe new worktree is kept at \(createdWorktree). Check it before retrying.")
+            }
+            if !preparing || error is OrbieSessionPlacement.NotStarted {
+                throw AgentForkError(error.localizedDescription)
+            }
+            throw (error as? AgentForkPreflightError)?.underlying ?? error
         }
     }
 

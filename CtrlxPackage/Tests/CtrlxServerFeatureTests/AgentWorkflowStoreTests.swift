@@ -7,6 +7,30 @@ struct AgentWorkflowStoreTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     @Test
+    func verifiedStartChecksEachRoleAgainInsideTheStore() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let requestID = UUID()
+        let selections = Dictionary(uniqueKeysWithValues: f.instances.map { ($0.id, $0) })
+        func start(_ expected: [UUID: AgentWorkflowInstance]) async throws -> AgentWorkflowRun {
+            try await f.store.start(
+                definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: requestID,
+                now: now, authorizationExpiresAt: now.addingTimeInterval(60),
+                roleBindings: selections.mapValues(\.target), expectedInstances: expected
+            )
+        }
+        var changed = selections
+        changed[f.instances[0].id]?.workingDirectory += "/other"
+        await #expect(throws: AgentWorkflowStartRejection.self) { try await start(changed) }
+        let original = try await start(selections)
+        await #expect(throws: AgentWorkflowError.self) { try await start(changed) }
+        #expect(try await start(selections) == original)
+        let ended = try await f.store.update(runID: requestID) { $0.end() }
+        try await f.store.deleteRun(id: requestID, expectedRevision: ended.revision)
+        #expect(try await f.store.snapshot().startSelections?[requestID] == nil)
+    }
+
+    @Test
     func runRoleBindingsDoNotEditTheSavedConfigurationAndRetriesKeepTheirBindings() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.directory) }

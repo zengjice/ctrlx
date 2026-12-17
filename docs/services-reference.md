@@ -3375,9 +3375,28 @@ conversation, select a terminal and stop waiting. Standalone `agents create` ret
 never sends it. Stable creation/message IDs reconcile lost responses; changing a
 request's input under the same ID is rejected. Creation input is retained with
 its intent. Sending checks the expected native conversation/runtime and preserves
-UI drafts. Stop waiting does not interrupt the native Agent. Fork still requires
-an idle verified source and remains a UI operation; an answering Orbie cannot
-fork itself.
+UI drafts. Stop waiting does not interrupt the native Agent. Manual Orbiter Fork
+requires an idle verified source. A verified Orbie can use `agents fork` to
+copy another ready or working Agent in its original project. The source can be
+an ordinary tab. Host rechecks the process, native conversation, pane and
+directory through launch, inherits the source configuration and records the
+creation before starting the child. A targeted Fork refreshes the new tab
+without regrouping existing Orbiters, including sources in project splits.
+It sends no task and shares project files. The same request can try again
+when source or Antigravity validation fails before the native copy, or when
+tmux explicitly rejects creation and no native copy was attempted. Once a
+native copy or terminal may exist, retries only reconcile the creation ID.
+Missing evidence alone never authorizes another launch.
+
+Orbie chooses each role using [prior work and context](workflow-scenario-templates-design.md#53-按本次任务选择执行-agent).
+`agents discover` reports input occupancy separately from terminal readiness.
+For `workflows start --bindings`, passing full discovery entries for all active
+roles checks the selected identities again against the refreshed workflow
+catalog. The Host records the original selections by role with the run.
+An identical retry can recover that run after an Agent closes or changes
+conversation. Replacing or omitting a verified selection under the same
+request ID is rejected. Saved targets and definitions remain unchanged.
+Older target-only overrides keep their durable pane semantics.
 
 For a ready new Codex Orbiter whose native conversation ID is still empty, the
 first tracked send accepts that explicitly observed empty ID plus its exact

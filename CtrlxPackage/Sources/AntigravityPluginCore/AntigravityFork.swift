@@ -74,7 +74,12 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
     }
 
     private func fork(_ sessionID: String, directory: String, source: AgentResumeInvocation?, inherit: Bool, targetProviderID: String? = nil) async throws -> AgentForkLaunch {
-        let plan = try await validatedForkPlan(sessionID, directory: directory, source: source, inherit: inherit, targetProviderID: targetProviderID)
+        let plan: (executable: String, root: String, command: LaunchCommand)
+        do {
+            plan = try await validatedForkPlan(sessionID, directory: directory, source: source, inherit: inherit, targetProviderID: targetProviderID)
+        } catch where inherit {
+            throw AgentForkPreflightError(error)
+        }
         @Dependency(AntigravitySessionClient.self) var sessions
         @Dependency(AntigravityACPClient.self) var acp
         // ACP owns the database mutation. No file copying or writes to the source.

@@ -202,7 +202,7 @@ final class OrbieSessionPlacement {
 
 /// Every writer checks the full server in the same synchronous queue as its mutation.
 enum OrbieSessionOwnership {
-    private static let rejection = "ctrlx-orbie-session-ownership-conflict"
+    static let rejection = "ctrlx-orbie-session-ownership-conflict"
 
     static func guarding(_ arguments: [String], hostID: UUID, excluding sessionID: UUID? = nil, startServer: Bool = false) -> [String] {
         let owned = "#{==:#{\(WorkspaceTmuxRecovery.orbieHostKey)},\(hostID.uuidString)}"
