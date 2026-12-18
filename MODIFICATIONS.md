@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.47 — Complete Agent Chat replies and Orbie resume
+
+- Automatically load verified full replies in Agent Chat and mark them as
+  read once the full text can be shown.
+- Reuse text transfers for viewing and copying. Keep capacity available for
+  interactive Viewer requests while full replies load.
+- Confirm the managed folder when manually resuming a verified Orbie
+  conversation, while preserving the checks on the folder and process.
+
 ## 3.1.46 — Feishu for Orbie and Agent Chat controls
 
 - Connect a Feishu direct chat to Orbie on Mac. Replies keep their request
