@@ -26,6 +26,13 @@ def fingerprint():
     return hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()
 
 
+def verify_startup(directory):
+    # Match FeishuChannelProcess: no JIT, credentials or connection commands.
+    subprocess.run([str(directory / "node"), "--jitless", str(directory / "channel.cjs")],
+                   input=b"", capture_output=True, check=True, timeout=15,
+                   env={"HOME": str(Path.home()), "LANG": "en_US.UTF-8"})
+
+
 def verify():
     record = json.loads((BUILD / "build.json").read_text())
     if record["source"] != fingerprint():
@@ -34,6 +41,7 @@ def verify():
         if hashlib.sha256((BUILD / name).read_bytes()).hexdigest() != digest:
             raise RuntimeError("Feishu runtime integrity mismatch: " + name)
     subprocess.run(["codesign", "--verify", "--strict", str(BUILD / "node")], check=True)
+    verify_startup(BUILD)
 
 
 def build():
@@ -101,6 +109,7 @@ def embed():
             if os.environ.get("ACTION") == "install":
                 args.append("--timestamp")
             subprocess.run([*args, str(Path(stage) / "node")], check=True)
+        verify_startup(Path(stage))
         shutil.copytree(stage, destination, dirs_exist_ok=True)
 
 

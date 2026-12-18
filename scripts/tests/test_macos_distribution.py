@@ -71,6 +71,14 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(signing.signing_plan(framework), [(framework, False, {})])
         self.assertTrue(binary.exists())
 
+    def test_feishu_jitless_runtime_keeps_empty_release_entitlements(self):
+        app = self.root / 'CtrlX.app'
+        self.bundle(app)
+        node = self.code(app / 'Contents/Resources/FeishuChannel/node')
+        with mock.patch.object(signing, 'run', return_value=mock.Mock(stdout=b'Mach-O 64-bit executable arm64')):
+            plan = signing.signing_plan(app)
+        self.assertEqual(next(e for p, _, e in plan if p == node), {})
+
     def verify(self, details, entitlements=None, executable=True):
         with mock.patch.object(signing, 'run', side_effect=[mock.Mock(), mock.Mock(stderr=details.encode()),
                                                           mock.Mock(stdout=plistlib.dumps(entitlements or {}))]):
