@@ -3004,10 +3004,27 @@ values mean unavailable. `renderMS` ends when the WebKit document update
 returns, before any pending media finishes loading. Retained renderers report
 reuse separately. No synchronized clocks or conversation content are needed.
 
-History pages contain at most 12 messages. Large text fields are previewed on
-UTF-8 boundaries and can be loaded explicitly through SHA-256-pinned 8 KiB
-chunks; the original text is retained on the Host. Activity previews are bounded
-and remaining public activity is available through the same API. The Host checks
+History pages contain at most 12 messages. Large text fields arrive as previews
+on UTF-8 boundaries. Visible Chat pages automatically complete input, reply and
+issue text up to the renderer's 512 KiB Markdown limit through SHA-256-pinned
+8 KiB chunks. Each content reference retains its in-flight transfer across
+unrelated activity and history refreshes. Automatic loading, Load Complete Text
+and Copy share that transfer without reserving the composer, model or question
+controls. Each page automatically completes one transfer at a time. Across all
+panes of one Viewer connection, text requests leave one of the four shared
+queue slots available for answers and other interactive requests. Eligible
+interactive work can pass a waiting text request; sent requests retain their
+slots until a response, timeout or connection reset. Connections have independent
+queues. Refreshing history updates the waiting list while retaining the current
+transfer. Copy Reply selections share their ordering through the clipboard
+dependency, including across panes and connections using the same clipboard.
+Only the latest selection may write after loading completes. A changed reference, removed
+message, view or connection cancels its old read. A remaining preview exposes
+Load Complete Text directly beside the reply, including after a failed read;
+large activity logs remain on demand. Full text must match its declared length
+and hash before replacing the preview. Incomplete replies and answers that only
+show the over-limit notice do not mark the turn as read, including after manual
+loading or copying. The original text remains on the Host. The Host checks
 the actual encrypted frame size before returning a page. Chat shares Orbie's
 rich Markdown renderer, guarded Host-backed file/image/HTML previews, native Mac
 composer, model picker and device-local draft store; Orbie role instructions and

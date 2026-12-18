@@ -12,6 +12,25 @@ import Testing
 
 @MainActor
 struct WorkspaceClipboardTests {
+    @Test
+    func copyRequestsFollowTheSharedClipboard() {
+        let clipboard = ClipboardClient.previewValue, otherPane = clipboard
+        let old = clipboard.copyRequests.begin()
+        let latest = otherPane.copyRequests.begin()
+        #expect(!clipboard.copyRequests.isCurrent(old))
+        #expect(clipboard.copyRequests.isCurrent(latest))
+        #expect(ClipboardClient.liveValue.copyRequests === ClipboardClient.liveValue.copyRequests)
+    }
+
+    @Test
+    func isolatedClipboardsDoNotRevokeEachOthersCopies() {
+        let first = ClipboardClient.previewValue, second = ClipboardClient.previewValue
+        let a = first.copyRequests.begin(), b = second.copyRequests.begin()
+        #expect(first.copyRequests.isCurrent(a) && second.copyRequests.isCurrent(b))
+        let fileA = ClipboardClient.fileBacked(path: "clipboard-a"), fileB = ClipboardClient.fileBacked(path: "clipboard-b")
+        #expect(fileA.copyRequests !== fileB.copyRequests)
+    }
+
     /// A complete 2×2 PNG, not a magic-header-only fixture.
     private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII=")!
 
@@ -111,7 +130,7 @@ struct WorkspaceClipboardTests {
             let bitmap = try #require(NSBitmapImageRep(
                 bitmapDataPlanes: nil, pixelsWide: 3_000, pixelsHigh: 2_000,
                 bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false,
-                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
             ))
             try memset(#require(bitmap.bitmapData), 120, bitmap.bytesPerRow * bitmap.pixelsHigh)
             let jpeg = try #require(bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8]))

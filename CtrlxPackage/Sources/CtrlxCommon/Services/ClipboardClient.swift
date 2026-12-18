@@ -46,6 +46,8 @@ public struct ClipboardImage: Sendable, Equatable {
 /// clipboard to a file — the E2E runner reads the same file to verify.
 @DependencyClient
 public struct ClipboardClient: Sendable {
+    public var copyRequests: ClipboardCopyRequests = .init()
+
     /// Returns the current string on the clipboard, or nil if empty.
     public var getString: @Sendable () -> String? = { nil }
 
@@ -236,6 +238,7 @@ extension ClipboardClient: DependencyKey {
     public static var liveValue: ClipboardClient {
         #if os(macOS)
             ClipboardClient(
+                copyRequests: .system,
                 getString: {
                     NSPasteboard.general.string(forType: .string)
                 },
@@ -281,6 +284,7 @@ extension ClipboardClient: DependencyKey {
             )
         #elseif os(iOS)
             ClipboardClient(
+                copyRequests: .system,
                 getString: {
                     UIPasteboard.general.string
                 },
@@ -321,6 +325,25 @@ extension ClipboardClient: DependencyKey {
                 setItems: { UIPasteboard.general.setItems([$0]) }
             )
         #endif
+    }
+}
+
+/// Copy intents follow the clipboard rather than a particular chat pane.
+@MainActor
+final public class ClipboardCopyRequests {
+    nonisolated static let system = ClipboardCopyRequests()
+    private var latest: UUID?
+
+    public nonisolated init() { }
+
+    public func begin() -> UUID {
+        let id = UUID()
+        latest = id
+        return id
+    }
+
+    public func isCurrent(_ id: UUID) -> Bool {
+        latest == id
     }
 }
 

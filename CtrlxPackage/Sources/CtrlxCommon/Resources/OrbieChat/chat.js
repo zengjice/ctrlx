@@ -1037,6 +1037,7 @@
             const invoke = () => send({ kind: 'action', messageID: model.id, target: action.id });
             if (action.id === 'stop' && model.pending) row.statusActions.append(iconButton(action.title, 'stop', invoke));
             else if (action.id === 'copy' && !waiting) row.actions.append(iconButton(action.title, 'copy', invoke));
+            else if (action.id === 'load-text') (waiting ? row.statusActions : row.actions).append(button(action.title, invoke));
             else options.items.append(button(action.title, invoke));
           }
           if (!waiting || options.items.childElementCount) {

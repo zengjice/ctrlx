@@ -5,27 +5,105 @@ import Testing
 
 @MainActor
 struct ViewerFileRequestQueueTests {
+    private func textCommand() -> CommandType {
+        let target = AgentChatTarget(workspacePane: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()), pluginID: "codex", conversationID: "thread")
+        let reference = AgentChatTextReference(messageID: UUID(), part: .answer, byteCount: 8_192, sha256: String(repeating: "a", count: 64))
+        return ManageAgentChat(.text(reference, offset: 0), target: target).commandType
+    }
+
+    @Test
+    func textAcrossPanesLeavesAnInteractiveSlotUntilAResponseArrives() async throws {
+        let queue = ViewerFileRequestQueue(), text = textCommand()
+        defer { queue.reset() }
+        let bodies = (0..<3).map { _ in UUID() }, nextID = UUID(), answerID = UUID()
+        for id in bodies {
+            try await queue.acquire(id, command: text)
+        }
+        let next = Task { try await queue.acquire(nextID, command: text) }
+        try await waitForWaiter(queue)
+        try await queue.acquire(answerID, command: .readDashboard(ReadDashboard()))
+        #expect(queue.hasSlot(answerID) && !queue.hasSlot(nextID))
+        queue.release(answerID)
+        #expect(!queue.hasSlot(nextID) && bodies.allSatisfy { queue.hasSlot($0) })
+        queue.release(bodies[0])
+        try await next.value
+        #expect(queue.hasSlot(nextID))
+    }
+
+    @Test
+    func waitingBodyDoesNotBlockEligibleInteractiveRequests() async throws {
+        let queue = ViewerFileRequestQueue(), normal = CommandType.readDashboard(ReadDashboard())
+        defer { queue.reset() }
+        let ids = (0..<4).map { _ in UUID() }
+        for id in ids {
+            try await queue.acquire(id, command: normal)
+        }
+        let bodyID = UUID(), answerID = UUID()
+        let body = Task { try await queue.acquire(bodyID, command: textCommand()) }
+        try await waitForWaiter(queue)
+        let answer = Task { try await queue.acquire(answerID, command: normal) }
+        for _ in 0..<100 where queue.waitingCount != 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(queue.waitingCount == 2)
+        queue.release(ids[0])
+        try await answer.value
+        #expect(queue.hasSlot(answerID) && !queue.hasSlot(bodyID))
+        queue.release(answerID)
+        #expect(!queue.hasSlot(bodyID))
+        queue.release(ids[1])
+        try await body.value
+        #expect(queue.hasSlot(bodyID))
+    }
+
+    @Test
+    func cancellingAndResettingQueuedBodiesKeepsOtherConnectionsIndependent() async throws {
+        let queue = ViewerFileRequestQueue(), other = ViewerFileRequestQueue(), command = textCommand()
+        defer { queue.reset()
+            other.reset()
+        }
+        for _ in 0..<3 {
+            try await queue.acquire(UUID(), command: command)
+        }
+        let id = UUID()
+        let cancelled = Task { try await queue.acquire(id, command: command) }
+        try await waitForWaiter(queue)
+        let otherID = UUID()
+        try await other.acquire(otherID, command: command)
+        #expect(other.hasSlot(otherID))
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        #expect(!queue.hasSlot(id))
+        let old = Task { try await queue.acquire(UUID(), command: command) }
+        try await waitForWaiter(queue)
+        queue.reset()
+        await #expect(throws: ViewerRelayClientError.self) { try await old.value }
+        let freshID = UUID()
+        try await queue.acquire(freshID, command: command)
+        #expect(queue.hasSlot(freshID) && other.hasSlot(otherID))
+    }
+
     @Test
     func cancelledWaiterDoesNotUseASlotAndResetRejectsOldWaiters() async throws {
         let queue = ViewerFileRequestQueue()
         let active = (0..<FileBrowserLimits.maximumConcurrentRequests).map { _ in UUID() }
         for id in active {
-            try await queue.acquire(id)
+            try await queue.acquire(id, command: .readDashboard(ReadDashboard()))
         }
         let cancelledID = UUID()
-        let cancelled = Task { try await queue.acquire(cancelledID) }
+        let cancelled = Task { try await queue.acquire(cancelledID, command: .readDashboard(ReadDashboard())) }
         try await waitForWaiter(queue)
         cancelled.cancel()
         await #expect(throws: CancellationError.self) { try await cancelled.value }
         #expect(!queue.hasSlot(cancelledID))
 
         let nextID = UUID()
-        let next = Task { try await queue.acquire(nextID) }
+        let next = Task { try await queue.acquire(nextID, command: .readDashboard(ReadDashboard())) }
         queue.release(active[0])
         try await next.value
         #expect(queue.hasSlot(nextID))
         let oldID = UUID()
-        let waiting = Task { try await queue.acquire(oldID) }
+        let waiting = Task { try await queue.acquire(oldID, command: .readDashboard(ReadDashboard())) }
         try await waitForWaiter(queue)
         queue.reset()
         await #expect(throws: ViewerRelayClientError.self) { try await waiting.value }
@@ -33,7 +111,7 @@ struct ViewerFileRequestQueueTests {
             queue.release(id)
         }
         let freshID = UUID()
-        try await queue.acquire(freshID)
+        try await queue.acquire(freshID, command: .readDashboard(ReadDashboard()))
         #expect(queue.hasSlot(freshID))
         #expect(!queue.hasSlot(oldID))
         queue.release(freshID)

@@ -6,6 +6,7 @@ import Foundation
 final class ViewerFileRequestQueue {
     private struct Waiter {
         let id: UUID
+        let background: Bool
         let continuation: CheckedContinuation<Void, any Error>
     }
 
@@ -20,16 +21,21 @@ final class ViewerFileRequestQueue {
         waiting.count
     }
 
-    func acquire(_ id: UUID) async throws {
+    func acquire(_ id: UUID, command: CommandType) async throws {
+        let background = if case let .manageAgentChat(request) = command, case .text = request.operation {
+            true
+        } else {
+            false
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
-                } else if active.count < FileBrowserLimits.maximumConcurrentRequests {
+                } else if canAcquire(background: background) {
                     active.insert(id)
                     continuation.resume()
                 } else {
-                    waiting.append(Waiter(id: id, continuation: continuation))
+                    waiting.append(Waiter(id: id, background: background, continuation: continuation))
                 }
             }
         } onCancel: {
@@ -39,10 +45,17 @@ final class ViewerFileRequestQueue {
 
     /// Sent work retains its slot until a response, timeout or connection reset.
     func release(_ id: UUID) {
-        guard active.remove(id) != nil, !waiting.isEmpty else { return }
-        let next = waiting.removeFirst()
-        active.insert(next.id)
-        next.continuation.resume()
+        guard active.remove(id) != nil else { return }
+        while let index = waiting.firstIndex(where: { canAcquire(background: $0.background) }) {
+            let next = waiting.remove(at: index)
+            active.insert(next.id)
+            next.continuation.resume()
+        }
+    }
+
+    private func canAcquire(background: Bool) -> Bool {
+        // Text reads across all panes leave one slot for answers and other interactive requests.
+        active.count < FileBrowserLimits.maximumConcurrentRequests - (background ? 1 : 0)
     }
 
     private func cancelWaiting(_ id: UUID) {

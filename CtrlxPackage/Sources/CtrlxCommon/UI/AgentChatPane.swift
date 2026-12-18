@@ -150,7 +150,7 @@ struct AgentChatConversationView: View {
     @State private var formContentHeight: CGFloat?
     @State private var loadedTarget: AgentChatTarget?
     @State private var endingBefore: UUID?
-    @State private var expanded: [String: String] = [:]
+    @State private var textReader = AgentChatTextReader()
     @State private var issue: String?
     @State private var rejectedSend: (instance: AgentWorkflowInstance, text: String)?
     @State private var outgoing: OutgoingMessage?
@@ -294,7 +294,7 @@ struct AgentChatConversationView: View {
                 }
                 conversation(state)
                     .allowsHitTesting(verified)
-                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: verified && isVisible && endingBefore == nil && pageCursor == nil && state.historySyncing != true && state.historyIssue == nil, isConnected: endpoint.isReady, perform: endpoint.acknowledge)
+                    .onAgentReplyRead(instance: state.instance, pane: endpoint.pane, message: state.messages.last, isLatestPage: verified && isVisible && endingBefore == nil && pageCursor == nil && state.historySyncing != true && state.historyIssue == nil && hasCompleteReply(state), isConnected: endpoint.isReady, perform: endpoint.acknowledge)
                 if !verified {
                     Text("Refreshing conversation…").font(.caption).foregroundStyle(.secondary).padding(8)
                 } else if state.historySyncing == true {
@@ -307,6 +307,9 @@ struct AgentChatConversationView: View {
                 }
                 if let historyIssue = state.historyIssue {
                     Text(historyIssue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
+                }
+                if let textIssue = textReader.issue {
+                    Text("Complete text could not be loaded: " + textIssue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(8)
                 }
             } else if let issue {
                 ContentUnavailableView("Chat unavailable", symbol: .textBubbleFill, description: issue)
@@ -385,7 +388,7 @@ struct AgentChatConversationView: View {
                     snapshot = nil
                     pageCursor = nil
                 }
-                expanded = [:]
+                textReader.reset()
                 endingBefore = nil
                 loadedTarget = endpoint.target
                 issue = nil
@@ -418,6 +421,10 @@ struct AgentChatConversationView: View {
             await observeReceipt()
         }
         .task(id: modelReadID) { await refreshModels() }
+        .onChange(of: automaticTextRead, initial: true) { _, read in synchronizeTextReads(read) }
+        .onDisappear {
+            textReader.reset()
+        }
         .task(id: readID) {
             controls = nil
             controlsIssue = nil
@@ -492,7 +499,7 @@ struct AgentChatConversationView: View {
         let content = RichChatConversation(messages: presentedMessages(state), title: endpoint.title, onAction: action, onReference: { _, path in
             guard let instance = snapshot?.instance else { return }
             openFileLink?(.init(path: path, paneID: instance.paneID, hostID: remoteHostID, prefersPreview: true))
-        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onRendered: openTrace.didRender, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true, inputPreviewIDs: Set(state.textReferences.filter { $0.part == .input && expanded[key($0)] == nil }.map(\.messageID)))
+        }, imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) }, htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) }, onRendered: openTrace.didRender, onLoadEarlier: earlierAction(state), latestRequestID: latestRequestID, pendingStatus: .init(isConnected: endpoint.isConnected, instance: state.instance), plainReplies: true, inputPreviewIDs: Set(state.textReferences.filter { $0.part == .input && textReader.value($0) == nil }.map(\.messageID)))
         #if os(macOS)
             if let managementMenu {
                 content.agentContextMenu { managementMenu(remoteHostID, state.instance.paneID) }
@@ -757,6 +764,7 @@ struct AgentChatConversationView: View {
             }
         }
         let target = endpoint.target
+        let readingID = readID
         do {
             // Discovery follows the current pane, including a replacement process
             // before SessionStart. Mutations still require the exact binding.
@@ -765,7 +773,7 @@ struct AgentChatConversationView: View {
             let base = pageCursor == cursor ? snapshot ?? preview : nil
             let response = try await endpoint.request(.snapshot(endingBefore: cursor), hostID: snapshot?.hostID, previousPage: base, measureOpen: openTrace.needsMeasurement)
             try Task.checkCancellation()
-            guard refreshToken == token, endingBefore == cursor, target == loadedTarget, let state = response.snapshot else { return }
+            guard refreshToken == token, readID == readingID, endingBefore == cursor, target == loadedTarget, let state = response.snapshot else { return }
             openTrace.received(response.openTiming, since: started, remote: endpoint.generation != nil, hasMessages: !state.messages.isEmpty)
             if lastControlsRead.map({ $0 <= started }) ?? true {
                 lastControlsRead = started
@@ -773,7 +781,7 @@ struct AgentChatConversationView: View {
                 controlsIssue = nil
             }
             try adopt(state)
-            verifiedReadID = readID
+            verifiedReadID = readingID
             issue = nil
         } catch is CancellationError { return }
         catch {
@@ -958,8 +966,31 @@ struct AgentChatConversationView: View {
         }
     }
 
-    private func key(_ reference: AgentChatTextReference) -> String {
-        "\(reference.messageID):\(reference.part.rawValue):\(reference.activityID ?? ""):\(reference.sha256)"
+    private struct AutomaticTextRead: Equatable {
+        let scope: AgentChatTextReader.Scope
+        let references: [AgentChatTextReference]
+    }
+
+    private var automaticTextRead: AutomaticTextRead? {
+        guard verified, isVisible, scenePhase == .active, endpoint.isReady, let snapshot else { return nil }
+        let messages = Set(snapshot.messages.map(\.id))
+        return .init(scope: .init(viewID: readID, instance: snapshot.instance), references: snapshot.textReferences.filter { messages.contains($0.messageID) })
+    }
+
+    private func synchronizeTextReads(_ read: AutomaticTextRead?) {
+        textReader.update(scope: read?.scope, references: read?.references ?? [])
+        guard let read else { return }
+        let automatic = read.references.reversed().filter { $0.part != .activity && $0.byteCount <= AgentChatTextReader.maximumRenderedAnswerBytes }
+        textReader.startAutomatic(automatic, scope: read.scope) { reference, validate in
+            try await endpoint.text(reference, instance: read.scope.instance, validate: validate)
+        }
+    }
+
+    private func hasCompleteReply(_ state: AgentChatSnapshot) -> Bool {
+        !state.textReferences.contains {
+            $0.messageID == state.messages.last?.id && ($0.part == .answer || $0.part == .issue)
+                && (textReader.value($0) == nil || ($0.part == .answer && $0.byteCount > AgentChatTextReader.maximumRenderedAnswerBytes))
+        }
     }
 
     private func earlierAction(_ state: AgentChatSnapshot) -> (@MainActor @Sendable () async -> Void)? {
@@ -974,7 +1005,7 @@ struct AgentChatConversationView: View {
     }
 
     private func presentedMessages(_ state: AgentChatSnapshot) -> [RichChatMessage] {
-        var messages = expanded.isEmpty ? state.messages : expandedMessages(state)
+        var messages = expandedMessages(state)
         if let outgoing, verified, endingBefore == nil, outgoing.shouldDisplay(in: state) {
             messages.append(outgoing.message)
         }
@@ -983,17 +1014,21 @@ struct AgentChatConversationView: View {
 
     private func expandedMessages(_ state: AgentChatSnapshot) -> [RichChatMessage] {
         state.messages.map { message in
-            guard state.textReferences.contains(where: { $0.messageID == message.id && expanded[key($0)] != nil }) else { return message }
+            let references = state.textReferences.filter { $0.messageID == message.id }
+            var actions = message.actions.filter { $0.id != "load-text" }
+            if references.contains(where: { textReader.value($0) == nil }) {
+                actions.append(.init(id: "load-text", title: "Load Complete Text"))
+            }
             @MainActor
             func value(_ part: AgentChatTextPart, _ original: String, activityID: String? = nil) -> String {
                 guard let reference = state.textReferences.first(where: { $0.messageID == message.id && $0.part == part && $0.activityID == activityID }) else { return original }
-                return expanded[key(reference)] ?? original
+                return textReader.value(reference) ?? original
             }
             return .init(
                 id: message.id, text: value(.input, message.text),
                 answer: message.answer.map { value(.answer, $0) }, answerSegmentStarts: message.answerSegmentStarts,
                 activity: message.activity.enumerated().map { value(.activity, $0.element, activityID: message.activityIDs?[$0.offset]) },
-                pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: message.actions,
+                pending: message.pending, issue: message.issue.map { value(.issue, $0) }, actions: actions,
                 activityIDs: message.activityIDs, source: message.source, completionTurn: message.completionTurn, recovery: message.recovery
             )
         }
@@ -1007,36 +1042,23 @@ struct AgentChatConversationView: View {
             }
             return
         }
-        let target = endpoint.target
-        working = true
+        guard action == "load-text" || action == "copy", let read = automaticTextRead else { return }
+        let copyID = action == "copy" ? clipboard.copyRequests.begin() : nil
+        synchronizeTextReads(read)
         Task { @MainActor in
-            defer { working = false }
             do {
-                if action == "load-text" || action == "copy" {
-                    for reference in state.textReferences where reference.messageID == id && (action != "copy" || reference.part == .answer) {
-                        var text = ""
-                        var offset = 0
-                        repeat {
-                            try Task.checkCancellation()
-                            let response = try await endpoint.request(.text(reference, offset: offset), instance: state.instance)
-                            guard loadedTarget == target else { return }
-                            guard let page = response.text, page.reference == reference, page.offset == offset else { throw AgentWorkflowError("The Host returned another text page.") }
-                            text += page.text
-                            guard let next = page.nextOffset else { break }
-                            guard next == text.utf8.count, next > offset else { throw AgentWorkflowError("The Host returned an invalid text cursor.") }
-                            offset = next
-                        } while true
-                        expanded[key(reference)] = text
-                    }
-                    if action == "copy", let message = presentedMessages(state).first(where: { $0.id == id }), let answer = message.answer {
-                        clipboard.setString(answer)
-                    }
+                for reference in read.references where reference.messageID == id && (action != "copy" || reference.part == .answer) {
+                    _ = try await textReader.start(reference, scope: read.scope) { reference, validate in
+                        try await endpoint.text(reference, instance: read.scope.instance, validate: validate)
+                    }.value
+                    guard let current = automaticTextRead, current.scope == read.scope, current.references.contains(reference) else { return }
                 }
-                issue = nil
+                if let copyID, clipboard.copyRequests.isCurrent(copyID), automaticTextRead?.scope == read.scope, let message = presentedMessages(state).first(where: { $0.id == id }), let answer = message.answer {
+                    clipboard.setString(answer)
+                }
             } catch {
-                if loadedTarget == target {
-                    issue = error.localizedDescription
-                }
+                // Transfer failures are published by the reader, independently of Agent operation errors.
+                return
             }
         }
     }

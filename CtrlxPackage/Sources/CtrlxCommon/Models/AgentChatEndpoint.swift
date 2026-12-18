@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxNetworking
 import Foundation
 
@@ -112,6 +113,36 @@ public struct AgentChatEndpoint {
     public static func target(pane: PaneState) -> AgentChatTarget? {
         guard let identity = pane.workspaceIdentity, let pluginID = pane.agentSession?.pluginID, AgentChatWire.engineIDs.contains(pluginID) else { return nil }
         return .init(workspacePane: identity, pluginID: pluginID, conversationID: pane.claudeSessionID)
+    }
+
+    func text(_ reference: AgentChatTextReference, instance: AgentWorkflowInstance, validate: @MainActor () throws -> Void = { }) async throws -> String {
+        let expectedGeneration = generation
+        var bytes = Data()
+        repeat {
+            try Task.checkCancellation()
+            try validate()
+            let response = try await request(.text(reference, offset: bytes.count), instance: instance)
+            try Task.checkCancellation()
+            try validate()
+            guard expectedGeneration == generation else { throw AgentWorkflowError("The Host connection changed. Reload the message.") }
+            guard
+                let page = response.text, page.reference == reference, page.offset == bytes.count,
+                !page.text.isEmpty, page.text.utf8.count <= AgentChatWire.textChunkBytes,
+                page.text.utf8.count <= reference.byteCount - bytes.count else {
+                throw AgentWorkflowError("The Host returned an invalid text page. Reload the message.")
+            }
+            bytes.append(contentsOf: page.text.utf8)
+            if let next = page.nextOffset {
+                guard next == bytes.count, next < reference.byteCount else { throw AgentWorkflowError("The Host returned an invalid text cursor. Reload the message.") }
+            } else {
+                guard
+                    bytes.count == reference.byteCount,
+                    SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == reference.sha256 else {
+                    throw AgentWorkflowError("The complete text could not be verified. Reload the message.")
+                }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+        } while true
     }
 
     public static func remote(pane: PaneState, connection: ViewerConnection) -> Self? {

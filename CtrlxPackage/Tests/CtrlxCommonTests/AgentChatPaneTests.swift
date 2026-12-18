@@ -1,6 +1,7 @@
 #if os(macOS)
     import AppKit
     import ConcurrencyExtras
+    import CryptoKit
     import CtrlxNetworking
     import Dependencies
     import Observation
@@ -48,17 +49,28 @@
             var receiptIDs: Set<UUID> = []
             var holdHistory = false
             var completeAnswer: String?
+            var failText = false
+            var holdText = false
+            var textDelay = Duration.zero
+            var changesHistory = false
+            var historyRevision = UUID()
+            var historyChanges = 0
+            let progressMessage = UUID()
+            var heldText: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var heldHistory: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var holdNextModelRead = false
             var modelName = "Native Test Model"
             var modelSelection: AgentModelSelection? = .init(model: "test-model", effort: "high")
             var heldModels: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var requests: [ManageAgentChat] = []
+            var usesViewerQueue = false
+            var requestQueue = ViewerFileRequestQueue()
+            var deliveredRequests: [ManageAgentChat] = []
             var readingPane: PaneState?
             var reads = 0
 
-            init(plugin: String, conversationID: String = UUID().uuidString) {
-                self.instance = .init(hostID: UUID(), pluginID: plugin, processID: 123, processRuntimeID: "isolated-runtime", workspacePane: .init(serverID: "isolated", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: conversationID, displayName: "Development", workingDirectory: "/isolated", capabilities: nil, readiness: .ready)
+            init(plugin: String, conversationID: String = UUID().uuidString, hostID: UUID = UUID()) {
+                self.instance = .init(hostID: hostID, pluginID: plugin, processID: 123, processRuntimeID: "isolated-runtime", workspacePane: .init(serverID: "isolated", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: conversationID, displayName: "Development", workingDirectory: "/isolated", capabilities: nil, readiness: .ready)
                 self.state = .init(hostID: instance.hostID, instance: instance)
                 state.canNavigate = true
                 state.navigationSelection = .terminal
@@ -103,13 +115,24 @@
 
             var endpoint: AgentChatEndpoint {
                 let captured = generation
-                return .init(id: "isolated-\(instance.pluginID)", title: instance.displayName, pane: { self.readingPane }, acknowledge: { command in
+                return .init(id: "isolated-\(instance.pluginID):\(instance.workspacePane.paneID)", title: instance.displayName, pane: { self.readingPane }, acknowledge: { command in
                     guard let pane = self.readingPane, command.matches(pane) else { return }
                     self.reads += 1
                     self.readingPane?.agentSession?.markHandled()
                 }, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { self.connection.connected }, supported: { self.connection.supported }, ready: { self.connection.ready }, generation: { self.generation }) { request in
                     guard captured == self.generation else { throw AgentWorkflowError("The old transport was closed") }
                     self.requests.append(request)
+                    let slot = self.usesViewerQueue ? UUID() : nil
+                    if let slot {
+                        guard request.commandType.usesFileRequestQueue else { throw AgentWorkflowError("The test request bypassed the Viewer queue") }
+                        try await self.requestQueue.acquire(slot, command: request.commandType)
+                    }
+                    defer {
+                        if let slot {
+                            self.requestQueue.release(slot)
+                        }
+                    }
+                    self.deliveredRequests.append(request)
                     guard request.expectedHostID == nil || request.expectedHostID == self.instance.hostID else { throw AgentWorkflowError("The Host changed") }
                     // Match the production Host's read and mutation identity checks.
                     if let expected = request.expectedInstance {
@@ -133,8 +156,33 @@
                     }
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.state
-                    if case let .text(reference, 0) = request.operation, let answer = self.completeAnswer {
-                        response.text = .init(reference: reference, offset: 0, text: answer, nextOffset: nil)
+                    if case .snapshot = request.operation, self.changesHistory {
+                        if request.controlsOnly == true {
+                            self.historyRevision = UUID()
+                            self.historyChanges += 1
+                        } else {
+                            response.snapshot?.messages.append(.init(id: self.progressMessage, text: "Next request", answer: nil, activity: ["Progress \(self.historyChanges)"], pending: true, source: .init(self.instance)))
+                        }
+                        response.snapshot?.historyRevision = self.historyRevision
+                    }
+                    if case let .text(reference, offset) = request.operation, let answer = self.completeAnswer {
+                        if self.failText {
+                            throw AgentWorkflowError("Text temporarily unavailable")
+                        }
+                        let bytes = Data(answer.utf8)
+                        var chunk = Data(bytes.dropFirst(offset).prefix(AgentChatWire.textChunkBytes))
+                        while String(data: chunk, encoding: .utf8) == nil {
+                            chunk.removeLast()
+                        }
+                        let next = offset + chunk.count
+                        response.snapshot = nil
+                        response.text = .init(reference: reference, offset: offset, text: String(decoding: chunk, as: UTF8.self), nextOffset: next < bytes.count ? next : nil)
+                        if self.holdText {
+                            return try await withCheckedThrowingContinuation { self.heldText.append((response, $0)) }
+                        }
+                        if self.textDelay > .zero {
+                            try await Task.sleep(for: self.textDelay)
+                        }
                     }
                     if case let .stageAttachments(files) = request.operation {
                         response.attachmentPaths = files.map { "/isolated/attachments/" + $0.name }
@@ -696,7 +744,7 @@
             let answer = first + "\n\nCompleted.\n\n**Two paragraphs.**"
             fixture.completeAnswer = answer
             fixture.state.messages = [.init(id: id, text: "Check", answer: String(first.prefix(AgentChatWire.previewBytes)), answerSegmentStarts: [first.utf16.count + 2], actions: [.init(id: "copy", title: "Copy Reply")], source: .init(fixture.instance))]
-            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: answer.utf8.count, sha256: "fixture")]
+            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: answer.utf8.count, sha256: SHA256.hash(data: Data(answer.utf8)).map { String(format: "%02x", $0) }.joined())]
             let copied = LockIsolated("")
             try await withDependencies {
                 $0[PreferencesService.self] = fixture.preferences
@@ -709,12 +757,572 @@
                     window.close()
                 }
                 let web = try await webView(in: host)
-                try await wait("bounded reply") { (try? await web.evaluateJavaScript("document.querySelectorAll('.answer-bubble').length")) as? Int == 1 }
+                try await wait("complete reply") { (try? await web.evaluateJavaScript("document.querySelectorAll('.answer-bubble').length")) as? Int == 2 }
                 _ = try await web.evaluateJavaScript("document.querySelector('.actions > button').click()")
                 try await wait("full turn copied") { copied.value == answer }
                 try await wait("expanded reply bubbles") {
                     (try? await web.evaluateJavaScript("document.querySelectorAll('.answer-bubble + .answer-bubble p').length===2 && document.querySelector('.answer-bubble strong')?.textContent==='Two paragraphs.'")) as? Bool == true
                 }
+            }
+        }
+
+        @Test(arguments: ["codex", "antigravity"])
+        func longNativeReplyDisplaysItsTailWithoutOpeningTheMenu(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin), id = UUID()
+            let first = String(repeating: "共用界面和通信的分析。🧪\n\n", count: 400)
+            let answer = first + "\n\n## 实施建议\n\n1. 共用输入框。\n2. 核验完整消息。\n\n完整回复的结尾。"
+            fixture.completeAnswer = answer
+            var prefix = Data(answer.utf8.prefix(AgentChatWire.previewBytes))
+            while String(data: prefix, encoding: .utf8) == nil {
+                prefix.removeLast()
+            }
+            fixture.state.messages = [.init(id: id, text: "分析", answer: String(decoding: prefix, as: UTF8.self), actions: [.init(id: "load-text", title: "Load Complete Text")], source: .init(fixture.instance))]
+            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: answer.utf8.count, sha256: SHA256.hash(data: Data(answer.utf8)).map { String(format: "%02x", $0) }.joined())]
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let chat = AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences)
+                let host = NSHostingView(rootView: chat.environment(\.scenePhase, .active))
+                let window = mount(host)
+                window.setContentSize(.init(width: 390, height: 650))
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("complete reply without menu interaction") {
+                    (try? await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('完整回复的结尾。')")) as? Bool == true
+                }
+                _ = try await web.evaluateJavaScript("document.querySelector('.markdown-body p:last-child').scrollIntoView({block:'end'});true")
+                try await wait("reply tail can be scrolled into view") {
+                    (try? await web.evaluateJavaScript("(()=>{const r=document.querySelector('.markdown-body p:last-child').getBoundingClientRect();return r.top>=0 && r.bottom<=innerHeight+1})()")) as? Bool == true
+                }
+                #expect(fixture.requests.contains {
+                    if case .text = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                })
+                #expect(try await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('实施建议') && ![...document.querySelectorAll('.actions>button')].some(b=>b.textContent==='Load Complete Text')") as? Bool == true)
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        @Test(arguments: ["codex", "antigravity"])
+        func failedFullTextReadShowsInlineRetryAndWaitsToMarkRead(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin), id = UUID(), turn = AgentReplyReadTests.completion()
+            let answer = String(repeating: "Analysis paragraph.\n\n", count: 600) + "Verified final recommendation."
+            fixture.completeAnswer = answer
+            fixture.failText = true
+            fixture.readingPane = AgentReplyReadTests.pane(fixture.instance)
+            fixture.readingPane?.agentSession?.state = .doneWorking(summary: "Finished")
+            fixture.readingPane?.agentSession?.completionTurn = turn
+            fixture.state.messages = [.init(id: id, text: "Analyze", answer: "Analysis paragraph.", source: .init(fixture.instance), completionTurn: turn)]
+            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: answer.utf8.count, sha256: SHA256.hash(data: Data(answer.utf8)).map { String(format: "%02x", $0) }.joined())]
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let chat = AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences)
+                let host = NSHostingView(rootView: chat.environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("inline full-text retry") {
+                    (try? await web.evaluateJavaScript("[...document.querySelectorAll('.actions>button')].some(b=>b.textContent==='Load Complete Text')")) as? Bool == true && fixture.requests.contains {
+                        if case .text = $0.operation {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                #expect(fixture.reads == 0)
+                fixture.failText = false
+                _ = try await web.evaluateJavaScript("[...document.querySelectorAll('.actions>button')].find(b=>b.textContent==='Load Complete Text').click()")
+                try await wait("complete retried reply and read receipt") {
+                    (try? await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('Verified final recommendation.')")) as? Bool == true && fixture.reads == 1
+                }
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        @Test(arguments: ["conversation", "process", "epoch", "hidden", "disconnected"])
+        func fullTextReadCannotOutliveItsPresentation(change: String) async throws {
+            let fixture = Fixture(plugin: "codex"), id = UUID()
+            let answer = String(repeating: "Original conversation. ", count: 600) + "Obsolete reply tail."
+            fixture.completeAnswer = answer
+            fixture.holdText = true
+            fixture.state.messages = [.init(id: id, text: "Analyze", answer: "Original preview", source: .init(fixture.instance))]
+            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: answer.utf8.count, sha256: SHA256.hash(data: Data(answer.utf8)).map { String(format: "%02x", $0) }.joined())]
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                @MainActor
+                func root(visible: Bool = true) -> some View {
+                    AgentChatConversationView(endpoint: fixture.endpoint, isVisible: visible, fileSource: nil, openTerminal: { }, preferences: fixture.preferences).environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root()), window = mount(host)
+                defer {
+                    for (_, continuation) in fixture.heldText {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                    fixture.heldText = []
+                    window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("held full-text read") { !fixture.heldText.isEmpty }
+                try await wait("question controls remain independent") { fixture.requests.contains { $0.controlsOnly == true } }
+                if change == "conversation" {
+                    fixture.transition(replacingProcess: false, conversationID: "new-thread")
+                }
+                if change == "process" {
+                    fixture.transition(replacingProcess: true, conversationID: fixture.instance.conversationID)
+                }
+                if change == "epoch" {
+                    fixture.generation = UUID()
+                }
+                if change == "disconnected" {
+                    fixture.connection.connected = false
+                }
+                let keepsPreview = change == "hidden" || change == "disconnected"
+                if !keepsPreview {
+                    fixture.state.messages = [.init(id: UUID(), text: "New", answer: "Current reply", source: .init(fixture.instance))]
+                }
+                host.rootView = root(visible: change != "hidden")
+                if !keepsPreview {
+                    try await wait("current conversation") { (try? await web.evaluateJavaScript("document.body.innerText.includes('Current reply')")) as? Bool == true }
+                } else {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                fixture.holdText = false
+                let readsBeforeRelease = fixture.requests.filter {
+                    if case .text = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                }.count
+                let held = fixture.heldText
+                fixture.heldText = []
+                for (response, continuation) in held {
+                    continuation.resume(returning: response)
+                }
+                try await Task.sleep(for: .milliseconds(150))
+                #expect(try await web.evaluateJavaScript("!document.body.innerText.includes('Obsolete reply tail.')") as? Bool == true)
+                #expect(fixture.requests.filter {
+                    if case .text = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                }.count == readsBeforeRelease, "Offsets: \(fixture.requests.compactMap { request -> Int? in if case let .text(_, offset) = request.operation { offset } else { nil } })")
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        private func prepareLongText(_ fixture: Fixture, bytes: Int) -> UUID {
+            let id = UUID(), suffix = "\n\nVerified reply tail."
+            let answer = String(repeating: "x", count: bytes - suffix.utf8.count) + suffix
+            fixture.completeAnswer = answer
+            fixture.state.messages = [.init(id: id, text: "Analyze", answer: String(answer.prefix(AgentChatWire.previewBytes)), actions: [.init(id: "copy", title: "Copy Reply")], source: .init(fixture.instance), completionTurn: AgentReplyReadTests.completion())]
+            fixture.state.textReferences = [.init(messageID: id, part: .answer, byteCount: bytes, sha256: SHA256.hash(data: Data(answer.utf8)).map { String(format: "%02x", $0) }.joined())]
+            return id
+        }
+
+        @Test(arguments: ["codex", "antigravity"])
+        func longTextContinuesWhileAnotherMessageUpdatesHistory(plugin: String) async throws {
+            let fixture = Fixture(plugin: plugin)
+            _ = prepareLongText(fixture, bytes: 96 * 1_024)
+            fixture.textDelay = .milliseconds(180)
+            fixture.changesHistory = true
+            let chat = AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences)
+            let host = NSHostingView(rootView: chat.environment(\.scenePhase, .active)), window = mount(host)
+            defer { window.contentView = nil
+                window.close()
+            }
+            let web = try await webView(in: host)
+            try await wait("full reply during ongoing activity") { (try? await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('Verified reply tail.')")) as? Bool == true }
+            #expect(fixture.historyChanges >= 2)
+            let offsets = fixture.requests.compactMap {
+                request -> Int? in if case let .text(_, offset) = request.operation {
+                    offset
+                } else {
+                    nil
+                }
+            }
+            #expect(offsets == Array(stride(from: 0, to: 96 * 1_024, by: AgentChatWire.textChunkBytes)))
+            #expect(fixture.sends == 0)
+        }
+
+        @Test(arguments: [false, true])
+        func joiningAutomaticTextLeavesSendModelAndQuestionsOperable(question: Bool) async throws {
+            let fixture = Fixture(plugin: "codex")
+            _ = prepareLongText(fixture, bytes: 96 * 1_024)
+            fixture.holdText = true
+            if question {
+                fixture.state.form = .init(requestID: "reading-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            }
+            let scope = "conversation:codex:\(fixture.instance.conversationID)"
+            ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.").setText("Next draft", host: fixture.endpoint.id, conversation: scope)
+            let copied = LockIsolated("")
+            let chat = withDependencies { $0[ClipboardClient.self].setString = { copied.setValue($0) } } operation: {
+                AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences)
+            }
+            let host = NSHostingView(rootView: chat.environment(\.scenePhase, .active)), window = mount(host)
+            defer {
+                for (_, continuation) in fixture.heldText {
+                    continuation.resume(throwing: CancellationError())
+                }
+                fixture.heldText = []
+                window.contentView = nil
+                window.close()
+            }
+            let web = try await webView(in: host)
+            try await wait("automatic text in flight") {
+                guard !fixture.heldText.isEmpty else { return false }
+                return (try? await web.evaluateJavaScript("[...document.querySelectorAll('.actions>button')].some(b=>b.textContent==='Load Complete Text')")) as? Bool == true
+            }
+            _ = try await web.evaluateJavaScript("[...document.querySelectorAll('.actions>button')].find(b=>b.textContent==='Load Complete Text').click()")
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(fixture.heldText.count == 1)
+            @MainActor
+            func enabled(_ object: NSObject) throws -> Bool {
+                let selector = NSSelectorFromString("isAccessibilityEnabled")
+                let implementation = try #require(object.method(for: selector))
+                return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
+            }
+            if question {
+                try await wait("question during text read") { self.accessible("Yes", in: host, attribute: "accessibilityLabel") != nil }
+                try press(#require(accessible("Yes", in: host, attribute: "accessibilityLabel")))
+                try press(#require(accessible("Submit Answers", in: host, attribute: "accessibilityLabel")))
+                try await wait("question response delivered while text is held") { fixture.requests.contains {
+                    if case .respond = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                } }
+            } else {
+                #expect(try enabled(#require(accessible("agent-chat-send", in: host))))
+                #expect(try enabled(#require(accessible("agent-chat-model", in: host))))
+                _ = try await web.evaluateJavaScript("document.querySelector('.actions>button').click()")
+                try press(#require(accessible("agent-chat-send", in: host)))
+                try await wait("send delivered while text is held") { fixture.sends == 1 }
+            }
+            fixture.holdText = false
+            let held = fixture.heldText
+            fixture.heldText = []
+            for (response, continuation) in held {
+                continuation.resume(returning: response)
+            }
+            try await wait("joined full reply") { (try? await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('Verified reply tail.')")) as? Bool == true }
+            let offsets = fixture.requests.compactMap {
+                request -> Int? in if case let .text(_, offset) = request.operation {
+                    offset
+                } else {
+                    nil
+                }
+            }
+            #expect(offsets.count == Set(offsets).count)
+            if !question {
+                try await wait("joined copy") { copied.value == fixture.completeAnswer }
+            }
+        }
+
+        @Test(arguments: [(524_288, "automatic"), (524_289, "load"), (524_289, "copy")])
+        func overLimitReplyStaysUnreadWhenOnlyTheNoticeIsRendered(scenario: (Int, String)) async throws {
+            let (bytes, action) = scenario
+            let fixture = Fixture(plugin: "codex")
+            _ = prepareLongText(fixture, bytes: bytes)
+            fixture.readingPane = AgentReplyReadTests.pane(fixture.instance)
+            fixture.readingPane?.agentSession?.state = .doneWorking(summary: "Finished")
+            fixture.readingPane?.agentSession?.completionTurn = fixture.state.messages.first?.completionTurn
+            let copied = LockIsolated("")
+            let chat = withDependencies { $0[ClipboardClient.self].setString = { copied.setValue($0) } } operation: {
+                AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences)
+            }
+            let host = NSHostingView(rootView: chat.environment(\.scenePhase, .active)), window = mount(host)
+            defer { window.contentView = nil
+                window.close()
+            }
+            let web = try await webView(in: host)
+            if action != "automatic" {
+                try await wait("oversize reply preview") { (try? await web.evaluateJavaScript("[...document.querySelectorAll('.actions>button')].some(b=>b.textContent==='Load Complete Text')")) as? Bool == true }
+                #expect(fixture.reads == 0)
+                _ = try await web.evaluateJavaScript(action == "load" ? "[...document.querySelectorAll('.actions>button')].find(b=>b.textContent==='Load Complete Text').click()" : "document.querySelector('.actions>button').click()")
+            }
+            try await wait("reply render decision") { (try? await web.evaluateJavaScript(bytes > 524_288 ? "document.querySelector('.markdown-body')?.textContent.includes('exceeds the automatic preview limit')" : "document.querySelector('.markdown-body')?.textContent.includes('Verified reply tail.')")) as? Bool == true }
+            if bytes == 524_288 {
+                try await wait("rendered reply marked read") { fixture.reads == 1 }
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(fixture.reads == (bytes == 524_288 ? 1 : 0))
+            if action == "copy" {
+                #expect(copied.value == fixture.completeAnswer)
+            }
+            #expect(fixture.sends == 0)
+        }
+
+        @Test(arguments: ["codex", "antigravity"], [("overlap", false), ("reverse", false), ("ordered", false), ("only", false), ("overlap", true), ("reverse", true), ("ordered", true), ("only", true)])
+        func lastCopySelectionWinsWhileOriginalTextIsLoading(plugin: String, scenario: (String, Bool)) async throws {
+            let (order, split) = scenario
+            let fixture = Fixture(plugin: plugin)
+            let longID = prepareLongText(fixture, bytes: 96 * 1_024), shortID = UUID()
+            let answer = try #require(fixture.completeAnswer)
+            fixture.holdText = true
+            let other = Fixture(plugin: plugin)
+            if split {
+                other.state.messages = [.init(id: shortID, text: "Next", answer: "Short reply B", actions: [.init(id: "copy", title: "Copy Reply")], source: .init(other.instance))]
+            } else {
+                fixture.state.messages.append(.init(id: shortID, text: "Next", answer: "Short reply B", actions: [.init(id: "copy", title: "Copy Reply")], source: .init(fixture.instance)))
+            }
+            let writes = LockIsolated<[String]>([])
+            let clipboard: ClipboardClient = {
+                var value = ClipboardClient.previewValue
+                value.setString = { text in writes.withValue { $0.append(text) } }
+                return value
+            }()
+            let (chat, second) = withDependencies { $0[ClipboardClient.self] = clipboard } operation: {
+                (
+                    AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences),
+                    AgentChatConversationView(endpoint: other.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: other.preferences)
+                )
+            }
+            let host = NSHostingView(rootView: HStack { chat
+                if split {
+                    second
+                }
+            }.environment(\.scenePhase, .active)), window = mount(host)
+            window.setContentSize(.init(width: split ? 1_240 : 720, height: 800))
+            defer {
+                for (_, continuation) in fixture.heldText {
+                    continuation.resume(throwing: CancellationError())
+                }
+                fixture.heldText = []
+                window.contentView = nil
+                window.close()
+            }
+            let web = try await webView(in: host)
+            try await wait("held original reply") { !fixture.heldText.isEmpty }
+            var secondWeb: WKWebView?
+            if split {
+                try await wait("second pane reply rendered") {
+                    for candidate in self.webViews(in: host) {
+                        if (try? await candidate.evaluateJavaScript("document.body.innerText.includes('Short reply B')")) as? Bool == true {
+                            secondWeb = candidate
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+            @MainActor
+            func copy(_ id: UUID) async throws {
+                let web = id == shortID ? secondWeb ?? web : web
+                let button = "document.querySelector('article[data-message-id=\"\(id.uuidString)\"] .actions>button')"
+                try await wait("copy action rendered") { (try? await web.evaluateJavaScript("!!\(button)")) as? Bool == true }
+                _ = try await web.evaluateJavaScript("\(button).click()")
+            }
+            @MainActor
+            func releaseText() {
+                fixture.holdText = false
+                let held = fixture.heldText
+                fixture.heldText = []
+                for (response, continuation) in held {
+                    continuation.resume(returning: response)
+                }
+            }
+            if order == "reverse" {
+                try await copy(shortID)
+                try await wait("short reply copied first") { writes.value == ["Short reply B"] }
+                try await copy(longID)
+            } else {
+                try await copy(longID)
+                try await Task.sleep(for: .milliseconds(100))
+                if order == "ordered" {
+                    releaseText()
+                    try await wait("long reply copied first") { writes.value == [answer] }
+                }
+                if order != "only" {
+                    try await copy(shortID)
+                    try await wait("last short reply copied") { writes.value.last == "Short reply B" }
+                }
+            }
+            releaseText()
+            try await wait("original text completes") { (try? await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('Verified reply tail.')")) as? Bool == true }
+            if order == "only" || order == "reverse" {
+                try await wait("last long reply copied") { writes.value.last == answer }
+            }
+            try await Task.sleep(for: .milliseconds(150))
+            let expected = switch order {
+            case "overlap": ["Short reply B"]
+            case "ordered": [answer, "Short reply B"]
+            case "reverse": ["Short reply B", answer]
+            default: [answer]
+            }
+            #expect(writes.value == expected)
+            let offsets = fixture.requests.compactMap { request -> Int? in
+                if case let .text(_, offset) = request.operation {
+                    offset
+                } else {
+                    nil
+                }
+            }
+            #expect(offsets == Array(stride(from: 0, to: 96 * 1_024, by: AgentChatWire.textChunkBytes)))
+            #expect(fixture.sends == 0)
+        }
+
+        @Test(arguments: [1, 3, 4, 12])
+        func automaticTextLeavesViewerCapacityForQuestionAndModelRequests(count: Int) async throws {
+            let fixture = Fixture(plugin: "codex")
+            _ = prepareLongText(fixture, bytes: 96 * 1_024)
+            let original = try #require(fixture.state.messages.first), reference = try #require(fixture.state.textReferences.first)
+            for _ in 1..<count {
+                let id = UUID()
+                fixture.state.messages.append(.init(id: id, text: original.text, answer: original.answer, source: original.source))
+                fixture.state.textReferences.append(.init(messageID: id, part: .answer, byteCount: reference.byteCount, sha256: reference.sha256))
+            }
+            fixture.usesViewerQueue = true
+            fixture.holdText = true
+            fixture.state.form = .init(requestID: "queue-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            let host = NSHostingView(rootView: AgentChatConversationView(endpoint: fixture.endpoint, isVisible: true, fileSource: nil, openTerminal: { }, preferences: fixture.preferences).environment(\.scenePhase, .active)), window = mount(host)
+            defer {
+                for (_, continuation) in fixture.heldText {
+                    continuation.resume(throwing: CancellationError())
+                }
+                fixture.heldText = []
+                window.contentView = nil
+                window.close()
+            }
+            let web = try await webView(in: host)
+            try await wait("body held while control and model requests reach the Host") {
+                !fixture.heldText.isEmpty && fixture.deliveredRequests.contains { $0.controlsOnly == true }
+                    && fixture.deliveredRequests.contains {
+                        if case .models = $0.operation {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+            }
+            #expect(fixture.heldText.count == 1)
+            try press(#require(accessible("Yes", in: host, attribute: "accessibilityLabel")))
+            try press(#require(accessible("Submit Answers", in: host, attribute: "accessibilityLabel")))
+            try await wait("question reaches Host before any body response is released") {
+                fixture.deliveredRequests.contains {
+                    if case .respond = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            #expect(fixture.heldText.count == 1 && fixture.requestQueue.waitingCount == 0)
+            fixture.holdText = false
+            let held = fixture.heldText
+            fixture.heldText = []
+            for (response, continuation) in held {
+                continuation.resume(returning: response)
+            }
+            try await wait("all background replies complete") {
+                (try? await web.evaluateJavaScript("[...document.querySelectorAll('.markdown-body')].filter(b=>b.textContent.includes('Verified reply tail.')).length")) as? Int == count
+            }
+            let offsets = fixture.requests.compactMap { request -> String? in
+                if case let .text(ref, offset) = request.operation {
+                    "\(ref.messageID):\(offset)"
+                } else {
+                    nil
+                }
+            }
+            #expect(offsets.count == count * 12 && Set(offsets).count == offsets.count)
+        }
+
+        private func webViews(in view: NSView) -> [WKWebView] {
+            if let web = view as? WKWebView {
+                return [web]
+            }
+            return view.subviews.flatMap { webViews(in: $0) }
+        }
+
+        @Test(arguments: [1, 3, 4], [false, true])
+        func multiplePanesReserveViewerCapacityAndKeepConnectionsIndependent(count: Int, separate: Bool) async throws {
+            let shared = ViewerFileRequestQueue(), hostID = UUID()
+            let fixtures = (0..<count).map { _ in Fixture(plugin: "codex", hostID: hostID) }
+            let first = fixtures[0]
+            for fixture in fixtures {
+                _ = prepareLongText(fixture, bytes: 96 * 1_024)
+                fixture.usesViewerQueue = true
+                fixture.holdText = true
+                if !separate {
+                    fixture.requestQueue = shared
+                }
+            }
+            first.state.form = .init(requestID: "split-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            let host = NSHostingView(rootView: HStack(spacing: 0) {
+                ForEach(fixtures.indices, id: \.self) { index in
+                    AgentChatConversationView(endpoint: fixtures[index].endpoint, isVisible: true, isActive: index == 0, fileSource: nil, openTerminal: { }, preferences: fixtures[index].preferences)
+                        .id(fixtures[index].endpoint.id)
+                }
+            }.environment(\.scenePhase, .active)), window = mount(host)
+            window.setContentSize(.init(width: 1_240, height: 800))
+            defer {
+                for fixture in fixtures {
+                    for (_, continuation) in fixture.heldText {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                    fixture.heldText = []
+                }
+                window.contentView = nil
+                window.close()
+            }
+            let heldCount = separate ? count : min(count, FileBrowserLimits.maximumConcurrentRequests - 1)
+            try await wait("all panes mounted with text held and controls reaching the Host") {
+                fixtures.reduce(0) { $0 + $1.heldText.count } == heldCount && first.deliveredRequests.contains { $0.controlsOnly == true }
+                    && fixtures.allSatisfy { $0.deliveredRequests.contains {
+                        if case .models = $0.operation {
+                            true
+                        } else {
+                            false
+                        }
+                    } }
+            }
+            try press(#require(accessible("Yes", in: host, attribute: "accessibilityLabel")))
+            try press(#require(accessible("Submit Answers", in: host, attribute: "accessibilityLabel")))
+            try await wait("answer arrives before releasing any pane's body") {
+                first.deliveredRequests.contains {
+                    if case .respond = $0.operation {
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            #expect(fixtures.reduce(0) { $0 + $1.heldText.count } == heldCount)
+            if !separate && count == 4 {
+                #expect(shared.waitingCount == 1)
+            }
+            for fixture in fixtures {
+                fixture.holdText = false
+                let held = fixture.heldText
+                fixture.heldText = []
+                for (response, continuation) in held {
+                    continuation.resume(returning: response)
+                }
+            }
+            try await wait("all split replies finish without duplicate chunks") {
+                let webs = self.webViews(in: host)
+                guard webs.count == count else { return false }
+                for web in webs {
+                    guard (try? await web.evaluateJavaScript("document.querySelector('.markdown-body')?.textContent.includes('Verified reply tail.')")) as? Bool == true else { return false }
+                }
+                return true
+            }
+            for fixture in fixtures {
+                let offsets = fixture.requests.compactMap { request -> Int? in
+                    if case let .text(_, offset) = request.operation {
+                        offset
+                    } else {
+                        nil
+                    }
+                }
+                #expect(offsets == Array(stride(from: 0, to: 96 * 1_024, by: AgentChatWire.textChunkBytes)))
             }
         }
 

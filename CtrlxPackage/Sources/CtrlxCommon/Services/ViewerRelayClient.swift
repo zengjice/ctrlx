@@ -975,7 +975,7 @@ final public class ViewerRelayClient {
                 self.commandSendTasks[commandMessage.id] = Task {
                     defer { self.commandSendTasks.removeValue(forKey: commandMessage.id) }
                     if commandMessage.command.usesFileRequestQueue {
-                        do { try await self.fileRequests.acquire(commandMessage.id) }
+                        do { try await self.fileRequests.acquire(commandMessage.id, command: commandMessage.command) }
                         catch {
                             self.fileRequests.release(commandMessage.id)
                             self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
