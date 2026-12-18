@@ -7,6 +7,14 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.45 — Antigravity CLI 1.6 and compact Agent Chat
+
+- Support Resume and Fork for verified standalone Antigravity CLI 1.6
+  sessions and keep support for verified 1.5 sessions.
+- Keep Agent Chat drafts scrollable in compact windows and size forms so
+  they leave room for conversation history.
+- Mark replies as read only when the conversation history has room to display.
+
 ## 3.1.44 — Agent restart and chat recovery
 
 - Restart and resume Agents in stopped terminal panes on tmux 3.8.
