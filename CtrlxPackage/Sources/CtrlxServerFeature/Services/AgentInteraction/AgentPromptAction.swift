@@ -7,7 +7,7 @@ import Foundation
 extension AgentPromptAction {
     typealias AuthorizeFolder = @Sendable (AgentProcessBinding) async throws -> Bool
     typealias AuthorizeWrite = @Sendable () async throws -> AgentWorkflowWriteAuthorization
-    typealias CheckWrite = @Sendable () throws -> Void
+    typealias CheckWrite = @MainActor @Sendable () throws -> Void
 
     struct Snapshot: Sendable {
         let binding: AgentProcessBinding

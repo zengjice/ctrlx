@@ -8,7 +8,7 @@ import Testing
 struct AgentAutoResumeRetryTests {
     private let authError = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
 
-    @Test(arguments: [false, true], ["success", "startup-race", "human-input", "newer-message", "lost-reply"])
+    @Test(arguments: [false, true], ["success", "startup-race", "manual-restart", "human-input", "newer-message", "lost-reply"])
     func recoveryUpdatesOneNoticeAndRetriesOnce(orbiter: Bool, mode: String) async throws {
         let f = try await AgentInteractionTestSupport()
         let main = await f.orbie()
@@ -33,14 +33,15 @@ struct AgentAutoResumeRetryTests {
             calls.withValue { $0 += 1 }
             #expect(try await f.interaction.store.message(message.id)?.recovery?.phase == .restarting)
             try await Task { @MainActor in
-                let claim = f.gate.claim(paneID: message.instance.paneID)
+                let gate = f.gate
+                let claim = gate.claim(paneID: message.instance.paneID)
                 let index = try #require(f.observations.firstIndex { $0.matchesProcess(message.instance) })
                 f.observations[index].processID += 1_000
                 f.observations[index].processRuntimeID = "501:\(f.observations[index].processID):100:0"
                 let live: AgentWorkflowInstance
-                if mode == "startup-race" {
-                    f.observations[index].conversationID = ""
-                    f.observations[index].readiness = .unavailable
+                if mode == "startup-race" || mode == "manual-restart" {
+                    f.observations[index].conversationID = mode == "startup-race" ? "" : message.instance.conversationID
+                    f.observations[index].readiness = mode == "startup-race" ? .unavailable : .busy
                     if role != nil {
                         await satellites.refresh()
                     } else {
@@ -52,24 +53,30 @@ struct AgentAutoResumeRetryTests {
                     } else {
                         try await OrbieStore(paths: paths, hostID: hostID).load().binding
                     }
-                    #expect(binding?.conversationID == "" && binding?.matchesProcess(message.instance) == false)
+                    #expect(binding?.conversationID == (mode == "startup-race" ? "" : message.instance.conversationID) && binding?.matchesProcess(message.instance) == false)
                     var scans = 0
                     f.beforeScan = {
                         scans += 1
                         if scans == 2 {
+                            if mode == "manual-restart" {
+                                try await gate.restart(paneID: message.instance.paneID, inputClaim: nil) { _ in }
+                                f.observations[index].processID += 1_000
+                                f.observations[index].processRuntimeID = "manually-resumed"
+                            }
                             f.observations[index].conversationID = message.instance.conversationID
                             f.observations[index].readiness = .ready
                         }
                     }
+                    defer { f.beforeScan = nil }
                     let catalog = try #require(f.catalog)
                     live = try await AgentMessageAutoResume.waitForReady(message.instance, timeout: .seconds(2), validate: {
+                        try gate.validate(claim)
                         let orbie = try await OrbieStore(paths: paths, hostID: hostID).load()
                         let orbiters = try await OrbiterStore(paths: paths, hostID: hostID).load()
                         guard AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: orbie, orbiters: orbiters, afterResume: true) else {
                             throw AgentRestartError("The Orbie or Orbiter message changed. Nothing was retried.")
                         }
                     }, snapshot: { try await catalog.snapshot(refresh: true) }, inspect: { $0 })
-                    f.beforeScan = nil
                     #expect(scans >= 2)
                 } else {
                     live = try #require(try await f.catalog.snapshot(refresh: true).first { $0.agentID == message.agentID })
@@ -107,6 +114,10 @@ struct AgentAutoResumeRetryTests {
         #expect(saved.recovery?.phase == (succeeds ? .completed : .failed))
         let retryID = try #require(saved.recovery?.retryMessageID)
         let retry = try await f.interaction.store.message(retryID)
+        if mode == "manual-restart" {
+            #expect(retry == nil)
+            #expect(saved.recovery?.detail?.contains("Terminal input changed") == true)
+        }
         if succeeds || mode == "lost-reply" {
             #expect(f.writes.count == 2)
             #expect(retry?.text == original.text && retry?.retryOf == original.id)

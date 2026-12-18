@@ -69,6 +69,20 @@ struct OrbieRecord: Codable, Equatable, Sendable {
         guard let target else { return nil }
         return target.agentID.resolve(in: instances, identity: { $0.agentID }).value
     }
+
+    func authorizesFolderTrust(original: AgentWorkflowInstance, process: AgentProcessBinding, directory: String, atStartup: Bool = false) -> Bool {
+        guard
+            enabled, hostID == original.hostID,
+            let creation, creation.pluginID == original.pluginID,
+            original.workspacePane.isSamePane(as: creation.pane),
+            creation.directory == directory, original.workingDirectory == directory,
+            let binding, binding.workingDirectory == directory,
+            // The first receipt can bind the conversation before the role refreshes.
+            (!atStartup && binding.matchesProcess(original)) || process.matches(binding),
+            !original.conversationID.isEmpty,
+            binding.conversationID.isEmpty || binding.matchesConversation(original) else { return false }
+        return true
+    }
 }
 
 /// Product associations only. Delivery, acceptance and results belong to the
@@ -100,18 +114,10 @@ actor OrbieStore {
 
     func authorizesFolderTrust(messageID: UUID, original: AgentWorkflowInstance, process: AgentProcessBinding, atStartup: Bool = false) throws -> Bool {
         let record = try load()
-        let folder = paths.orbieDirectory
         guard
-            record.enabled, record.hostID == original.hostID, record.messageIDs.last == messageID,
+            record.messageIDs.last == messageID,
             !atStartup || record.pendingMessageID == nil,
-            let creation = record.creation, creation.pluginID == original.pluginID,
-            original.workspacePane.isSamePane(as: creation.pane),
-            creation.directory == folder.path, original.workingDirectory == folder.path,
-            let binding = record.binding, binding.workingDirectory == folder.path,
-            // The first receipt can bind the message before the role refreshes.
-            (!atStartup && binding.matchesProcess(original)) || process.matches(binding),
-            !original.conversationID.isEmpty,
-            binding.conversationID.isEmpty || binding.matchesConversation(original) else { return false }
+            record.authorizesFolderTrust(original: original, process: process, directory: paths.orbieDirectory.path, atStartup: atStartup) else { return false }
         return ownsOrbieDirectory
     }
 

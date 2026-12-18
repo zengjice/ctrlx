@@ -234,7 +234,7 @@
         @ObservationIgnored var agentHandoffMessageObserverTask: Task<Void, Never>?
 
         @ObservationIgnored private lazy var agentForkService = makeAgentForkService()
-        @ObservationIgnored lazy var agentRestartService = makeAgentRestartService()
+        @ObservationIgnored lazy var agentRestartService = makeAgentRestartService(manualFolderTrust: true)
         @ObservationIgnored var agentPromptMonitor: AgentPromptMonitor?
 
         private func makeAgentForkService() -> AgentForkService {

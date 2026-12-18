@@ -400,12 +400,18 @@ final public class TmuxService {
         return false
     }
 
-    func restartAgent(_ proof: AgentSessionIdentity, command: AgentRestartLaunch, inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: @escaping @MainActor @Sendable () async throws -> Void) async throws {
+    func restartAgent(
+        _ proof: AgentSessionIdentity, command: AgentRestartLaunch, inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        handleStartupPrompts: (@MainActor @Sendable (AgentWorkflowInputGate.Claim) -> Void)? = nil,
+        validate: @escaping @MainActor @Sendable () async throws -> Void
+    ) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
         let launch = try await prepareAgentRestart(command, source: proof.source)
         try await gate.restart(paneID: proof.source.paneID, inputClaim: inputClaim) { @MainActor claim in
             try await self.performAgentRestart(proof, launch: launch, gate: gate, claim: claim, validate: validate)
-            if inputClaim == nil, let workspace = proof.source.workspaceIdentity {
+            if let handleStartupPrompts {
+                handleStartupPrompts(claim)
+            } else if inputClaim == nil, let workspace = proof.source.workspaceIdentity {
                 self.onAgentPromptLaunch?(workspace, proof.source.workingDirectory, claim, proof.runtimeID, proof.source.pluginID)
             }
         }

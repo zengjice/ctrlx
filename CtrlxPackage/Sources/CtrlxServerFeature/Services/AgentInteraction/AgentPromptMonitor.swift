@@ -5,6 +5,12 @@ import Foundation
 /// Watches only a launch requested by this Host. Each menu gets one key.
 @MainActor
 final class AgentPromptMonitor {
+    struct FolderTrust: Sendable {
+        let original: AgentWorkflowInstance
+        let authorize: AgentPromptAction.AuthorizeFolder
+        let checkWrite: @MainActor @Sendable (AgentProcessBinding) throws -> Void
+    }
+
     private let hostID: UUID
     private let gate: AgentWorkflowInputGate
     private let provider: (String) -> (any AgentPromptProviding)?
@@ -36,7 +42,7 @@ final class AgentPromptMonitor {
         self.pollInterval = pollInterval
     }
 
-    func start(workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim, previousRuntime: String? = nil, pluginID: String? = nil) {
+    func start(workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim, previousRuntime: String? = nil, pluginID: String? = nil, folderTrust: FolderTrust? = nil) {
         tasks[claim.paneID]?.task.cancel()
         let id = UUID()
         let task = Task { [weak self] in
@@ -47,7 +53,7 @@ final class AgentPromptMonitor {
                 }
             }
             do {
-                try await run(workspace: workspace, directory: directory, claim: claim, previousRuntime: previousRuntime, pluginID: pluginID)
+                try await run(workspace: workspace, directory: directory, claim: claim, previousRuntime: previousRuntime, pluginID: pluginID, folderTrust: folderTrust)
             } catch is CancellationError {
                 // A ready composer, expiry or cancellation ends this watch.
             } catch {
@@ -72,7 +78,13 @@ final class AgentPromptMonitor {
         }
     }
 
-    private func run(workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim, previousRuntime: String?, pluginID: String?) async throws {
+    private func run(workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim, previousRuntime: String?, pluginID: String?, folderTrust: FolderTrust?) async throws {
+        if let original = folderTrust?.original {
+            guard
+                original.hostID == hostID, original.paneID == claim.paneID,
+                original.workspacePane.isSamePane(as: workspace), original.workingDirectory == directory,
+                original.processRuntimeID == previousRuntime, original.pluginID == pluginID else { return }
+        }
         let deadline = ContinuousClock.now.advanced(by: timeout)
         let checkWrite: AgentPromptAction.CheckWrite = {
             try Task.checkCancellation()
@@ -92,6 +104,9 @@ final class AgentPromptMonitor {
         }
         var expected: AgentWorkflowInstance?
         var pending: Set<AgentPromptAction> = [.skipUpdate, .skipFeedback]
+        if folderTrust != nil {
+            pending.insert(.trustFolder)
+        }
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             try gate.validate(claim)
@@ -108,7 +123,7 @@ final class AgentPromptMonitor {
                         expected = .init(
                             hostID: hostID, pluginID: snapshot.binding.pluginID, processID: processID,
                             processRuntimeID: snapshot.binding.runtimeID, workspacePane: workspace, paneID: claim.paneID,
-                            conversationID: "", displayName: "", workingDirectory: directory, capabilities: nil, readiness: .unavailable
+                            conversationID: folderTrust?.original.conversationID ?? "", displayName: "", workingDirectory: directory, capabilities: nil, readiness: .unavailable
                         )
                     }
                     guard let expected, snapshot.binding.matches(expected) else { return }
@@ -116,7 +131,7 @@ final class AgentPromptMonitor {
                     if
                         let handled = try await AgentPromptAction.handleIfPresent(
                             original: expected, provider: provider, pending: pending, resuming: false,
-                            initial: snapshot,
+                            initial: snapshot, authorizeFolder: folderTrust?.authorize,
                             gate: gate, claim: claim, validate: {
                                 try checkWrite()
                                 try await self.validate(expected)
@@ -125,7 +140,12 @@ final class AgentPromptMonitor {
                             capture: { try await captureStartup() },
                             send: { action, current, claim, _ in
                                 try checkWrite()
-                                try await self.send(action, current, claim, checkWrite)
+                                try await self.send(action, current, claim) {
+                                    try checkWrite()
+                                    if action == .trustFolder {
+                                        try folderTrust?.checkWrite(current.binding)
+                                    }
+                                }
                             }
                         ) {
                         pending.remove(handled)

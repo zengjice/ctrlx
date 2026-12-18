@@ -3327,7 +3327,9 @@ persistent pane and working directory, pins the first recognized process, and
 stops on process replacement, terminal input, or an available
 composer. Each action can be sent only once during that launch. Shutdown cancels
 the watches. Opening an existing terminal or starting the Host does not arm them.
-Folder trust is excluded from these watches.
+Folder trust is excluded from ordinary launch watches. A manual **Exit and
+Resume** of the enabled Orbie can also handle its managed folder, as described
+below.
 
 Every observed startup screen is checked for an available composer before menu
 recognition, including captures made inside the input queue. Reaching the input
@@ -3383,7 +3385,24 @@ and any conversation ID in that role must match the receipt.
 The CtrlX root, agents directory and Orbie folder must be user-owned directories without
 symlinks or group/other write access.
 
-Other folders, Orbiters, ordinary tabs, manual restarts and initial
+Manual **Exit and Resume**, including requests from a Mac or iOS Viewer, also
+uses this prompt handler for the enabled Orbie's verified original conversation.
+It takes a new input claim when queued, cancelling any older automatic retry.
+The restart queue hands that new claim to the single startup prompt watcher;
+selecting an Orbie prompt handler never preserves an automatic retry's claim.
+Before exiting, the Host pins the role's creation, original process and the
+device/inode of its CtrlX root, agents directory and managed folder. Each directory
+must be user-owned, without symlinks, group/other write access or a writable
+extended ACL. The resumed process must name the same conversation and directory.
+After the final screen capture the Host rechecks the saved role and all three
+directories. At command launch it synchronously checks the current role again;
+disabling Orbie, Setup Again, changing its binding or starting another role
+operation prevents confirmation. The restart's input claim, one-minute deadline
+and one-key limit also apply. A changed screen before dispatch can be retried,
+while an unknown write receipt ends the watch without resending. This watch does
+not replay any message or survive a Host restart.
+
+Other folders, Orbiters, ordinary tabs and initial
 setup keep manual folder confirmation. Login and other permission prompts remain
 manual. Retrying the message still requires the original native conversation
 and a verified empty composer after startup completes.

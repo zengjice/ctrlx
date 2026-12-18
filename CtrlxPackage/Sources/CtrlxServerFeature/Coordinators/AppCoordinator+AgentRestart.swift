@@ -1,9 +1,10 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
+import Logging
 
 extension AppCoordinator {
-    func makeAgentRestartService(inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: @escaping @MainActor @Sendable () async throws -> Void = { }) -> AgentRestartService {
+    func makeAgentRestartService(inputClaim: AgentWorkflowInputGate.Claim? = nil, manualFolderTrust: Bool = false, validate: @escaping @MainActor @Sendable () async throws -> Void = { }) -> AgentRestartService {
         AgentRestartService(
             capture: { [weak self] request, workspace in
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
@@ -23,7 +24,30 @@ extension AppCoordinator {
             },
             resume: { [weak self] proof, command in
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
-                try await tmuxService.restartAgent(proof, command: command, inputClaim: inputClaim) { [weak self] in
+                let gate = tmuxService.workflowInputGate
+                var folderTrust: AgentPromptMonitor.FolderTrust?
+                if manualFolderTrust, let paths = ctrlxPaths, let role = orbie, let hostID = role.record?.hostID, let monitor = agentPromptMonitor, let gate {
+                    do {
+                        folderTrust = try await OrbieResumeFolderTrust.prepare(proof, store: OrbieStore(paths: paths, hostID: hostID)) { [weak self, weak role, weak monitor] in
+                            guard
+                                let self, let role, let monitor,
+                                orbie === role, agentPromptMonitor === monitor, tmuxService.workflowInputGate === gate,
+                                !role.isBusy, !role.isRestoring else { return nil }
+                            return role.record
+                        }
+                    } catch {
+                        Logger(label: "com.ctrlx.agent-prompts").notice("Orbie folder trust requires manual confirmation: \(error.localizedDescription)")
+                    }
+                }
+                let handlePrompts: (@MainActor @Sendable (AgentWorkflowInputGate.Claim) -> Void)?
+                if let folderTrust, let workspace = proof.source.workspaceIdentity {
+                    handlePrompts = { [weak self] claim in
+                        self?.agentPromptMonitor?.start(workspace: workspace, directory: proof.source.workingDirectory, claim: claim, previousRuntime: proof.runtimeID, pluginID: proof.source.pluginID, folderTrust: folderTrust)
+                    }
+                } else {
+                    handlePrompts = nil
+                }
+                try await tmuxService.restartAgent(proof, command: command, inputClaim: inputClaim, handleStartupPrompts: handlePrompts) { [weak self] in
                     guard let self else { throw AgentRestartError("Host is shutting down.") }
                     let current = try await captureAgentRestartIdentity(.init(source: proof.source, runtimeID: proof.runtimeID), workspace: proof.source.workspaceIdentity)
                     guard current.processID == proof.processID, current.runtimeID == proof.runtimeID else {
