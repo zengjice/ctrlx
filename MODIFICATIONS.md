@@ -7,6 +7,16 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.46 — Feishu for Orbie and Agent Chat controls
+
+- Connect a Feishu direct chat to Orbie on Mac. Replies keep their request
+  context and show elapsed time while work runs and after it completes.
+- Refine the Agent Chat composer and add native conversation navigation
+  when the Codex session supports it.
+- Open the Room's new tab picker with a configurable shortcut. The default
+  on Mac is Command-Shift-T.
+- Recover verified Antigravity 1.5 conversations after the CLI is upgraded.
+
 ## 3.1.45 — Antigravity CLI 1.6 and compact Agent Chat
 
 - Support Resume and Fork for verified standalone Antigravity CLI 1.6
