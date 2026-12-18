@@ -9,6 +9,27 @@
     struct FeishuReply: Sendable {
         var text: String
         var terminal: Bool
+
+        func displayText(for request: FeishuRequest, at now: Date) -> String {
+            guard request.instance != nil, !request.rejected, let start = request.timingStartedAt else { return text }
+            // Older completed mappings have no recorded end time. Do not invent one on query.
+            guard !terminal || request.observedCompletionAt != nil else { return text }
+            let end = terminal ? request.observedCompletionAt ?? now : now
+            let seconds = Int(max(0, end.timeIntervalSince(start)))
+            let duration: String
+            if seconds >= 3_600 {
+                duration = "\(seconds / 3_600) 小时 \(seconds / 60 % 60) 分 \(seconds % 60) 秒"
+            } else if seconds >= 60 {
+                duration = "\(seconds / 60) 分 \(seconds % 60) 秒"
+            } else {
+                duration = "\(seconds) 秒"
+            }
+            let timing = (terminal ? "等待耗时 " : "已用时 ") + duration
+            if let newline = text.firstIndex(of: "\n") {
+                return String(text[..<newline]) + "\n" + timing + String(text[newline...])
+            }
+            return text + "\n" + timing
+        }
     }
 
     @MainActor
@@ -394,7 +415,10 @@
                     }
                     guard generation == connection else { return }
                     let reply = try await orbie.read(target)
-                    await reject(record.id, text: reply.text)
+                    guard
+                        generation == connection, await observeCompletion(target.id, reply: reply), generation == connection,
+                        let current = state.requests.first(where: { $0.id == target.id }) else { return }
+                    await reject(record.id, text: reply.displayText(for: current, at: now()))
                 } catch { await reject(record.id, text: "未操作。请引用本次绑定的请求或卡片，并在 CtrlX 核对状态。") }
                 return
             }
@@ -413,6 +437,7 @@
                 }
                 record.instance = instance
                 record.creationID = creationID
+                record.timingStartedAt = record.received
                 replace(record)
                 guard await persistOrDisable(), generation == connection else { return }
                 _ = try await orbie.send(.init(.send(conversationID: OrbieChatWire.mainConversation, id: record.id, text: message.text), expectedHostID: hostID, expectedCreationID: creationID, expectedInstance: instance))
@@ -464,6 +489,15 @@
             await deliver(id, reply: .init(text: text, terminal: true))
         }
 
+        private func observeCompletion(_ id: UUID, reply: FeishuReply) async -> Bool {
+            guard
+                reply.terminal, let index = state.requests.firstIndex(where: { $0.id == id }),
+                !state.requests[index].terminal, state.requests[index].observedCompletionAt == nil,
+                let start = state.requests[index].timingStartedAt else { return true }
+            state.requests[index].observedCompletionAt = max(start, now())
+            return await persistOrDisable()
+        }
+
         func refresh() async {
             guard !refreshing, state.enabled, let binding = state.binding, binding.hostID == hostID else { return }
             refreshing = true
@@ -477,6 +511,7 @@
                 do {
                     let reply = try await orbie.read(request)
                     guard connection == generation, isConnected else { return }
+                    guard await observeCompletion(request.id, reply: reply), connection == generation, isConnected else { return }
                     await deliver(request.id, reply: reply)
                 } catch {
                     guard connection == generation, isConnected else { return }
@@ -493,7 +528,20 @@
                 deliveries[id] == nil else { return }
             var record = state.requests[i]
             let digest = Self.digest("\(reply.terminal):\(reply.text)")
-            guard record.deliveredDigest != digest, !record.deliveryUnknown else { return }
+            guard !record.deliveryUnknown else { return }
+            let timestamp = now()
+            if !reply.terminal, let last = record.lastProgressAt, timestamp < last {
+                record.lastProgressAt = nil
+            }
+            if record.deliveredDigest == digest {
+                guard
+                    !reply.terminal, record.timingStartedAt != nil, !record.textOnly, record.cardID != nil,
+                    record.lastProgressAt.map({ timestamp.timeIntervalSince($0) >= 15 }) ?? true else { return }
+            }
+            if !reply.terminal {
+                guard record.lastProgressAt.map({ timestamp.timeIntervalSince($0) >= 3 }) ?? true else { return }
+                record.lastProgressAt = timestamp
+            }
             record.revision += 1
             // Progress on an existing card (or in text-only mode) cannot create a message.
             // A final update can fall back to a text POST, so its unknown outcome must block replay.
@@ -504,7 +552,7 @@
             guard await persistOrDisable() else { return }
             do {
                 guard generation == connection, isConnected else { throw FeishuError.notWritten }
-                try await channel.send(.init(type: "deliver", generation: generation, chatID: binding.chatID, replyTo: record.sourceID, cardID: record.cardID, text: Self.preview(reply.text), deliveryID: id, revision: record.revision, final: reply.terminal, textOnly: record.textOnly))
+                try await channel.send(.init(type: "deliver", generation: generation, chatID: binding.chatID, replyTo: record.sourceID, cardID: record.cardID, text: Self.preview(reply.displayText(for: record, at: timestamp)), deliveryID: id, revision: record.revision, final: reply.terminal, textOnly: record.textOnly))
             } catch {
                 if generation == connection {
                     isConnected = false

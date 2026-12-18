@@ -46,6 +46,9 @@ struct FeishuRequest: Codable, Sendable {
     var automaticDeliveryCancelled: Bool?
     var nextAttemptAt: Date?
     var deliveryFailures: Int?
+    var timingStartedAt: Date?
+    var lastProgressAt: Date?
+    var observedCompletionAt: Date?
 }
 
 struct FeishuState: Codable, Sendable {
