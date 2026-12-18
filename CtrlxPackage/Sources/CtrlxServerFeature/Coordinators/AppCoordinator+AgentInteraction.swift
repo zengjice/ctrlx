@@ -182,5 +182,6 @@ extension AppCoordinator {
             }
         }
         await refreshOrbieSessionPlacement()
+        await setupFeishu(hostID: hostID, paths: paths)
     }
 }

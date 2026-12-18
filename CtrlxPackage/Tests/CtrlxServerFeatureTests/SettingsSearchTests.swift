@@ -54,7 +54,7 @@ struct SettingsSearchTests {
     func catalogCoverage() {
         let items = SettingsSearchItem.all
         #expect(Set(items.map(\.id)).count == items.count)
-        let tabs: [SettingsTab] = [.general, .appearance, .keyboardShortcuts, .browser, .cache, .sidebarLayout, .editors, .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .workflow, .about]
+        let tabs: [SettingsTab] = [.general, .appearance, .keyboardShortcuts, .browser, .cache, .sidebarLayout, .editors, .relay, .remoteAccess, .remoteHosts, .quickPhraseSync, .voiceInput, .agents, .workflow, .feishu, .about]
         for tab in tabs {
             #expect(items.contains { $0.tab == tab })
         }

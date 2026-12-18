@@ -100,7 +100,7 @@ public struct SettingsView: View {
 
     private static let tabs: [SettingsTab] = [
         .general, .appearance, .agents, .voiceInput, .relay, .remoteAccess, .remoteHosts,
-        .workflow, .keyboardShortcuts, .browser, .sidebarLayout, .editors, .quickPhraseSync, .cache, .about,
+        .workflow, .feishu, .keyboardShortcuts, .browser, .sidebarLayout, .editors, .quickPhraseSync, .cache, .about,
     ]
 
     @ViewBuilder private var selectedPage: some View {
@@ -126,6 +126,7 @@ public struct SettingsView: View {
             .formStyle(.grouped)
         case .agents: AgentsSettingsView(drafts: drafts)
         case .workflow: WorkflowSettingsView()
+        case .feishu: FeishuSettingsView()
         case .about: AboutView()
         }
     }

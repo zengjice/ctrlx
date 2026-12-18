@@ -1,0 +1,68 @@
+import CtrlxNetworking
+import Foundation
+
+struct FeishuMessageSnapshot: Sendable {
+    var message: AgentMessage
+    var reports: [OrbieDelegationReport] = []
+    var recoveryPending = false
+    var recoveryFailed = false
+    var summaryPending = false
+    var summaryFailed = false
+}
+
+extension AgentMessageStore {
+    /// Read the parent, verified retry and summary in one store turn.
+    func feishuSnapshot(_ id: UUID, ids: [UUID], expected: AgentWorkflowInstance) throws -> FeishuMessageSnapshot {
+        guard
+            ids.contains(id), let original = try message(id),
+            original.instance.matchesConversation(expected),
+            original.instance.workingDirectory == expected.workingDirectory else { throw FeishuError.invalidState }
+
+        func resolve(_ item: AgentMessage) throws -> (message: AgentMessage, pending: Bool, failed: Bool) {
+            if checkingRecovery.contains(item.id) {
+                return (item, true, false)
+            }
+            guard let recovery = item.recovery else { return (item, false, false) }
+            if [.restarting, .resending].contains(recovery.phase) {
+                return (item, true, false)
+            }
+            if let retry = try verifiedRetry(of: item), ids.contains(retry.id) {
+                return (retry, checkingRecovery.contains(retry.id), false)
+            }
+            return (item, false, true)
+        }
+
+        let resolved = try resolve(original), parent = resolved.message
+        var result = try FeishuMessageSnapshot(
+            message: parent,
+            reports: delegationReports(parent),
+            recoveryPending: resolved.pending,
+            recoveryFailed: resolved.failed
+        )
+        guard !resolved.pending, !resolved.failed else { return result }
+        if let summaryID = parent.delegationSummaryID {
+            guard
+                ids.contains(summaryID), let summary = try message(summaryID),
+                summary.summaryOf == parent.id, summary.instance.matchesConversation(parent.instance),
+                summary.instance.workingDirectory == parent.instance.workingDirectory else {
+                result.summaryPending = parent.delegationNotified != true
+                result.summaryFailed = !result.summaryPending
+                return result
+            }
+            let resolvedSummary = try resolve(summary)
+            result.summaryPending = resolvedSummary.pending || (!resolvedSummary.failed && resolvedSummary.message.isPending)
+            result.summaryFailed = resolvedSummary.failed || (!result.summaryPending && (resolvedSummary.message.status != .succeeded || resolvedSummary.message.authenticationFailed))
+            if !result.summaryPending, !result.summaryFailed {
+                result.message = resolvedSummary.message
+            }
+        } else if
+            parent.status == .succeeded, !parent.authenticationFailed,
+            parent.delegations?.contains(where: \.summarize) == true,
+            result.reports.contains(where: { !$0.attention }) {
+            // The delegation monitor reserves the summary on a separate wake-up.
+            result.summaryPending = parent.delegationNotified != true
+            result.summaryFailed = !result.summaryPending
+        }
+        return result
+    }
+}

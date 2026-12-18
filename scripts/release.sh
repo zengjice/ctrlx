@@ -111,6 +111,7 @@ export CTRLX_DEVICE_INSTALLER_SIGN_IDENTITY="$NATIVE_SIGN_IDENTITY"
 if [ "$RESUMING" = false ]; then
 bash "$SCRIPT_DIR/build-device-installer.sh"
 bash "$SCRIPT_DIR/build-agent-browser.sh"
+bash "$SCRIPT_DIR/build-feishu-channel.sh"
 
 log_info "Archiving CtrlX $VERSION ($SOURCE_REVISION)"
 # Warm archive builds must finish linking Swift package objects before the app link.

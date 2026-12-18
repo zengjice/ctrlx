@@ -35,6 +35,17 @@ Transitive dependencies from the Apple, Vapor, and Point-Free ecosystems are
 Apache-2.0 or MIT; the pinned set is in
 [`CtrlxPackage/Package.resolved`](CtrlxPackage/Package.resolved).
 
+## Feishu channel (macOS)
+
+| Project | License |
+|---|---|
+| [Feishu Channel SDK 0.7.1](https://github.com/larksuite/channel-sdk-node) | MIT |
+| [Node.js 24.24.0](https://github.com/nodejs/node) | MIT / bundled third-party notices |
+
+The Mac app includes the SDK's dependency notices and the Node.js license under
+`Contents/Resources/FeishuChannel`. The npm lockfile and build script pin the
+SDK dependency graph and verified official Node.js archive.
+
 ## Build tools
 
 | Project | License |

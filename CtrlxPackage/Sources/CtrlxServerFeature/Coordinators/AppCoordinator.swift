@@ -216,6 +216,7 @@
         var orbieSessionPlacementIssue: String?
 
         var orbie: OrbieService?
+        var feishu: FeishuService?
         var orbiters: OrbiterService?
         @ObservationIgnored var orbieDelegationTask: Task<Void, Never>?
         @ObservationIgnored var orbieQueries: OrbieQueryService?
