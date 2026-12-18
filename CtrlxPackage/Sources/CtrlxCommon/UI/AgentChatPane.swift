@@ -166,6 +166,8 @@ struct AgentChatConversationView: View {
     @State private var pendingStop: AgentChatPendingMessage?
     @State private var imagePaste: AgentChatImagePaste?
     @State private var uploading = false
+    @State private var composerFocused = false
+    @State private var navigationTask: Task<Void, Never>?
     @State private var latestRequestID: UUID?
     @State private var readingRevision: UUID?
     @Dependency(ClipboardClient.self) private var clipboard
@@ -548,83 +550,148 @@ struct AgentChatConversationView: View {
                     }
                 }
             }
-            HStack(alignment: .bottom, spacing: 0) {
-                Group {
-                    #if os(macOS)
-                        ChatTextComposer(text: text, autoFocus: false, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: onActivate, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
-                            .onImagePaste(receive: pasteImages, error: { issue = $0 })
-                    #else
-                        AgentWorkflowTextInput(title: "Message \(endpoint.title)…", text: text, isEditable: true, receive: pasteImages, pasteError: { issue = $0 }, lines: 1...6, accessibilityID: "agent-chat-draft", onFocus: onActivate, isVisible: isVisible, includesImageMarkers: false, verticalInset: 4)
-                            .id(endpoint.id + ":" + scope)
-                    #endif
-                }
-                .padding(.vertical, 9)
-                .frame(minHeight: OrbieSendButton.minimumHitSize)
-                if interaction?.instance.readiness == .busy, interaction?.workflowID == nil, !canSend {
-                    Button { confirmsInterrupt = true } label: {
-                        Symbols.stopFill.image.frame(width: OrbieSendButton.minimumHitSize, height: OrbieSendButton.minimumHitSize).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(OrbieChatStyle.accent)
-                    .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
-                } else {
-                    OrbieSendButton(enabled: canSend, compact: true, send: send).accessibilityIdentifier("agent-chat-send")
-                }
+            AgentChatInputTools(
+                text: text,
+                endpoint: endpoint,
+                instance: snapshot?.instance,
+                draftID: scope,
+                isVisible: isVisible,
+                enabled: canOperate && snapshot?.instance != nil && draft.attempt == nil,
+                openTerminal: openTerminal,
+                report: { issue = $0 },
+                imagePaste: $imagePaste,
+                uploading: $uploading,
+                receiveAttachments: { captured, attachments in
+                    guard isVisible, captured.matches(snapshot?.instance, draftID: scope) else { return }
+                    let saved = drafts.draft(host: endpoint.id, conversation: captured.draftID)
+                    guard saved.attempt == nil else { return }
+                    drafts.setAttachments(saved.attachments + attachments, host: endpoint.id, conversation: captured.draftID)
+                },
+                isEditing: composerFocused,
+                editor: { composerEditor },
+                model: { modelButton },
+                refresh: { refreshButton },
+                navigation: { navigationTools }
+            )
+
+        }.padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    private func focusComposer() {
+        composerFocused = true
+        onActivate()
+    }
+
+    private var composerEditor: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            Group {
+                #if os(macOS)
+                    ChatTextComposer(text: text, autoFocus: false, focusID: isVisible && isActive ? endpoint.id : nil, undoID: endpoint.id + ":" + scope, onFocus: focusComposer, onBlur: { composerFocused = false }, send: send, dismiss: { }, accessibilityID: "agent-chat-draft")
+                        .onImagePaste(receive: pasteImages, error: { issue = $0 })
+                #else
+                    AgentWorkflowTextInput(title: "Message \(endpoint.title)…", text: text, isEditable: true, receive: pasteImages, pasteError: { issue = $0 }, lines: 1...6, accessibilityID: "agent-chat-draft", onFocus: focusComposer, onBlur: { composerFocused = false }, isVisible: isVisible, includesImageMarkers: false, verticalInset: 4)
+                        .id(endpoint.id + ":" + scope)
+                #endif
             }
-            .padding(.leading, 12)
-            .background {
-                // The border is more compact than the 44-point button hit targets.
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(.background)
-                    .strokeBorder(.primary.opacity(0.12))
-                    .padding(.vertical, 7)
-            }
-            HStack(spacing: 4) {
-                AgentChatInputTools(
-                    text: text,
-                    endpoint: endpoint,
-                    instance: snapshot?.instance,
-                    draftID: scope,
-                    isVisible: isVisible,
-                    enabled: canOperate && snapshot?.instance != nil && draft.attempt == nil,
-                    openTerminal: openTerminal,
-                    report: { issue = $0 },
-                    imagePaste: $imagePaste,
-                    uploading: $uploading,
-                    receiveAttachments: { captured, attachments in
-                        guard isVisible, captured.matches(snapshot?.instance, draftID: scope) else { return }
-                        let saved = drafts.draft(host: endpoint.id, conversation: captured.draftID)
-                        guard saved.attempt == nil else { return }
-                        drafts.setAttachments(saved.attachments + attachments, host: endpoint.id, conversation: captured.draftID)
-                    }
-                )
-                Spacer(minLength: 4)
-                Button { showsModels = true } label: {
-                    HStack(spacing: 5) {
-                        Text(modelTitle).lineLimit(1).truncationMode(.middle)
-                        Symbols.chevronDown.image.font(.caption2)
-                    }
-                }
-                .frame(minHeight: 44)
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Model and reasoning: \(modelTitle)")
-                .accessibilityIdentifier("agent-chat-model")
-                .disabled(!canOperate || snapshot?.instance.readiness != .ready || snapshot?.workflowID != nil)
-                Button { refreshRevision += 1
-                } label: {
-                    ZStack {
-                        if working {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Symbols.arrowClockwise.image
-                        }
-                    }.frame(minWidth: 28, minHeight: 44)
+            .padding(.vertical, 9)
+            .frame(minHeight: OrbieSendButton.minimumHitSize)
+            if interaction?.instance.readiness == .busy, interaction?.workflowID == nil, !canSend {
+                Button { confirmsInterrupt = true } label: {
+                    Symbols.stopFill.image.frame(width: OrbieSendButton.minimumHitSize, height: OrbieSendButton.minimumHitSize).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!endpoint.isConnected || working)
-                .accessibilityLabel(working ? "Agent operation in progress" : "Refresh chat")
+                .foregroundStyle(OrbieChatStyle.accent)
+                .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
+            } else {
+                OrbieSendButton(enabled: canSend, compact: true, send: send).accessibilityIdentifier("agent-chat-send")
             }
-        }.padding(.horizontal, 16).padding(.vertical, 10)
+        }
+        .padding(.leading, 12)
+        .background {
+            // The border is more compact than the 44-point button hit targets.
+            RoundedRectangle(cornerRadius: 16)
+                .fill(.background)
+                .strokeBorder(.primary.opacity(0.12))
+                .padding(.vertical, 7)
+        }
+    }
+
+    private var modelButton: some View {
+        Button { showsModels = true } label: {
+            HStack(spacing: 5) {
+                Text(modelTitle).lineLimit(1).truncationMode(.middle)
+                Symbols.chevronDown.image.font(.caption2)
+            }
+        }
+        .frame(minHeight: 44)
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Model and reasoning: \(modelTitle)")
+        .accessibilityIdentifier("agent-chat-model")
+        .disabled(!canOperate || snapshot?.instance.readiness != .ready || snapshot?.workflowID != nil)
+    }
+
+    private var navigationSize: CGFloat {
+        #if os(iOS)
+            44
+        #else
+            24
+        #endif
+    }
+
+    private var refreshButton: some View {
+        Button { refreshRevision += 1
+        } label: {
+            ZStack {
+                if working {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Symbols.arrowClockwise.image
+                }
+            }.frame(width: navigationSize, height: 44)
+        }
+        .buttonStyle(.plain)
+        .disabled(!endpoint.isConnected || working)
+        .accessibilityIdentifier("agent-chat-refresh")
+        .accessibilityLabel(working ? "Agent operation in progress" : "Refresh chat")
+    }
+
+    private var navigationTools: some View {
+        HStack(spacing: 0) {
+            navigationButton(.down, symbol: .arrowDown, label: "Send Down Arrow", id: "agent-chat-down")
+            navigationButton(.up, symbol: .arrowUp, label: "Send Up Arrow", id: "agent-chat-up")
+        }
+    }
+
+    private var navigationState: AgentChatSnapshot? {
+        guard
+            canOperate, controlsIssue == nil, endpoint.supportsNavigation,
+            let state = interaction, let snapshot,
+            state.instance.matchesBinding(snapshot.instance), state.instance.workingDirectory == snapshot.instance.workingDirectory,
+            state.workflowID == nil, state.canNavigate == true, state.navigationSelection != nil else { return nil }
+        return state
+    }
+
+    private func navigationButton(_ key: TmuxKey, symbol: Symbols, label: String, id: String) -> some View {
+        Button {
+            guard
+                let state = navigationState else { return }
+            let receivedAt = ContinuousClock.now
+            let previous = navigationTask
+            navigationTask = Task {
+                await previous?.value
+                do {
+                    try await endpoint.sendNavigation(key, snapshot: state, receivedAt: receivedAt)
+                } catch {
+                    issue = error.localizedDescription
+                }
+            }
+        } label: {
+            symbol.image.frame(width: navigationSize, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(navigationState == nil)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
     }
 
     private func pasteImages(_ sources: [AgentWorkflowImageSource]) {

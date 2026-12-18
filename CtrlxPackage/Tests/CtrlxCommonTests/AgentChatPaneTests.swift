@@ -25,6 +25,16 @@
             var instance: AgentWorkflowInstance
             var state: AgentChatSnapshot
             var generation = UUID()
+            var nativeKeys: [TmuxKey] = []
+            var navigationSelections: [AgentChatNavigationSelection] = []
+            var holdNavigation = false
+            var heldNavigation: CheckedContinuation<Void, Never>?
+            func releaseNavigation() {
+                holdNavigation = false
+                heldNavigation?.resume()
+                heldNavigation = nil
+            }
+
             var sends = 0
             var stops = 0
             var terminalCreations = 0
@@ -50,6 +60,8 @@
             init(plugin: String, conversationID: String = UUID().uuidString) {
                 self.instance = .init(hostID: UUID(), pluginID: plugin, processID: 123, processRuntimeID: "isolated-runtime", workspacePane: .init(serverID: "isolated", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: conversationID, displayName: "Development", workingDirectory: "/isolated", capabilities: nil, readiness: .ready)
                 self.state = .init(hostID: instance.hostID, instance: instance)
+                state.canNavigate = true
+                state.navigationSelection = .terminal
                 state.messages = [.init(id: UUID(), text: "Existing terminal question", answer: "Original native answer\n\n" + String(repeating: "A readable paragraph.\n\n", count: 50), source: .init(instance))]
             }
 
@@ -78,7 +90,13 @@
             var endpointWithPane: AgentChatEndpoint {
                 var pane = PaneState(paneId: instance.paneID, currentPath: instance.workingDirectory, agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, processRuntimeID: instance.processRuntimeID), claudeSessionID: instance.conversationID)
                 pane.workspaceIdentity = instance.workspacePane
-                return AgentChatEndpoint(id: endpoint.id, title: "test", pane: { pane }, target: endpoint.target, connected: { true }, supported: { true }, generation: { self.generation }) { request in
+                return AgentChatEndpoint(id: endpoint.id, title: "test", pane: { pane }, target: endpoint.target, connected: { true }, supported: { true }, generation: { self.generation }, navigate: { key, _, selection, _ in
+                    self.navigationSelections.append(selection)
+                    if self.holdNavigation {
+                        await withCheckedContinuation { self.heldNavigation = $0 }
+                    }
+                    self.nativeKeys.append(key)
+                }) { request in
                     try await self.endpoint.request(request.operation, instance: request.expectedInstance, controlsOnly: request.controlsOnly == true)
                 }
             }
@@ -697,6 +715,124 @@
                 try await wait("expanded reply bubbles") {
                     (try? await web.evaluateJavaScript("document.querySelectorAll('.answer-bubble + .answer-bubble p').length===2 && document.querySelector('.answer-bubble strong')?.textContent==='Two paragraphs.'")) as? Bool == true
                 }
+            }
+        }
+
+        @Test(arguments: ["workflow", "legacy", "unqualified", "draft-cursor"])
+        func navigationUsesCurrentOwnershipAndAdvertisedEligibility(mode: String) async throws {
+            let fixture = Fixture(plugin: "antigravity")
+            if mode == "draft-cursor" {
+                fixture.instance.readiness = .unavailable
+                fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            }
+            fixture.state.canNavigate = mode == "legacy" ? nil : true
+            fixture.state.navigationSelection = mode == "unqualified" ? nil : .terminal
+            fixture.state.workflowID = mode == "workflow" ? UUID() : nil
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpointWithPane, showsHeader: false) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                @MainActor
+                func enabled() -> Bool {
+                    guard let button = self.accessible("agent-chat-up", in: host) else { return false }
+                    let selector = NSSelectorFromString("isAccessibilityEnabled")
+                    guard let implementation = button.method(for: selector) else { return false }
+                    return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(button, selector)
+                }
+                try await wait { self.accessible("agent-chat-up", in: host) != nil && fixture.requests.contains { $0.controlsOnly == true } }
+                #expect(enabled() == (mode == "draft-cursor"))
+                #expect(fixture.nativeKeys.isEmpty)
+                fixture.state.workflowID = nil
+                fixture.state.canNavigate = true
+                fixture.state.navigationSelection = .terminal
+                try await wait("navigation eligibility restored") { enabled() }
+                try press(#require(accessible("agent-chat-up", in: host)))
+                try press(#require(accessible("agent-chat-down", in: host)))
+                try await wait { fixture.nativeKeys == [.up, .down] }
+            }
+        }
+
+        @Test
+        func queuedNavigationKeepsTheSelectionFromEachClick() async throws {
+            let fixture = Fixture(plugin: "codex", conversationID: "")
+            let a = AgentChatNavigationSelection.native(serverPID: 124, runtimeID: "native", conversationID: "A")
+            let b = AgentChatNavigationSelection.native(serverPID: 124, runtimeID: "native", conversationID: "B")
+            fixture.state.navigationSelection = a
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpointWithPane, showsHeader: false) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { fixture.releaseNavigation()
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait { self.accessible("agent-chat-up", in: host) != nil && fixture.requests.contains { $0.controlsOnly == true } }
+                fixture.holdNavigation = true
+                try press(#require(accessible("agent-chat-up", in: host)))
+                try await wait { fixture.heldNavigation != nil }
+                try press(#require(accessible("agent-chat-down", in: host)))
+                let reads = fixture.requests.filter { $0.controlsOnly == true }.count
+                fixture.state.navigationSelection = b
+                try await wait { fixture.requests.filter { $0.controlsOnly == true }.count > reads }
+                #expect(fixture.navigationSelections == [a])
+                fixture.releaseNavigation()
+                try await wait { fixture.nativeKeys == [.up, .down] }
+                #expect(fixture.navigationSelections == [a, a])
+                try press(#require(accessible("agent-chat-up", in: host)))
+                try await wait { fixture.nativeKeys.count == 3 }
+                #expect(fixture.navigationSelections.last == b)
+            }
+        }
+
+        @Test(arguments: ["codex", "antigravity"], [390.0, 720.0])
+        func composerMovesToolsWithoutReplacingEditor(plugin: String, width: Double) async throws {
+            let fixture = Fixture(plugin: plugin)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpointWithPane, showsHeader: false) { _ in TerminalProbe(fixture: fixture) }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                window.setContentSize(.init(width: width, height: 650))
+                defer { window.contentView = nil
+                    window.close()
+                }
+                try await wait("composer loaded") { self.accessible("Model and reasoning: Native Test Model · High", in: host, attribute: "accessibilityLabel") != nil }
+                let editor = try #require(editor(in: host))
+                @MainActor
+                func frame(_ id: String) throws -> CGRect {
+                    let control = try #require(self.accessible(id, in: host))
+                    let selector = NSSelectorFromString("accessibilityFrame")
+                    let implementation = try #require(control.method(for: selector))
+                    return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(control, selector)
+                }
+                let draft = String(repeating: "A long local draft 中文\n", count: 15)
+                editor.insertText(draft, replacementRange: .init(location: NSNotFound, length: 0))
+                try await wait("idle tools flank editor") { try frame("agent-chat-voice").midY > frame("agent-chat-model").midY + 10 }
+                #expect(try frame("agent-chat-attachments").maxX <= window.convertToScreen(editor.convert(editor.bounds, to: nil)).minX + 1)
+                #expect(try frame("agent-chat-model").minX < frame("agent-chat-commands").minX)
+                #expect(window.makeFirstResponder(editor))
+                try await wait("focused tools move to toolbar") { try abs(frame("agent-chat-voice").midY - frame("agent-chat-model").midY) < 3 }
+                #expect(self.editor(in: host) === editor && window.firstResponder === editor)
+                #expect(editor.string == draft)
+                let order = ["agent-chat-attachments", "agent-chat-model", "agent-chat-commands", "agent-chat-phrases", "agent-chat-refresh", "agent-chat-down", "agent-chat-up", "agent-chat-voice"]
+                let frames = try order.map(frame)
+                for (left, right) in zip(frames, frames.dropFirst()) {
+                    #expect(left.maxX <= right.minX + 1)
+                }
+                let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+                #expect(try #require(frames.first).minX >= bounds.minX && #require(frames.last).maxX <= bounds.maxX)
+                try press(#require(accessible("agent-chat-down", in: host)))
+                try press(#require(accessible("agent-chat-up", in: host)))
+                try await wait("native directions delivered") { fixture.nativeKeys == [.down, .up] }
+                #expect(editor.string == draft && fixture.sends == 0)
+                #expect(window.makeFirstResponder(nil))
+                try await wait("idle controls restored") { try frame("agent-chat-voice").midY > frame("agent-chat-model").midY + 10 }
+                #expect(self.editor(in: host) === editor && editor.string == draft)
             }
         }
 
@@ -1501,8 +1637,8 @@
             } operation: {
                 let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) })
                 @MainActor
-                func root(_ instance: AgentWorkflowInstance) -> some View {
-                    AgentChatInputTools(text: .init(get: { text }, set: { text = $0 }), endpoint: fixture.endpoint, instance: instance, draftID: "scoped-draft", isVisible: true, enabled: true, openTerminal: { }, report: { Issue.record("\($0)") }, voice: voice)
+                func root(_ instance: AgentWorkflowInstance, editing: Bool = false) -> some View {
+                    AgentChatInputTools(text: .init(get: { text }, set: { text = $0 }), endpoint: fixture.endpoint, instance: instance, draftID: "scoped-draft", isVisible: true, enabled: true, openTerminal: { }, report: { Issue.record("\($0)") }, voice: voice, isEditing: editing, editor: { EmptyView() }, model: { EmptyView() }, refresh: { EmptyView() }, navigation: { EmptyView() })
                         .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root(fixture.instance)), window = mount(host)
@@ -1515,6 +1651,12 @@
                 try await wait("voice control mounted") { self.accessible("agent-chat-voice", in: host) != nil }
                 try press(#require(accessible("agent-chat-voice", in: host)))
                 try await wait("voice started") { voice.phase == .recording }
+                host.rootView = root(fixture.instance, editing: true)
+                try await Task.sleep(for: .milliseconds(90))
+                #expect(voice.phase == .recording)
+                host.rootView = root(fixture.instance)
+                try await Task.sleep(for: .milliseconds(90))
+                #expect(voice.phase == .recording)
                 if replace {
                     try press(#require(accessible("agent-chat-voice", in: host)))
                     try await wait("pending transcript") { recorder.result != nil }

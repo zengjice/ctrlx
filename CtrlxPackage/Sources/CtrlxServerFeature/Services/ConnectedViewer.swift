@@ -1045,6 +1045,9 @@ final public class ConnectedViewer: Identifiable {
                                 return CommandResponseMessage(commandId: command.id, success: true, fileBrowser: response)
                             } catch { return .failure(for: command.id, error: error.localizedDescription) }
                         }
+                        if case let .manageAgentChat(request) = command.command, case .navigate = request.operation {
+                            return await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) { await onCommand(command) }
+                        }
                         return await onCommand(command)
                     }, reply: { [weak self] response in
                         guard let self, self.connectionGeneration.isCurrent(generation) else { return }

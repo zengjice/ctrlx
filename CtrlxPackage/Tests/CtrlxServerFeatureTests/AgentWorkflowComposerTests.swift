@@ -123,6 +123,53 @@ struct AgentWorkflowComposerTests {
         #expect(AgentWorkflowComposerInspection.readiness(changed, composer: composer) == .draft)
     }
 
+    @Test(arguments: ["claude-code", "antigravity"], [(1, 2), (1, 7), (2, 5)])
+    func navigationAcceptsDraftCaretWithoutChangingSubmissionRules(plugin: String, position: (Int, Int)) {
+        let composer = plugin == "claude-code" ? claude : AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let rule = String(repeating: "─", count: 80)
+        let prompt = plugin == "claude-code" ? "❯ " : "> "
+        let (cursor, x) = position
+        let rows = cursor == 1 ? [rule, prompt + "draft", rule] : [rule, prompt + "draft", "tail!", rule]
+        let normal = capture(rows, cursor: cursor, x: x)
+        #expect(AgentWorkflowComposerInspection.inspect(normal, composer: composer, forNavigation: true).readiness == .draft)
+        #expect(AgentWorkflowComposerInspection.readiness(normal, composer: composer) == (cursor == 1 && x == 2 ? .draft : .unavailable))
+        let copying = capture(rows, cursor: cursor, x: x, copyMode: true)
+        #expect(AgentWorkflowComposerInspection.inspect(copying, composer: composer, forNavigation: true).readiness == .unavailable)
+        let unknown = capture(["unknown", prompt + "draft", "unknown"], cursor: 1, x: x)
+        #expect(AgentWorkflowComposerInspection.inspect(unknown, composer: composer, forNavigation: true).readiness == .unavailable)
+    }
+
+    @Test
+    func navigationRecognizesClaudesTitledMultilineComposer() {
+        let top = String(repeating: "─", count: 20) + " Claude " + String(repeating: "─", count: 52)
+        let rule = String(repeating: "─", count: 80)
+        let screen = capture([top, "❯ draft", "tail!", rule], cursor: 2, x: 5)
+        #expect(AgentWorkflowComposerInspection.inspect(screen, composer: claude, forNavigation: true).readiness == .draft)
+        #expect(AgentWorkflowComposerInspection.readiness(screen, composer: claude) == .unavailable)
+    }
+
+    @Test(arguments: ["claude-code", "antigravity"], ["tail!", "> abc", "❯ abc", "  > abc"])
+    func navigationFindsTheBorderedPromptInsteadOfAQuotedContinuation(plugin: String, continuation: String) {
+        let composer = plugin == "claude-code" ? claude : AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let rule = String(repeating: "─", count: 80)
+        let prompt = composer.prompt
+        let tops = plugin == "claude-code" ? [rule, String(repeating: "─", count: 20) + " Claude " + String(repeating: "─", count: 52)] : [rule]
+        for top in tops {
+            let rows = [top, prompt + "first", continuation, prompt + "nested quote", rule]
+            for (cursor, x) in [(1, 7), (2, 5), (3, 8)] {
+                let screen = capture(rows, cursor: cursor, x: x)
+                #expect(AgentWorkflowComposerInspection.inspect(screen, composer: composer, forNavigation: true).readiness == .draft)
+                #expect(AgentWorkflowComposerInspection.readiness(screen, composer: composer) == .unavailable)
+                #expect(AgentWorkflowComposerInspection.inspect(capture(rows, cursor: cursor, x: x, copyMode: true), composer: composer, forNavigation: true).readiness == .unavailable)
+            }
+        }
+        // Separate complete inputs remain valid; an unbordered dialog does not.
+        let other = capture([rule, prompt + "old", rule, prompt + "unknown", rule], cursor: 3, x: 5)
+        #expect(AgentWorkflowComposerInspection.inspect(other, composer: composer, forNavigation: true).readiness == .draft)
+        let unbordered = capture([rule, prompt + "old", rule, "dialog", prompt + "unknown", rule], cursor: 4, x: 5)
+        #expect(AgentWorkflowComposerInspection.inspect(unbordered, composer: composer, forNavigation: true).readiness == .unavailable)
+    }
+
     private func capture(_ rows: [String], cursor: Int, x: Int = 2, width: Int = 80, paste: Bool? = true, copyMode: Bool = false, visible: Bool = true) -> AgentWorkflowTerminalCapture {
         .init(
             ansi: rows.joined(separator: "\n") + "\n",

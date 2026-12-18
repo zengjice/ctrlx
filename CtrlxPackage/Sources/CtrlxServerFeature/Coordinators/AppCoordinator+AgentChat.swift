@@ -14,7 +14,12 @@ extension AppCoordinator {
                 await connectedViewerManager?.pushSessionStateToAll()
                 await broadcastBadgeDecreaseIfNeeded()
             }
-        }, target: target, connected: { true }, supported: { true }) { [weak self] request in
+        }, target: target, connected: { true }, supported: { true }, navigate: { [weak self] key, instance, selection, receivedAt in
+            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
+                _ = try await handleAgentChat(.init(.navigate(key), target: target, expectedHostID: hostID, expectedInstance: instance, expectedNavigationSelection: selection))
+            }
+        }) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await handleAgentChat(request)
         }
@@ -36,7 +41,12 @@ extension AppCoordinator {
             throw AgentWorkflowError("The Agent chat request is too large.")
         }
         let current: AgentWorkflowInstance
-        if request.operation.isMutation {
+        if case .navigate = request.operation {
+            guard request.expectedNavigationSelection != nil else {
+                throw AgentWorkflowError("Refresh Chat or update the Viewer before navigating. The navigation source was not provided.")
+            }
+            current = try await agentChatInstance(request.target, navigation: true)
+        } else if request.operation.isMutation {
             current = try await agentChatInstance(request.target)
         } else {
             current = try await agentChatReadChecks.resolve(hostID: catalog.hostID, target: request.target) { [self] in
@@ -60,6 +70,10 @@ extension AppCoordinator {
         }
         var response = AgentChatResponse(hostID: catalog.hostID)
         switch request.operation {
+        case let .navigate(key):
+            guard let selection = request.expectedNavigationSelection else { throw AgentWorkflowError("The navigation source is missing.") }
+            try await navigateAgentChat(key, instance: current, target: request.target, selection: selection)
+            return response
         case let .stageAttachments(files):
             @Dependency(AgentChatAttachmentStore.self) var attachments
             response.attachmentPaths = try await attachments.stage(files)
@@ -237,6 +251,16 @@ extension AppCoordinator {
             if let store = agentWorkflowStore {
                 snapshot.workflowID = try await store.snapshot().runs.first { !$0.status.isTerminal && $0.instances.contains { $0.agentID == latest.agentID } }?.id
             }
+            if snapshot.workflowID == nil, agentWorkflowStore != nil, tmuxService.workflowInputGate != nil {
+                if let navigation = try? await navigationCapture(latest) {
+                    snapshot.canNavigate = true
+                    snapshot.navigationSelection = navigation.selection
+                } else {
+                    snapshot.canNavigate = false
+                }
+            } else {
+                snapshot.canNavigate = false
+            }
             if let form = windowManager.paneStates[latest.paneID]?.agentSession?.state.openForm {
                 snapshot.form = .init(requestID: form.requestID, request: form.request)
             }
@@ -270,6 +294,89 @@ extension AppCoordinator {
         }
         guard pane.editorSession == nil else { return false }
         return recoveredWorkspaceDrafts.localDrafts(paneID: instance.paneID).isEmpty
+    }
+
+    private func navigationConversation(_ instance: AgentWorkflowInstance) async throws -> AgentChatNavigationSelection {
+        guard CodexProcessSessionReader.supports(pluginID: instance.pluginID) else { return .terminal }
+        @Dependency(AgentSessionIdentityClient.self) var identities
+        let pid = String(instance.processID)
+        guard identities.runtimeID(pid) == instance.processRuntimeID else { throw AgentWorkflowInspectionUnavailable() }
+        let initial = instance.conversationID.isEmpty && AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID)
+        let selection: AgentChatNavigationSelection
+        let selectedID: String
+        @Dependency(CodexNativeChatClient.self) var native
+        if instance.pluginID == "codex", let binding = await native.binding(instance.processID, instance.processRuntimeID) {
+            guard binding.runtimeID == instance.processRuntimeID else { throw AgentWorkflowInspectionUnavailable() }
+            selectedID = binding.conversationID ?? ""
+            selection = .native(serverPID: binding.serverPID, runtimeID: binding.serverRuntimeID, conversationID: binding.conversationID)
+        } else {
+            guard let current = await identities.codexNavigationSessionID(pid, instance.processRuntimeID) else {
+                throw AgentWorkflowError("The current Agent conversation is ambiguous or unavailable. Refresh before navigating.")
+            }
+            selectedID = current
+            selection = .writer(current)
+        }
+        guard
+            identities.runtimeID(pid) == instance.processRuntimeID,
+            initial || (!selectedID.isEmpty && selectedID == instance.conversationID) else {
+            throw AgentWorkflowError("The Agent conversation changed. Refresh before navigating.")
+        }
+        return selection
+    }
+
+    private func navigationCapture(_ instance: AgentWorkflowInstance, expected: AgentChatNavigationSelection? = nil) async throws -> (capture: AgentWorkflowTerminalCapture, selection: AgentChatNavigationSelection) {
+        guard instance.capabilityIssue == nil, let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else { throw AgentWorkflowError("Agent navigation is unavailable.") }
+        let capture = try await tmuxService.captureAgentTerminal(paneID: instance.paneID, identity: instance.workspacePane)
+        let readiness = AgentWorkflowComposerInspection.inspect(capture, composer: provider.workflowComposer, forNavigation: true).readiness
+        guard readiness == .ready || readiness == .draft else { throw AgentWorkflowError("The Agent input could not be verified for navigation.") }
+        let selected = try await navigationConversation(instance)
+        if let expected, selected != expected {
+            throw AgentWorkflowError("The Agent conversation changed while navigation was queued. Nothing was sent.")
+        }
+        return (capture, selected)
+    }
+
+    private func navigateAgentChat(_ key: TmuxKey, instance: AgentWorkflowInstance, target: AgentChatTarget, selection: AgentChatNavigationSelection) async throws {
+        guard
+            key == .up || key == .down, tmuxService.workflowInputGate != nil,
+            let store = agentWorkflowStore else { throw AgentWorkflowError("Agent navigation is not ready.") }
+        _ = try await store.snapshot()
+        guard try await navigationConversation(instance) == selection else {
+            throw AgentWorkflowError("The Agent selection changed after the navigation controls were shown. Nothing was sent.")
+        }
+        @Dependency(CodexNativeChatClient.self) var native
+        try await tmuxService.sendChatNavigation(key, instance: instance, verify: { [self] in
+            let live = try await agentChatInstance(target, navigation: true)
+            guard
+                live.matchesBinding(instance), live.workingDirectory == instance.workingDirectory else { throw AgentWorkflowError("The Agent input changed. Refresh before navigating.") }
+            return try await navigationCapture(live, expected: selection).capture
+        }, launch: { [weak self] launch in
+            @Dependency(AgentSessionIdentityClient.self) var identity
+            guard
+                let self, windowManager.currentAgentBinding(forPane: instance.paneID)?.matches(instance) == true,
+                identity.runtimeID(String(instance.processID)) == instance.processRuntimeID,
+                (windowManager.paneStates[instance.paneID]?.claudeSessionID ?? "") == instance.conversationID else {
+                throw AgentWorkflowError("The Agent process or conversation changed. Refresh before continuing.")
+            }
+            switch selection {
+            case let .native(serverPID, runtimeID, conversationID):
+                guard
+                    let current = native.bindingAtLaunch(instance.processID, instance.processRuntimeID),
+                    current.runtimeID == instance.processRuntimeID,
+                    current.serverPID == serverPID, current.serverRuntimeID == runtimeID,
+                    current.conversationID == conversationID else {
+                    throw AgentWorkflowError("Codex changed conversations before navigation. Nothing was sent.")
+                }
+            case let .writer(conversationID):
+                guard
+                    identity.codexNavigationSessionIDAtLaunch(String(instance.processID), instance.processRuntimeID) == conversationID,
+                    instance.pluginID != "codex" || native.bindingAtLaunch(instance.processID, instance.processRuntimeID) == nil else {
+                    throw AgentWorkflowError("The current Agent conversation changed or became ambiguous. Nothing was sent.")
+                }
+            case .terminal: break
+            }
+            try launch()
+        })
     }
 
     /// Native Chat has no relationship to the Terminal's composer or cursor.
@@ -326,7 +433,7 @@ extension AppCoordinator {
         return try await inspectChatInput(inspectWorkflowInstance(candidate))
     }
 
-    func agentChatInstance(_ target: AgentChatTarget) async throws -> AgentWorkflowInstance {
+    func agentChatInstance(_ target: AgentChatTarget, navigation: Bool = false) async throws -> AgentWorkflowInstance {
         guard
             AgentChatWire.engineIDs.contains(target.pluginID), let catalog = agentRuntimeCatalog,
             let candidate = try await catalog.snapshot(refresh: true).first(where: {
@@ -334,7 +441,11 @@ extension AppCoordinator {
             }), target.conversationID == nil || candidate.conversationID == target.conversationID else {
             throw AgentWorkflowError("The selected Agent conversation is unavailable or changed.")
         }
-        return try await inspectChatInput(inspectWorkflowInstance(candidate))
+        let verified = try await inspectWorkflowInstance(candidate)
+        if navigation {
+            return verified
+        }
+        return try await inspectChatInput(verified)
     }
 
     func agentChatMessages(_ current: AgentWorkflowInstance, request: ChatIndexRequest, knownPage: UUID? = nil, appendPendingReceipts: Bool = true) async throws -> ChatIndexPage {

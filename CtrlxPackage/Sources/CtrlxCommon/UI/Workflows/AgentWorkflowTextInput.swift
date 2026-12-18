@@ -130,6 +130,7 @@ import UniformTypeIdentifiers
         var lines = 3...12
         var accessibilityID: String?
         var onFocus: () -> Void = { }
+        var onBlur: () -> Void = { }
         var isVisible = true
         var includesImageMarkers = true
         var verticalInset: CGFloat?
@@ -201,6 +202,10 @@ import UniformTypeIdentifiers
 
             func textViewDidBeginEditing(_ textView: UITextView) {
                 parent.onFocus()
+            }
+
+            func textViewDidEndEditing(_ textView: UITextView) {
+                parent.onBlur()
             }
 
             func textViewDidChange(_ textView: UITextView) {

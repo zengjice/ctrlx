@@ -175,6 +175,10 @@ actor CodexProcessSessionReader {
     }
 
     func sessionID(processID: String, runtimeID: String) -> String? {
+        currentSessionID(processID: processID, runtimeID: runtimeID)
+    }
+
+    private nonisolated func currentSessionID(processID: String, runtimeID: String) -> String? {
         guard
             !Task.isCancelled, let pid = Int32(processID),
             AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
@@ -186,6 +190,25 @@ actor CodexProcessSessionReader {
             activeRollout(pid: pid, excludingSubagents: true) == before
         else { return nil }
         return id
+    }
+
+    func navigationSessionID(processID: String, runtimeID: String) -> String? {
+        navigationSessionIDAtLaunch(processID: processID, runtimeID: runtimeID)
+    }
+
+    /// Empty means a verified process without a conversation yet; nil also covers ambiguity.
+    nonisolated func navigationSessionIDAtLaunch(processID: String, runtimeID: String) -> String? {
+        if let selected = currentSessionID(processID: processID, runtimeID: runtimeID) {
+            return selected
+        }
+        guard
+            !Task.isCancelled, let pid = Int32(processID),
+            AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID,
+            CodexNativeChatBinding.read(processID: pid, runtimeID: runtimeID) == nil,
+            writableRollouts(pid: pid)?.isEmpty == true,
+            writableRollouts(pid: pid)?.isEmpty == true,
+            AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID else { return nil }
+        return ""
     }
 
     func turnCompleted(processID: String, runtimeID: String) -> Bool {
@@ -245,7 +268,7 @@ actor CodexProcessSessionReader {
         var nativeChat = false
     }
 
-    private func activeRollout(pid: Int32, conversationID: UUID? = nil, excludingSubagents: Bool = false) -> Rollout? {
+    private nonisolated func activeRollout(pid: Int32, conversationID: UUID? = nil, excludingSubagents: Bool = false) -> Rollout? {
         let native = AgentSessionIdentityClient.processRuntimeID(String(pid)).flatMap {
             CodexNativeChatBinding.read(processID: pid, runtimeID: $0)
         }
@@ -270,7 +293,7 @@ actor CodexProcessSessionReader {
         return writer
     }
 
-    private func writableRollouts(pid: Int32) -> [Rollout]? {
+    private nonisolated func writableRollouts(pid: Int32) -> [Rollout]? {
         var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Self.descriptorLimit)
         let capacity = descriptors.count * MemoryLayout<proc_fdinfo>.stride
         let size = descriptors.withUnsafeMutableBytes {
@@ -296,7 +319,7 @@ actor CodexProcessSessionReader {
         return result
     }
 
-    private func openRollout(_ rollout: Rollout) -> Int32? {
+    private nonisolated func openRollout(_ rollout: Rollout) -> Int32? {
         let fd = open(rollout.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         var info = stat()
@@ -310,7 +333,7 @@ actor CodexProcessSessionReader {
         return fd
     }
 
-    private func readHeader(_ rollout: Rollout) -> Data? {
+    private nonisolated func readHeader(_ rollout: Rollout) -> Data? {
         guard let fd = openRollout(rollout) else { return nil }
         defer { close(fd) }
         var bytes = [UInt8](repeating: 0, count: Self.headerLimit + 1)

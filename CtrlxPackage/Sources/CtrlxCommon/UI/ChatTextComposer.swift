@@ -11,6 +11,7 @@
         let focusID: String?
         let undoID: String?
         let onFocus: () -> Void
+        let onBlur: () -> Void
         let send: () -> Void
         let dismiss: () -> Void
         var receiveImages: (([AgentWorkflowImageSource]) -> Void)?
@@ -26,12 +27,13 @@
         var accessibilityID = "orbie-panel-draft"
         var accessibilityLabel = "Message to the selected Agent"
 
-        public init(text: Binding<String>, autoFocus: Bool = true, focusID: String?, undoID: String? = nil, onFocus: @escaping () -> Void = { }, send: @escaping () -> Void, dismiss: @escaping () -> Void, accessibilityID: String = "orbie-panel-draft", accessibilityLabel: String = "Message to the selected Agent") {
+        public init(text: Binding<String>, autoFocus: Bool = true, focusID: String?, undoID: String? = nil, onFocus: @escaping () -> Void = { }, onBlur: @escaping () -> Void = { }, send: @escaping () -> Void, dismiss: @escaping () -> Void, accessibilityID: String = "orbie-panel-draft", accessibilityLabel: String = "Message to the selected Agent") {
             self._text = text
             self.autoFocus = autoFocus
             self.focusID = focusID
             self.undoID = undoID
             self.onFocus = onFocus
+            self.onBlur = onBlur
             self.send = send
             self.dismiss = dismiss
             self.accessibilityID = accessibilityID
@@ -74,6 +76,7 @@
             }
             view.autoFocus = autoFocus
             view.onFocus = onFocus
+            view.onBlur = onBlur
             view.receiveImages = receiveImages
             view.pasteError = pasteError
             view.send = send
@@ -189,6 +192,16 @@
             }
 
             public var onFocus: (() -> Void)?
+            public var onBlur: (() -> Void)?
+
+            public override func resignFirstResponder() -> Bool {
+                let accepted = super.resignFirstResponder()
+                if accepted {
+                    onBlur?()
+                }
+                return accepted
+            }
+
             public override func becomeFirstResponder() -> Bool {
                 let accepted = super.becomeFirstResponder()
                 if accepted {

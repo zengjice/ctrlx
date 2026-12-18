@@ -18,8 +18,11 @@
             var inputIssue: String?
             var readingPane: PaneState?
             var reads = 0
+            var nativeKeys: [TmuxKey] = []
             var snapshot: AgentChatSnapshot {
                 var state = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+                state.canNavigate = true
+                state.navigationSelection = .terminal
                 state.messages = messages
                 state.inputIssue = inputIssue
                 if instance.pluginID == "codex", let form {
@@ -48,7 +51,7 @@
                     guard let pane = self.readingPane, command.matches(pane) else { return }
                     self.reads += 1
                     self.readingPane?.agentSession?.markHandled()
-                }, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { true }, supported: { true }) { _ in
+                }, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { true }, supported: { true }, navigate: { key, _, _, _ in self.nativeKeys.append(key) }) { _ in
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.snapshot
                     return response
@@ -155,6 +158,77 @@
                 let image = try #require(images.first)
                 #expect(try await image.load().data == png)
             }
+        }
+
+        @Test(arguments: [320.0, 390.0], [false, true])
+        func focusedComposerKeepsToolsAndNativeEditor(width: Double, largeText: Bool) async throws {
+            let fixture = Fixture("codex")
+            var pane = PaneState(paneId: fixture.instance.paneID, currentPath: fixture.instance.workingDirectory, agentSession: .init(paneId: fixture.instance.paneID, pluginID: fixture.instance.pluginID, processRuntimeID: fixture.instance.processRuntimeID), claudeSessionID: fixture.instance.conversationID)
+            pane.workspaceIdentity = fixture.instance.workspacePane
+            fixture.readingPane = pane
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let root = AgentChatPane(endpoint: fixture.endpoint, showsHeader: false) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                    .dynamicTypeSize(largeText ? .xxxLarge : .large)
+                    .frame(width: width, height: 520)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                let controller = UIHostingController(rootView: root)
+                let window = try mount(controller)
+                defer { close(window) }
+                try await wait { editor(in: controller.view) != nil && element("agent-chat-up", in: controller.view) != nil }
+                let input = try #require(editor(in: controller.view))
+                @MainActor
+                func frame(_ id: String) throws -> CGRect {
+                    try #require(element(id, in: controller.view)).accessibilityFrame
+                }
+                try await wait("idle microphone beside editor") { try frame("agent-chat-voice").midY < frame("agent-chat-model").midY - 10 }
+                #expect(input.becomeFirstResponder())
+                let draft = String(repeating: "保留中文草稿 👩🏽‍💻\n", count: 15)
+                input.insertText(draft)
+                try await wait("focus moves microphone to toolbar") { try abs(frame("agent-chat-voice").midY - frame("agent-chat-model").midY) < 3 }
+                #expect(editor(in: controller.view) === input && input.isFirstResponder && input.text == draft)
+                let order = ["agent-chat-attachments", "agent-chat-model", "agent-chat-commands", "agent-chat-phrases", "agent-chat-refresh", "agent-chat-down", "agent-chat-up", "agent-chat-voice"]
+                let frames = try order.map(frame)
+                let pinned = try ["agent-chat-attachments", "agent-chat-model", "agent-chat-down", "agent-chat-up", "agent-chat-voice"].map(frame)
+                let origin = controller.view.convert(CGPoint.zero, to: nil).x
+                for value in pinned {
+                    #expect(value.minX >= origin - 1 && value.maxX <= origin + width + 1)
+                }
+                if width >= 390 {
+                    for (left, right) in zip(frames, frames.dropFirst()) {
+                        #expect(left.maxX <= right.minX + 1)
+                    }
+                }
+                #expect(try #require(element("agent-chat-down", in: controller.view)).accessibilityActivate())
+                #expect(try #require(element("agent-chat-up", in: controller.view)).accessibilityActivate())
+                try await wait { fixture.nativeKeys == [.down, .up] }
+                #expect(input.text == draft)
+                #expect(input.resignFirstResponder())
+                try await wait("blur restores microphone") { try frame("agent-chat-voice").midY < frame("agent-chat-model").midY - 10 }
+                #expect(editor(in: controller.view) === input && input.text == draft)
+            }
+        }
+
+        private func element(_ id: String, in object: NSObject) -> NSObject? {
+            let identifier = NSSelectorFromString("accessibilityIdentifier")
+            if object.responds(to: identifier), object.perform(identifier)?.takeUnretainedValue() as? String == id {
+                return object
+            }
+            let elements = NSSelectorFromString("accessibilityElements")
+            if object.responds(to: elements) {
+                for child in object.perform(elements)?.takeUnretainedValue() as? [NSObject] ?? [] {
+                    if let found = element(id, in: child) {
+                        return found
+                    }
+                }
+            }
+            for child in (object as? UIView)?.subviews ?? [] {
+                if let found = element(id, in: child) {
+                    return found
+                }
+            }
+            return nil
         }
 
         @Test(arguments: [(320.0, 160.0), (320.0, 260.0), (390.0, 160.0), (390.0, 260.0)], [false, true])

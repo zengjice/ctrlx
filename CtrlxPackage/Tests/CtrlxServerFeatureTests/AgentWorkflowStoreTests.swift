@@ -146,6 +146,25 @@ struct AgentWorkflowStoreTests {
         #expect(try Data(contentsOf: f.file) == before)
     }
 
+    @Test
+    func chatNavigationReservationsFollowStartPauseEndAndReload() async throws {
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agent = f.instances[0]
+        try gate.checkChatNavigation(agent)
+        let run = try await start(f)
+        #expect(throws: AgentWorkflowError.self) { try gate.checkChatNavigation(agent) }
+        _ = try await f.store.update(runID: run.id) { $0.pause(reason: "test") }
+        #expect(throws: AgentWorkflowError.self) { try gate.checkChatNavigation(agent) }
+        let reloadedGate = AgentWorkflowInputGate()
+        let reloaded = AgentWorkflowStore(fileURL: f.file, hostID: f.hostID, inputGate: reloadedGate)
+        _ = try await reloaded.snapshot()
+        #expect(throws: AgentWorkflowError.self) { try reloadedGate.checkChatNavigation(agent) }
+        _ = try await f.store.update(runID: run.id) { $0.end() }
+        try gate.checkChatNavigation(agent)
+    }
+
     private struct Fixture: Sendable {
         let directory: URL
         let file: URL
@@ -156,11 +175,11 @@ struct AgentWorkflowStoreTests {
         let definition: AgentWorkflowDefinition
     }
 
-    private func fixture(completion: AgentWorkflowNode.Completion = .replyEnded) async throws -> Fixture {
+    private func fixture(completion: AgentWorkflowNode.Completion = .replyEnded, inputGate: AgentWorkflowInputGate? = nil) async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-tests-\(UUID())")
         let file = directory.appendingPathComponent("state/workflows.json")
         let hostID = UUID()
-        let store = AgentWorkflowStore(fileURL: file, hostID: hostID)
+        let store = AgentWorkflowStore(fileURL: file, hostID: hostID, inputGate: inputGate)
         let observations = ["Developer", "Reviewer"].enumerated().map { index, name in
             AgentWorkflowObservation(
                 pluginID: "codex",

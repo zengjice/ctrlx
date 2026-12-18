@@ -59,6 +59,13 @@ public struct AgentChatPendingMessage: Codable, Equatable, Sendable {
     }
 }
 
+/// The Host's observed navigation source, quoted unchanged by the clicking Viewer.
+public enum AgentChatNavigationSelection: Codable, Equatable, Sendable {
+    case native(serverPID: Int32, runtimeID: String, conversationID: String?)
+    case writer(String)
+    case terminal
+}
+
 public struct ManageAgentChat: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
 
@@ -71,6 +78,7 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         case interrupt
         case stageAttachments([DroppedFile])
         case insertCommand(String)
+        case navigate(TmuxKey)
         case text(AgentChatTextReference, offset: Int)
         case models(refresh: Bool, selection: AgentModelSelection?, expectedSelection: AgentModelSelection?, runtimeID: String?)
 
@@ -81,7 +89,8 @@ public struct ManageAgentChat: CommandSpec, Equatable {
                  .respond,
                  .interrupt,
                  .stageAttachments,
-                 .insertCommand: true
+                 .insertCommand,
+                 .navigate: true
             case let .models(_, selection, _, _): selection != nil
             default: false
             }
@@ -99,8 +108,9 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     /// Opt-in hints. A v2 peer that ignores them still returns a complete page.
     public let knownHistoryPage: UUID?
     public let measureOpen: Bool?
+    public let expectedNavigationSelection: AgentChatNavigationSelection?
 
-    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil, observesHistory: Bool? = nil, knownHistoryPage: UUID? = nil, measureOpen: Bool? = nil) {
+    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil, observesHistory: Bool? = nil, knownHistoryPage: UUID? = nil, measureOpen: Bool? = nil, expectedNavigationSelection: AgentChatNavigationSelection? = nil) {
         self.version = version
         self.target = target
         self.expectedHostID = expectedHostID
@@ -110,6 +120,7 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         self.observesHistory = observesHistory
         self.knownHistoryPage = knownHistoryPage
         self.measureOpen = measureOpen
+        self.expectedNavigationSelection = expectedNavigationSelection
     }
 
     public var commandType: CommandType {
@@ -137,6 +148,9 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var historyInvalidated: Bool?
     public var historyPageID: UUID?
     public var historyUnchanged: Bool?
+    /// Advertises bound navigation and its current eligibility; absent on older Hosts.
+    public var canNavigate: Bool?
+    public var navigationSelection: AgentChatNavigationSelection?
     /// Only explicitly supported Hosts can accept native input during a running turn.
     public var canSendWhileBusy: Bool?
     public var inputIssue: String?

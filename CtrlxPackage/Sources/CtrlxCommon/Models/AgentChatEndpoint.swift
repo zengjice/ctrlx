@@ -21,6 +21,11 @@ public struct AgentChatEndpoint {
     private let connected: @MainActor () -> Bool
     private let supported: @MainActor () -> Bool
     private let ready: @MainActor () -> Bool
+    private let navigate: (@MainActor (TmuxKey, AgentWorkflowInstance, AgentChatNavigationSelection, ContinuousClock.Instant) async throws -> Void)?
+    public var supportsNavigation: Bool {
+        navigate != nil
+    }
+
     private let perform: @MainActor (ManageAgentChat) async throws -> AgentChatResponse
 
     public var isConnected: Bool {
@@ -39,7 +44,7 @@ public struct AgentChatEndpoint {
         "agent.chat.mode." + id
     }
 
-    public init(id: String, title: String, workflowRoute: String? = nil, pane: @escaping @MainActor () -> PaneState? = { nil }, acknowledge: @escaping @MainActor (MarkHandled) -> Void = { _ in }, target: AgentChatTarget, connected: @escaping @MainActor () -> Bool, supported: @escaping @MainActor () -> Bool, ready: @escaping @MainActor () -> Bool = { true }, generation: @escaping @MainActor () -> UUID? = { nil }, perform: @escaping @MainActor (ManageAgentChat) async throws -> AgentChatResponse) {
+    public init(id: String, title: String, workflowRoute: String? = nil, pane: @escaping @MainActor () -> PaneState? = { nil }, acknowledge: @escaping @MainActor (MarkHandled) -> Void = { _ in }, target: AgentChatTarget, connected: @escaping @MainActor () -> Bool, supported: @escaping @MainActor () -> Bool, ready: @escaping @MainActor () -> Bool = { true }, generation: @escaping @MainActor () -> UUID? = { nil }, navigate: (@MainActor (TmuxKey, AgentWorkflowInstance, AgentChatNavigationSelection, ContinuousClock.Instant) async throws -> Void)? = nil, perform: @escaping @MainActor (ManageAgentChat) async throws -> AgentChatResponse) {
         self.id = id
         self.title = title
         self.workflowRoute = workflowRoute
@@ -51,6 +56,28 @@ public struct AgentChatEndpoint {
         self.ready = ready
         self.connectionGeneration = generation
         self.perform = perform
+        self.navigate = navigate
+    }
+
+    /// Native navigation follows the terminal input queue, independently of chat sends.
+    public func sendNavigation(_ key: TmuxKey, snapshot: AgentChatSnapshot, receivedAt: ContinuousClock.Instant) async throws {
+        let instance = snapshot.instance
+        guard
+            snapshot.canNavigate == true, snapshot.workflowID == nil, let selection = snapshot.navigationSelection,
+            key == .up || key == .down, isReady, isSupported, let navigate else {
+            throw AgentWorkflowError("Agent navigation is unavailable. Refresh the chat before trying again.")
+        }
+        guard
+            let pane, pane.paneId == instance.paneID, target.pluginID == instance.pluginID,
+            target.workspacePane.isSamePane(as: instance.workspacePane),
+            pane.workspaceIdentity?.isSamePane(as: instance.workspacePane) == true,
+            pane.agentSession?.pluginID == instance.pluginID,
+            pane.agentSession?.processRuntimeID == instance.processRuntimeID,
+            (pane.claudeSessionID ?? "") == instance.conversationID,
+            pane.currentPath == instance.workingDirectory else {
+            throw AgentWorkflowError("The Agent conversation changed. Refresh before continuing.")
+        }
+        try await navigate(key, instance, selection, receivedAt)
     }
 
     public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false, previousPage: AgentChatSnapshot? = nil, measureOpen: Bool = false) async throws -> AgentChatResponse {
@@ -97,7 +124,15 @@ public struct AgentChatEndpoint {
                     print("Could not synchronize the viewed Agent reply: \(error)")
                 }
             }
-        }, target: target, connected: { connection.isHostConnected }, supported: { connection.relayClient.hostAgentChatVersion == AgentChatWire.version }, ready: { connection.relayClient.hasReceivedSessionState }, generation: { connection.relayClient.fileTransferEpoch }) { request in
+        }, target: target, connected: { connection.isHostConnected }, supported: { connection.relayClient.hostAgentChatVersion == AgentChatWire.version }, ready: { connection.relayClient.hasReceivedSessionState }, generation: { connection.relayClient.fileTransferEpoch }, navigate: { key, instance, selection, _ in
+            let request = ManageAgentChat(.navigate(key), target: target, expectedHostID: instance.hostID, expectedInstance: instance, expectedNavigationSelection: selection)
+            let epoch = connection.relayClient.fileTransferEpoch
+            let response = try await connection.relayClient.sendCommand(request, paneId: pane.paneId, timeout: 15).get()
+            guard epoch == connection.relayClient.fileTransferEpoch, connection.isHostConnected else { throw AgentWorkflowError("The Host connection changed.") }
+            guard response.agentChat?.hostID == instance.hostID, response.agentChat?.version == AgentChatWire.version else {
+                throw AgentWorkflowError("The Host did not confirm Agent navigation. Refresh before continuing.")
+            }
+        }) { request in
             let epoch = connection.relayClient.fileTransferEpoch
             let response = try await connection.relayClient.sendCommand(request, paneId: pane.paneId, timeout: 60).get()
             guard epoch == connection.relayClient.fileTransferEpoch, connection.isHostConnected else {

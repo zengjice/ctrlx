@@ -2953,6 +2953,24 @@ native row. The preview never enters history, the page cache or read receipts.
 A rejected or unconfirmed send restores the submitted input. A missing receipt
 permits checking the existing UUID only and never triggers a second send.
 
+Without editor focus, Attachments and Voice flank the input row. Focus moves
+these controls to the toolbar's outer ends while preserving the native editor,
+draft, picker and recorder. Model & Effort leads the toolbar's remaining controls;
+Down and Up use the bound Chat navigation operation and the Host terminal queue.
+The Host rechecks the original process/conversation after queueing and checks
+Workflow ownership atomically at launch, preserving workspace and restart guards.
+A snapshot's optional `canNavigate` advertises support and current eligibility.
+Its `navigationSelection` retains the observed native thread (including an explicitly
+unselected initial thread) or unique main writer. Each click quotes this value in
+`expectedNavigationSelection`, across local UI queues and remote command queues;
+the Host checks that same value after discovery, inside the terminal queue and at
+launch. A changed selection rejects the old key without retrying it. Missing selection
+evidence disables navigation on updated Viewers and is rejected by updated Hosts;
+other Chat operations keep their existing v2 compatibility. Native
+navigation accepts a verified draft caret without relaxing automatic-submission
+rules. It does not move chat history, submit a draft or revoke a Workflow write. Narrow toolbars keep these outer controls visible and let
+the middle quick actions scroll horizontally.
+
 Read-only Chat requests resolve one persistent pane and inspect its current
 process, native identity and input state. Overlapping reads of that target can
 share discovery. The Host independently checks the binding and working directory

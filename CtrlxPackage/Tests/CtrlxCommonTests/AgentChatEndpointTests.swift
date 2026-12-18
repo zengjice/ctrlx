@@ -144,3 +144,71 @@ extension AgentChatEndpointTests {
         }
     }
 }
+
+extension AgentChatEndpointTests {
+    @Test
+    func nativeDirectionsRequireCurrentPaneAndConnection() async throws {
+        let workspace = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 42, processRuntimeID: "runtime", workspacePane: workspace, paneID: "%1", conversationID: "native", displayName: "dev", workingDirectory: "/repo", capabilities: nil, readiness: .busy)
+        var pane = PaneState(paneId: "%1", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: "codex", processRuntimeID: "runtime"), claudeSessionID: "native")
+        pane.workspaceIdentity = workspace
+        let target = try #require(AgentChatEndpoint.target(pane: pane))
+        var connected = true
+        var keys: [TmuxKey] = []
+        var snapshot = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+        snapshot.canNavigate = true
+        snapshot.navigationSelection = .writer(instance.conversationID)
+        let receivedAt = ContinuousClock.now
+        let endpoint = AgentChatEndpoint(id: "route", title: "dev", pane: { pane }, target: target, connected: { connected }, supported: { true }, navigate: { key, source, selection, receipt in
+            #expect(source == instance && receipt == receivedAt)
+            #expect(selection == .writer(instance.conversationID))
+            keys.append(key)
+        }) { _ in
+            Issue.record("Native keys must use the terminal path")
+            return .init(hostID: instance.hostID)
+        }
+        try await endpoint.sendNavigation(.down, snapshot: snapshot, receivedAt: receivedAt)
+        try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt)
+        #expect(keys == [.down, .up])
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.enter, snapshot: snapshot, receivedAt: receivedAt) }
+        connected = false
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt) }
+        connected = true
+        pane.agentSession?.processRuntimeID = "replacement"
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt) }
+        pane.agentSession?.processRuntimeID = instance.processRuntimeID
+        pane.claudeSessionID = "replacement"
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt) }
+        pane.claudeSessionID = instance.conversationID
+        snapshot.canNavigate = nil
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt) }
+        snapshot.canNavigate = true
+        snapshot.navigationSelection = .writer(instance.conversationID)
+        snapshot.navigationSelection = nil
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt) }
+        snapshot.navigationSelection = .writer(instance.conversationID)
+        snapshot.workflowID = UUID()
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: receivedAt) }
+        #expect(keys.count == 2)
+    }
+}
+
+extension AgentChatEndpointTests {
+    @Test(arguments: ["codex", "traex", "antigravity"])
+    func firstConversationNavigationNormalizesMissingID(plugin: String) async throws {
+        let workspace = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: plugin, processID: 42, processRuntimeID: "runtime", workspacePane: workspace, paneID: "%1", conversationID: "", displayName: "test", workingDirectory: "/repo", capabilities: nil, readiness: .unavailable)
+        var pane = PaneState(paneId: "%1", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: plugin, processRuntimeID: "runtime"), claudeSessionID: nil)
+        pane.workspaceIdentity = workspace
+        var keys: [TmuxKey] = []
+        var snapshot = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+        snapshot.canNavigate = true
+        snapshot.navigationSelection = .writer(instance.conversationID)
+        let endpoint = try AgentChatEndpoint(id: "test", title: "test", pane: { pane }, target: #require(AgentChatEndpoint.target(pane: pane)), connected: { true }, supported: { true }, navigate: { key, _, _, _ in keys.append(key) }) { _ in .init(hostID: instance.hostID) }
+        try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: .now)
+        try await endpoint.sendNavigation(.down, snapshot: snapshot, receivedAt: .now)
+        pane.claudeSessionID = "allocated"
+        await #expect(throws: AgentWorkflowError.self) { try await endpoint.sendNavigation(.up, snapshot: snapshot, receivedAt: .now) }
+        #expect(keys == [.up, .down])
+    }
+}

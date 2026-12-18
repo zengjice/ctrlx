@@ -22,6 +22,7 @@ final class AgentWorkflowInputGate: Sendable {
     private enum RestartPhase { case preparing, exiting }
 
     private struct State {
+        var workflowAgents: Set<AgentID> = []
         var generations: [String: UInt64] = [:]
         var tails: [String: Tail] = [:]
         var restarts: [String: RestartPhase] = [:]
@@ -29,6 +30,28 @@ final class AgentWorkflowInputGate: Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func reserveWorkflowAgents(_ agents: Set<AgentID>) {
+        state.withLock { $0.workflowAgents = agents }
+    }
+
+    func checkChatNavigation(_ instance: AgentWorkflowInstance) throws {
+        try performChatNavigation(instance, write: { })
+    }
+
+    /// Chat navigation never revokes a Workflow's prepared write.
+    func performChatNavigation(_ instance: AgentWorkflowInstance, write: () throws -> Void) throws {
+        try state.withLockUnchecked { state in
+            guard !state.workflowAgents.contains(instance.agentID) else {
+                throw AgentWorkflowError("A Workflow is using this Agent. Use its Terminal for manual input.")
+            }
+            guard state.restarts[instance.paneID] == nil else { throw Self.rejectedInput }
+            if let receivedAt = Self.receivedAt, let lastExit = state.lastExit[instance.paneID], receivedAt <= lastExit {
+                throw Self.rejectedInput
+            }
+            try write()
+        }
+    }
 
     func claim(paneID: String) -> Claim {
         state.withLock { .init(paneID: paneID, generation: $0.generations[paneID, default: 0]) }
@@ -55,6 +78,15 @@ final class AgentWorkflowInputGate: Sendable {
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt) { _ in try await operation() }
+    }
+
+    func chatNavigation<Value: Sendable>(
+        _ instance: AgentWorkflowInstance,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await enqueue(paneID: instance.paneID, invalidatesGeneration: true, receivedAt: Self.receivedAt, navigationAgent: instance.agentID) { _ in
+            try await operation()
+        }
     }
 
     func workflow<Value: Sendable>(
@@ -114,10 +146,14 @@ final class AgentWorkflowInputGate: Sendable {
         paneID: String,
         invalidatesGeneration: Bool = false,
         receivedAt: ContinuousClock.Instant? = nil,
+        navigationAgent: AgentID? = nil,
         operation: @escaping @Sendable (Claim) async throws -> Value
     ) async throws -> Value {
         let id = UUID()
         let work = try state.withLock { state in
+            if let navigationAgent, state.workflowAgents.contains(navigationAgent) {
+                throw AgentWorkflowError("A Workflow is using this Agent. Use its Terminal for manual input.")
+            }
             if let receivedAt {
                 if let previousExit = state.lastExit[paneID], receivedAt <= previousExit {
                     throw Self.rejectedInput

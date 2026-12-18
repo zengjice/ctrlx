@@ -4869,7 +4869,7 @@ struct AgentWorkflowNativeEventsTests {
         let receiptSnapshot = LockIsolated<AgentWorkflowArchive?>(nil)
         let identities = AgentSessionIdentityClient(load: { _ in nil }, recoverySource: { _, _, _ in nil }, save: { _ in false }, invalidate: { _ in }, isInvalidated: { _ in false }, runtimeID: { _ in f.instance.processRuntimeID }, codexOwnsSession: { _, _, id in
             id == conversation
-        }, codexSessionID: { _, _ in conversation })
+        }, codexNavigationSessionID: { _, _ in nil }, codexNavigationSessionIDAtLaunch: { _, _ in nil }, codexSessionID: { _, _ in conversation })
         let service = AgentWorkflowService(store: f.store, scan: { previous in
             var live = try #require(previous.first)
             let scan = scans.withValue { $0 += 1

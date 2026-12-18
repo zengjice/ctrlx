@@ -108,3 +108,40 @@ extension AgentChatProtocolTests {
         #expect(AgentChatHostTiming.milliseconds(.seconds(1) + .milliseconds(125)) == 1_125)
     }
 }
+
+extension AgentChatProtocolTests {
+    @Test
+    func boundNavigationRetainsSourceAndRequiresAnExplicitCapability() throws {
+        let workspace = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: "codex", processID: 42, processRuntimeID: "runtime", workspacePane: workspace, paneID: "%1", conversationID: "native", displayName: "test", workingDirectory: "/repo", capabilities: nil, readiness: .ready)
+        let request = ManageAgentChat(.navigate(.up), target: .init(workspacePane: workspace, pluginID: "codex", conversationID: "native"), expectedHostID: instance.hostID, expectedInstance: instance)
+        let decoded = try JSONDecoder().decode(ManageAgentChat.self, from: JSONEncoder().encode(request))
+        #expect(decoded == request && decoded.operation.isMutation)
+        var snapshot = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+        #expect(try JSONDecoder().decode(AgentChatSnapshot.self, from: JSONEncoder().encode(snapshot)).canNavigate == nil)
+        snapshot.canNavigate = true
+        #expect(try JSONDecoder().decode(AgentChatSnapshot.self, from: JSONEncoder().encode(snapshot)).canNavigate == true)
+    }
+}
+
+extension AgentChatProtocolTests {
+    @Test(arguments: [AgentChatNavigationSelection.native(serverPID: 124, runtimeID: "native", conversationID: "A"), .native(serverPID: 124, runtimeID: "native", conversationID: nil), .writer("A"), .writer(""), .terminal])
+    func navigationSelectionIsQuotedAndDistinguishesMissingEvidence(selection: AgentChatNavigationSelection) throws {
+        let request = ManageAgentChat(.navigate(.up), target: target, expectedNavigationSelection: selection)
+        let encoded = try JSONEncoder().encode(request)
+        #expect(try JSONDecoder().decode(ManageAgentChat.self, from: encoded).expectedNavigationSelection == selection)
+        var legacyRequest = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacyRequest.removeValue(forKey: "expectedNavigationSelection")
+        #expect(try JSONDecoder().decode(ManageAgentChat.self, from: JSONSerialization.data(withJSONObject: legacyRequest)).expectedNavigationSelection == nil)
+        let instance = AgentWorkflowInstance(hostID: UUID(), pluginID: target.pluginID, processID: 42, processRuntimeID: "runtime", workspacePane: target.workspacePane, paneID: "%1", conversationID: "", displayName: "test", workingDirectory: "/repo", capabilities: nil, readiness: .ready)
+        var snapshot = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+        snapshot.canNavigate = true
+        snapshot.navigationSelection = selection
+        let data = try JSONEncoder().encode(snapshot)
+        #expect(try JSONDecoder().decode(AgentChatSnapshot.self, from: data).navigationSelection == selection)
+        var legacySnapshot = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacySnapshot.removeValue(forKey: "navigationSelection")
+        let legacy = try JSONDecoder().decode(AgentChatSnapshot.self, from: JSONSerialization.data(withJSONObject: legacySnapshot))
+        #expect(legacy.canNavigate == true && legacy.navigationSelection == nil)
+    }
+}

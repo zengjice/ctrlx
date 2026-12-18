@@ -1414,6 +1414,7 @@ actor AgentWorkflowStore {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             let empty = AgentWorkflowArchive(hostID: hostID)
             archive = empty
+            inputGate?.reserveWorkflowAgents([])
             return empty
         }
         var loaded = try JSONDecoder().decode(AgentWorkflowArchive.self, from: Data(contentsOf: fileURL))
@@ -1568,6 +1569,7 @@ actor AgentWorkflowStore {
             }
         }
         archive = updated
+        inputGate?.reserveWorkflowAgents(Set(updated.runs.filter { !$0.status.isTerminal }.flatMap(\.instances).map(\.agentID)))
         automaticResumeClaims = claims.filter { failedIDs.contains($0.key) }
         resumedInputs = resumedInputs.filter { id, saved in
             updated.runs.contains { $0.id == id && !$0.status.isTerminal && $0.controlRevision == saved.controlRevision && $0.round == saved.round }

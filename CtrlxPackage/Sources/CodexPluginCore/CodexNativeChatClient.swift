@@ -65,6 +65,8 @@ public struct CodexNativeChatReceipt: Decodable, Sendable {
 @DependencyClient
 public struct CodexNativeChatClient: Sendable {
     public var binding: @Sendable (_ processID: Int32, _ runtimeID: String) async -> CodexNativeChatBinding?
+    /// Synchronous recheck at the terminal process-launch boundary.
+    public var bindingAtLaunch: @Sendable (_ processID: Int32, _ runtimeID: String) -> CodexNativeChatBinding?
     public var submit: @Sendable (
         _ instance: AgentWorkflowInstance, _ id: UUID, _ file: URL,
         _ beforeWrite: @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void
@@ -74,7 +76,7 @@ public struct CodexNativeChatClient: Sendable {
 extension CodexNativeChatClient: DependencyKey {
     public static let liveValue = Self(binding: { processID, runtimeID in
         await CodexNativeChatBindingReader.shared.read(processID, runtimeID)
-    }, submit: { instance, id, file, beforeWrite in
+    }, bindingAtLaunch: { CodexNativeChatBinding.read(processID: $0, runtimeID: $1) }, submit: { instance, id, file, beforeWrite in
         guard let launcher = CodexNativeChatLaunch.launcherPath else {
             return .init(state: .notSent, issue: "The native Chat launcher is unavailable.")
         }
@@ -92,7 +94,7 @@ extension CodexNativeChatClient: DependencyKey {
         return receipt
     })
 
-    public static let testValue = Self(binding: { _, _ in nil }, submit: { _, _, _, _ in
+    public static let testValue = Self(binding: { _, _ in nil }, bindingAtLaunch: { _, _ in nil }, submit: { _, _, _, _ in
         throw AgentWorkflowError("Native Chat submission is not configured.")
     })
 }

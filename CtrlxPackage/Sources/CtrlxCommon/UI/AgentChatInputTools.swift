@@ -45,7 +45,12 @@ struct AgentChatImagePaste {
 
 /// These controls edit the local draft; native commands explicitly return to TUI.
 @MainActor
-struct AgentChatInputTools: View {
+struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation: View>: View {
+    let isEditing: Bool
+    let editor: Editor
+    let model: Model
+    let refresh: Refresh
+    let navigation: Navigation
     @Binding var text: String
     let endpoint: AgentChatEndpoint
     let instance: AgentWorkflowInstance?
@@ -80,7 +85,12 @@ struct AgentChatInputTools: View {
     #endif
     @Dependency(FileBrowserUploadReader.self) private var reader
 
-    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil) {
+    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil, isEditing: Bool = false, @ViewBuilder editor: () -> Editor, @ViewBuilder model: () -> Model, @ViewBuilder refresh: () -> Refresh, @ViewBuilder navigation: () -> Navigation) {
+        self.isEditing = isEditing
+        self.editor = editor()
+        self.model = model()
+        self.refresh = refresh()
+        self.navigation = navigation()
         self._text = text
         self.endpoint = endpoint
         self.instance = instance
@@ -96,78 +106,42 @@ struct AgentChatInputTools: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
-            Menu {
-                Button("Choose Files…") { presentPicker(forPhotos: false) }
-                Button { presentPicker(forPhotos: true) } label: { Label("Choose Photos…", symbol: .photo) }
-            } label: {
-                Label("Attachments", symbol: .plus)
-                    .opacity(busy ? 0 : 1)
-                    .overlay {
-                        if busy {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-            }
-            .frame(width: toolSize, height: toolSize)
-            .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-attachments")
-            Button {
-                if voice.phase == .idle {
-                    guard let instance else { return }
-                    recordingScope = .init(instance: instance, draftID: draftID)
+        VStack(spacing: 6) {
+            HStack(alignment: .bottom, spacing: 0) {
+                if !isEditing {
+                    attachments
                 }
-                voice.toggleRecording(context: .init(paneMetadata: [endpoint.title], inputDraft: text), correctionSelection: correction?.selection) {
-                    isVisible && enabled && recordingScope?.matches(instance, draftID: draftID) == true
+                editor
+                if !isEditing {
+                    microphone
                 }
-            } label: {
-                Label(voice.isRecording ? "Finish Voice Input" : "Voice Input", symbol: .mic)
-                    .foregroundStyle(voice.isRecording ? Color.red : .primary)
             }
-            .frame(width: toolSize, height: toolSize)
-            .disabled(!enabled && voice.phase == .idle)
-            .accessibilityIdentifier("agent-chat-voice")
-            Group {
-                #if os(iOS)
-                    Button { presentQuickAction(.commands) } label: {
-                        Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands")
+            GeometryReader { geometry in
+                let navigationWidth = navigationSize * 2
+                let remaining = max(0, geometry.size.width - navigationWidth - (isEditing ? toolSize * 2 : 0))
+                let actionWidth = toolSize * 2 + navigationSize
+                let modelWidth = max(32, remaining - actionWidth)
+                HStack(spacing: 0) {
+                    if isEditing {
+                        attachments
                     }
-                #else
-                    Menu {
-                        ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: endpoint.target.pluginID))) { section in
-                            Section(section.id == .sessionActions ? "Session Actions" : "Native Commands") {
-                                ForEach(section.commands) { command in
-                                    Button(command.text) { insertCommand(command) }
-                                        .accessibilityHint("Insert into Terminal, then run it there.")
-                                }
-                            }
+                    model.frame(width: modelWidth, alignment: .leading)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 0) { commands
+                            quickPhrases
+                            refresh
                         }
-                    } label: { Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands") }
-                #endif
-            }
-            .frame(width: toolSize, height: toolSize)
-            .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-commands")
-            Group {
-                #if os(iOS)
-                    Button { presentQuickAction(.phrases) } label: {
-                        Label("Quick Phrases", symbol: .textBubbleFill)
                     }
-                #else
-                    Menu {
-                        if let issue = sharedPhrases?.loadError {
-                            Text(issue)
-                        }
-                        if phrases.isEmpty {
-                            Text("No saved phrases")
-                        }
-                        ForEach(phrases) { phrase in
-                            Button(phrase.text) { append(phrase.text) }
-                        }
-                    } label: { Label("Quick Phrases", symbol: .textBubbleFill) }
-
-                #endif
+                    .scrollDisabled(remaining >= modelWidth + actionWidth)
+                    .scrollIndicators(.hidden)
+                    .frame(width: max(0, remaining - modelWidth))
+                    navigation
+                    if isEditing {
+                        microphone
+                    }
+                }
             }
-            .frame(width: toolSize, height: toolSize)
-            .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-phrases")
+            .frame(height: 44)
         }
         .labelStyle(.iconOnly).buttonStyle(.plain)
         .controlSize(.small)
@@ -234,6 +208,97 @@ struct AgentChatInputTools: View {
             )
             .id(selection.id)
         }
+        #endif
+    }
+
+    private var attachments: some View {
+        Menu {
+            Button("Choose Files…") { presentPicker(forPhotos: false) }
+            Button { presentPicker(forPhotos: true) } label: { Label("Choose Photos…", symbol: .photo) }
+        } label: {
+            Label("Attachments", symbol: .plus)
+                .opacity(busy ? 0 : 1)
+                .overlay {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+        }
+        .frame(width: toolSize, height: toolSize)
+        .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-attachments")
+    }
+
+    private var microphone: some View {
+        Button {
+            if voice.phase == .idle {
+                guard let instance else { return }
+                recordingScope = .init(instance: instance, draftID: draftID)
+            }
+            voice.toggleRecording(context: .init(paneMetadata: [endpoint.title], inputDraft: text), correctionSelection: correction?.selection) {
+                isVisible && enabled && recordingScope?.matches(instance, draftID: draftID) == true
+            }
+        } label: {
+            Label(voice.isRecording ? "Finish Voice Input" : "Voice Input", symbol: .mic)
+                .foregroundStyle(voice.isRecording ? Color.red : .primary)
+        }
+        .frame(width: toolSize, height: toolSize)
+        .disabled(!enabled && voice.phase == .idle)
+        .accessibilityIdentifier("agent-chat-voice")
+    }
+
+    private var commands: some View {
+        Group {
+            #if os(iOS)
+                Button { presentQuickAction(.commands) } label: {
+                    Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands")
+                }
+            #else
+                Menu {
+                    ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: endpoint.target.pluginID))) { section in
+                        Section(section.id == .sessionActions ? "Session Actions" : "Native Commands") {
+                            ForEach(section.commands) { command in
+                                Button(command.text) { insertCommand(command) }
+                                    .accessibilityHint("Insert into Terminal, then run it there.")
+                            }
+                        }
+                    }
+                } label: { Text("/").font(.body.monospaced().bold()).accessibilityLabel("Agent Commands") }
+            #endif
+        }
+        .frame(width: toolSize, height: toolSize)
+        .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-commands")
+    }
+
+    private var quickPhrases: some View {
+        Group {
+            #if os(iOS)
+                Button { presentQuickAction(.phrases) } label: {
+                    Label("Quick Phrases", symbol: .textBubbleFill)
+                }
+            #else
+                Menu {
+                    if let issue = sharedPhrases?.loadError {
+                        Text(issue)
+                    }
+                    if phrases.isEmpty {
+                        Text("No saved phrases")
+                    }
+                    ForEach(phrases) { phrase in
+                        Button(phrase.text) { append(phrase.text) }
+                    }
+                } label: { Label("Quick Phrases", symbol: .textBubbleFill) }
+
+            #endif
+        }
+        .frame(width: toolSize, height: toolSize)
+        .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-phrases")
+    }
+
+    private var navigationSize: CGFloat {
+        #if os(iOS)
+            44
+        #else
+            24
         #endif
     }
 

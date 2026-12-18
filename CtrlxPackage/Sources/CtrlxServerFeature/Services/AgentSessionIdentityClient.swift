@@ -44,6 +44,8 @@ struct AgentSessionIdentityClient: Sendable {
     var isInvalidated: @Sendable (_ paneID: UUID) async -> Bool = { _ in false }
     var runtimeID: @Sendable (_ processID: String) -> String? = { _ in nil }
     var codexOwnsSession: @Sendable (_ processID: String, _ runtimeID: String, _ conversationID: String) async -> Bool = { _, _, _ in false }
+    var codexNavigationSessionID: @Sendable (_ processID: String, _ runtimeID: String) async -> String? = { _, _ in nil }
+    var codexNavigationSessionIDAtLaunch: @Sendable (_ processID: String, _ runtimeID: String) -> String? = { _, _ in nil }
     var codexSessionID: @Sendable (_ processID: String, _ runtimeID: String) async -> String? = { _, _ in nil }
 }
 
@@ -84,7 +86,7 @@ extension AgentSessionIdentityClient {
 }
 
 extension AgentSessionIdentityClient: DependencyKey {
-    static let previewValue = Self(load: { _ in nil }, recoverySource: { _, _, _ in nil }, save: { _ in false }, invalidate: { _ in }, isInvalidated: { _ in false }, runtimeID: { _ in nil }, codexOwnsSession: { _, _, _ in false }, codexSessionID: { _, _ in nil })
+    static let previewValue = Self(load: { _ in nil }, recoverySource: { _, _, _ in nil }, save: { _ in false }, invalidate: { _ in }, isInvalidated: { _ in false }, runtimeID: { _ in nil }, codexOwnsSession: { _, _, _ in false }, codexNavigationSessionID: { _, _ in nil }, codexNavigationSessionIDAtLaunch: { _, _ in nil }, codexSessionID: { _, _ in nil })
     static let testValue: Self = previewValue
 
     static let liveValue: Self = diskBacked(stateRoot: {
@@ -107,6 +109,8 @@ extension AgentSessionIdentityClient: DependencyKey {
             isInvalidated: { await storage.isInvalidated($0) },
             runtimeID: { processRuntimeID($0) },
             codexOwnsSession: { await codex.ownsSession(processID: $0, runtimeID: $1, conversationID: $2) },
+            codexNavigationSessionID: { await codex.navigationSessionID(processID: $0, runtimeID: $1) },
+            codexNavigationSessionIDAtLaunch: { codex.navigationSessionIDAtLaunch(processID: $0, runtimeID: $1) },
             codexSessionID: { await codex.sessionID(processID: $0, runtimeID: $1) }
         )
     }

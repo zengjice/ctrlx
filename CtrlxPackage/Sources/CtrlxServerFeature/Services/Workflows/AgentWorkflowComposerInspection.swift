@@ -145,7 +145,7 @@ enum AgentWorkflowComposerInspection {
         instance.inputIssue = inspection.issue
     }
 
-    static func inspect(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true) -> (readiness: AgentWorkflowReadiness, issue: String?) {
+    static func inspect(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true, forNavigation: Bool = false) -> (readiness: AgentWorkflowReadiness, issue: String?) {
         if capture.inCopyMode {
             return (.unavailable, "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again.")
         }
@@ -158,7 +158,7 @@ enum AgentWorkflowComposerInspection {
             capture.cursorY >= 0, capture.cursorY < capture.height else {
             return (.unavailable, "The terminal snapshot has invalid dimensions or cursor coordinates. Open the Agent tab and try again.")
         }
-        guard capture.cursorX == composer.prompt.count || (composer.allowsLeadingWhitespace && capture.cursorX >= composer.prompt.count && capture.cursorX < capture.width) else {
+        guard capture.cursorX >= 0, capture.cursorX < capture.width, forNavigation || capture.cursorX == composer.prompt.count || (composer.allowsLeadingWhitespace && capture.cursorX >= composer.prompt.count && capture.cursorX < capture.width) else {
             return (.unavailable, "The cursor is not at the start of the Agent input. Check its tab for an unsent draft or an open dialog.")
         }
         let rows = capture.ansi.components(separatedBy: "\n")
@@ -179,20 +179,56 @@ enum AgentWorkflowComposerInspection {
                 return character == "\0" || character == "\u{a0}" ? " " : character
             }) ?? ""
         }
-        let row = capture.cursorY
+        func isRule(_ index: Int) -> Bool {
+            guard index >= 0, index < capture.height else { return false }
+            let value = text(index)
+            return value.count >= capture.width - 1 && value.allSatisfy { $0 == "─" }
+        }
+        let navigationBottom = forNavigation && composer.enclosedByRules ? ((capture.cursorY + 1)..<min(capture.height, capture.cursorY + 17)).first(where: isRule) : nil
+        func isTitledTopRule(before row: Int, bottomRow: Int?) -> Bool {
+            guard
+                composer.allowsTitleInTopRule, row > 0,
+                let top = terminal.getLine(row: row - 1), let bottomRow,
+                let bottom = terminal.getLine(row: bottomRow) else { return false }
+            guard
+                [0, capture.width - 1].allSatisfy({ column in
+                    terminal.getCharacter(for: top[column]) == "─" && top[column].attribute == bottom[0].attribute
+                }) else { return false }
+            let value = text(row - 1)
+            let leading = value.prefix(while: { $0 == "─" }).count
+            let trailing = value.reversed().prefix(while: { $0 == "─" }).count
+            let title = value.dropFirst(leading).dropLast(trailing)
+            return title.first == " " && title.last == " " && title.contains(where: { !$0.isWhitespace })
+        }
+        let row: Int
+        if forNavigation, composer.enclosedByRules {
+            row = (max(0, capture.cursorY - 16)...capture.cursorY).reversed().first { index in
+                let value = text(index)
+                return (value == composer.prompt.trimmingCharacters(in: .whitespaces) || value.hasPrefix(composer.prompt))
+                    && (index..<capture.cursorY).allSatisfy { !isRule($0) }
+                    && navigationBottom != nil
+                    && (isRule(index - 1) || isTitledTopRule(before: index, bottomRow: navigationBottom))
+            } ?? capture.cursorY
+        } else {
+            row = capture.cursorY
+        }
         let line = text(row)
         if !capture.cursorVisible {
             // Claude draws its caret as an inverse blank instead of showing
             // the terminal cursor. A hidden cursor alone is not readiness.
             guard
-                composer.drawsInverseCursor, let cells = terminal.getLine(row: row),
+                composer.drawsInverseCursor, let cells = terminal.getLine(row: capture.cursorY),
                 capture.cursorX < capture.width,
                 terminal.getCharacter(for: cells[capture.cursorX]) == " ",
                 cells[capture.cursorX].attribute.style.contains(.inverse) else {
                 return (.unavailable, "The Agent's input cursor is not visible. Check its tab for startup or an open dialog.")
             }
         }
-        let prefix = String(line.prefix(capture.cursorX)).padding(toLength: capture.cursorX, withPad: " ", startingAt: 0)
+        let promptColumn = forNavigation ? (composer.allowsLeadingWhitespace ? line.prefix(while: { $0 == " " }).count : 0) + composer.prompt.count : capture.cursorX
+        if forNavigation, row == capture.cursorY, capture.cursorX < promptColumn {
+            return (.unavailable, "The cursor is outside the Agent input.")
+        }
+        let prefix = String(line.prefix(promptColumn)).padding(toLength: promptColumn, withPad: " ", startingAt: 0)
         let matchesInset = composer.allowsLeadingWhitespace && prefix.hasSuffix(composer.prompt)
             && prefix.dropLast(composer.prompt.count).allSatisfy { $0 == " " }
         guard matchesInset || (!composer.allowsLeadingWhitespace && (line == composer.prompt.trimmingCharacters(in: .whitespaces) || line.hasPrefix(composer.prompt))) else {
@@ -204,28 +240,10 @@ enum AgentWorkflowComposerInspection {
             }
         }
         if composer.enclosedByRules {
-            func isRule(_ index: Int) -> Bool {
-                guard index >= 0, index < capture.height else { return false }
-                let value = text(index)
-                return value.count >= capture.width - 1 && value.allSatisfy { $0 == "─" }
+            let bottomRow = forNavigation ? navigationBottom : row + 1
+            guard bottomRow.map(isRule) == true, isRule(row - 1) || isTitledTopRule(before: row, bottomRow: bottomRow) else {
+                return (forNavigation ? .unavailable : .draft, nil)
             }
-            func isTitledTopRule() -> Bool {
-                guard
-                    composer.allowsTitleInTopRule, row > 0,
-                    let top = terminal.getLine(row: row - 1), let bottom = terminal.getLine(row: row + 1) else { return false }
-                // Claude places the title inside the rule, with the same
-                // border styling at both edges as the solid lower rule.
-                guard
-                    [0, capture.width - 1].allSatisfy({ column in
-                        terminal.getCharacter(for: top[column]) == "─" && top[column].attribute == bottom[0].attribute
-                    }) else { return false }
-                let value = text(row - 1)
-                let leading = value.prefix(while: { $0 == "─" }).count
-                let trailing = value.reversed().prefix(while: { $0 == "─" }).count
-                let title = value.dropFirst(leading).dropLast(trailing)
-                return title.first == " " && title.last == " " && title.contains(where: { !$0.isWhitespace })
-            }
-            guard isRule(row + 1), isRule(row - 1) || isTitledTopRule() else { return (.draft, nil) }
         }
         if composer.enclosedByLeftBorder {
             // OpenCode's textarea has padding above/below it, followed by an
@@ -255,7 +273,10 @@ enum AgentWorkflowComposerInspection {
                 return (.draft, nil)
             }
         }
-        let body = String(line.dropFirst(capture.cursorX)).trimmingCharacters(in: .whitespaces)
+        if forNavigation, capture.cursorY > row {
+            return (.draft, nil)
+        }
+        let body = String(line.dropFirst(promptColumn)).trimmingCharacters(in: .whitespaces)
         if let placeholder = composer.placeholderPrefix, !body.isEmpty {
             guard body.hasPrefix(placeholder), let color = composer.placeholderForeground, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
             for column in capture.cursorX..<capture.width {
