@@ -24,13 +24,11 @@ extension WorkspaceAgentProcessClient: DependencyKey {
 
 private actor WorkspaceAgentProcessReader {
     @Dependency(ProcessRunner.self) private var processes
-    private var versions: [String: (modified: Date?, size: UInt64, value: String)] = [:]
+    private var versions: [String: (file: WorkspaceAgentExecutableFile?, value: String)] = [:]
 
     func version(_ executable: String) async -> String? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: executable)
-        let modified = attributes?[.modificationDate] as? Date
-        let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
-        if let known = versions[executable], known.modified == modified, known.size == size {
+        let file = WorkspaceAgentExecutableFile(executable)
+        if let known = versions[executable], known.file == file {
             return known.value
         }
         do {
@@ -39,8 +37,8 @@ private actor WorkspaceAgentProcessReader {
             let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             let traexInstallation = lines.count == 2 && lines[0].hasPrefix("traecli ") && lines[1].hasPrefix("installation: ")
             let value = result.isSuccess && !text.isEmpty && text.count <= 100 && (lines.count == 1 || traexInstallation) ? lines[0] : nil
-            if let value {
-                versions[executable] = (modified, size, value)
+            if let value, WorkspaceAgentExecutableFile(executable) == file {
+                versions[executable] = (file, value)
             } else {
                 versions[executable] = nil
             }
@@ -55,9 +53,14 @@ private actor WorkspaceAgentProcessReader {
         if URL(fileURLWithPath: startup.executable).lastPathComponent == "opencode", startup.parsed.environment["OPENCODE_CONFIG_CONTENT"]?.isEmpty == false {
             throw WorkspaceRecoveryError("OpenCode inline configuration cannot be recorded safely. Use a configuration file before Fork or Resume.")
         }
+        let file = WorkspaceAgentExecutableFile(startup.executable)
+        let image = WorkspaceAgentExecutableFile.mappedImage(processID, executable: startup.executable)
         let cliVersion = await version(startup.executable)
+        let processVersion = file != nil && file == image
+            && WorkspaceAgentExecutableFile(startup.executable) == file
+            && WorkspaceAgentExecutableFile.mappedImage(processID, executable: startup.executable) == image ? cliVersion : nil
         try verifyProcess(processID, runtimeID)
-        return invocation(startup, version: cliVersion)
+        return invocation(startup, version: cliVersion, processVersion: processVersion)
     }
 
     func modelContext(processID: String, runtimeID: String, directory: String, discoveryCommand: String?) async throws -> AgentModelContext {
@@ -74,8 +77,8 @@ private actor WorkspaceAgentProcessReader {
         var parsed: WorkspaceAgentProcessArguments.Parsed
     }
 
-    private func invocation(_ startup: Startup, version: String?) -> AgentResumeInvocation {
-        AgentResumeInvocation(executable: startup.executable, arguments: Array(startup.parsed.arguments.dropFirst()), configurationRoots: startup.parsed.configurationRoots, providerID: startup.parsed.providerID, version: version)
+    private func invocation(_ startup: Startup, version: String?, processVersion: String? = nil) -> AgentResumeInvocation {
+        AgentResumeInvocation(executable: startup.executable, arguments: Array(startup.parsed.arguments.dropFirst()), configurationRoots: startup.parsed.configurationRoots, providerID: startup.parsed.providerID, version: version, processVersion: processVersion)
     }
 
     private func verifyProcess(_ processID: String, _ runtimeID: String) throws {
@@ -138,6 +141,62 @@ private actor WorkspaceAgentProcessReader {
             }
         }
         throw AgentModelError("No installed model discovery CLI was found in this session's PATH. Use /model in this terminal.")
+    }
+}
+
+/// A pathname can name a new binary while the old executable vnode is still mapped.
+private struct WorkspaceAgentExecutableFile: Equatable {
+    let device: UInt32
+    let inode: UInt64
+    let size: Int64
+    let modified: Int64
+    let modifiedNanoseconds: Int64
+    let changed: Int64
+    let changedNanoseconds: Int64
+
+    init?(_ path: String) {
+        var value = stat()
+        guard stat(path, &value) == 0 else { return nil }
+        self.device = UInt32(bitPattern: value.st_dev)
+        self.inode = value.st_ino
+        self.size = value.st_size
+        self.modified = Int64(value.st_mtimespec.tv_sec)
+        self.modifiedNanoseconds = Int64(value.st_mtimespec.tv_nsec)
+        self.changed = Int64(value.st_ctimespec.tv_sec)
+        self.changedNanoseconds = Int64(value.st_ctimespec.tv_nsec)
+    }
+
+    private init(_ value: vinfo_stat) {
+        self.device = value.vst_dev
+        self.inode = value.vst_ino
+        self.size = value.vst_size
+        self.modified = value.vst_mtime
+        self.modifiedNanoseconds = value.vst_mtimensec
+        self.changed = value.vst_ctime
+        self.changedNanoseconds = value.vst_ctimensec
+    }
+
+    static func mappedImage(_ processID: String, executable: String) -> Self? {
+        guard let pid = Int32(processID) else { return nil }
+        var path = [UInt8](repeating: 0, count: 4_096)
+        guard
+            proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+            String(bytes: path.prefix { $0 != 0 }, encoding: .utf8) == executable else { return nil }
+        var address: UInt64 = 0
+        for _ in 0..<128 {
+            var region = proc_regionwithpathinfo()
+            guard proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &region, Int32(MemoryLayout.size(ofValue: region))) == MemoryLayout.size(ofValue: region) else { return nil }
+            let mappedPath = withUnsafeBytes(of: region.prp_vip.vip_path) {
+                String(bytes: $0.prefix { $0 != 0 }, encoding: .utf8)
+            }
+            if region.prp_prinfo.pri_protection & UInt32(VM_PROT_EXECUTE) != 0, mappedPath == executable {
+                return Self(region.prp_vip.vip_vi.vi_stat)
+            }
+            let end = region.prp_prinfo.pri_address.addingReportingOverflow(region.prp_prinfo.pri_size)
+            guard !end.overflow, end.partialValue > address else { return nil }
+            address = end.partialValue
+        }
+        return nil
     }
 }
 

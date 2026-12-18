@@ -9,6 +9,7 @@ import Foundation
 public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentPromptProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
+    static let supportedCLIVersions = "agy 1.5.x or 1.6.x"
     public nonisolated let sidecar: any PluginCore
     let chatHistory = AntigravityContextExporter.ChatHistory()
     var knownDefaultConversations: Set<String> = []
@@ -237,11 +238,62 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public nonisolated var workflowCLIVersionSupport: String? {
-        "agy 1.5.x"
+        Self.supportedCLIVersions
     }
 
     public nonisolated func supportsWorkflowCLI(_ version: String) -> Bool {
-        version.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(?:agy\s+)?1\.5\.[0-9]+/) != nil
+        Self.supportedVersion(version) != nil
+    }
+
+    static func supportedVersion(_ output: String) -> String? {
+        output.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(?:agy\s+)?(1\.[56]\.[0-9]+)/).map { String($0.output.1) }
+    }
+
+    func verifiedCLIVersion(_ executable: String, environment: [String: String] = [:]) async throws -> String {
+        @Dependency(ProcessRunner.self) var process
+        var environment = environment
+        environment["TMUX_PANE"] = ""
+        let check = try await process.run(executable, ["--version"], environment, 10)
+        guard check.isSuccess else {
+            throw AgentResumeConfigurationError("Could not verify the Antigravity CLI executable (exit status \(check.exitCode)).")
+        }
+        guard let version = Self.supportedVersion(check.stdoutString) else {
+            let found = check.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw AgentResumeConfigurationError("Unsupported Antigravity CLI version: \(found.isEmpty ? "unknown" : String(found.prefix(128))). Supported versions: \(Self.supportedCLIVersions).")
+        }
+        return version
+    }
+
+    static func standaloneArguments(_ arguments: [String], version: String) throws -> [String] {
+        let arguments = try AgentResumeArguments.capture(arguments, values: resumeValues, flags: resumeFlags, ignoredValues: [], ignoredFlags: ["--no-server"])
+        let is16 = version.hasPrefix("1.6.")
+        var options = arguments[...], settings: [String: Any] = [:], remaining: [String] = []
+        var hasAgentViewSetting = false
+        while let key = options.popFirst() {
+            if resumeFlags.contains(key) {
+                remaining.append(key)
+                continue
+            }
+            guard let value = options.popFirst() else { break }
+            if key == "--settings" {
+                guard let values = safeInlineSettings(value) else {
+                    throw AgentResumeConfigurationError("Custom Antigravity settings must be managed in its terminal.")
+                }
+                hasAgentViewSetting = hasAgentViewSetting || values["agentViewOnStart"] != nil
+                settings.merge(values) { _, latest in latest }
+            } else {
+                remaining += [key, value]
+            }
+        }
+        if !is16, !hasAgentViewSetting {
+            return arguments
+        }
+        // Agent View can still open with --no-server. Keep one conversation UI
+        // per managed process, and remove this 1.6-only setting on downgrade.
+        settings["agentViewOnStart"] = is16 ? false : nil
+        let data = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
+        let inline = settings.isEmpty ? [] : ["--settings", String(decoding: data, as: UTF8.self)]
+        return (is16 ? ["--no-server"] : []) + inline + remaining
     }
 
     public nonisolated func isSkippableRetryFeedback(_ lines: [String]) -> Bool {

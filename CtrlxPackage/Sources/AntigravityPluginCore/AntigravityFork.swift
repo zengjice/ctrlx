@@ -49,11 +49,10 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
             directory.hasPrefix("/"), !directory.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
             source?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { throw AgentResumeConfigurationError("Choose an absolute Antigravity Fork directory and supported configuration.") }
         @Dependency(AntigravitySessionClient.self) var sessions
-        @Dependency(ProcessRunner.self) var process
         let executable = descriptor.executable ?? command
-        let version = try await process.run(executable, ["--version"], ["TMUX_PANE": ""], 10)
-        guard version.isSuccess, supportsWorkflowCLI(version.stdoutString), VersionCompatibility.compare(version.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines), "1.5.26") != .orderedAscending else {
-            throw AgentResumeConfigurationError("Native Fork requires agy 1.5.26 or later in the 1.5 release series.")
+        let version = try await verifiedCLIVersion(executable)
+        guard VersionCompatibility.compare(version, "1.5.26") != .orderedAscending else {
+            throw AgentResumeConfigurationError("Native Fork requires agy 1.5.26 or later within the supported 1.5.x and 1.6.x series.")
         }
         try await sessions.verify(descriptor.configurationRoot, sessionID)
         var arguments = inherit ? try Self.capture(source?.arguments ?? []) : Self.terminalLaunchArguments
@@ -64,8 +63,9 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
             // with a variant or fixed-effort model selection.
             let stripsEffort = source?.modelSelection != nil && !modelOverrides.contains(where: { $0.0 == "--effort" })
             let ignored: Set<String> = stripsEffort ? ["--project", "--effort"] : ["--project"]
-            arguments = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: ["--sandbox", "--dangerously-skip-permissions"], ignoredValues: ignored, ignoredFlags: [], valueOverrides: modelOverrides)
+            arguments = try AgentResumeArguments.capture(arguments, values: Self.resumeValues, flags: Self.resumeFlags, ignoredValues: ignored, ignoredFlags: [], valueOverrides: modelOverrides)
         }
+        arguments = try Self.standaloneArguments(arguments, version: version)
         let id = inherit ? (descriptor.providerID ?? "cli") : (targetProviderID ?? nativeAuthentication)
         var environment = inherit ? try Self.authenticationEnvironment(descriptor) : [:]
         environment["ANTIGRAVITY_GEMINI_DIR"] = descriptor.configurationRoot

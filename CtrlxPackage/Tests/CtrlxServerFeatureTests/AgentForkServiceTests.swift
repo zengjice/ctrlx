@@ -126,6 +126,42 @@ private actor ForkBackgroundCaller {
 
 @MainActor
 struct AgentForkServiceTests {
+    @Test(arguments: [nil, "1.5.32"] as [String?], [true, false])
+    func unprovenAntigravitySourceStopsBeforeWorktreeAndACP(version: String?, inherit: Bool) async throws {
+        let source = try #require(AgentForkSource(pane: .init(
+            paneId: "%1", sessionName: "source", tmuxWindowId: "@1", currentPath: "/project",
+            agentSession: .init(paneId: "%1", pluginID: "antigravity"), claudeSessionID: UUID().uuidString
+        )))
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--no-server"], version: version)
+        let service = AgentForkService(source: { _ in source }, core: { _ in core }, refresh: { }, inherit: { _, directory in
+            try await core.commandForFork(sessionID: source.sessionID, projectPath: directory, inheriting: invocation)
+        }, sourceInvocation: { _ in invocation }, launch: { _, _, _, _, _, _ in
+            Issue.record("Unsafe source launched a new terminal")
+            return "%2"
+        })
+        await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in
+                Issue.record("Unsafe source created a worktree")
+                return "/project/.worktrees/child"
+            }
+            $0[AntigravityACPClient.self].fork = { _, _, _, _ in
+                Issue.record("Unsafe source mutated native history")
+                return UUID().uuidString
+            }
+        } operation: {
+            for worktree in [nil, ForkAgentSession.Worktree(name: "child", expectedHead: "abc")] {
+                do {
+                    _ = try await service.fork(.init(source: source, worktree: worktree, inheritsSourceConfiguration: inherit))
+                    Issue.record("An unproven source was allowed to Fork")
+                } catch {
+                    #expect(error.localizedDescription.contains("standalone conversation"))
+                }
+            }
+        }
+    }
+
     @Test("Ordinary pi Fork locates history for preparation and every destination", arguments: ["default", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"], ["same", "other", "worktree"])
     func piSourceHistory(environmentKey: String, destination: String) async throws {
         let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "source", tmuxWindowId: "@1", currentPath: "/source", agentSession: .init(paneId: "%1", pluginID: "pi"), claudeSessionID: UUID().uuidString)))
@@ -554,7 +590,7 @@ struct AgentForkServiceTests {
         let copies = LockIsolated(0)
         var launches = 0
         let service = AgentForkService(source: { _ in source }, core: { _ in core }, refresh: { }, inherit: { source, directory in
-            try await core.commandForFork(sessionID: source.sessionID, projectPath: directory, inheriting: .init(executable: "/fixture/agy", arguments: [], version: "1.5.26"))
+            try await core.commandForFork(sessionID: source.sessionID, projectPath: directory, inheriting: .init(executable: "/fixture/agy", arguments: [], version: "1.5.26", processVersion: "1.5.26"))
         }, launch: { _, _, _, _, _, _ in
             launches += 1
             return "%2"

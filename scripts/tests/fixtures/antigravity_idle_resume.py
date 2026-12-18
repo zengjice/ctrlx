@@ -1,7 +1,7 @@
 """Private native identity fixture; no personal login, installed plugin or live pane.
 
-The Swift opt-in test reads the child PID, verifies idle Resume, then asks for
-/new and verifies that discovery follows the current session rather than argv.
+The Swift opt-in test reads the child PID, verifies idle Resume and process
+replacement, then checks /new follows the current session rather than argv.
 """
 import fcntl
 import json
@@ -52,41 +52,71 @@ with tempfile.TemporaryDirectory(prefix='ctrlx-agy-native-identity-') as directo
     }))
     # An intentionally unavailable provider seeds only a local error transcript.
     # All outbound requests point to a closed loopback port.
-    env = dict(PATH=os.environ['PATH'], HOME=str(root), XDG_CONFIG_HOME=str(root / '.config'),
+    env = dict(PATH=os.environ['PATH'], HOME=str(root), XDG_CONFIG_HOME=str(root / '.config'), AGY_CLI_DISABLE_AUTO_UPDATE='1',
                ANTIGRAVITY_GEMINI_DIR=str(root / '.gemini'), GEMINI_API_KEY='private-fixture-only',
                AGY_ADC_AUTH='false', TERM='xterm-256color', HTTPS_PROXY='http://127.0.0.1:1',
                HTTP_PROXY='http://127.0.0.1:1', ALL_PROXY='http://127.0.0.1:1', NO_PROXY='')
     agy = shutil.which('agy')
     if not agy:
         raise RuntimeError('agy is not installed')
-    settings = '{"modelProvider":"gemini","altScreenMode":"never"}'
-    subprocess.run([agy, '--settings', settings, '-p', 'Private offline identity fixture', '--output-format', 'json'],
+    version = subprocess.check_output([agy, '--version'], env=env, text=True).strip()
+    standalone = ['--no-server'] if version.startswith('1.6.') else []
+    if standalone:
+        settings_file = config / 'settings.json'
+        values = json.loads(settings_file.read_text())
+        values.update(sharedServer='auto-start', agentViewOnStart=True)
+        settings_file.write_text(json.dumps(values))
+    settings = json.dumps(dict(modelProvider='gemini', altScreenMode='never', **({'agentViewOnStart': False} if standalone else {})))
+    subprocess.run([agy, *standalone, '--settings', settings, '-p', 'Private offline identity fixture', '--output-format', 'json'],
                    cwd=root, env=env, capture_output=True, timeout=20)
     ids = [p.stem for p in (config / 'conversations').glob('*.db')]
     if len(ids) != 1:
         raise RuntimeError('The private native history was not created')
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 140, 0, 0))
-    process = subprocess.Popen([agy, '--settings', settings, '--conversation', ids[0]],
-                               cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
-    os.close(slave)
+    def stop(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def resume():
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 140, 0, 0))
+        process = subprocess.Popen([agy, *standalone, '--settings', settings, '--conversation', ids[0]],
+                                   cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        try:
+            trust, ready = b'Do you trust the contents of this project?', b'? for shortcuts'
+            if wait_for(master, [trust, ready]) == trust:
+                os.write(master, b'\r')  # Trust this disposable fixture directory only.
+                wait_for(master, [ready])
+            return process, master
+        except BaseException:
+            stop(process)
+            os.close(master)
+            raise
+
+    process, master = resume()
     try:
-        trust, ready = b'Do you trust the contents of this project?', b'? for shortcuts'
-        if wait_for(master, [trust, ready]) == trust:
-            os.write(master, b'\r')  # Trust this disposable fixture directory only.
-            wait_for(master, [ready])
         print(json.dumps(dict(pid=str(process.pid), root=str(root / '.gemini'), sessionID=ids[0])), flush=True)
-        if next_command() != 'new':
+        command = next_command()
+        if command == 'restart':
+            stop(process)
+            os.close(master)
+            process, master = None, None
+            process, master = resume()
+            print(json.dumps(dict(pid=str(process.pid), root=str(root / '.gemini'), sessionID=ids[0])), flush=True)
+            command = next_command()
+        if command != 'new':
             raise RuntimeError('Unexpected fixture command')
         os.write(master, b'/new\r')
-        wait_for(master, [ready])
+        wait_for(master, [b'? for shortcuts'])
         print('{"switched":true}', flush=True)
         next_command()
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        os.close(master)
+        if process is not None:
+            stop(process)
+        if master is not None:
+            os.close(master)

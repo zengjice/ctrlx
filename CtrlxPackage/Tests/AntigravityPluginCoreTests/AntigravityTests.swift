@@ -78,14 +78,15 @@ struct AntigravityTests {
         #expect(core.modelSelection(lines: ["                 Gemini (High)"], models: models) == .init(model: "gemini-low", effort: "high"))
         #expect(core.modelSelection(lines: ["Switch to Gemini (High)"], models: models) == nil)
         #expect(core.supportsWorkflowCLI("1.5.18\n"))
-        #expect(!core.supportsWorkflowCLI("1.6.0"))
+        #expect(core.supportsWorkflowCLI("1.6.0"))
+        #expect(!core.supportsWorkflowCLI("1.7.0"))
     }
 
     @Test
     func resumeKeepsModelAndSafetyButNeverReplaysInput() async throws {
         let id = "11111111-1111-4111-8111-111111111111"
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "gemini-high", "--mode", "plan", "-r", id, "Do not replay"], configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": "/fixture/gemini"], version: "1.5.18")
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "gemini-high", "--mode", "plan", "-r", id, "Do not replay"], configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": "/fixture/gemini"], version: "1.5.18", processVersion: "1.5.18")
         let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: invocation)
         try await withDependencies {
             $0[AntigravitySessionClient.self].verify = { root, actual in
@@ -108,10 +109,14 @@ struct AntigravityTests {
         ("1.5.30", "1.5.29"),
         ("agy 1.5.0", "1.5.999"),
         ("1.5.999", "agy 1.5.0\n"),
+        ("1.5.32", "1.6.0"),
+        ("1.6.0", "1.6.999"),
+        ("agy 1.6.1", "1.5.32"),
     ])
     func automaticResumePatchCompatibility(recorded: String, current: String) async throws {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], version: recorded)
+        let arguments = recorded.contains("1.6.") ? ["--no-server", "--settings", #"{"agentViewOnStart":false}"#] : []
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: arguments, version: recorded, processVersion: recorded)
         let descriptor = try await core.recoveryDescriptor(sessionID: UUID().uuidString, projectPath: "/project", invocation: invocation)
         #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: current) == nil)
     }
@@ -120,15 +125,18 @@ struct AntigravityTests {
         (nil, "1.5.30"),
         ("1.5.29", nil),
         ("1.4.29", "1.5.30"),
-        ("1.5.29", "1.6.0"),
+        ("1.5.29", "1.7.0"),
         ("1.5.29", "2.5.30"),
         ("1.5.29", "1.5.30-beta"),
         ("1.5.29", "1.5.30+build"),
         ("1.5.29", "1.5"),
+        ("1.6.0", "1.6.1-beta"),
+        ("1.6.0", "1.6.1+build"),
     ] as [(String?, String?)])
     func automaticResumeVersionGating(recorded: String?, current: String?) async throws {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], version: recorded)
+        let arguments = (recorded == nil || recorded?.contains("1.5.") == false) ? ["--no-server", "--settings", #"{"agentViewOnStart":false}"#] : []
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: arguments, version: recorded, processVersion: recorded)
         let descriptor = try await core.recoveryDescriptor(sessionID: UUID().uuidString, projectPath: "/project", invocation: invocation)
         #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: current) != nil)
     }
@@ -141,14 +149,93 @@ struct AntigravityTests {
         #expect(await core.automaticResumeUnavailableReason(descriptor, currentVersion: "1.5.30") == reason)
     }
 
+    @Test(arguments: [("1.5.32", "1.6.0"), ("1.6.0", "1.6.1"), ("1.6.0", "1.5.32")])
+    func resumeSelectsStandaloneArgumentsForTheCurrentExecutable(versions: (String, String)) async throws {
+        let (recorded, current) = versions
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore()), id = UUID().uuidString
+        let arguments = (recorded.hasPrefix("1.6.") ? ["--no-server", "--settings", #"{"agentViewOnStart":false}"#] : []) + ["--model", "fixture-low", "--mode", "plan", "--conversation", id, "Never replay this prompt"]
+        let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: .init(executable: "/fixture/agy", arguments: arguments, version: recorded, processVersion: recorded))
+        try await withDependencies {
+            $0[AntigravitySessionClient.self].verify = { _, actual in #expect(actual == id) }
+            $0[ProcessRunner.self].run = { _, args, _, _ in
+                #expect(args == ["--version"])
+                return .init(exitCode: 0, stdout: Data((current + "\n").utf8), stderr: Data())
+            }
+        } operation: {
+            let launch = try await core.commandForExitAndResume(descriptor)
+            #expect(launch.resume.command.args.filter { $0 == "--no-server" }.count == (current.hasPrefix("1.6.") ? 1 : 0))
+            #expect(launch.resume.command.args.suffix(2) == ["--conversation", id])
+            #expect(launch.resume.command.args.contains("fixture-low") && launch.resume.command.args.contains("plan"))
+            #expect(!launch.resume.command.args.contains("Never replay this prompt"))
+        }
+    }
+
+    @Test(arguments: ["1.6.0", "agy 1.6.1\n"], [nil, "1.6.0"] as [String?])
+    func nativeForkSupportsStandalone16(version: String, sourceVersion: String?) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore()), parent = UUID().uuidString, child = UUID().uuidString
+        let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--no-server", "--settings", #"{"agentViewOnStart":false}"#, "--mode", "plan"], version: sourceVersion)
+        try await withDependencies {
+            $0[AntigravitySessionClient.self].verify = { _, id in #expect([parent, child].contains(id)) }
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data(version.utf8), stderr: Data()) }
+            $0[AntigravityACPClient.self].fork = { command, _, id, directory in
+                #expect(command == "/fixture/agy" && id == parent && directory == "/project")
+                return child
+            }
+        } operation: {
+            let launch = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: source)
+            #expect(launch.command.args.filter { $0 == "--no-server" }.count == 1)
+            #expect(launch.command.args.suffix(2) == ["--conversation", child])
+            #expect(launch.command.args.contains("plan"))
+        }
+    }
+
+    @Test(arguments: ["1.7.0", "1.6.0-beta", "1.6.0+build", "unknown"])
+    func resumeReportsUnsupportedVersionBeforeProducingALaunch(version: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore()), id = UUID().uuidString
+        let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: .init(executable: "/fixture/agy", arguments: [], version: "1.5.32", processVersion: "1.5.32"))
+        try await withDependencies {
+            $0[AntigravitySessionClient.self].verify = { _, _ in }
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data(version.utf8), stderr: Data()) }
+        } operation: {
+            do {
+                _ = try await core.commandForExitAndResume(descriptor)
+                Issue.record("An unsupported CLI must not produce a restart launch")
+            } catch {
+                #expect(error.localizedDescription.contains(version))
+            }
+        }
+    }
+
+    @Test(arguments: [["--server"], ["agentview"], ["--hub"], ["--remote-agent"]])
+    func sharedOrRemoteLaunchesDoNotBecomeStandaloneRecovery(arguments: [String]) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        await #expect(throws: AgentResumeConfigurationError.self) {
+            try await core.recoveryDescriptor(sessionID: UUID().uuidString, projectPath: "/project", invocation: .init(executable: "/fixture/agy", arguments: arguments, version: "1.6.0"))
+        }
+    }
+
+    @Test
+    func standaloneModePreservesSelectorsAndOnlyRejectsActualSubcommands() throws {
+        let args = ["--agent", "server", "--no-server", "--model", "agentview"]
+        #expect(try AntigravityPluginCore.capture(args).suffix(args.count) == args[...])
+        #expect(try AntigravityPluginCore.standaloneArguments(args, version: "1.5.32") == ["--agent", "server", "--model", "agentview"])
+        let standalone = try AntigravityPluginCore.standaloneArguments(args, version: "1.6.0")
+        #expect(standalone == ["--no-server", "--settings", #"{"agentViewOnStart":false}"#, "--agent", "server", "--model", "agentview"])
+        #expect(try AntigravityPluginCore.standaloneArguments(standalone, version: "1.6.1") == standalone)
+        #expect(try AntigravityPluginCore.standaloneArguments(standalone, version: "1.5.32") == ["--agent", "server", "--model", "agentview"])
+        #expect(throws: AgentResumeConfigurationError.self) { try AntigravityPluginCore.capture(["--", "server"]) }
+        #expect(throws: AgentResumeConfigurationError.self) { try AntigravityPluginCore.capture(["--no-server", "agentview"]) }
+    }
+
     @Test("Recovery keeps display-only settings without persisting arbitrary configuration")
     func resumeDisplaySettings() throws {
         let defaults = AntigravityPluginCore.terminalLaunchArguments
         #expect(try AntigravityPluginCore.capture(defaults + ["--continue"]) == defaults)
         let inline = ["--settings", #"{"altScreenMode":"never"}"#]
         #expect(try AntigravityPluginCore.capture(inline) == inline)
+        #expect(try AntigravityPluginCore.capture(["--settings", #"{"altScreenMode":"always","agentViewOnStart":false}"#]).count == 2)
         #expect(try AntigravityPluginCore.capture([#"--settings={"altScreenMode":"default"}"#]) == ["--settings", #"{"altScreenMode":"default"}"#])
-        for value in ["/private/settings.json", #"{"altScreenMode":"always","apiKey":"secret"}"#, #"{"altScreenMode":"unknown"}"#] {
+        for value in ["/private/settings.json", #"{"altScreenMode":"always","apiKey":"secret"}"#, #"{"altScreenMode":"unknown"}"#, #"{"agentViewOnStart":true}"#, #"{"agentViewOnStart":"false"}"#] {
             #expect(throws: AgentResumeConfigurationError.self) {
                 try AntigravityPluginCore.capture(["--settings", value])
             }

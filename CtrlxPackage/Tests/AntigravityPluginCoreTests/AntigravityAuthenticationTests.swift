@@ -8,6 +8,11 @@ import Testing
 @testable import AntigravityPluginCore
 
 private actor AuthenticationSidecar: PluginCore {
+    let command: String
+    init(command: String = "/fixture/agy") {
+        self.command = command
+    }
+
     func initialize(_: PluginEnv, host _: any PluginHost) { }
     func handleIngress(_: IngressFrame) -> PluginEvent? {
         nil
@@ -16,7 +21,7 @@ private actor AuthenticationSidecar: PluginCore {
     func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) { }
     func refreshProjects() { }
     func commandForLaunch(projectPath _: String) -> LaunchCommand? {
-        .init(command: "/fixture/agy", args: AntigravityPluginCore.terminalLaunchArguments + ["--mode", "plan"], env: [:])
+        .init(command: command, args: AntigravityPluginCore.terminalLaunchArguments + ["--mode", "plan"], env: [:])
     }
 
     func install(configRoot _: String?) -> InstallResult {
@@ -36,6 +41,54 @@ private actor AuthenticationSidecar: PluginCore {
 }
 
 struct AntigravityAuthenticationTests {
+    @Test("Configured PATH commands and absolute paths use the same executable for probe and launch", arguments: ["custom-agy", "agy", "absolute", "missing-agy"])
+    func launchResolvesConfiguredCommand(command: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-path-\(UUID())/bin with spaces")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        for name in ["custom-agy", "agy"] {
+            let path = root.appendingPathComponent(name)
+            try Data("#!/bin/sh\n[ \"$1\" = --version ] || exit 99\nprintf '1.6.0\\n'\n".utf8).write(to: path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+        }
+        let configured = command == "absolute" ? root.appendingPathComponent("custom-agy").path : command
+        try await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[ProcessRunner.self] = .liveValue
+            $0[AgentResumeExecutableClient.self] = .liveValue
+            $0[LoginShellPath.self].resolve = { root.path + ":/usr/bin:/bin" }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: AuthenticationSidecar(command: configured))
+            if command == "missing-agy" {
+                await #expect(throws: ProcessRunnerError.self) {
+                    try await core.commandForLaunch(projectPath: "/project", providerID: "cli")
+                }
+            } else {
+                let launch = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "cli"))
+                #expect(launch.command == root.appendingPathComponent(command == "absolute" ? "custom-agy" : command).path)
+                #expect(launch.args.contains("plan") && launch.args.contains("--no-server"))
+            }
+        }
+    }
+
+    @Test(arguments: ["1.5.32", "1.6.0"])
+    func launchSelectsStandaloneModeWithoutChanging15(version: String) async throws {
+        try await withDependencies {
+            $0[ProcessRunner.self].run = { executable, args, environment, _ in
+                #expect(executable == "/fixture/agy" && args == ["--version"])
+                #expect(environment?["TMUX_PANE"] == "")
+                return .init(exitCode: 0, stdout: Data(version.utf8), stderr: Data())
+            }
+        } operation: {
+            let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
+            let command = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "cli"))
+            #expect(command.args.filter { $0 == "--no-server" }.count == (version == "1.6.0" ? 1 : 0))
+            #expect(command.args.contains("plan"))
+            let settings = try #require(command.args.first { $0.hasPrefix("{") })
+            #expect(AntigravityPluginCore.safeInlineSettings(settings)?["agentViewOnStart"] as? Bool == (version == "1.6.0" ? false : nil))
+        }
+    }
+
     @Test("ADC uses the native credential resolver and preserves only credential locations on Resume and Fork")
     func adcAuthentication() async throws {
         try await withDependencies {
@@ -51,7 +104,7 @@ struct AntigravityAuthenticationTests {
             #expect(launch.env["AGY_ADC_AUTH"] == "true")
             #expect(launch.unsetEnvironment.contains("GEMINI_API_KEY"))
             #expect(launch.args.contains(#"{"altScreenMode":"always","modelProvider":""}"#))
-            let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: launch.args, configurationRoots: ["GOOGLE_APPLICATION_CREDENTIALS": "/private/adc.json", "XDG_CONFIG_HOME": "/private/config"], providerID: "adc", version: "1.5.27")
+            let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: launch.args, configurationRoots: ["GOOGLE_APPLICATION_CREDENTIALS": "/private/adc.json", "XDG_CONFIG_HOME": "/private/config"], providerID: "adc", version: "1.5.27", processVersion: "1.5.27")
             let id = "11111111-1111-4111-8111-111111111111"
             let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: source)
             let resume = try await core.commandForResume(descriptor)
@@ -81,7 +134,7 @@ struct AntigravityAuthenticationTests {
             }
         } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
-            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: "gemini", version: "1.5.27")
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: "gemini", version: "1.5.27", processVersion: "1.5.27")
             let models = try await core.modelOptions(.init(invocation: invocation, environment: ["GEMINI_API_KEY": "running-key"], directory: "/project"))
             #expect(models.map(\.id) == ["fixture"])
             await #expect(throws: AgentModelError.self) {
@@ -121,7 +174,7 @@ struct AntigravityAuthenticationTests {
             }
         } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
-            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: adc ? "adc" : "cli", version: "1.5.27")
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: adc ? "adc" : "cli", version: "1.5.27", processVersion: "1.5.27")
             let models = try await core.modelOptions(.init(invocation: invocation, environment: sourceEnvironment, directory: "/fixture/project"))
             #expect(models.map(\.id) == ["source"])
         }
@@ -153,7 +206,7 @@ struct AntigravityAuthenticationTests {
             $0[ProcessRunner.self] = .liveValue
         } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
-            let invocation = AgentResumeInvocation(executable: executable.path, arguments: [], providerID: "adc", version: "1.5.27")
+            let invocation = AgentResumeInvocation(executable: executable.path, arguments: [], providerID: "adc", version: "1.5.27", processVersion: "1.5.27")
             let models = try await core.modelOptions(.init(invocation: invocation, environment: sourceEnvironment, directory: root.path))
             #expect(models.map(\.name) == [explicitCredentials ? "source" : "absent"])
         }
@@ -167,7 +220,7 @@ struct AntigravityAuthenticationTests {
             }
         } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
-            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: "adc", version: "1.5.27")
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: "adc", version: "1.5.27", processVersion: "1.5.27")
             await #expect(throws: AgentModelError.self) {
                 try await core.modelOptions(.init(invocation: invocation, environment: [:], directory: "/fixture/project"))
             }
@@ -176,7 +229,10 @@ struct AntigravityAuthenticationTests {
 
     @Test("Native authentication injects keys only into the process environment")
     func launchAndMissingCredentials() async throws {
-        try await withDependencies { $0[SecretsService.self] = .inMemory() } operation: {
+        try await withDependencies {
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.27".utf8), stderr: Data()) }
+        } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
             await #expect(throws: AgentProviderError.self) {
                 try await core.commandForLaunch(projectPath: "/project", providerID: "gemini")
@@ -209,7 +265,7 @@ struct AntigravityAuthenticationTests {
             try await secrets.storeSecret("first-key", AntigravityAuthentication.geminiKeychainAccount)
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
             let launch = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "gemini"))
-            let invocation = AgentResumeInvocation(executable: launch.command, arguments: launch.args, providerID: "gemini", version: "1.5.27")
+            let invocation = AgentResumeInvocation(executable: launch.command, arguments: launch.args, providerID: "gemini", version: "1.5.27", processVersion: "1.5.27")
             let descriptor = try await core.recoveryDescriptor(sessionID: "11111111-1111-4111-8111-111111111111", projectPath: "/project", invocation: invocation)
             #expect(descriptor.providerID == "gemini")
             #expect(try !String(decoding: JSONEncoder().encode(descriptor), as: UTF8.self).contains("first-key"))
@@ -232,7 +288,7 @@ struct AntigravityAuthenticationTests {
         } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
             let id = "11111111-1111-4111-8111-111111111111"
-            let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--settings", #"{"altScreenMode":"always","modelProvider":"gemini"}"#], providerID: "gemini", version: "1.5.27")
+            let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--settings", #"{"altScreenMode":"always","modelProvider":"gemini"}"#], providerID: "gemini", version: "1.5.27", processVersion: "1.5.27")
             await #expect(throws: AgentProviderError.self) {
                 try await core.validateFork(sessionID: id, projectPath: "/project", locatingWith: source, inheriting: false, targetProviderID: "gemini")
             }
@@ -250,7 +306,7 @@ struct AntigravityAuthenticationTests {
     @Test("Unmanaged inline keys and arbitrary settings never become automatic recovery credentials")
     func unmanagedConfiguration() async throws {
         let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
-        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--settings", #"{"modelProvider":"gemini"}"#], version: "1.5.27")
+        let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--settings", #"{"modelProvider":"gemini"}"#], version: "1.5.27", processVersion: "1.5.27")
         let descriptor = try await core.recoveryDescriptor(sessionID: "11111111-1111-4111-8111-111111111111", projectPath: "/project", invocation: invocation)
         #expect(descriptor.automaticResumeUnavailableReason != nil)
         await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForResume(descriptor) }

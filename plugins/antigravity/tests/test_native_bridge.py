@@ -1,4 +1,4 @@
-"""Private agy 1.5.x acceptance. No real account, global install or live pane.
+"""Private agy 1.5.x/1.6.x acceptance. No real account, global install or live pane.
 
 CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover -s plugins/antigravity/tests -p test_native_bridge.py -v
 The loopback TLS proxy only answers Gemini requests made with the fixture key.
@@ -63,6 +63,11 @@ class NativeAntigravityTests(unittest.TestCase):
     def native_case(self, continue_count=0, inject=False, recover_error=False, upgrade=False, question=False, restart_question=False, permission=None, tool_command=None):
         with tempfile.TemporaryDirectory(prefix='cx-agy-',dir='/tmp') as directory:
             root = Path(directory)
+            version_env = dict(PATH=os.environ['PATH'], HOME=str(root), XDG_CONFIG_HOME=str(root/'.config'),
+                               AGY_CLI_DISABLE_AUTO_UPDATE='1')
+            version = subprocess.check_output([AGY, '--version'], env=version_env, text=True, timeout=5).strip()
+            self.assertRegex(version, r'^1\.[56]\.\d+$')
+            standalone = ['--no-server'] if version.startswith('1.6.') else []
             cert, key = root/'cert.pem', root/'key.pem'
             subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',str(key),'-out',str(cert),'-subj','/CN=generativelanguage.googleapis.com','-addext','subjectAltName=DNS:generativelanguage.googleapis.com'],check=True,capture_output=True)
             tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -161,7 +166,7 @@ class NativeAntigravityTests(unittest.TestCase):
                             else:
                                 sidecar.handle_translate_event(3,dict(pluginID='antigravity',context=frame['context'],payload=payload))
             receiver=threading.Thread(target=receive);receiver.start()
-            env={'PATH':os.environ['PATH'],'HOME':str(root),'XDG_CONFIG_HOME':str(root/'.config'),'BROWSER':'false','GEMINI_API_KEY':'fixture-only','SSL_CERT_FILE':str(cert),'HTTPS_PROXY':f'http://127.0.0.1:{proxy.server_port}','ANTIGRAVITY_GEMINI_DIR':str(root/'.gemini'),'TMUX_PANE':'%98'}
+            env={'PATH':os.environ['PATH'],'HOME':str(root),'XDG_CONFIG_HOME':str(root/'.config'),'BROWSER':'false','GEMINI_API_KEY':'fixture-only','SSL_CERT_FILE':str(cert),'HTTPS_PROXY':f'http://127.0.0.1:{proxy.server_port}','ANTIGRAVITY_GEMINI_DIR':str(root/'.gemini'),'TMUX_PANE':'%98','AGY_CLI_DISABLE_AUTO_UPDATE':'1'}
             config=root/'.gemini/antigravity-cli';config.mkdir(parents=True)
             (config/'settings.json').write_text(json.dumps(dict(modelProvider='gemini',model='Fixture',customModelsConfig=dict(customModels=dict(fixture=dict(modelName='gemini-api://fixture',label='Fixture',toolFormatterType='TOOL_FORMATTER_TYPE_NONE',modelFeatures=dict(supportsThinking=False)))))))
             if permission:
@@ -215,7 +220,7 @@ class NativeAntigravityTests(unittest.TestCase):
                     hook=dict(type='command',command='python3 '+str(script),timeout=10)
                     (root/'.agents/hooks.json').write_text(json.dumps({'fixture':dict(enabled=True,**{'Stop':[hook],'PreInvocation':[hook]})}))
                 def run(task, conversation=None):
-                    args=[AGY,'-p',task,'--output-format','json','--model','Fixture']
+                    args=[AGY,*standalone,'-p',task,'--output-format','json','--model','Fixture']
                     if conversation: args += ['--conversation',conversation]
                     process=subprocess.run(args,cwd=root,env=env,capture_output=True,text=True,timeout=45)
                     result=json.loads(process.stdout)

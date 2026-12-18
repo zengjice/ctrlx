@@ -66,6 +66,8 @@ public struct AgentResumeInvocation: Sendable {
     public let configurationRoots: [String: String]
     public let providerID: String?
     public let version: String?
+    /// Version bound to the running native image, rather than its current disk path.
+    public let processVersion: String?
     /// Verified live model selection for native Fork or Resume. Plugins encode
     /// only supported model/effort options into the recovery descriptor.
     public var modelSelection: AgentModelSelection?
@@ -76,6 +78,7 @@ public struct AgentResumeInvocation: Sendable {
         configurationRoots: [String: String] = [:],
         providerID: String? = nil,
         version: String? = nil,
+        processVersion: String? = nil,
         modelSelection: AgentModelSelection? = nil
     ) {
         self.executable = executable
@@ -83,6 +86,7 @@ public struct AgentResumeInvocation: Sendable {
         self.configurationRoots = configurationRoots
         self.providerID = providerID
         self.version = version
+        self.processVersion = processVersion
         self.modelSelection = modelSelection
     }
 }
@@ -96,6 +100,8 @@ public struct AgentResumeDescriptor: Codable, Equatable, Sendable {
     public let usesDefaultConfiguration: Bool
     public let executable: String?
     public let cliVersion: String?
+    /// Process-bound source evidence; old descriptors decode without granting it.
+    public let sourceProcessVersion: String?
     public let arguments: [String]
     /// Capture-time hint. Native plugins may reevaluate compatibility at resume.
     public let automaticResumeUnavailableReason: String?
@@ -106,7 +112,7 @@ public struct AgentResumeDescriptor: Codable, Equatable, Sendable {
 
     public init(
         pluginID: String, sessionID: String, projectPath: String, configurationRoot: String, usesDefaultConfiguration: Bool,
-        executable: String? = nil, cliVersion: String? = nil, arguments: [String] = [],
+        executable: String? = nil, cliVersion: String? = nil, sourceProcessVersion: String? = nil, arguments: [String] = [],
         automaticResumeUnavailableReason: String? = "The original process invocation was not recorded.",
         providerID: String? = nil,
         configurationRoots: [String: String]? = nil
@@ -117,6 +123,7 @@ public struct AgentResumeDescriptor: Codable, Equatable, Sendable {
         self.configurationRoot = configurationRoot
         self.usesDefaultConfiguration = usesDefaultConfiguration
         self.cliVersion = cliVersion
+        self.sourceProcessVersion = sourceProcessVersion
         self.executable = executable
         self.arguments = arguments
         self.automaticResumeUnavailableReason = automaticResumeUnavailableReason
@@ -132,7 +139,8 @@ public enum AgentResumeArguments {
         _ arguments: [String], values: Set<String>, flags: Set<String>,
         ignoredValues: Set<String>, ignoredFlags: Set<String>, aliases: [String: String] = [:],
         configKeys: Set<String> = [], ignoredConfigPrefixes: Set<String> = [],
-        valueOverrides: [(String, String)] = [], configOverrides: [String: String] = [:]
+        valueOverrides: [(String, String)] = [], configOverrides: [String: String] = [:],
+        forbiddenPositionals: Set<String> = []
     ) throws -> [String] {
         var result: [String] = []
         var index = 0
@@ -140,9 +148,17 @@ public enum AgentResumeArguments {
             let raw = arguments[index]
             index += 1
             if raw == "--" {
+                if let command = arguments[index...].first, forbiddenPositionals.contains(command) {
+                    throw AgentResumeConfigurationError("A native subcommand must be restored in its own terminal: \(command)")
+                }
                 break
             }
-            guard raw.hasPrefix("-") else { continue }
+            guard raw.hasPrefix("-") else {
+                guard !forbiddenPositionals.contains(raw) else {
+                    throw AgentResumeConfigurationError("A native subcommand must be restored in its own terminal: \(raw)")
+                }
+                continue
+            }
             let parts = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             let key = aliases[String(parts[0])] ?? String(parts[0])
             let inline = parts.count == 2 ? String(parts[1]) : nil

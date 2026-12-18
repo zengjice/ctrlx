@@ -410,7 +410,7 @@ class AntigravityTests(unittest.TestCase):
             home = root/'home'
             home.mkdir()
             (root/'session-skills-root').write_text(str(ROOT.parents[1]/'plugin/ctrlx/skills'))
-            environment = dict(PATH=os.environ['PATH'], HOME=str(home),
+            environment = dict(PATH=os.environ['PATH'], HOME=str(home), AGY_CLI_DISABLE_AUTO_UPDATE='1',
                                ANTIGRAVITY_GEMINI_DIR=str(home/'.gemini'),
                                XDG_CONFIG_HOME=str(home/'.config'), XDG_CACHE_HOME=str(home/'.cache'),
                                XDG_DATA_HOME=str(home/'.local/share'), CTRLX_PLUGIN_ROOT=str(ROOT),

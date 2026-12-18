@@ -263,6 +263,7 @@ actor AgentRoleRecovery {
             usesDefaultConfiguration: saved.usesDefaultConfiguration,
             executable: saved.executable,
             cliVersion: saved.cliVersion,
+            sourceProcessVersion: saved.sourceProcessVersion,
             arguments: saved.arguments,
             automaticResumeUnavailableReason: saved.automaticResumeUnavailableReason,
             providerID: providerID

@@ -1069,7 +1069,7 @@ struct AgentHandoffServiceTests {
             source: { _ in agySource },
             core: { $0 == "antigravity" ? agyForkCore : nil },
             refresh: { },
-            sourceInvocation: { _ in AgentResumeInvocation(executable: "/usr/local/bin/agy", arguments: [], version: "1.5.26") },
+            sourceInvocation: { _ in AgentResumeInvocation(executable: "/usr/local/bin/agy", arguments: [], version: "1.5.26", processVersion: "1.5.26") },
             launch: { _, _, prepared, _, _, _ in
                 nativeLaunchDirs.append(prepared.workingDirectory)
                 return "%77"

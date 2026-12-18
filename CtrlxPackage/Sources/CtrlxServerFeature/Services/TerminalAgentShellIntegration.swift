@@ -76,7 +76,7 @@ enum TerminalAgentShellIntegration {
                                     if (( ! ctrlx_positional )); then
                                         ctrlx_positional=1
                                         case "$ctrlx_arg" in
-                                            acp|agent|agents|changelog|conversations|help|install|mcp|plugin|plugins|mic-serve|models|remote-control|update|usage)
+                                            acp|agent|agents|agentview|changelog|conversations|help|install|mcp|plugin|plugins|mic-serve|models|remote-control|server|update|usage)
                                                 ctrlx_defaults=(); break ;;
                                         esac
                                     fi ;;

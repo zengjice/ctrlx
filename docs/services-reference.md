@@ -1329,6 +1329,25 @@ subsequent reconciliations need no further file-descriptor inspection. A native
 event arriving during recovery always takes precedence. Writes are serialized per pane and
 do not block live status/notification delivery.
 
+Antigravity automation supports stable `agy` 1.5.x and 1.6.x. Managed 1.6
+launches, Resume and Fork explicitly use `--no-server` and invocation-only
+`agentViewOnStart: false`, preserving a single-conversation UI and standalone
+process ownership regardless of native startup settings. These 1.6 options are
+removed when restoring onto 1.5.x. Server, Agent View and remote-agent invocations
+do not grant standalone recovery authority. Resume verifies the current executable
+version before stopping the old process; unsupported versions report the detected
+version and leave that process intact. See the Antigravity plugin's README for
+native compatibility validation.
+For Resume and both Fork variants, source authority requires `--no-server` and an
+explicit `agentViewOnStart: false` in the final native settings override. Its
+conversation lock proves ownership, not the source UI mode. Unproven sources
+and old saved descriptors without this evidence are refused before exit or Fork
+side effects. Only a 1.5 version bound to the running executable image can use
+legacy startup options. The Host compares the mapped vnode with disk identity
+around its version query; replacing that path or timing out does not grant source
+mode authority. Target CLI compatibility is checked separately. AGY subcommands are checked
+after `--` without changing the default delimiter handling of other plugins.
+
 Workspace checkpoints cache only successfully verified resume descriptors for
 the same source and process incarnation. A failed native-history lookup remains
 visible in the saved pane and is retried on later checkpoints, because the

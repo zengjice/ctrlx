@@ -18,7 +18,7 @@ struct WorkspaceAgentRecoveryTests {
         let invocation = AgentResumeInvocation(
             executable: "/fixture/agy",
             arguments: ["--model", "gemini-4-neon-low", "--effort", "xhigh", "--conversation", id, "Do not replay"],
-            configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": "/fixture/gemini"], providerID: "cli", version: "1.5.29"
+            configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": "/fixture/gemini"], providerID: "cli", version: "1.5.29", processVersion: "1.5.29"
         )
         fixture.snapshot.sessions[0].windows[0].panes[0].agent = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: invocation)
         fixture.version = current

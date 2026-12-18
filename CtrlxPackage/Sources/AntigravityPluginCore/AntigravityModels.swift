@@ -29,7 +29,7 @@ extension AntigravityPluginCore: AgentModelProviding {
     }
 
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
-        context.discoveryVersion.map(supportsWorkflowCLI) == true ? nil : "Model controls require agy 1.5.x. Refresh after updating Antigravity CLI."
+        context.discoveryVersion.map(supportsWorkflowCLI) == true ? nil : "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
     }
 
     public func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption] {

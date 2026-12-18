@@ -35,7 +35,7 @@ enum AntigravityACPError: Error, LocalizedError {
     case serverError(String)
     var errorDescription: String? {
         switch self {
-        case .unavailable: "Antigravity native Fork is unavailable. Check CLI sign-in and use agy 1.5.26 or later."
+        case .unavailable: "Antigravity native Fork is unavailable. Check CLI sign-in and use supported agy 1.5.26+ or 1.6.x."
         case .invalidResponse: "Antigravity returned an invalid Fork response."
         case .timeout: "Antigravity native Fork timed out. Check its saved conversations before trying again."
         case let .serverError(message): "Antigravity native Fork failed: \(message)"

@@ -13,6 +13,8 @@ struct AntigravityNativeReplyTests {
             AntigravityPluginCore.isDefaultResume(.init(executable: "/fixture/agy", arguments: args, configurationRoots: roots), conversationID: "conversation", root: "/fixture/.gemini")
         }
         #expect(accepts(["--conversation", "conversation"]))
+        #expect(accepts(["--no-server", "--conversation", "conversation"]))
+        #expect(!accepts(["--server", "--conversation", "conversation"]))
         #expect(accepts(["--resume=conversation"]))
         #expect(accepts(["-r", "conversation", "--settings", #"{"altScreenMode":"always"}"#]))
         #expect(!accepts(["--continue"]))

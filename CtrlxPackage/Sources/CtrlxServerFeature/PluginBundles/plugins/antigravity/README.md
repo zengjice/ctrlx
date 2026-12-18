@@ -1,11 +1,35 @@
 # Antigravity CLI integration
 
 CtrlX bundles `antigravity` for Google's **`agy` CLI**, not the Antigravity IDE or
-Gemini CLI. The verified native version is **agy 1.5.27**; automation is admitted
-for 1.5.x. Python 3.9+ is required by the hook adapter. The expanded capabilities
+Gemini CLI. Automation is admitted for stable **agy 1.5.x and 1.6.x**;
+native validation includes **1.5.27** and **1.6.0**. Python 3.9+ is required by the hook adapter. The expanded capabilities
 below require bridge **0.2.2**. Update the native CtrlX plugin after updating
 the app; agy 1.5.27 reloads its hooks and rules on the next turn without a restart.
 Older native versions may require a restart at a safe task boundary.
+
+CtrlX-managed 1.6 launches, Resume and Fork select `--no-server` and the
+invocation-only setting `agentViewOnStart: false` to keep a single-conversation UI
+in its own verified process, even when native settings enable shared-server or
+Agent View startup. 1.5 launches retain their original options. These 1.6 options
+are removed when restoring onto 1.5.x. Shared-server, Agent View and remote-agent invocations
+remain native-terminal operations; they do not inherit standalone restart authority.
+Version verification happens before Exit and Resume stops the old process or Fork
+mutates native history. Unknown release series and prerelease/build suffixes stay
+unsupported, and errors report the detected version.
+Configured command names are resolved against the Host's effective PATH before
+the same executable is checked and launched.
+
+Resume and both Fork variants require source startup arguments to establish both
+`--no-server` and `agentViewOnStart: false` in its final inline settings override.
+A unique verified conversation lock also exists after selecting an Agent View
+conversation, so that lock alone cannot establish standalone mode. The sole legacy
+exception is a 1.5 version bound to the running native executable image. The Host
+compares its mapped vnode with the disk file around the version query; a changed
+path, failed probe or old descriptor cannot grant that exception. Unproven sources
+must be resumed in their original terminal, with a reason shown before exit or
+Fork side effects. Saved descriptors retain proven source versions and are
+rechecked at consumption, independently of the target CLI version. Explicit `agentview`/`server` subcommands remain
+ineligible after `--` as well as before it.
 
 Plugin 0.2.4 refreshes the always-on file reference rule. Use inline code
 with both angle brackets, for example `<repo:outputs/movie.mp4>`. List files
@@ -211,7 +235,7 @@ but still refuses arbitrary inline settings or settings files that may hold secr
 - Native PNG/JPEG input supports screenshot/annotation recipients and Workflow
   attachments. A Workflow verifies the native media count before submitting text.
   An existing draft or attachment blocks automatic delivery.
-- Native Fork requires **agy 1.5.26+ in the 1.5 series** with ACP Fork support.
+- Native Fork requires **agy 1.5.26+ in the 1.5 series or 1.6.x** with ACP Fork support.
   ACP creates the child; CtrlX never copies or edits the vendor database. New
   tabs, other directories and Worktrees reuse the existing Fork destinations.
 - Native questions expose single/multi-select and write-in forms (including combined multi-select/custom answers) when the exact
@@ -313,13 +337,19 @@ CTRLX_ANTIGRAVITY_NATIVE_TESTS=1 python3 -m unittest discover \
 ./scripts/unit-tests.sh -- --no-parallel --filter 'Antigravity'
 CTRLX_AGY_NATIVE_IDENTITY_TESTS=1 ./scripts/unit-tests.sh -- --no-parallel \
   --filter 'AntigravityProcessSessionReaderTests|AntigravityIdentityRecoveryTests'
+CTRLX_AGY_NATIVE_FORK_TESTS=1 ./scripts/unit-tests.sh -- --no-parallel \
+  --filter 'AntigravityACPLifetimeTests'
 ```
 
 The opt-in native identity test uses an isolated HOME/Gemini root, a fixture-only
 key and a closed loopback proxy. It seeds a local error transcript, resumes it in
 an idle native TUI without installing CtrlX hooks, verifies its presence handle,
+rebuilds the process and verifies the same conversation under a new PID,
 then checks `/new` changes the discovered UUID while argv still names the old
 conversation. It does not operate personal accounts, the installed App or HK.
+The opt-in native Fork check uses another private HOME and a closed loopback
+proxy, verifies the copied native database and leaves the source transcript
+unchanged. Both checks disable native auto-updates.
 
 The native plugin-maintenance test installs an old version, updates to the bundled
 version, checks status and uninstalls using the real agy plugin manager in both
@@ -344,9 +374,11 @@ native model invocation still resolves the Host's questions without saved call I
 These checks run headlessly; interactive choice selection and system notification
 banners are separate checks.
 
-Model controls are additionally verified on **agy 1.5.24** with a private,
+Model controls are additionally verified on **agy 1.5.24 and 1.6.0** with a private,
 no-network tmux fixture: native Model/Effort changes, footer confirmation and
-captured empty/draft input checks. `AntigravityNativeModelTests` accepts a fixture
+captured empty/draft input checks. The 1.6 fixture also enables native shared-server
+and Agent View startup settings, then verifies the managed invocation overrides.
+`AntigravityNativeModelTests` accepts a fixture
 descriptor via `CTRLX_AGY_MODEL_PROBE` (`root`, `socket`, `executable`, `tmux`);
 it requires the private `cx-agy-model-*` root and its fixture marker before input.
 `CTRLX_AGY_UI_EVIDENCE` enables the raw composer capture replay. These checks do

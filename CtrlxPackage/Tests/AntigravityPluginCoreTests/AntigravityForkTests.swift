@@ -26,7 +26,7 @@ struct AntigravityForkTests {
             $0[AntigravitySessionClient.self].verify = { _, _ in }
             $0[AntigravityACPClient.self].fork = { _, _, _, _ in child }
         } operation: {
-            var invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "gemini-4-neon-low", "--effort", "low"], version: "1.5.27")
+            var invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "gemini-4-neon-low", "--effort", "low"], version: "1.5.27", processVersion: "1.5.27")
             invocation.modelSelection = selection
             let launch = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
             #expect(launch.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--model", "gemini-4-neon-\(effort)", "--conversation", child])
@@ -48,7 +48,7 @@ struct AntigravityForkTests {
                 return child
             }
         } operation: {
-            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "model-high", "--mode", "plan", "--agent", "developer", "--project", "/source/project", "--conversation", parent, "Do not replay"], version: "1.5.26")
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: ["--model", "model-high", "--mode", "plan", "--agent", "developer", "--project", "/source/project", "--conversation", parent, "Do not replay"], version: "1.5.26", processVersion: "1.5.26")
             let fork = try await core.commandForFork(sessionID: parent, projectPath: "/other/project", inheriting: invocation)
             #expect(fork.command.args == AntigravityPluginCore.terminalLaunchArguments + ["--model", "model-high", "--mode", "plan", "--agent", "developer", "--conversation", child])
             #expect(!fork.command.args.contains(parent))
@@ -82,7 +82,7 @@ struct AntigravityForkTests {
             var invocation = AgentResumeInvocation(
                 executable: "/fixture/agy",
                 arguments: ["--model", "claude-sonnet-5-5-low", "--effort", "low", "--mode", "auto"],
-                version: "1.5.26"
+                version: "1.5.26", processVersion: "1.5.26"
             )
             invocation.modelSelection = .init(model: "claude-sonnet-5-5-low", effort: "high")
             let variantFork = try await core.commandForFork(sessionID: parent, projectPath: "/project", inheriting: invocation)
@@ -114,7 +114,7 @@ struct AntigravityForkTests {
                 return ""
             }
         } operation: {
-            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], version: "1.5.26")
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], version: "1.5.26", processVersion: "1.5.26")
             try await core.validateFork(sessionID: parent, projectPath: "/project", locatingWith: invocation, inheriting: false)
         }
     }

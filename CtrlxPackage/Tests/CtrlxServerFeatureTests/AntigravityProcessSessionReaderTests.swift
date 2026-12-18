@@ -15,11 +15,29 @@ struct AntigravityProcessSessionReaderTests {
         process.arguments = ["python3", root.appendingPathComponent("scripts/tests/fixtures/antigravity_idle_resume.py").path]
         process.standardOutput = output
         process.standardInput = input
-        try process.run()
-        defer {
-            try? input.fileHandleForWriting.close()
-            process.waitUntilExit()
+        let exit = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        process.terminationHandler = { _ in
+            exit.continuation.yield(())
+            exit.continuation.finish()
         }
+        try process.run()
+        do {
+            try await verifyNativeResume(input: input, output: output)
+        } catch {
+            try? input.fileHandleForWriting.close()
+            for await _ in exit.stream {
+                break
+            }
+            throw error
+        }
+        try input.fileHandleForWriting.close()
+        for await _ in exit.stream {
+            break
+        }
+        #expect(process.terminationStatus == 0)
+    }
+
+    private func verifyNativeResume(input: Pipe, output: Pipe) async throws {
         func next() throws -> [String: String] {
             var line = Data()
             while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty, byte != Data([10]) {
@@ -28,8 +46,9 @@ struct AntigravityProcessSessionReaderTests {
             return try JSONDecoder().decode([String: String].self, from: line)
         }
         let fixture = try next()
-        let pid = try #require(fixture["pid"]), gemini = try #require(fixture["root"]), id = try #require(fixture["sessionID"])
-        let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+        var pid = try #require(fixture["pid"])
+        let gemini = try #require(fixture["root"]), id = try #require(fixture["sessionID"])
+        var runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
         let reader = AntigravityProcessSessionReader()
         #expect(await reader.sessionID(processID: pid, runtimeID: runtime, configurationRoot: gemini) == id)
         await withDependencies {
@@ -39,6 +58,14 @@ struct AntigravityProcessSessionReaderTests {
         } operation: {
             #expect(await AntigravityProcessSessionClient.liveValue.sessionID(pid, runtime) == id)
         }
+        try input.fileHandleForWriting.write(contentsOf: Data("restart\n".utf8))
+        let resumed = try next()
+        let previousPID = pid, previousRuntime = runtime
+        pid = try #require(resumed["pid"])
+        runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+        #expect(pid != previousPID && resumed["sessionID"] == id)
+        #expect(await reader.sessionID(processID: previousPID, runtimeID: previousRuntime, configurationRoot: gemini) == nil)
+        #expect(await reader.sessionID(processID: pid, runtimeID: runtime, configurationRoot: gemini) == id)
         try input.fileHandleForWriting.write(contentsOf: Data("new\n".utf8))
         // Consume only the acknowledgement; the new ID must come from the reader.
         var acknowledgement = Data()
@@ -63,7 +90,18 @@ struct AntigravityProcessSessionReaderTests {
             $0[ProcessRunner.self] = .liveValue
             $0[WorkspaceAgentProcessClient.self] = .liveValue
         } operation: {
-            #expect(await AntigravityProcessSessionClient.liveValue.sessionID(pid, runtime) == current)
+            // Native /new can still be closing descriptors after the prompt returns.
+            // The Host retries unavailable inspection without substituting argv.
+            let deadline = clock.now.advanced(by: .seconds(10))
+            var discovered: String?
+            repeat {
+                discovered = await AntigravityProcessSessionClient.liveValue.sessionID(pid, runtime)
+                if discovered != nil {
+                    break
+                }
+                try? await clock.sleep(for: .milliseconds(50))
+            } while clock.now < deadline
+            #expect(discovered == current)
         }
     }
 

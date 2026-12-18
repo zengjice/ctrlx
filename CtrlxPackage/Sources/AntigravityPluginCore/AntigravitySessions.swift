@@ -22,6 +22,9 @@ extension AntigravitySessionClient: DependencyKey {
 }
 
 extension AntigravityPluginCore: AgentSessionResuming {
+    static let resumeValues: Set = ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"]
+    static let resumeFlags: Set = ["--sandbox", "--dangerously-skip-permissions", "--no-server"]
+
     public func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
         if let reason = descriptor.automaticResumeUnavailableReason {
             return reason
@@ -33,18 +36,44 @@ extension AntigravityPluginCore: AgentSessionResuming {
             return "The saved Antigravity CLI version is unknown or unsupported. Choose Resume to reopen it explicitly."
         }
         guard let currentVersion, supportsWorkflowCLI(currentVersion) else {
-            return "Automatic resume supports agy 1.5.x; found \(currentVersion ?? "unknown version"). Choose Resume to reopen it explicitly."
+            return "Automatic resume supports \(Self.supportedCLIVersions); found \(currentVersion ?? "unknown version"). Choose Resume to reopen it explicitly."
         }
+        do {
+            try Self.validateStandaloneRecovery(Self.capture(descriptor.arguments), processVersion: descriptor.sourceProcessVersion)
+        } catch { return error.localizedDescription }
         return nil
     }
 
+    static func validateStandaloneRecovery(_ arguments: [String], processVersion: String?) throws {
+        // Only a proven 1.5 source predates Agent View. A disk downgrade is not
+        // evidence about the still-running process or its startup mode.
+        if supportedVersion(processVersion ?? "")?.hasPrefix("1.5.") == true {
+            return
+        }
+        var options = arguments[...], noServer = false, agentViewDisabled = false
+        while let key = options.popFirst() {
+            if resumeFlags.contains(key) {
+                noServer = noServer || key == "--no-server"
+                continue
+            }
+            guard let value = options.popFirst() else { break }
+            if key == "--settings" {
+                // Native --settings takes the last override; an earlier false
+                // cannot establish the source mode after a later display override.
+                agentViewDisabled = safeInlineSettings(value)?["agentViewOnStart"] as? Bool == false
+            }
+        }
+        guard noServer, agentViewDisabled else {
+            throw AgentResumeConfigurationError("The source Antigravity launch was not verified as a standalone conversation. Resume this session in its original terminal.")
+        }
+    }
+
     static func capture(_ arguments: [String]) throws -> [String] {
-        let flags: Set = ["--sandbox", "--dangerously-skip-permissions"]
-        let captured = try AgentResumeArguments.capture(arguments, values: ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings"], flags: flags, ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt"], ignoredFlags: ["--continue"], aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"])
+        let captured = try AgentResumeArguments.capture(arguments, values: resumeValues, flags: resumeFlags, ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt"], ignoredFlags: ["--continue"], aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"], forbiddenPositionals: ["agentview", "server"])
         var options = captured[...]
         var hasDisplayOverride = false
         while let key = options.popFirst() {
-            if flags.contains(key) {
+            if resumeFlags.contains(key) {
                 continue
             }
             guard let value = options.popFirst() else { break }
@@ -65,9 +94,12 @@ extension AntigravityPluginCore: AgentSessionResuming {
         let root = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
         guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { throw AgentResumeConfigurationError("Custom Antigravity app-data directories must be resumed in the terminal.") }
         let arguments = try Self.capture(invocation?.arguments ?? [])
-        let unmanagedKey = invocation?.providerID != "gemini" && arguments.contains(where: { Self.safeInlineSettings($0)?["modelProvider"] == "gemini" })
+        if let invocation {
+            try Self.validateStandaloneRecovery(arguments, processVersion: invocation.processVersion)
+        }
+        let unmanagedKey = invocation?.providerID != "gemini" && arguments.contains(where: { Self.safeInlineSettings($0)?["modelProvider"] as? String == "gemini" })
         let credentialLocations = invocation?.providerID == "adc" ? invocation?.configurationRoots.filter { ["GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME"].contains($0.key) } : nil
-        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : unmanagedKey ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment." : nil, providerID: invocation?.providerID, configurationRoots: credentialLocations)
+        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, sourceProcessVersion: invocation?.processVersion, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : unmanagedKey ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment." : nil, providerID: invocation?.providerID, configurationRoots: credentialLocations)
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
@@ -77,7 +109,8 @@ extension AntigravityPluginCore: AgentSessionResuming {
         guard descriptor.pluginID == Self.pluginID, UUID(uuidString: descriptor.sessionID) != nil, descriptor.configurationRoot.hasPrefix("/"), descriptor.projectPath.hasPrefix("/") else {
             throw AgentResumeConfigurationError("Invalid Antigravity CLI recovery identity or configuration directory.")
         }
-        @Dependency(ProcessRunner.self) var process
+        let captured = try Self.capture(descriptor.arguments)
+        try Self.validateStandaloneRecovery(captured, processVersion: descriptor.sourceProcessVersion)
         @Dependency(AntigravitySessionClient.self) var sessions
         try await sessions.verify(descriptor.configurationRoot, descriptor.sessionID)
         let executable = descriptor.executable ?? command
@@ -85,11 +118,8 @@ extension AntigravityPluginCore: AgentSessionResuming {
         environment["ANTIGRAVITY_GEMINI_DIR"] = descriptor.configurationRoot
         // Read-only native metadata verifies availability before the old terminal
         // is stopped. The native CLI remains the owner of the SQLite history.
-        let check = try await process.run(executable, ["--version"], environment, 10)
-        guard check.isSuccess, supportsWorkflowCLI(check.stdoutString) else {
-            throw AgentResumeConfigurationError("Resume requires a verified agy 1.5.x executable.")
-        }
-        let arguments = try Self.capture(descriptor.arguments)
+        let version = try await verifiedCLIVersion(executable, environment: environment)
+        let arguments = try Self.standaloneArguments(captured, version: version)
         let launch = try await authenticated(.init(command: executable, args: arguments + ["--conversation", descriptor.sessionID], env: environment), providerID: descriptor.providerID ?? "cli")
         return .init(command: launch)
     }

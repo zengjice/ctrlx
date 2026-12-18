@@ -1,3 +1,5 @@
+import CoreFoundation
+import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -22,7 +24,12 @@ extension AntigravityPluginCore: AgentProviderSelecting {
 
     public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
         guard let launch = await sidecar.commandForLaunch(projectPath: projectPath) else { return nil }
-        return try await authenticated(launch, providerID: providerID ?? nativeAuthentication)
+        let authenticated = try await authenticated(launch, providerID: providerID ?? nativeAuthentication)
+        @Dependency(AgentResumeExecutableClient.self) var executables
+        let executable = try await executables.resolve(nil, authenticated.command)
+        let version = try await verifiedCLIVersion(executable, environment: authenticated.env)
+        let arguments = try Self.standaloneArguments(authenticated.args, version: version)
+        return .init(command: executable, args: arguments, env: authenticated.env, unsetEnvironment: authenticated.unsetEnvironment)
     }
 
     func authenticated(_ launch: LaunchCommand, providerID: String?) async throws -> LaunchCommand {
@@ -31,7 +38,7 @@ extension AntigravityPluginCore: AgentProviderSelecting {
             throw AgentProviderError("Choose a supported native Antigravity authentication method.")
         }
         var args: [String] = []
-        var settings: [String: String] = [:]
+        var settings: [String: Any] = [:]
         var remaining = launch.args[...]
         while let value = remaining.popFirst() {
             if value == "--settings" {
@@ -79,12 +86,16 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         )
     }
 
-    static func safeInlineSettings(_ value: String) -> [String: String]? {
+    static func safeInlineSettings(_ value: String) -> [String: Any]? {
         guard
-            let values = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: String],
-            !values.isEmpty, Set(values.keys).isSubset(of: ["altScreenMode", "modelProvider"]),
-            values["altScreenMode"].map({ ["always", "default", "never"].contains($0) }) ?? true,
-            values["modelProvider"].map({ ["", "gemini"].contains($0) }) ?? true else { return nil }
+            let values = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+            !values.isEmpty, Set(values.keys).isSubset(of: ["altScreenMode", "modelProvider", "agentViewOnStart"]),
+            values["altScreenMode"].map({ ["always", "default", "never"].contains($0 as? String ?? "") }) ?? true,
+            values["modelProvider"].map({ ($0 as? String).map(["", "gemini"].contains) ?? false }) ?? true,
+            values["agentViewOnStart"].map({ value in
+                guard let boolean = value as? NSNumber else { return false }
+                return CFGetTypeID(boolean) == CFBooleanGetTypeID() && !boolean.boolValue
+            }) ?? true else { return nil }
         return values
     }
 }

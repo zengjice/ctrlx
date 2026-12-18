@@ -161,6 +161,7 @@ struct TerminalAgentShellIntegrationTests {
     @Test("agy maintenance and print commands pass through unchanged", arguments: [
         "--version", "--help", "models", "plugin list", "conversations list", "acp",
         "update", "usage", "help", "remote-control status", "--model models usage",
+        "agentview", "server start", "--model agentview server status",
         "-p 'Task'", "--print 'Task'", "--print='Task'", "--prompt 'Task'",
         "--input-format stream-json --output-format stream-json",
         "--new-project --print 'Task'",

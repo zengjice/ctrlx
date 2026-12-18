@@ -30,7 +30,10 @@ struct AntigravityNativeModelTests {
         try #require(directory == root)
         let provider = AntigravityPluginCore(sidecar: EchoPluginCore())
         let environment = ["HOME": root.path, "ANTIGRAVITY_GEMINI_DIR": root.appendingPathComponent(".gemini").path, "GEMINI_API_KEY": "fixture-only", "HTTPS_PROXY": "http://127.0.0.1:9"]
-        let context = AgentModelContext(invocation: .init(executable: fixture.executable, arguments: [], version: "1.5.24"), environment: environment, directory: root.path)
+        let version = try await runner.runWithExactEnvironment(fixture.executable, ["--version"], environment, 5, 1_024, nil)
+        try #require(version.isSuccess)
+        let context = AgentModelContext(invocation: .init(executable: fixture.executable, arguments: [], version: version.stdoutString), environment: environment, directory: root.path)
+        #expect(provider.modelRuntimeIssue(context) == nil)
         let models = try await provider.modelOptions(context)
         let terminal = AgentModelTerminal(read: {
             let capture = try await runner.run(fixture.tmux, ["-S", socket.path, "capture-pane", "-p", "-t", "probe:0"], nil, 5)
@@ -40,17 +43,20 @@ struct AntigravityNativeModelTests {
             let sent = try await runner.run(fixture.tmux, ["-S", socket.path, "send-keys", "-t", "probe:0", "-H"] + bytes.map { String(format: "%02x", $0) }, nil, 5)
             #expect(sent.isSuccess)
         }, send: { _ in Issue.record("No picker keys expected") })
-        let neon = try #require(models.first { $0.name == "Gemini 4 Neon" })
-        for effort in ["high", "low"] {
-            let legacy = AgentModelSelection(model: "gemini-4-neon-" + effort, effort: nil)
-            #expect(try await provider.selectModel(legacy, models: models, terminal: terminal) == .init(model: neon.id, effort: effort))
+        let adjustable = try #require(models.first { $0.efforts.count >= 2 })
+        let firstEffort = try #require(adjustable.efforts.first)
+        try #require(adjustable.id.hasSuffix("-" + firstEffort))
+        let prefix = String(adjustable.id.dropLast(firstEffort.count))
+        for effort in adjustable.efforts.reversed() {
+            let legacy = AgentModelSelection(model: prefix + effort, effort: nil)
+            #expect(try await provider.selectModel(legacy, models: models, terminal: terminal) == .init(model: adjustable.id, effort: effort))
         }
-        for effort in ["low", "xhigh", "high"] {
-            let target = AgentModelSelection(model: neon.id, effort: effort)
+        for effort in adjustable.efforts {
+            let target = AgentModelSelection(model: adjustable.id, effort: effort)
             #expect(try await provider.selectModel(target, models: models, terminal: terminal) == target)
         }
-        let carbon = try #require(models.first { $0.name == "Gemini 4 Carbon" })
-        let target = AgentModelSelection(model: carbon.id, effort: "medium")
+        let other = try #require(models.first { $0.id != adjustable.id })
+        let target = AgentModelSelection(model: other.id, effort: other.defaultEffort ?? other.efforts.first)
         #expect(try await provider.selectModel(target, models: models, terminal: terminal) == target)
     }
 }
