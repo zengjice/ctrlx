@@ -142,9 +142,11 @@ struct AgentReplyReadTests {
             let state = Reading()
             state.pane.agentSession?.completionTurn = AgentReplyReadTests.completion("turn-b")
             let view = NSHostingView(rootView: ReadView(state: state))
-            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            view.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = view
+            window.orderBack(nil)
             defer { window.contentView = nil
                 window.close()
             }
@@ -179,9 +181,11 @@ struct AgentReplyReadTests {
             default: break
             }
             let view = NSHostingView(rootView: ReadView(state: state))
-            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            view.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = view
+            window.orderBack(nil)
             defer { window.contentView = nil
                 window.close()
             }

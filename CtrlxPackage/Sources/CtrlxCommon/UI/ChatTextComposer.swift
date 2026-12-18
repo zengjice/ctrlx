@@ -96,7 +96,8 @@
             let line = view.layoutManager?.defaultLineHeight(for: font) ?? 20
             let height = (text as NSString).boundingRect(with: .init(width: width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin, attributes: [.font: font]).height + 8
             let visible = min(max(height, line + 8), line * 6 + 8)
-            return .init(width: width, height: visible)
+            let available = proposal.height.flatMap { $0.isFinite ? max(line + 8, $0) : nil } ?? visible
+            return .init(width: width, height: min(visible, available))
         }
 
         final class ComposerScrollView: NSScrollView {

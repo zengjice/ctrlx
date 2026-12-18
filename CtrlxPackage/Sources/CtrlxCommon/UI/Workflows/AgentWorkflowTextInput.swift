@@ -140,12 +140,15 @@ import UniformTypeIdentifiers
             view.adjustsFontForContentSizeCategory = true
             view.backgroundColor = .clear
             view.textColor = .label
+            view.isScrollEnabled = true
+            view.clipsToBounds = true
             view.textContainer.lineFragmentPadding = 0
             if let verticalInset {
                 view.textContainerInset = .init(top: verticalInset, left: 0, bottom: verticalInset, right: 0)
             }
             view.delegate = context.coordinator
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
             return view
         }
 
@@ -154,6 +157,7 @@ import UniformTypeIdentifiers
             if view.text != text, view.markedTextRange == nil {
                 view.undoManager?.removeAllActions()
                 view.text = text
+                view.invalidateIntrinsicContentSize()
             }
             view.accessibilityLabel = title
             view.accessibilityIdentifier = accessibilityID
@@ -168,11 +172,21 @@ import UniformTypeIdentifiers
         }
 
         func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextView, context: Context) -> CGSize? {
-            let width = proposal.width ?? 320
-            let line = uiView.font?.lineHeight ?? 20
+            let width = max(1, proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 320)
+            let font = uiView.font ?? .preferredFont(forTextStyle: .body)
+            let line = font.lineHeight
             let insets = uiView.textContainerInset.top + uiView.textContainerInset.bottom
-            let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-            return CGSize(width: width, height: min(max(fitted.height, line * CGFloat(lines.lowerBound) + insets), line * CGFloat(lines.upperBound) + insets))
+            let textWidth = max(1, width - uiView.textContainerInset.left - uiView.textContainerInset.right - uiView.textContainer.lineFragmentPadding * 2)
+            // Read the binding so SwiftUI invalidates its sizing cache as the draft
+            // changes, without measuring against the live scroll view's old bounds.
+            let content = text.isEmpty || text.last?.isNewline == true ? text + " " : text
+            let measured = (content as NSString).boundingRect(with: .init(width: textWidth, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font], context: nil).height + insets
+            let minimum = ceil(line * CGFloat(lines.lowerBound) + insets)
+            let maximum = ceil(line * CGFloat(lines.upperBound) + insets)
+            // The keyboard or surrounding controls can leave less than six lines.
+            // Keep that viewport bounded and let UITextView scroll its content.
+            let available = proposal.height.flatMap { $0.isFinite ? max(minimum, $0) : nil } ?? maximum
+            return CGSize(width: width, height: min(max(ceil(measured), minimum), maximum, available))
         }
 
         func makeCoordinator() -> Coordinator {
@@ -191,6 +205,7 @@ import UniformTypeIdentifiers
 
             func textViewDidChange(_ textView: UITextView) {
                 parent.text = textView.text
+                textView.invalidateIntrinsicContentSize()
             }
         }
 

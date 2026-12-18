@@ -2363,7 +2363,9 @@ working update does not dismiss unanswered asynchronous questions.
 Neither question marks nor Agent bells claim that a Workflow has completed.
 
 Viewing a finished Orbie/Orbiter reply in chat clears its Agent completion as
-viewing the Agent terminal does. Chat reads match the verified reply and current
+viewing the Agent terminal does. A mounted Chat history with zero width or height
+does not acknowledge replies; restoring its viewport rechecks the current completion.
+Chat reads match the verified reply and current
 Agent state by native turn ID and transcript path, in addition to Host/pane,
 process and native conversation identity. Activity timestamps remain sorting
 metadata; consecutive completions within one second cannot acknowledge each
@@ -2930,7 +2932,12 @@ process may migrate them when its conversation ID first appears. Receipt checks
 run independently of history, scoped to the original send. A mutation or
 receipt can return without a history page. The wire version remains 2.
 
-The Agent Tab composer grows from one line to six. Its compact border leaves
+The Agent Tab composer grows from one line to six, bounded by the space left
+above the keyboard. Longer iOS drafts scroll inside the clipped native editor;
+the conversation yields height to the composer. Pending native forms use their
+content height up to 320 points, leaving surplus space for history, and receive
+space before the draft and history, keeping their answers and submission reachable
+in compact panes without discarding the draft. Its compact border leaves
 a 44-point hit target for Send and Interrupt. On Send, the device saves the
 submitted text and attachments with the request UUID, clears the editor for
 the next draft and immediately displays a local “Sending…” row. Only the

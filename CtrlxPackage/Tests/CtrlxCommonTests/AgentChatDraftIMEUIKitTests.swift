@@ -4,6 +4,7 @@
     import SwiftUI
     import Testing
     import UIKit
+    import WebKit
     @testable import CtrlxCommon
 
     @MainActor @Suite(.serialized)
@@ -12,8 +13,22 @@
         final class Fixture {
             let preferences = PreferencesService.inMemory()
             var instance: AgentWorkflowInstance
+            var form: AgentChatForm?
+            var messages: [RichChatMessage] = []
+            var inputIssue: String?
+            var readingPane: PaneState?
+            var reads = 0
             var snapshot: AgentChatSnapshot {
-                .init(hostID: instance.hostID, instance: instance)
+                var state = AgentChatSnapshot(hostID: instance.hostID, instance: instance)
+                state.messages = messages
+                state.inputIssue = inputIssue
+                if instance.pluginID == "codex", let form {
+                    state.questionForms = [form]
+                    state.pendingQuestionCount = 1
+                } else {
+                    state.form = form
+                }
+                return state
             }
 
             init(_ plugin: String) {
@@ -29,7 +44,11 @@
             }
 
             var endpoint: AgentChatEndpoint {
-                .init(id: "ime-fixture:\(instance.pluginID)", title: "Agent", target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { true }, supported: { true }) { _ in
+                .init(id: "ime-fixture:\(instance.pluginID)", title: "Agent", pane: { self.readingPane }, acknowledge: { command in
+                    guard let pane = self.readingPane, command.matches(pane) else { return }
+                    self.reads += 1
+                    self.readingPane?.agentSession?.markHandled()
+                }, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { true }, supported: { true }) { _ in
                     var response = AgentChatResponse(hostID: self.instance.hostID)
                     response.snapshot = self.snapshot
                     return response
@@ -46,7 +65,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in Color.clear }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in Color.clear }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let controller = UIHostingController(rootView: root())
                 let window = try mount(controller)
@@ -81,7 +100,7 @@
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
-                    AgentChatPane(endpoint: fixture.endpoint) { _ in Color.clear }.environment(\.scenePhase, .active)
+                    AgentChatPane(endpoint: fixture.endpoint) { _ in Color.clear }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let controller = UIHostingController(rootView: root())
                 let window = try mount(controller)
@@ -138,6 +157,172 @@
             }
         }
 
+        @Test(arguments: [(320.0, 160.0), (320.0, 260.0), (390.0, 160.0), (390.0, 260.0)], [false, true])
+        func longChatDraftStaysInsideItsViewport(size: (Double, Double), largeText: Bool) async throws {
+            let (width, height) = size
+            let fixture = Fixture("codex")
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let root = AgentChatPane(endpoint: fixture.endpoint, showsHeader: false) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                    .dynamicTypeSize(largeText ? .xxxLarge : .large)
+                    .frame(width: width, height: height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                let controller = UIHostingController(rootView: root)
+                controller.traitOverrides.preferredContentSizeCategory = largeText ? .extraExtraExtraLarge : .large
+                let window = try mount(controller)
+                defer { close(window) }
+                try await wait("mount \(size) large=\(largeText)") { (editor(in: controller.view)?.bounds.height ?? 0) > 0 }
+                let input = try #require(editor(in: controller.view))
+                let single = input.bounds.height
+                #expect(input.becomeFirstResponder())
+                let long = String(repeating: "中文草稿 👩🏽‍💻 https://example.test/a/long/path/with/many/segments\n", count: 20)
+                input.insertText(long)
+                try await wait("grow \(size) large=\(largeText), single=\(single), bounds=\(input.bounds), content=\(input.contentSize)") { input.bounds.height > single + 5 && input.contentSize.height > input.bounds.height }
+                let line = try #require(input.font?.lineHeight)
+                let insets = input.textContainerInset.top + input.textContainerInset.bottom
+                #expect(input.bounds.height <= ceil(line * 6 + insets) + 1)
+                #expect(input.isScrollEnabled && input.clipsToBounds)
+                let frame = input.convert(input.bounds, to: controller.view)
+                #expect(frame.minY >= controller.view.safeAreaInsets.top - 1 && frame.maxY <= height + controller.view.safeAreaInsets.top + 1)
+                #expect(frame.minX >= -1 && frame.maxX <= width + 1)
+
+                input.selectedRange = .init(location: (input.text as NSString).length, length: 0)
+                input.scrollRangeToVisible(input.selectedRange)
+                try await wait("tail \(size) large=\(largeText), caret=\(input.caretRect(for: input.endOfDocument)), bounds=\(input.bounds)") { input.contentOffset.y > 0 && input.caretRect(for: input.endOfDocument).intersects(input.bounds) }
+                input.insertText("末尾继续编辑")
+                try await wait("save \(size) large=\(largeText)") { fixture.drafts.draft(host: fixture.endpoint.id, conversation: fixture.scope("A")).text.hasSuffix("末尾继续编辑") }
+                input.selectedRange = .init(location: 0, length: 0)
+                input.scrollRangeToVisible(input.selectedRange)
+                try await wait("head \(size) large=\(largeText), caret=\(input.caretRect(for: input.beginningOfDocument)), bounds=\(input.bounds)") { input.caretRect(for: input.beginningOfDocument).intersects(input.bounds) }
+                input.selectedRange = .init(location: 0, length: (input.text as NSString).length)
+                input.insertText("短消息")
+                try await wait("shrink \(size) large=\(largeText), single=\(single), bounds=\(input.bounds), content=\(input.contentSize)") { abs(input.bounds.height - single) <= 1 }
+                #expect(fixture.drafts.draft(host: fixture.endpoint.id, conversation: fixture.scope("A")).text == "短消息")
+            }
+        }
+
+        @Test(arguments: ["claude-code", "codex"], [220.0, 240.0])
+        func compactQuestionsKeepTheirViewportWithLongDraft(plugin: String, height: Double) async throws {
+            let fixture = Fixture(plugin)
+            fixture.form = .init(requestID: "compact-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose a target", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            let draft = String(repeating: "中文长草稿\n", count: 15)
+            fixture.drafts.setText(draft, host: fixture.endpoint.id, conversation: fixture.scope("A"))
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let root = AgentChatPane(endpoint: fixture.endpoint, showsHeader: true) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                    .frame(width: 390, height: height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                let controller = UIHostingController(rootView: root)
+                let window = try mount(controller)
+                defer { close(window) }
+                try await wait("compact form \(plugin) \(height)") { questionScroll(in: controller.view) != nil && editor(in: controller.view)?.text == draft }
+                let input = try #require(editor(in: controller.view))
+                let scroll = try #require(questionScroll(in: controller.view))
+                #expect(scroll.bounds.height >= 28)
+                let formFrame = scroll.convert(scroll.bounds, to: controller.view)
+                let editorFrame = input.convert(input.bounds, to: controller.view)
+                #expect(formFrame.maxY <= editorFrame.minY + 1)
+                #expect(editorFrame.maxY <= height + controller.view.safeAreaInsets.top + 1)
+                scroll.setContentOffset(.init(x: 0, y: max(0, scroll.contentSize.height - scroll.bounds.height)), animated: false)
+                #expect(scroll.contentOffset.y >= scroll.contentSize.height - scroll.bounds.height - 1)
+                #expect(fixture.drafts.draft(host: fixture.endpoint.id, conversation: fixture.scope("A")).text == draft)
+            }
+        }
+
+        @Test(arguments: ["claude-code", "codex"], [false, true])
+        func collapsedHistoryWaitsToReadANewReply(plugin: String, longDraft: Bool) async throws {
+            let fixture = Fixture(plugin)
+            let instance = fixture.instance
+            let turn = PluginWorkflowTurn(nativeTurnID: "turn-a", transcriptPath: "/fixture/conversation.jsonl")
+            fixture.readingPane = .init(paneId: instance.paneID, agentSession: .init(paneId: instance.paneID, pluginID: plugin, state: .working, processRuntimeID: instance.processRuntimeID), claudeSessionID: instance.conversationID, workspaceIdentity: instance.workspacePane)
+            let draft = longDraft ? String(repeating: "中文长草稿\n", count: 15) : "Short draft"
+            fixture.drafts.setText(draft, host: fixture.endpoint.id, conversation: fixture.scope("A"))
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                @MainActor
+                func root(_ height: Double) -> some View {
+                    AgentChatPane(endpoint: fixture.endpoint, showsHeader: true) { _ in Color.clear }
+                        .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                        .frame(width: 390, height: height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                let controller = UIHostingController(rootView: root(220))
+                let window = try mount(controller)
+                defer { close(window) }
+                try await wait("initial history viewport") { editor(in: controller.view)?.text == draft && webView(in: controller.view).map { longDraft ? $0.bounds.height == 0 : $0.bounds.height > 0 } == true }
+                let web = try #require(webView(in: controller.view))
+                #expect(fixture.reads == 0)
+                fixture.readingPane?.agentSession?.completionTurn = turn
+                fixture.readingPane?.agentSession?.state = .doneWorking(summary: "Finished")
+                fixture.messages = [.init(id: UUID(), text: "Question", answer: "Delayed native reply", source: .init(instance), completionTurn: turn)]
+                try await wait("native reply loaded") { try (await web.evaluateJavaScript("document.body.innerText.includes('Delayed native reply')")) as? Bool == true }
+                #expect(fixture.reads == (longDraft ? 0 : 1))
+                #expect(fixture.readingPane?.agentSession?.state == (longDraft ? .doneWorking(summary: "Finished") : .idle))
+                controller.rootView = root(420)
+                try await wait("visible reply read") { web.bounds.height > 0 && fixture.reads == 1 }
+                controller.rootView = root(430)
+                controller.view.layoutIfNeeded()
+                #expect(fixture.reads == 1 && fixture.readingPane?.agentSession?.state == .idle)
+                #expect(fixture.drafts.draft(host: fixture.endpoint.id, conversation: fixture.scope("A")).text == draft)
+            }
+        }
+
+        @Test(arguments: ["claude-code", "codex"], [false, true])
+        func shortFormsLeaveHistoryReadable(plugin: String, notice: Bool) async throws {
+            let fixture = Fixture(plugin)
+            fixture.instance.readiness = .awaitingHuman
+            fixture.messages = [.init(id: UUID(), text: "Question", answer: "Earlier native answer\n\n" + String(repeating: "A readable paragraph.\n\n", count: 50), source: .init(fixture.instance))]
+            if notice {
+                fixture.inputIssue = "The Agent is working, waiting for input, or has a terminal draft. Your chat draft is kept."
+            }
+            func question(_ text: String) -> AgentChatForm {
+                .init(requestID: "history-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: text, header: "Target", options: [.init(id: "a", label: "A", description: ""), .init(id: "b", label: "B", description: "")], multiSelect: false)])))
+            }
+            fixture.form = question("Which of the options above?")
+            fixture.drafts.setText("Short draft", host: fixture.endpoint.id, conversation: fixture.scope("A"))
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let root = AgentChatPane(endpoint: fixture.endpoint, showsHeader: true) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
+                    .frame(width: 390, height: notice ? 490 : 440)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                let controller = UIHostingController(rootView: root)
+                let window = try mount(controller)
+                defer { close(window) }
+                try await wait("short form and history: \(plugin), notice=\(notice), history=\(String(describing: webView(in: controller.view)?.bounds)), form=\(String(describing: questionScroll(in: controller.view)?.bounds)), content=\(String(describing: questionScroll(in: controller.view)?.contentSize))") { webView(in: controller.view).map { $0.bounds.height >= 28 } == true && questionScroll(in: controller.view).map { $0.bounds.height >= 28 } == true }
+                let web = try #require(webView(in: controller.view))
+                let scroll = try #require(questionScroll(in: controller.view))
+                #expect(scroll.bounds.height <= scroll.contentSize.height + 1)
+                try await wait("native history loaded") { try (await web.evaluateJavaScript("document.body.innerText.includes('Earlier native answer')")) as? Bool == true }
+                _ = try await web.evaluateJavaScript("window.scrollTo(0,180); void 0")
+                #expect(try ((await web.evaluateJavaScript("window.scrollY")) as? Double ?? 0) > 0)
+                fixture.form = question(String(repeating: "A longer question requiring scrolling.\n", count: 30))
+                try await wait("growing form remains scrollable") { scroll.contentSize.height > 400 && scroll.bounds.height <= 320 }
+                scroll.setContentOffset(.init(x: 0, y: max(0, scroll.contentSize.height - scroll.bounds.height)), animated: false)
+                #expect(scroll.contentOffset.y >= scroll.contentSize.height - scroll.bounds.height - 1)
+                #expect(fixture.drafts.draft(host: fixture.endpoint.id, conversation: fixture.scope("A")).text == "Short draft")
+            }
+        }
+
+        private func webView(in view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView {
+                return web
+            }
+            return view.subviews.lazy.compactMap { webView(in: $0) }.first
+        }
+
+        private func questionScroll(in view: UIView) -> UIScrollView? {
+            if view is WKWebView {
+                return nil
+            }
+            if let scroll = view as? UIScrollView, !(scroll is UITextView) {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { questionScroll(in: $0) }.first
+        }
+
         private func mount(_ controller: UIViewController) throws -> UIWindow {
             let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             let window = UIWindow(windowScene: scene)
@@ -161,15 +346,15 @@
             return view.subviews.lazy.compactMap { editor(in: $0) }.first
         }
 
-        private func wait(_ ready: () -> Bool) async throws {
+        private func wait(_ detail: @autoclosure () -> String = "", _ ready: @MainActor () async throws -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while ContinuousClock.now < deadline {
-                if ready() {
+                if try await ready() {
                     return
                 }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            throw AgentWorkflowError("The isolated UIKit composer did not reach the expected draft.")
+            throw AgentWorkflowError("The isolated UIKit composer did not reach the expected draft. \(detail())")
         }
     }
 #endif

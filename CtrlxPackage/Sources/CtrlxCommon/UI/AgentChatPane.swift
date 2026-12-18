@@ -147,6 +147,7 @@ struct AgentChatConversationView: View {
     @State private var openTrace = AgentChatOpenTrace()
     @State private var controls: AgentChatSnapshot?
     @State private var controlsIssue: String?
+    @State private var formContentHeight: CGFloat?
     @State private var loadedTarget: AgentChatTarget?
     @State private var endingBefore: UUID?
     @State private var expanded: [String: String] = [:]
@@ -321,20 +322,26 @@ struct AgentChatConversationView: View {
                     AgentChatFormView(form: form, enabled: canRespond) { value in
                         mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
                     }
-                }.frame(maxHeight: 320).id(form.requestID)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { formContentHeight = $0 }
+                }.frame(maxHeight: min(formContentHeight ?? 320, 320)).layoutPriority(2).id(form.requestID)
             } else if let forms = interaction?.questionForms, !forms.isEmpty {
                 ScrollView {
-                    HStack {
-                        Text("Questions").font(.headline)
-                        Spacer()
-                        Button("Terminal", action: openTerminal)
-                    }.padding(.horizontal, 12)
-                    ForEach(forms, id: \.requestID) { form in
-                        AgentChatFormView(form: form, enabled: canRespond) { value in
-                            mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
-                        }.id(form.requestID)
+                    VStack {
+                        HStack {
+                            Text("Questions").font(.headline)
+                            Spacer()
+                            Button("Terminal", action: openTerminal)
+                        }.padding(.horizontal, 12)
+                        ForEach(forms, id: \.requestID) { form in
+                            AgentChatFormView(form: form, enabled: canRespond) { value in
+                                mutate(.respond(requestID: form.requestID, response: value), instance: interaction?.instance)
+                            }.id(form.requestID)
+                        }
                     }
-                }.frame(maxHeight: 320).accessibilityIdentifier("agent-chat-questions")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { formContentHeight = $0 }
+                }.frame(maxHeight: min(formContentHeight ?? 320, 320)).layoutPriority(2).accessibilityIdentifier("agent-chat-questions")
             } else if pendingQuestionCount > 0 {
                 HStack {
                     Label("The Agent has questions for you.", symbol: .textBubbleFill).font(.callout)
@@ -354,6 +361,7 @@ struct AgentChatConversationView: View {
             composer
                 .frame(maxWidth: 880)
                 .frame(maxWidth: .infinity)
+                .layoutPriority(1)
         }
         .background(.background)
         .task(id: "\(readID):\(refreshRevision)") {

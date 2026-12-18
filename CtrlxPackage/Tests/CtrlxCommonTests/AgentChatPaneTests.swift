@@ -44,6 +44,8 @@
             var modelSelection: AgentModelSelection? = .init(model: "test-model", effort: "high")
             var heldModels: [(AgentChatResponse, CheckedContinuation<AgentChatResponse, Error>)] = []
             var requests: [ManageAgentChat] = []
+            var readingPane: PaneState?
+            var reads = 0
 
             init(plugin: String, conversationID: String = UUID().uuidString) {
                 self.instance = .init(hostID: UUID(), pluginID: plugin, processID: 123, processRuntimeID: "isolated-runtime", workspacePane: .init(serverID: "isolated", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: conversationID, displayName: "Development", workingDirectory: "/isolated", capabilities: nil, readiness: .ready)
@@ -83,7 +85,11 @@
 
             var endpoint: AgentChatEndpoint {
                 let captured = generation
-                return .init(id: "isolated-\(instance.pluginID)", title: instance.displayName, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { self.connection.connected }, supported: { self.connection.supported }, ready: { self.connection.ready }, generation: { self.generation }) { request in
+                return .init(id: "isolated-\(instance.pluginID)", title: instance.displayName, pane: { self.readingPane }, acknowledge: { command in
+                    guard let pane = self.readingPane, command.matches(pane) else { return }
+                    self.reads += 1
+                    self.readingPane?.agentSession?.markHandled()
+                }, target: .init(workspacePane: instance.workspacePane, pluginID: instance.pluginID, conversationID: instance.conversationID), connected: { self.connection.connected }, supported: { self.connection.supported }, ready: { self.connection.ready }, generation: { self.generation }) { request in
                     guard captured == self.generation else { throw AgentWorkflowError("The old transport was closed") }
                     self.requests.append(request)
                     guard request.expectedHostID == nil || request.expectedHostID == self.instance.hostID else { throw AgentWorkflowError("The Host changed") }
@@ -396,6 +402,170 @@
                 #expect(request.operation == .respond(requestID: "pending-question", response: .askUserQuestion(answers: [.init(questionID: "one", selectedOptionIDs: ["yes"])])))
                 #expect(fixture.sends == 0)
             }
+        }
+
+        @Test(arguments: ["claude-code", "codex"], [(220.0, false), (220.0, true), (240.0, false), (240.0, true)])
+        func compactQuestionsRemainOperableWithDraft(plugin: String, scenario: (Double, Bool)) async throws {
+            let (height, longDraft) = scenario
+            let fixture = Fixture(plugin: plugin)
+            fixture.state.form = .init(requestID: "compact-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: "Choose a target", header: "Target", options: [.init(id: "yes", label: "Yes", description: "")], multiSelect: false)])))
+            if plugin == "codex" {
+                fixture.state.questionForms = fixture.state.form.map { [$0] }
+                fixture.state.form = nil
+                fixture.state.pendingQuestionCount = 1
+            }
+            let scope = "conversation:\(plugin):\(fixture.instance.conversationID)"
+            let draft = longDraft ? String(repeating: "Draft line\n", count: 15) : "Short draft"
+            ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.").setText(draft, host: fixture.endpoint.id, conversation: scope)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, showsHeader: true) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = mount(host)
+                window.setContentSize(.init(width: 390, height: height))
+                defer {
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("compact question") { self.accessible("agent-chat-response-form", in: host) != nil && self.editor(in: host)?.string == draft }
+                host.layoutSubtreeIfNeeded()
+                let scroll = try #require(questionScroll(in: host))
+                #expect(scroll.contentView.bounds.height >= 28)
+                let input = try #require(editor(in: host)?.enclosingScrollView)
+                let formFrame = scroll.convert(scroll.bounds, to: host)
+                let inputFrame = input.convert(input.bounds, to: host)
+                #expect(host.bounds.contains(inputFrame))
+                #expect(!formFrame.intersects(inputFrame.insetBy(dx: 1, dy: 1)))
+                let yes = try #require(accessible("Yes", in: host, attribute: "accessibilityLabel"))
+                try reveal(yes, in: scroll)
+                try press(yes)
+                let submit = try #require(accessible("Submit Answers", in: host, attribute: "accessibilityLabel"))
+                try reveal(submit, in: scroll)
+                try press(submit)
+                try await wait("compact structured response") { fixture.requests.contains {
+                    $0.operation == .respond(requestID: "compact-question", response: .askUserQuestion(answers: [.init(questionID: "one", selectedOptionIDs: ["yes"])])) && $0.expectedInstance?.matchesBinding(fixture.instance) == true
+                } }
+                #expect(fixture.storedDraft(scope).text == draft)
+                #expect(fixture.sends == 0)
+            }
+        }
+
+        @Test(arguments: ["claude-code", "codex"], [false, true])
+        func collapsedHistoryWaitsToReadANewReply(plugin: String, longDraft: Bool) async throws {
+            let fixture = Fixture(plugin: plugin)
+            let turn = AgentReplyReadTests.completion()
+            fixture.readingPane = AgentReplyReadTests.pane(fixture.instance)
+            fixture.readingPane?.agentSession?.state = .working
+            fixture.readingPane?.agentSession?.completionTurn = nil
+            fixture.state.messages = []
+            let scope = "conversation:\(plugin):\(fixture.instance.conversationID)"
+            let draft = longDraft ? String(repeating: "Draft line\n", count: 15) : "Short draft"
+            ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.").setText(draft, host: fixture.endpoint.id, conversation: scope)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, showsHeader: true) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = mount(host)
+                window.setContentSize(.init(width: 390, height: 220))
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("initial history viewport") { self.editor(in: host)?.string == draft && (longDraft ? web.bounds.height == 0 : web.bounds.height > 0) }
+                #expect(fixture.reads == 0)
+                fixture.readingPane?.agentSession?.completionTurn = turn
+                fixture.readingPane?.agentSession?.state = .doneWorking(summary: "Finished")
+                fixture.state.messages = [.init(id: UUID(), text: "Question", answer: "Delayed native reply", source: .init(fixture.instance), completionTurn: turn)]
+                try await wait("reply arrived in the native history") { (try? await web.evaluateJavaScript("document.body.innerText.includes('Delayed native reply')")) as? Bool == true }
+                #expect(fixture.reads == (longDraft ? 0 : 1))
+                #expect(fixture.readingPane?.agentSession?.state == (longDraft ? .doneWorking(summary: "Finished") : .idle))
+                window.setContentSize(.init(width: 390, height: 420))
+                try await wait("visible history read") { web.bounds.height > 0 && fixture.reads == 1 }
+                window.setContentSize(.init(width: 390, height: 430))
+                host.layoutSubtreeIfNeeded()
+                #expect(fixture.reads == 1 && fixture.readingPane?.agentSession?.state == .idle)
+                #expect(fixture.storedDraft(scope).text == draft)
+            }
+        }
+
+        @Test(arguments: ["claude-code", "codex"], [false, true])
+        func shortFormsLeaveHistoryReadable(plugin: String, notice: Bool) async throws {
+            let fixture = Fixture(plugin: plugin)
+            let history = fixture.state.messages
+            fixture.instance.readiness = .awaitingHuman
+            fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.state.messages = history
+            if notice {
+                fixture.state.inputIssue = "The Agent is working, waiting for input, or has a terminal draft. Your chat draft is kept."
+            }
+            func setQuestion(_ question: String) {
+                let form = AgentChatForm(requestID: "history-question", request: .askUserQuestion(.init(questions: [.init(id: "one", question: question, header: "Target", options: [.init(id: "a", label: "A", description: ""), .init(id: "b", label: "B", description: "")], multiSelect: false)])))
+                if plugin == "codex" {
+                    fixture.state.questionForms = [form]
+                    fixture.state.pendingQuestionCount = 1
+                } else {
+                    fixture.state.form = form
+                }
+            }
+            setQuestion("Which of the options above?")
+            let scope = "conversation:\(plugin):\(fixture.instance.conversationID)"
+            ChatDrafts(preferences: fixture.preferences, namespace: "agent.chat.draft.").setText("Short draft", host: fixture.endpoint.id, conversation: scope)
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpoint, showsHeader: true) { _ in TerminalProbe(fixture: fixture) }.environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = mount(host)
+                window.setContentSize(.init(width: 390, height: notice ? 490 : 420))
+                defer { window.contentView = nil
+                    window.close()
+                }
+                let web = try await webView(in: host)
+                try await wait("short form and readable history") {
+                    guard self.accessible("agent-chat-response-form", in: host) != nil, web.bounds.height >= 28 else { return false }
+                    return (try? await web.evaluateJavaScript("document.body.innerText.includes('Original native answer')")) as? Bool == true
+                }
+                let scroll = try #require(questionScroll(in: host))
+                let document = try #require(scroll.documentView)
+                #expect(scroll.bounds.height <= document.bounds.height + 1)
+                #expect(scroll.bounds.height >= 28)
+                #expect(try (await web.evaluateJavaScript("window.innerHeight")) as? Double ?? 0 >= 28)
+                _ = try await web.evaluateJavaScript("window.scrollTo(0,180); void 0")
+                try await wait("scroll back through the answer") { ((try? await web.evaluateJavaScript("window.scrollY")) as? Double ?? 0) > 0 }
+
+                setQuestion(String(repeating: "A longer question requiring scrolling.\n", count: 30))
+                try await wait("growing form remains scrollable") { document.bounds.height > 400 && scroll.bounds.height <= 320 }
+                let option = try #require(accessible("A", in: host, attribute: "accessibilityLabel"))
+                try reveal(option, in: scroll)
+                try press(option)
+                let submit = try #require(accessible("Submit Answers", in: host, attribute: "accessibilityLabel"))
+                try reveal(submit, in: scroll)
+                try press(submit)
+                try await wait("grown form structured response") { fixture.requests.contains {
+                    $0.operation == .respond(requestID: "history-question", response: .askUserQuestion(answers: [.init(questionID: "one", selectedOptionIDs: ["a"])])) && $0.expectedInstance?.matchesBinding(fixture.instance) == true
+                } }
+                #expect(fixture.storedDraft(scope).text == "Short draft" && fixture.sends == 0)
+            }
+        }
+
+        private func questionScroll(in view: NSView) -> NSScrollView? {
+            if view is WKWebView {
+                return nil
+            }
+            if let scroll = view as? NSScrollView, !(scroll.documentView is ChatTextComposer.TextView) {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { questionScroll(in: $0) }.first
+        }
+
+        private func reveal(_ object: NSObject, in scroll: NSScrollView) throws {
+            try #require(object.responds(to: NSSelectorFromString("accessibilityFrame")))
+            let screen = try #require(object.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+            let window = try #require(scroll.window)
+            let document = try #require(scroll.documentView)
+            let frame = document.convert(window.convertFromScreen(screen), from: nil)
+            document.scrollToVisible(frame)
+            scroll.layoutSubtreeIfNeeded()
+            #expect(scroll.contentView.documentVisibleRect.contains(.init(x: frame.midX, y: frame.midY)))
         }
 
         @Test

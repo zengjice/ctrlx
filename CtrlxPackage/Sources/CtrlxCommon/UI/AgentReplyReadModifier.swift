@@ -32,6 +32,7 @@ private struct AgentReplyReadModifier: ViewModifier {
     let perform: (MarkHandled) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var isVisible = false
+    @State private var hasVisibleArea = false
 
     private var completion: MarkHandled? {
         guard
@@ -44,6 +45,12 @@ private struct AgentReplyReadModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .onGeometryChange(for: Bool.self) { geometry in
+                geometry.size.width > 0 && geometry.size.height > 0
+            } action: { visible in
+                hasVisibleArea = visible
+                readIfActive()
+            }
             .task {
                 guard !Task.isCancelled else { return }
                 isVisible = true
@@ -55,7 +62,7 @@ private struct AgentReplyReadModifier: ViewModifier {
     }
 
     private func readIfActive() {
-        guard isVisible, scenePhase == .active, let completion else { return }
+        guard isVisible, hasVisibleArea, scenePhase == .active, let completion else { return }
         perform(completion)
     }
 }
