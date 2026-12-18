@@ -3075,7 +3075,7 @@ History parsing runs on the concurrent executor, preserving task cancellation
 without holding the Codex plugin actor. Ordinary image bytes are skipped in
 bulk; raw metadata is reread only if a projected row cannot be recovered.
 
-Sending uses `AgentMessageService` and `AgentInputWriter`. Native Codex 0.177.4
+Sending uses `AgentMessageService` and `AgentInputWriter`. Native Codex
 executables started through a managed CtrlX zsh shell or an explicit launch use a
 private native Chat channel: the launcher execs the
 original TUI, whose child app-server owns the same conversation. A private Unix
@@ -3092,8 +3092,12 @@ private socket ownership, selected conversation and loaded thread. Native Hook
 receipts and completion verification retain their existing authority. The TUI's
 selected conversation also identifies its rollout writer; unrelated loaded
 threads and ephemeral title generation cannot select a Chat conversation. Resume
-and Fork preserve native launch options and create fresh transports. The server
-and transport survive a Host restart while their TUI remains alive, and stop when
+and Fork preserve native launch options and create fresh transports.
+The Chat target is cleared while a user-thread selection is pending. A successful
+reply with unknown source metadata cannot restore the previous target; sending
+stays blocked until a later selection verifies the user thread. Explicitly
+rejected selections and verified auxiliary threads retain the previous target.
+The server and transport survive a Host restart while their TUI remains alive, and stop when
 that process exits. Browser and iOS tool ownership maps only this authenticated
 child back to its TUI; actual nested Agents keep their own identity. Managed
 `ctrlx ios run -- codex` uses the same launcher. Separate process groups keep Ctrl-C directed at the TUI.
@@ -3104,7 +3108,23 @@ may spawn the actual native process under another PID, so they retain normal TUI
 behavior without independent Chat sending. Use a direct native Codex executable
 for the private channel; strict peer and process-identity checks remain unchanged.
 
-Already running embedded sessions, other Codex versions, external `--remote`,
+Eligibility follows native protocol capabilities, with no CLI version allowlist.
+Before creating a private runtime, the launcher checks the CLI's remote TUI and
+Unix app-server transports and its generated experimental JSON schema. Required
+capabilities include declaring approval handling, selecting and inspecting user
+threads, checking loaded threads and direct-input eligibility, submitting durable
+message IDs, and receiving native turn IDs. Checks cover the actual request ID,
+parameter container and client-identity types, plus metadata in the start/resume
+responses (and fork responses when advertised). Nullable source metadata is
+allowed in the schema but must be verified at runtime before selecting a target.
+Custom Unix socket path support (`unix://PATH`) must appear in each transport
+option's own help text; default-only `unix://` support is insufficient.
+A failed or timed-out check retains
+the normal Terminal launch and prints the reason there. These probes do not
+start or resume a conversation. The live process, socket and selected-thread
+checks still apply to every Chat submission.
+
+Already running embedded sessions, executables missing those capabilities, external `--remote`,
 `--profile`, `--oss`, cloud launches, and user-provided shell aliases/functions
 keep their native TUI behavior but do not
 advertise independent Chat sending. Start a supported session through CtrlX to

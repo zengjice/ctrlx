@@ -387,7 +387,7 @@ extension AppCoordinator {
         @Dependency(CodexNativeChatClient.self) var native
         guard let binding = await native.binding(live.processID, live.processRuntimeID) else {
             live.readiness = .unavailable
-            live.inputIssue = "This Codex session does not support independent Chat input. Start a new supported Codex session from CtrlX. Your terminal draft is kept."
+            live.inputIssue = "This Codex session has no verified native Chat channel. Check its startup diagnostics in Terminal for missing protocol capabilities or unsupported launch options. Your terminal draft is kept."
             return live
         }
         guard let selected = binding.conversationID, live.conversationID.isEmpty || selected == live.conversationID else {

@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -118,13 +120,69 @@ class NativeChatTests(unittest.TestCase):
         selection = native.Selection(Path("/unused"), saved)
         with patch.object(native, "publish"):
             selection.client({"id": 1, "method": "thread/resume", "params": {"threadId": "new"}})
-            self.assertEqual(saved["conversationID"], "new")
+            self.assertIsNone(saved["conversationID"])
             selection.server({"id": 1, "error": {"message": "Rejected"}})
             self.assertEqual(saved["conversationID"], "old")
             selection.client({"id": 2, "method": "thread/start", "params": {}})
             self.assertIsNone(saved["conversationID"])
-            selection.server({"id": 2, "result": {"thread": {"id": "new", "threadSource": "user"}}})
+            selection.server({"id": 2, "result": {"thread": {"id": "new", "threadSource": "user", "ephemeral": False}}})
             self.assertEqual(saved["conversationID"], "new")
+
+    def test_successful_switch_with_unknown_source_blocks_old_and_new_targets_until_verified(self):
+        for method in ("thread/start", "thread/resume", "thread/fork"):
+            for source in (None, "omitted"):
+                with self.subTest(method=method, source=source):
+                    saved = {"conversationID": "old", "socketPath": "/private/socket", "serverPID": 201}
+                    selection = native.Selection(Path("/unused"), saved)
+                    thread = {"id": "new", "ephemeral": False}
+                    if source != "omitted":
+                        thread["threadSource"] = source
+                    with patch.object(native, "publish"):
+                        selection.client({"id": 1, "method": method, "params": {"threadId": "new"}})
+                        self.assertIsNone(saved["conversationID"])
+                        selection.server({"id": 1, "result": {"thread": thread}})
+                        for target in ("old", "new"):
+                            for event in ("turn/start", "turn/steer"):
+                                selection.client({"id": 2, "method": event, "params": {"threadId": target}})
+                                self.assertIsNone(saved["conversationID"])
+                        selection.client({"id": "retry", "method": "thread/resume", "params": {"threadId": "new"}})
+                        selection.server({"id": "retry", "error": {"message": "Rejected"}})
+                        selection.client({"id": "late", "method": "turn/start", "params": {"threadId": "old"}})
+                        self.assertIsNone(saved["conversationID"])
+                        for target in ("old", "new"):
+                            rpc = RPC(loaded=["old", "new"])
+                            with patch.object(native, "binding", return_value=saved), patch.object(native, "WebSocket", return_value=rpc):
+                                receipt = native.submit({"processID": 200, "runtimeID": "fixture", "conversationID": target, "messageID": "fixture", "text": "fixture"})
+                            self.assertEqual(receipt["state"], "notSent")
+                            self.assertNotIn("turn/start", [name for name, _ in rpc.calls])
+                        selection.client({"id": 3, "method": "thread/resume", "params": {"threadId": "new"}})
+                        selection.server({"id": 3, "result": {"thread": {"id": "new", "threadSource": "user", "ephemeral": False}}})
+                        self.assertEqual(saved["conversationID"], "new")
+                        self.assertNotIn("new", selection.ignored)
+                        rpc = RPC(loaded=["old", "new"])
+                        with patch.object(native, "binding", return_value=saved), patch.object(native, "WebSocket", return_value=rpc):
+                            receipt = native.submit({"processID": 200, "runtimeID": "fixture", "conversationID": "new", "messageID": "fixture", "text": "fixture"})
+                        self.assertEqual(receipt["state"], "accepted")
+                        self.assertEqual(rpc.calls[-1][1]["threadId"], "new")
+
+    def test_verified_tui_turn_can_select_a_loaded_thread_after_unsubscribe(self):
+        saved = {"conversationID": None}
+        selection = native.Selection(Path("/unused"), saved)
+        with patch.object(native, "publish"):
+            selection.client({"id": 1, "method": "thread/start", "params": {}})
+            selection.server({"id": 1, "result": {"thread": {"id": "old", "threadSource": "user", "ephemeral": False}}})
+            selection.client({"id": 2, "method": "thread/unsubscribe", "params": {"threadId": "old"}})
+            selection.client({"id": 3, "method": "turn/start", "params": {"threadId": "new"}})
+        self.assertEqual(saved["conversationID"], "new")
+
+    def test_auxiliary_reply_after_unclassified_request_restores_the_known_target(self):
+        saved = {"conversationID": "user"}
+        selection = native.Selection(Path("/unused"), saved)
+        with patch.object(native, "publish"):
+            selection.client({"id": 1, "method": "thread/start", "params": {}})
+            selection.server({"id": 1, "result": {"thread": {"id": "title", "threadSource": "thread_title", "ephemeral": True}}})
+            selection.client({"id": 2, "method": "turn/start", "params": {"threadId": "title"}})
+        self.assertEqual(saved["conversationID"], "user")
 
     def submit(self, rpc, **overrides):
         request = {"processID": 200, "runtimeID": "501:200:1:0", "conversationID": "thread", "messageID": "message", "text": "Chat input"}
@@ -263,6 +321,220 @@ class NativeChatTests(unittest.TestCase):
         server.close()
         with self.assertRaises(EOFError):
             connection.receive()
+
+
+class NativeChatCapabilityTests(unittest.TestCase):
+    def schemas(self, root):
+        root = Path(root)
+        (root / "v2").mkdir()
+        ref = lambda name: {"$ref": "#/definitions/" + name}
+        string = {"type": "string"}
+        boolean = {"type": "boolean"}
+        object_fields = lambda properties: {"type": "object", "properties": properties}
+        definitions = {
+            "RequestId": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+            "ClientInfo": object_fields({"name": string, "version": string}),
+            "Capabilities": object_fields({"experimentalApi": boolean, "requiredHumanApproval": boolean}),
+            "Initialize": object_fields({"clientInfo": ref("ClientInfo"), "capabilities": {"anyOf": [ref("Capabilities"), {"type": "null"}]}}),
+            "ThreadId": object_fields({"threadId": string}),
+            "Read": object_fields({"threadId": string, "includeTurns": boolean}),
+            "Empty": object_fields({}),
+            "UserInput": {"oneOf": [object_fields({"type": {"enum": ["text"]}, "text": string}), object_fields({"type": {"enum": ["localImage"]}, "path": string})]},
+            "Start": object_fields({"threadId": string, "clientUserMessageId": {"type": ["string", "null"]}, "input": {"type": "array", "items": ref("UserInput")}}),
+        }
+        methods = {"initialize": "Initialize", "thread/start": "Empty", "thread/resume": "ThreadId", "thread/fork": "ThreadId", "thread/read": "Read", "thread/loaded/list": "Empty", "turn/start": "Start"}
+        request = {"definitions": definitions, "oneOf": [object_fields({"id": ref("RequestId"), "method": {"enum": [method]}, "params": ref(name)}) for method, name in methods.items()]}
+        thread = object_fields({"id": string, "threadSource": {"type": ["string", "null"]}, "ephemeral": boolean, "canAcceptDirectInput": boolean})
+        thread["required"] = ["id", "ephemeral"]
+        response = {**object_fields({"thread": {"allOf": [ref("Thread")]}}), "definitions": {"Thread": thread}}
+        documents = {
+            "ClientRequest.json": request,
+            "v2/ThreadReadResponse.json": response,
+            "v2/ThreadLoadedListResponse.json": object_fields({"data": {"type": "array", "items": string}}),
+            "v2/TurnStartResponse.json": {**object_fields({"turn": ref("Turn")}), "definitions": {"Turn": object_fields({"id": string})}},
+        }
+        for name in ("ThreadStartResponse", "ThreadResumeResponse", "ThreadForkResponse"):
+            documents["v2/" + name + ".json"] = json.loads(json.dumps(response))
+        for name, value in documents.items():
+            (root / name).write_text(json.dumps(value))
+        return documents
+
+    def test_protocol_accepts_required_capabilities_without_a_release_number(self):
+        with tempfile.TemporaryDirectory() as root:
+            documents = self.schemas(root)
+            self.assertIsNone(native.protocol_issue(root))
+            # The client never asks the server to fork a conversation.
+            request = documents["ClientRequest.json"]
+            request["oneOf"] = [node for node in request["oneOf"] if node["properties"]["method"]["enum"] != ["thread/fork"]]
+            (Path(root) / "ClientRequest.json").write_text(json.dumps(request))
+            (Path(root) / "v2/ThreadForkResponse.json").unlink()
+            self.assertIsNone(native.protocol_issue(root))
+
+    def test_request_ids_match_the_types_sent_by_each_method(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = self.schemas(root)["ClientRequest.json"]
+            for kind in ("integer", "string"):
+                document = json.loads(json.dumps(original))
+                document["definitions"]["RequestId"] = {"type": kind}
+                (root / "ClientRequest.json").write_text(json.dumps(document))
+                self.assertIsNotNone(native.protocol_issue(root))
+            for numeric in ("integer", "number"):
+                document = json.loads(json.dumps(original))
+                for node in document["oneOf"]:
+                    method = node["properties"]["method"]["enum"][0]
+                    node["properties"]["id"] = {"type": "string" if method == "turn/start" else numeric}
+                (root / "ClientRequest.json").write_text(json.dumps(document))
+                self.assertIsNone(native.protocol_issue(root))
+
+    def test_request_containers_and_client_identity_must_accept_actual_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = self.schemas(root)["ClientRequest.json"]
+            for definition in ("Initialize", "Empty", "Read", "Start", "ThreadId"):
+                document = json.loads(json.dumps(original))
+                document["definitions"][definition]["type"] = "string"
+                (root / "ClientRequest.json").write_text(json.dumps(document))
+                self.assertIsNotNone(native.protocol_issue(root))
+            for field in ("name", "version"):
+                document = json.loads(json.dumps(original))
+                document["definitions"]["ClientInfo"]["properties"][field] = {"type": "integer"}
+                (root / "ClientRequest.json").write_text(json.dumps(document))
+                self.assertIsNotNone(native.protocol_issue(root))
+
+    def test_selection_responses_must_describe_the_metadata_observed_by_the_tui(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            documents = self.schemas(root)
+            for name in ("ThreadStartResponse", "ThreadResumeResponse", "ThreadForkResponse"):
+                path = "v2/" + name + ".json"
+                for field in ("id", "threadSource", "ephemeral"):
+                    document = json.loads(json.dumps(documents[path]))
+                    del document["definitions"]["Thread"]["properties"][field]
+                    (root / path).write_text(json.dumps(document))
+                    self.assertIsNotNone(native.protocol_issue(root))
+                (root / path).write_text(json.dumps(documents[path]))
+
+    def test_missing_methods_and_direct_input_evidence_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = self.schemas(root)
+            for omitted in ("initialize", "thread/start", "thread/resume", "thread/read", "thread/loaded/list", "turn/start"):
+                with self.subTest(method=omitted):
+                    document = json.loads(json.dumps(original["ClientRequest.json"]))
+                    document["oneOf"] = [node for node in document["oneOf"] if node["properties"]["method"]["enum"] != [omitted]]
+                    (root / "ClientRequest.json").write_text(json.dumps(document))
+                    self.assertIsNotNone(native.protocol_issue(root))
+            (root / "ClientRequest.json").write_text(json.dumps(original["ClientRequest.json"]))
+            for name in ("id", "threadSource", "ephemeral", "canAcceptDirectInput"):
+                with self.subTest(field=name):
+                    document = json.loads(json.dumps(original["v2/ThreadReadResponse.json"]))
+                    del document["definitions"]["Thread"]["properties"][name]
+                    (root / "v2/ThreadReadResponse.json").write_text(json.dumps(document))
+                    self.assertIsNotNone(native.protocol_issue(root))
+
+    def test_wrong_types_new_required_inputs_and_approval_capabilities_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = self.schemas(root)["ClientRequest.json"]
+            for definition, field in (("Start", "clientUserMessageId"), ("Capabilities", "requiredHumanApproval"), ("Capabilities", "experimentalApi")):
+                with self.subTest(field=field):
+                    document = json.loads(json.dumps(original))
+                    document["definitions"][definition]["properties"][field] = {"type": "integer"}
+                    (root / "ClientRequest.json").write_text(json.dumps(document))
+                    self.assertIsNotNone(native.protocol_issue(root))
+            document = json.loads(json.dumps(original))
+            document["definitions"]["Start"]["required"] = ["newRequiredInput"]
+            (root / "ClientRequest.json").write_text(json.dumps(document))
+            self.assertIsNotNone(native.protocol_issue(root))
+
+    def test_probe_checks_transports_and_schema_and_cleans_up_without_reading_version(self):
+        temporary = []
+        def run(arguments, **_):
+            self.assertNotIn("--version", arguments)
+            if arguments[-1] == "--help":
+                return SimpleNamespace(returncode=0, stdout="  --remote <URL>\n          Accepts unix://PATH\n  --listen unix://PATH\n")
+            root = Path(arguments[-1])
+            temporary.append(root)
+            self.schemas(root)
+            return SimpleNamespace(returncode=0)
+        with patch.object(native.subprocess, "run", side_effect=run):
+            self.assertIsNone(native.native_chat_issue("/fixture/codex"))
+        self.assertEqual(len(temporary), 1)
+        self.assertFalse(temporary[0].exists())
+
+    def test_transport_schema_failures_and_timeouts_leave_terminal_launch_intact(self):
+        class Executed(Exception):
+            pass
+        for failure in (subprocess.TimeoutExpired("probe", 5), OSError("probe unavailable"), ValueError("malformed schema")):
+            with self.subTest(failure=type(failure).__name__), patch.object(native.subprocess, "run", side_effect=failure):
+                issue = native.native_chat_issue("/fixture/codex")
+                self.assertIsNotNone(issue)
+                with patch.object(native.shutil, "which", return_value="/fixture/codex"), patch.object(native, "is_macho", return_value=True), patch.object(native.os, "execv", side_effect=Executed) as execute, patch.object(native, "registry") as registry, patch.object(native.os, "umask") as umask:
+                    with self.assertRaises(Executed):
+                        native.launch("codex", ["--no-daemon"])
+                    execute.assert_called_once_with("/fixture/codex", ["/fixture/codex", "--no-daemon"])
+                    registry.assert_not_called()
+                    umask.assert_not_called()
+        for responses in ([SimpleNamespace(returncode=0, stdout="  --remote-like-option\n")], [SimpleNamespace(returncode=0, stdout="  --remote <URL>\n          Accepts ws://IP:PORT\n  --listen unix://PATH\n")], [SimpleNamespace(returncode=0, stdout="  --remote <URL>\n          Accepts unix://PATH\n"), SimpleNamespace(returncode=0, stdout="  --listen ws://IP:PORT\n")], [SimpleNamespace(returncode=0, stdout="  --remote <URL>\n          Accepts unix://PATH\n"), SimpleNamespace(returncode=0, stdout="  --listen unix://PATH\n"), SimpleNamespace(returncode=1)]):
+            with self.subTest(responses=responses), patch.object(native.subprocess, "run", side_effect=responses):
+                self.assertIsNotNone(native.native_chat_issue("/fixture/codex"))
+
+    def test_unrecognized_schema_shape_does_not_abort_terminal_startup(self):
+        def run(arguments, **_):
+            if arguments[-1] == "--help":
+                return SimpleNamespace(returncode=0, stdout="  --remote <URL>\n          Accepts unix://PATH\n  --listen unix://PATH\n")
+            root = Path(arguments[-1])
+            documents = self.schemas(root)
+            documents["ClientRequest.json"]["definitions"]["Initialize"]["properties"]["capabilities"] = {"anyOf": [True, {"type": "null"}]}
+            (root / "ClientRequest.json").write_text(json.dumps(documents["ClientRequest.json"]))
+            return SimpleNamespace(returncode=0)
+        with patch.object(native.subprocess, "run", side_effect=run):
+            self.assertIsNotNone(native.native_chat_issue("/fixture/codex"))
+
+    def test_unix_listen_support_cannot_come_from_another_option(self):
+        class Executed(Exception):
+            pass
+        for option in ("--listen", "--listen-external"):
+            for unrelated in (False, True):
+                server = "  " + option + " <URL>\n          Accepts stdio:// or ws://IP:PORT\n"
+                if unrelated:
+                    server += "  --connect <URL>\n          Accepts unix://PATH\n"
+                def run(arguments, **_):
+                    return SimpleNamespace(returncode=0, stdout=server if "app-server" in arguments else "  --remote <URL>\n          Accepts unix://PATH\n")
+                with self.subTest(option=option, unrelated=unrelated), patch.object(native.subprocess, "run", side_effect=run), patch.object(native.shutil, "which", return_value="/fixture/codex"), patch.object(native, "is_macho", return_value=True), patch.object(native.os, "execv", side_effect=Executed) as execute, patch.object(native, "registry") as registry, patch.object(native.subprocess, "Popen") as server_process:
+                    with self.assertRaises(Executed):
+                        native.launch("codex", ["--no-daemon"])
+                    execute.assert_called_once_with("/fixture/codex", ["/fixture/codex", "--no-daemon"])
+                    registry.assert_not_called()
+                    server_process.assert_not_called()
+
+    def test_both_transports_must_support_custom_unix_paths_before_private_startup(self):
+        class Terminal(Exception):
+            pass
+        class Private(Exception):
+            pass
+        arguments = ["--no-daemon", "-C", "/fixture workspace", "-c", 'model_provider="fixture"']
+        for listen_path in (False, True):
+            for remote_path in (False, True):
+                def run(command, **_):
+                    if command[-1] == "--help":
+                        flag, custom = ("--listen", listen_path) if "app-server" in command else ("--remote", remote_path)
+                        forms = "`unix://`, `unix://PATH`" if custom else "`unix://`"
+                        return SimpleNamespace(returncode=0, stdout="  " + flag + " <URL>\n          Accepted forms: " + forms + "\n  --other <URL>\n          Connects to unix://PATH\n")
+                    self.schemas(Path(command[-1]))
+                    return SimpleNamespace(returncode=0)
+                with self.subTest(listen_path=listen_path, remote_path=remote_path), patch.object(native.subprocess, "run", side_effect=run), patch.object(native.shutil, "which", return_value="/fixture/codex"), patch.object(native, "is_macho", return_value=True), patch.object(native.os, "execv", side_effect=Terminal) as execute, patch.object(native.os, "umask", side_effect=Private) as private, patch.object(native, "registry") as registry, patch.object(native.subprocess, "Popen") as server:
+                    with self.assertRaises(Private if listen_path and remote_path else Terminal):
+                        native.launch("codex", arguments)
+                    if listen_path and remote_path:
+                        execute.assert_not_called()
+                        private.assert_called_once()
+                    else:
+                        execute.assert_called_once_with("/fixture/codex", ["/fixture/codex"] + arguments)
+                        private.assert_not_called()
+                    registry.assert_not_called()
+                    server.assert_not_called()
 
 
 class NativeRelayTests(unittest.IsolatedAsyncioTestCase):

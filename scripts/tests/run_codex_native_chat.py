@@ -33,16 +33,20 @@ spec.loader.exec_module(native)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=REPO / ".build-local/diagnostics/native-chat-runtime")
+    parser.add_argument("--codex", default="codex", help="Native executable to validate without replacing the installed CLI")
     parser.add_argument("--swift-tests", action="store_true")
     options = parser.parse_args()
     output = options.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     (output / "result.json").unlink(missing_ok=True)
-    executable = shutil.which("codex")
+    executable = shutil.which(options.codex)
     if not executable:
         raise SystemExit("Install the supported native Codex CLI before running this probe.")
+    executable = str(Path(executable).resolve())
     version = subprocess.check_output([executable, "--version"], text=True).strip()
-    assert version == "codex-cli 0.177.4", version
+    issue = native.native_chat_issue(executable)
+    if issue:
+        raise SystemExit(issue)
     requests = []
     hold_started, hold_released = threading.Event(), threading.Event()
 

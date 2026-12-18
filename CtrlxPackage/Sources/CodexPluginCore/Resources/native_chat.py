@@ -181,6 +181,7 @@ class Selection:
         self.record, self.saved = record, saved
         self.pending = {}
         self.latest = None
+        self.unverified = False
         self.ignored = set()
         self.tui_name = None
         self.connections = 0
@@ -190,6 +191,7 @@ class Selection:
         if self.connections == 0:
             self.pending.clear()
             self.latest = None
+            self.unverified = False
             self.ignored.clear()
             self.saved["conversationID"] = None
             publish(self.record, self.saved)
@@ -203,21 +205,18 @@ class Selection:
         if identifier is not None and method in ("thread/start", "thread/resume", "thread/fork"):
             # The startup review precedes thread selection. Never rearm it on /resume.
             self.saved.pop("resumingWithHookBypass", None)
-            self.pending[identifier] = (self.saved.get("conversationID"), method)
+            self.pending[identifier] = (self.saved.get("conversationID"), self.unverified)
             if not params.get("ephemeral") and params.get("threadSource") in (None, "user"):
                 self.latest = identifier
-                if method != "thread/resume":
-                    self.saved["conversationID"] = None
-                    publish(self.record, self.saved)
-            if method == "thread/resume":
-                self.saved["conversationID"] = params.get("threadId")
+                self.unverified = True
+                self.saved["conversationID"] = None
                 publish(self.record, self.saved)
         elif method == "thread/unsubscribe":
             self.ignored.discard(params.get("threadId"))
             if params.get("threadId") == self.saved.get("conversationID"):
                 self.saved["conversationID"] = None
                 publish(self.record, self.saved)
-        elif method in ("turn/start", "turn/steer") and params.get("threadId") and params["threadId"] not in self.ignored:
+        elif method in ("turn/start", "turn/steer") and not self.unverified and params.get("threadId") and params["threadId"] not in self.ignored:
             self.saved["conversationID"] = params["threadId"]
             publish(self.record, self.saved)
 
@@ -225,16 +224,26 @@ class Selection:
         identifier = message.get("id")
         if identifier not in self.pending or "method" in message:
             return
-        previous, _ = self.pending.pop(identifier)
+        previous, was_unverified = self.pending.pop(identifier)
         thread = message.get("result", {}).get("thread", {})
-        if thread.get("id") and (thread.get("threadSource") != "user" or thread.get("ephemeral")):
-            self.ignored.add(thread["id"])
+        verified = bool(thread.get("id")) and thread.get("threadSource") == "user" and thread.get("ephemeral") is False
+        auxiliary = thread.get("ephemeral") is True or thread.get("threadSource") not in (None, "user")
+        if thread.get("id"):
+            if verified:
+                self.ignored.discard(thread["id"])
+            else:
+                self.ignored.add(thread["id"])
         if identifier != self.latest:
             return
         if os.environ.get("CTRLX_NATIVE_CHAT_TRACE"):
             with (Path(self.saved["tuiSocketPath"]).parent / "selection.jsonl").open("a") as file:
                 file.write(json.dumps({"direction": "server", "id": identifier, "thread": {key: thread.get(key) for key in ("id", "threadSource", "ephemeral", "originator")}, "error": message.get("error")}) + "\n")
-        self.saved["conversationID"] = thread.get("id") if thread.get("threadSource") == "user" and not thread.get("ephemeral") else previous
+        if "error" in message or auxiliary:
+            self.unverified = was_unverified
+            self.saved["conversationID"] = previous
+        else:
+            self.unverified = not verified
+            self.saved["conversationID"] = thread["id"] if verified else None
         publish(self.record, self.saved)
 
 
@@ -425,6 +434,137 @@ def is_macho(executable):
         return False
 
 
+def protocol_issue(directory):
+    """Check the wire contract we use, rather than a CLI release number."""
+    def load(name):
+        path = Path(directory) / name
+        if path.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("The native protocol schema is too large.")
+        document = json.loads(path.read_text())
+        if not isinstance(document, dict):
+            raise ValueError("Invalid native protocol schema.")
+        return document
+
+    def resolve(document, node):
+        seen = set()
+        while isinstance(node, dict):
+            reference = node.get("$ref")
+            if reference:
+                if not isinstance(reference, str) or not reference.startswith("#/") or reference in seen:
+                    return {}
+                seen.add(reference)
+                node = document
+                for part in reference[2:].split("/"):
+                    if not isinstance(node, dict):
+                        return {}
+                    node = node.get(part.replace("~1", "/").replace("~0", "~"), {})
+                continue
+            choices = node.get("anyOf", node.get("allOf", []))
+            choices = [choice for choice in choices if choice.get("type") != "null"]
+            if len(choices) == 1:
+                node = choices[0]
+                continue
+            return node
+        return {}
+
+    def fields(document, node):
+        return resolve(document, node).get("properties", {})
+
+    def has_type(document, node, kind, depth=0):
+        if depth > 8:
+            return False
+        node = resolve(document, node)
+        value = node.get("type", [])
+        types = [value] if isinstance(value, str) else value
+        if kind in types or kind == "integer" and "number" in types:
+            return True
+        return any(has_type(document, choice, kind, depth + 1) for choice in node.get("oneOf", node.get("anyOf", [])))
+
+    requests = load("ClientRequest.json")
+    methods = {}
+    for request in requests.get("oneOf", []):
+        properties = fields(requests, request)
+        for method in properties.get("method", {}).get("enum", []):
+            methods[method] = properties
+
+    def parameters(method):
+        return methods[method].get("params", {})
+    required = {
+        "initialize": {"clientInfo": "object", "capabilities": "object"},
+        "thread/start": {}, "thread/resume": {"threadId": "string"},
+        "thread/read": {"threadId": "string", "includeTurns": "boolean"},
+        "thread/loaded/list": {},
+        "turn/start": {"threadId": "string", "clientUserMessageId": "string", "input": "array"},
+    }
+    for method, expected in required.items():
+        if method not in methods or not has_type(requests, parameters(method), "object") or any(not has_type(requests, fields(requests, parameters(method)).get(name, {}), kind) for name, kind in expected.items()):
+            return "The native Chat protocol is missing " + method + " input capabilities."
+    for method, kind in (("initialize", "integer"), ("thread/loaded/list", "integer"), ("thread/read", "integer"), ("turn/start", "string")):
+        if not has_type(requests, methods[method].get("id", {}), kind):
+            return "The native Chat protocol cannot accept the " + method + " request ID."
+    for method, supplied in (("initialize", {"clientInfo", "capabilities"}), ("thread/read", {"threadId", "includeTurns"}), ("thread/loaded/list", set()), ("turn/start", {"threadId", "clientUserMessageId", "input"})):
+        if not set(resolve(requests, parameters(method)).get("required", [])) <= supplied:
+            return "The native Chat protocol requires additional " + method + " inputs."
+    client = fields(requests, fields(requests, parameters("initialize"))["clientInfo"])
+    if any(not has_type(requests, client.get(name, {}), "string") for name in ("name", "version")):
+        return "The native Chat protocol cannot accept the client identity."
+    capabilities = fields(requests, fields(requests, parameters("initialize"))["capabilities"])
+    if any(not has_type(requests, capabilities.get(name, {}), "boolean") for name in ("experimentalApi", "requiredHumanApproval")):
+        return "The native Chat protocol cannot declare its approval capabilities."
+    for node, supplied in ((fields(requests, parameters("initialize"))["clientInfo"], {"name", "version"}), (fields(requests, parameters("initialize"))["capabilities"], {"experimentalApi", "requiredHumanApproval"})):
+        if not set(resolve(requests, node).get("required", [])) <= supplied:
+            return "The native Chat protocol requires additional client capabilities."
+    inputs = resolve(requests, fields(requests, parameters("turn/start"))["input"]).get("items", {})
+    variants = resolve(requests, inputs).get("oneOf", [])
+    for kind, supplied in (("text", {"type", "text", "text_elements"}), ("localImage", {"type", "path"})):
+        variant = next((node for node in variants if fields(requests, node).get("type", {}).get("enum") == [kind]), {})
+        name = "text" if kind == "text" else "path"
+        if not has_type(requests, fields(requests, variant).get(name, {}), "string") or not set(resolve(requests, variant).get("required", [])) <= supplied:
+            return "The native Chat protocol cannot submit " + kind + " input."
+    responses = ["ThreadReadResponse", "ThreadStartResponse", "ThreadResumeResponse"]
+    if "thread/fork" in methods:
+        responses.append("ThreadForkResponse")
+    for name in responses:
+        response = load("v2/" + name + ".json")
+        thread = fields(response, fields(response, response).get("thread", {}))
+        expected = {"id": "string", "threadSource": "string", "ephemeral": "boolean"}
+        if name == "ThreadReadResponse":
+            expected["canAcceptDirectInput"] = "boolean"
+        if any(not has_type(response, thread.get(field, {}), kind) for field, kind in expected.items()):
+            return "The native Chat protocol cannot verify " + name + " conversation metadata."
+    response = load("v2/ThreadLoadedListResponse.json")
+    data = resolve(response, fields(response, response).get("data", {}))
+    if not has_type(response, data, "array") or not has_type(response, data.get("items", {}), "string"):
+        return "The native Chat protocol cannot list loaded conversations."
+    response = load("v2/TurnStartResponse.json")
+    turn = fields(response, fields(response, response).get("turn", {}))
+    if not has_type(response, turn.get("id", {}), "string"):
+        return "The native Chat protocol cannot confirm a submitted turn."
+    return None
+
+
+def option_help(text, option):
+    match = re.search(r"(?ms)^[ \t]+" + re.escape(option) + r"(?:[ =][^\n]*)?\n(.*?)(?=^[ \t]+--?[A-Za-z]|\Z)", text)
+    return match.group() if match else ""
+
+
+def native_chat_issue(executable):
+    try:
+        help_result = subprocess.run([executable, "--help"], capture_output=True, text=True, timeout=5)
+        if help_result.returncode or "unix://PATH" not in option_help(help_result.stdout, "--remote"):
+            return "The native CLI does not expose a remote TUI transport with a custom Unix socket path."
+        help_result = subprocess.run([executable, "app-server", "--help"], capture_output=True, text=True, timeout=5)
+        if help_result.returncode or "unix://PATH" not in option_help(help_result.stdout, "--listen"):
+            return "The native app-server does not expose a transport with a custom Unix socket path."
+        with tempfile.TemporaryDirectory(prefix="cx-chat-capabilities-", dir="/tmp") as directory:
+            result = subprocess.run([executable, "app-server", "generate-json-schema", "--experimental", "--out", directory], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
+            if result.returncode:
+                return "The native CLI could not describe its Chat protocol."
+            return protocol_issue(directory)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
+        return "The native Chat protocol capabilities could not be verified."
+
+
 def launch(executable, arguments):
     executable = shutil.which(executable)
     if not executable:
@@ -432,10 +572,12 @@ def launch(executable, arguments):
     # Script entrypoints (including npm) may spawn the real Codex under another
     # PID. Preserve their TUI launch rather than issuing a false native binding.
     if not is_macho(executable):
+        print("CtrlX: independent Chat requires a native Codex executable; this script keeps its normal Terminal behavior.", file=sys.stderr)
         os.execv(executable, [executable] + arguments)
     options = server_options(arguments)
-    version = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
-    if options is None or version.stdout.strip() != "codex-cli 0.177.4":
+    issue = "These launch options do not support independent Chat." if options is None else native_chat_issue(executable)
+    if issue:
+        print("CtrlX: " + issue + " Continuing in Terminal mode.", file=sys.stderr)
         os.execv(executable, [executable] + arguments)
     original_mask = os.umask(0o077)
     registry().mkdir(mode=0o700, exist_ok=True)
