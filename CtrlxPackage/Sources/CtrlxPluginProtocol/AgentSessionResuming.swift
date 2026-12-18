@@ -66,7 +66,7 @@ public struct AgentResumeInvocation: Sendable {
     public let configurationRoots: [String: String]
     public let providerID: String?
     public let version: String?
-    /// Version bound to the running native image, rather than its current disk path.
+    /// Version bound to the running process, rather than its current disk path.
     public let processVersion: String?
     /// Verified live model selection for native Fork or Resume. Plugins encode
     /// only supported model/effort options into the recovery descriptor.

@@ -537,7 +537,7 @@ class AntigravityTests(unittest.TestCase):
 
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
-        for name in ('plugin.json','bin/sidecar','scripts/hook.py'):
+        for name in ('plugin.json','bin/sidecar','scripts/hook.py','README.md'):
             self.assertEqual((ROOT/name).read_bytes(),(bundled/name).read_bytes())
 
 

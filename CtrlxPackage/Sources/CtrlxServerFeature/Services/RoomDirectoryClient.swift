@@ -43,13 +43,13 @@ actor RoomDirectoryResolver {
         var info = stat()
         guard
             fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
-            onlyOwnerCanModify(directory, owner: info.st_uid) else { return nil }
+            Self.onlyOwnerCanModify(directory, owner: info.st_uid) else { return nil }
         return .init(device: info.st_dev, inode: info.st_ino)
     }
 
-    private func onlyOwnerCanModify(_ directory: Int32, owner: uid_t) -> Bool {
-        // Darwin returns ENOENT for an open directory with no extended ACL.
-        guard let acl = acl_get_fd(directory) else { return errno == ENOENT }
+    static func onlyOwnerCanModify(_ descriptor: Int32, owner: uid_t) -> Bool {
+        // Darwin returns ENOENT for an open file with no extended ACL.
+        guard let acl = acl_get_fd(descriptor) else { return errno == ENOENT }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }
         let readOnly = [ACL_LIST_DIRECTORY, ACL_SEARCH, ACL_READ_ATTRIBUTES, ACL_READ_EXTATTRIBUTES, ACL_READ_SECURITY, ACL_SYNCHRONIZE]
             .reduce(acl_permset_mask_t(0)) { $0 | acl_permset_mask_t($1.rawValue) }

@@ -56,9 +56,15 @@ private actor WorkspaceAgentProcessReader {
         let file = WorkspaceAgentExecutableFile(startup.executable)
         let image = WorkspaceAgentExecutableFile.mappedImage(processID, executable: startup.executable)
         let cliVersion = await version(startup.executable)
-        let processVersion = file != nil && file == image
+        var processVersion = file != nil && file == image
             && WorkspaceAgentExecutableFile(startup.executable) == file
             && WorkspaceAgentExecutableFile.mappedImage(processID, executable: startup.executable) == image ? cliVersion : nil
+        if
+            processVersion == nil, cliVersion?.wholeMatch(of: /(?:agy\s+)?1\.[56]\.[0-9]+/) != nil,
+            startup.parsed.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil {
+            let root = startup.parsed.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
+            processVersion = AntigravityProcessVersionReader.version(processID: processID, runtimeID: runtimeID, configurationRoot: root)
+        }
         try verifyProcess(processID, runtimeID)
         return invocation(startup, version: cliVersion, processVersion: processVersion)
     }

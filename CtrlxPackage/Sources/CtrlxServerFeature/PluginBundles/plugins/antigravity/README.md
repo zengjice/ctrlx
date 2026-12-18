@@ -22,10 +22,20 @@ the same executable is checked and launched.
 Resume and both Fork variants require source startup arguments to establish both
 `--no-server` and `agentViewOnStart: false` in its final inline settings override.
 A unique verified conversation lock also exists after selecting an Agent View
-conversation, so that lock alone cannot establish standalone mode. The sole legacy
-exception is a 1.5 version bound to the running native executable image. The Host
-compares its mapped vnode with the disk file around the version query; a changed
-path, failed probe or old descriptor cannot grant that exception. Unproven sources
+conversation, so that lock alone cannot establish standalone mode. The legacy
+exception requires a 1.5 version bound to the running process. The Host first
+compares its mapped vnode with the disk file around the version query. If an
+upgrade replaced the executable, the Host can instead verify the original native
+startup log still held open for writing by that PID/incarnation in its effective
+Gemini root. Its file identity, creation time and startup PID must agree; shared
+write permissions (including ACLs) are refused. The startup header must be unique
+and contain exactly one complete version record. A matching log with missing,
+repeated or mixed-startup records vetoes the fallback even if another log is valid;
+clearly unrelated startup logs are ignored. Conflicting versions are also rejected.
+This permits the existing 1.5 conversation
+to resume on 1.6 with the standalone flags above, without replaying its input or
+changing the source database. A 1.6 log, failed verification or old descriptor
+cannot grant the legacy exception. Unproven sources
 must be resumed in their original terminal, with a reason shown before exit or
 Fork side effects. Saved descriptors retain proven source versions and are
 rechecked at consumption, independently of the target CLI version. Explicit `agentview`/`server` subcommands remain

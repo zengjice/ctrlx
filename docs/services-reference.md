@@ -1342,10 +1342,16 @@ For Resume and both Fork variants, source authority requires `--no-server` and a
 explicit `agentViewOnStart: false` in the final native settings override. Its
 conversation lock proves ownership, not the source UI mode. Unproven sources
 and old saved descriptors without this evidence are refused before exit or Fork
-side effects. Only a 1.5 version bound to the running executable image can use
-legacy startup options. The Host compares the mapped vnode with disk identity
-around its version query; replacing that path or timing out does not grant source
-mode authority. Target CLI compatibility is checked separately. AGY subcommands are checked
+side effects. Only a 1.5 version bound to the running process can use legacy
+startup options. The Host first compares the mapped vnode with disk identity
+around its version query. After an executable replacement, the fallback verifies
+the original startup log still held open for writing by the same PID/incarnation
+in its effective Gemini root, with matching vnode, creation time and owner-only
+POSIX/ACL write permissions. A unique startup header and exactly one complete
+version record are required. Any matching but incomplete, duplicate or mixed-startup
+log vetoes fallback, even alongside a valid 1.5 log; clearly unrelated logs are
+ignored. Conflicting versions, unverified sources and disk downgrades cannot grant
+legacy authority. Target CLI compatibility is checked separately. AGY subcommands are checked
 after `--` without changing the default delimiter handling of other plugins.
 
 Workspace checkpoints cache only successfully verified resume descriptors for
