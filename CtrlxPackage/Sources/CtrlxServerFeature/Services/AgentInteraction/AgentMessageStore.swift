@@ -447,9 +447,9 @@ actor AgentMessageStore {
         try JSONEncoder().encode(message).write(to: file, options: .atomic)
         track(message)
         // A native terminal event can still become an automatic retry. Wait for
-        // the completion callback before settling a delegated authentication error.
+        // the completion callback before settling an authentication error.
         if
-            !trackedParents.isEmpty, active?[message.id]?.isPending == true,
+            active?[message.id]?.isPending == true,
             message.nativeEvent != nil, [.succeeded, .failed].contains(message.status),
             message.authenticationFailed {
             checkingRecovery.insert(message.id)

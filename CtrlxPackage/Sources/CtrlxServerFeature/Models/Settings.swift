@@ -65,6 +65,7 @@ public enum SettingsTab: String, Sendable {
     case editors
     case agents
     case workflow
+    case feishu
     case about
 }
 

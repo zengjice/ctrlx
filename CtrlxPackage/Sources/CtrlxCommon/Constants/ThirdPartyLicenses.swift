@@ -52,6 +52,8 @@ public extension ThirdPartyLicense {
     /// keep this list in sync with the tables there.
     static let all: [ThirdPartyLicense] = [
         ThirdPartyLicense(name: "SwiftTerm", license: "MIT", url: URL(staticString: "https://github.com/migueldeicaza/SwiftTerm")),
+        ThirdPartyLicense(name: "Feishu Channel SDK", license: "MIT", url: URL(staticString: "https://github.com/larksuite/channel-sdk-node")),
+        ThirdPartyLicense(name: "Node.js", license: "MIT / bundled third-party notices", url: URL(staticString: "https://github.com/nodejs/node")),
         ThirdPartyLicense(name: "agent-browser", license: "Apache-2.0", url: URL(staticString: "https://github.com/vercel-labs/agent-browser")),
         ThirdPartyLicense(name: "Chromium Embedded Framework", license: "BSD-3-Clause / Chromium third-party licenses", url: URL(staticString: "https://github.com/chromiumembedded/cef")),
         ThirdPartyLicense(name: "idb simulator transport", license: "MIT", url: URL(staticString: "https://github.com/facebook/idb")),

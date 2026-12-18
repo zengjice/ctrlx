@@ -73,6 +73,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Cache Management", tab: .cache, section: .cache, keywords: "storage size capacity path folder cleanup downloads network 缓存 清理 容量 路径 下载 空间"),
         .init(title: "Keyboard Shortcuts", tab: .keyboardShortcuts, section: .shortcuts, keywords: "hotkey keys reset record 快捷键 键盘 录制"),
         .init(title: "Orbie Global Shortcut", tab: .keyboardShortcuts, section: .orbie, keywords: "hotkey global panel keyboard 全局 快捷键 助理"),
+        .init(title: "Orbie · Feishu", tab: .feishu, section: nil, keywords: "lark channel bot chat 飞书 机器人 绑定"),
         .init(title: "Terminal App & Scrollback", tab: .general, section: .terminal, keywords: "terminal path history lines 终端 历史"),
         .init(title: "Launch at login", tab: .general, section: .behavior, keywords: "startup 登录 启动"),
         .init(title: "Open rooms window on launch", tab: .general, section: .behavior),
@@ -153,6 +154,7 @@ extension SettingsTab {
         case .voiceInput: .micFill
         case .agents: .puzzlepiece
         case .workflow: .flowchart
+        case .feishu: .textBubbleFill
         case .about: .infoCircle
         }
     }
@@ -173,6 +175,7 @@ extension SettingsTab {
         case .voiceInput: "Voice Input"
         case .agents: "Agents"
         case .workflow: "Workflow"
+        case .feishu: "Orbie · Feishu"
         case .about: "About"
         }
     }

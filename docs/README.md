@@ -77,6 +77,10 @@ and Orbiters reuse ordinary tmux Agent lifecycles, New Agent and native Fork.
 The [Orbie work context and delegation guide](orbie-work-context-and-delegation.md)
 covers finding prior work, tracking explicit delegation and returning verified
 replies to the original request. It includes evaluation cases for each step.
+The [Feishu Channel SDK integration](orbie-feishu-channel-design.md) connects
+one authorized user to the existing Orbie conversation on a Mac Host through
+a Feishu bot. It covers setup, owner binding, request tracking and the remaining
+real-tenant acceptance checks.
 The [mixed-reply rendering design](v3.1.0/orbie/RICH_CONTENT_RENDERING.md) records
 the confirmed Mac chat scope, open-source component choices, inline HTML/JavaScript
 isolation and current implementation evidence.

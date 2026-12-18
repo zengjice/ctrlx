@@ -1,0 +1,12 @@
+{
+  "name": "ctrlx-feishu-channel",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/main.ts --bundle --platform=node --format=cjs --target=node24 --outfile=dist/channel.cjs --legal-comments=eof",
+    "test": "node --import tsx --test src/*.test.ts"
+  },
+  "dependencies": { "@larksuite/channel": "0.7.1" },
+  "devDependencies": { "@types/node": "24.10.1", "esbuild": "0.27.1", "tsx": "4.21.0", "typescript": "5.9.3" }
+}
