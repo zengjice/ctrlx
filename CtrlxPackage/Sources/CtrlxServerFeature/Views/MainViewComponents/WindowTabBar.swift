@@ -196,34 +196,35 @@ struct WindowTabBar: View {
     }
 
     private var singleSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                newWindowButton
-                tabStrip(order: effectiveTabOrder, section: .single)
+        HStack(spacing: 0) {
+            newWindowButton.padding(.leading, 8)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    tabStrip(order: effectiveTabOrder, section: .single)
+                }
+                .padding(.trailing, 8)
+                // Keep the trailing drop zone from stretching the tab row vertically.
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 8)
-            // Without this, the trailing drop zone's `maxWidth: .infinity`
-            // also propagates an unbounded vertical preference upward and
-            // the whole tab strip stretches to fill the parent VStack.
-            // Pinning the row to its natural ideal height keeps the strip
-            // the same compact size it was before drag-and-drop landed.
-            .fixedSize(horizontal: false, vertical: true)
+            .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
         }
-        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// Left section of the split-aware tab strip: the "+" button plus every
     /// entry in the unified order that hasn't been sent to the right pane.
     private var leftSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                newWindowButton
-                tabStrip(order: leftSectionOrder, section: .left)
+        HStack(spacing: 0) {
+            newWindowButton.padding(.leading, 8)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    tabStrip(order: leftSectionOrder, section: .left)
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.leading, 8)
-            .fixedSize(horizontal: false, vertical: true)
+            .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
         }
-        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// Right section of the split-aware tab strip: file / browser tabs that

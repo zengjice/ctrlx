@@ -919,6 +919,7 @@ public struct MainView: View {
             }
         }
         .onChange(of: sidebarRoomSelection.wrappedValue) {
+            showingNewTabMenu = false
             pendingTerminalAgent = nil
             if !terminalPhotosAreSubmitting {
                 pendingTerminalPhotos = nil
@@ -1274,6 +1275,7 @@ public struct MainView: View {
             onNewLocalRoom: {
                 showingNewLocalRoom = true
             },
+            onNewTab: newTabShortcutAction,
             onNewTerminal: newTerminalShortcutAction,
             onFork: forkShortcutAction,
             onSwitchRoom: switchRoom,
@@ -3816,6 +3818,16 @@ public struct MainView: View {
             guard coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsPaneSplitSizing == true else { return nil }
         }
         return { createTerminalBelow() }
+    }
+
+    private var newTabShortcutAction: (@MainActor () -> Void)? {
+        guard !isPresentingRoomPicker, pendingTerminalAgent == nil else { return nil }
+        if let remote = selectedRemoteRoom {
+            guard coordinator.viewerConnectionManager?.connection(for: remote.hostId) != nil else { return nil }
+        } else {
+            guard currentLocalRoom() != nil else { return nil }
+        }
+        return { showingNewTabMenu = true }
     }
 
     private func createTerminalBelow() {

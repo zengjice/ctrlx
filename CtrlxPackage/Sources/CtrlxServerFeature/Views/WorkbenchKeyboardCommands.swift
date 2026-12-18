@@ -16,6 +16,9 @@ public struct WorkbenchKeyboardCommands: Commands {
             Button("New Room") { actions?.newLocalRoom?() }
                 .macKeyboardShortcut(.newRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newLocalRoom == nil)
+            Button("New Tab…") { actions?.newTab?() }
+                .macKeyboardShortcut(.newTab, settings: settings.keyboardShortcuts)
+                .disabled(actions?.newTab == nil)
             Button("New Terminal Split") { actions?.newTerminal?() }
                 .macKeyboardShortcut(.newTerminal, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newTerminal == nil)

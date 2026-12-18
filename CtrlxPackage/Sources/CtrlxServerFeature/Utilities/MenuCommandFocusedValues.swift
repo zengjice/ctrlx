@@ -11,6 +11,7 @@ public struct WorkbenchMenuActions {
     public var selectPreviousRoom: (@MainActor () -> Void)?
     public var selectNextRoom: (@MainActor () -> Void)?
     public var newLocalRoom: (@MainActor () -> Void)?
+    public var newTab: (@MainActor () -> Void)?
     public var newTerminal: (@MainActor () -> Void)?
     public var fork: (@MainActor () -> Void)?
     public var switchRoom: (@MainActor () -> Void)?

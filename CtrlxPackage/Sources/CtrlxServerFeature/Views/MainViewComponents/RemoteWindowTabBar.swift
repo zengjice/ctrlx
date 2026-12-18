@@ -170,27 +170,32 @@ struct RemoteWindowTabBar: View {
     }
 
     private var singleSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                newWindowButton
-                tabStrip(order: effectiveTabOrder, section: .single)
+        HStack(spacing: 0) {
+            newWindowButton.padding(.leading, 8)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    tabStrip(order: effectiveTabOrder, section: .single)
+                }
+                .padding(.trailing, 8)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 8)
-            .fixedSize(horizontal: false, vertical: true)
+            .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
         }
-        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var leftSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                newWindowButton
-                tabStrip(order: leftSectionOrder, section: .left)
+        HStack(spacing: 0) {
+            newWindowButton.padding(.leading, 8)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    tabStrip(order: leftSectionOrder, section: .left)
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.leading, 8)
-            .fixedSize(horizontal: false, vertical: true)
+            .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
         }
-        .safeAreaInset(edge: .trailing, spacing: 0) { paneControls(right: false) }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var rightSection: some View {

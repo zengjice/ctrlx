@@ -68,6 +68,7 @@
 
     public enum MacShortcutAction: String, CaseIterable, Identifiable, Sendable {
         case newRoom = "newSession"
+        case newTab
         case newTerminal
         case fork
         case newAgentNote
@@ -109,6 +110,7 @@
         public var title: String {
             switch self {
             case .newRoom: "New Room"
+            case .newTab: "New Tab…"
             case .newTerminal: "New Terminal Split"
             case .fork: "Fork in Place"
             case .newAgentNote: "New Room Note"
@@ -174,6 +176,7 @@
         public var defaultBinding: MacKeyBinding {
             switch self {
             case .newRoom: .init("n", modifiers: [.command, .shift])
+            case .newTab: .init("t", modifiers: [.command, .shift])
             case .newTerminal: .init("t")
             case .fork: .init("f")
             case .newAgentNote: .init("n")

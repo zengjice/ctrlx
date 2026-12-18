@@ -13,6 +13,7 @@ struct MenuCommandsModifier: ViewModifier {
     let onSelectPreviousRoom: @MainActor () -> Void
     let onSelectNextRoom: @MainActor () -> Void
     let onNewLocalRoom: @MainActor () -> Void
+    let onNewTab: (@MainActor () -> Void)?
     let onNewTerminal: (@MainActor () -> Void)?
     let onFork: (@MainActor () -> Void)?
     let onSwitchRoom: (@MainActor () -> Void)?
@@ -34,6 +35,7 @@ struct MenuCommandsModifier: ViewModifier {
                 selectPreviousRoom: allowsRoomNavigation ? onSelectPreviousRoom : nil,
                 selectNextRoom: allowsRoomNavigation ? onSelectNextRoom : nil,
                 newLocalRoom: allowsRoomNavigation ? onNewLocalRoom : nil,
+                newTab: onNewTab,
                 newTerminal: onNewTerminal,
                 fork: onFork,
                 switchRoom: onSwitchRoom,

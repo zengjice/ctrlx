@@ -15,6 +15,7 @@
                 #expect(action.defaultBinding.shortcut != nil)
             }
             #expect(settings.binding(for: .newTerminal) == MacKeyBinding("t"))
+            #expect(settings.binding(for: .newTab) == MacKeyBinding("t", modifiers: [.command, .shift]))
             #expect(settings.binding(for: .fork) == MacKeyBinding("f"))
             #expect(settings.binding(for: .newAgentNote) == MacKeyBinding("n"))
             #expect(settings.binding(for: .showAgentNotes) == MacKeyBinding("j"))
@@ -71,6 +72,23 @@
             #expect(settings.binding(for: .showAgentNotes) == nil)
             settings.globalBinding = nil
             #expect(settings.binding(for: .showAgentNotes) == MacKeyBinding("j"))
+        }
+
+        @Test("The new picker shortcut preserves existing custom and global assignments")
+        func newTabDefaultConflict() throws {
+            let preferences = PreferencesService.inMemory()
+            let binding = MacShortcutAction.newTab.defaultBinding
+            try preferences.setData(JSONSerialization.data(withJSONObject: [
+                "newTerminal": ["binding": ["key": binding.key, "modifiers": binding.modifiers]],
+            ]), "macKeyboardShortcuts.v1")
+            let settings = MacKeyboardShortcuts(preferences: preferences)
+            #expect(settings.binding(for: .newTerminal) == binding)
+            #expect(settings.binding(for: .newTab) == nil)
+            try settings.resetAll()
+            settings.globalBinding = binding
+            #expect(settings.binding(for: .newTab) == nil)
+            settings.globalBinding = nil
+            #expect(settings.binding(for: .newTab) == binding)
         }
 
         @Test("Conflicts and standard editing shortcuts are rejected without replacing the old value")

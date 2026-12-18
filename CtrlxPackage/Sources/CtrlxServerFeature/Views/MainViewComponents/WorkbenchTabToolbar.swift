@@ -64,7 +64,7 @@ struct WorkbenchTabToolbar: View {
                     .macShortcutHelp("New Note", action: .newAgentNote)
                     .accessibilityIdentifier("workbench-new-note")
             } label: { Label("New Tab", symbol: .plus) }
-                .help("Create an Agent, Terminal, resource tab or note")
+                .macShortcutHelp("Create an Agent, Terminal, resource tab or note", action: .newTab)
                 .accessibilityIdentifier("workbench-new-tab")
 
             fork.disabled(!showsTerminal)

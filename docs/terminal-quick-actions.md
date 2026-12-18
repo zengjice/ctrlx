@@ -257,6 +257,7 @@ Git directory, then the home directory, without taking the other side's Files pa
 | Default shortcut | Action |
 |---|---|
 | Command-Shift-N | Open the local New Room picker |
+| Command-Shift-T | Open the current Room's New Tab picker (Agent, Terminal, Files, Browser, iOS Simulator, and local Open Git) |
 | Command-T | Create a shell below the focused terminal pane in the same tab; bottom : top starts at 1:5 |
 | Command-F | Fork in place with source settings; show source left and Fork right at 1:1 |
 | Command-N | Create a note for the current Room, ready to paste |
@@ -280,6 +281,14 @@ positions, and wrap within the focused split. Command-Shift-[ / ] is no longer
 bound. Navigation keeps Command-Option; file search and voice use Command-Shift.
 Terminal arrows remain navigation keys in both normal and application-cursor
 mode, including after Exit and Resume; they do not become literal A/B/C/D text.
+Command-Shift-T opens the same **＋** picker from Terminal, Chat and resource tabs,
+including remote Rooms and detached workbenches. It initially selects New Agent;
+use Up/Down and Return to choose, or Escape to cancel and return to the previous
+focus. Opening the picker creates nothing and sends no terminal input. Creation
+retains the existing Host capabilities and tab-placement rules. The File menu and
+**＋** help show its configured binding; it is unavailable without a selected Room.
+The **＋** stays fixed at the leading edge while tabs scroll horizontally, in both
+single-column and split workbenches, so the picker always has a visible anchor.
 Command-T inherits the focused terminal's directory and focuses the new bottom
 pane. It requires a visible terminal; remote Hosts must advertise split sizing.
 Rich-text and control-sequence copy remain menu actions without default shortcuts.

@@ -8,8 +8,8 @@ import Testing
 
 @MainActor @Suite(.serialized)
 struct KeyboardShortcutRecorderTests {
-    @Test("The unified Settings page records a real binding and preserves it after reopening settings")
-    func settingsPage() async throws {
+    @Test("The unified Settings page records a real binding and preserves it after reopening settings", arguments: [MacShortcutAction.newTerminal, .newTab])
+    func settingsPage(action: MacShortcutAction) async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
@@ -29,7 +29,7 @@ struct KeyboardShortcutRecorderTests {
             host.layoutSubtreeIfNeeded()
             var button: KeyboardShortcutRecorder.Recorder?
             for _ in 0..<100 where button == nil {
-                button = recorders(in: host).first { $0.valueLabel == "⌘T" }
+                button = recorders(in: host).first { $0.valueLabel == action.defaultBinding.label }
                 if button == nil {
                     try await Task.sleep(for: .milliseconds(10))
                 }
@@ -38,8 +38,8 @@ struct KeyboardShortcutRecorderTests {
             recorder.record()
             try recorder.keyDown(with: event("y", code: 16, modifiers: [.command, .option]))
             let expected = MacKeyBinding("y", modifiers: [.command, .option])
-            #expect(settings.keyboardShortcuts.binding(for: .newTerminal) == expected)
-            #expect(AppSettings().keyboardShortcuts.binding(for: .newTerminal) == expected)
+            #expect(settings.keyboardShortcuts.binding(for: action) == expected)
+            #expect(AppSettings().keyboardShortcuts.binding(for: action) == expected)
             #expect(!settings.keyboardShortcuts.isRecording)
             for _ in 0..<100 where recorder.title != expected.label {
                 try await Task.sleep(for: .milliseconds(10))

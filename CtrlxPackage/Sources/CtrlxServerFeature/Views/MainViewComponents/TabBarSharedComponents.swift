@@ -123,7 +123,7 @@ struct NewTabMenuButton: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .fixedSize()
-        .help(helpText)
+        .macShortcutHelp(helpText, action: .newTab)
         .accessibilityLabel("New Tab")
         .popover(isPresented: $isPresented) {
             if let presentedAgents {

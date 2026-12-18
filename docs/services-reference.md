@@ -1070,7 +1070,9 @@ It inherits the source pane's current directory and takes keyboard focus. The
 shortcut targets the active workbench scene, including detached windows and the
 focused side of a workbench split. It is available while a terminal is selected;
 Mac Viewers also require the Host's `supportsPaneSplitSizing` capability.
-**+** opens the compact tab picker with **New Agent…** selected. Use the arrow
+**+** or **⌘⇧T** opens the compact tab picker with **New Agent…** selected. The
+shortcut follows the active workbench's Room, including remote and detached
+workspaces, and is configurable under Settings → Keyboard Shortcuts. Use the arrow
 keys to change its selection, Return to open it, or Escape to dismiss.
 The picker also retains New Terminal, resource tabs and the local Open Git action.
 iOS exposes **New Agent…** and **New Terminal** (formerly "New Window") directly
