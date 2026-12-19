@@ -39,7 +39,7 @@ enum AgentMessagePresentation {
     }
 
     private static func userText(for message: AgentMessage) -> String {
-        let text = message.summaryOf == nil ? message.text : "Requested summary of delegated replies"
+        let text = message.summaryOf == nil ? message.text : "Automatic review of delegated results"
         return message.retryOf == nil ? text : ""
     }
 

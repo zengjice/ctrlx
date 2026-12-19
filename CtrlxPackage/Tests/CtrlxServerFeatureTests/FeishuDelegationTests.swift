@@ -8,12 +8,20 @@ import Testing
 
 @MainActor
 struct FeishuDelegationTests {
-    private func completed(_ instance: AgentWorkflowInstance, text: String = "request", answer: String = "parent reply", id: UUID = UUID()) -> AgentMessage {
+    private func completed(_ instance: AgentWorkflowInstance, in f: AgentInteractionTestSupport? = nil, text: String = "request", answer: String = "parent reply", id: UUID = UUID()) throws -> AgentMessage {
         var message = AgentMessage(id: id, instance: instance, text: text)
         message.status = .succeeded
         message.answer = answer
         message.completedAt = Date()
-        message.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: id.uuidString, transcriptPath: "test", text: answer)
+        let path: String
+        if let f {
+            let file = f.root.appendingPathComponent(id.uuidString).appendingPathExtension("jsonl")
+            try (JSONEncoder().encode(["id": id.uuidString, "turn": id.uuidString, "final": answer]) + Data([10])).write(to: file)
+            path = file.path
+        } else {
+            path = "test"
+        }
+        message.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: id.uuidString, transcriptPath: path, text: answer)
         return message
     }
 
@@ -74,15 +82,16 @@ struct FeishuDelegationTests {
         let f = try await AgentInteractionTestSupport(), main = await f.orbie()
         try await main.create(pluginID: "codex", providerID: nil)
         let instance = try #require(main.instance), child = try completed(await childInstance(f), answer: "child result")
-        var parent = completed(instance)
+        var parent = try completed(instance, in: f)
         link(&parent, child: child, summarize: true)
         let host = try await host(f, main: main, messages: [parent, child]), request = request(parent, main: main)
         let beforeReservation = try await host.feishuReply(request)
         #expect(!beforeReservation.terminal && beforeReservation.text.contains("等待 Orbie 汇总"))
-        let summaryID = try #require(try await f.interaction.store.consumeDelegations(parent.id)?.summary)
+        let interaction = try #require(f.interaction)
+        let summaryID = try #require(try await interaction.store.consumeDelegations(parent.id) { try? await interaction.currentSubmission(of: $0) }?.summary?.id)
         let beforeWrite = try await host.feishuReply(request)
         #expect(!beforeWrite.terminal && beforeWrite.text.contains("等待 Orbie 汇总"))
-        var summary = completed(instance, answer: "final summary", id: summaryID)
+        var summary = try completed(instance, answer: "final summary", id: summaryID)
         summary.summaryOf = parent.id
         let latestParent = try #require(try await f.interaction.store.message(parent.id))
         let updated = try await self.host(f, main: main, messages: [latestParent, child, summary])
@@ -96,7 +105,7 @@ struct FeishuDelegationTests {
         let f = try await AgentInteractionTestSupport(), main = await f.orbie()
         try await main.create(pluginID: "codex", providerID: nil)
         let instance = try #require(main.instance)
-        var original = completed(instance, answer: "old answer"), retry = completed(instance, answer: "retry answer")
+        var original = try completed(instance, answer: "old answer"), retry = try completed(instance, in: f, answer: "retry answer")
         original.status = .failed
         original.recovery = .init(retryMessageID: retry.id, phase: .completed)
         retry.retryOf = original.id
@@ -108,10 +117,11 @@ struct FeishuDelegationTests {
         #expect(!running.terminal && running.text.contains("1 项进行中"))
         child.status = .succeeded
         try await f.interaction.store.update(child.id) { $0.status = .succeeded }
-        let summaryID = try #require(try await f.interaction.store.consumeDelegations(retry.id)?.summary)
+        let interaction = try #require(f.interaction)
+        let summaryID = try #require(try await interaction.store.consumeDelegations(retry.id) { try? await interaction.currentSubmission(of: $0) }?.summary?.id)
         let reserved = try await host.feishuReply(request)
         #expect(!reserved.terminal)
-        var summary = completed(instance, answer: "retry delegation summary", id: summaryID)
+        var summary = try completed(instance, answer: "retry delegation summary", id: summaryID)
         summary.summaryOf = retry.id
         retry = try #require(try await f.interaction.store.message(retry.id))
         let updated = try await self.host(f, main: main, messages: [original, retry, child, summary])
@@ -130,7 +140,7 @@ struct FeishuDelegationTests {
         let f = try await AgentInteractionTestSupport(), main = await f.orbie()
         try await main.create(pluginID: "codex", providerID: nil)
         let instance = try #require(main.instance)
-        var parent = completed(instance)
+        var parent = try completed(instance)
         parent.status = .failed
         parent.recovery = .init(retryMessageID: UUID(), phase: phase)
         let host = try await host(f, main: main, messages: [parent]), request = request(parent, main: main)
@@ -140,7 +150,7 @@ struct FeishuDelegationTests {
         #expect(reply.text.contains(waiting ? "正在核对或恢复" : "恢复未完成"))
         parent.recovery = nil
         parent.status = .succeeded
-        var summary = completed(instance, answer: "unverified summary")
+        var summary = try completed(instance, answer: "unverified summary")
         summary.status = .failed
         summary.summaryOf = parent.id
         summary.recovery = .init(retryMessageID: UUID(), phase: phase)
@@ -158,10 +168,16 @@ struct FeishuDelegationTests {
         let f = try await AgentInteractionTestSupport(), main = await f.orbie()
         try await main.create(pluginID: "codex", providerID: nil)
         let instance = try #require(main.instance), child = try completed(await childInstance(f))
-        var parent = completed(instance)
-        link(&parent, child: child, summarize: false)
-        let host = try await host(f, main: main, messages: [parent, child]), request = request(parent, main: main)
-        #expect(try await host.feishuReply(request).terminal)
+        var failedSummarized = try completed(child.instance, answer: "failed child")
+        failedSummarized.status = .failed
+        var parent = try completed(instance)
+        parent.delegations = [
+            .init(requestID: UUID(), messageID: failedSummarized.id, fingerprint: Data([1]), notify: true, summarize: true, target: failedSummarized.agentID),
+            .init(requestID: UUID(), messageID: child.id, fingerprint: Data([2]), notify: true, summarize: false, target: child.agentID),
+        ]
+        let host = try await host(f, main: main, messages: [parent, failedSummarized, child]), request = request(parent, main: main)
+        let mixed = try await host.feishuReply(request)
+        #expect(mixed.terminal && !mixed.text.contains("等待 Orbie 汇总") && !mixed.text.contains("汇总未确认"))
         try await f.interaction.store.update(parent.id) { $0.delegationSummaryID = UUID()
             $0.delegationNotified = true
         }

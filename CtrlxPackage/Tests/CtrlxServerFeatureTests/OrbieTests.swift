@@ -33,6 +33,43 @@ struct OrbieTests {
         try await f.cleanup()
     }
 
+    @Test(arguments: ["codex", "claude-code"])
+    func existingConversationGetsOneRoleReminderOnlyForManagedInstructions(plugin: String) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let service = await f.orbie()
+        try await service.create(pluginID: plugin, providerID: nil)
+        let store = OrbieStore(paths: f.paths, hostID: f.hostID)
+        var legacy = try await store.load()
+        legacy.creation?.roleRevision = nil
+        try await store.save(legacy)
+        let name = plugin == "claude-code" ? "CLAUDE.md" : "AGENTS.md"
+        let file = f.paths.orbieDirectory.appendingPathComponent(name)
+        try Data("My custom role".utf8).write(to: file)
+        let custom = await f.orbie()
+        let first = UUID()
+        try await custom.send(text: "Question", id: first)
+        #expect(f.writes.last == "Question\n\n[CtrlX message: \(first)]")
+        try await f.complete(#require(custom.messages.last))
+
+        let previous = try #require(OrbieStore.previousInstructions.last)
+        try previous.write(to: file)
+        let upgraded = await f.orbie()
+        #expect(f.writes.count == 1)
+        let id = UUID()
+        try await upgraded.send(text: "Make a page", id: id)
+        let sent = try #require(upgraded.messages.last)
+        #expect(sent.text == "Make a page" && sent.prompt.contains("Read \(name) again"))
+        #expect(sent.prompt.hasSuffix("[CtrlX message: \(id)]"))
+        #expect(upgraded.record?.creation?.roleRevision == nil)
+        try await f.complete(sent)
+        let reopened = await f.orbie()
+        #expect(reopened.record?.creation?.roleRevision == OrbieStore.roleRevision)
+        let next = UUID()
+        try await reopened.send(text: "Next", id: next)
+        #expect(f.writes.last == "Next\n\n[CtrlX message: \(next)]")
+        try await f.cleanup()
+    }
+
     @Test
     func lostCreationReplyDoesNotCreateAnotherTab() async throws {
         let f = try await AgentInteractionTestSupport()

@@ -37,6 +37,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     var recovery: RichChatMessage.Recovery?
     var retryOf: UUID?
     var delegations: [OrbieDelegation]?
+    var delegationParentID: UUID?
     var delegationSummaryID: UUID?
     var summaryOf: UUID?
     var delegationNotified: Bool?
@@ -69,6 +70,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case retryOf
         case delegations
         case delegationSummaryID
+        case delegationParentID
         case summaryOf
         case delegationNotified
         case activitySource = "failureActivitySource"
@@ -84,6 +86,10 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
 
     var isPending: Bool {
         [.pending, .writing, .awaitingAcceptance, .running, .uncertain].contains(status)
+    }
+
+    var awaitsReviewReceipt: Bool {
+        status == .cancelled && summaryOf != nil && nativeEvent == nil && !instance.conversationID.isEmpty
     }
 
     /// Follow-ups have no independent reply monitor, so their draft stays alive
@@ -138,6 +144,11 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         guard recent != activity else { return false }
         activity = recent
         return true
+    }
+
+    static func promptID(in text: String) -> UUID? {
+        guard text.hasSuffix("]"), let start = text.range(of: "[CtrlX message: ", options: .backwards) else { return nil }
+        return UUID(uuidString: String(text[start.upperBound..<text.index(before: text.endIndex)]))
     }
 
     init(id: UUID = UUID(), instance: AgentWorkflowInstance, text: String, instructions: String = "", now: Date = Date()) {
@@ -209,7 +220,32 @@ actor AgentMessageStore {
     private var delegationMessageParents: [UUID: Set<UUID>] = [:]
     private var delegationParentAgents: [UUID: AgentID] = [:]
 
+    private struct ChatConversation: Hashable {
+        let agentID: AgentID
+        let pluginID: String
+        let conversationID: String
+
+        init(_ instance: AgentWorkflowInstance) {
+            self.agentID = instance.agentID
+            self.pluginID = instance.pluginID
+            self.conversationID = instance.conversationID
+        }
+    }
+
+    /// Agent Chat writes to this ledger without appending to the Orbie panel.
+    /// A follow-up steers an existing turn and is not a new submission.
+    private var latestChatTurn: [ChatConversation: Date] = [:]
+
+    func hasNewerChatTurn(than message: AgentMessage) -> Bool {
+        guard let latest = latestChatTurn[ChatConversation(message.instance)] else { return false }
+        return latest > message.createdAt
+    }
+
     private func track(_ message: AgentMessage) {
+        if message.chatDelivery == .turn, message.nativeEvent != nil, !message.instance.conversationID.isEmpty {
+            let key = ChatConversation(message.instance)
+            latestChatTurn[key] = max(latestChatTurn[key] ?? .distantPast, message.createdAt)
+        }
         guard let links = message.delegations else { return }
         delegationParentAgents[message.id] = message.agentID
         for link in links {
@@ -309,6 +345,17 @@ actor AgentMessageStore {
 
     func pending() throws -> [AgentMessage] {
         try recoverableReplies().filter(\.isPending)
+    }
+
+    func receiptCandidates(for event: PluginWorkflowEvent) throws -> [AgentMessage] {
+        let pending = try pending()
+        // A stopped review no longer occupies the pane. Its prompt ID only locates
+        // the saved request; the caller still verifies the full submission and peer.
+        guard
+            event.kind == .submitted, let id = AgentMessage.promptID(in: event.text),
+            !pending.contains(where: { $0.id == id }),
+            let review = try message(id), review.awaitsReviewReceipt else { return pending }
+        return pending + [review]
     }
 
     func recoverableReplies() throws -> [AgentMessage] {

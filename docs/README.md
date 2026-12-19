@@ -75,8 +75,8 @@ The [Orbie global Agent design](global-agent-design.md) prioritizes finding and
 continuing work, selection-based delegation and a Mac global entry point. Orbie
 and Orbiters reuse ordinary tmux Agent lifecycles, New Agent and native Fork.
 The [Orbie work context and delegation guide](orbie-work-context-and-delegation.md)
-covers finding prior work, tracking explicit delegation and returning verified
-replies to the original request. It includes evaluation cases for each step.
+covers answering questions, delegating to project Agents in place or to
+Orbiters, and returning verified replies to the original request.
 The [Feishu Channel SDK integration](orbie-feishu-channel-design.md) connects
 one authorized user to the existing Orbie conversation on a Mac Host through
 a Feishu bot. It covers setup, owner binding, request tracking and the remaining
@@ -89,8 +89,8 @@ shared rich replies, device-local drafts and versioned Host chat commands.
 The [chat appearance and navigation](v3.1.0/orbie/CHAT_REDESIGN.md) records the
 confirmed Dots-inspired Mac/iOS bubble, composer, sidebar and preview-menu design,
 with validation evidence kept separate from the visual proposal.
-Vocabulary is a separate small experiment; automatic Dreaming and autonomous
-delegation follow evidence from real use.
+The built-in Vocabulary Orbiter handles explicit vocabulary changes.
+Background collection and Dreaming remain outside the current scope.
 Stage 1 implements explicit local-Host creation, pinned delivery and verified replies;
 its checklist records isolated runtime evidence and limits. Stage 2 adds explicit
 New/Fork tasks, verified reports, lookup/archive and continuation after restarting

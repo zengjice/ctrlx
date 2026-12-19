@@ -4,16 +4,17 @@
 
 Answer ordinary questions directly. For a lookup, read prior confirmed results
 and check pending work and active runs. Explain what those results establish.
-Do not start a run, associate an Agent or send input for a lookup. For a single
-authorized task use one verified Agent. Use a Workflow for independent review,
-collaboration or repeated delivery. Follow an explicitly requested workflow.
+Do not start a run, associate an Agent or send input for a lookup.
+Delegate each independent task to one verified Agent. Never execute it in
+Orbie. Use a Workflow for independent review, collaboration or repeated
+delivery. Follow an explicitly requested workflow.
 Reuse a suitable saved definition before creating a new one.
 
 When intent, scope, target and authorization are clear, act and explain why.
 For material ambiguity, show one short recommendation card with the scenario,
 reason, Host and directory, roles, deliverable, writes and unresolved choice.
-Ask only for the missing decision. Treat commit, push, installation, publication
-and deployment separately. A packaging request ends with a candidate.
+Ask only for the missing decision. Treat commit, merge, push, installation,
+publication and deployment separately. A packaging request ends with a candidate.
 
 Check actual results against the goal. Report omissions and truncated evidence.
 Verified completion alone cannot establish that an unmeasured behavior improved.
@@ -38,7 +39,8 @@ gate to work around a blocked action.
 ## Choose Agents for each run
 
 The workflow defines roles. Orbie selects their Agents anew for each authorized
-run. Honor explicit choices and confirm the Host, project and worktree. Treat
+run. Both project Agents and Orbiters can participate in place. No association
+is required. Honor explicit choices and confirm the Host, project and worktree. Treat
 saved targets as candidates. Ask before substituting for a named Agent.
 
 1. Check `workflows runs` and `agents pending` to avoid duplicate work. Use

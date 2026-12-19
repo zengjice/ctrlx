@@ -57,8 +57,8 @@ extension AgentMessageStore {
             }
         } else if
             parent.status == .succeeded, !parent.authenticationFailed,
-            parent.delegations?.contains(where: \.summarize) == true,
-            result.reports.contains(where: { !$0.attention }) {
+            let links = parent.delegations,
+            zip(links, result.reports).contains(where: { $0.summarize && !$1.attention }) {
             // The delegation monitor reserves the summary on a separate wake-up.
             result.summaryPending = parent.delegationNotified != true
             result.summaryFailed = !result.summaryPending

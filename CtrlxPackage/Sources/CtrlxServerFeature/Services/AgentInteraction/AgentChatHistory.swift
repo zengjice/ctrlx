@@ -152,9 +152,7 @@ actor AgentChatHistory {
 
     static func bindings(in messages: [RichChatMessage]) -> [Snapshot.MessageBinding] {
         messages.enumerated().compactMap { index, row in
-            guard
-                let start = row.text.range(of: "[CtrlX message: ", options: .backwards), row.text.hasSuffix("]"),
-                let id = UUID(uuidString: String(row.text[start.upperBound..<row.text.index(before: row.text.endIndex)])) else { return nil }
+            guard let id = AgentMessage.promptID(in: row.text) else { return nil }
             return .init(index: index, id: id)
         }
     }

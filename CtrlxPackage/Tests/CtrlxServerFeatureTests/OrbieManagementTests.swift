@@ -158,6 +158,11 @@ struct OrbieManagementTests {
         let updated = await x.call("vocabulary.applyResult", apply)
         #expect(updated.ok, "\(updated.error?.message ?? "")")
         #expect(await x.call("vocabulary.applyResult", apply).result == updated.result)
+        #expect(await x.call("vocabulary.show").result == updated.result)
+        let snapshot = await x.call("vocabulary.snapshot")
+        let value = try #require(snapshot.result?["snapshot"])
+        let decoded = try JSONDecoder().decode(VoiceInputVocabulary.Snapshot.self, from: JSONEncoder().encode(value))
+        #expect(decoded.terms.contains("Orbie") && decoded.aliasHints == ["欧比 → Orbie"])
         let saved = try await PersonalVocabularyClient.fileBacked(url: x.f.root.appendingPathComponent("vocabulary.json")).read()
         let entry = try #require(saved.entries.first)
         #expect(saved.entries.count == 1 && entry.sources.count == 1)
@@ -336,23 +341,17 @@ struct OrbieManagementTests {
     }
 
     @Test
-    func vocabularyUsesAuthenticatedHostWriterAndSharedVoiceSnapshot() async throws {
+    func evenVerifiedOrbieCannotBypassVocabularyOrbiter() async throws {
         let x = try await Fixture()
         let collection = VocabularyCollection(sourceID: "explicit-collection", kind: .acceptanceTest, words: [.init(term: "Orbie", originalTerms: ["Orbie", "欧比"], aliases: ["欧比"])])
         let p = try ["collection": OrbieAPIParameters.encode(collection)]
         let request = JSONRPCRequest(id: "not-orbie", method: "orbie.vocabulary.apply", params: p)
         #expect(await !x.query.handle(request, peer: nil).ok)
-        let applied = await x.call("vocabulary.apply", p)
-        #expect(applied.ok)
-        #expect(await x.call("vocabulary.apply", p).result == applied.result)
-        #expect(await x.call("vocabulary.show").result == applied.result)
-        let snapshot = await x.call("vocabulary.snapshot")
-        let value = try #require(snapshot.result?["snapshot"])
-        let decoded = try JSONDecoder().decode(VoiceInputVocabulary.Snapshot.self, from: JSONEncoder().encode(value))
-        #expect(decoded.terms.contains("Orbie") && decoded.aliasHints == ["欧比 → Orbie"])
-        let malformed = await x.call("vocabulary.apply", ["collection": .object([:])])
-        #expect(!malformed.ok)
-        #expect(await x.call("vocabulary.show").result == applied.result)
+        let original = await x.call("vocabulary.show")
+        #expect(original.ok)
+        #expect(!OrbieQueryService.methods.contains("orbie.vocabulary.apply"))
+        #expect(await !x.call("vocabulary.apply", p).ok)
+        #expect(await x.call("vocabulary.show").result == original.result)
         try await x.f.cleanup()
     }
 

@@ -1065,8 +1065,9 @@ old project terms into a new recording.
 
 Mac also reads explicitly collected personal words from
 `~/.ctrlx/agents/main/vocabulary.json` asynchronously before recording starts.
-The verified Orbie `vocabulary apply` command validates and atomically merges
-proposals, preserving original spellings, sources and optional absolute project
+Orbie delegates explicit terms to the built-in Vocabulary Orbiter via
+`vocabulary collect`. The Host verifies its receipt and proposal before
+`vocabulary apply-result` merges it atomically, preserving spellings, sources and optional absolute project
 scope. The shared reader prioritizes matching project words, then global words
 and built-ins, with at most 100 canonical terms. Alias hints enter correction
 context; they never trigger literal search-and-replace. Updates affect the next

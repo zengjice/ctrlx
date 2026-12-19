@@ -3590,8 +3590,9 @@ Background refresh leaves creation controls available. Explicit operations wait
 for the current refresh before using the latest records, and draft edits are saved
 once the current update or operation finishes. Workflows has its own list;
 optional tags classify definitions without affecting execution or participant
-identity. Give to Orbie appends a bounded selected reply to its draft and
-requires explicit Send.
+identity. Give to Orbie stages the receipt reference and a bounded reply in
+the draft. Long replies carry an explicit truncation notice and keep both
+ends. The user reviews the draft before sending.
 
 `OrbieQueryService` authenticates all local `orbie.*` commands using OS peer
 ancestry/runtime and the current enabled Orbie native conversation. Caller-supplied
@@ -3612,10 +3613,22 @@ For a saved Orbiter use `agents history`. Only its persisted message IDs
 can supply `--source-message-id`. A native chat cursor is for reading only.
 For Workflow outcomes use the run list and explicit run details.
 
+Orbie answers everyday questions directly, including read-only lookups.
+It delegates independent tasks to a verified project Agent or Orbiter. A Workflow
+coordinates independent review, collaboration or repeated delivery using either
+kind of Agent. Orbie checks the returned evidence. The task itself authorizes
+in-scope delegation. Explicit
+draft-only requests, additional side effects and human approvals retain their
+own boundaries. This is the default role policy. It does not sandbox the native
+Agent process.
+
 The Host writes the default Orbie role to `AGENTS.md` and `CLAUDE.md` before
 launch. It upgrades only exact previous defaults in the owned role directory
 when loading an enabled binding or re-enabling a previously disabled one.
-Ordinary messages carry the user text and final `[CtrlX message: UUID]` marker.
+For an existing binding with an older role, the next message includes a short
+reload reminder only when the active role file matches the managed template.
+A native receipt acknowledges that reminder. A new binding starts at the current
+role revision. Ordinary messages carry the user text and final `[CtrlX message: UUID]` marker.
 The Mac toolbar can also supply a one-time launch context. The Host does not
 append the role or a list of delegations. To inspect unfinished work,
 `orbie.agents.pending` pages through the current Orbie's tracked requests,
@@ -3625,21 +3638,42 @@ does not consume notifications. Completed outcomes remain in saved history.
 `orbie.agents.delegate` requires the latest accepted Orbie message and
 authenticated runtime. It reserves a stable request ID, argument digest and
 child message ID on that parent before launching or sending. Existing targets
-must still match conversation, runtime and directory. New creations reuse
+from `agents discover` must still match the Host, pane, conversation, runtime
+and directory. A project Agent receives the assignment in its own Room
+through the same guarded writer. The Host serializes delivery with association
+and restoration. It neither moves the tab nor creates an Orbiter record.
+Only an explicit association changes membership. New creations reuse
 the reservation, bind the first observed process and conversation during
 startup, and may consume only the exact initial draft. The Host
 rechecks readiness and the source before writing. An identical retry reads
 the original receipt. An uncertain write requires manual review.
 
+For a project Agent, `agents receipt` and `agents stop-waiting` require the
+original Agent and child message IDs. The Host checks the saved child against
+the originating Orbie message and its pinned target. Receipt lookup survives
+tab closure and restart, without granting manual sends, arbitrary message reads
+or automatic Agent restarts. Use `tabs content` for live native history.
+Orbiter history, navigation and draft handling keep their existing scope.
+
 The Host observes message changes independently of panel lifetime. It derives
 plain-text `delegationReports` from child receipts on each page read, including
-verified recovery backlinks even after an interrupted recovery. An expired
-login reported as native reply text requires user attention. Older clients
-ignore this optional field. The
-Host records attention and optional overall completion notices before delivery
-to suppress repeats. Only an explicit `--summarize` requests a single follow-up
-using receipt references while the parent is still current. A changed or
-busy conversation leaves the reports available for manual review. See
+verified recovery backlinks even after an interrupted recovery. If a Stop
+callback is lost, a child reply verified from the native transcript follows
+the same reporting and review rules. An expired login reported as native
+reply text requires user attention. Older clients ignore `delegationReports`.
+The Host records attention and optional overall
+completion notices before delivery to suppress repeats. Tracked delegation
+defaults to one automatic review per parent after all children finish. Only
+delegations with `summarize` enabled can supply a reviewable result or a receipt
+reference for the review. At least one of them must have a usable result.
+`--no-summarize` keeps that delegation's report and notifications intact.
+The Host checks the latest Agent Chat submission and the native transcript before
+dispatch. A newer turn, unverifiable transcript or busy conversation leaves the
+reports available for manual review. A parent verified from the transcript after
+a missing Stop callback is eligible for the same single review. Stop Waiting
+keeps the review cancelled locally. The Host can still bind a late submission
+receipt and keeps Orbie commands read-only until it verifies completion or a
+newer user turn in that conversation. See
 [work context and delegation](orbie-work-context-and-delegation.md) for
 evaluation, limits and recovery.
 
@@ -3680,8 +3714,8 @@ not permit empty identities for association, Fork or the calling Orbie. A retry
 with the original message ID reads the saved delivery even after native binding;
 it does not submit again.
 
-Authenticated `orbie.vocabulary.show/apply/snapshot` commands support the manual
-vocabulary pilot. A shared actor serializes bounded file reads and atomic merges
+Authenticated `orbie.vocabulary.show` and `orbie.vocabulary.snapshot` read the
+personal vocabulary and recording hints. A shared actor serializes bounded file reads and atomic merges
 in `~/.ctrlx/agents/main/vocabulary.json` (redirected under `--ctrlx-state-root`
 for isolated acceptance). Collection provenance, original spellings and optional
 absolute project scopes are retained; conflicting aliases and invalid or
@@ -3691,8 +3725,9 @@ once before microphone startup and holds that snapshot through recognition and
 correction. No automatic terminal mining, unconditional alias replacement or
 cross-device vocabulary synchronization is implied.
 
-Delegated collection now has a built-in `VocabularyOrbiterTask` definition and
-three authenticated commands: `vocabulary preset`, `collect`, and `apply-result`.
+Every Orbie vocabulary update uses the built-in `VocabularyOrbiterTask` via
+`vocabulary preset`, `collect` and `apply-result`. Only the verified preset result
+can update the file through Orbie.
 The Host prepares the fixed role instructions, structured input, private workspace
 and initial prompt, persisting the input, preset version and message UUID with
 the normal Orbiter creation record. Existing records omit this optional metadata.
