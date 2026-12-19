@@ -541,6 +541,108 @@ struct OrbieDelegationTests {
         try await x.f.cleanup()
     }
 
+    @Test(arguments: ["busy", "native-rejected", "lost-reply", "awaiting-acceptance"])
+    func failedOrUnconfirmedOrbieSendDoesNotUnlockStoppedReview(failure: String) async throws {
+        let x = try await Fixture(nativeChat: true)
+        let parent = try await start(x)
+        let child = try await delegate(x, request(x, parent))
+        try await finish(x, parent)
+        try await x.f.complete(child)
+        try await x.main.reconcileDelegations { _, _ in Issue.record("Premature notification") }
+        let store = await x.f.interaction.store
+        let summaryID = try #require(x.main.record?.messageIDs.last)
+        let path = try transcript(x, turns: [parent, summaryID])
+        let pending = try #require(try await store.message(summaryID))
+        try await store.update(summaryID) {
+            $0.status = .running
+            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: summaryID.uuidString, transcriptPath: path, text: pending.prompt)
+        }
+        let summary = try #require(try await store.message(summaryID))
+        await x.main.endMessage(summary)
+        #expect(try await store.message(summaryID)?.status == .cancelled)
+
+        let target = "\(child.agentID.hostID)/\(child.agentID.paneID)"
+        var send = try x.target(target)
+        send["messageID"] = .string(UUID().uuidString)
+        send["text"] = .string("Do more work")
+        let writesBefore = x.f.writes.count
+        #expect(await !x.call("agents.send", send).ok)
+
+        switch failure {
+        case "busy":
+            x.f.observations[0].readiness = .busy
+        case "native-rejected":
+            x.f.nativeRejected = true
+        case "lost-reply":
+            x.f.nativeReplyLost = true
+        case "awaiting-acceptance":
+            break
+        default:
+            Issue.record("Unexpected failure mode: \(failure)")
+        }
+        let attemptID = UUID()
+        try await x.main.send(text: "New user task", id: attemptID, useNativeChat: true)
+        let attempt = try #require(try await store.message(attemptID))
+        #expect(x.main.record?.messageIDs.last == attemptID)
+        #expect(attempt.nativeEvent == nil)
+        switch failure {
+        case "busy",
+             "native-rejected":
+            #expect(attempt.status == .failed)
+        case "lost-reply":
+            #expect(attempt.status == .uncertain)
+        case "awaiting-acceptance":
+            #expect(attempt.status == .awaitingAcceptance)
+        default:
+            break
+        }
+
+        let blocked = await x.call("agents.send", send)
+        #expect(!blocked.ok)
+        #expect(blocked.error?.message == "Automatic Orbie reviews are read-only.")
+        #expect(x.f.writes.count == writesBefore)
+        #expect(await x.call("agents.receipt", ["id": .string(target), "messageID": .string(child.id.uuidString)]).ok)
+
+        if failure == "lost-reply" {
+            await x.main.endMessage(attempt)
+            #expect(try await store.message(attemptID)?.status == .cancelled)
+            let stillBlocked = await x.call("agents.send", send)
+            #expect(!stillBlocked.ok)
+            #expect(stillBlocked.error?.message == "Automatic Orbie reviews are read-only.")
+            #expect(x.f.writes.count == writesBefore)
+        }
+
+        x.f.observations[0].readiness = .ready
+        x.f.nativeRejected = false
+        x.f.nativeReplyLost = false
+
+        let confirmed: AgentMessage
+        if failure == "awaiting-acceptance" {
+            confirmed = attempt
+        } else {
+            let nextID = UUID()
+            try await x.main.send(text: "Confirmed user task", id: nextID, useNativeChat: true)
+            confirmed = try #require(try await store.message(nextID))
+            #expect(confirmed.status == .awaitingAcceptance && confirmed.nativeEvent == nil)
+            #expect(await !x.call("agents.send", send).ok)
+        }
+        let confirmedPath = try transcript(x, turns: [parent, summaryID, confirmed.id])
+        try await x.f.interaction.receive(
+            .init(
+                pluginID: confirmed.instance.pluginID,
+                sessionID: confirmed.instance.conversationID,
+                tmuxPane: confirmed.instance.paneID,
+                workflow: .init(kind: .submitted, nativeTurnID: confirmed.id.uuidString, transcriptPath: confirmedPath, text: confirmed.prompt)
+            ),
+            peer: x.peer
+        )
+        #expect(try await store.message(confirmed.id)?.nativeEvent != nil)
+        let allowed = await x.call("agents.send", send)
+        #expect(allowed.ok, "\(allowed.error?.message ?? "")")
+        #expect(x.f.writes.count == writesBefore + 1)
+        try await x.f.cleanup()
+    }
+
     @Test(arguments: ["agent-chat", "terminal", "other-conversation"])
     func reviewFollowsTheLatestNativeRequest(source: String) async throws {
         let x = try await Fixture()

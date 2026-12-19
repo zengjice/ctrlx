@@ -16,8 +16,8 @@ struct OrbieManagementTests {
         let workflow: AgentWorkflowService
         let query: OrbieQueryService
         let peer: PluginIngressPeer
-        init() async throws {
-            let f = try await AgentInteractionTestSupport()
+        init(nativeChat: Bool = false) async throws {
+            let f = try await AgentInteractionTestSupport(nativeChat: nativeChat)
             self.f = f
             let main = await f.orbie()
             self.main = main

@@ -221,12 +221,19 @@ actor OrbieQueryService {
             throw AgentWorkflowError("Workflow or run not found on this Host.")
         }
         // Automatic reviews can inspect receipts but cannot start a second task
-        // via manual send, a preset, or a Workflow.
-        if
-            !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate"].contains(method),
-            let lastID = record.messageIDs.last, let last = try await interaction.store.message(lastID),
-            last.instance.matchesBinding(caller), try await interaction.reviewBlocksWrites(last) {
-            throw AgentWorkflowError("Automatic Orbie reviews are read-only.")
+        // via manual send, a preset, or a Workflow. Unconfirmed or failed sends
+        // appended to record.messageIDs never lift a still-blocking review.
+        if !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate"].contains(method) {
+            for id in record.messageIDs.reversed() {
+                guard let item = try await interaction.store.message(id) else { continue }
+                guard item.instance.matchesBinding(caller) else { break }
+                if try await interaction.reviewBlocksWrites(item) {
+                    throw AgentWorkflowError("Automatic Orbie reviews are read-only.")
+                }
+                if item.nativeEvent != nil {
+                    break
+                }
+            }
         }
         if method == "orbie.agents.stopWaiting" {
             try OrbieAPIParameters.only(p, ["id", "messageID"])
