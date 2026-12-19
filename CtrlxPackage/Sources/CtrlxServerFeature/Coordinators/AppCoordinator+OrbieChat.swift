@@ -126,11 +126,11 @@ extension AppCoordinator {
         case let .report(conversationID, messageID):
             guard
                 conversationID != OrbieChatWire.mainConversation,
-                let record = orbiters?.record(forChatID: conversationID),
-                let answer = try await orbieChatMessage(conversationID, id: messageID).answer else {
+                let record = orbiters?.record(forChatID: conversationID) else {
                 throw AgentWorkflowError("This Orbiter has no verified reply to share.")
             }
-            response.report = "Summarize this Orbiter reply and identify unverified claims.\nOrbiter: \(record.title)\n\n" + OrbieAgentCatalog.bounded(answer, bytes: 6_000)
+            let message = try await orbieChatMessage(conversationID, id: messageID)
+            response.report = try OrbieAgentCatalog.reportDraft(title: record.title, message: message)
         case let .models(conversationID, refresh, selection, expectedSelection, runtimeID):
             guard
                 let current = try orbieChatInstance(conversationID), let expected = request.expectedInstance,

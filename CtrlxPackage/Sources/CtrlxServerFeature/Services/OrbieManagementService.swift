@@ -62,13 +62,6 @@ final class OrbieManagementService {
         case "orbie.vocabulary.show":
             try OrbieAPIParameters.only(p, [])
             return try ["vocabulary": OrbieAPIParameters.encode(await vocabulary.read())]
-        case "orbie.vocabulary.apply":
-            try OrbieAPIParameters.only(p, ["collection"])
-            guard let value = p["collection"] else { throw VocabularyError("Expected a collection.") }
-            let data = try JSONEncoder().encode(value)
-            guard data.count <= 32_000 else { throw VocabularyError("Collect at most 32 KB at a time.") }
-            let collection = try JSONDecoder().decode(VocabularyCollection.self, from: data)
-            return try ["vocabulary": OrbieAPIParameters.encode(await vocabulary.apply(collection))]
         case "orbie.vocabulary.snapshot":
             try OrbieAPIParameters.only(p, ["directory"])
             let context: VoiceInputContextSnapshot?

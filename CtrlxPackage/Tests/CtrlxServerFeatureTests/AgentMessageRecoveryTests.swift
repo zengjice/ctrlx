@@ -53,12 +53,15 @@ struct AgentMessageRecoveryTests {
         try await main.create(pluginID: plugin, providerID: nil)
         main.draft = "Does it rain this weekend?"
         await main.send()
-        let message = try #require(main.messages.last)
+        return try await nativeSubmission(#require(main.messages.last), in: f, accepted: accepted)
+    }
+
+    private func nativeSubmission(_ message: AgentMessage, in f: AgentInteractionTestSupport, accepted: Bool = true) async throws -> Fixture {
         let peer = try #require(PluginIngressPeer.capture(peerPID: message.instance.processID, userID: 501) { pid in
             .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
         })
-        let transcript = f.root.appendingPathComponent("native.jsonl")
-        try records(plugin, conversation: message.instance.conversationID, finished: false).write(to: transcript)
+        let transcript = f.root.appendingPathComponent(message.id.uuidString).appendingPathExtension("jsonl")
+        try records(message.instance.pluginID, conversation: message.instance.conversationID, finished: false).write(to: transcript)
         let result = Fixture(support: f, message: message, transcript: transcript, peer: peer)
         if accepted {
             try await f.interaction.receive(result.event(.submitted), peer: peer)
@@ -102,6 +105,138 @@ struct AgentMessageRecoveryTests {
         defer { try? file.close() }
         try file.seekToEnd()
         try file.write(contentsOf: records(fixture.message.instance.pluginID, conversation: fixture.message.instance.conversationID, completionOnly: true))
+    }
+
+    @Test(arguments: ["codex", "claude-code"], [true, false])
+    func cancelledOrbieReviewRequiresNativeCompletion(_ plugin: String, accepted: Bool) async throws {
+        let f = try await fixture(plugin, accepted: accepted)
+        try await f.support.interaction.store.update(f.message.id) { $0.summaryOf = UUID() }
+        try await f.support.interaction.stopWaiting(f.message.id)
+        if accepted {
+            try await wait(.cancelled, f)
+        } else {
+            try await f.support.restartInteraction()
+        }
+        let interaction = try #require(f.support.interaction)
+        let store = await interaction.store
+        if !accepted {
+            let submission = f.event(.submitted)
+            let wrongPeer = try #require(PluginIngressPeer.capture(peerPID: f.message.instance.processID, userID: 501) { pid in
+                .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 200, startMicroseconds: 0)
+            })
+            let wrongSession = PluginEvent(pluginID: plugin, sessionID: UUID().uuidString, tmuxPane: submission.tmuxPane, workflow: submission.workflow)
+            try await interaction.receive(submission, peer: wrongPeer)
+            try await interaction.receive(wrongSession, peer: f.peer)
+            try await interaction.receive(f.event(.submitted, text: "Other request " + f.message.prompt), peer: f.peer)
+            let stopped = try #require(try await store.message(f.message.id))
+            #expect(stopped.nativeEvent == nil)
+            #expect(try await interaction.reviewBlocksWrites(stopped))
+            try await interaction.receive(submission, peer: f.peer)
+        }
+        let cancelled = try #require(try await store.message(f.message.id))
+        #expect(cancelled.status == .cancelled && !cancelled.isPending)
+        #expect(cancelled.nativeEvent?.nativeTurnID == "turn")
+        #expect(try await interaction.availability(cancelled.agentID) == nil)
+        #expect(try await interaction.reviewBlocksWrites(cancelled))
+        try appendCompletion(f)
+        #expect(try await !interaction.reviewBlocksWrites(cancelled))
+        let proof = try #require(try await interaction.currentSubmission(of: cancelled))
+        let next = try records(plugin, conversation: cancelled.instance.conversationID, turn: "next", finished: false)
+        let transcript = try Data(contentsOf: f.transcript)
+        try (transcript + next).write(to: f.transcript)
+        #expect(!proof.isCurrent)
+        #expect(try await interaction.currentSubmission(of: cancelled) == nil)
+        #expect(try await store.message(cancelled.id)?.status == .cancelled)
+        #expect(await interaction.observationCounts().transcripts == 0)
+        try await f.support.cleanup()
+    }
+
+    @Test(arguments: ["codex", "claude-code"])
+    func recoveredParentWithoutStopReviewsDelegatedReplyOnce(_ plugin: String) async throws {
+        let f = try await fixture(plugin)
+        let support = f.support
+        let store = await support.interaction.store
+        _ = try support.create(UUID(), pluginID: plugin, title: "Expert", directory: support.root.path)
+        let target = try #require(support.observations.last).instance(hostID: support.hostID, id: UUID())
+        var child = AgentMessage(instance: target, text: "Check forecast")
+        child.delegationParentID = f.message.id
+        child.status = .succeeded
+        child.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: "child", transcriptPath: "child.jsonl", text: "Forecast checked")
+        child.answer = "Forecast checked"
+        try await store.insert(child)
+        let link = OrbieDelegation(requestID: UUID(), messageID: child.id, fingerprint: Data(), notify: false, summarize: true, target: target.agentID)
+        try await store.update(f.message.id) { $0.delegations = [link] }
+
+        await support.interaction.shutdown()
+        try appendCompletion(f)
+        try await support.restartInteraction()
+        try await wait(.succeeded, f)
+        let recovered = try #require(try await support.interaction.store.message(f.message.id))
+        #expect(recovered.nativeEvent?.kind == .submitted && recovered.completionTurn == nil)
+        _ = try #require(try await support.interaction.currentSubmission(of: recovered))
+        let orbie = await support.orbie()
+        for _ in 0..<2 {
+            try await orbie.reconcileDelegations { notice, _ in Issue.record(Comment(rawValue: notice.body)) }
+        }
+        #expect(support.writes.count == 2)
+        #expect(support.writes.last?.contains(child.id.uuidString) == true)
+        let reviewID = try #require(try await support.interaction.store.message(f.message.id)?.delegationSummaryID)
+        #expect(try await support.interaction.store.message(reviewID)?.summaryOf == f.message.id)
+        try await support.cleanup()
+    }
+
+    @Test(arguments: ["codex", "claude-code"], [true, false])
+    func recoveredChildWithoutStopSuppliesReportAndOneReview(plugin: String, project: Bool) async throws {
+        let parent = try await fixture(plugin)
+        let f = parent.support
+        var params: [String: JSONValue] = [
+            "parentMessageID": .string(parent.message.id.uuidString), "requestID": .string(UUID().uuidString),
+            "text": .string("Check forecast"), "directory": .string(f.root.path),
+        ]
+        if project {
+            let pane = try f.create(UUID(), pluginID: plugin, title: "Project", directory: f.root.path)
+            let target = try #require(f.observations.last)
+            params["id"] = .string("\(f.hostID)/\(pane.paneID)")
+            params["runtimeID"] = .string(target.processRuntimeID)
+            params["conversationID"] = .string(target.conversationID)
+        } else {
+            params["title"] = .string("Expert")
+            params["pluginID"] = .string(plugin)
+        }
+        let management = OrbieManagementService(orbiters: await f.orbiters(), interaction: f.interaction, workflows: { nil })
+        let sent = try await management.delegate(params, caller: parent.message.instance)
+        let childID = try #require(UUID(uuidString: sent["messageID"]?.stringValue ?? ""))
+        try appendCompletion(parent)
+        try await f.interaction.receive(parent.event(.stopCandidate), peer: parent.peer)
+        try await wait(.succeeded, parent)
+        let message = try #require(try await f.interaction.store.message(childID))
+        let child = try await nativeSubmission(message, in: f)
+        await f.interaction.shutdown()
+        try appendCompletion(child)
+        try await f.restartInteraction()
+        try await wait(.succeeded, child)
+
+        let store = await f.interaction.store
+        let saved = try #require(try await store.message(childID))
+        #expect(saved.nativeEvent?.kind == .submitted && saved.completedAt != nil)
+        let query = OrbieQueryService(
+            orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID),
+            interaction: f.interaction, workflows: { nil }, inspect: { $0 }
+        )
+        let targetID = try #require(sent["id"])
+        let receipt = await query.handle(.init(id: "receipt", method: "orbie.agents.receipt", params: [
+            "id": targetID, "messageID": .string(childID.uuidString),
+        ]), peer: parent.peer)
+        guard case let .object(result)? = receipt.result?["message"] else { throw AgentWorkflowError("Missing delegated receipt") }
+        #expect(result["answer"] == .string("Full reply"))
+        let report = try #require(try await store.messages([parent.message.id]).first?.delegationReports.first)
+        #expect(report.finished && !report.attention && report.text.contains("Full reply"))
+        let orbie = await f.orbie()
+        for _ in 0..<2 {
+            try await orbie.reconcileDelegations { notice, _ in Issue.record(Comment(rawValue: notice.body)) }
+        }
+        #expect(f.writes.count == 3 && f.writes.last?.contains(childID.uuidString) == true)
+        try await f.cleanup()
     }
 
     private func claudeToolRecord(

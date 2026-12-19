@@ -12,7 +12,7 @@ actor OrbieQueryService {
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
         "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
         "orbie.workflows.save", "orbie.workflows.validate", "orbie.engines",
-        "orbie.vocabulary.show", "orbie.vocabulary.apply", "orbie.vocabulary.snapshot",
+        "orbie.vocabulary.show", "orbie.vocabulary.snapshot",
         "orbie.vocabulary.preset", "orbie.vocabulary.collect", "orbie.vocabulary.applyResult",
     ]
     private let orbie: OrbieStore
@@ -184,14 +184,20 @@ actor OrbieQueryService {
             let allowed: Set<String> = method == "orbie.agents.show" ? ["id"] : method == "orbie.agents.receipt" ? ["id", "messageID"] : ["id", "endingAt", "limit"]
             try OrbieAPIParameters.only(p, allowed)
             let id = try OrbieAPIParameters.string(p, "id")
-            guard let agent = index.agents.first(where: { $0.id == id || $0.previousChatIDs?.contains(id) == true }) else { throw AgentWorkflowError("Choose an associated Agent from orbie agents list.") }
-            if method == "orbie.agents.show" {
-                return try ["agent": OrbieAPIParameters.encode(await summary(agent, instances: instances)[0])]
-            }
+            let associated = index.agents.first { $0.id == id || $0.previousChatIDs?.contains(id) == true }
             if method == "orbie.agents.receipt" {
                 let messageID = try OrbieAPIParameters.uuid(p, "messageID")
-                guard agent.messageIDs.contains(messageID) else { throw AgentWorkflowError("This message does not belong to the Agent.") }
-                return try ["message": await interaction.store.message(messageID).map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null]
+                let message: AgentMessage?
+                if associated?.messageIDs.contains(messageID) == true {
+                    message = try await interaction.store.message(messageID)
+                } else {
+                    message = try await interaction.store.delegatedMessage(messageID, target: id, parents: record.messageIDs)
+                }
+                return try ["message": message.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null]
+            }
+            guard let agent = associated else { throw AgentWorkflowError("Choose an associated Agent from orbie agents list.") }
+            if method == "orbie.agents.show" {
+                return try ["agent": OrbieAPIParameters.encode(await summary(agent, instances: instances)[0])]
             }
             let limit = p["limit"]?.intValue ?? 8
             guard (1...12).contains(limit), p["limit"] == nil || p["limit"]?.intValue != nil else { throw AgentWorkflowError("Use limit 1–12.") }
@@ -213,6 +219,24 @@ actor OrbieQueryService {
                 })]
             }
             throw AgentWorkflowError("Workflow or run not found on this Host.")
+        }
+        // Automatic reviews can inspect receipts but cannot start a second task
+        // via manual send, a preset, or a Workflow.
+        if
+            !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate"].contains(method),
+            let lastID = record.messageIDs.last, let last = try await interaction.store.message(lastID),
+            last.instance.matchesBinding(caller), try await interaction.reviewBlocksWrites(last) {
+            throw AgentWorkflowError("Automatic Orbie reviews are read-only.")
+        }
+        if method == "orbie.agents.stopWaiting" {
+            try OrbieAPIParameters.only(p, ["id", "messageID"])
+            let id = try OrbieAPIParameters.string(p, "id")
+            let messageID = try OrbieAPIParameters.uuid(p, "messageID")
+            if !index.agents.contains(where: { ($0.id == id || $0.previousChatIDs?.contains(id) == true) && $0.messageIDs.contains(messageID) }) {
+                let message = try await interaction.store.delegatedMessage(messageID, target: id, parents: record.messageIDs)
+                try await interaction.stopWaiting(messageID, expectedInstance: message.instance)
+                return ["messageID": .string(messageID.uuidString), "nativeAgentStopped": .bool(false)]
+            }
         }
         return try await manage(request, caller)
     }

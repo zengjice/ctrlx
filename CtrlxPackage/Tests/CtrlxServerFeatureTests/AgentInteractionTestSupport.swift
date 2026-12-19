@@ -8,6 +8,11 @@ private struct ReplyTestParser: AgentWorkflowTranscriptParser {
     let turn: String
     var candidate: String
     var answer: String?
+
+    func submittedTurnID(in line: Data) throws -> String? {
+        try JSONDecoder().decode([String: String].self, from: line)["id"]
+    }
+
     mutating func updateCandidate(_ candidate: String) -> AgentWorkflowTranscriptOutcome? {
         self.candidate = candidate
         return answer == candidate && !candidate.isEmpty ? .succeeded(candidate) : nil
@@ -204,7 +209,7 @@ final class AgentInteractionTestSupport {
     func complete(_ message: AgentMessage, answer: String = "verified answer", failure: Bool = false) async throws {
         let turn = UUID().uuidString
         let file = root.appendingPathComponent(turn).appendingPathExtension("jsonl")
-        try (JSONEncoder().encode(["turn": turn, "final": answer]) + Data([10])).write(to: file)
+        try (JSONEncoder().encode(["id": turn, "turn": turn, "final": answer]) + Data([10])).write(to: file)
         let peer = try #require(PluginIngressPeer.capture(peerPID: message.instance.processID, userID: 501) { pid in
             .init(processID: pid, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
         })

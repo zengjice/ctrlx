@@ -333,6 +333,24 @@ final class OrbiterService {
         try await send(id, text: drafts[id] ?? "", messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
+    /// Serialize with association and restoration so a project tab cannot
+    /// become an Orbiter and bypass its draft checks during this handoff.
+    func sendToProjectAgent(_ target: AgentWorkflowInstance, text: String, messageID: UUID, parentID: UUID, validate: @escaping @Sendable () async throws -> Void) async throws {
+        try await begin()
+        defer { finishOperation() }
+        try await reconcile(inspect: true)
+        guard
+            enabled(), index?.hostID == target.hostID, record(forChatID: "\(target.hostID)/\(target.agentID.paneID)") == nil,
+            let current = instances.first(where: { $0.matchesBinding(target) }),
+            current.workingDirectory == target.workingDirectory, !current.conversationID.isEmpty,
+            current.readiness == .ready, current.capabilityIssue == nil else {
+            throw AgentWorkflowError("The project Agent changed or is not ready. Check its tab before delegating.")
+        }
+        var message = AgentMessage(id: messageID, instance: current, text: text)
+        message.delegationParentID = parentID
+        try await interaction.send(message, validate: validate)
+    }
+
     func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil, delegationParent: UUID? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
         try await begin()
         defer { finishOperation() }
@@ -382,6 +400,7 @@ final class OrbiterService {
             guard record.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbiter message replaced the failed request. Nothing was retried.") }
         }
         var message = AgentMessage(id: messageID, instance: current, text: text)
+        message.delegationParentID = delegationParent
         message.retryOf = automaticRetryOf
         record.messageIDs.append(message.id)
         try await replace(record)

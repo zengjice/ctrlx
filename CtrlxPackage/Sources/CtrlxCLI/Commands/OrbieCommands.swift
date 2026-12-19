@@ -15,7 +15,7 @@ struct OrbieWorkflowsCommand: ParsableCommand {
 }
 
 struct OrbieVocabularyCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "vocabulary", abstract: "Collect personal words through the built-in Vocabulary Orbiter", subcommands: [OrbieVocabularyPresetCommand.self, OrbieVocabularyCollectCommand.self, OrbieVocabularyApplyResultCommand.self, OrbieVocabularyShowCommand.self, OrbieVocabularyApplyCommand.self, OrbieVocabularySnapshotCommand.self])
+    static let configuration = CommandConfiguration(commandName: "vocabulary", abstract: "Collect personal words through the built-in Vocabulary Orbiter", subcommands: [OrbieVocabularyPresetCommand.self, OrbieVocabularyCollectCommand.self, OrbieVocabularyApplyResultCommand.self, OrbieVocabularyShowCommand.self, OrbieVocabularySnapshotCommand.self])
 }
 
 struct OrbieVocabularyPresetCommand: OrbieRPCCommand {
@@ -84,19 +84,6 @@ struct OrbieVocabularyShowCommand: OrbieRPCCommand {
 
     func parameters() throws -> [String: JSONValue] {
         [:]
-    }
-}
-
-struct OrbieVocabularyApplyCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "apply", abstract: "Validate and merge an explicitly collected JSON batch; repeating it is safe")
-    @Option(help: "Collection JSON on this Host, at most 32 KB") var file: String
-    @OptionGroup var options: GlobalOptions
-    var method: String {
-        "orbie.vocabulary.apply"
-    }
-
-    func parameters() throws -> [String: JSONValue] {
-        try ["collection": readVocabularyJSON(file)]
     }
 }
 
@@ -204,11 +191,11 @@ struct OrbieAgentsPendingCommand: OrbieRPCCommand {
 }
 
 struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "delegate", abstract: "Dispatch an explicit task once. Supply either an associated ID and binding, or a new title and plugin.")
+    static let configuration = CommandConfiguration(commandName: "delegate", abstract: "Delegate once to an existing project Agent or Orbiter in place, or create an Orbiter with a title and plugin.")
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID
     @Option(name: .customLong("request-id"), transform: parseOrbieUUID) var requestID: UUID
-    @Option var id: String?
-    @Option(name: .customLong("source-message-id"), help: "Optional saved Orbie message from agents history. Native tab rows are not delivery receipts.", transform: parseOrbieUUID) var sourceMessageID: UUID?
+    @Option(help: "HOST_UUID/PANE_UUID from agents discover or show. Project Agents stay in their Room.") var id: String?
+    @Option(name: .customLong("source-message-id"), help: "Optional saved Orbiter message from agents history. Native tab rows are not delivery receipts.", transform: parseOrbieUUID) var sourceMessageID: UUID?
     @Option(name: .customLong("conversation-id")) var conversationID: String?
     @Option(name: .customLong("runtime-id")) var runtimeID: String?
     @Option var title: String?
@@ -217,7 +204,7 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
     @Option var directory: String
     @Option var text: String
     @Flag var notify = false
-    @Flag var summarize = false
+    @Flag(inversion: .prefixedNo, help: "Ask Orbie to check the returned evidence and summarize it when the request is still current.") var summarize = true
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.agents.delegate"
@@ -231,7 +218,7 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
             "parentMessageID": .string(parentMessageID.uuidString), "requestID": .string(requestID.uuidString),
             "text": .string(text), "directory": .string(directory), "notify": .bool(notify), "summarize": .bool(summarize),
         ]
-        if let id, validOrbieAgentID(id), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil {
+        if let id, validOrbieAgentID(id), !id.hasPrefix("creation/"), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil {
             p["id"] = .string(id)
             p["conversationID"] = .string(conversationID)
             p["runtimeID"] = .string(runtimeID)
@@ -485,7 +472,7 @@ struct OrbieAgentsHistoryCommand: OrbieRPCCommand {
 }
 
 struct OrbieAgentsReceiptCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "receipt")
+    static let configuration = CommandConfiguration(commandName: "receipt", abstract: "Read an Orbiter message or a project Agent's tracked delegation receipt.")
     @Argument var id: String
     @Option(transform: parseOrbieUUID) var messageID: UUID
     @OptionGroup var options: GlobalOptions
@@ -494,13 +481,13 @@ struct OrbieAgentsReceiptCommand: OrbieRPCCommand {
     }
 
     func parameters() throws -> [String: JSONValue] {
-        guard validOrbieAgentID(id) else { throw ValidationError("Use an Agent ID from list.") }
+        guard validOrbieAgentID(id) else { throw ValidationError("Use the Agent ID from the delegation or agents list.") }
         return ["id": .string(id), "messageID": .string(messageID.uuidString)]
     }
 }
 
 struct OrbieAgentsStopWaitingCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "stop-waiting")
+    static let configuration = CommandConfiguration(commandName: "stop-waiting", abstract: "Stop waiting for an Orbiter message or tracked delegation. The Agent keeps running.")
     @Argument var id: String
     @Option(transform: parseOrbieUUID) var messageID: UUID
     @OptionGroup var options: GlobalOptions
@@ -509,7 +496,7 @@ struct OrbieAgentsStopWaitingCommand: OrbieRPCCommand {
     }
 
     func parameters() throws -> [String: JSONValue] {
-        guard validOrbieAgentID(id) else { throw ValidationError("Use an Agent ID from list.") }
+        guard validOrbieAgentID(id) else { throw ValidationError("Use the Agent ID from the delegation or agents list.") }
         return ["id": .string(id), "messageID": .string(messageID.uuidString)]
     }
 }

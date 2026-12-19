@@ -1014,20 +1014,22 @@ command.
 
 Read the shared [Orbie operations](../../../../plugin/ctrlx/skills/ctrlx-cli/references/orbie.md)
 for examples and result semantics. `ctrlx orbie --help` lists commands supported by
-the installed CLI. Skill plugin versions are incremented with these instructions.
+the installed CLI. Delegate execution even for small tasks. The Host can request
+one read-only review of the receipts while the original request is current.
+Vocabulary changes require a verified built-in Orbiter result. The direct
+`orbie.vocabulary.apply` method has been retired.
 
 | Commands under `ctrlx orbie` | Wire methods | Parameters |
 | --- | --- | --- |
 | `tabs list` | `orbie.tabs.list` | optional exact `room` name, `limit` (default 12, max 50), `offset`. Returns one entry per local Agent pane, including unassociated tabs, excluding Orbie. Follow `nextOffset` |
 | `tabs content ID` | `orbie.tabs.content` | listed `id`, `conversationID`, `runtimeID`, optional exclusive `before` UUID, `limit` (default 6, max 12). Returns public turns in chronological order, latest page first. Follow `olderPageBeforeID` and check `syncing`, `issue` and per-turn `truncated` |
 | `agents pending` | `orbie.agents.pending` | optional `limit` (default 8, max 12) and `offset`. Returns unfinished `delegations` newest parent first with `parentMessageID`, `messageID`, Agent `id` (null before binding), `summary` and page-level `nextOffset`. Verify outcomes with receipts or history |
-| `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify`, `summarize`. Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID` or `title`, `pluginID` and optional `providerID` |
+| `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify` (default false), `summarize` (default true, CLI `--no-summarize` to opt out). Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID` or `title`, `pluginID` and optional `providerID` |
 | `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
 | `vocabulary preset` | `orbie.vocabulary.preset` | none; bundled Vocabulary Orbiter instructions and input example |
 | `vocabulary collect --file JSON` | `orbie.vocabulary.collect` | `requestID`, `messageID`, `pluginID`, optional `providerID`, structured `input` |
 | `vocabulary apply-result` | `orbie.vocabulary.applyResult` | preset Orbiter `id`, original `messageID`; requires verified success |
 | `vocabulary show` | `orbie.vocabulary.show` | none; returns validated personal words and provenance |
-| `vocabulary apply --file JSON` | `orbie.vocabulary.apply` | `collection`: bounded explicit collection JSON |
 | `vocabulary snapshot` | `orbie.vocabulary.snapshot` | optional absolute project `directory`; next-recording terms and alias hints |
 | `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`, `since` only for list. Discover includes ordinary local Agents, terminal `state`, optional `availability` issue (pending message or workflow), `project`, live identity and `target` |
 | `agents show` | `orbie.agents.show` | `id` |
@@ -1035,10 +1037,10 @@ the installed CLI. Skill plugin versions are incremented with these instructions
 | `agents fork ID` | `orbie.agents.fork` | Stable `requestID`, `title`, `directory` matching `project` and source `id`, `runtimeID`, `conversationID` from discover. Creates a separate Orbiter in that directory with inherited configuration. Returns `id`, `requestID` and `sent: false` |
 | `agents associate` | `orbie.agents.associate` | `id`, `conversationID`, `runtimeID` |
 | `agents send` | `orbie.agents.send` | `id`, `conversationID`, `runtimeID`, `messageID`, `text` |
-| `agents receipt` | `orbie.agents.receipt` | `id`, `messageID` |
+| `agents receipt` | `orbie.agents.receipt` | `id`, `messageID` from an Orbiter or a tracked project Agent delegation |
 | `agents history` | `orbie.agents.history` | `id`, optional `endingAt`, `limit` |
 | `agents restore/open` | `orbie.agents.restore/open` | `id` |
-| `agents stop-waiting` | `orbie.agents.stopWaiting` | `id`, `messageID` |
+| `agents stop-waiting` | `orbie.agents.stopWaiting` | Same scope as receipt. Stops observation only |
 | `workflows templates` | `orbie.workflows.templates` | No parameters. Returns eight scenario IDs with goals, role names, effects, task hints and expected evidence |
 | `workflows template SCENARIO` | `orbie.workflows.template` | `scenario`, optional boolean `commit` (development) or `publish` (release with human approval). Returns a new editable `definition` on this Host without saving, binding or starting it |
 | `workflows list` | `orbie.workflows.list` | `query`, `limit`, `offset`, `since`, `tag` |
@@ -1057,6 +1059,14 @@ methods receive kernel peer evidence at the socket boundary.
 Agent and Workflow lists default to 8 entries, accept 1–12, and return `nextOffset`. Queries are at
 most 256 UTF-8 bytes, tags 32 bytes. Agent list is restricted to associations.
 Discover supplies local candidates. Both filter by name or directory.
+For an existing worker, pass the exact `id`, `conversationID` and `runtimeID`
+from `agents discover` to `agents delegate`, with `project` as `directory`.
+This also works for `associated: false`. The Agent stays in its current Room
+and remains outside Orbiters. Retain the returned `id` and `messageID` for
+receipt lookup even after the project tab closes. This grants no access to
+other message receipts. Only explicit `agents associate` adds an existing
+Agent to Orbiters. Manual `agents send`, `show`, `history`, `restore` and `open`
+still require association.
 Saved `agents history` uses `olderPageEndID`. Only these saved messages supply
 `sourceMessageID`. Native tab cursors cannot authorize writes. Names/paths,
 message summaries and answers are bounded; inspect truncation flags. Show separates

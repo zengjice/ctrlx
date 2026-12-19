@@ -30,7 +30,7 @@ enum AgentMessagePresentation {
         if message.isPending {
             actions.append(.init(id: "stop", title: "Stop Waiting"))
         }
-        let text = message.summaryOf == nil ? message.text : "Requested summary of delegated replies"
+        let text = message.summaryOf == nil ? message.text : "Automatic review of delegated results"
         return .init(id: message.id, text: message.retryOf == nil ? text : "", answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions, activityIDs: message.activity?.map(\.id), source: .init(message.instance), completionTurn: message.completionTurn, recovery: message.recovery, delegationReports: message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) })
     }
 }

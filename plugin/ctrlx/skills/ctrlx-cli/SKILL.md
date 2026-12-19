@@ -51,8 +51,8 @@ failure means check the app/socket; use `wait-ready --timeout 30` during startup
 On `not_found`, re-list once and resolve a fresh target; do not retry stale IDs.
 
 ## Orbie management
-As Orbie, read [operations](references/orbie.md) first. For Workflows,
-[choose Agents per run](references/workflow-scenarios.md#choose-agents-for-each-run).
+As Orbie, answer questions directly and [delegate every task](references/orbie.md).
+Reuse project Agents in place or use Orbiters. For Workflows, [choose Agents per run](references/workflow-scenarios.md#choose-agents-for-each-run).
 Use tracked commands for tasks and results. Raw `send --enter` provides no
 receipt or verified result. Never borrow Orbie's process, socket identity or
 conversation to use these commands.

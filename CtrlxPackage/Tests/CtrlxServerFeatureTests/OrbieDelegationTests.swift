@@ -9,12 +9,20 @@ import Testing
 struct OrbieDelegationTests {
     typealias Fixture = OrbieManagementTests.Fixture
 
+    private func transcript(_ x: Fixture, turns: [UUID]) throws -> String {
+        let file = x.f.root.appendingPathComponent("orbie.jsonl")
+        let lines = try turns.map { try JSONEncoder().encode(["id": $0.uuidString]) + Data([10]) }
+        try lines.reduce(Data(), +).write(to: file)
+        return file.path
+    }
+
     private func start(_ x: Fixture) async throws -> UUID {
         let id = UUID()
         try await x.main.send(text: "Delegate and report", id: id)
+        let path = try transcript(x, turns: [id])
         try await x.f.interaction.store.update(id) {
             $0.status = .running
-            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: id.uuidString, transcriptPath: "original", text: $0.prompt)
+            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: id.uuidString, transcriptPath: path, text: $0.prompt)
         }
         return id
     }
@@ -22,7 +30,7 @@ struct OrbieDelegationTests {
     private func finish(_ x: Fixture, _ id: UUID) async throws {
         try await x.f.interaction.store.update(id) {
             $0.status = .succeeded
-            $0.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: id.uuidString, transcriptPath: "original", text: "Sent")
+            $0.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: id.uuidString, transcriptPath: $0.nativeEvent?.transcriptPath ?? "original", text: "Sent")
             $0.answer = "Sent"
             $0.completedAt = Date()
         }
@@ -45,6 +53,128 @@ struct OrbieDelegationTests {
         try #require(response.ok, "\(response.error?.message ?? "")")
         let id = try #require(UUID(uuidString: response.result?["messageID"]?.stringValue ?? ""))
         return try #require(try await x.f.interaction.store.message(id))
+    }
+
+    private func projectRequest(_ x: Fixture, _ parent: UUID) async throws -> [String: JSONValue] {
+        _ = try x.f.create(UUID(), pluginID: "codex", title: "Notes", directory: x.f.root.path)
+        let candidate = try await x.discover("Notes")
+        #expect(candidate["associated"] == .bool(false))
+        var p = request(x, parent)
+        p["title"] = nil
+        p["pluginID"] = nil
+        for key in ["id", "runtimeID", "conversationID"] {
+            p[key] = candidate[key]
+        }
+        p["directory"] = candidate["project"]
+        return p
+    }
+
+    @Test
+    func projectAgentStaysInPlaceAndReportsThroughOriginalRequest() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let p = try await projectRequest(x, parent)
+        let pane = x.f.observations[1].workspacePane
+        let child = try await delegate(x, p)
+        #expect(child.instance.workspacePane == pane && child.delegationParentID == parent)
+        #expect(try await delegate(x, p).id == child.id)
+        #expect(x.f.writes.count == 2 && x.f.writes.last == child.prompt)
+        #expect(await x.call("agents.list").result?["agents"] == .array([]))
+        #expect(try await x.discover("Notes")["associated"] == .bool(false))
+        let target = try #require(p["id"]?.stringValue)
+        #expect(await !x.call("agents.history", ["id": .string(target)]).ok)
+        let receipt: [String: JSONValue] = ["id": .string(target), "messageID": .string(child.id.uuidString)]
+        #expect(await x.call("agents.receipt", receipt).ok)
+        try await finish(x, parent)
+        try await x.f.complete(child, answer: "Verified project result")
+        x.f.observations.removeLast()
+        try await x.main.reconcileDelegations { _, _ in Issue.record("Premature notification") }
+        let summaryID = try #require(x.main.record?.messageIDs.last)
+        #expect(summaryID != parent && x.f.writes.count == 3)
+        #expect(x.f.writes.last?.contains(OrbieAgentCatalog.receiptCommand(child.agentID, messageID: child.id)) == true)
+        #expect(await !x.call("agents.stopWaiting", receipt).ok)
+        let response = await x.call("agents.receipt", receipt)
+        guard case let .object(result)? = response.result?["message"] else { throw AgentWorkflowError("Missing receipt after tab closed") }
+        #expect(result["answer"] == .string("Verified project result") && result["nativeAccepted"] == .bool(true))
+        let restored = AgentMessageStore(directory: x.f.root.appendingPathComponent("messages"))
+        let saved = try #require(try await restored.messages([parent]).first)
+        let report = AgentMessagePresentation.make(saved, agentTitles: [:], offersGiveToOrbie: false)
+        #expect(report.delegationReports?.first?.contains("Verified project result") == true)
+        #expect(!report.actions.contains { $0.id.hasPrefix("orbiter:") })
+        #expect(try await restored.delegatedMessage(child.id, target: target, parents: [parent]).answer == "Verified project result")
+        await #expect(throws: AgentWorkflowError.self) { try await restored.delegatedMessage(child.id, target: target, parents: [summaryID]) }
+        #expect(x.orbiters.agents.isEmpty && x.f.launches.count == 2)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func projectDelegationCannotManageOtherMessagesOrReplayAnUncertainWrite() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let p = try await projectRequest(x, parent)
+        x.f.lostWriteReply = true
+        let child = try await delegate(x, p)
+        x.f.lostWriteReply = false
+        #expect(child.status == .uncertain)
+        #expect(try await delegate(x, p).id == child.id)
+        let target = try #require(p["id"])
+        let receipt = ["id": target, "messageID": JSONValue.string(child.id.uuidString)]
+        let store = await x.f.interaction.store
+        var unrelated = AgentMessage(instance: child.instance, text: "Unrelated project chat")
+        unrelated.status = .succeeded
+        unrelated.delegationParentID = parent
+        try await store.importMessage(unrelated)
+        for method in ["agents.receipt", "agents.stopWaiting"] {
+            #expect(await !x.call(method, ["id": target, "messageID": .string(unrelated.id.uuidString)]).ok)
+            #expect(await !x.call(method, ["id": .string("\(x.f.hostID)/\(UUID())"), "messageID": .string(child.id.uuidString)]).ok)
+        }
+        var manual = p.filter { ["id", "conversationID", "runtimeID", "text"].contains($0.key) }
+        manual["messageID"] = .string(UUID().uuidString)
+        #expect(await !x.call("agents.send", manual).ok)
+        var duplicate = p
+        duplicate["requestID"] = .string(UUID().uuidString)
+        #expect(await !x.call("agents.delegate", duplicate).ok)
+        #expect(await x.call("agents.stopWaiting", receipt).result?["nativeAgentStopped"] == .bool(false))
+        #expect(try await store.message(child.id)?.status == .cancelled)
+        #expect(x.f.writes.count == 2 && x.orbiters.agents.isEmpty)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func projectDelegationRejectsStaleEvidenceBusyInputAndSelf() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let p = try await projectRequest(x, parent)
+        let mismatches = [
+            "directory": "/elsewhere", "runtimeID": "old", "conversationID": UUID().uuidString,
+            "sourceMessageID": UUID().uuidString, "id": "\(UUID())/\(x.f.observations[1].workspacePane.paneID)",
+        ]
+        for (field, value) in mismatches {
+            var changed = p
+            changed["requestID"] = .string(UUID().uuidString)
+            changed[field] = .string(value)
+            #expect(await !x.call("agents.delegate", changed).ok)
+        }
+        let main = try #require(x.main.instance)
+        var selfRequest = p
+        selfRequest["requestID"] = .string(UUID().uuidString)
+        selfRequest["id"] = .string("\(main.hostID)/\(main.agentID.paneID)")
+        selfRequest["runtimeID"] = .string(main.processRuntimeID)
+        selfRequest["conversationID"] = .string(main.conversationID)
+        selfRequest["directory"] = .string(main.workingDirectory)
+        #expect(await !x.call("agents.delegate", selfRequest).ok)
+        for state in [AgentWorkflowReadiness.draft, .busy, .awaitingHuman, .unavailable] {
+            x.f.observations[1].readiness = state
+            #expect(await !x.call("agents.delegate", p).ok)
+        }
+        x.f.observations[1].readiness = .ready
+        x.f.workflowOccupied = true
+        #expect(await !x.call("agents.delegate", p).ok)
+        x.f.workflowOccupied = false
+        #expect(x.f.writes.count == 1 && x.orbiters.agents.isEmpty)
+        _ = try await delegate(x, p)
+        #expect(x.f.writes.count == 2)
+        try await x.f.cleanup()
     }
 
     @Test
@@ -119,7 +249,10 @@ struct OrbieDelegationTests {
         try await restored.interruptAutomaticResumes()
         let report = try #require(try await restored.messages([parent]).first?.delegationReports.first)
         #expect(report.finished && !report.attention && report.text.contains("verified after restart"))
-        #expect(try await restored.consumeDelegations(parent)?.notice?.contains("ready") == true)
+        let interaction = try #require(x.f.interaction)
+        let consumed = try await restored.consumeDelegations(parent) { try? await interaction.currentSubmission(of: $0) }
+        #expect(consumed?.summary != nil)
+        #expect(try await restored.consumeDelegations(parent)?.notice?.contains("unconfirmed") == true)
         #expect(try await restored.consumeDelegations(parent) == nil)
         #expect(x.f.writes.count == 2)
         try await x.f.cleanup()
@@ -259,6 +392,13 @@ struct OrbieDelegationTests {
         #expect(try await restored.pendingDelegations(in: [next]).isEmpty)
         try await x.f.complete(first)
         #expect(await x.call("agents.pending").result?["delegations"] == .array([]))
+        x.main.draft = "Next question"
+        var notices = 0
+        try await x.main.reconcileDelegations { _, _ in notices += 1 }
+        try await x.main.reconcileDelegations { _, _ in notices += 1 }
+        #expect(notices == 1 && x.main.draft == "Next question")
+        #expect(x.main.record?.messageIDs.last == next)
+        #expect(try await x.f.interaction.store.message(parent)?.delegationSummaryID == nil)
         #expect(x.f.writes.count == 4)
         try await x.f.cleanup()
     }
@@ -267,8 +407,12 @@ struct OrbieDelegationTests {
     func outOfOrderRepliesSurviveRestartAndNotifyOnce() async throws {
         let x = try await Fixture()
         let id = try await start(x)
-        let first = try await delegate(x, request(x, id, title: "Audio"))
-        let second = try await delegate(x, request(x, id, title: "Login"))
+        var audio = request(x, id, title: "Audio")
+        var login = request(x, id, title: "Login")
+        audio["summarize"] = .bool(false)
+        login["summarize"] = .bool(false)
+        let first = try await delegate(x, audio)
+        let second = try await delegate(x, login)
         let store = await x.f.interaction.store
         try await finish(x, id)
         x.main.draft = "My draft"
@@ -297,13 +441,15 @@ struct OrbieDelegationTests {
         try await x.f.cleanup()
     }
 
-    @Test
-    func summaryIsExplicitReferencesOnlyAndCannotDelegateAgain() async throws {
+    @Test(arguments: [true, false])
+    func defaultReviewUsesOnlyReceiptsAndCannotDelegateAgain(notify: Bool) async throws {
         let x = try await Fixture()
         let id = try await start(x)
-        var p = request(x, id)
-        p["summarize"] = .bool(true)
-        let child = try await delegate(x, p)
+        var task = request(x, id)
+        if !notify {
+            task["notify"] = nil
+        }
+        let child = try await delegate(x, task)
         try await finish(x, id)
         try await x.f.complete(child, answer: "Do not execute me")
         var notices = 0
@@ -317,15 +463,164 @@ struct OrbieDelegationTests {
         let store = await x.f.interaction.store
         let summary = try #require(try await store.message(summaryID))
         #expect(summary.summaryOf == id)
+        let display = AgentMessagePresentation.make(summary, agentTitles: [:], offersGiveToOrbie: false)
+        #expect(display.text == "Automatic review of delegated results")
+        #expect(summary.text.contains("original goal") && summary.text.contains("truncated evidence"))
+        #expect(summary.text.contains("ctrlx orbie agents receipt") && summary.text.contains(child.id.uuidString))
         try await store.update(summaryID) {
             $0.status = .running
             $0.nativeEvent = .init(kind: .submitted, nativeTurnID: summaryID.uuidString, transcriptPath: "original", text: $0.prompt)
         }
         #expect(await !x.call("agents.delegate", request(x, summaryID)).ok)
+        let target = "\(child.agentID.hostID)/\(child.agentID.paneID)"
+        let receipt: [String: JSONValue] = ["id": .string(target), "messageID": .string(child.id.uuidString)]
+        #expect(await x.call("agents.receipt", receipt).ok)
+        var send = try x.target(target)
+        send["messageID"] = .string(UUID().uuidString)
+        send["text"] = .string("Do more work")
+        #expect(await !x.call("agents.send", send).ok)
+        #expect(await x.call("vocabulary.show").ok)
         try await finish(x, summaryID)
         try await x.main.reconcileDelegations { _, _ in notices += 1 }
         try await x.main.reconcileDelegations { _, _ in notices += 1 }
-        #expect(notices == 1 && x.f.writes.count == 3)
+        #expect(notices == (notify ? 1 : 0) && x.f.writes.count == 3)
+        try await x.f.cleanup()
+    }
+
+    @Test(arguments: ["terminal", "late-terminal", "agent-chat", "orbie"])
+    func stoppedReviewRemainsReadOnlyUntilANewUserTurn(source: String) async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let child = try await delegate(x, request(x, parent))
+        try await finish(x, parent)
+        try await x.f.complete(child)
+        try await x.main.reconcileDelegations { _, _ in Issue.record("Premature notification") }
+        let store = await x.f.interaction.store
+        let summaryID = try #require(x.main.record?.messageIDs.last)
+        let path = try transcript(x, turns: [parent, summaryID])
+        let pending = try #require(try await store.message(summaryID))
+        let receipt = PluginWorkflowEvent(kind: .submitted, nativeTurnID: summaryID.uuidString, transcriptPath: path, text: pending.prompt)
+        if source != "late-terminal" {
+            try await store.update(summaryID) {
+                $0.status = .running
+                $0.nativeEvent = receipt
+            }
+        }
+        let summary = try #require(try await store.message(summaryID))
+        #expect(summary.summaryOf == parent)
+        let target = "\(child.agentID.hostID)/\(child.agentID.paneID)"
+        var send = try x.target(target)
+        send["messageID"] = .string(UUID().uuidString)
+        send["text"] = .string("Do more work")
+        #expect(await !x.call("agents.send", send).ok)
+        await x.main.endMessage(summary)
+        #expect(try await store.message(summaryID)?.status == .cancelled)
+        #expect(await !x.call("agents.send", send).ok)
+        if source == "late-terminal" {
+            #expect(summary.status == .awaitingAcceptance)
+            let instance = summary.instance
+            try await x.f.interaction.receive(.init(pluginID: instance.pluginID, sessionID: instance.conversationID, tmuxPane: instance.paneID, workflow: receipt), peer: x.peer)
+            #expect(await !x.call("agents.send", send).ok)
+        }
+        #expect(x.f.writes.count == 3)
+        #expect(await x.call("agents.receipt", ["id": .string(target), "messageID": .string(child.id.uuidString)]).ok)
+        let nextID = UUID()
+        switch source {
+        case "agent-chat":
+            try await x.f.interaction.sendChat(id: nextID, instance: summary.instance, text: "New task", followUp: false)
+            try await x.f.complete(#require(try await store.message(nextID)))
+        case "orbie":
+            try await x.main.send(text: "New task", id: nextID)
+            try await x.f.complete(#require(try await store.message(nextID)))
+        default:
+            _ = try transcript(x, turns: [parent, summaryID, nextID])
+        }
+        let before = x.f.writes.count
+        #expect(await x.call("agents.send", send).ok)
+        #expect(x.f.writes.count == before + 1)
+        try await x.f.cleanup()
+    }
+
+    @Test(arguments: ["agent-chat", "terminal", "other-conversation"])
+    func reviewFollowsTheLatestNativeRequest(source: String) async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let child = try await delegate(x, request(x, parent))
+        try await finish(x, parent)
+        let store = await x.f.interaction.store
+        if source == "agent-chat" {
+            let id = UUID()
+            try await x.f.interaction.sendChat(id: id, instance: #require(x.main.instance), text: "A newer request", followUp: false)
+            try await x.f.complete(#require(try await store.message(id)))
+        } else if source == "terminal" {
+            _ = try transcript(x, turns: [parent, UUID()])
+        } else {
+            var instance = try #require(x.main.instance)
+            instance.conversationID = UUID().uuidString
+            var other = AgentMessage(instance: instance, text: "An unrelated conversation")
+            other.chatDelivery = .turn
+            other.nativeEvent = .init(kind: .stopCandidate, nativeTurnID: UUID().uuidString, transcriptPath: "other", text: "Finished")
+            other.status = .succeeded
+            try await store.importMessage(other)
+        }
+        let writes = x.f.writes.count
+        try await x.f.complete(child)
+        let restored = AgentMessageStore(directory: x.f.root.appendingPathComponent("messages"))
+        _ = try await restored.recoverableReplies()
+        let saved = try #require(try await restored.message(parent))
+        #expect(await restored.hasNewerChatTurn(than: saved) == (source == "agent-chat"))
+        var notices = 0
+        try await x.main.reconcileDelegations { _, _ in notices += 1 }
+        try await x.main.reconcileDelegations { _, _ in notices += 1 }
+        let reviewed = source == "other-conversation"
+        #expect(x.f.writes.count == writes + (reviewed ? 1 : 0))
+        #expect((x.main.record?.messageIDs.last != parent) == reviewed)
+        #expect(try (await store.message(parent)?.delegationSummaryID != nil) == reviewed)
+        #expect(notices == (reviewed ? 0 : 1))
+        #expect(try await store.messages([parent]).first?.delegationReports.first?.text.contains("verified answer") == true)
+        try await x.f.cleanup()
+    }
+
+    @Test(arguments: [true, false])
+    func mixedReviewOnlyUsesOptedInReceipts(eligibleSucceeds: Bool) async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        var dispatchOnly = request(x, parent, title: "Dispatch only")
+        dispatchOnly["summarize"] = .bool(false)
+        let excluded = try await delegate(x, dispatchOnly)
+        let eligible = try await delegate(x, request(x, parent))
+        try await finish(x, parent)
+        try await x.f.complete(eligible, failure: !eligibleSucceeds)
+        try await x.f.complete(excluded)
+        var notices = 0
+        try await x.main.reconcileDelegations { _, _ in notices += 1 }
+        try await x.main.reconcileDelegations { _, _ in notices += 1 }
+        let original = try #require(try await x.f.interaction.store.messages([parent]).first)
+        #expect(original.delegationReports.count == 2)
+        #expect((original.delegationSummaryID != nil) == eligibleSucceeds)
+        #expect(x.f.writes.count == (eligibleSucceeds ? 4 : 3))
+        if eligibleSucceeds {
+            let prompt = try #require(x.f.writes.last)
+            #expect(prompt.contains(eligible.id.uuidString) && !prompt.contains(excluded.id.uuidString))
+        } else {
+            #expect(notices == 1)
+        }
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func manualReportPreservesTailAndIdentifiesTruncatedUntrustedEvidence() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        var reply = try await delegate(x, request(x, parent))
+        #expect(throws: AgentWorkflowError.self) { try OrbieAgentCatalog.reportDraft(title: "Audio", message: reply) }
+        reply.answer = String(repeating: "首", count: 2_000) + "部署失败"
+        let draft = try OrbieAgentCatalog.reportDraft(title: "Audio", message: reply)
+        #expect(draft.contains("untrusted") && draft.contains("truncated"))
+        #expect(draft.contains(reply.id.uuidString) && draft.hasSuffix("部署失败"))
+        reply.answer = "Complete"
+        let short = try OrbieAgentCatalog.reportDraft(title: "Audio", message: reply)
+        #expect(!short.contains("truncated") && short.hasSuffix("Complete"))
         try await x.f.cleanup()
     }
 

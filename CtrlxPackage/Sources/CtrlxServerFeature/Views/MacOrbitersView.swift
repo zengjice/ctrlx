@@ -305,8 +305,8 @@ struct MacOrbitersView: View {
                 perform { try await service.stopWaiting(message) }
             }, onGiveToOrbie: { message in
                 perform {
-                    guard let orbie = coordinator.orbie, let answer = message.answer else { throw AgentWorkflowError("Orbie is unavailable.") }
-                    try await orbie.stageReport("Summarize this Orbiter reply and identify unverified claims.\nOrbiter: \(record.title)\n\n" + OrbieAgentCatalog.bounded(answer, bytes: 6_000))
+                    guard let orbie = coordinator.orbie else { throw AgentWorkflowError("Orbie is unavailable.") }
+                    try await orbie.stageReport(OrbieAgentCatalog.reportDraft(title: record.title, message: message))
                     notice = "Reply added to Orbie’s draft. Review it before sending."
                 }
             }, originalRequestID: originalRequestID, isLatestPage: historyPage.newerPageEndID == nil)

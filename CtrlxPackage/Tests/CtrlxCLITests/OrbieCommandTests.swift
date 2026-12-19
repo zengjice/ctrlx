@@ -67,9 +67,15 @@ struct OrbieCommandTests {
         let new = try #require(CtrlxCLI.parseAsRoot(args + ["--title", "Audio", "--plugin-id", "codex"]) as? OrbieAgentsDelegateCommand)
         let p = try new.parameters()
         #expect(p["requestID"] == .string(request.uuidString) && p["parentMessageID"] == .string(parent.uuidString))
-        #expect(p["notify"] == .bool(true) && p["summarize"] == .bool(false))
+        #expect(p["notify"] == .bool(true) && p["summarize"] == .bool(true))
+        for flag in ["--summarize", "--no-summarize"] {
+            let explicit = try #require(CtrlxCLI.parseAsRoot(args + ["--title", "Audio", "--plugin-id", "codex", flag]) as? OrbieAgentsDelegateCommand)
+            #expect(try explicit.parameters()["summarize"] == .bool(flag == "--summarize"))
+        }
         let existing = try #require(CtrlxCLI.parseAsRoot(args + ["--id", "\(UUID())/\(UUID())", "--runtime-id", "runtime", "--conversation-id", "native"]) as? OrbieAgentsDelegateCommand)
         #expect(try existing.parameters()["runtimeID"] == .string("runtime"))
+        let unresolved = try OrbieAgentsDelegateCommand.parse(Array(args.dropFirst(3)) + ["--id", "creation/\(UUID())", "--runtime-id", "runtime", "--conversation-id", "native"])
+        #expect(throws: ValidationError.self) { try unresolved.parameters() }
         let mixed = try OrbieAgentsDelegateCommand.parse(Array(args.dropFirst(3)) + ["--title", "new", "--plugin-id", "codex", "--runtime-id", "old"])
         #expect(throws: ValidationError.self) { try mixed.parameters() }
     }
@@ -137,10 +143,11 @@ struct OrbieCommandTests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         try Data("{\"sourceID\":\"explicit-1\"}".utf8).write(to: url)
-        let apply = try #require(CtrlxCLI.parseAsRoot(["orbie", "vocabulary", "apply", "--file", url.path]) as? OrbieVocabularyApplyCommand)
-        #expect(try apply.parameters()["collection"] == .object(["sourceID": .string("explicit-1")]))
+        #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(["orbie", "vocabulary", "apply", "--file", url.path]) }
+        let collect = try OrbieVocabularyCollectCommand.parse(["--request-id", UUID().uuidString, "--message-id", UUID().uuidString, "--plugin-id", "codex", "--file", url.path])
+        #expect(try collect.parameters()["input"] == .object(["sourceID": .string("explicit-1")]))
         try Data(repeating: 32, count: 32_001).write(to: url)
-        #expect(throws: (any Error).self) { try apply.parameters() }
+        #expect(throws: (any Error).self) { try collect.parameters() }
         let snapshot = try OrbieVocabularySnapshotCommand.parse(["--directory", "/project"])
         #expect(try snapshot.parameters()["directory"] == .string("/project"))
         let invalid = try OrbieVocabularySnapshotCommand.parse(["--directory", "relative"])

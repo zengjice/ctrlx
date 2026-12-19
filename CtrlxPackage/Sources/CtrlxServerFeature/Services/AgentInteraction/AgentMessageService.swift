@@ -62,6 +62,43 @@ actor AgentMessageService {
         return current
     }
 
+    private func submissionReader(_ message: AgentMessage) async throws -> (AgentWorkflowTranscriptFile, PluginWorkflowTurn)? {
+        guard let event = message.nativeEvent, let provider = await provider(message.instance.pluginID) else { return nil }
+        let parser = provider.workflowTranscript(
+            conversationID: message.instance.conversationID, nativeTurnID: event.nativeTurnID, prompt: message.prompt,
+            candidate: event.kind == .stopCandidate ? event.text : ""
+        )
+        let turn = PluginWorkflowTurn(nativeTurnID: event.nativeTurnID, transcriptPath: event.transcriptPath)
+        return try (AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser), turn)
+    }
+
+    func currentSubmission(of message: AgentMessage) async throws -> AgentWorkflowTranscriptFile.VerifiedSubmission? {
+        guard let (file, turn) = try await submissionReader(message) else { return nil }
+        return try await file.verifyCurrentSubmission(turn)
+    }
+
+    /// Stop Waiting ends local observation only. A cancelled review stays
+    /// read-only until its native end or a subsequent submission is verified.
+    func reviewBlocksWrites(_ message: AgentMessage) async throws -> Bool {
+        guard message.summaryOf != nil else { return false }
+        if message.isPending {
+            return true
+        }
+        guard message.status == .cancelled, !(await store.hasNewerChatTurn(than: message)) else { return false }
+        guard let (file, turn) = try await submissionReader(message) else { return true }
+        if try await file.hasNewerSubmission(than: turn, requiringReceipt: true) == true {
+            return false
+        }
+        // The submission scan ends at EOF. Read the turn on a fresh cursor pinned to the verified revision.
+        guard
+            message.nativeEvent?.hasPendingWork == false,
+            let proof = try await file.verifyCurrentSubmission(turn),
+            let (reader, _) = try await submissionReader(message),
+            let (outcome, end) = try await reader.verifiedOutcome(for: proof, hasStop: message.nativeEvent?.kind == .stopCandidate),
+            end.isCurrent, outcome != nil else { return true }
+        return false
+    }
+
     func start() async throws {
         try await store.interruptAutomaticResumes()
         monitor = AgentReplyMonitor(state: { [weak self] context in
@@ -293,12 +330,14 @@ actor AgentMessageService {
 
     func receive(_ event: PluginEvent, peer: PluginIngressPeer) async throws {
         guard !stopped, let native = event.workflow else { return }
-        for message in try await store.pending() where message.chatDelivery != .followUp && AgentReplyEvidence.owns(event, instance: message.instance, peer: peer) {
+        for message in try await store.receiptCandidates(for: native) where message.chatDelivery != .followUp && AgentReplyEvidence.owns(event, instance: message.instance, peer: peer) {
             if native.kind == .submitted {
                 guard
                     AgentReplyEvidence.submission(native, prompt: message.prompt, acceptedTurnID: message.nativeEvent?.nativeTurnID),
                     message.instance.conversationID.isEmpty || message.instance.conversationID == event.sessionID else { continue }
-                try await catalog.recordBridge(event, processID: message.instance.processID, runtimeID: message.instance.processRuntimeID, peer: peer)
+                if message.isPending {
+                    try await catalog.recordBridge(event, processID: message.instance.processID, runtimeID: message.instance.processRuntimeID, peer: peer)
+                }
             } else {
                 guard
                     AgentReplyEvidence.turn(native, id: message.nativeEvent?.nativeTurnID, path: message.nativeEvent?.transcriptPath),
@@ -306,10 +345,11 @@ actor AgentMessageService {
             }
             if native.kind == .submitted, message.nativeEvent == nil {
                 try await store.update(message.id) {
-                    guard $0.isPending else { return }
+                    guard $0.nativeEvent == nil, $0.isPending || $0.awaitsReviewReceipt else { return }
                     $0.nativeEvent = native
                     $0.instance.conversationID = event.sessionID
                 }
+                guard message.isPending else { continue }
             }
             let previous = events[message.id]?.task
             let token = UUID()

@@ -28,7 +28,7 @@ struct OrbieDelegationReport: Equatable, Sendable {
 
     func displayText(waitingForUser: [AgentWorkflowInstance]) -> String {
         guard let waitingOn, waitingForUser.contains(where: { $0.matchesBinding(waitingOn) }) else { return text }
-        return OrbieAgentCatalog.bounded(waitingOn.displayName, bytes: 160) + " · Answer the question or review the approval in the Orbiter tab."
+        return OrbieAgentCatalog.bounded(waitingOn.displayName, bytes: 160) + " · Answer the question or review the approval in the Agent tab."
     }
 }
 
@@ -66,6 +66,20 @@ extension AgentMessageStore {
             try change(&links[i])
             parent.delegations = links
         }
+    }
+
+    /// A project tab has no Orbiter history. Verify both sides of the saved
+    /// handoff, even after the tab closes or starts a different conversation.
+    func delegatedMessage(_ id: UUID, target: String, parents: [UUID]) throws -> AgentMessage {
+        guard
+            let child = try message(id), let parentID = child.delegationParentID, parents.contains(parentID),
+            target == "\(child.agentID.hostID)/\(child.agentID.paneID)",
+            let link = try message(parentID)?.delegations?.first(where: { $0.messageID == id }),
+            link.target == child.agentID, link.targetRuntimeID == child.instance.processRuntimeID,
+            link.targetConversationID == child.instance.conversationID else {
+            throw AgentWorkflowError("This message does not belong to the selected Agent and Orbie request.")
+        }
+        return child
     }
 
     /// Pin the first observed process, even if it is still starting. A later
@@ -129,7 +143,7 @@ extension AgentMessageStore {
                 if let issue = link.issue {
                     return report("Not confirmed · " + issue, finished: true, attention: true)
                 }
-                return parent.isPending ? report("Preparing delegation…") : report("No delivery receipt. Check the Orbiter before retrying.", finished: true, attention: true)
+                return parent.isPending ? report("Preparing delegation…") : report("No delivery receipt. Check the Agent before retrying.", finished: true, attention: true)
             }
             let title = OrbieAgentCatalog.bounded(child.instance.displayName, bytes: 160) + " · \(link.messageID.uuidString.prefix(8)) · "
             if let recovery = child.recovery {
@@ -146,14 +160,18 @@ extension AgentMessageStore {
             }
             switch child.status {
             case .succeeded:
-                guard child.nativeEvent?.kind == .stopCandidate, let answer = child.answer else {
+                // A reply verified from the transcript after a lost Stop keeps its submission receipt.
+                guard
+                    let event = child.nativeEvent, !event.hasPendingWork,
+                    event.kind == .stopCandidate || event.kind == .submitted,
+                    let answer = child.answer else {
                     return report(title + "No verified reply.", finished: true, attention: true)
                 }
                 if child.authenticationFailed {
-                    return report(title + "Sign-in required. Check the Orbiter tab.", finished: true, attention: true)
+                    return report(title + "Sign-in required. Check the Agent tab.", finished: true, attention: true)
                 }
                 let excerpt = OrbieAgentCatalog.replyExcerpt(answer)
-                let note = excerpt == answer ? "Reply received · verify the outcome" : "Partial reply · open the Orbiter for the full conclusion"
+                let note = excerpt == answer ? "Reply received · verify the outcome" : "Partial reply · open the Agent tab for the full conclusion"
                 return report(title + note + "\n" + excerpt, finished: true)
             case .failed,
                  .cancelled:
@@ -197,7 +215,7 @@ extension OrbieManagementService {
         let digest = try Data(SHA256.hash(data: encoder.encode(p)))
         let store = interaction.store
         let link = try await store.reserveDelegation(parentID: parentID, caller: caller, request: .init(
-            requestID: requestID, messageID: UUID(), fingerprint: digest, notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? false
+            requestID: requestID, messageID: UUID(), fingerprint: digest, notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? true
         ))
         func response(_ saved: AgentMessage) throws -> [String: JSONValue] {
             try [
@@ -244,41 +262,47 @@ extension OrbieManagementService {
                     await orbiters.refresh()
                 }
             }
+            let record = orbiters.record(forChatID: id)
+            let current: AgentWorkflowInstance?
+            if let record {
+                guard record.id == id else { throw AgentWorkflowError("Refresh the target after restoration.") }
+                current = orbiters.currentInstance(record)
+            } else {
+                current = orbiters.instances.first { $0.hostID == caller.hostID && id == "\($0.hostID)/\($0.agentID.paneID)" }
+            }
             guard
-                let record = orbiters.record(forChatID: id), let current = orbiters.currentInstance(record),
+                let current,
                 current.agentID != caller.agentID, current.workingDirectory == directory else {
                 throw AgentWorkflowError("The target is not ready or its directory changed. Check the original request.")
             }
             if existing {
-                guard record.id == id else { throw AgentWorkflowError("Refresh the target after restoration.") }
                 try expected(p, current)
                 if p["sourceMessageID"] != nil {
                     let sourceID = try OrbieAPIParameters.uuid(p, "sourceMessageID")
                     guard
-                        record.messageIDs.contains(sourceID), let source = try await store.message(sourceID),
+                        record?.messageIDs.contains(sourceID) == true, let source = try await store.message(sourceID),
                         source.instance.matchesConversation(current), source.instance.workingDirectory == directory else {
                         throw AgentWorkflowError("The source conversation or project changed. Restore it or clarify the target.")
                     }
                 }
             } else {
                 guard
+                    let record,
                     record.creation?.pluginID == current.pluginID, record.creation?.delegatedMessageID == link.messageID, record.messageIDs.isEmpty,
                     orbiters.drafts[record.id] == text else { throw AgentWorkflowError("The new Orbiter or its first draft changed.") }
             }
             try await store.bindDelegation(parentID: parentID, messageID: link.messageID, caller: caller, target: current)
-            if existing, let draft = orbiters.drafts[record.id], !draft.isEmpty {
-                throw AgentWorkflowError("The Orbiter has an unsent draft. Review it in the Orbiter panel before delegating.")
-            }
-            if let issue = orbiters.availability(record) {
-                throw AgentWorkflowError(issue)
-            }
-            _ = try await store.checkParent(parentID, caller: caller)
             let interaction = interaction
-            try await orbiters.send(record.id, text: text, messageID: link.messageID, expected: current, consumesDraft: !existing, delegationParent: parentID, validate: {
+            let validate: @Sendable () async throws -> Void = {
                 let source = try await interaction.inspectBinding(caller)
                 guard source.workingDirectory == caller.workingDirectory else { throw AgentWorkflowError("The originating Orbie directory changed.") }
                 _ = try await store.checkParent(parentID, caller: caller)
-            })
+            }
+            if let record {
+                try await orbiters.send(record.id, text: text, messageID: link.messageID, expected: current, consumesDraft: !existing, delegationParent: parentID, validate: validate)
+            } else {
+                try await orbiters.sendToProjectAgent(current, text: text, messageID: link.messageID, parentID: parentID, validate: validate)
+            }
             guard let saved = try await store.message(link.messageID) else { throw AgentWorkflowError("Check the original delivery before retrying.") }
             return try response(saved)
         } catch {
