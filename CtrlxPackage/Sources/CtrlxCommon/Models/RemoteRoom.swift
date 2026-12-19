@@ -83,6 +83,22 @@ public struct RemoteRoom: Identifiable, Sendable {
         windows.compactMap(\.customEmoji).first
     }
 
+    /// Whether this room is pinned across devices (`@ctrlx-pinned` or resource-only pin).
+    public var isPinned: Bool {
+        resourceRoom?.isPinned == true || windows.contains(where: \.isPinned)
+    }
+
+    /// Quantized tmux `session_activity` timestamp for this room, if supplied by the Host.
+    public var sessionActivityAt: Date? {
+        windows.compactMap(\.sessionActivityAt).max()
+    }
+
+    /// Latest known Host-side activity across agent task events and tmux session activity.
+    public var latestHostActivityAt: Date? {
+        let agent = windows.flatMap(\.panes).compactMap(\.lastAgentActivityAt).max()
+        return [agent, sessionActivityAt].compactMap { $0 }.max()
+    }
+
     /// Groups windows by session and returns sorted sessions
     public static func groupWindows(_ windows: [TmuxWindow], resources: [ResourceRoom] = []) -> [RemoteRoom] {
         var grouped = Dictionary(grouping: windows) { $0.sessionName }
@@ -98,5 +114,46 @@ public struct RemoteRoom: Identifiable, Sendable {
             )
         }
         .sorted { $0.sessionName < $1.sessionName }
+    }
+}
+
+/// Captures a remote room's exact identity when the user initiates a pin/unpin
+/// action so delayed execution (e.g. dismissing the iOS More sheet) cannot
+/// retarget a newly created room that reused the same name.
+public struct RemoteRoomPinTarget: Equatable, Sendable {
+    public let sessionName: String
+    public let inputBinding: ViewerWorkspaceInputBinding?
+    public let resourceSessionID: UUID?
+
+    public init(
+        sessionName: String,
+        inputBinding: ViewerWorkspaceInputBinding?,
+        resourceSessionID: UUID?
+    ) {
+        self.sessionName = sessionName
+        self.inputBinding = inputBinding
+        self.resourceSessionID = resourceSessionID
+    }
+
+    public static func capture(
+        session: RemoteRoom,
+        inputState: ViewerWorkspaceInputState?
+    ) -> Self {
+        if session.windows.isEmpty {
+            if let resourceID = session.resourceRoom?.id {
+                return .init(sessionName: session.sessionName, inputBinding: nil, resourceSessionID: resourceID)
+            }
+            return .init(sessionName: session.sessionName, inputBinding: .unavailable, resourceSessionID: nil)
+        }
+        let binding = inputState?.sessionBinding(name: session.sessionName) ?? .unavailable
+        return .init(sessionName: session.sessionName, inputBinding: binding, resourceSessionID: nil)
+    }
+
+    public func command(pinned: Bool) -> SetSessionPinned {
+        SetSessionPinned(
+            sessionName: sessionName,
+            pinned: pinned,
+            resourceSessionID: resourceSessionID
+        )
     }
 }

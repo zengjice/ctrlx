@@ -214,6 +214,7 @@ struct WorkspaceRecoverySession: Codable, Equatable, Sendable {
     var description: String?
     var color: String?
     var emoji: String?
+    var pinned: Bool? = nil
     var selectedWindowID: UUID?
     var windows: [WorkspaceRecoveryWindow]
     var orbieHostID: UUID? = nil

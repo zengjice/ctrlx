@@ -522,3 +522,57 @@ struct RoomStateCommand: ParsableCommand {
         }
     }
 }
+
+struct SetPinnedCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "set-pinned",
+        abstract: "Pin or unpin a room across Mac and iOS",
+        discussion: """
+        Persists the pinned state as the tmux user option `@ctrlx-pinned`
+        so the room stays surfaced in the Active section across Mac and iOS.
+
+        Pass "on" / "true" / "1" to pin, or "off" / "false" / "0" to unpin.
+        """
+    )
+
+    @Argument(help: "Pinned state: on/true/1 or off/false/0")
+    var state: String
+
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let pinned: Bool
+        switch state.lowercased() {
+        case "on",
+             "true",
+             "1",
+             "yes":
+            pinned = true
+        case "off",
+             "false",
+             "0",
+             "no",
+             "clear",
+             "none":
+            pinned = false
+        default:
+            throw ValidationError("Invalid state '\(state)'. Use 'on' or 'off'.")
+        }
+        var params: [String: JSONValue] = ["pinned": .bool(pinned)]
+        if let session = options.room {
+            params["session_id"] = .string(session)
+        } else if let pane = options.callingPaneId {
+            params["pane_id"] = .string(pane)
+        }
+        let response = try executeRequest(
+            method: "session.set_pinned",
+            params: params,
+            options: options
+        )
+        if options.json {
+            printResponse(response, json: true)
+        } else if response.ok {
+            print(pinned ? "Pinned room." : "Unpinned room.")
+        }
+    }
+}

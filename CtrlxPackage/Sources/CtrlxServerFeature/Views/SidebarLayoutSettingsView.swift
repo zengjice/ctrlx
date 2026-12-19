@@ -73,21 +73,45 @@ struct SidebarLayoutSettingsView: View {
                             isTerminal: selectedRoomType == .terminal
                         )
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Sort Order")
-                                .font(.headline)
+                        VStack(alignment: .leading, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Grouping")
+                                    .font(.headline)
 
-                            Picker("Sort Order", selection: $settings.sidebarSortMode) {
-                                ForEach(SidebarSortMode.allCases) { mode in
-                                    Text(mode.displayName).tag(mode)
+                                Picker(
+                                    "Grouping",
+                                    selection: Binding(
+                                        get: { settings.effectiveSidebarGroupingMode },
+                                        set: { settings.sidebarGroupingMode = $0 }
+                                    )
+                                ) {
+                                    Text("Activity First").tag(RoomGroupingMode.activityFirst)
+                                    Text("Grouped by Host").tag(RoomGroupingMode.byHost)
                                 }
+                                .pickerStyle(.radioGroup)
+                                .labelsHidden()
+                                Text("Activity First pins active and recent rooms at the top of the sidebar.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .pickerStyle(.radioGroup)
-                            .labelsHidden()
-                            Text("Drag rooms to use manual order. Use the sort button beside + to restore automatic sorting.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Sort Order")
+                                    .font(.headline)
+
+                                Picker("Sort Order", selection: $settings.sidebarSortMode) {
+                                    ForEach(SidebarSortMode.allCases) { mode in
+                                        Text(mode.displayName).tag(mode)
+                                    }
+                                }
+                                .pickerStyle(.radioGroup)
+                                .labelsHidden()
+                                Text("Drag rooms to use manual order. Use the sort button beside + to restore automatic sorting.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                     .padding()

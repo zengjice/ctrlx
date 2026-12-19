@@ -198,6 +198,7 @@ public actor TmuxCommandExecutor {
                  .setSessionDescription,
                  .setSessionColor,
                  .setSessionEmoji,
+                 .setSessionPinned,
                  .setSessionState,
                  .setWindowName,
                  .moveTmuxWindows,

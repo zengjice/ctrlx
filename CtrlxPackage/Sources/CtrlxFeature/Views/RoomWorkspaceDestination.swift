@@ -88,6 +88,16 @@
                     )
                 }
             }
+            .onAppear {
+                if let sessionName {
+                    settings.recordRoomVisit(hostID: destination.hostId, sessionName: sessionName)
+                }
+            }
+            .onDisappear {
+                if let sessionName {
+                    settings.recordRoomVisit(hostID: destination.hostId, sessionName: sessionName)
+                }
+            }
             .task(id: pendingMove) {
                 if let pendingMove {
                     await moveTab(pendingMove)

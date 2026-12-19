@@ -808,6 +808,32 @@ public struct SetSessionEmoji: CommandSpec, Equatable {
     }
 }
 
+/// Pin or unpin a room across Mac and iOS.
+/// Persisted as the tmux `@ctrlx-pinned` session option (and on resource-only rooms).
+/// Requires `supportsSessionPinning`; older Hosts reject unknown commands.
+public struct SetSessionPinned: CommandSpec, Equatable {
+    public typealias Response = CommandResponseMessage
+
+    /// The session name to pin or unpin
+    public let sessionName: String
+
+    /// Whether the room should be pinned
+    public let pinned: Bool
+
+    /// Resource room ID when pinning a resource-only room without tmux panes.
+    public let resourceSessionID: UUID?
+
+    public init(sessionName: String, pinned: Bool, resourceSessionID: UUID? = nil) {
+        self.sessionName = sessionName
+        self.pinned = pinned
+        self.resourceSessionID = resourceSessionID
+    }
+
+    public var commandType: CommandType {
+        .setSessionPinned(self)
+    }
+}
+
 /// Set (or clear) a manual state override for a tmux session. Returns
 /// success/failure. Unlike color/emoji this is a transient runtime override —
 /// NOT persisted to tmux — that wins over the agent-driven sidebar indicator
@@ -1285,6 +1311,8 @@ public enum CommandType: Codable, Sendable, Equatable {
     case setSessionColor(SetSessionColor)
     /// Set a custom emoji icon for a tmux session
     case setSessionEmoji(SetSessionEmoji)
+    /// Pin or unpin a room across devices
+    case setSessionPinned(SetSessionPinned)
     /// Set (or clear) a manual state override for a tmux session
     case setSessionState(SetSessionState)
     /// Rename a tmux window (shown in the tab)
@@ -1404,6 +1432,15 @@ public enum CommandType: Codable, Sendable, Equatable {
     /// Create a setSessionEmoji command
     public static func setSessionEmoji(sessionName: String, emoji: String?) -> CommandType {
         .setSessionEmoji(SetSessionEmoji(sessionName: sessionName, emoji: emoji))
+    }
+
+    /// Create a setSessionPinned command
+    public static func setSessionPinned(
+        sessionName: String,
+        pinned: Bool,
+        resourceSessionID: UUID? = nil
+    ) -> CommandType {
+        .setSessionPinned(SetSessionPinned(sessionName: sessionName, pinned: pinned, resourceSessionID: resourceSessionID))
     }
 
     /// Create a setSessionState command

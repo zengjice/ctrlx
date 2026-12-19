@@ -428,6 +428,8 @@ public struct MainView: View {
     @State private var pendingTerminalPhotos: TerminalPhotoDestination?
     @State private var terminalPhotosAreSubmitting = false
     @State private var showingNewLocalRoom = false
+    @State private var sidebarClockNow = Date()
+    @State private var sidebarCycleSession: SidebarRoomCycling.CycleSession?
     @State private var detailPaneSize: CGSize = .zero
     @State private var automaticTabFit = TerminalTabFit()
     @State private var closeConfirmation: CloseConfirmation?
@@ -676,10 +678,32 @@ public struct MainView: View {
         }
         .modifier(WorkbenchTabDropNotice(presentationID: $rejectedTabDropID))
         .sheet(isPresented: $showingRoomSwitcher) {
-            RoomSwitcherView(items: roomSwitcherItems, current: sidebarRoomSelection.wrappedValue) { selection in
-                guard roomSwitcherItems.contains(where: { $0.id == selection && $0.isAvailable }) else { return }
+            let items = roomSwitcherItems(now: max(sidebarClockNow, Date()))
+            RoomSwitcherView(items: items, current: sidebarRoomSelection.wrappedValue) { selection in
+                guard items.contains(where: { $0.id == selection && $0.isAvailable }) else { return }
                 sidebarRoomSelection.wrappedValue = selection
             }
+        }
+        .task(id: showingRoomSwitcher) {
+            guard showingRoomSwitcher else { return }
+            sidebarClockNow = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { break }
+                sidebarClockNow = Date()
+            }
+        }
+        .onChange(of: settings.effectiveSidebarGroupingMode) { _, mode in
+            sidebarCycleSession = nil
+            if mode == .activityFirst {
+                sidebarClockNow = Date()
+            }
+        }
+        .onChange(of: settings.collapsedSidebarHostIDs) {
+            sidebarCycleSession = nil
+        }
+        .onChange(of: settings.isRecentRoomsSectionCollapsed) {
+            sidebarCycleSession = nil
         }
         .sheet(isPresented: $showingNewLocalRoom) {
             VStack(spacing: 0) {
@@ -1343,13 +1367,106 @@ public struct MainView: View {
         )
     }
 
+    private enum MacSidebarRoomPayload {
+        case local(LocalRoom)
+        case remote(host: PairedHost, room: RemoteRoom)
+    }
+
+    private func crossHostRoomsLayout(
+        localSessions: [LocalRoom],
+        now: Date? = nil
+    ) -> CrossHostRoomsLayout<MacSidebarRoomPayload> {
+        var inputs: [CrossHostRoomInput<MacSidebarRoomPayload>] = []
+        for session in localSessions {
+            let states = session.windows.flatMap(\.panes).compactMap { windowManager.paneStates[$0.paneId] }
+            let representative = states.representativeAgentPane
+            let cliState = states.lazy.compactMap(\.cliSessionState).first
+            let displayed = if cliState == nil, representative?.agentSession?.hasPendingQuestions == true {
+                CLIRoomState.waiting
+            } else {
+                CLIRoomState.displayed(override: cliState, agentState: representative?.agentSession?.state)
+            }
+            let workflows = states.activeWorkflowStatuses
+            let searchable = [
+                session.sessionName,
+                "This Mac",
+                "Local",
+                localRoomSortData(session).primaryLabel,
+                representative?.agentSession?.displayName,
+            ].compactMap { $0 }.filter { !$0.isEmpty }
+            inputs.append(CrossHostRoomInput(
+                key: CrossHostRoomKey(host: .local, sessionName: session.sessionName),
+                hostDisplayName: "This Mac",
+                hostOrderIndex: 0,
+                isHostOnline: true,
+                isOrbie: session.isOrbie,
+                isPinned: session.isPinned(paneStates: windowManager.paneStates),
+                displayedState: displayed,
+                hasPendingQuestions: representative?.agentSession?.hasPendingQuestions == true,
+                hasProgress: states.effectiveProgress != nil,
+                hasActiveWorkflow: !workflows.isEmpty,
+                hasWorkflowAttention: workflows.contains(where: \.needsAttention),
+                lastAgentActivityAt: session.windows.flatMap(\.panes).compactMap { windowManager.lastActivity(for: $0.paneId) }.max(),
+                sessionActivityAt: session.sessionActivityAt(paneStates: windowManager.paneStates),
+                localLastVisitedAt: settings.lastVisitedRoom(host: .local, sessionName: session.sessionName),
+                searchableTexts: searchable,
+                payload: .local(session)
+            ))
+        }
+
+        if settings.hasRemoteHosts, let roomStore = coordinator.remoteRoomStore {
+            for (index, host) in settings.pairedHosts.enumerated() {
+                let connection = coordinator.viewerConnectionManager?.connection(for: host.id)
+                let isOnline = connection?.isHostConnected == true
+                let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                for room in roomStore.rooms(for: host.id) {
+                    let panes = room.windows.flatMap(\.panes)
+                    let workflows = panes.activeWorkflowStatuses
+                    let searchable = [
+                        room.sessionName,
+                        hostName,
+                        host.hostName,
+                        room.customDescription,
+                        room.agentSession?.displayName,
+                    ].compactMap { $0 }.filter { !$0.isEmpty }
+                    inputs.append(CrossHostRoomInput(
+                        key: CrossHostRoomKey(host: .remote(hostID: host.id), sessionName: room.sessionName),
+                        hostDisplayName: hostName,
+                        hostOrderIndex: index + 1,
+                        isHostOnline: isOnline,
+                        isOrbie: room.isOrbie,
+                        isPinned: room.isPinned,
+                        displayedState: room.displayedState,
+                        hasPendingQuestions: room.agentSession?.hasPendingQuestions == true,
+                        hasProgress: panes.effectiveProgress != nil,
+                        hasActiveWorkflow: !workflows.isEmpty,
+                        hasWorkflowAttention: workflows.contains(where: \.needsAttention),
+                        lastAgentActivityAt: panes.compactMap(\.lastAgentActivityAt).max(),
+                        sessionActivityAt: room.sessionActivityAt,
+                        localLastVisitedAt: settings.lastVisitedRoom(host: .remote(hostID: host.id), sessionName: room.sessionName),
+                        searchableTexts: searchable,
+                        payload: .remote(host: host, room: room)
+                    ))
+                }
+            }
+        }
+        return CrossHostRoomGrouping.layout(inputs, now: now ?? sidebarClockNow)
+    }
+
     private var windowList: some View {
         let sortedSessions = sortedLocalRooms
+        let layout = crossHostRoomsLayout(localSessions: sortedSessions)
+        let isActivityFirst = settings.effectiveSidebarGroupingMode == .activityFirst
+        let needsPeriodicClock = isActivityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)
 
         return ScrollViewReader { proxy in
             List(selection: sidebarRoomSelection) {
-                localRoomsSection(sessions: sortedSessions)
-                remoteHostSections
+                sidebarGroupingToolbar
+                if isActivityFirst {
+                    crossHostActivitySections(layout: layout)
+                }
+                localRoomsSection(sessions: sortedSessions, summary: layout.summary(for: .local))
+                remoteHostSections(layout: layout)
             }
             .listStyle(.sidebar)
             .overlay {
@@ -1359,6 +1476,14 @@ public struct MainView: View {
             }
             .scrollContentBackground(.hidden)
             .background(settings.theme.sidebarBackgroundColor)
+            .task(id: needsPeriodicClock) {
+                guard needsPeriodicClock else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(60))
+                    guard !Task.isCancelled else { break }
+                    sidebarClockNow = Date()
+                }
+            }
             .refreshable {
                 await refreshPanes()
                 await coordinator.viewerConnectionManager?.requestAllSessionStates()
@@ -1372,6 +1497,169 @@ public struct MainView: View {
             }
             .onChange(of: windowManager.activeSessionPaneIds) {
                 handleActiveSessionsChanged()
+            }
+        }
+    }
+
+    private var sidebarGroupingToolbar: some View {
+        HStack(spacing: 6) {
+            Text(settings.effectiveSidebarGroupingMode == .activityFirst ? "Activity First" : "Grouped by Host")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Menu {
+                Button {
+                    settings.sidebarGroupingMode = .activityFirst
+                } label: {
+                    if settings.effectiveSidebarGroupingMode == .activityFirst {
+                        Label("Activity First", symbol: .checkmark)
+                    } else {
+                        Text("Activity First")
+                    }
+                }
+                Button {
+                    settings.sidebarGroupingMode = .byHost
+                } label: {
+                    if settings.effectiveSidebarGroupingMode == .byHost {
+                        Label("Grouped by Host", symbol: .checkmark)
+                    } else {
+                        Text("Grouped by Host")
+                    }
+                }
+                if settings.hasRemoteHosts {
+                    Divider()
+                    Button("Expand All Hosts") {
+                        settings.expandAllSidebarHosts()
+                    }
+                    Button("Collapse All Hosts") {
+                        settings.collapseAllSidebarHosts()
+                    }
+                }
+            } label: {
+                Symbols.sliderHorizontal3.image
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityLabel("Sidebar Layout Options")
+            .accessibilityIdentifier("sidebar-grouping-menu")
+        }
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+    }
+
+    @ViewBuilder
+    private func crossHostActivitySections(layout: CrossHostRoomsLayout<MacSidebarRoomPayload>) -> some View {
+        if !layout.activeRooms.isEmpty {
+            Section {
+                ForEach(layout.activeRooms) { entry in
+                    crossHostSidebarRow(entry)
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    Symbols.boltFill.image
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("Active · \(layout.activeRooms.count)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
+        }
+
+        if !layout.recentRooms.isEmpty {
+            Section {
+                if !settings.isRecentRoomsSectionCollapsed {
+                    ForEach(layout.recentRooms) { entry in
+                        crossHostSidebarRow(entry)
+                    }
+                }
+            } header: {
+                Button {
+                    settings.isRecentRoomsSectionCollapsed.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        (settings.isRecentRoomsSectionCollapsed ? Symbols.chevronRight.image : Symbols.chevronDown.image)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 10)
+                        Text("Recent · \(layout.recentRooms.count)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .accessibilityIdentifier("sidebar-recent-rooms-toggle")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func crossHostSidebarRow(_ entry: CrossHostRoomEntry<MacSidebarRoomPayload>) -> some View {
+        let timeLabel = RoomActivityRelativeTime.label(for: entry.effectiveRecencyTimestamp, relativeTo: sidebarClockNow)
+        let hostBadge: String? = settings.hasRemoteHosts ? entry.hostDisplayName : nil
+        switch entry.payload {
+        case let .local(session):
+            roomButton(
+                session: session,
+                hostBadge: hostBadge,
+                activityTimeLabel: timeLabel,
+                renameScope: "aggregate",
+                usesScrollID: false
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(localSessionBackground(session) ?? .clear, in: .rect(cornerRadius: 5))
+            .listRowBackground(Color.clear)
+        case let .remote(host, room):
+            if let roomStore = coordinator.remoteRoomStore {
+                let isSelected = settings.highlightSelectedSidebarSession
+                    && selectedRemoteRoom?.hostId == host.id
+                    && selectedRemoteRoom?.sessionName == room.sessionName
+                RemoteRoomSidebarButton(
+                    host: host,
+                    connection: coordinator.viewerConnectionManager?.connection(for: host.id),
+                    roomStore: roomStore,
+                    session: room,
+                    hostBadge: hostBadge,
+                    activityTimeLabel: timeLabel,
+                    onSelect: selectRemoteRoomFromSidebar,
+                    onDetachSession: { name, point in detachSession(hostID: host.id, name: name, position: point) },
+                    onRename: { sessionName, newName in
+                        let binding = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+                        renameRemoteRoom(on: host, from: sessionName, to: newName, inputBinding: binding)
+                    },
+                    onSetDescription: { sessionName, description in
+                        sendRemoteRoomDescription(description, for: sessionName, on: host)
+                    },
+                    onSetColor: { sessionName, color in
+                        sendRemoteRoomColor(color, for: sessionName, on: host)
+                    },
+                    onSetEmoji: { sessionName, emoji in
+                        sendRemoteRoomEmoji(emoji, for: sessionName, on: host)
+                    },
+                    onSetState: { sessionName, state in
+                        sendRemoteRoomState(state, for: sessionName, on: host)
+                    },
+                    onSetPinned: { sessionName, pinned in
+                        sendRemoteRoomPinned(pinned, for: sessionName, on: host)
+                    },
+                    onToggleYolo: { paneId, enabled in
+                        sendRemoteRoomYolo(enabled, paneId: paneId, on: host)
+                    },
+                    onCloseSession: { sessionName in
+                        requestCloseRemoteRoom(sessionName, hostId: host.id)
+                    }
+                )
+                .id(SidebarRoomCycling.aggregateScrollID(for: .remote(hostID: host.id, sessionName: room.sessionName)))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(isSelected ? settings.theme.selectedSidebarRowBackgroundColor : .clear, in: .rect(cornerRadius: 5))
+                .listRowBackground(Color.clear)
             }
         }
     }
@@ -1400,30 +1688,33 @@ public struct MainView: View {
         }
     }
 
-    private func localRoomsSection(sessions: [LocalRoom]) -> some View {
-        Section {
-            WorktreeStatusButton(repositories: windowManager.worktreeRepositories)
-            // Host's own cross-session usage rollup (issue #598), collapsed to
-            // the "Today" line until the disclosure chevron expands it.
-            if let overview = coordinator.usageOverview, !overview.isEmpty {
-                UsageOverviewView(overview: overview)
-                    .padding(.vertical, 2)
-                    .accessibilityIdentifier("usage-overview-local")
-            }
-            if sessions.isEmpty && settings.hasRemoteHosts {
-                Text("No local rooms")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-            } else {
-                RoomReorderableRows(
-                    sessions: sessions, sessionName: \.sessionName,
-                    selection: { .local(sessionName: $0.sessionName) },
-                    roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
-                    onMove: moveLocalRoom, rowBackground: localSessionBackground,
-                    onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
-                    canReorder: { !$0.isOrbie }
-                ) { session in
-                    roomButton(session: session)
+    private func localRoomsSection(sessions: [LocalRoom], summary: CrossHostHostSummary) -> some View {
+        let isExpanded = settings.isSidebarHostExpanded("local")
+        return Section {
+            if isExpanded {
+                WorktreeStatusButton(repositories: windowManager.worktreeRepositories)
+                // Host's own cross-session usage rollup (issue #598), collapsed to
+                // the "Today" line until the disclosure chevron expands it.
+                if let overview = coordinator.usageOverview, !overview.isEmpty {
+                    UsageOverviewView(overview: overview)
+                        .padding(.vertical, 2)
+                        .accessibilityIdentifier("usage-overview-local")
+                }
+                if sessions.isEmpty && settings.hasRemoteHosts {
+                    Text("No local rooms")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                } else {
+                    RoomReorderableRows(
+                        sessions: sessions, sessionName: \.sessionName,
+                        selection: { .local(sessionName: $0.sessionName) },
+                        roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
+                        onMove: moveLocalRoom, rowBackground: localSessionBackground,
+                        onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
+                        canReorder: { !$0.isOrbie }
+                    ) { session in
+                        roomButton(session: session)
+                    }
                 }
             }
         } header: {
@@ -1432,7 +1723,11 @@ public struct MainView: View {
                 symbol: .house,
                 newRoomButtonIdentifier: "new-session-local",
                 hasManualRoomOrder: !settings.localSessionOrder.isEmpty,
-                onRestoreAutomaticOrder: { settings.setLocalSessionOrder([]) }
+                onRestoreAutomaticOrder: { settings.setLocalSessionOrder([]) },
+                isExpanded: isExpanded,
+                collapsedSummary: summary.summaryText(isOnline: true),
+                hasCollapsedAttention: summary.attentionCount > 0,
+                onToggleExpanded: { settings.toggleSidebarHostExpanded("local") }
             ) {
                 localNewRoomPopover
             }
@@ -1449,8 +1744,11 @@ public struct MainView: View {
 
     private func localSessionBackground(_ session: LocalRoom) -> Color? {
         guard
-            settings.highlightSelectedSidebarSession, selectedRemoteRoom == nil,
-            let selectedWindow, session.windows.contains(where: { $0.id == selectedWindow.id }) else { return nil }
+            SidebarRoomCycling.isLocalRoomHighlighted(
+                sessionName: session.sessionName,
+                currentLocalRoomName: currentLocalRoomName,
+                highlightEnabled: settings.highlightSelectedSidebarSession
+            ) else { return nil }
         return settings.theme.selectedSidebarRowBackgroundColor
     }
 
@@ -1510,7 +1808,8 @@ public struct MainView: View {
         )
     }
 
-    @ViewBuilder private var remoteHostSections: some View {
+    @ViewBuilder
+    private func remoteHostSections(layout: CrossHostRoomsLayout<MacSidebarRoomPayload>) -> some View {
         if settings.hasRemoteHosts, let roomStore = coordinator.remoteRoomStore {
             ForEach(settings.pairedHosts) { host in
                 RemoteHostSidebarSection(
@@ -1521,6 +1820,9 @@ public struct MainView: View {
                     selectedRemoteRoom: $selectedRemoteRoom,
                     isHostDragging: remoteHostDragSourceID == host.id,
                     isHostDropTargeted: remoteHostDropTargetID == host.id,
+                    isExpanded: settings.isSidebarHostExpanded(host.id),
+                    summary: layout.summary(for: .remote(hostID: host.id)),
+                    onToggleExpanded: { settings.toggleSidebarHostExpanded(host.id) },
                     onHeaderFrameChange: { frame in
                         if let frame {
                             remoteHostHeaderFrames[host.id] = frame
@@ -1543,72 +1845,34 @@ public struct MainView: View {
                         guard let targetID = remoteHostTarget(for: host.id, at: location) else { return }
                         settings.moveHostPairing(sourceID: host.id, targetID: targetID)
                     },
-                    onSelect: { selection in
-                        selectRemoteRoom(selection)
-                        selectedRemoteWindowId = nil
-                        selectedWindow = nil
-                        requestAutomaticTabFit()
-                    },
+                    onSelect: selectRemoteRoomFromSidebar,
                     onDetachSession: { name, point in detachSession(hostID: host.id, name: name, position: point) },
                     onCreate: { request in
                         Task {
                             await createRemoteRoom(on: host, request: request)
                         }
                     },
-                    onRename: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, newName in
-                        renameRemoteRoom(on: host, from: sessionName, to: newName, inputBinding: inputState?.sessionBinding(name: sessionName) ?? .unavailable)
+                    onRename: { sessionName, newName in
+                        let binding = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+                        renameRemoteRoom(on: host, from: sessionName, to: newName, inputBinding: binding)
                     },
-                    onSetDescription: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, description in
-                        let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                        Task {
-                            guard let manager = coordinator.viewerConnectionManager else { return }
-                            let command = SetSessionDescription(sessionName: sessionName, description: description)
-                            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                attachError = error.localizedDescription
-                            }
-                        }
+                    onSetDescription: { sessionName, description in
+                        sendRemoteRoomDescription(description, for: sessionName, on: host)
                     },
-                    onSetColor: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, color in
-                        let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                        Task {
-                            guard let manager = coordinator.viewerConnectionManager else { return }
-                            let command = SetSessionColor(sessionName: sessionName, color: color)
-                            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                attachError = error.localizedDescription
-                            }
-                        }
+                    onSetColor: { sessionName, color in
+                        sendRemoteRoomColor(color, for: sessionName, on: host)
                     },
-                    onSetEmoji: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, emoji in
-                        let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                        Task {
-                            guard let manager = coordinator.viewerConnectionManager else { return }
-                            let command = SetSessionEmoji(sessionName: sessionName, emoji: emoji)
-                            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                attachError = error.localizedDescription
-                            }
-                        }
+                    onSetEmoji: { sessionName, emoji in
+                        sendRemoteRoomEmoji(emoji, for: sessionName, on: host)
                     },
-                    onSetState: { [inputState = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, state in
-                        let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                        Task {
-                            guard let manager = coordinator.viewerConnectionManager else { return }
-                            let command = SetSessionState(sessionName: sessionName, state: state)
-                            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                attachError = error.localizedDescription
-                            }
-                        }
+                    onSetState: { sessionName, state in
+                        sendRemoteRoomState(state, for: sessionName, on: host)
+                    },
+                    onSetPinned: { sessionName, pinned in
+                        sendRemoteRoomPinned(pinned, for: sessionName, on: host)
                     },
                     onToggleYolo: { paneId, enabled in
-                        guard let manager = coordinator.viewerConnectionManager else { return }
-                        let binding = manager.connection(for: host.id)?.relayClient.workspaceInputState.binding(paneID: paneId) ?? .unavailable
-                        Task {
-                            _ = await manager.sendCommand(
-                                SetYoloMode(enabled: enabled),
-                                paneId: paneId,
-                                hostId: host.id,
-                                inputBinding: binding
-                            )
-                        }
+                        sendRemoteRoomYolo(enabled, paneId: paneId, on: host)
                     },
                     onCloseSession: { sessionName in
                         requestCloseRemoteRoom(sessionName, hostId: host.id)
@@ -1627,19 +1891,31 @@ public struct MainView: View {
         )
     }
 
-    private func roomButton(session: LocalRoom, help: String? = nil) -> some View {
+    private func roomButton(
+        session: LocalRoom,
+        help: String? = nil,
+        hostBadge: String? = nil,
+        activityTimeLabel: String? = nil,
+        renameScope: String = "local",
+        usesScrollID: Bool = true
+    ) -> some View {
         let activeWindow = session.activeWindow
         let data = RoomSidebarData(session: session, paneStates: windowManager.paneStates, includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        let renameKey = "\(renameScope):\(session.sessionName)"
         return Button {
             if NSApp.currentEvent?.clickCount == 2 {
-                localSessionRenameRequest = session.sessionName
+                localSessionRenameRequest = renameKey
             } else {
                 selectLocalRoom(session)
             }
         } label: {
-            RoomSidebarRow(data: data).equatable()
+            RoomSidebarRow(
+                data: data,
+                hostBadge: hostBadge,
+                activityTimeLabel: activityTimeLabel
+            ).equatable()
         }
-        .id(session.sessionName)
+        .id(usesScrollID ? session.sessionName : renameKey)
         .buttonStyle(.plain)
         .help(help ?? "")
         .accessibilityChildren {
@@ -1660,9 +1936,9 @@ public struct MainView: View {
             currentDescription: data.customDescription,
             currentEmoji: data.customEmoji,
             renameRequest: Binding(
-                get: { localSessionRenameRequest == session.sessionName },
+                get: { localSessionRenameRequest == renameKey },
                 set: { requested in
-                    if !requested, localSessionRenameRequest == session.sessionName {
+                    if !requested, localSessionRenameRequest == renameKey {
                         localSessionRenameRequest = nil
                     }
                 }
@@ -1697,6 +1973,14 @@ public struct MainView: View {
                 }
             },
             additionalMenu: {
+                Button {
+                    toggleLocalRoomPinned(session, pinned: !data.isPinned)
+                } label: {
+                    Label(
+                        data.isPinned ? "Unpin Room" : "Pin Room",
+                        symbol: data.isPinned ? .pinSlash : .pin
+                    )
+                }
                 Button {
                     detachSession(hostID: nil, name: session.sessionName, position: nil)
                 } label: {
@@ -3725,24 +4009,147 @@ public struct MainView: View {
         }
     }
 
-    private var roomSwitcherItems: [RoomSwitcherItem] {
-        orderedSidebarRooms().map { entry in
-            switch entry {
+    private func roomSwitcherItems(now: Date) -> [RoomSwitcherItem] {
+        let layout = crossHostRoomsLayout(localSessions: sortedLocalRooms, now: now)
+        return layout.allEntries.compactMap { entry -> RoomSwitcherItem? in
+            let timeLabel = RoomActivityRelativeTime.label(for: entry.effectiveRecencyTimestamp, relativeTo: now)
+            switch entry.payload {
             case let .local(session):
-                RoomSwitcherItem(
+                let data = RoomSidebarData(session: session, paneStates: windowManager.paneStates, includeTelemetry: false)
+                return RoomSwitcherItem(
                     id: .local(sessionName: session.sessionName),
                     name: session.sessionName,
                     title: localRoomSortData(session).primaryLabel,
-                    host: "This Mac"
+                    host: "This Mac",
+                    isAvailable: true,
+                    status: data.status,
+                    isPinned: data.isPinned,
+                    activityTimeLabel: timeLabel
                 )
-            case let .remote(hostID, hostName, session):
-                RoomSwitcherItem(
-                    id: .remote(hostID: hostID, sessionName: session.sessionName),
+            case let .remote(host, session):
+                if coordinator.viewerConnectionManager?.connection(for: host.id)?.versionMismatch != nil {
+                    return nil
+                }
+                let data = RoomSidebarData(session: session)
+                return RoomSwitcherItem(
+                    id: .remote(hostID: host.id, sessionName: session.sessionName),
                     name: session.sessionName,
-                    title: remoteRoomPrimaryLabel(hostId: hostID, sessionName: session.sessionName) ?? session.sessionName,
-                    host: hostName,
-                    isAvailable: coordinator.viewerConnectionManager?.connection(for: hostID)?.isHostConnected == true
+                    title: remoteRoomPrimaryLabel(hostId: host.id, sessionName: session.sessionName) ?? session.sessionName,
+                    host: entry.hostDisplayName,
+                    isAvailable: entry.isHostOnline,
+                    status: data.status,
+                    isPinned: data.isPinned,
+                    activityTimeLabel: timeLabel
                 )
+            }
+        }
+    }
+
+    private func toggleLocalRoomPinned(_ session: LocalRoom, pinned: Bool) {
+        let identity = session.windows.first?.panes.first?.workspaceIdentity
+        let resourceSessionID = identity == nil ? session.resourceRoom?.id : nil
+        Task {
+            do {
+                try await coordinator.setRoomPinned(
+                    pinned,
+                    for: session.sessionName,
+                    expectedWorkspacePane: identity,
+                    resourceSessionID: resourceSessionID
+                )
+            } catch {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func selectRemoteRoomFromSidebar(_ selection: RemoteRoomSelection) {
+        selectRemoteRoom(selection)
+        selectedRemoteWindowId = nil
+        selectedWindow = nil
+        requestAutomaticTabFit()
+    }
+
+    private func sendRemoteRoomDescription(_ description: String?, for sessionName: String, on host: PairedHost) {
+        let binding = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+        Task {
+            guard let manager = coordinator.viewerConnectionManager else { return }
+            let command = SetSessionDescription(sessionName: sessionName, description: description)
+            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendRemoteRoomColor(_ color: RoomColor?, for sessionName: String, on host: PairedHost) {
+        let binding = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+        Task {
+            guard let manager = coordinator.viewerConnectionManager else { return }
+            let command = SetSessionColor(sessionName: sessionName, color: color)
+            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendRemoteRoomEmoji(_ emoji: String?, for sessionName: String, on host: PairedHost) {
+        let binding = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+        Task {
+            guard let manager = coordinator.viewerConnectionManager else { return }
+            let command = SetSessionEmoji(sessionName: sessionName, emoji: emoji)
+            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendRemoteRoomState(_ state: CLIRoomState?, for sessionName: String, on host: PairedHost) {
+        let binding = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+        Task {
+            guard let manager = coordinator.viewerConnectionManager else { return }
+            let command = SetSessionState(sessionName: sessionName, state: state)
+            if case let .failure(error) = await manager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendRemoteRoomYolo(_ enabled: Bool, paneId: String, on host: PairedHost) {
+        guard let manager = coordinator.viewerConnectionManager else { return }
+        let binding = manager.connection(for: host.id)?.relayClient.workspaceInputState.binding(paneID: paneId) ?? .unavailable
+        Task {
+            _ = await manager.sendCommand(
+                SetYoloMode(enabled: enabled),
+                paneId: paneId,
+                hostId: host.id,
+                inputBinding: binding
+            )
+        }
+    }
+
+    private func sendRemoteRoomPinned(_ pinned: Bool, for sessionName: String, on host: PairedHost) {
+        guard coordinator.remoteRoomStore?.hostsSupportingSessionPinning.contains(host.id) == true else { return }
+        let client = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient
+        let binding = client?.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+        let resourceSessionID: UUID? = if case .unavailable = binding {
+            client?.resourceRooms.first(where: { $0.name == sessionName })?.id
+        } else {
+            nil
+        }
+        Task {
+            guard let manager = coordinator.viewerConnectionManager else { return }
+            let command = SetSessionPinned(
+                sessionName: sessionName,
+                pinned: pinned,
+                resourceSessionID: resourceSessionID
+            )
+            if
+                case let .failure(error) = await manager.sendCommand(
+                    command,
+                    paneId: "",
+                    hostId: host.id,
+                    inputBinding: resourceSessionID == nil ? binding : nil
+                ) {
+                attachError = error.localizedDescription
             }
         }
     }
@@ -5343,6 +5750,9 @@ public struct MainView: View {
     /// same terminal after a session round-trip. Shared by the sidebar row
     /// button and session navigation.
     private func selectLocalRoom(_ session: LocalRoom) {
+        sidebarCycleSession = nil
+        settings.recordRoomVisit(host: .local, sessionName: session.sessionName)
+        sidebarClockNow = Date()
         tabStore.userDidSelectRoom()
         selectedRemoteRoom = nil
         selectedRemoteWindowId = nil
@@ -5352,34 +5762,22 @@ public struct MainView: View {
         }
     }
 
-    /// One entry in the sidebar's combined, ordered session list — a local
-    /// session or a remote host's session — used by session navigation and search.
-    private enum SidebarRoomEntry {
-        case local(LocalRoom)
-        case remote(hostId: String, hostName: String, session: RemoteRoom)
-    }
-
-    /// Rebuilds the sidebar's visible session order: local sessions first (in
-    /// manual or `sidebarSortMode` order), then each paired host's sessions in
-    /// `pairedHosts` order, each independently sorted the same way its
-    /// `RemoteHostSidebarSection` sorts them. Kept in lockstep with `windowList`
-    /// and `RemoteHostSidebarSection` so keyboard cycling matches what's on
-    /// screen.
-    private func orderedSidebarRooms() -> [SidebarRoomEntry] {
+    /// Rebuilds the sidebar's visible session order in lockstep with `windowList`
+    /// and `RemoteHostSidebarSection` so keyboard cycling only lands on visible
+    /// rows (skipping collapsed or alert-replaced host sections).
+    private func orderedVisibleSidebarItems() -> [SidebarRoomCycling.Item] {
         let localSorted = sortedLocalRooms
-        var entries: [SidebarRoomEntry] = localSorted.map { SidebarRoomEntry.local($0) }
+        let layout = crossHostRoomsLayout(localSessions: localSorted)
+        let activeSelections = layout.activeRooms.map { sidebarSelection(for: $0.payload) }
+        let recentSelections = layout.recentRooms.map { sidebarSelection(for: $0.payload) }
 
+        var remoteSlices: [SidebarRoomCycling.RemoteHostSlice] = []
         if settings.hasRemoteHosts, let roomStore = coordinator.remoteRoomStore {
             for host in settings.pairedHosts {
-                // Mirror RemoteHostSidebarSection: a version-mismatched host
-                // renders a placeholder row instead of its session buttons, yet
-                // the store can still hold sessions cached from before the
-                // mismatch. Skip them so cycling never lands on a session that
-                // isn't actually on screen.
                 let connection = coordinator.viewerConnectionManager?.connection(for: host.id)
-                if connection?.versionMismatch != nil {
-                    continue
-                }
+                let isHiddenByAlert = connection?.versionMismatch != nil
+                    || connection?.hostSubscriptionInactive == true
+                    || connection?.relayClient.relayAccessRestriction != nil
                 let sorted = RoomSortData.sortedRemoteRooms(
                     roomStore.rooms(for: host.id),
                     mode: settings.sidebarSortMode,
@@ -5388,67 +5786,85 @@ public struct MainView: View {
                     homeDirectory: roomStore.homeDirectoryByHost[host.id],
                     preferredSessionNames: settings.remoteSessionOrder(for: host.id)
                 )
-                entries.append(contentsOf: sorted.map { session in
-                    SidebarRoomEntry.remote(hostId: host.id, hostName: host.displayName, session: session)
-                })
+                remoteSlices.append(.init(
+                    hostID: host.id,
+                    isExpanded: settings.isSidebarHostExpanded(host.id),
+                    isHiddenByAlert: isHiddenByAlert,
+                    rooms: sorted.map(\.sessionName)
+                ))
             }
         }
-        return entries
+
+        return SidebarRoomCycling.visibleOrder(
+            groupingMode: settings.effectiveSidebarGroupingMode,
+            activeRooms: activeSelections,
+            recentRooms: recentSelections,
+            isRecentCollapsed: settings.isRecentRoomsSectionCollapsed,
+            localRooms: localSorted.map(\.sessionName),
+            isLocalExpanded: settings.isSidebarHostExpanded("local"),
+            remoteHosts: remoteSlices
+        )
     }
 
-    /// Index of the currently-selected session within `entries`, or nil when
-    /// nothing is selected (or the selection isn't present in the list).
-    private func currentSidebarRoomIndex(in entries: [SidebarRoomEntry]) -> Int? {
-        if let remote = selectedRemoteRoom {
-            return entries.firstIndex { entry in
-                if case let .remote(hostId, _, session) = entry {
-                    return hostId == remote.hostId && session.sessionName == remote.sessionName
-                }
-                return false
-            }
+    private func sidebarSelection(for payload: MacSidebarRoomPayload) -> SidebarRoomSelection {
+        switch payload {
+        case let .local(session):
+            .local(sessionName: session.sessionName)
+        case let .remote(host, room):
+            .remote(hostID: host.id, sessionName: room.sessionName)
         }
-        if let session = currentLocalRoom() {
-            return entries.firstIndex { entry in
-                if case let .local(localSession) = entry {
-                    return localSession.sessionName == session.sessionName
-                }
-                return false
-            }
-        }
-        return nil
     }
 
-    /// Selects the session `direction` steps away
-    /// from the current one in the sidebar's combined local+remote order,
-    /// wrapping around the ends. When nothing is selected yet it steps in from
-    /// the leading edge (forward) or trailing edge (backward). No-op when there
-    /// are no sessions.
+    /// Selects the session `direction` steps away from the current one in the
+    /// sidebar's visible order, wrapping around the ends. When nothing is
+    /// selected yet (or the current room is inside a collapsed host), steps in
+    /// from the leading edge (forward) or trailing edge (backward).
     private func selectAdjacentRoom(direction: Int) {
         guard detachedWorkspace == nil else { return }
-        let entries = orderedSidebarRooms()
-        guard !entries.isEmpty else { return }
-        let nextIndex: Int
-        if let currentIndex = currentSidebarRoomIndex(in: entries) {
-            nextIndex = (currentIndex + direction + entries.count) % entries.count
-        } else {
-            nextIndex = direction >= 0 ? 0 : entries.count - 1
+        let items = orderedVisibleSidebarItems()
+        var cycle = sidebarCycleSession
+        let orderContext = SidebarRoomCycling.OrderContext(
+            localSessionOrder: settings.localSessionOrder,
+            remoteSessionOrderByHost: settings.remoteSessionOrderByHost,
+            pairedHostIDs: settings.pairedHosts.map(\.id),
+            sortMode: settings.sidebarSortMode
+        )
+        guard
+            let next = SidebarRoomCycling.nextInCycle(
+                session: &cycle,
+                liveItems: items,
+                current: sidebarRoomSelection.wrappedValue,
+                direction: direction,
+                groupingMode: settings.effectiveSidebarGroupingMode,
+                orderContext: orderContext
+            ) else {
+            sidebarCycleSession = nil
+            return
         }
-        switch entries[nextIndex] {
-        case let .local(session):
+
+        switch next.selection {
+        case let .local(sessionName):
+            guard let session = tmuxService.room(named: sessionName) else {
+                sidebarCycleSession = nil
+                return
+            }
             selectLocalRoom(session)
-            // Keep the newly-selected row visible: with many sessions the
-            // pick can land outside the sidebar's scroll region. Both local
-            // and remote rows are keyed by `sessionName` in the ScrollViewReader.
-            scrollToWindowId = session.sessionName
-        case let .remote(hostId, hostName, session):
+            sidebarCycleSession = cycle
+            scrollToWindowId = next.scrollID
+        case let .remote(hostID, sessionName):
+            guard let host = settings.pairedHosts.first(where: { $0.id == hostID }) else {
+                sidebarCycleSession = nil
+                return
+            }
             selectRemoteRoom(.init(
-                hostId: hostId,
-                hostName: hostName,
-                sessionName: session.sessionName
+                hostId: host.id,
+                hostName: host.displayName,
+                sessionName: sessionName
             ))
+            sidebarCycleSession = cycle
             selectedRemoteWindowId = nil
             selectedWindow = nil
-            scrollToWindowId = session.sessionName
+            scrollToWindowId = next.scrollID
             requestAutomaticTabFit()
         }
     }
@@ -6968,6 +7384,9 @@ public struct MainView: View {
     }
 
     private func selectRemoteRoom(_ selection: RemoteRoomSelection) {
+        sidebarCycleSession = nil
+        settings.recordRoomVisit(host: .remote(hostID: selection.hostId), sessionName: selection.sessionName)
+        sidebarClockNow = Date()
         coordinator.viewerWorkspaceRecovery.selectSession(hostID: selection.hostId, session: selection.sessionName, store: tabStore)
         selectedRemoteRoom = selection
     }

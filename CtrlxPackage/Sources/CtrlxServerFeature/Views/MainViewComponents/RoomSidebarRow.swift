@@ -6,9 +6,13 @@ import SwiftUI
 struct RoomSidebarRow: View, Equatable {
     @Environment(AppSettings.self) private var settings
     let data: RoomSidebarData
+    var hostBadge: String?
+    var activityTimeLabel: String?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.data == rhs.data
+            && lhs.hostBadge == rhs.hostBadge
+            && lhs.activityTimeLabel == rhs.activityTimeLabel
     }
 
     var body: some View {
@@ -36,6 +40,26 @@ struct RoomSidebarRow: View, Equatable {
                     secondaryTextColor: settings.theme.workspaceSecondaryTextColor
                 )
 
+                if hostBadge != nil || activityTimeLabel != nil {
+                    HStack(spacing: 4) {
+                        if let hostBadge {
+                            Text(hostBadge)
+                                .font(.caption2)
+                                .foregroundStyle(settings.theme.workspaceSecondaryTextColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.fill.tertiary, in: Capsule())
+                                .lineLimit(1)
+                        }
+                        if let activityTimeLabel {
+                            Text(activityTimeLabel)
+                                .font(.caption2)
+                                .foregroundStyle(settings.theme.workspaceSecondaryTextColor)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
                 // OTEL meter + model + permission-mode chip (issue #597), shown
                 // only when the user has added the "Token Usage" field to the
                 // sidebar (Preferences > Sidebar). Opt-in, so rows stay clean by
@@ -48,7 +72,14 @@ struct RoomSidebarRow: View, Equatable {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            if data.isPinned {
+                Symbols.pinFill.image
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("Pinned")
+            }
         }
         // Expose session name to macOS accessibility tree so e2e tests can find sessions
         // regardless of which sidebar fields are configured (session name may not appear as

@@ -18,6 +18,7 @@ struct CtrlxCLI: AsyncParsableCommand {
             SetTitleCommand.self,
             SetColorCommand.self,
             SetEmojiCommand.self,
+            SetPinnedCommand.self,
             FindEmojiCommand.self,
             // Windows
             ListWindowsCommand.self,

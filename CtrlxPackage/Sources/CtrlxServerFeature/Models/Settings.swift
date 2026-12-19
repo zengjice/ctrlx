@@ -541,6 +541,34 @@ final public class AppSettings {
         }
     }
 
+    /// Explicit sidebar grouping preference; `nil` defaults to `.activityFirst`
+    /// when remote hosts are paired and `.byHost` when local-only.
+    public var sidebarGroupingMode: RoomGroupingMode? {
+        didSet { preferences.setString(sidebarGroupingMode?.rawValue, Keys.sidebarGroupingMode) }
+    }
+
+    public var effectiveSidebarGroupingMode: RoomGroupingMode {
+        sidebarGroupingMode ?? (hasRemoteHosts ? .activityFirst : .byHost)
+    }
+
+    /// Host keys (`"local"` or remote `pairId`) explicitly collapsed in the sidebar.
+    public private(set) var collapsedSidebarHostIDs: Set<String> = [] {
+        didSet {
+            guard let data = try? JSONEncoder().encode(Array(collapsedSidebarHostIDs).sorted()) else { return }
+            preferences.setData(data, Keys.collapsedSidebarHostIDs)
+        }
+    }
+
+    /// Whether the collapsible cross-Host Recent section is collapsed in the sidebar.
+    public var isRecentRoomsSectionCollapsed = false {
+        didSet { preferences.setBool(isRecentRoomsSectionCollapsed, Keys.isRecentRoomsSectionCollapsed) }
+    }
+
+    /// Device-local visit timestamps used alongside Host activity for the Recent section.
+    public private(set) var roomVisitHistory = RoomVisitHistory() {
+        didSet { preferences.setData(roomVisitHistory.encoded(), Keys.roomVisitHistory) }
+    }
+
     // MARK: - External Editor Settings
 
     /// External editors the user can pick to open files with.
@@ -703,6 +731,10 @@ final public class AppSettings {
             rawValue: preferences.string(Keys.sidebarSortMode) ?? ""
         ) ?? .statusPriority
         self.localSessionOrder = RemoteRoomOrder.normalized(Self.loadCodable(from: preferences, key: .localSessionOrder))
+        self.sidebarGroupingMode = preferences.string(Keys.sidebarGroupingMode).flatMap(RoomGroupingMode.init(rawValue:))
+        self.collapsedSidebarHostIDs = Set(Self.loadCodable(from: preferences, key: .collapsedSidebarHostIDs))
+        self.isRecentRoomsSectionCollapsed = preferences.optionalBool(Keys.isRecentRoomsSectionCollapsed) ?? false
+        self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
 
         // External Editors
         self.editors = Self.loadCodable(from: preferences, key: Keys.editors)
@@ -794,6 +826,10 @@ final public class AppSettings {
         case sidebarTerminalFields
         case sidebarSortMode
         case localSessionOrder
+        case sidebarGroupingMode
+        case collapsedSidebarHostIDs
+        case isRecentRoomsSectionCollapsed
+        case roomVisitHistory
         /// External Editors
         case editors
         case hasSeededEditors
@@ -1041,6 +1077,8 @@ final public class AppSettings {
     public func removeHostPairing(id: String) {
         pairedHosts.removeAll { $0.id == id }
         remoteSessionOrderByHost.removeValue(forKey: id)
+        collapsedSidebarHostIDs.remove(id)
+        roomVisitHistory.removeHost(.remote(hostID: id))
     }
 
     /// Get a paired host by ID
@@ -1066,8 +1104,41 @@ final public class AppSettings {
 
     /// Clear all host pairings
     public func clearAllHostPairings() {
+        let removedIDs = Set(pairedHosts.map(\.id))
         pairedHosts = []
         remoteSessionOrderByHost = [:]
+        collapsedSidebarHostIDs.subtract(removedIDs)
+        for id in removedIDs {
+            roomVisitHistory.removeHost(.remote(hostID: id))
+        }
+    }
+
+    public func isSidebarHostExpanded(_ hostID: String) -> Bool {
+        !collapsedSidebarHostIDs.contains(hostID)
+    }
+
+    public func toggleSidebarHostExpanded(_ hostID: String) {
+        if collapsedSidebarHostIDs.contains(hostID) {
+            collapsedSidebarHostIDs.remove(hostID)
+        } else {
+            collapsedSidebarHostIDs.insert(hostID)
+        }
+    }
+
+    public func expandAllSidebarHosts() {
+        collapsedSidebarHostIDs = []
+    }
+
+    public func collapseAllSidebarHosts() {
+        collapsedSidebarHostIDs = Set(["local"] + pairedHosts.map(\.id))
+    }
+
+    public func recordRoomVisit(host: RoomHostKey, sessionName: String, at now: Date = Date()) {
+        roomVisitHistory.record(host: host, sessionName: sessionName, at: now)
+    }
+
+    public func lastVisitedRoom(host: RoomHostKey, sessionName: String) -> Date? {
+        roomVisitHistory.lastVisited(host: host, sessionName: sessionName)
     }
 
     public func remoteSessionOrder(for hostId: String) -> [String] {
@@ -1081,15 +1152,19 @@ final public class AppSettings {
     }
 
     func reconcileLocalRoomOrder(previousPaneStates: [String: PaneState], panes: [PaneInfo]) {
-        guard !localSessionOrder.isEmpty else { return }
         let oldPaneIDs = Dictionary(grouping: previousPaneStates.values.filter { !$0.sessionName.isEmpty }, by: \.sessionName)
             .mapValues { Set($0.map(\.paneId)) }
         // An empty, uninitialized pane cache must not erase the saved rank on launch.
         guard !panes.isEmpty || !oldPaneIDs.isEmpty else { return }
         let newPaneIDs = Dictionary(grouping: panes, by: \.sessionName)
             .mapValues { Set($0.map(\.paneId)) }
+        let renames = RoomRenameMapping.detectNames(from: oldPaneIDs, to: newPaneIDs)
+        for rename in renames {
+            roomVisitHistory.rename(host: .local, from: rename.oldName, to: rename.newName)
+        }
+        guard !localSessionOrder.isEmpty else { return }
         var order = localSessionOrder
-        for rename in RoomRenameMapping.detectNames(from: oldPaneIDs, to: newPaneIDs) {
+        for rename in renames {
             order = RemoteRoomOrder.replacing(rename.oldName, with: rename.newName, in: order)
         }
         setLocalSessionOrder(RemoteRoomOrder.applying(order, to: Set(newPaneIDs.keys).union(pendingRecoverySessionNames).sorted(), sessionName: { $0 }))
@@ -1108,6 +1183,7 @@ final public class AppSettings {
     }
 
     public func replaceRemoteRoomName(_ oldName: String, with newName: String, for hostId: String) {
+        roomVisitHistory.rename(host: .remote(hostID: hostId), from: oldName, to: newName)
         guard let current = remoteSessionOrderByHost[hostId] else { return }
         setRemoteSessionOrder(
             RemoteRoomOrder.replacing(oldName, with: newName, in: current),

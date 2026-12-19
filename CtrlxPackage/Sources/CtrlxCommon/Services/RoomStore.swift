@@ -69,6 +69,7 @@ final public class RoomStore {
     public private(set) var hostsSupportingDirectoryBrowsing: Set<String> = []
     public private(set) var hostsSupportingDirectoryCreation: Set<String> = []
     public private(set) var hostsSupportingSessionWorktrees: Set<String> = []
+    public private(set) var hostsSupportingSessionPinning: Set<String> = []
     public private(set) var hostsSupportingAgentWindowLaunch: Set<String> = []
     public private(set) var hostsSupportingAgentFork: Set<String> = []
     public private(set) var hostsSupportingAgentHandoff: Set<String> = []
@@ -433,6 +434,11 @@ final public class RoomStore {
         } else {
             hostsSupportingSessionWorktrees.remove(hostId)
         }
+        if state.supportsSessionPinning == true {
+            hostsSupportingSessionPinning.insert(hostId)
+        } else {
+            hostsSupportingSessionPinning.remove(hostId)
+        }
         if let usageOverview = state.usageOverview {
             usageOverviewByHost[hostId] = usageOverview
         } else {
@@ -517,6 +523,7 @@ final public class RoomStore {
         hostsSupportingAgentRestart.remove(hostId)
         hostsSupportingAgentLogout.remove(hostId)
         hostsSupportingAgentForkDirectory.remove(hostId)
+        hostsSupportingSessionPinning.remove(hostId)
         usageOverviewByHost.removeValue(forKey: hostId)
         sidebarSortModeByHost.removeValue(forKey: hostId)
         roomTabLayoutsByHost.removeValue(forKey: hostId)

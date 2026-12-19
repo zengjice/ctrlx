@@ -7,13 +7,16 @@
     @MainActor
     struct RoomSwipeActionsModifier: ViewModifier {
         let session: RemoteRoom
+        let inputState: ViewerWorkspaceInputState?
         let isDisabled: Bool
         let isClosingRoom: Bool
+        var supportsPinning = false
         let onRename: (String, String) -> Void
         let onSetDescription: (String, String?) -> Void
         let onSetEmoji: (String, String?) -> Void
         let onSetColor: (String, RoomColor?) -> Void
         let onSetState: (String, CLIRoomState?) -> Void
+        var onSetPinned: (RemoteRoomPinTarget, Bool) -> Void = { _, _ in }
         let onClose: (String) -> Void
 
         @State private var isShowingMore = false
@@ -30,6 +33,7 @@
         @State private var pendingEmoji: ((String?) -> Void)?
 
         private enum MoreAction {
+            case setPinned(Bool)
             case editDescription
             case removeDescription
             case editEmoji
@@ -75,6 +79,19 @@
                     .disabled(isDisabled || isClosingRoom)
                     .accessibilityLabel("Close Room")
                     .accessibilityIdentifier("close-session")
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    if supportsPinning, !isDisabled {
+                        Button {
+                            let target = RemoteRoomPinTarget.capture(session: session, inputState: inputState)
+                            onSetPinned(target, !session.isPinned)
+                        } label: {
+                            Label(session.isPinned ? "Unpin" : "Pin", symbol: session.isPinned ? .pinSlash : .pin)
+                        }
+                        .tint(.orange)
+                        .accessibilityLabel(session.isPinned ? "Unpin Room" : "Pin Room")
+                        .accessibilityIdentifier("toggle-pin-session")
+                    }
                 }
                 .sheet(isPresented: $isShowingMore, onDismiss: performPendingAction) {
                     moreActions
@@ -123,6 +140,20 @@
         private var moreActions: some View {
             NavigationStack {
                 List {
+                    if supportsPinning {
+                        Section {
+                            Button {
+                                select(.setPinned(!session.isPinned))
+                            } label: {
+                                Label(
+                                    session.isPinned ? "Unpin Room" : "Pin Room",
+                                    symbol: session.isPinned ? .pinSlash : .pin
+                                )
+                            }
+                            .disabled(isDisabled)
+                            .accessibilityIdentifier("more-toggle-pin-session")
+                        }
+                    }
                     Section {
                         DescriptionContextMenuButtons(
                             currentDescription: session.customDescription,
@@ -177,8 +208,11 @@
         }
 
         private func beginMoreActions() {
-            moreActionHandler = { [session, onSetDescription, onSetEmoji, onSetColor, onSetState] action in
+            let capturedPinTarget = RemoteRoomPinTarget.capture(session: session, inputState: inputState)
+            moreActionHandler = { [session, capturedPinTarget, onSetPinned, onSetDescription, onSetEmoji, onSetColor, onSetState] action in
                 switch action {
+                case let .setPinned(pinned):
+                    onSetPinned(capturedPinTarget, pinned)
                 case .editDescription:
                     editedDescription = session.customDescription ?? ""
                     pendingDescription = { onSetDescription(session.sessionName, $0) }

@@ -32,7 +32,15 @@ final class HostResourceRoomStore {
                 }
             }
             if live[id]?.directory.hasPrefix("/") != true {
-                live[id] = .init(id: id, name: pane.sessionName, directory: pane.currentPath, orbieHostID: pane.orbieHostID)
+                live[id] = .init(
+                    id: id,
+                    name: pane.sessionName,
+                    directory: pane.currentPath,
+                    orbieHostID: pane.orbieHostID,
+                    isPinned: pane.isPinned ? true : nil
+                )
+            } else if pane.isPinned {
+                live[id]?.isPinned = true
             }
         }
         paneRoutes = routes
@@ -59,6 +67,24 @@ final class HostResourceRoomStore {
             names.insert(retained[index].name)
         }
         sessions = (Array(live.values) + retained).sorted { $0.name < $1.name }
+    }
+
+    @discardableResult
+    func setPinned(_ pinned: Bool, id: UUID) -> Bool {
+        guard !closedIDs.contains(id), let index = sessions.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        sessions[index].isPinned = pinned ? true : nil
+        return true
+    }
+
+    @discardableResult
+    func setPinned(_ pinned: Bool, for sessionName: String) -> Bool {
+        guard let index = sessions.firstIndex(where: { $0.name == sessionName && !closedIDs.contains($0.id) }) else {
+            return false
+        }
+        sessions[index].isPinned = pinned ? true : nil
+        return true
     }
 
     func retainResources(in ids: Set<UUID>, roomsWithNotes: Set<UUID> = []) {

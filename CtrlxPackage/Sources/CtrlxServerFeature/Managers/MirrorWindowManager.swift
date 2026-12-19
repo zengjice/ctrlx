@@ -113,9 +113,26 @@ final public class MirrorWindowManager {
     @ObservationIgnored private let agentActivity = AgentActivityStore()
     @ObservationIgnored private var localRoundTimer = AgentLocalRoundTimer()
 
-    /// Called when session metadata (description, color, or emoji) changes,
+    /// Called when session metadata (description, color, emoji, or pinned) changes,
     /// to push updated state to viewers.
     public var onSessionMetadataChanged: (@MainActor @Sendable () async -> Void)?
+
+    /// Called when a stale session wakes up with new quantized `session_activity`
+    /// or after the low-frequency deferred activity interval elapses.
+    public var onSessionActivityWakeup: (@MainActor @Sendable () -> Void)?
+
+    @ObservationIgnored public private(set) var sessionActivityRevision: UInt64 = 0
+    @ObservationIgnored private var lastActivityBroadcastAt: Date = .distantPast
+    @ObservationIgnored private var pendingImmediateActivityRevision: UInt64?
+    @ObservationIgnored private var pendingDeferredActivityRevision: UInt64?
+    @ObservationIgnored private var pendingActivityBroadcastTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledActivityBroadcastDeadline: Date?
+    @ObservationIgnored var activityNow: @MainActor () -> Date = { Date() }
+    @ObservationIgnored var activitySleep: @MainActor @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+
+    static let sessionActivityWakeupGap: TimeInterval = 15 * 60
+    static let sessionActivityImmediateThrottle: TimeInterval = 30
+    static let sessionActivityDeferredInterval: TimeInterval = 5 * 60
 
     /// Called after a tmux refresh prunes stale pane entries or shared layout
     /// window IDs. The coordinator broadcasts the resulting snapshot.
@@ -234,6 +251,7 @@ final public class MirrorWindowManager {
         var changed = false
 
         // Update or create entries for current panes
+        let useLiveSessionActivities = panes == tmuxService.panes
         for pane in panes {
             let previous = updatedStates[pane.paneId]
             var state = previous ?? pane.makePaneState()
@@ -247,6 +265,12 @@ final public class MirrorWindowManager {
                     }
                     paneChanged = true
                 }
+            }
+            let liveActivity = useLiveSessionActivities ? tmuxService.latestSessionActivityBySession[pane.sessionName] : nil
+            let incomingActivity = [pane.sessionActivityAt, liveActivity].compactMap { $0 }.max()
+            if let incomingActivity, state.sessionActivityAt != incomingActivity {
+                state.sessionActivityAt = incomingActivity
+                paneChanged = true
             }
             if let paneID = state.workspaceIdentity?.paneID {
                 // A hook may arrive before the first metadata snapshot supplies
@@ -1752,6 +1776,158 @@ final public class MirrorWindowManager {
             paneStates[paneID]?.customEmoji = value
         }
         await onSessionMetadataChanged?()
+    }
+
+    // MARK: - Session Pinning & Activity
+
+    /// Persists pinned state for a session across all panes (`@ctrlx-pinned`).
+    public func setSessionPinned(
+        _ pinned: Bool,
+        for sessionName: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        broadcast: Bool = true
+    ) async throws {
+        let identity = expectedWorkspacePane ?? paneStates.values.first(where: { $0.sessionName == sessionName })?.workspaceIdentity
+        try await tmuxService.setSessionPinned(pinned, for: sessionName, expectedWorkspacePane: identity)
+        let value: Bool? = pinned ? true : nil
+        for paneID in sessionPaneIDs(named: sessionName, matching: identity) {
+            paneStates[paneID]?.isPinned = value
+        }
+        if broadcast {
+            await onSessionMetadataChanged?()
+        }
+    }
+
+    /// Marks that an all-viewer `SessionStateMessage` broadcast has completed.
+    /// Only clears pending activity flags whose revision was already captured in
+    /// that broadcast; newer activity updates remain scheduled for delivery.
+    public func recordSessionStateBroadcast(coveringRevision: UInt64? = nil, at now: Date? = nil) {
+        let timestamp = now ?? activityNow()
+        let covered = coveringRevision ?? sessionActivityRevision
+        lastActivityBroadcastAt = max(lastActivityBroadcastAt, timestamp)
+        if let pending = pendingImmediateActivityRevision, covered >= pending {
+            pendingImmediateActivityRevision = nil
+        }
+        if let pending = pendingDeferredActivityRevision, covered >= pending {
+            pendingDeferredActivityRevision = nil
+        }
+        if pendingImmediateActivityRevision == nil, pendingDeferredActivityRevision == nil {
+            cancelScheduledActivityBroadcast()
+        } else {
+            // Re-evaluate deadline relative to the new broadcast timestamp.
+            cancelScheduledActivityBroadcast()
+            evaluatePendingActivityBroadcast(now: timestamp)
+        }
+    }
+
+    /// Merges quantized per-session tmux activity timestamps (`max(session_activity, window_activity)`)
+    /// into `paneStates` and notifies all viewers on a stale→fresh wakeup (≥15 min gap, throttled
+    /// with coalesced retry at 30s) or after the low-frequency 5-minute deferred interval.
+    public func updateSessionActivities(_ activities: [String: Date], now: Date? = nil) {
+        let timestamp = now ?? activityNow()
+        var updated = paneStates
+        var changed = false
+        var needsImmediateWakeup = false
+        var sawFreshAdvance = false
+
+        var previousBySession: [String: Date] = [:]
+        for state in updated.values where !state.sessionName.isEmpty {
+            if let existing = state.sessionActivityAt {
+                previousBySession[state.sessionName] = max(previousBySession[state.sessionName] ?? .distantPast, existing)
+            }
+        }
+
+        var evaluatedSessions: Set<String> = []
+        for (paneID, var state) in updated where !state.sessionName.isEmpty {
+            guard let incoming = activities[state.sessionName] else { continue }
+            if state.sessionActivityAt != incoming {
+                state.sessionActivityAt = incoming
+                updated[paneID] = state
+                changed = true
+            }
+            guard evaluatedSessions.insert(state.sessionName).inserted else { continue }
+            let previous = previousBySession[state.sessionName]
+            if let previous {
+                if incoming > previous {
+                    if incoming.timeIntervalSince(previous) >= Self.sessionActivityWakeupGap {
+                        needsImmediateWakeup = true
+                    } else {
+                        sawFreshAdvance = true
+                    }
+                }
+            } else {
+                needsImmediateWakeup = true
+            }
+        }
+
+        if changed {
+            paneStates = updated
+        }
+        if needsImmediateWakeup || sawFreshAdvance {
+            sessionActivityRevision &+= 1
+            if needsImmediateWakeup {
+                pendingImmediateActivityRevision = sessionActivityRevision
+            }
+            if sawFreshAdvance {
+                pendingDeferredActivityRevision = sessionActivityRevision
+            }
+        }
+        evaluatePendingActivityBroadcast(now: timestamp)
+    }
+
+    /// Evaluates whether a pending activity broadcast is due now or needs a
+    /// single coalesced timer scheduled for the remaining throttle interval.
+    func evaluatePendingActivityBroadcast(now: Date? = nil) {
+        let timestamp = now ?? activityNow()
+        let elapsed = timestamp.timeIntervalSince(lastActivityBroadcastAt)
+        if pendingImmediateActivityRevision != nil {
+            if elapsed >= Self.sessionActivityImmediateThrottle {
+                fireSessionActivityWakeup(at: timestamp)
+            } else {
+                schedulePendingActivityBroadcast(at: lastActivityBroadcastAt.addingTimeInterval(Self.sessionActivityImmediateThrottle), now: timestamp)
+            }
+        } else if pendingDeferredActivityRevision != nil {
+            if elapsed >= Self.sessionActivityDeferredInterval {
+                fireSessionActivityWakeup(at: timestamp)
+            } else {
+                schedulePendingActivityBroadcast(at: lastActivityBroadcastAt.addingTimeInterval(Self.sessionActivityDeferredInterval), now: timestamp)
+            }
+        }
+    }
+
+    private func fireSessionActivityWakeup(at now: Date) {
+        cancelScheduledActivityBroadcast()
+        lastActivityBroadcastAt = now
+        // Retain pending revisions until an all-viewer broadcast confirms
+        // coverage via `recordSessionStateBroadcast(coveringRevision:at:)`.
+        onSessionActivityWakeup?()
+    }
+
+    private func schedulePendingActivityBroadcast(at deadline: Date, now: Date) {
+        if let existing = scheduledActivityBroadcastDeadline, existing <= deadline, pendingActivityBroadcastTask != nil {
+            return
+        }
+        cancelScheduledActivityBroadcast()
+        scheduledActivityBroadcastDeadline = deadline
+        let delay = max(0, deadline.timeIntervalSince(now))
+        pendingActivityBroadcastTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.activitySleep(.milliseconds(Int64((delay * 1_000).rounded(.up))))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self.pendingActivityBroadcastTask = nil
+            self.scheduledActivityBroadcastDeadline = nil
+            self.evaluatePendingActivityBroadcast(now: self.activityNow())
+        }
+    }
+
+    private func cancelScheduledActivityBroadcast() {
+        pendingActivityBroadcastTask?.cancel()
+        pendingActivityBroadcastTask = nil
+        scheduledActivityBroadcastDeadline = nil
     }
 
     // MARK: - Git Branch Detection

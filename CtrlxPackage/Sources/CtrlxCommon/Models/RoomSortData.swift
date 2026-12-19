@@ -15,6 +15,7 @@ public struct RoomSortData {
     public let hasClaude: Bool
     public let statusPriority: Int // displayed-state bucket: 0 = attention, 1 = working, 2 = idle, 3 = plain terminal (no agent, no pin)
     public let statusPriorityIdleFirst: Int // displayed-state bucket: 0 = attention, 1 = idle, 2 = working, 3 = plain terminal (no agent, no pin)
+    public let isPinned: Bool
     public let latestEventTimestamp: Date?
 
     public init(
@@ -23,13 +24,15 @@ public struct RoomSortData {
         hasClaude: Bool,
         statusPriority: Int,
         statusPriorityIdleFirst: Int,
-        latestEventTimestamp: Date?
+        latestEventTimestamp: Date?,
+        isPinned: Bool = false
     ) {
         self.sessionName = sessionName
         self.primaryLabel = primaryLabel
         self.hasClaude = hasClaude
         self.statusPriority = statusPriority
         self.statusPriorityIdleFirst = statusPriorityIdleFirst
+        self.isPinned = isPinned
         // Match the wire's ISO 8601 precision so local and remote recency ties agree.
         self.latestEventTimestamp = latestEventTimestamp.map {
             Date(timeIntervalSince1970: $0.timeIntervalSince1970.rounded(.down))
@@ -125,7 +128,8 @@ public struct RoomSortData {
             hasClaude: claudeSession != nil,
             statusPriority: statusPriority(displayed: session.displayedState),
             statusPriorityIdleFirst: statusPriorityIdleFirst(displayed: session.displayedState),
-            latestEventTimestamp: session.windows.flatMap(\.panes).compactMap(\.lastAgentActivityAt).max()
+            latestEventTimestamp: session.latestHostActivityAt,
+            isPinned: session.isPinned
         )
     }
 
@@ -173,12 +177,15 @@ public extension SidebarSortMode {
                 return a.sessionName.localizedCaseInsensitiveCompare(b.sessionName) == .orderedAscending
             case .statusPriority,
                  .statusPriorityIdleFirst:
-                let aPriority = self == .statusPriority ? a.statusPriority : a.statusPriorityIdleFirst
-                let bPriority = self == .statusPriority ? b.statusPriority : b.statusPriorityIdleFirst
+                let aPriority = effectiveStatusRank(a)
+                let bPriority = effectiveStatusRank(b)
                 if aPriority != bPriority {
                     return aPriority < bPriority
                 }
-                if a.statusPriority == RoomSortData.statusPriority(displayed: .idle) {
+                if a.isPinned != b.isPinned {
+                    return a.isPinned
+                }
+                if usesRecencyTieBreaker(forRank: aPriority) {
                     let aTime = a.latestEventTimestamp ?? .distantPast
                     let bTime = b.latestEventTimestamp ?? .distantPast
                     if aTime != bTime {
@@ -197,5 +204,42 @@ public extension SidebarSortMode {
                 return a.sessionName.localizedCaseInsensitiveCompare(b.sessionName) == .orderedAscending
             }
         }.map(\.item)
+    }
+
+    private func effectiveStatusRank(_ data: RoomSortData) -> Int {
+        switch self {
+        case .statusPriority:
+            // waiting(0) -> working(1) -> pinned(2) -> idle(3) -> plain(4)
+            if data.statusPriority <= 1 {
+                return data.statusPriority
+            }
+            if data.isPinned {
+                return 2
+            }
+            return data.statusPriority + 1
+        case .statusPriorityIdleFirst:
+            // waiting(0) -> pinned(1) -> idle(2) -> working(3) -> plain(4)
+            if data.statusPriorityIdleFirst == 0 {
+                return 0
+            }
+            if data.isPinned {
+                return 1
+            }
+            return data.statusPriorityIdleFirst + 1
+        default:
+            return data.statusPriority
+        }
+    }
+
+    /// Depends strictly on the shared rank so the comparator obeys strict weak ordering.
+    private func usesRecencyTieBreaker(forRank rank: Int) -> Bool {
+        switch self {
+        case .statusPriority:
+            rank >= 2
+        case .statusPriorityIdleFirst:
+            rank == 1 || rank == 2 || rank == 4
+        default:
+            false
+        }
     }
 }

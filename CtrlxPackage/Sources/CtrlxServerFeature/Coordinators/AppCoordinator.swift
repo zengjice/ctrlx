@@ -89,7 +89,7 @@
         public let windowManager: MirrorWindowManager
 
         /// Connected viewer manager for multiple viewer connections
-        public private(set) var connectedViewerManager: ConnectedViewerManager?
+        public internal(set) var connectedViewerManager: ConnectedViewerManager?
 
         /// Viewer connection manager for connecting to remote hosts (viewer mode)
         public private(set) var viewerConnectionManager: ViewerConnectionManager?
@@ -2828,18 +2828,23 @@
             }
             let notificationService = terminalNotificationService
             let router = LiveAPIRequestRouter(
-                onSessionList: { [tmux] in
+                onSessionList: { [tmux, winManager] in
                     await MainActor.run {
                         let panes = tmux.panes
                         let attached = tmux.attachedSessionNames
                         let allWindows = LocalTmuxWindow.groupPanes(panes)
-                        let grouped = LocalRoom.groupWindows(allWindows)
+                        let grouped = LocalRoom.groupWindows(allWindows, resources: tmux.resourceRooms)
                         return grouped.map { session in
-                            APISessionInfo(
+                            let pinned = session.isPinned(paneStates: winManager.paneStates)
+                            let activity = session.sessionActivityAt(paneStates: winManager.paneStates)
+                                ?? tmux.latestSessionActivityBySession[session.sessionName]
+                            return APISessionInfo(
                                 id: session.sessionName,
                                 name: session.sessionName,
                                 windowCount: session.windows.count,
-                                isAttached: attached.contains(session.sessionName)
+                                isAttached: attached.contains(session.sessionName),
+                                isPinned: pinned,
+                                sessionActivityAt: activity.map { Int($0.timeIntervalSince1970) }
                             ).toJSONValue()
                         }
                     }
@@ -3005,6 +3010,10 @@
                         method: "session.set_emoji"
                     )
                     try await winManager.setSessionEmoji(emoji, for: resolvedSession.info.sessionName, expectedWorkspacePane: resolvedSession.identity)
+                },
+                onSessionSetPinned: { [weak self] pinned, sessionId, paneId in
+                    guard let self else { throw AgentWorkflowError("Host unavailable.") }
+                    try await self.setCLISessionPinned(pinned, sessionId: sessionId, paneId: paneId)
                 },
                 onWindowList: { [tmux] sessionId, paneId in
                     let panes = await tmux.refreshPanes()
@@ -4271,6 +4280,22 @@
                     }
                 }
 
+                // Handle session pinning (tmux `@ctrlx-pinned` and/or resource-only rooms).
+                if case let .setSessionPinned(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        try await self.setRoomPinned(
+                            spec.pinned,
+                            for: spec.sessionName,
+                            expectedWorkspacePane: command.expectedWorkspacePane,
+                            resourceSessionID: spec.resourceSessionID
+                        )
+                        return .success(for: command.id)
+                    } catch {
+                        return .failure(for: command.id, error: error.localizedDescription)
+                    }
+                }
+
                 // Handle manual session-state override (applied to every pane in
                 // the session, cleared by later plugin activity — issue #695).
                 // pushSessionStateToAll() runs via onSessionMetadataChanged, not here.
@@ -4506,6 +4531,7 @@
                     supportsDirectoryBrowsing: true,
                     supportsDirectoryCreation: true,
                     supportsSessionWorktrees: true,
+                    supportsSessionPinning: true,
                     supportsAgentWindowLaunch: true,
                     supportsAgentFork: true,
                     supportsAgentForkInheritance: true,
@@ -4602,9 +4628,21 @@
             }
 
             // Push session state when session metadata (description, color,
-            // emoji) changes locally.
+            // emoji, pinned) changes locally.
             windowManager.onSessionMetadataChanged = { [weak connectionManager] in
                 await connectionManager?.pushSessionStateToAll()
+            }
+
+            // Wake remote Viewers when a stale terminal becomes active or after
+            // the deferred activity interval elapses.
+            connectionManager.onWillBuildSessionState = { [weak windowManager] in
+                windowManager?.sessionActivityRevision ?? 0
+            }
+            connectionManager.onDidBroadcastSessionState = { [weak windowManager] revision in
+                windowManager?.recordSessionStateBroadcast(coveringRevision: revision)
+            }
+            windowManager.onSessionActivityWakeup = { [weak connectionManager] in
+                connectionManager?.enqueueSessionStateBroadcast()
             }
 
             // Cold-start layout hydration is asynchronous and can finish after
@@ -4643,6 +4681,9 @@
             updateResources: @escaping @MainActor ([PaneInfo]) -> Void = { _ in },
             pushSessionState: @escaping @MainActor @Sendable () async -> Void
         ) {
+            tmuxService.setSessionActivityChangedHandler { @MainActor [weak windowManager] activities in
+                windowManager?.updateSessionActivities(activities)
+            }
             tmuxService.setPanesChangedHandler { @MainActor [weak tmuxService, weak windowManager, weak agentSimulator, weak files, weak browser, weak editors] in
                 // External renames may only reach periodic discovery, without a layout event.
                 if let tmuxService {

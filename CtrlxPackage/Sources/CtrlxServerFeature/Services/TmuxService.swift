@@ -774,6 +774,13 @@ final public class TmuxService {
     /// Handler called when the pane list changes (after refreshPanes detects a change)
     private var onPanesChanged: (@Sendable () async -> Void)?
 
+    /// Latest quantized `#{session_activity}` timestamp per session, kept out
+    /// of SwiftUI observation so 60s ticks never rebuild `panes` / `LocalTmuxWindow`.
+    @ObservationIgnored public private(set) var latestSessionActivityBySession: [String: Date] = [:]
+
+    /// Handler called when quantized `session_activity` changes without a structural pane diff.
+    private var onSessionActivityChanged: (@MainActor @Sendable ([String: Date]) -> Void)?
+
     /// Error from the last refresh attempt, if any
     public private(set) var lastError: String?
 
@@ -842,6 +849,11 @@ final public class TmuxService {
         onPanesChanged = handler
     }
 
+    /// Sets a handler called when quantized `session_activity` changes on a quiet refresh.
+    public func setSessionActivityChangedHandler(_ handler: @escaping @MainActor @Sendable ([String: Date]) -> Void) {
+        onSessionActivityChanged = handler
+    }
+
     /// Whether the tmux server socket file is missing from disk.
     /// When the last session is closed, tmux removes the socket. A missing socket
     /// definitively means no server is running, disambiguating connection errors
@@ -886,6 +898,7 @@ final public class TmuxService {
         let oldPanes = panes
         let oldLayoutPanes = layoutPanes
         let hadAuthoritativeSnapshot = hasAuthoritativePaneSnapshot
+        let oldSessionActivities = latestSessionActivityBySession
         let questionIDsAtRefreshStart = codexQuestionIDs
 
         defer {
@@ -901,12 +914,14 @@ final public class TmuxService {
             }
 
             // The first confirmed empty catalog must reach Viewers too.
-            if
-                Set(panes) != Set(oldPanes) || layoutPanes != oldLayoutPanes || hasAuthoritativePaneSnapshot != hadAuthoritativeSnapshot,
-                let handler = onPanesChanged {
+            let structureChanged = Set(panes) != Set(oldPanes) || layoutPanes != oldLayoutPanes || hasAuthoritativePaneSnapshot != hadAuthoritativeSnapshot
+            if structureChanged, let handler = onPanesChanged {
                 Task {
                     await handler()
                 }
+            } else if !structureChanged, latestSessionActivityBySession != oldSessionActivities, let activityHandler = onSessionActivityChanged {
+                let snapshot = latestSessionActivityBySession
+                activityHandler(snapshot)
             }
         }
 
@@ -922,6 +937,7 @@ final public class TmuxService {
                 ])
             }
             layoutPanes = []
+            latestSessionActivityBySession = [:]
             publishPanesIfChanged([], questionIDsAtRefreshStart: questionIDsAtRefreshStart)
             return panes
         }
@@ -938,6 +954,13 @@ final public class TmuxService {
             if lastError != nil {
                 lastError = nil
             }
+            var activities: [String: Date] = [:]
+            for pane in newPanes {
+                if let activity = pane.sessionActivityAt {
+                    activities[pane.sessionName] = max(activities[pane.sessionName] ?? .distantPast, activity)
+                }
+            }
+            latestSessionActivityBySession = activities
             if Set(layoutPanes) != Set(routes) {
                 layoutPanes = routes
             }
@@ -960,6 +983,7 @@ final public class TmuxService {
                 ])
             }
             layoutPanes = []
+            latestSessionActivityBySession = [:]
             publishPanesIfChanged([], questionIDsAtRefreshStart: questionIDsAtRefreshStart)
         case let .keep(reason, err):
             if !oldPanes.isEmpty {
@@ -1025,7 +1049,7 @@ final public class TmuxService {
     static var paneListFormat: String {
         // Keep live routing and UI parsing on the same field contract.
         let sep = String(PaneInfo.fieldSeparator)
-        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}"
+        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}\(sep)#{session_activity}\(sep)#{window_activity}"
     }
 
     /// Queries tmux and folds every signal into a single `RefreshOutcome`.
@@ -3478,6 +3502,10 @@ final public class TmuxService {
     /// Stored at session scope just like `descriptionOptionKey`.
     private static let emojiOptionKey = "@ctrlx-emoji"
 
+    /// The tmux user option key used to persist cross-device room pinning.
+    /// Stored as `"1"` at session scope; unset when unpinned.
+    private static let pinnedOptionKey = "@ctrlx-pinned"
+
     /// Persists the custom description for a session as a tmux user option.
     ///
     /// Writes `@ctrlx-description` at session scope so it survives app restarts
@@ -3512,6 +3540,11 @@ final public class TmuxService {
     ///   - sessionName: The tmux session name.
     public func setSessionEmoji(_ emoji: String?, for sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         try await setSessionOption(Self.emojiOptionKey, value: emoji?.isEmpty == true ? nil : emoji, in: sessionName, expectedWorkspacePane: expectedWorkspacePane)
+    }
+
+    /// Persists the pinned state for a session as the `@ctrlx-pinned` tmux user option.
+    public func setSessionPinned(_ pinned: Bool, for sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+        try await setSessionOption(Self.pinnedOptionKey, value: pinned ? "1" : nil, in: sessionName, expectedWorkspacePane: expectedWorkspacePane)
     }
 
     private func setSessionOption(_ key: String, value: String?, in sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity?) async throws {
@@ -3959,10 +3992,13 @@ final public class TmuxService {
         commands.append(args)
 
         if let resourceSessionID {
-            guard resourceRooms.contains(where: { $0.id == resourceSessionID && $0.name == sessionName }) else {
+            guard let resource = resourceRooms.first(where: { $0.id == resourceSessionID && $0.name == sessionName }) else {
                 throw TmuxError.commandFailed(message: "The resource session closed while preparing the terminal.")
             }
             commands.append(["set-option", "-t", Self.sessionTarget(sessionName), WorkspaceTmuxRecovery.sessionKey, resourceSessionID.uuidString])
+            if resource.isPinned == true, sessionOptions[Self.pinnedOptionKey] == nil {
+                commands.append(["set-option", "-t", Self.sessionTarget(sessionName), Self.pinnedOptionKey, "1"])
+            }
         }
         if let creationID {
             commands.append(["set-option", "-p", "-t", Self.sessionTarget(sessionName), "@ctrlx-creation-id", creationID.uuidString])

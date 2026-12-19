@@ -54,9 +54,16 @@ final public class ConnectedViewerManager {
 
     /// Called when session state is requested by any viewer
     public var onSessionStateRequest: (@Sendable () async -> SessionStateMessage)?
-    private var sessionStateBuild: Task<SessionStateMessage, Never>?
+    /// Captures the Host's current session-activity revision right before building a snapshot.
+    var onWillBuildSessionState: (@MainActor @Sendable () -> UInt64)?
+    /// Called ONLY when a snapshot is broadcast to all connected viewers, carrying the
+    /// activity revision captured when that snapshot was built.
+    var onDidBroadcastSessionState: (@MainActor @Sendable (UInt64) -> Void)?
+    private var sessionStateBuild: Task<(snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64), Never>?
     private var stateBroadcast: Task<Void, Never>?
     private var stateBroadcastRequested = false
+    private var broadcastRequestGeneration: UInt64 = 0
+    private var requiredBroadcastActivityRevision: UInt64 = 0
 
     /// Called when partner's public key is received (for persisting to settings)
     public var onPartnerKeyReceived: (@MainActor @Sendable (String, String, String) async -> Void)?
@@ -384,16 +391,39 @@ final public class ConnectedViewerManager {
         connections[viewerId]?.terminalSendQueueSnapshot ?? .empty
     }
 
-    /// Push session state to all connected viewers.
-    private func currentSessionState() async -> SessionStateMessage {
-        if let sessionStateBuild {
-            return await sessionStateBuild.value
+    /// Builds (or joins an in-flight) session state snapshot. When `minimumGeneration`
+    /// or `minimumActivityRevision` exceeds the in-flight snapshot's captured values
+    /// (e.g. a single-viewer read started before a pin/metadata write or activity wakeup),
+    /// waits for that read and builds a fresh snapshot covering the latest state.
+    private func currentSessionState(
+        minimumGeneration: UInt64 = 0,
+        minimumActivityRevision: UInt64 = 0
+    ) async -> (snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64) {
+        while let existing = sessionStateBuild {
+            let result = await existing.value
+            if sessionStateBuild == existing {
+                sessionStateBuild = nil
+            }
+            if result.generation >= minimumGeneration, result.activityRevision >= minimumActivityRevision {
+                return result
+            }
         }
-        let build = Task { await onSessionStateRequest?() ?? SessionStateMessage(pairId: "", paneStates: [:]) }
+        let generation = broadcastRequestGeneration
+        let revision = onWillBuildSessionState?() ?? 0
+        let build = Task {
+            let snapshot = await onSessionStateRequest?() ?? SessionStateMessage(pairId: "", paneStates: [:])
+            return (snapshot: snapshot, generation: generation, activityRevision: revision)
+        }
         sessionStateBuild = build
         let result = await build.value
-        sessionStateBuild = nil
+        if sessionStateBuild == build {
+            sessionStateBuild = nil
+        }
         return result
+    }
+
+    func requestSingleViewerSessionState() async -> SessionStateMessage {
+        await currentSessionState().snapshot
     }
 
     public func pushSessionStateToAll() async {
@@ -404,19 +434,34 @@ final public class ConnectedViewerManager {
     @discardableResult
     func enqueueSessionStateBroadcast() -> Task<Void, Never> {
         stateBroadcastRequested = true
+        broadcastRequestGeneration &+= 1
+        let currentRevision = onWillBuildSessionState?() ?? 0
+        requiredBroadcastActivityRevision = max(requiredBroadcastActivityRevision, currentRevision)
         if let stateBroadcast {
             return stateBroadcast
         }
         let broadcast = Task {
+            var lastBroadcastGeneration: UInt64 = 0
+            var lastBroadcastRevision: UInt64 = 0
             repeat {
                 stateBroadcastRequested = false
-                let snapshot = await currentSessionState()
+                let targetGeneration = broadcastRequestGeneration
+                let targetRevision = requiredBroadcastActivityRevision
+                let built = await currentSessionState(
+                    minimumGeneration: targetGeneration,
+                    minimumActivityRevision: targetRevision
+                )
+                lastBroadcastGeneration = built.generation
+                lastBroadcastRevision = built.activityRevision
                 // Each Viewer drains its own latest-state slot. One slow Viewer
                 // must not delay the next snapshot for the other connections.
                 for connection in connections.values where connection.state.isConnected && connection.isViewerConnected {
-                    _ = connection.enqueueSessionState(snapshot)
+                    _ = connection.enqueueSessionState(built.snapshot)
                 }
+                onDidBroadcastSessionState?(built.activityRevision)
             } while stateBroadcastRequested
+                || broadcastRequestGeneration > lastBroadcastGeneration
+                || requiredBroadcastActivityRevision > lastBroadcastRevision
             stateBroadcast = nil
         }
         stateBroadcast = broadcast
@@ -479,7 +524,7 @@ final public class ConnectedViewerManager {
         }
 
         connection.onSessionStateRequest = { [weak self] in
-            await self?.currentSessionState() ?? SessionStateMessage(
+            await self?.currentSessionState().snapshot ?? SessionStateMessage(
                 pairId: "",
                 paneStates: [:]
             )

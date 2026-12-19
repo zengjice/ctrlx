@@ -54,6 +54,7 @@
         "session.set_title",
         "session.set_color",
         "session.set_emoji",
+        "session.set_pinned",
         "window.list",
         "window.create",
         "window.select",
@@ -139,6 +140,8 @@
         /// Parameters: (emoji, sessionId, paneId). `emoji` is `nil` to clear.
         /// Always applies at session scope.
         let onSessionSetEmoji: (@Sendable (String?, String?, String?) async throws -> Void)?
+        /// Parameters: (pinned, sessionId, paneId). Applies at session scope.
+        let onSessionSetPinned: (@Sendable (Bool, String?, String?) async throws -> Void)?
 
         let onWindowList: (@Sendable (String?, String?) async -> [[String: JSONValue]])?
         /// Parameters: (sessionId, path, paneId, name).
@@ -264,6 +267,7 @@
             onSessionSetTitle: (@Sendable (String?, String?, String?) async throws -> Void)? = nil,
             onSessionSetColor: (@Sendable (RoomColor?, String?, String?) async throws -> Void)? = nil,
             onSessionSetEmoji: (@Sendable (String?, String?, String?) async throws -> Void)? = nil,
+            onSessionSetPinned: (@Sendable (Bool, String?, String?) async throws -> Void)? = nil,
             onWindowList: (@Sendable (String?, String?) async -> [[String: JSONValue]])? = nil,
             onWindowCreate: (
                 @Sendable (String?, String?, String?, String?) async throws -> [String: JSONValue]
@@ -313,6 +317,7 @@
             self.onSessionSetTitle = onSessionSetTitle
             self.onSessionSetColor = onSessionSetColor
             self.onSessionSetEmoji = onSessionSetEmoji
+            self.onSessionSetPinned = onSessionSetPinned
             self.onWindowList = onWindowList
             self.onWindowCreate = onWindowCreate
             self.onWindowSelect = onWindowSelect
@@ -537,6 +542,18 @@
                         return .internalError(id: id, "Session set_emoji not available")
                     }
                     try await callback(emoji, sessionId, paneId)
+                    return .ok(id: id)
+
+                case "session.set_pinned":
+                    guard let pinned = params["pinned"]?.boolValue else {
+                        return .invalidParams(id: id, "Missing boolean 'pinned' parameter")
+                    }
+                    let sessionId = params["session_id"]?.stringValue
+                    let paneId = params["pane_id"]?.stringValue
+                    guard let callback = onSessionSetPinned else {
+                        return .internalError(id: id, "Session set_pinned not available")
+                    }
+                    try await callback(pinned, sessionId, paneId)
                     return .ok(id: id)
 
                 // MARK: - Windows

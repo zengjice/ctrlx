@@ -76,6 +76,11 @@
             case newSessionAutoFit
             case newSessionWidth
             case newSessionHeight
+            case roomGroupingMode
+            case expandedHostIDs
+            case collapsedByHostIDs
+            case isRecentRoomsSectionCollapsed
+            case roomVisitHistory
         }
 
         // MARK: - Dependencies
@@ -191,6 +196,31 @@
             didSet { preferences.setInt(newSessionHeight, Keys.newSessionHeight) }
         }
 
+        /// Rooms list grouping mode (`activityFirst` default; `byHost` classic).
+        public var roomGroupingMode: RoomGroupingMode = .activityFirst {
+            didSet { preferences.setString(roomGroupingMode.rawValue, Keys.roomGroupingMode) }
+        }
+
+        /// Expanded Host IDs in multi-host `activityFirst` mode (empty = all collapsed by default).
+        public private(set) var expandedHostIDs: Set<String> = [] {
+            didSet { saveStringSet(expandedHostIDs, for: Keys.expandedHostIDs) }
+        }
+
+        /// Collapsed Host IDs in `byHost` mode (empty = all expanded by default).
+        public private(set) var collapsedByHostIDs: Set<String> = [] {
+            didSet { saveStringSet(collapsedByHostIDs, for: Keys.collapsedByHostIDs) }
+        }
+
+        /// Whether the collapsible Recent section is collapsed on this device.
+        public var isRecentRoomsSectionCollapsed = false {
+            didSet { preferences.setBool(isRecentRoomsSectionCollapsed, Keys.isRecentRoomsSectionCollapsed) }
+        }
+
+        /// Device-local visit timestamps used for anti-jitter in the Recent section.
+        public private(set) var roomVisitHistory = RoomVisitHistory() {
+            didSet { preferences.setData(roomVisitHistory.encoded(), Keys.roomVisitHistory) }
+        }
+
         // MARK: - Computed Properties
 
         /// Whether at least one host is paired
@@ -264,6 +294,11 @@
             // Load paired hosts
             self.pairedHosts = loadPairedHosts()
             self.remoteSessionOrderByHost = loadRemoteSessionOrder()
+            self.roomGroupingMode = RoomGroupingMode(rawValue: preferences.string(Keys.roomGroupingMode) ?? "") ?? .activityFirst
+            self.expandedHostIDs = loadStringSet(for: Keys.expandedHostIDs)
+            self.collapsedByHostIDs = loadStringSet(for: Keys.collapsedByHostIDs)
+            self.isRecentRoomsSectionCollapsed = preferences.optionalBool(Keys.isRecentRoomsSectionCollapsed) ?? false
+            self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
 
             // didSet doesn't fire during init, so refresh the App Group mirror
             // explicitly so the Notification Service Extension can label
@@ -321,6 +356,23 @@
             preferences.setData(data, Keys.remoteSessionOrderByHost)
         }
 
+        private func loadStringSet(for key: Keys) -> Set<String> {
+            guard
+                let data = preferences.data(key),
+                let decoded = try? JSONDecoder().decode([String].self, from: data)
+            else {
+                return []
+            }
+            return Set(decoded)
+        }
+
+        private func saveStringSet(_ set: Set<String>, for key: Keys) {
+            guard let data = try? JSONEncoder().encode(Array(set).sorted()) else {
+                return
+            }
+            preferences.setData(data, key)
+        }
+
         /// Mirror pairId → display-name into the shared App Group container so the
         /// Notification Service Extension can label notifications by host.
         private func mirrorHostNamesToAppGroup() {
@@ -350,6 +402,9 @@
         public func removePairing(id: String) {
             pairedHosts.removeAll { $0.id == id }
             remoteSessionOrderByHost.removeValue(forKey: id)
+            expandedHostIDs.remove(id)
+            collapsedByHostIDs.remove(id)
+            roomVisitHistory.removeHost(.remote(hostID: id))
         }
 
         /// Get a paired host by ID
@@ -376,6 +431,63 @@
         public func clearAllPairings() {
             pairedHosts = []
             remoteSessionOrderByHost = [:]
+            expandedHostIDs = []
+            collapsedByHostIDs = []
+            roomVisitHistory = RoomVisitHistory()
+        }
+
+        public func isHostExpanded(_ hostID: String, isMultiHost: Bool) -> Bool {
+            switch roomGroupingMode {
+            case .activityFirst:
+                isMultiHost ? expandedHostIDs.contains(hostID) : !collapsedByHostIDs.contains(hostID)
+            case .byHost:
+                !collapsedByHostIDs.contains(hostID)
+            }
+        }
+
+        public func toggleHostExpanded(_ hostID: String, isMultiHost: Bool) {
+            let currentlyExpanded = isHostExpanded(hostID, isMultiHost: isMultiHost)
+            setHostExpanded(!currentlyExpanded, for: hostID, isMultiHost: isMultiHost)
+        }
+
+        public func setHostExpanded(_ expanded: Bool, for hostID: String, isMultiHost: Bool) {
+            if roomGroupingMode == .activityFirst, isMultiHost {
+                if expanded {
+                    expandedHostIDs.insert(hostID)
+                } else {
+                    expandedHostIDs.remove(hostID)
+                }
+            } else {
+                if expanded {
+                    collapsedByHostIDs.remove(hostID)
+                } else {
+                    collapsedByHostIDs.insert(hostID)
+                }
+            }
+        }
+
+        public func expandAllHosts(isMultiHost: Bool) {
+            if roomGroupingMode == .activityFirst, isMultiHost {
+                expandedHostIDs = Set(pairedHosts.map(\.id))
+            } else {
+                collapsedByHostIDs = []
+            }
+        }
+
+        public func collapseAllHosts(isMultiHost: Bool) {
+            if roomGroupingMode == .activityFirst, isMultiHost {
+                expandedHostIDs = []
+            } else {
+                collapsedByHostIDs = Set(pairedHosts.map(\.id))
+            }
+        }
+
+        public func recordRoomVisit(hostID: String, sessionName: String, at now: Date = Date()) {
+            roomVisitHistory.record(host: .remote(hostID: hostID), sessionName: sessionName, at: now)
+        }
+
+        public func lastVisitedRoom(hostID: String, sessionName: String) -> Date? {
+            roomVisitHistory.lastVisited(host: .remote(hostID: hostID), sessionName: sessionName)
         }
 
         public func remoteSessionOrder(for hostId: String) -> [String] {
@@ -392,6 +504,7 @@
         }
 
         public func replaceRemoteRoomName(_ oldName: String, with newName: String, for hostId: String) {
+            roomVisitHistory.rename(host: .remote(hostID: hostId), from: oldName, to: newName)
             guard let current = remoteSessionOrderByHost[hostId] else { return }
             setRemoteSessionOrder(
                 RemoteRoomOrder.replacing(oldName, with: newName, in: current),

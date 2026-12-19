@@ -54,6 +54,11 @@ are tracked separately; release contents are recorded in [MODIFICATIONS.md](../M
 The [Room naming migration](room-migration-design.md) covers the product
 terminology and compatibility for existing CtrlX workspaces, data and peers.
 
+The [multi-host Rooms activity-first redesign](multi-host-rooms-redesign.md)
+defines the shared cross-host activity model, iOS and macOS Rooms/sidebar
+redesign (without top filter pills), cross-device `@ctrlx-pinned` persistence
+and quantized tmux `session_activity` forwarding.
+
 [Moving Agent Tabs](agent-tab-room-move-design.md) covers Mac sidebar drag and drop,
 the Mac and iOS menus, same-Host movement of running Agents, resource ownership,
 recovery and verification.

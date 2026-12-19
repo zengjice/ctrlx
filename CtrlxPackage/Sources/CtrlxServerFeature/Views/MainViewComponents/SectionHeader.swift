@@ -12,18 +12,51 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
     let newRoomButtonIdentifier: String?
     var hasManualRoomOrder = false
     var onRestoreAutomaticOrder: (() -> Void)?
+    var isExpanded: Bool?
+    var collapsedSummary: String?
+    var hasCollapsedAttention = false
+    var onToggleExpanded: (() -> Void)?
     @State private var showingPopover = false
 
     var body: some View {
         HStack(spacing: 6) {
-            symbol.image
-                .font(.headline.weight(.semibold))
+            if let isExpanded, let onToggleExpanded {
+                Button(action: onToggleExpanded) {
+                    HStack(spacing: 5) {
+                        (isExpanded ? Symbols.chevronDown.image : Symbols.chevronRight.image)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 10)
 
-            Text(title)
-                .font(.headline.weight(.semibold))
+                        symbol.image
+                            .font(.headline.weight(.semibold))
+
+                        Text(title)
+                            .font(.headline.weight(.semibold))
+                            .lineLimit(1)
+
+                        if !isExpanded, let collapsedSummary {
+                            Text(collapsedSummary)
+                                .font(.caption2)
+                                .foregroundStyle(hasCollapsedAttention ? Color.orange : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Collapse \(title)" : "Expand \(title)")
+            } else {
+                symbol.image
+                    .font(.headline.weight(.semibold))
+
+                Text(title)
+                    .font(.headline.weight(.semibold))
+                    .lineLimit(1)
+            }
 
             if hasPopover || onRestoreAutomaticOrder != nil || !(trailing is EmptyView) {
-                Spacer()
+                Spacer(minLength: 4)
             }
 
             if let onRestoreAutomaticOrder {
@@ -89,6 +122,10 @@ extension SectionHeader where Trailing == EmptyView {
         newRoomButtonIdentifier: String? = nil,
         hasManualRoomOrder: Bool = false,
         onRestoreAutomaticOrder: (() -> Void)? = nil,
+        isExpanded: Bool? = nil,
+        collapsedSummary: String? = nil,
+        hasCollapsedAttention: Bool = false,
+        onToggleExpanded: (() -> Void)? = nil,
         @ViewBuilder popover: () -> Popover
     ) {
         self.title = title
@@ -100,6 +137,10 @@ extension SectionHeader where Trailing == EmptyView {
         self.newRoomButtonIdentifier = newRoomButtonIdentifier
         self.hasManualRoomOrder = hasManualRoomOrder
         self.onRestoreAutomaticOrder = onRestoreAutomaticOrder
+        self.isExpanded = isExpanded
+        self.collapsedSummary = collapsedSummary
+        self.hasCollapsedAttention = hasCollapsedAttention
+        self.onToggleExpanded = onToggleExpanded
     }
 }
 
@@ -112,6 +153,10 @@ extension SectionHeader {
         newRoomButtonIdentifier: String? = nil,
         hasManualRoomOrder: Bool = false,
         onRestoreAutomaticOrder: (() -> Void)? = nil,
+        isExpanded: Bool? = nil,
+        collapsedSummary: String? = nil,
+        hasCollapsedAttention: Bool = false,
+        onToggleExpanded: (() -> Void)? = nil,
         @ViewBuilder trailing: () -> Trailing,
         @ViewBuilder popover: () -> Popover
     ) {
@@ -124,5 +169,9 @@ extension SectionHeader {
         self.newRoomButtonIdentifier = newRoomButtonIdentifier
         self.hasManualRoomOrder = hasManualRoomOrder
         self.onRestoreAutomaticOrder = onRestoreAutomaticOrder
+        self.isExpanded = isExpanded
+        self.collapsedSummary = collapsedSummary
+        self.hasCollapsedAttention = hasCollapsedAttention
+        self.onToggleExpanded = onToggleExpanded
     }
 }

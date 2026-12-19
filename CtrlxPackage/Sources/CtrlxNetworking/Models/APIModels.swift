@@ -6,22 +6,40 @@ public struct APISessionInfo: Codable, Sendable {
     public let name: String
     public let windowCount: Int
     public let isAttached: Bool
+    public let isPinned: Bool?
+    public let sessionActivityAt: Int?
 
-    public init(id: String, name: String, windowCount: Int, isAttached: Bool) {
+    public init(
+        id: String,
+        name: String,
+        windowCount: Int,
+        isAttached: Bool,
+        isPinned: Bool? = nil,
+        sessionActivityAt: Int? = nil
+    ) {
         self.id = id
         self.name = name
         self.windowCount = windowCount
         self.isAttached = isAttached
+        self.isPinned = isPinned
+        self.sessionActivityAt = sessionActivityAt
     }
 
     /// Encode this model into a JSONValue dictionary for JSON-RPC responses.
     public func toJSONValue() -> [String: JSONValue] {
-        [
+        var result: [String: JSONValue] = [
             "id": .string(id),
             "name": .string(name),
             "window_count": .int(windowCount),
             "is_attached": .bool(isAttached),
         ]
+        if let isPinned {
+            result["pinned"] = .bool(isPinned)
+        }
+        if let sessionActivityAt {
+            result["session_activity"] = .int(sessionActivityAt)
+        }
+        return result
     }
 }
 

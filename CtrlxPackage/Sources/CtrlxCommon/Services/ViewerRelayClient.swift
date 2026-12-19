@@ -678,6 +678,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
+        case let .setSessionPinned(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin this room."))
         case .manageRoomNotes where !hostSupportsRoomNotes:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
         case let .manageRoomNotes(request):
@@ -839,6 +841,15 @@ final public class ViewerRelayClient {
             targetBinding = workspaceInputState.sessionBinding(name: spec.sessionName)
         case let .setSessionEmoji(spec):
             targetBinding = workspaceInputState.sessionBinding(name: spec.sessionName)
+        case let .setSessionPinned(spec):
+            if let resourceSessionID = spec.resourceSessionID {
+                guard resourceRooms.contains(where: { $0.id == resourceSessionID && $0.name == spec.sessionName }) else {
+                    return .failure(ViewerRelayClientError.commandFailed("The room changed. Refresh the room list and try again."))
+                }
+                targetBinding = nil
+            } else {
+                targetBinding = workspaceInputState.sessionBinding(name: spec.sessionName)
+            }
         case let .setSessionState(spec):
             targetBinding = workspaceInputState.sessionBinding(name: spec.sessionName)
         case let .prepareAgentFork(spec):
@@ -1119,6 +1130,8 @@ final public class ViewerRelayClient {
         case let .setSessionColor(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
         case let .setSessionEmoji(spec):
+            return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
+        case let .setSessionPinned(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
         case let .setSessionState(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil

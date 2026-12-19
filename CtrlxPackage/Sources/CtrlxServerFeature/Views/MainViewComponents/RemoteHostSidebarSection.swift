@@ -14,6 +14,9 @@ struct RemoteHostSidebarSection: View {
     @Binding var selectedRemoteRoom: RemoteRoomSelection?
     let isHostDragging: Bool
     let isHostDropTargeted: Bool
+    var isExpanded = true
+    var summary: CrossHostHostSummary = .init(host: .local)
+    var onToggleExpanded: (() -> Void)?
     let onHeaderFrameChange: (CGRect?) -> Void
     let onHostDragChanged: (CGPoint) -> Void
     let onHostDragEnded: (CGPoint) -> Void
@@ -25,11 +28,11 @@ struct RemoteHostSidebarSection: View {
     let onSetColor: (String, RoomColor?) -> Void
     let onSetEmoji: (String, String?) -> Void
     let onSetState: (String, CLIRoomState?) -> Void
+    var onSetPinned: (String, Bool) -> Void = { _, _ in }
     let onToggleYolo: (String, Bool) -> Void
     let onCloseSession: (String) -> Void
 
     @Environment(AppSettings.self) private var settings
-    @State private var roomRenameRequest: String?
 
     /// Remote sessions grouped by tmux session (mirrors local session grouping)
     private var tmuxSessions: [RemoteRoom] {
@@ -55,58 +58,60 @@ struct RemoteHostSidebarSection: View {
         Section {
             hostHeader
 
-            if connection?.hostSubscriptionInactive == true {
-                HStack(alignment: .top, spacing: 8) {
-                    Symbols.exclamationmarkTriangle.image
-                        .font(.system(size: 16))
-                        .foregroundStyle(.orange)
-                        .frame(width: 20)
-                        .accessibilityHidden(true)
-
-                    Text("Host's subscription expired")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.vertical, 2)
-                .accessibilityElement(children: .combine)
-            } else if let mismatch = connection?.versionMismatch {
+            if let mismatch = connection?.versionMismatch {
                 RemoteHostVersionMismatchRow(host: host, mismatch: mismatch) {
                     Task { await connection?.enableReconnectAndRetry() }
                 }
-            } else if let restriction = connection?.relayClient.relayAccessRestriction {
-                Label(restriction.message, symbol: .exclamationmarkTriangle)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .accessibilityIdentifier("relay-access-restriction")
-            } else if hasContent {
-                WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
-                // The remote host's cross-session usage rollup (issue #598),
-                // from its SessionStateMessage — same collapsible cell the
-                // local section and the iOS list show.
-                if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
-                    UsageOverviewView(overview: overview)
-                        .padding(.vertical, 2)
-                        .accessibilityIdentifier("usage-overview-remote-\(host.id)")
+            } else if isExpanded {
+                if connection?.hostSubscriptionInactive == true {
+                    HStack(alignment: .top, spacing: 8) {
+                        Symbols.exclamationmarkTriangle.image
+                            .font(.system(size: 16))
+                            .foregroundStyle(.orange)
+                            .frame(width: 20)
+                            .accessibilityHidden(true)
+
+                        Text("Host's subscription expired")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 2)
+                    .accessibilityElement(children: .combine)
+                } else if let restriction = connection?.relayClient.relayAccessRestriction {
+                    Label(restriction.message, symbol: .exclamationmarkTriangle)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("relay-access-restriction")
+                } else if hasContent {
+                    WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
+                    // The remote host's cross-session usage rollup (issue #598),
+                    // from its SessionStateMessage — same collapsible cell the
+                    // local section and the iOS list show.
+                    if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
+                        UsageOverviewView(overview: overview)
+                            .padding(.vertical, 2)
+                            .accessibilityIdentifier("usage-overview-remote-\(host.id)")
+                    }
+                    RoomReorderableRows(
+                        sessions: sortedSessions, sessionName: \.sessionName,
+                        selection: { .remote(hostID: host.id, sessionName: $0.sessionName) },
+                        roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
+                        onMove: moveSession, rowBackground: sessionBackground,
+                        onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil,
+                        canReorder: { !$0.isOrbie }
+                    ) { session in
+                        remoteRoomButton(session)
+                    }
+                } else if connection?.isHostConnected == true {
+                    Text("No active rooms")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                } else {
+                    Text("Host offline")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
                 }
-                RoomReorderableRows(
-                    sessions: sortedSessions, sessionName: \.sessionName,
-                    selection: { .remote(hostID: host.id, sessionName: $0.sessionName) },
-                    roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
-                    onMove: moveSession, rowBackground: sessionBackground,
-                    onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil,
-                    canReorder: { !$0.isOrbie }
-                ) { session in
-                    remoteRoomButton(session)
-                }
-            } else if connection?.isHostConnected == true {
-                Text("No active rooms")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-            } else {
-                Text("Host offline")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
             }
         }
     }
@@ -119,6 +124,10 @@ struct RemoteHostSidebarSection: View {
             newRoomButtonIdentifier: "new-session-remote-\(host.id)",
             hasManualRoomOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
             onRestoreAutomaticOrder: { settings.setRemoteSessionOrder([], for: host.id) },
+            isExpanded: onToggleExpanded == nil ? nil : isExpanded,
+            collapsedSummary: collapsedSummaryText,
+            hasCollapsedAttention: summary.attentionCount > 0 || connection?.hostSubscriptionInactive == true || connection?.relayClient.relayAccessRestriction != nil,
+            onToggleExpanded: onToggleExpanded,
             trailing: {
                 HStack(spacing: 6) {
                     Circle()
@@ -193,24 +202,125 @@ struct RemoteHostSidebarSection: View {
         }
     }
 
-    @ViewBuilder
     private func remoteRoomButton(_ session: RemoteRoom) -> some View {
+        RemoteRoomSidebarButton(
+            host: host,
+            connection: connection,
+            roomStore: roomStore,
+            session: session,
+            onSelect: onSelect,
+            onDetachSession: onDetachSession,
+            onRename: onRename,
+            onSetDescription: onSetDescription,
+            onSetColor: onSetColor,
+            onSetEmoji: onSetEmoji,
+            onSetState: onSetState,
+            onSetPinned: onSetPinned,
+            onToggleYolo: onToggleYolo,
+            onCloseSession: onCloseSession
+        )
+        .id(SidebarRoomCycling.remoteScrollID(hostID: host.id, sessionName: session.sessionName))
+    }
+
+    private func moveSession(_ source: String, to target: RoomDropTarget) {
+        settings.setRemoteSessionOrder(
+            target.moving(sortedSessions.map(\.sessionName), source: source),
+            for: host.id
+        )
+    }
+
+    private func sessionBackground(_ session: RemoteRoom) -> Color? {
+        guard
+            settings.highlightSelectedSidebarSession,
+            selectedRemoteRoom?.sessionName == session.sessionName,
+            selectedRemoteRoom?.hostId == host.id else { return nil }
+        return settings.theme.selectedSidebarRowBackgroundColor
+    }
+
+    private func moveHost(by offset: Int) {
+        guard
+            let sourceIndex = settings.pairedHosts.firstIndex(where: { $0.id == host.id }),
+            settings.pairedHosts.indices.contains(sourceIndex + offset)
+        else {
+            return
+        }
+        settings.moveHostPairing(
+            sourceID: host.id,
+            targetID: settings.pairedHosts[sourceIndex + offset].id
+        )
+    }
+
+    private var collapsedSummaryText: String {
+        if connection?.hostSubscriptionInactive == true {
+            return "Subscription expired"
+        }
+        if connection?.relayClient.relayAccessRestriction != nil {
+            return "Restricted"
+        }
+        return summary.summaryText(
+            isOnline: connection?.isHostConnected == true,
+            isConnecting: connection?.state == .connecting
+        )
+    }
+
+    private var hostStatusColor: Color {
+        guard let connection else { return .gray }
+        if connection.hostSubscriptionInactive {
+            return .orange
+        }
+        if connection.versionMismatch != nil {
+            return .orange
+        }
+        if connection.isHostConnected {
+            return .green
+        }
+        if connection.isRelayConnected {
+            return .yellow
+        }
+        return .red
+    }
+}
+
+/// Shared interactive row button for remote rooms across Host sections and Active/Recent rows.
+struct RemoteRoomSidebarButton: View {
+    let host: PairedHost
+    let connection: ViewerConnection?
+    let roomStore: RoomStore
+    let session: RemoteRoom
+    var hostBadge: String?
+    var activityTimeLabel: String?
+    let onSelect: (RemoteRoomSelection) -> Void
+    let onDetachSession: (String, CGPoint?) -> Void
+    let onRename: (String, String) -> Void
+    let onSetDescription: (String, String?) -> Void
+    let onSetColor: (String, RoomColor?) -> Void
+    let onSetEmoji: (String, String?) -> Void
+    let onSetState: (String, CLIRoomState?) -> Void
+    var onSetPinned: (String, Bool) -> Void = { _, _ in }
+    let onToggleYolo: (String, Bool) -> Void
+    let onCloseSession: (String) -> Void
+
+    @State private var isRenameRequested = false
+
+    var body: some View {
         let data = RoomSidebarData(session: session)
 
         Button {
             #if os(macOS)
                 if NSApp.currentEvent?.clickCount == 2 {
-                    roomRenameRequest = session.sessionName
+                    isRenameRequested = true
                 } else {
-                    selectRemoteRoom(session)
+                    selectRemoteRoom()
                 }
             #else
-                selectRemoteRoom(session)
+                selectRemoteRoom()
             #endif
         } label: {
             RemoteRoomSidebarRow(
                 data: data,
-                homeDirectory: roomStore.homeDirectoryByHost[host.id]
+                homeDirectory: roomStore.homeDirectoryByHost[host.id],
+                hostBadge: hostBadge,
+                activityTimeLabel: activityTimeLabel
             ).equatable()
         }
         .buttonStyle(.plain)
@@ -226,18 +336,22 @@ struct RemoteHostSidebarSection: View {
             currentDescription: data.customDescription,
             currentEmoji: data.customEmoji,
             isDisabled: connection?.isHostConnected != true,
-            renameRequest: Binding(
-                get: { roomRenameRequest == session.sessionName },
-                set: { requested in
-                    if !requested, roomRenameRequest == session.sessionName {
-                        roomRenameRequest = nil
-                    }
-                }
-            ),
+            renameRequest: $isRenameRequested,
             onRename: onRename,
             onSetDescription: onSetDescription,
             onSetEmoji: onSetEmoji,
             additionalMenu: {
+                if roomStore.hostsSupportingSessionPinning.contains(host.id) {
+                    Button {
+                        onSetPinned(session.sessionName, !data.isPinned)
+                    } label: {
+                        Label(
+                            data.isPinned ? "Unpin Room" : "Pin Room",
+                            symbol: data.isPinned ? .pinSlash : .pin
+                        )
+                    }
+                    .disabled(connection?.isHostConnected != true)
+                }
                 Button {
                     onDetachSession(session.sessionName, nil)
                 } label: {
@@ -286,57 +400,12 @@ struct RemoteHostSidebarSection: View {
         ))
     }
 
-    private func selectRemoteRoom(_ session: RemoteRoom) {
+    private func selectRemoteRoom() {
         onSelect(RemoteRoomSelection(
             hostId: host.id,
             hostName: host.displayName,
             sessionName: session.sessionName
         ))
-    }
-
-    private func moveSession(_ source: String, to target: RoomDropTarget) {
-        settings.setRemoteSessionOrder(
-            target.moving(sortedSessions.map(\.sessionName), source: source),
-            for: host.id
-        )
-    }
-
-    private func sessionBackground(_ session: RemoteRoom) -> Color? {
-        guard
-            settings.highlightSelectedSidebarSession,
-            selectedRemoteRoom?.sessionName == session.sessionName,
-            selectedRemoteRoom?.hostId == host.id else { return nil }
-        return settings.theme.selectedSidebarRowBackgroundColor
-    }
-
-    private func moveHost(by offset: Int) {
-        guard
-            let sourceIndex = settings.pairedHosts.firstIndex(where: { $0.id == host.id }),
-            settings.pairedHosts.indices.contains(sourceIndex + offset)
-        else {
-            return
-        }
-        settings.moveHostPairing(
-            sourceID: host.id,
-            targetID: settings.pairedHosts[sourceIndex + offset].id
-        )
-    }
-
-    private var hostStatusColor: Color {
-        guard let connection else { return .gray }
-        if connection.hostSubscriptionInactive {
-            return .orange
-        }
-        if connection.versionMismatch != nil {
-            return .orange
-        }
-        if connection.isHostConnected {
-            return .green
-        }
-        if connection.isRelayConnected {
-            return .yellow
-        }
-        return .red
     }
 }
 

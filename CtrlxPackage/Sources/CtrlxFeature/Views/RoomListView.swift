@@ -29,17 +29,88 @@
         @State private var closeError: String?
         @State private var isClosingRoom = false
         @State private var attemptedNavigationRecovery = false
+        @State private var searchText = ""
+        @State private var editMode: EditMode = .inactive
+        @State private var clockNow = Date()
+
+        private var isMultiHost: Bool {
+            settings.pairedHosts.count > 1
+        }
+
+        private var connectedHosts: [PairedHost] {
+            settings.pairedHosts.filter { connectionManager.connection(for: $0.id)?.isHostConnected == true }
+        }
+
+        private var crossHostLayout: CrossHostRoomsLayout<(host: PairedHost, room: RemoteRoom)> {
+            var inputs: [CrossHostRoomInput<(host: PairedHost, room: RemoteRoom)>] = []
+            for (index, host) in settings.pairedHosts.enumerated() {
+                let connection = connectionManager.connection(for: host.id)
+                let isOnline = connection?.isHostConnected == true
+                let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                for room in roomStore.rooms(for: host.id) {
+                    let panes = room.windows.flatMap(\.panes)
+                    let workflows = panes.activeWorkflowStatuses
+                    let searchable = [
+                        room.sessionName,
+                        hostName,
+                        host.hostName,
+                        room.customDescription,
+                        room.agentSession?.displayName,
+                    ].compactMap { $0 }.filter { !$0.isEmpty }
+                    inputs.append(CrossHostRoomInput(
+                        key: CrossHostRoomKey(host: .remote(hostID: host.id), sessionName: room.sessionName),
+                        hostDisplayName: hostName,
+                        hostOrderIndex: index,
+                        isHostOnline: isOnline,
+                        isOrbie: room.isOrbie,
+                        isPinned: room.isPinned,
+                        displayedState: room.displayedState,
+                        hasPendingQuestions: room.agentSession?.hasPendingQuestions == true,
+                        hasProgress: panes.effectiveProgress != nil,
+                        hasActiveWorkflow: !workflows.isEmpty,
+                        hasWorkflowAttention: workflows.contains(where: \.needsAttention),
+                        lastAgentActivityAt: panes.compactMap(\.lastAgentActivityAt).max(),
+                        sessionActivityAt: room.sessionActivityAt,
+                        localLastVisitedAt: settings.lastVisitedRoom(hostID: host.id, sessionName: room.sessionName),
+                        searchableTexts: searchable,
+                        payload: (host: host, room: room)
+                    ))
+                }
+            }
+            return CrossHostRoomGrouping.layout(inputs, now: effectiveClockNow)
+        }
+
+        private var isSearching: Bool {
+            !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        private var effectiveClockNow: Date {
+            isSearching ? max(clockNow, Date()) : clockNow
+        }
+
+        private func hasHostAlert(_ host: PairedHost) -> Bool {
+            guard let connection = connectionManager.connection(for: host.id) else { return false }
+            return connection.hostSubscriptionInactive
+                || connection.versionMismatch != nil
+                || connection.relayClient.relayAccessRestriction != nil
+        }
 
         var body: some View {
             let status = dashboardStatus
+            let layout = crossHostLayout
             Group {
                 if roomStore.hasRooms || !settings.pairedHosts.isEmpty {
-                    sessionsList
+                    sessionsList(layout: layout)
                 } else {
                     emptyStateView
                 }
             }
             .navigationTitle("Rooms")
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "Search rooms or hosts"
+            )
             .safeAreaInset(edge: .top, spacing: 0) { SharedItemsNotice() }
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: RoomNavigation.self) { destination in
@@ -78,14 +149,42 @@
                     IOSAttentionButton(status: status, openAttention: onOpenAttention)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    EditButton()
+                    newRoomToolbarButton
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if editMode == .active {
+                        Button("Done") {
+                            editMode = .inactive
+                        }
                         .accessibilityIdentifier("remote-session-order-edit-button")
+                    } else {
+                        moreOptionsMenu
+                    }
+                }
+            }
+            .task(id: (settings.roomGroupingMode == .activityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)) || isSearching) {
+                guard (settings.roomGroupingMode == .activityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)) || isSearching else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(60))
+                    guard !Task.isCancelled else { break }
+                    clockNow = Date()
+                }
+            }
+            .onChange(of: isSearching) { _, active in
+                if active {
+                    clockNow = Date()
+                }
+            }
+            .onChange(of: settings.roomGroupingMode) { _, mode in
+                if mode == .activityFirst {
+                    clockNow = Date()
                 }
             }
             .onChange(of: navigationPath.count) {
                 attemptedNavigationRecovery = true
                 roomCreation.cancel()
                 if navigationPath.isEmpty {
+                    clockNow = Date()
                     fileWorkspaces.selectSession(nil)
                     initialSessionFit = nil
                     createdRoomDestination = nil
@@ -187,91 +286,400 @@
             }
         }
 
-        // MARK: - Sessions List (Grouped by Host)
+        // MARK: - Toolbar Controls
 
-        private var sessionsList: some View {
-            List {
-                Section {
-                    Button(action: onOpenWorkflows) { Label("Workflows", symbol: .flowchart) }
-                        .accessibilityIdentifier("workflows-open")
+        @ViewBuilder
+        private var newRoomToolbarButton: some View {
+            let online = connectedHosts
+            if online.count == 1, let host = online.first {
+                Button {
+                    roomCreation.cancel()
+                    selectedHostForNewRoom = host
+                } label: {
+                    Symbols.plus.image
                 }
-                ForEach(settings.pairedHosts) { host in
-                    HostRoomsSection(
-                        host: host,
-                        connection: connectionManager.connection(for: host.id),
-                        sessions: roomStore.rooms(for: host.id),
-                        showUsername: settings.hasDuplicateHostName(for: host),
-                        onNewRoom: {
+                .accessibilityLabel("New Room")
+                .accessibilityIdentifier("rooms-new-room-button")
+            } else if online.count > 1 {
+                Menu {
+                    ForEach(online) { host in
+                        Button {
                             roomCreation.cancel()
                             selectedHostForNewRoom = host
-                        },
-                        onOpenOrbie: { onOpenOrbie(host) },
-                        isClosingRoom: isClosingRoom,
-                        onClose: { sessionName in
-                            requestCloseRoom(RoomNavigation(sessionName: sessionName, hostId: host.id))
-                        },
-                        onRename: { [inputState = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, newName in
-                            let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                            Task {
-                                let result = await connectionManager.sendCommand(
-                                    RenameTmuxSession(sessionName: sessionName, newName: newName),
-                                    paneId: "",
-                                    hostId: host.id,
-                                    inputBinding: binding
+                        } label: {
+                            Label(
+                                host.displayName(showUsername: settings.hasDuplicateHostName(for: host)),
+                                symbol: .laptopcomputer
+                            )
+                        }
+                    }
+                } label: {
+                    Symbols.plus.image
+                }
+                .accessibilityLabel("New Room")
+                .accessibilityIdentifier("rooms-new-room-button")
+            } else {
+                Button { } label: {
+                    Symbols.plus.image
+                }
+                .disabled(true)
+                .accessibilityLabel("New Room")
+                .accessibilityIdentifier("rooms-new-room-button")
+            }
+        }
+
+        private var moreOptionsMenu: some View {
+            Menu {
+                Section("Layout") {
+                    Button {
+                        withAnimation(.snappy(duration: 0.25)) {
+                            settings.roomGroupingMode = .activityFirst
+                        }
+                    } label: {
+                        if settings.roomGroupingMode == .activityFirst {
+                            Label("Activity First", symbol: .checkmark)
+                        } else {
+                            Text("Activity First")
+                        }
+                    }
+                    Button {
+                        withAnimation(.snappy(duration: 0.25)) {
+                            settings.roomGroupingMode = .byHost
+                        }
+                    } label: {
+                        if settings.roomGroupingMode == .byHost {
+                            Label("Grouped by Host", symbol: .checkmark)
+                        } else {
+                            Text("Grouped by Host")
+                        }
+                    }
+                }
+                if isMultiHost || settings.roomGroupingMode == .byHost {
+                    Section("Hosts") {
+                        Button("Expand All Hosts") {
+                            withAnimation(.snappy(duration: 0.25)) {
+                                settings.expandAllHosts(isMultiHost: isMultiHost)
+                            }
+                        }
+                        Button("Collapse All Hosts") {
+                            withAnimation(.snappy(duration: 0.25)) {
+                                settings.collapseAllHosts(isMultiHost: isMultiHost)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button {
+                        editMode = .active
+                    } label: {
+                        Label("Edit Room Order", symbol: .arrowUpArrowDown)
+                    }
+                    .accessibilityIdentifier("remote-session-order-edit-button")
+
+                    Button(action: onOpenWorkflows) {
+                        Label("Workflows", symbol: .flowchart)
+                    }
+                }
+            } label: {
+                Symbols.ellipsisCircle.image
+            }
+            .accessibilityLabel("More Options")
+            .accessibilityIdentifier("rooms-more-menu")
+        }
+
+        // MARK: - Sessions List
+
+        private func sessionsList(layout: CrossHostRoomsLayout<(host: PairedHost, room: RemoteRoom)>) -> some View {
+            let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let alerts = settings.pairedHosts.filter(hasHostAlert)
+            let isActivityFirst = settings.roomGroupingMode == .activityFirst
+
+            return List {
+                if !trimmedQuery.isEmpty {
+                    let matches = CrossHostRoomGrouping.search(layout.allEntries, query: trimmedQuery)
+                    if matches.isEmpty {
+                        Section {
+                            ContentUnavailableView.search(text: trimmedQuery)
+                        }
+                        .listRowBackground(Color.clear)
+                    } else {
+                        Section("Results · \(matches.count)") {
+                            ForEach(matches) { entry in
+                                crossHostRoomRow(
+                                    entry.payload.room,
+                                    on: entry.payload.host,
+                                    hostBadge: isMultiHost ? entry.hostDisplayName : nil,
+                                    activityTimeLabel: RoomActivityRelativeTime.label(
+                                        for: entry.effectiveRecencyTimestamp,
+                                        relativeTo: effectiveClockNow
+                                    )
                                 )
-                                switch result {
-                                case .success:
-                                    settings.replaceRemoteRoomName(sessionName, with: newName, for: host.id)
-                                case let .failure(error):
-                                    roomActionError = error.localizedDescription
-                                }
                             }
-                        },
-                        onSetDescription: { [inputState = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, description in
-                            let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                            Task {
-                                let command = SetSessionDescription(sessionName: sessionName, description: description)
-                                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                    roomActionError = error.localizedDescription
-                                }
+                        }
+                    }
+                } else {
+                    if !alerts.isEmpty {
+                        Section {
+                            ForEach(alerts) { host in
+                                hostAlertRow(for: host, showHostName: isMultiHost)
                             }
-                        },
-                        onSetColor: { [inputState = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, color in
-                            let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                            Task {
-                                let command = SetSessionColor(sessionName: sessionName, color: color)
-                                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                    roomActionError = error.localizedDescription
-                                }
-                            }
-                        },
-                        onSetEmoji: { [inputState = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, emoji in
-                            let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                            Task {
-                                let command = SetSessionEmoji(sessionName: sessionName, emoji: emoji)
-                                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                    roomActionError = error.localizedDescription
-                                }
-                            }
-                        },
-                        onSetState: { [inputState = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState] sessionName, state in
-                            let binding = inputState?.sessionBinding(name: sessionName) ?? .unavailable
-                            Task {
-                                let command = SetSessionState(sessionName: sessionName, state: state)
-                                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
-                                    roomActionError = error.localizedDescription
+                        }
+                    }
+
+                    if isActivityFirst {
+                        if !layout.activeRooms.isEmpty {
+                            Section("Active · \(layout.activeRooms.count)") {
+                                ForEach(layout.activeRooms) { entry in
+                                    crossHostRoomRow(
+                                        entry.payload.room,
+                                        on: entry.payload.host,
+                                        hostBadge: isMultiHost ? entry.hostDisplayName : nil,
+                                        activityTimeLabel: RoomActivityRelativeTime.label(
+                                            for: entry.effectiveRecencyTimestamp,
+                                            relativeTo: clockNow
+                                        )
+                                    )
                                 }
                             }
                         }
-                    )
+
+                        if !layout.recentRooms.isEmpty {
+                            Section {
+                                if !settings.isRecentRoomsSectionCollapsed {
+                                    ForEach(layout.recentRooms) { entry in
+                                        crossHostRoomRow(
+                                            entry.payload.room,
+                                            on: entry.payload.host,
+                                            hostBadge: isMultiHost ? entry.hostDisplayName : nil,
+                                            activityTimeLabel: RoomActivityRelativeTime.label(
+                                                for: entry.effectiveRecencyTimestamp,
+                                                relativeTo: clockNow
+                                            )
+                                        )
+                                    }
+                                }
+                            } header: {
+                                Button {
+                                    withAnimation(.snappy(duration: 0.25)) {
+                                        settings.isRecentRoomsSectionCollapsed.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text("Recent · \(layout.recentRooms.count)")
+                                        Spacer()
+                                        (settings.isRecentRoomsSectionCollapsed ? Symbols.chevronRight.image : Symbols.chevronDown.image)
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("recent-rooms-toggle")
+                            }
+                        } else if isMultiHost, layout.activeRooms.isEmpty, !connectedHosts.isEmpty {
+                            Section {
+                                Label("All rooms are quiet", symbol: .moonFill)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    ForEach(Array(settings.pairedHosts.enumerated()), id: \.element.id) { index, host in
+                        HostRoomsSection(
+                            host: host,
+                            connection: connectionManager.connection(for: host.id),
+                            sessions: roomStore.rooms(for: host.id),
+                            summary: layout.summary(for: .remote(hostID: host.id)),
+                            showUsername: settings.hasDuplicateHostName(for: host),
+                            sectionTitle: isMultiHost && isActivityFirst && index == 0 ? "Hosts" : nil,
+                            isExpanded: settings.isHostExpanded(host.id, isMultiHost: isMultiHost),
+                            suppressAlerts: true,
+                            onToggleExpanded: {
+                                withAnimation(.snappy(duration: 0.25)) {
+                                    settings.toggleHostExpanded(host.id, isMultiHost: isMultiHost)
+                                }
+                            },
+                            onNewRoom: {
+                                roomCreation.cancel()
+                                selectedHostForNewRoom = host
+                            },
+                            onOpenOrbie: { onOpenOrbie(host) },
+                            isClosingRoom: isClosingRoom,
+                            onClose: { sessionName in
+                                requestCloseRoom(RoomNavigation(sessionName: sessionName, hostId: host.id))
+                            },
+                            onRename: { sessionName, newName in
+                                sendRename(sessionName, to: newName, on: host)
+                            },
+                            onSetDescription: { sessionName, description in
+                                sendDescription(description, for: sessionName, on: host)
+                            },
+                            onSetColor: { sessionName, color in
+                                sendColor(color, for: sessionName, on: host)
+                            },
+                            onSetEmoji: { sessionName, emoji in
+                                sendEmoji(emoji, for: sessionName, on: host)
+                            },
+                            onSetState: { sessionName, state in
+                                sendState(state, for: sessionName, on: host)
+                            },
+                            onSetPinned: { target, pinned in
+                                sendPinned(pinned, target: target, on: host)
+                            }
+                        )
+                    }
+
+                    Section {
+                        Button(action: onOpenWorkflows) { Label("Workflows", symbol: .flowchart) }
+                            .accessibilityIdentifier("workflows-open")
+                    }
                 }
             }
+            .listSectionSpacing(.compact)
+            .environment(\.editMode, $editMode)
             .refreshable {
                 guard let serverURL = URL(string: settings.externalServerURL) else { return }
                 await connectionManager.refresh(
                     pairedHosts: settings.pairedHosts, serverURL: serverURL,
                     deviceId: settings.deviceId, deviceName: settings.deviceName
                 )
+            }
+        }
+
+        @ViewBuilder
+        private func hostAlertRow(for host: PairedHost, showHostName: Bool) -> some View {
+            let connection = connectionManager.connection(for: host.id)
+            let hostTitle = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+            if connection?.hostSubscriptionInactive == true {
+                Label(
+                    showHostName ? "\(hostTitle): Subscription expired" : "Host's subscription expired",
+                    symbol: .exclamationmarkTriangle
+                )
+                .foregroundStyle(.orange)
+            } else if let mismatch = connection?.versionMismatch {
+                HostVersionMismatchRow(host: host, mismatch: mismatch) {
+                    Task { await connection?.enableReconnectAndRetry() }
+                }
+                .accessibilityIdentifier("host-version-mismatch-row")
+            } else if let restriction = connection?.relayClient.relayAccessRestriction {
+                Label(
+                    showHostName ? "\(hostTitle): \(restriction.message)" : restriction.message,
+                    symbol: .exclamationmarkTriangle
+                )
+                .foregroundStyle(.orange)
+                .accessibilityIdentifier("relay-access-restriction")
+            }
+        }
+
+        private func crossHostRoomRow(
+            _ session: RemoteRoom,
+            on host: PairedHost,
+            hostBadge: String?,
+            activityTimeLabel: String?
+        ) -> some View {
+            IOSRoomRowCell(
+                host: host,
+                connection: connectionManager.connection(for: host.id),
+                session: session,
+                hostBadge: hostBadge,
+                activityTimeLabel: activityTimeLabel,
+                isClosingRoom: isClosingRoom,
+                onRename: { sessionName, newName in
+                    sendRename(sessionName, to: newName, on: host)
+                },
+                onSetDescription: { sessionName, description in
+                    sendDescription(description, for: sessionName, on: host)
+                },
+                onSetEmoji: { sessionName, emoji in
+                    sendEmoji(emoji, for: sessionName, on: host)
+                },
+                onSetColor: { sessionName, color in
+                    sendColor(color, for: sessionName, on: host)
+                },
+                onSetState: { sessionName, state in
+                    sendState(state, for: sessionName, on: host)
+                },
+                onSetPinned: { target, pinned in
+                    sendPinned(pinned, target: target, on: host)
+                },
+                onClose: { sessionName in
+                    requestCloseRoom(RoomNavigation(sessionName: sessionName, hostId: host.id))
+                }
+            )
+        }
+
+        // MARK: - Room Mutation Commands
+
+        private func sendRename(_ sessionName: String, to newName: String, on host: PairedHost) {
+            let binding = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+            Task {
+                let result = await connectionManager.sendCommand(
+                    RenameTmuxSession(sessionName: sessionName, newName: newName),
+                    paneId: "",
+                    hostId: host.id,
+                    inputBinding: binding
+                )
+                switch result {
+                case .success:
+                    settings.replaceRemoteRoomName(sessionName, with: newName, for: host.id)
+                case let .failure(error):
+                    roomActionError = error.localizedDescription
+                }
+            }
+        }
+
+        private func sendDescription(_ description: String?, for sessionName: String, on host: PairedHost) {
+            let binding = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+            Task {
+                let command = SetSessionDescription(sessionName: sessionName, description: description)
+                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                    roomActionError = error.localizedDescription
+                }
+            }
+        }
+
+        private func sendColor(_ color: RoomColor?, for sessionName: String, on host: PairedHost) {
+            let binding = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+            Task {
+                let command = SetSessionColor(sessionName: sessionName, color: color)
+                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                    roomActionError = error.localizedDescription
+                }
+            }
+        }
+
+        private func sendEmoji(_ emoji: String?, for sessionName: String, on host: PairedHost) {
+            let binding = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+            Task {
+                let command = SetSessionEmoji(sessionName: sessionName, emoji: emoji)
+                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                    roomActionError = error.localizedDescription
+                }
+            }
+        }
+
+        private func sendState(_ state: CLIRoomState?, for sessionName: String, on host: PairedHost) {
+            let binding = connectionManager.connection(for: host.id)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+            Task {
+                let command = SetSessionState(sessionName: sessionName, state: state)
+                if case let .failure(error) = await connectionManager.sendCommand(command, paneId: "", hostId: host.id, inputBinding: binding) {
+                    roomActionError = error.localizedDescription
+                }
+            }
+        }
+
+        private func sendPinned(_ pinned: Bool, target: RemoteRoomPinTarget, on host: PairedHost) {
+            guard roomStore.hostsSupportingSessionPinning.contains(host.id) else { return }
+            Task {
+                if
+                    case let .failure(error) = await connectionManager.sendCommand(
+                        target.command(pinned: pinned),
+                        paneId: "",
+                        hostId: host.id,
+                        inputBinding: target.inputBinding
+                    ) {
+                    roomActionError = error.localizedDescription
+                }
             }
         }
 
@@ -461,101 +869,26 @@
         }
     }
 
-    // MARK: - Host Sessions Section
+    // MARK: - Shared Room Row Cell
 
-    /// A section displaying sessions and terminals from a single host, grouped by tmux session
-    struct HostRoomsSection: View {
+    private struct IOSRoomRowCell: View {
         let host: PairedHost
         let connection: ViewerConnection?
-        let sessions: [RemoteRoom]
-        var showUsername = false
-        let onNewRoom: () -> Void
-        var onOpenOrbie: () -> Void = { }
+        let session: RemoteRoom
+        var hostBadge: String?
+        var activityTimeLabel: String?
         var isClosingRoom = false
+        let onRename: (String, String) -> Void
+        let onSetDescription: (String, String?) -> Void
+        let onSetEmoji: (String, String?) -> Void
+        let onSetColor: (String, RoomColor?) -> Void
+        let onSetState: (String, CLIRoomState?) -> Void
+        let onSetPinned: (RemoteRoomPinTarget, Bool) -> Void
         let onClose: (String) -> Void
-        var onRename: (String, String) -> Void = { _, _ in }
-        var onSetDescription: (String, String?) -> Void = { _, _ in }
-        var onSetColor: (String, RoomColor?) -> Void = { _, _ in }
-        var onSetEmoji: (String, String?) -> Void = { _, _ in }
-        var onSetState: (String, CLIRoomState?) -> Void = { _, _ in }
 
         @Environment(RoomStore.self) private var roomStore
-        @Environment(IOSSettings.self) private var settings
-
-        private var hasContent: Bool {
-            !sessions.isEmpty
-        }
-
-        /// iOS automatic order is activity-first, independent of the Host's
-        /// saved sidebar mode. A device-local manual order takes precedence.
-        private var sortedSessions: [RemoteRoom] {
-            RoomSortData.sortedRemoteRooms(
-                sessions,
-                sidebarFields: SidebarField.defaultFields,
-                sidebarTerminalFields: SidebarField.defaultTerminalFields,
-                homeDirectory: roomStore.homeDirectoryByHost[host.id],
-                preferredSessionNames: settings.remoteSessionOrder(for: host.id)
-            )
-        }
 
         var body: some View {
-            Section {
-                if connection?.hostSubscriptionInactive == true {
-                    // Takes precedence over any cached session rows so a lapsed
-                    // subscription can't be masked by stale content (mirrors
-                    // RemoteHostSidebarSection.swift and the versionMismatch check below).
-                    Label("Host's subscription expired", symbol: .exclamationmarkTriangle)
-                        .foregroundStyle(.orange)
-                } else if let mismatch = connection?.versionMismatch {
-                    HostVersionMismatchRow(host: host, mismatch: mismatch) {
-                        Task { await connection?.enableReconnectAndRetry() }
-                    }
-                    .accessibilityIdentifier("host-version-mismatch-row")
-                } else if let restriction = connection?.relayClient.relayAccessRestriction {
-                    Label(restriction.message, symbol: .exclamationmarkTriangle)
-                        .foregroundStyle(.orange)
-                        .accessibilityIdentifier("relay-access-restriction")
-                } else if hasContent {
-                    WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
-                    // Cross-session usage rollup for this host (issue #598).
-                    // Renders as its own List rows (header + detail rows when
-                    // expanded) and owns their insets/separators internally.
-                    if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
-                        UsageOverviewView(overview: overview)
-                    }
-
-                    ForEach(sortedSessions) { session in
-                        roomRow(session)
-                            .moveDisabled(session.isOrbie)
-                    }
-                    .onMove(perform: moveSessions)
-                } else {
-                    // Empty state for this host
-                    if connection?.isHostConnected == true {
-                        Text("No active rooms")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Host offline")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                HostSectionHeader(
-                    host: host,
-                    connection: connection,
-                    showUsername: showUsername,
-                    onNewRoom: onNewRoom,
-                    onOpenOrbie: onOpenOrbie,
-                    hasManualRoomOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
-                    onRestoreAutomaticOrder: {
-                        settings.setRemoteSessionOrder([], for: host.id)
-                    }
-                )
-            }
-        }
-
-        @ViewBuilder
-        private func roomRow(_ session: RemoteRoom) -> some View {
             let activeWindow = session.activeWindow
             let activePaneInSession = activeWindow?.activePane ?? activeWindow?.panes.first
             let panes = session.windows.flatMap(\.panes)
@@ -585,14 +918,27 @@
                             customEmoji: session.customEmoji,
                             windowCount: session.windows.count,
                             telemetry: claudePane.telemetry,
-                            permissionMode: claudePane.permissionMode
+                            permissionMode: claudePane.permissionMode,
+                            hostBadge: hostBadge,
+                            isPinned: session.isPinned,
+                            activityTimeLabel: activityTimeLabel
                         )
                     } else if let pane = activePaneInSession {
                         TerminalRowView(
                             pane: pane,
                             status: status,
                             customEmoji: session.customEmoji,
-                            windowCount: session.windows.count
+                            windowCount: session.windows.count,
+                            hostBadge: hostBadge,
+                            isPinned: session.isPinned,
+                            activityTimeLabel: activityTimeLabel
+                        )
+                    } else {
+                        ResourceOnlyRoomRowView(
+                            sessionName: session.sessionName,
+                            hostBadge: hostBadge,
+                            isPinned: session.isPinned,
+                            activityTimeLabel: activityTimeLabel
                         )
                     }
                     ForEach(workflows, id: \.runID) { workflow in
@@ -637,18 +983,144 @@
             }
             .modifier(RoomSwipeActionsModifier(
                 session: session,
+                inputState: connection?.relayClient.workspaceInputState,
                 isDisabled: connection?.isHostConnected != true,
                 isClosingRoom: isClosingRoom,
+                supportsPinning: roomStore.hostsSupportingSessionPinning.contains(host.id),
                 onRename: onRename,
                 onSetDescription: onSetDescription,
                 onSetEmoji: onSetEmoji,
                 onSetColor: onSetColor,
                 onSetState: onSetState,
+                onSetPinned: onSetPinned,
                 onClose: onClose
             ))
             .listRowInsets(
                 EdgeInsets(top: 15, leading: 0, bottom: 0, trailing: 16)
             )
+        }
+    }
+
+    // MARK: - Host Sessions Section
+
+    /// A collapsible section displaying sessions and terminals from a single host
+    struct HostRoomsSection: View {
+        let host: PairedHost
+        let connection: ViewerConnection?
+        let sessions: [RemoteRoom]
+        var summary: CrossHostHostSummary = .init(host: .local)
+        var showUsername = false
+        var sectionTitle: String?
+        var isExpanded = true
+        var suppressAlerts = false
+        var onToggleExpanded: () -> Void = { }
+        let onNewRoom: () -> Void
+        var onOpenOrbie: () -> Void = { }
+        var isClosingRoom = false
+        let onClose: (String) -> Void
+        var onRename: (String, String) -> Void = { _, _ in }
+        var onSetDescription: (String, String?) -> Void = { _, _ in }
+        var onSetColor: (String, RoomColor?) -> Void = { _, _ in }
+        var onSetEmoji: (String, String?) -> Void = { _, _ in }
+        var onSetState: (String, CLIRoomState?) -> Void = { _, _ in }
+        var onSetPinned: (RemoteRoomPinTarget, Bool) -> Void = { _, _ in }
+
+        @Environment(RoomStore.self) private var roomStore
+        @Environment(IOSSettings.self) private var settings
+
+        private var hasContent: Bool {
+            !sessions.isEmpty
+        }
+
+        private var hasAlert: Bool {
+            connection?.hostSubscriptionInactive == true
+                || connection?.versionMismatch != nil
+                || connection?.relayClient.relayAccessRestriction != nil
+        }
+
+        /// iOS automatic order is activity-first, independent of the Host's
+        /// saved sidebar mode. A device-local manual order takes precedence.
+        private var sortedSessions: [RemoteRoom] {
+            RoomSortData.sortedRemoteRooms(
+                sessions,
+                sidebarFields: SidebarField.defaultFields,
+                sidebarTerminalFields: SidebarField.defaultTerminalFields,
+                homeDirectory: roomStore.homeDirectoryByHost[host.id],
+                preferredSessionNames: settings.remoteSessionOrder(for: host.id)
+            )
+        }
+
+        var body: some View {
+            Section {
+                HostDisclosureRow(
+                    host: host,
+                    connection: connection,
+                    summary: summary,
+                    showUsername: showUsername,
+                    isExpanded: isExpanded,
+                    onToggleExpanded: onToggleExpanded,
+                    onNewRoom: onNewRoom,
+                    onOpenOrbie: onOpenOrbie,
+                    hasManualRoomOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
+                    onRestoreAutomaticOrder: {
+                        settings.setRemoteSessionOrder([], for: host.id)
+                    }
+                )
+                .moveDisabled(true)
+
+                if isExpanded {
+                    if !suppressAlerts, connection?.hostSubscriptionInactive == true {
+                        Label("Host's subscription expired", symbol: .exclamationmarkTriangle)
+                            .foregroundStyle(.orange)
+                    } else if !suppressAlerts, let mismatch = connection?.versionMismatch {
+                        HostVersionMismatchRow(host: host, mismatch: mismatch) {
+                            Task { await connection?.enableReconnectAndRetry() }
+                        }
+                        .accessibilityIdentifier("host-version-mismatch-row")
+                    } else if !suppressAlerts, let restriction = connection?.relayClient.relayAccessRestriction {
+                        Label(restriction.message, symbol: .exclamationmarkTriangle)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("relay-access-restriction")
+                    } else if hasAlert {
+                        EmptyView()
+                    } else if hasContent {
+                        WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
+                            .moveDisabled(true)
+                        if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
+                            UsageOverviewView(overview: overview)
+                                .moveDisabled(true)
+                        }
+
+                        ForEach(sortedSessions) { session in
+                            IOSRoomRowCell(
+                                host: host,
+                                connection: connection,
+                                session: session,
+                                isClosingRoom: isClosingRoom,
+                                onRename: onRename,
+                                onSetDescription: onSetDescription,
+                                onSetEmoji: onSetEmoji,
+                                onSetColor: onSetColor,
+                                onSetState: onSetState,
+                                onSetPinned: onSetPinned,
+                                onClose: onClose
+                            )
+                            .moveDisabled(session.isOrbie)
+                        }
+                        .onMove(perform: moveSessions)
+                    } else if connection?.isHostConnected == true {
+                        Text("No active rooms")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Host offline")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                if let sectionTitle {
+                    Text(sectionTitle)
+                }
+            }
         }
 
         private func moveSessions(fromOffsets source: IndexSet, toOffset destination: Int) {
@@ -663,62 +1135,118 @@
         }
     }
 
-    // MARK: - Host Section Header
+    // MARK: - Host Disclosure Row
 
-    /// Header for a host's session section showing name and connection status
-    struct HostSectionHeader: View {
+    /// Compact collapsible row for a paired Host showing status, active/total summary, Orbie, and New Room.
+    struct HostDisclosureRow: View {
         let host: PairedHost
         let connection: ViewerConnection?
+        let summary: CrossHostHostSummary
         var showUsername = false
+        let isExpanded: Bool
+        let onToggleExpanded: () -> Void
         let onNewRoom: () -> Void
         var onOpenOrbie: () -> Void = { }
         let hasManualRoomOrder: Bool
         let onRestoreAutomaticOrder: () -> Void
 
         var body: some View {
-            HStack {
-                // Host name
-                Text(host.displayName(showUsername: showUsername))
-                    .lineLimit(1)
+            HStack(spacing: 8) {
+                Button(action: onToggleExpanded) {
+                    HStack(spacing: 8) {
+                        (isExpanded ? Symbols.chevronDown.image : Symbols.chevronRight.image)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
 
-                Spacer()
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 8, height: 8)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(host.displayName(showUsername: showUsername))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            Text(summaryLabel)
+                                .font(.caption)
+                                .foregroundStyle(summaryColor)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("host-toggle-\(host.id)")
+
+                if hasManualRoomOrder {
+                    Button(action: onRestoreAutomaticOrder) {
+                        Symbols.arrowUpArrowDown.image
+                            .font(.caption)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Restore Automatic Order")
+                    .accessibilityIdentifier("restore-automatic-session-order-\(host.id)")
+                }
 
                 Button(action: onOpenOrbie) {
                     Symbols.sparkles.image
                         .font(.body)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Open Orbie on \(host.displayName)")
                 .accessibilityIdentifier("host-orbie-\(host.id)")
 
-                Button(action: onRestoreAutomaticOrder) {
-                    Symbols.arrowUpArrowDown.image
-                        .font(.caption)
-                        .frame(width: 44, height: 44)
-                }
-                .disabled(!hasManualRoomOrder)
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Restore Automatic Order")
-                .accessibilityIdentifier("restore-automatic-session-order-\(host.id)")
-
-                // New session button
-                Button {
-                    onNewRoom()
-                } label: {
+                Button(action: onNewRoom) {
                     Symbols.plus.image
-                        .font(.caption)
-                        .frame(width: 44, height: 44)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 32, height: 32)
                 }
                 .disabled(connection?.isHostConnected != true)
                 .buttonStyle(.borderless)
                 .accessibilityLabel("New Room")
-
-                // Connection status indicator
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
             }
+            .padding(.vertical, 2)
+        }
+
+        private var summaryLabel: String {
+            if connection?.hostSubscriptionInactive == true {
+                return "Subscription expired"
+            }
+            if connection?.versionMismatch != nil {
+                return "Update required"
+            }
+            if connection?.relayClient.relayAccessRestriction != nil {
+                return "Access restricted"
+            }
+            return summary.summaryText(
+                isOnline: connection?.isHostConnected == true,
+                isConnecting: connection?.state == .connecting
+            )
+        }
+
+        private var summaryColor: Color {
+            if
+                connection?.hostSubscriptionInactive == true
+                || connection?.versionMismatch != nil
+                || connection?.relayClient.relayAccessRestriction != nil {
+                return .orange
+            }
+            if connection?.isHostConnected != true {
+                return .secondary
+            }
+            if summary.attentionCount > 0 {
+                return .orange
+            }
+            if summary.workingCount > 0 {
+                return .accentColor
+            }
+            return .secondary
         }
 
         private var statusColor: Color {
@@ -846,6 +1374,9 @@
         var windowCount = 1
         var telemetry: SessionTelemetry?
         var permissionMode: String?
+        var hostBadge: String?
+        var isPinned = false
+        var activityTimeLabel: String?
 
         private var detail: String? {
             let description = customDescription.flatMap { $0.isEmpty ? nil : $0 }
@@ -854,6 +1385,13 @@
                 return "\(description) · \(projectName)"
             }
             return description ?? (projectName == sessionName ? nil : projectName)
+        }
+
+        private var statusText: String {
+            if let activityTimeLabel {
+                return "\(status.label) · \(activityTimeLabel)"
+            }
+            return status.label
         }
 
         var body: some View {
@@ -870,9 +1408,16 @@
                 .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(sessionName)
                             .font(.headline)
+                            .lineLimit(1)
+                        if isPinned {
+                            Symbols.pinFill.image
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .accessibilityLabel("Pinned")
+                        }
                         if windowCount > 1 {
                             Text("\(windowCount) windows")
                                 .font(.caption)
@@ -880,6 +1425,16 @@
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(.fill.tertiary, in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        if let hostBadge {
+                            Text(hostBadge)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.fill.tertiary, in: Capsule())
+                                .lineLimit(1)
                         }
                     }
 
@@ -890,15 +1445,13 @@
                             .lineLimit(1)
                     }
 
-                    Text(status.label)
+                    Text(statusText)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
 
                     // OTEL meter + model + permission-mode chip (issue #597).
                     SessionTelemetrySummary(telemetry: telemetry, permissionMode: permissionMode)
                 }
-
-                Spacer()
             }
             .padding(.vertical, 4)
         }
@@ -912,6 +1465,9 @@
         let status: RoomStatusPresentation?
         var customEmoji: String?
         var windowCount = 1
+        var hostBadge: String?
+        var isPinned = false
+        var activityTimeLabel: String?
 
         /// Display name derived from current path or pane ID
         private var displayName: String {
@@ -956,9 +1512,16 @@
                 .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(pane.sessionName)
                             .font(.headline)
+                            .lineLimit(1)
+                        if isPinned {
+                            Symbols.pinFill.image
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .accessibilityLabel("Pinned")
+                        }
                         if windowCount > 1 {
                             Text("\(windowCount) windows")
                                 .font(.caption)
@@ -966,6 +1529,16 @@
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(.fill.tertiary, in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        if let hostBadge {
+                            Text(hostBadge)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.fill.tertiary, in: Capsule())
+                                .lineLimit(1)
                         }
                     }
 
@@ -979,7 +1552,12 @@
                     // Command and path info
                     HStack {
                         if let command = pane.command, !command.isEmpty {
-                            Text(command)
+                            Text(activityTimeLabel.map { "\(command) · \($0)" } ?? command)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let activityTimeLabel {
+                            Text(activityTimeLabel)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -997,8 +1575,51 @@
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
+            }
+            .padding(.vertical, 4)
+        }
+    }
 
-                Spacer()
+    private struct ResourceOnlyRoomRowView: View {
+        let sessionName: String
+        var hostBadge: String?
+        var isPinned = false
+        var activityTimeLabel: String?
+
+        var body: some View {
+            HStack(alignment: .top, spacing: 12) {
+                Symbols.folder.image
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(sessionName)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if isPinned {
+                            Symbols.pinFill.image
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .accessibilityLabel("Pinned")
+                        }
+                        Spacer(minLength: 4)
+                        if let hostBadge {
+                            Text(hostBadge)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.fill.tertiary, in: Capsule())
+                                .lineLimit(1)
+                        }
+                    }
+                    if let activityTimeLabel {
+                        Text(activityTimeLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .padding(.vertical, 4)
         }

@@ -7,6 +7,9 @@ struct RoomSwitcherItem: Identifiable, Equatable {
     let title: String
     let host: String
     var isAvailable = true
+    var status: RoomStatusPresentation?
+    var isPinned = false
+    var activityTimeLabel: String?
 
     var accessibilityID: String {
         switch id {
@@ -63,10 +66,27 @@ struct RoomSwitcherView: View {
                     LazyVStack(spacing: 2) {
                         ForEach(matches) { item in
                             Button { open(item) } label: {
-                                HStack {
+                                HStack(spacing: 8) {
+                                    Group {
+                                        if let status = item.status {
+                                            RoomStatusIndicator(status: status)
+                                        } else {
+                                            Symbols.terminal.image
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(width: 16, height: 16)
+
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(item.title).lineLimit(1)
-                                        Text("\(item.host) · \(item.name)\(item.isAvailable ? "" : " · Offline")")
+                                        HStack(spacing: 4) {
+                                            Text(item.title).lineLimit(1)
+                                            if item.isPinned {
+                                                Symbols.pinFill.image
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.orange)
+                                            }
+                                        }
+                                        Text(switcherSubtitle(for: item))
                                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                     Spacer()
@@ -140,5 +160,16 @@ struct RoomSwitcherView: View {
         guard item.isAvailable else { return }
         dismiss()
         onSelect(item.id)
+    }
+
+    private func switcherSubtitle(for item: RoomSwitcherItem) -> String {
+        var parts = [item.host, item.name]
+        if let time = item.activityTimeLabel, item.isAvailable {
+            parts.append(time)
+        }
+        if !item.isAvailable {
+            parts.append("Offline")
+        }
+        return parts.joined(separator: " · ")
     }
 }

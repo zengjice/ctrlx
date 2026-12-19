@@ -451,6 +451,261 @@ struct ViewerRelayClientLivenessTests {
         #expect(interruptions == 1)
     }
 
+    @Test("Resource-only SetSessionPinned validates resourceSessionID and transmits without a tmux pane binding")
+    func resourceOnlySetSessionPinnedValidation() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(
+            pairedDevice: .init(
+                id: "pin-resource-pair",
+                hostName: "Host",
+                username: "test",
+                partnerPublicKey: key.base64EncodedString(),
+                partnerPublicKeyId: "host-key"
+            ),
+            e2eeService: e2ee
+        )
+        let client = connection.relayClient
+        try await connection.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            deviceId: "pin-viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId
+        )
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+
+        let resourceID = UUID()
+        let resourceRoom = ResourceRoom(id: resourceID, name: "notes-only", directory: "/tmp")
+        try await upgrades.send(.sessionState(.init(
+            pairId: connection.id,
+            paneStates: [:],
+            supportsSessionPinning: true,
+            workspaceIdentity: .init(hostID: UUID(), serverID: nil),
+            supportsWorkspaceInputIdentity: true,
+            independentResources: .init(rooms: [resourceRoom])
+        )))
+        try #require(await waitUntil { client.isHostConnected && client.resourceRooms == [resourceRoom] && client.workspaceInputState.supportsIdentity })
+        try #require(await waitUntil { upgrades.inboundFrames >= 2 })
+        #expect(client.workspaceInputState.sessionBinding(name: "notes-only") == .unavailable)
+
+        // Missing resourceSessionID fails locally because the resource-only room has no tmux pane binding.
+        let beforeMissing = upgrades.inboundFrames
+        let missingResult = await client.sendCommand(
+            SetSessionPinned(sessionName: "notes-only", pinned: true),
+            paneId: "",
+            timeout: 0.15
+        )
+        if
+            case let .failure(error as ViewerRelayClientError) = missingResult,
+            case let .commandFailed(message) = error {
+            #expect(message.contains("terminal changed"))
+        } else {
+            Issue.record("Resource-only SetSessionPinned without resourceSessionID must fail binding validation")
+        }
+        #expect(upgrades.inboundFrames == beforeMissing)
+
+        // Mismatched resourceSessionID is rejected before sending.
+        let mismatchedResult = await client.sendCommand(
+            SetSessionPinned(sessionName: "notes-only", pinned: true, resourceSessionID: UUID()),
+            paneId: "",
+            timeout: 0.15
+        )
+        if
+            case let .failure(error as ViewerRelayClientError) = mismatchedResult,
+            case let .commandFailed(message) = error {
+            #expect(message.contains("room changed"))
+        } else {
+            Issue.record("Mismatched resourceSessionID must be rejected locally")
+        }
+        #expect(upgrades.inboundFrames == beforeMissing)
+
+        // Matching resourceSessionID passes client validation and sends the command frame over the wire
+        // (MuteRelay does not reply, so the call times out after transmitting).
+        let beforeValid = upgrades.inboundFrames
+        let validResult = await client.sendCommand(
+            SetSessionPinned(sessionName: "notes-only", pinned: true, resourceSessionID: resourceID),
+            paneId: "",
+            timeout: 0.15
+        )
+        if case let .failure(error as ViewerRelayClientError) = validResult, case .timeout = error {
+            // Expected timeout against MuteRelay after transmitting the command frame.
+        } else {
+            Issue.record("Expected timeout against MuteRelay after transmitting SetSessionPinned")
+        }
+        #expect(upgrades.inboundFrames > beforeValid)
+    }
+
+    @Test("Captured RemoteRoomPinTarget refuses to pin a newly created same-named room after delayed execution")
+    func capturedPinTargetRejectsSameNamedReplacementRoom() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(
+            pairedDevice: .init(
+                id: "pin-target-pair",
+                hostName: "Host",
+                username: "test",
+                partnerPublicKey: key.base64EncodedString(),
+                partnerPublicKeyId: "host-key"
+            ),
+            e2eeService: e2ee
+        )
+        let client = connection.relayClient
+        try await connection.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            deviceId: "pin-target-viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId
+        )
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+
+        let hostID = UUID()
+        let oldResourceID = UUID()
+        let oldResourceRoom = ResourceRoom(id: oldResourceID, name: "files", directory: "/tmp/old")
+        let oldTmuxSessionID = UUID()
+        let oldTmuxPane = PaneState(
+            paneId: "%1",
+            target: "dev:0.0",
+            sessionName: "dev",
+            windowIndex: 0,
+            tmuxWindowId: "@1",
+            currentPath: "/tmp/dev",
+            isActive: true,
+            isWindowActive: true,
+            workspaceIdentity: .init(serverID: "1:1", sessionID: oldTmuxSessionID, windowID: UUID(), paneID: UUID())
+        )
+
+        // Snapshot 1: resource-only "files" (oldResourceID) and tmux "dev" (oldTmuxSessionID).
+        try await upgrades.send(.sessionState(.init(
+            pairId: connection.id,
+            paneStates: ["%1": oldTmuxPane],
+            supportsSessionPinning: true,
+            workspaceIdentity: .init(hostID: hostID, serverID: "1:1"),
+            supportsWorkspaceInputIdentity: true,
+            independentResources: .init(rooms: [oldResourceRoom])
+        )))
+        try #require(await waitUntil {
+            client.isHostConnected
+                && client.resourceRooms == [oldResourceRoom]
+                && client.workspaceInputState.supportsIdentity
+        })
+        try #require(await waitUntil { upgrades.inboundFrames >= 2 })
+
+        // User opens More sheet and captures target identities from Snapshot 1.
+        let snapshot1Rooms = RemoteRoom.groupWindows(
+            TmuxWindow.groupPanes([oldTmuxPane]),
+            resources: [oldResourceRoom]
+        )
+        let filesRoom = try #require(snapshot1Rooms.first { $0.sessionName == "files" })
+        let devRoom = try #require(snapshot1Rooms.first { $0.sessionName == "dev" })
+        let capturedFilesTarget = RemoteRoomPinTarget.capture(session: filesRoom, inputState: client.workspaceInputState)
+        let capturedDevTarget = RemoteRoomPinTarget.capture(session: devRoom, inputState: client.workspaceInputState)
+        #expect(capturedFilesTarget.resourceSessionID == oldResourceID)
+        #expect(capturedFilesTarget.inputBinding == nil)
+        #expect(capturedDevTarget.resourceSessionID == nil)
+        #expect(capturedDevTarget.inputBinding != .unavailable)
+
+        // Snapshot 2 arrives before More dismisses: Host created a NEW tmux session named "files"
+        // (renaming oldResourceRoom to "files · <prefix>") and replaced "dev" with a new session ID.
+        let renamedOldResource = ResourceRoom(
+            id: oldResourceID,
+            name: "files · \(oldResourceID.uuidString.prefix(8))",
+            directory: "/tmp/old"
+        )
+        let newFilesSessionID = UUID()
+        let newFilesPane = PaneState(
+            paneId: "%2",
+            target: "files:0.0",
+            sessionName: "files",
+            windowIndex: 0,
+            tmuxWindowId: "@2",
+            currentPath: "/tmp/new-files",
+            isActive: true,
+            isWindowActive: true,
+            workspaceIdentity: .init(serverID: "1:1", sessionID: newFilesSessionID, windowID: UUID(), paneID: UUID())
+        )
+        let newDevSessionID = UUID()
+        let newDevPane = PaneState(
+            paneId: "%3",
+            target: "dev:0.0",
+            sessionName: "dev",
+            windowIndex: 0,
+            tmuxWindowId: "@3",
+            currentPath: "/tmp/new-dev",
+            isActive: true,
+            isWindowActive: true,
+            workspaceIdentity: .init(serverID: "1:1", sessionID: newDevSessionID, windowID: UUID(), paneID: UUID())
+        )
+        let newFilesResource = ResourceRoom(id: newFilesSessionID, name: "files", directory: "/tmp/new-files")
+        try await upgrades.send(.sessionState(.init(
+            pairId: connection.id,
+            paneStates: ["%2": newFilesPane, "%3": newDevPane],
+            supportsSessionPinning: true,
+            workspaceIdentity: .init(hostID: hostID, serverID: "1:1"),
+            supportsWorkspaceInputIdentity: true,
+            independentResources: .init(rooms: [renamedOldResource, newFilesResource])
+        )))
+        try #require(await waitUntil { client.resourceRooms.contains(renamedOldResource) })
+
+        let framesBeforeDelayedSend = upgrades.inboundFrames
+        let filesResult = await client.sendCommand(
+            capturedFilesTarget.command(pinned: true),
+            paneId: "",
+            timeout: 0.15,
+            inputBinding: capturedFilesTarget.inputBinding
+        )
+        if
+            case let .failure(error as ViewerRelayClientError) = filesResult,
+            case let .commandFailed(message) = error {
+            #expect(message.contains("room changed"))
+        } else {
+            Issue.record("Captured resource pin target must reject a newly created same-named room")
+        }
+        #expect(upgrades.inboundFrames == framesBeforeDelayedSend)
+
+        let devResult = await client.sendCommand(
+            capturedDevTarget.command(pinned: true),
+            paneId: "",
+            timeout: 0.15,
+            inputBinding: capturedDevTarget.inputBinding
+        )
+        if
+            case let .failure(error as ViewerRelayClientError) = devResult,
+            case let .commandFailed(message) = error {
+            #expect(message.contains("terminal changed"))
+        } else {
+            Issue.record("Captured tmux pin target must reject a replaced same-named tmux session")
+        }
+        #expect(upgrades.inboundFrames == framesBeforeDelayedSend)
+
+        // Control: capturing from Snapshot 2 and sending against the unchanged room transmits normally.
+        let currentDevRoom = try #require(RemoteRoom.groupWindows(TmuxWindow.groupPanes([newDevPane])).first)
+        let currentDevTarget = RemoteRoomPinTarget.capture(session: currentDevRoom, inputState: client.workspaceInputState)
+        let validResult = await client.sendCommand(
+            currentDevTarget.command(pinned: true),
+            paneId: "",
+            timeout: 0.15,
+            inputBinding: currentDevTarget.inputBinding
+        )
+        if case let .failure(error as ViewerRelayClientError) = validResult, case .timeout = error {
+            // Expected timeout against MuteRelay after transmitting the command frame.
+        } else {
+            Issue.record("Unchanged captured target should transmit over the wire")
+        }
+        #expect(upgrades.inboundFrames > framesBeforeDelayedSend)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(4),
         _ condition: () async -> Bool

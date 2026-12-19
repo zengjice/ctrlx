@@ -116,6 +116,9 @@ public enum Symbols: String {
     case pencilLine = "pencil.line"
     case photo
     case photoBadgePlus = "photo.badge.plus"
+    case pin
+    case pinFill = "pin.fill"
+    case pinSlash = "pin.slash"
     case play
     case playFill = "play.fill"
     case plus

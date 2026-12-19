@@ -76,6 +76,14 @@ public struct TmuxWindow: Identifiable, Sendable {
         panes.compactMap(\.customEmoji).first
     }
 
+    public var isPinned: Bool {
+        panes.contains { $0.isPinned == true }
+    }
+
+    public var sessionActivityAt: Date? {
+        panes.compactMap(\.sessionActivityAt).max()
+    }
+
     /// Groups pane states by window and returns sorted windows
     public static func groupPanes(_ paneStates: [PaneState]) -> [TmuxWindow] {
         // Status can arrive before tmux metadata; it does not establish a window.

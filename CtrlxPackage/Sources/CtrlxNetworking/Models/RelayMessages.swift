@@ -81,6 +81,8 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsDirectoryBrowsing: Bool?
     public let supportsDirectoryCreation: Bool?
     public let supportsSessionWorktrees: Bool?
+    /// Older Hosts reject unknown commands; Viewers expose remote Pin only when advertised.
+    public let supportsSessionPinning: Bool?
     public let supportsFileBrowsing: Bool?
     public let supportsPaneFiles: Bool?
     private let legacyFileTabs: [HostFileTab]?
@@ -184,6 +186,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsDirectoryBrowsing
         case supportsDirectoryCreation
         case supportsSessionWorktrees
+        case supportsSessionPinning
         case supportsFileBrowsing
         case supportsPaneFiles
         case legacyFileTabs = "fileTabs"
@@ -243,6 +246,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsDirectoryBrowsing: Bool? = nil,
         supportsDirectoryCreation: Bool? = nil,
         supportsSessionWorktrees: Bool? = nil,
+        supportsSessionPinning: Bool? = nil,
         supportsAgentWindowLaunch: Bool? = nil,
         supportsAgentFork: Bool? = nil,
         supportsAgentForkInheritance: Bool? = nil,
@@ -333,6 +337,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsDirectoryBrowsing = supportsDirectoryBrowsing
         self.supportsDirectoryCreation = supportsDirectoryCreation
         self.supportsSessionWorktrees = supportsSessionWorktrees
+        self.supportsSessionPinning = supportsSessionPinning
         self.supportsFileBrowsing = supportsFileBrowsing
         self.supportsPaneFiles = supportsPaneFiles
         self.legacyFileTabs = fileTabs
@@ -397,6 +402,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsDirectoryBrowsing: supportsDirectoryBrowsing,
             supportsDirectoryCreation: supportsDirectoryCreation,
             supportsSessionWorktrees: supportsSessionWorktrees,
+            supportsSessionPinning: supportsSessionPinning,
             supportsAgentWindowLaunch: supportsAgentWindowLaunch,
             supportsAgentFork: supportsAgentFork,
             supportsAgentForkInheritance: supportsAgentForkInheritance,
@@ -565,6 +571,14 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// Persisted via the tmux `@ctrlx-emoji` user option.
     public var customEmoji: String?
 
+    /// Whether this session is pinned across Mac and iOS (`@ctrlx-pinned`).
+    /// `nil` or `false` means unpinned; omitted when unpinned or from older Hosts.
+    public var isPinned: Bool?
+
+    /// Quantized (60s bucket) tmux `#{session_activity}` timestamp for this session.
+    /// Drives recent-activity sorting for plain terminals without treating output as `working`.
+    public var sessionActivityAt: Date?
+
     // MARK: - Terminal State
 
     /// Terminal title detected via OSC escape sequences
@@ -705,6 +719,8 @@ public struct PaneState: Codable, Sendable, Identifiable {
         customDescription: String? = nil,
         customColor: RoomColor? = nil,
         customEmoji: String? = nil,
+        isPinned: Bool? = nil,
+        sessionActivityAt: Date? = nil,
         terminalTitle: String? = nil,
         gitBranch: String? = nil,
         gitWorktreePath: String? = nil,
@@ -746,6 +762,8 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.customDescription = customDescription
         self.customColor = customColor
         self.customEmoji = customEmoji
+        self.isPinned = isPinned
+        self.sessionActivityAt = sessionActivityAt
         self.terminalTitle = terminalTitle
         self.gitBranch = gitBranch
         self.gitWorktreePath = gitWorktreePath

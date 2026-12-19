@@ -55,6 +55,12 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
     /// with tmux's window-over-session inheritance. `nil` if unset. Free-form
     /// text so any platform-supported emoji works.
     public let customEmoji: String?
+    /// Whether this session is pinned across devices via `@ctrlx-pinned`.
+    public let isPinned: Bool
+    /// Quantized (60s bucket) tmux `#{session_activity}` timestamp.
+    /// Excluded from `Equatable`/`Hashable` so activity ticks never force
+    /// structural pane-tree rebuilds in `TmuxService`.
+    public let sessionActivityAt: Date?
 
     /// Window identifier combining session name and window index (e.g., "mysession:0")
     public var windowId: String {
@@ -86,6 +92,8 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         customDescription: String? = nil,
         customColor: RoomColor? = nil,
         customEmoji: String? = nil,
+        isPinned: Bool = false,
+        sessionActivityAt: Date? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
         tmuxServerID: String? = nil,
         tmuxSessionID: String? = nil,
@@ -113,6 +121,60 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         self.customDescription = customDescription
         self.customColor = customColor
         self.customEmoji = customEmoji
+        self.isPinned = isPinned
+        self.sessionActivityAt = sessionActivityAt
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.paneId == rhs.paneId
+            && lhs.target == rhs.target
+            && lhs.sessionName == rhs.sessionName
+            && lhs.windowIndex == rhs.windowIndex
+            && lhs.tmuxWindowId == rhs.tmuxWindowId
+            && lhs.workspaceIdentity == rhs.workspaceIdentity
+            && lhs.tmuxServerID == rhs.tmuxServerID
+            && lhs.tmuxSessionID == rhs.tmuxSessionID
+            && lhs.orbieHostID == rhs.orbieHostID
+            && lhs.paneIndex == rhs.paneIndex
+            && lhs.command == rhs.command
+            && lhs.currentPath == rhs.currentPath
+            && lhs.width == rhs.width
+            && lhs.height == rhs.height
+            && lhs.isActive == rhs.isActive
+            && lhs.paneTitle == rhs.paneTitle
+            && lhs.windowLayout == rhs.windowLayout
+            && lhs.windowName == rhs.windowName
+            && lhs.isWindowActive == rhs.isWindowActive
+            && lhs.customDescription == rhs.customDescription
+            && lhs.customColor == rhs.customColor
+            && lhs.customEmoji == rhs.customEmoji
+            && lhs.isPinned == rhs.isPinned
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(paneId)
+        hasher.combine(target)
+        hasher.combine(sessionName)
+        hasher.combine(windowIndex)
+        hasher.combine(tmuxWindowId)
+        hasher.combine(workspaceIdentity)
+        hasher.combine(tmuxServerID)
+        hasher.combine(tmuxSessionID)
+        hasher.combine(orbieHostID)
+        hasher.combine(paneIndex)
+        hasher.combine(command)
+        hasher.combine(currentPath)
+        hasher.combine(width)
+        hasher.combine(height)
+        hasher.combine(isActive)
+        hasher.combine(paneTitle)
+        hasher.combine(windowLayout)
+        hasher.combine(windowName)
+        hasher.combine(isWindowActive)
+        hasher.combine(customDescription)
+        hasher.combine(customColor)
+        hasher.combine(customEmoji)
+        hasher.combine(isPinned)
     }
 }
 
@@ -195,6 +257,14 @@ public extension PaneInfo {
         self.tmuxServerID = components.count > 17 && !components[17].isEmpty ? components[17] : nil
         self.tmuxSessionID = components.count > 21 && !components[21].isEmpty ? components[21] : nil
         self.orbieHostID = components.count > 22 ? UUID(uuidString: components[22]) : nil
+        self.isPinned = components.count > 23 && components[23] == "1"
+        let sessionEpoch = components.count > 24 ? TimeInterval(components[24]).flatMap { $0 > 0 ? $0 : nil } : nil
+        let windowEpoch = components.count > 25 ? TimeInterval(components[25]).flatMap { $0 > 0 ? $0 : nil } : nil
+        if let epoch = [sessionEpoch, windowEpoch].compactMap({ $0 }).max() {
+            self.sessionActivityAt = Self.quantizedSessionActivity(epoch)
+        } else {
+            self.sessionActivityAt = nil
+        }
         if
             components.count >= 21, !components[17].isEmpty,
             let session = UUID(uuidString: components[18]),
@@ -204,6 +274,12 @@ public extension PaneInfo {
         } else {
             self.workspaceIdentity = nil
         }
+    }
+
+    /// Quantizes tmux `#{session_activity}` Unix timestamps downward to 60s buckets
+    /// so continuous terminal output never churns pane states or Relay traffic.
+    static func quantizedSessionActivity(_ epochSeconds: TimeInterval) -> Date {
+        Date(timeIntervalSince1970: floor(epochSeconds / 60.0) * 60.0)
     }
 
     /// Creates a new PaneState from this pane's metadata.
@@ -227,6 +303,8 @@ public extension PaneInfo {
             customDescription: customDescription,
             customColor: customColor,
             customEmoji: customEmoji,
+            isPinned: isPinned ? true : nil,
+            sessionActivityAt: sessionActivityAt,
             workspaceIdentity: workspaceIdentity,
             orbieHostID: orbieHostID
         )
@@ -234,6 +312,9 @@ public extension PaneInfo {
 
     /// Updates the tmux metadata fields of an existing PaneState, preserving
     /// Claude session, terminal title, yolo mode, and other runtime state.
+    /// `sessionActivityAt` is merged separately by `MirrorWindowManager` so
+    /// activity ticks follow the cold-wakeup throttling policy instead of
+    /// triggering structural metadata diffs.
     @discardableResult
     func updateMetadata(of state: inout PaneState) -> Bool {
         if let previous = state.workspaceIdentity, !previous.isSamePane(as: workspaceIdentity) {
@@ -241,6 +322,7 @@ public extension PaneInfo {
             state = makePaneState()
             return true
         }
+        let pinnedValue: Bool? = isPinned ? true : nil
         guard
             state.target != target
             || state.sessionName != sessionName
@@ -258,6 +340,7 @@ public extension PaneInfo {
             || state.customDescription != customDescription
             || state.customColor != customColor
             || state.customEmoji != customEmoji
+            || state.isPinned != pinnedValue
             || state.workspaceIdentity != workspaceIdentity
             || state.orbieHostID != orbieHostID
         else { return false }
@@ -278,6 +361,7 @@ public extension PaneInfo {
         state.customDescription = customDescription
         state.customColor = customColor
         state.customEmoji = customEmoji
+        state.isPinned = pinnedValue
         state.workspaceIdentity = workspaceIdentity
         state.orbieHostID = orbieHostID
         return true

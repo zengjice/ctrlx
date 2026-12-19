@@ -100,7 +100,7 @@ actor WorkspaceTmuxRecovery {
         "#{window_layout}", "#{\(windowKey)}", "#{pane_id}", paneDirectoryFormat,
         "#{pane_active}", "#{\(paneKey)}", "#{\(sessionIncompleteKey)}", "#{\(windowIncompleteKey)}",
         "#{\(agentPendingKey)}", "#{pane_dead}", "#{\(placeholderDirectoryKey)}", "#{\(agentLaunchKey)}",
-        "#{\(orbieHostKey)}",
+        "#{\(orbieHostKey)}", "#{@ctrlx-pinned}",
     ].joined(separator: "\u{1f}")
 
     private func rows() async throws -> [Row] {
@@ -137,7 +137,7 @@ actor WorkspaceTmuxRecovery {
         }
         return try result.stdoutString.split(separator: "\n").map { line in
             let fields = line.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
-            guard fields.count == 24 else { throw WorkspaceRecoveryError("Incomplete tmux workspace snapshot; the previous snapshot is kept.") }
+            guard fields.count >= 24 else { throw WorkspaceRecoveryError("Incomplete tmux workspace snapshot; the previous snapshot is kept.") }
             return Row(fields: fields)
         }.filter { !$0.fields[2].hasPrefix(EditorOverride.probeSessionPrefix) }
     }
@@ -211,11 +211,13 @@ actor WorkspaceTmuxRecovery {
                 throw WorkspaceRecoveryError("Missing persistent session identity.")
             }
             func optional(_ field: Int) -> String? {
-                first.fields[field].isEmpty ? nil : first.fields[field]
+                guard field < first.fields.count else { return nil }
+                return first.fields[field].isEmpty ? nil : first.fields[field]
             }
             var session = WorkspaceRecoverySession(
                 id: sessionID, runtimeID: sessionRuntime, name: first.fields[2],
-                description: optional(4), color: optional(5), emoji: optional(6), windows: []
+                description: optional(4), color: optional(5), emoji: optional(6),
+                pinned: optional(24) == "1" ? true : nil, windows: []
             )
             if let owner = optional(23) {
                 guard let hostID = UUID(uuidString: owner) else { throw WorkspaceRecoveryError("The Orbie session has an invalid Host identity. The saved workspace has been kept.") }
@@ -421,7 +423,7 @@ actor WorkspaceTmuxRecovery {
             Self.sessionIncompleteKey,
             "1",
         ]
-        for (key, value) in [("@ctrlx-description", saved.description), ("@ctrlx-color", saved.color), ("@ctrlx-emoji", saved.emoji)] {
+        for (key, value) in [("@ctrlx-description", saved.description), ("@ctrlx-color", saved.color), ("@ctrlx-emoji", saved.emoji), ("@ctrlx-pinned", saved.pinned == true ? "1" : nil)] {
             if let value {
                 args += [";", "set-option", "-t", target, key, value]
             }

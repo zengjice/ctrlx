@@ -18,6 +18,29 @@ public struct LocalRoom: Identifiable, Sendable, Hashable {
         resourceRoom?.orbieHostID != nil || windows.contains { $0.panes.contains { $0.orbieHostID != nil } }
     }
 
+    public func isPinned(paneStates: [String: PaneState]) -> Bool {
+        if resourceRoom?.isPinned == true {
+            return true
+        }
+        return windows.contains { window in
+            window.panes.contains { pane in
+                if
+                    let state = paneStates[pane.paneId],
+                    state.sessionName == pane.sessionName,
+                    pane.workspaceIdentity == nil || state.workspaceIdentity == pane.workspaceIdentity {
+                    return state.isPinned == true
+                }
+                return pane.isPinned
+            }
+        }
+    }
+
+    public func sessionActivityAt(paneStates: [String: PaneState]) -> Date? {
+        windows.flatMap(\.panes).compactMap { pane in
+            [pane.sessionActivityAt, paneStates[pane.paneId]?.sessionActivityAt].compactMap { $0 }.max()
+        }.max()
+    }
+
     public var id: String {
         sessionName
     }

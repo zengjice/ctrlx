@@ -47,6 +47,107 @@ extension AppCoordinator {
         }
     }
 
+    func setRoomPinned(
+        _ pinned: Bool,
+        for sessionName: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        resourceSessionID: UUID? = nil
+    ) async throws {
+        let liveIdentity = tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity
+            ?? windowManager.paneStates.values.first(where: { $0.sessionName == sessionName })?.workspaceIdentity
+        let hasTmuxPanes = windowManager.paneStates.values.contains { $0.sessionName == sessionName }
+            || tmuxService.panes.contains { $0.sessionName == sessionName }
+
+        if let resourceSessionID {
+            let resource = try resourceRooms.resolve(resourceSessionID)
+            guard resource.name == sessionName else {
+                throw FileBrowserError.message("The room changed. Select it again.")
+            }
+            if hasTmuxPanes {
+                guard let liveIdentity, liveIdentity.sessionID == resourceSessionID else {
+                    throw FileBrowserError.message("The room changed. Select it again.")
+                }
+                try await windowManager.setSessionPinned(
+                    pinned,
+                    for: sessionName,
+                    expectedWorkspacePane: liveIdentity,
+                    broadcast: false
+                )
+                if resourceRooms.setPinned(pinned, id: resourceSessionID) {
+                    refreshResourceRooms()
+                }
+                await connectedViewerManager?.pushSessionStateToAll()
+                return
+            }
+            guard resourceRooms.setPinned(pinned, id: resourceSessionID) else {
+                throw FileBrowserError.message("This room is no longer available.")
+            }
+            refreshResourceRooms()
+            await connectedViewerManager?.pushSessionStateToAll()
+            return
+        }
+
+        if hasTmuxPanes {
+            try await windowManager.setSessionPinned(
+                pinned,
+                for: sessionName,
+                expectedWorkspacePane: expectedWorkspacePane,
+                broadcast: false
+            )
+            let updated: Bool = if let sessionID = expectedWorkspacePane?.sessionID ?? liveIdentity?.sessionID {
+                resourceRooms.setPinned(pinned, id: sessionID)
+            } else {
+                resourceRooms.setPinned(pinned, for: sessionName)
+            }
+            if updated {
+                refreshResourceRooms()
+            }
+            await connectedViewerManager?.pushSessionStateToAll()
+            return
+        }
+
+        if let expectedWorkspacePane {
+            guard
+                let resource = try? resourceRooms.resolve(expectedWorkspacePane.sessionID),
+                resource.name == sessionName,
+                resourceRooms.setPinned(pinned, id: resource.id)
+            else {
+                throw FileBrowserError.message("The room changed. Select it again.")
+            }
+        } else {
+            guard resourceRooms.setPinned(pinned, for: sessionName) else {
+                throw FileBrowserError.message("This room is no longer available.")
+            }
+        }
+        refreshResourceRooms()
+        await connectedViewerManager?.pushSessionStateToAll()
+    }
+
+    func setCLISessionPinned(_ pinned: Bool, sessionId: String?, paneId: String?) async throws {
+        if
+            let sessionId,
+            await !tmuxService.sessionExists(named: sessionId),
+            let resourceRoom = resourceRooms.availableSessions.first(where: { $0.name == sessionId }) {
+            try await setRoomPinned(
+                pinned,
+                for: resourceRoom.name,
+                resourceSessionID: resourceRoom.id
+            )
+            return
+        }
+        let resolvedSession = try await Self.resolveSessionTarget(
+            sessionId: sessionId,
+            paneId: paneId,
+            tmux: tmuxService,
+            method: "session.set_pinned"
+        )
+        try await setRoomPinned(
+            pinned,
+            for: resolvedSession.info.sessionName,
+            expectedWorkspacePane: resolvedSession.identity
+        )
+    }
+
     func handleResourceTab(_ request: ResourceTabRequest) async throws -> ResourceTabResponse {
         let session = try resourceRooms.reserve(request.sessionID)
         defer {

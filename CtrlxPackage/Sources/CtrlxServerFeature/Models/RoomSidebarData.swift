@@ -12,6 +12,7 @@ struct RoomSidebarData: Equatable, Sendable {
     let customDescription: String?
     let customColor: RoomColor?
     let customEmoji: String?
+    let isPinned: Bool
     let progress: TerminalProgressState?
     let telemetry: SessionTelemetry?
     let permissionMode: String?
@@ -33,6 +34,7 @@ struct RoomSidebarData: Equatable, Sendable {
         self.customDescription = primary?.customDescription
         self.customColor = primary?.customColor
         self.customEmoji = primary?.customEmoji
+        self.isPinned = session.isPinned(paneStates: paneStates)
         self.progress = states.effectiveProgress
         self.telemetry = includeTelemetry ? representative?.telemetry : nil
         self.permissionMode = includeTelemetry ? representative?.permissionMode : nil
@@ -50,6 +52,7 @@ struct RoomSidebarData: Equatable, Sendable {
         self.customDescription = session.customDescription
         self.customColor = session.customColor
         self.customEmoji = session.customEmoji
+        self.isPinned = session.isPinned
         self.progress = states.effectiveProgress
         self.telemetry = nil
         self.permissionMode = nil
