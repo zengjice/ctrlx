@@ -371,7 +371,7 @@
   }
   function renderInput(row) {
     const model = row.model, text = model.text;
-    if (!document.documentElement.classList.contains('agent-chat') || !['codex', 'traex'].includes(model.source?.pluginID)) {
+    if (!['codex', 'traex'].includes(model.source?.pluginID)) {
       row.user.textContent = text;
       return;
     }
@@ -465,8 +465,7 @@
   function previewCard(source, language, row, kind, isDocument = false, renderSource = source) {
     const diagramIndex = kind === 'mermaid' ? row.diagramCount++ : 0;
     const { card, header, pre, copy, highlight } = codeBlock(source, language, row, true);
-    const agentChat = document.documentElement.classList.contains('agent-chat');
-    const maxHeight = agentChat ? 720 : 480;
+    const maxHeight = 720;
     const modal = mobileChat() ? resourceShell(card, row, kind === 'html' ? 'Webpage' : 'Diagram') : null;
     if (kind === 'html') card.classList.add('html-card');
     const options = menu("Preview options");
@@ -540,10 +539,8 @@
       if (kind === "html") {
         // Measure viewport-relative layouts (e.g. 100vh) at reading size,
         // keeping the loading placeholder stable until the document is ready.
-        if (agentChat) {
-          preview.style.setProperty('--initial-frame-height', maxHeight + 'px');
-          preview.style.height ||= '60px';
-        }
+        preview.style.setProperty('--initial-frame-height', maxHeight + 'px');
+        preview.style.height ||= '60px';
         widget = OrbieWidgets.createWidget({
           container: preview,
           code: OrbieWidgets.prepareDocument(renderSource, isDocument),
@@ -630,7 +627,7 @@
       if (visible) run();
       else if (kind === "html" && started) {
         // Keep scroll position stable when a tall frame is released above the viewport.
-        if (agentChat && widget?.iframe) preview.style.height = widget.iframe.style.height;
+        if (widget?.iframe) preview.style.height = widget.iframe.style.height;
         stop();
         row.widgets.delete(card);
         preview.replaceChildren();
@@ -825,7 +822,6 @@
     const deferred = new Map();
     let observer;
     function whenNear(elements, load) {
-      if (!agentChat) return load();
       if (!observer) {
         observer = new IntersectionObserver(entries => {
           for (const entry of entries) if (entry.isIntersecting) deferred.get(entry.target)?.();
@@ -884,7 +880,7 @@
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
     update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = []) {
-      const agentChat = document.documentElement.classList.contains('agent-chat');
+      const eagerLayout = document.documentElement.classList.contains('eager-layout');
       const inputPreviews = new Set(inputPreviewIDs);
       const firstID = root.firstElementChild?.dataset.messageId;
       const prepends = firstID && messages.findIndex(message => message.id === firstID) > 0;
@@ -934,7 +930,7 @@
         if(!previous || previous.text !== model.text || previous.source?.pluginID !== model.source?.pluginID || previousPreview !== row.inputPreview) renderInput(row);
         if(row.author.textContent !== "\u2726 " + title) row.author.textContent = "\u2726 " + title;
         if (!previous || previous.answer !== model.answer || JSON.stringify(previous.answerSegmentStarts) !== JSON.stringify(model.answerSegmentStarts)) {
-          if(agentChat || row.visible) renderAnswer(row);
+          if (eagerLayout || row.visible) renderAnswer(row);
           else {
             row.cleanup.forEach(fn => fn());
             row.cleanup = [];

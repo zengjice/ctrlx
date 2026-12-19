@@ -17,6 +17,7 @@
         @State private var roomStore = RoomStore()
         @State private var dashboardStore = DashboardStore()
         @State private var fileWorkspaces = IOSFileBrowserWorkspaceStore()
+        @State private var agentModelSwitches = AgentModelSwitches()
         @State private var initializationError: String?
         @State private var foregroundBadgeHosts: Set<String> = []
         @State private var shareInbox = IOSShareInbox.shared
@@ -38,6 +39,7 @@
                     if settings.isPaired {
                         MainView()
                             .environment(connectionManager)
+                            .environment(\.agentModelSwitches, agentModelSwitches)
                             .safeAreaInset(edge: .top, spacing: 0) {
                                 DashboardQuotaRecoveryBanner(store: dashboardStore)
                             }
@@ -329,6 +331,7 @@
         @Environment(IOSSettings.self) private var settings
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(RoomStore.self) private var roomStore
+        @Environment(\.agentModelSwitches) private var agentModelSwitches
 
         @State private var roomsNavigationPath = NavigationPath()
         @State private var notificationNavigationIssue: String?
@@ -392,17 +395,7 @@
                 openWorkflowNotification()
                 completeNotificationSheetDismissal()
             }) { destination in
-                if let host = settings.pairedHosts.first(where: { $0.id == destination.pairID }) {
-                    IOSOrbieChatView(
-                        host: host,
-                        initialConversation: destination.conversationID,
-                        expectedHostID: destination.hostID,
-                        openSession: { orbieSessionDestination = $0 },
-                        openWorkflows: { opensWorkflowsAfterOrbie = true }
-                    )
-                    .id(destination.id)
-                    .preferredColorScheme(settings.appearanceMode.colorScheme)
-                }
+                orbieChatSheet(for: destination)
             }
             .alert("Cannot Open Tab", isPresented: .init(get: { notificationNavigationIssue != nil }, set: {
                 if !$0 {
@@ -503,6 +496,24 @@
                 }
             }
             .environment(\.agentWorkflowNavigation, workflowNavigation)
+        }
+
+        @ViewBuilder
+        private func orbieChatSheet(for destination: OrbieChatNavigation) -> some View {
+            if let host = settings.pairedHosts.first(where: { $0.id == destination.pairID }) {
+                IOSOrbieChatView(
+                    host: host,
+                    initialConversation: destination.conversationID,
+                    expectedHostID: destination.hostID,
+                    openSession: { orbieSessionDestination = $0 },
+                    openWorkflows: { opensWorkflowsAfterOrbie = true }
+                )
+                .id(destination.id)
+                .environment(\.agentModelSwitches, agentModelSwitches)
+                .environment(\.agentChatQuickPhrases, settings.quickPhrases)
+                .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
         }
 
         private func openWorkflowNotification() {

@@ -83,7 +83,7 @@
             let actual = try await web.evaluateJavaScript("[...document.querySelectorAll('.user')].slice(0,5).map(element=>element.textContent)") as? [String]
             #expect(actual == literal)
             let count = try await web.evaluateJavaScript("document.querySelectorAll('.skill').length") as? Int
-            #expect(count == (agentChat && ["codex", "traex"].contains(plugin) ? 1 : 0))
+            #expect(count == (["codex", "traex"].contains(plugin) ? 1 : 0))
             #expect(try await bool(web, "!window.skillExecuted && !document.querySelector('.user img,.user script,.user iframe')"))
         }
 
@@ -119,9 +119,10 @@
         }
 
         @Test(arguments: [390.0, 1_000.0], [false, true])
-        func agentReplyBubblesKeepParagraphsTogetherAndLeaveOrbieUnchanged(width: Double, plain: Bool) async throws {
+        func replyBubbleStyleIsIndependentOfSharedCapabilities(width: Double, plain: Bool) async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer()
+            #expect(renderer.plainReplies == true)
             renderer.plainReplies = plain
             renderer.update(messages: [.init(id: UUID(), text: "请检查这个修改。", answer: "已经完成检查。\n\n- 保留原生 Agent 会话\n- 草稿不会自动发送"), .init(id: UUID(), text: "Continue", answer: nil, issue: "Sign-in expired", recovery: .init(retryMessageID: UUID(), phase: .restarting))], title: "Development", dark: false)
             renderer.start()
@@ -689,9 +690,30 @@
             #expect(height == 720)
         }
 
+        @Test(arguments: [24, 25])
+        func eagerLayoutAppliesOnlyUpToTwentyFourMessages(count: Int) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = false
+            renderer.mobileResources = true
+            let messages = (0..<count).map { RichChatMessage(id: UUID(), text: "Q\($0)", answer: "A\($0)") }
+            renderer.update(messages: messages, title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('article').length===\(count)")
+            let classes = try #require(try await web.evaluateJavaScript("({eager: document.documentElement.classList.contains('eager-layout'), mobile: document.documentElement.classList.contains('mobile-chat'), plain: document.documentElement.classList.contains('agent-chat')})") as? [String: Bool])
+            #expect(classes["eager"] == (count <= RichChatRenderer.eagerLayoutLimit))
+            #expect(classes["mobile"] == true)
+            #expect(classes["plain"] == false)
+        }
+
         private func checkDocumentSize(mode: String, height: Int, width: Double, agentChat: Bool) async throws {
             _ = NSApplication.shared
-            let limit = agentChat ? 720 : 480
+            let limit = 720
             let source = """
             <!doctype html><html><head><style>body { margin:24px; } #total { height:\(height)px;display:flex;align-items:flex-end; }</style></head>
             <body><main id="total"><span id="bottom">Bottom content</span></main></body></html>
@@ -1294,6 +1316,7 @@
             renderer.start()
             let web = try #require(renderer.webView)
             let window = mount(web)
+            window.setContentSize(.init(width: 900, height: 2_800))
             defer { renderer.stop()
                 window.close()
             }

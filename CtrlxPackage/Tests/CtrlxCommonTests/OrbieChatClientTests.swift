@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxEncryption
 import CtrlxNetworking
 import Dependencies
@@ -253,5 +254,71 @@ struct OrbieChatClientTests {
         #expect(try store.synchronize(host: "A", snapshot: current, requested: "old") == "new")
         #expect(store.draft(host: "A", conversation: "new").text == "New\n\nOld")
         #expect(store.draft(host: "A", conversation: "new").attempt == b)
+    }
+
+    @Test
+    func negotiationResetsAcrossGenerationHostChangeAndDowngrade() {
+        let negotiation = OrbieChatNegotiation()
+        let hostA = UUID(), hostB = UUID(), gen1 = UUID(), gen2 = UUID()
+        var modern = OrbieChatSnapshot(hostID: hostA)
+        modern.sharedChatVersion = AgentChatWire.version
+        modern.capabilities = [.readOnlyHistory]
+        negotiation.record(snapshot: modern, generation: gen1)
+        #expect(negotiation.supports(.readOnlyHistory) && !negotiation.supports(.writeControls))
+
+        negotiation.resetIfNeeded(generation: gen1)
+        #expect(negotiation.supports(.readOnlyHistory))
+        negotiation.resetIfNeeded(generation: gen2)
+        #expect(!negotiation.isNegotiated && !negotiation.supports(.readOnlyHistory))
+
+        negotiation.record(snapshot: modern, generation: gen2)
+        let legacyB = OrbieChatSnapshot(hostID: hostB)
+        negotiation.record(snapshot: legacyB, generation: gen2)
+        #expect(!negotiation.isNegotiated)
+
+        negotiation.record(snapshot: modern, generation: gen2)
+        var downgraded = OrbieChatSnapshot(hostID: hostA)
+        downgraded.sharedChatVersion = nil
+        negotiation.record(snapshot: downgraded, generation: gen2)
+        #expect(!negotiation.isNegotiated)
+    }
+
+    @Test
+    func negotiationIsRecordedChecksGenerationIncludingLocalNil() {
+        let negotiation = OrbieChatNegotiation()
+        let hostID = UUID(), gen1 = UUID(), gen2 = UUID()
+        let snapshot = OrbieChatSnapshot(hostID: hostID)
+        #expect(!negotiation.isRecorded(for: nil))
+        #expect(!negotiation.isRecorded(for: gen1))
+
+        negotiation.record(snapshot: snapshot, generation: nil)
+        #expect(negotiation.isRecorded(for: nil))
+        #expect(!negotiation.isRecorded(for: gen1))
+
+        negotiation.record(snapshot: snapshot, generation: gen1)
+        #expect(negotiation.isRecorded(for: gen1))
+        #expect(!negotiation.isRecorded(for: gen2))
+        #expect(!negotiation.isRecorded(for: nil))
+    }
+
+    @Test
+    func endpointTextReassemblesAndVerifiesChunks() async throws {
+        let hostID = UUID()
+        let full = "Hello 🌍 " + String(repeating: "a", count: AgentChatWire.textChunkBytes + 25)
+        let data = Data(full.utf8)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let reference = AgentChatTextReference(messageID: UUID(), part: .answer, byteCount: data.count, sha256: digest)
+        let endpoint = OrbieChatEndpoint.local { request in
+            guard case let .chat("orbie", .text(ref, offset)) = request.operation, ref == reference else {
+                throw AgentWorkflowError("unexpected")
+            }
+            let end = min(data.count, offset + AgentChatWire.textChunkBytes)
+            let chunk = String(decoding: data[offset..<end], as: UTF8.self)
+            var response = OrbieChatResponse(hostID: hostID)
+            response.text = .init(reference: reference, offset: offset, text: chunk, nextOffset: end < data.count ? end : nil)
+            return response
+        }
+        let loaded = try await endpoint.text(reference, conversationID: "orbie", hostID: hostID, historySource: .saved)
+        #expect(loaded == full)
     }
 }

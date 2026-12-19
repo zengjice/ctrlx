@@ -164,6 +164,7 @@
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
         @ObservationIgnored let agentModelDisplayCache = AgentModelDisplayCache()
         @ObservationIgnored let agentModelSwitches = AgentModelSwitches()
+        @ObservationIgnored let localOrbieDrafts = ChatDrafts(namespace: "orbie.local.chat.draft.")
         let agentModelPreferences: AgentModelPreferences
         let agentNotes = AgentNotesStore()
         @ObservationIgnored private lazy var notesCLI = RoomNotesCLIService(store: agentNotes, rooms: { [weak self] in self?.resourceRooms.availableSessions ?? [] }, roomForPane: { [weak self] pane in self?.windowManager.paneStates[pane]?.workspaceIdentity?.sessionID })

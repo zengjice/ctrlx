@@ -166,6 +166,7 @@ extension AppCoordinator {
         })
         await orbie?.refresh(inspect: false)
         await orbiters.loadAssociations()
+        await configureLocalOrbieDrafts(orbiters: orbiters)
         orbieDelegationTask?.cancel()
         orbieDelegationTask = Task { [weak self] in
             for await _ in await messages.store.changes() {

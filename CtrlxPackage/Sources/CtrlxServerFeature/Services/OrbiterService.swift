@@ -20,12 +20,34 @@ final class OrbiterService {
     private(set) var recoveryIssues: [AgentID: String] = [:]
     private(set) var issue: String?
     private(set) var occupancy: [AgentID: String] = [:]
+    struct LocalDraftAccess {
+        let text: @MainActor (String) -> String
+        let hasAttachments: @MainActor (String) -> Bool
+        let hasUnconfirmedAttempt: @MainActor (String) -> Bool
+        let initializeInitial: @MainActor (String, UUID, String) -> Void
+        let migrateKey: @MainActor (String, String) -> Void
+        let consumeInitial: @MainActor (String, String) -> Void
+    }
+
     var draft = OrbiterDraft()
     var drafts: [String: String] = [:]
+    @ObservationIgnored var localDraftAccess: LocalDraftAccess?
+
+    func effectiveLocalDraft(for id: String) -> String {
+        localDraftAccess?.text(id) ?? drafts[id] ?? ""
+    }
+
+    func hasLocalAttachments(for id: String) -> Bool {
+        localDraftAccess?.hasAttachments(id) ?? false
+    }
+
+    func hasUnconfirmedLocalAttempt(for id: String) -> Bool {
+        localDraftAccess?.hasUnconfirmedAttempt(id) ?? false
+    }
 
     @ObservationIgnored private let store: OrbiterStore
     @ObservationIgnored private let recovery: AgentRoleRecovery?
-    @ObservationIgnored private let interaction: AgentMessageService
+    @ObservationIgnored let interaction: AgentMessageService
     @ObservationIgnored private let enabled: () -> Bool
     @ObservationIgnored private let forkSource: () async throws -> AgentWorkflowInstance
     @ObservationIgnored private let placeAssociated: (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
@@ -104,7 +126,8 @@ final class OrbiterService {
         return loaded && historyAgentID == selection && !Task.isCancelled
     }
 
-    func availability(_ record: OrbiterRecord) -> String? {
+    /// Role-level blocks independent of whether the terminal composer has a draft or is busy.
+    func roleAvailability(_ record: OrbiterRecord) -> String? {
         guard enabled() else { return "Enable Orbie on this Mac before sending messages." }
         if let id = record.agentID, let issue = recoveryIssues[id] {
             return issue
@@ -116,6 +139,14 @@ final class OrbiterService {
         if let issue = current.capabilityIssue {
             return issue
         }
+        return nil
+    }
+
+    func availability(_ record: OrbiterRecord) -> String? {
+        if let block = roleAvailability(record) {
+            return block
+        }
+        guard let current = currentInstance(record) else { return "This Orbiter is unavailable. Open its tab to check startup or recovery." }
         if let issue = occupancy[current.agentID] {
             return issue
         }
@@ -269,12 +300,16 @@ final class OrbiterService {
     private func launchOrbiter(_ creation: OrbiterCreation, resetDraft: Bool) async throws -> String {
         guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
         let text = creation.initialInput ?? ""
-        var record = OrbiterRecord(creation: creation, sourceAgentID: creation.forkSource?.agentID, draft: text)
+        var record = OrbiterRecord(creation: creation, sourceAgentID: creation.forkSource?.agentID, draft: localDraftAccess == nil ? text : "")
         if !text.isEmpty {
             record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
         }
         updated.agents.append(record)
-        drafts[record.id] = text
+        if let localDraftAccess {
+            localDraftAccess.initializeInitial(record.id, creation.id, text)
+        } else {
+            drafts[record.id] = text
+        }
         try await persist(updated)
         return try await finishLaunch(record, resetDraft: resetDraft)
     }
@@ -288,6 +323,9 @@ final class OrbiterService {
             record.agentID = record.pane.map { AgentID(hostID: hostID, paneID: $0.paneID) }
             record.retainChatID(oldKey)
             drafts[record.id] = drafts.removeValue(forKey: oldKey)
+            if record.id != oldKey {
+                localDraftAccess?.migrateKey(oldKey, record.id)
+            }
             try await replace(record, previousID: oldKey)
             if resetDraft {
                 draft = OrbiterDraft()
@@ -330,18 +368,35 @@ final class OrbiterService {
     func send(_ id: String) async throws {
         let record = record(forChatID: id)
         let task = record?.messageIDs.isEmpty == true ? record?.creation?.vocabularyTask : nil
-        try await send(id, text: drafts[id] ?? "", messageID: task?.messageID ?? UUID(), consumesDraft: true)
+        try await send(id, text: effectiveLocalDraft(for: id), messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
-    func send(_ id: String, text: String, messageID: UUID, expected: AgentWorkflowInstance? = nil, consumesDraft: Bool = false, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil, delegationParent: UUID? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
+    func send(
+        _ id: String,
+        text: String,
+        messageID: UUID,
+        expected: AgentWorkflowInstance? = nil,
+        expectedCreationID: UUID? = nil,
+        consumesDraft: Bool = false,
+        automaticRetryOf: UUID? = nil,
+        inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        delegationParent: UUID? = nil,
+        useNativeChat: Bool = false,
+        allowsFollowUp: Bool = false,
+        expectedParentMessageID: UUID? = nil,
+        validate: (@Sendable () async throws -> Void)? = nil
+    ) async throws {
         try await begin()
         defer { finishOperation() }
         if let saved = try await interaction.store.message(messageID) {
-            guard agents.contains(where: { $0.id == id && $0.messageIDs.contains(messageID) }), saved.text == text else {
+            let owned = agents.contains { agent in
+                agent.id == id && (agent.messageIDs.contains(messageID) || saved.followUpTo.map { agent.messageIDs.contains($0) } == true)
+            }
+            guard owned, saved.text == text else {
                 throw AgentWorkflowError("This send request belongs to another message or conversation.")
             }
             if let expected {
-                guard saved.instance.matchesConversation(expected) || saved.instance.matchesBinding(expected), saved.instance.workingDirectory == expected.workingDirectory else {
+                guard saved.instance.matchesSavedReceiptTarget(expected) else {
                     throw AgentWorkflowError("This send request belongs to another conversation.")
                 }
             }
@@ -352,29 +407,71 @@ final class OrbiterService {
         }
         try await reconcile(inspect: true)
         guard var record = agents.first(where: { $0.id == id }) else { throw AgentWorkflowError("Orbiter not found.") }
-        if record.messageIDs.isEmpty, let task = record.creation?.vocabularyTask {
+        if let expectedCreationID, record.creation?.id != expectedCreationID {
+            throw AgentWorkflowError("The Orbiter binding changed. Reload before sending.")
+        }
+        let isVocabularyFirst = record.messageIDs.isEmpty && record.creation?.vocabularyTask != nil
+        if isVocabularyFirst, let task = record.creation?.vocabularyTask {
             guard messageID == task.messageID, text == VocabularyOrbiterTask.prompt else {
                 throw AgentWorkflowError("This built-in task has a fixed initial message. Start a new collection for different words or instructions.")
             }
         }
-        if let issue = availability(record) {
-            throw AgentWorkflowError(issue)
+        guard let current = currentInstance(record) else {
+            throw AgentWorkflowError(availability(record) ?? "Orbiter not found.")
         }
-        guard let current = currentInstance(record) else { throw AgentWorkflowError("Orbiter not found.") }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard consumesDraft || automaticRetryOf != nil || text.utf8.count <= OrbieChatWire.maximumInputBytes else { throw AgentWorkflowError("Enter a message no larger than 32 KB.") }
         if let expected {
-            guard current.matchesConversation(expected) || current.matchesBinding(expected), current.workingDirectory == expected.workingDirectory else {
+            guard current.matchesExpectedSendTarget(expected) else {
                 throw AgentWorkflowError("The Orbiter conversation changed. Refresh before sending.")
             }
         }
+        if let parentID = expectedParentMessageID {
+            guard allowsFollowUp, delegationParent == nil, automaticRetryOf == nil, !isVocabularyFirst else {
+                throw AgentWorkflowError("Follow-ups are only allowed for explicit interactive messages.")
+            }
+            if let block = roleAvailability(record) {
+                throw AgentWorkflowError(block)
+            }
+            guard
+                !current.conversationID.isEmpty,
+                record.messageIDs.last == parentID,
+                try await interaction.store.followUpParent(for: current.agentID, following: current)?.id == parentID else {
+                throw AgentWorkflowError("The previous message finished or cannot take follow-ups. Refresh before sending.")
+            }
+            guard current.readiness == .busy else {
+                throw AgentWorkflowError("The previous message is no longer running. Refresh before sending.")
+            }
+            var followUp = AgentMessage(id: messageID, instance: current, text: text)
+            followUp.chatDelivery = .followUp
+            followUp.followUpTo = parentID
+            followUp.prompt = text
+            try await interaction.send(followUp, inputClaim: inputClaim, useNativeChat: useNativeChat && current.pluginID == "codex", validate: validate)
+            return
+        }
+        let nativeCodex = useNativeChat && !isVocabularyFirst && delegationParent == nil && current.pluginID == "codex"
+        if nativeCodex {
+            if let block = roleAvailability(record) {
+                throw AgentWorkflowError(block)
+            }
+            if let issue = occupancy[current.agentID] {
+                throw AgentWorkflowError(issue)
+            }
+        } else if let issue = availability(record) {
+            throw AgentWorkflowError(issue)
+        }
         if delegationParent != nil {
             guard let expected, expected.matchesBinding(current) else { throw AgentWorkflowError("The delegated Agent process or conversation changed.") }
+            if hasUnconfirmedLocalAttempt(for: id) {
+                throw AgentWorkflowError("Review the unconfirmed Orbiter send before delegating.")
+            }
+            let currentDraft = effectiveLocalDraft(for: id)
+            let hasAttachments = hasLocalAttachments(for: id)
             if consumesDraft {
-                guard record.messageIDs.isEmpty, record.creation?.delegatedMessageID == messageID, drafts[id] == text else {
+                guard record.messageIDs.isEmpty, record.creation?.delegatedMessageID == messageID, currentDraft == text, !hasAttachments else {
                     throw AgentWorkflowError("The first Orbiter draft changed. Nothing was sent.")
                 }
-            } else if let draft = drafts[id], !draft.isEmpty {
+            } else if !currentDraft.isEmpty || hasAttachments {
                 throw AgentWorkflowError("Review the unsent Orbiter draft before delegating.")
             }
         }
@@ -383,11 +480,17 @@ final class OrbiterService {
         }
         var message = AgentMessage(id: messageID, instance: current, text: text)
         message.retryOf = automaticRetryOf
+        if allowsFollowUp, delegationParent == nil, automaticRetryOf == nil, !isVocabularyFirst {
+            message.allowsFollowUp = true
+        }
         record.messageIDs.append(message.id)
         try await replace(record)
-        try await interaction.send(message, inputClaim: inputClaim, validate: validate)
-        if consumesDraft, try await interaction.store.message(message.id)?.status != .failed, drafts[id] == text {
-            drafts[id] = ""
+        try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
+        if consumesDraft, try await interaction.store.message(message.id)?.status != .failed {
+            if drafts[id] == text {
+                drafts[id] = ""
+            }
+            localDraftAccess?.consumeInitial(id, text)
         }
         try await reconcile(inspect: false)
     }
@@ -448,6 +551,7 @@ final class OrbiterService {
         let oldKey = OrbiterRecord(agentID: old).id
         guard record.id != oldKey else { return }
         drafts[record.id] = drafts.removeValue(forKey: oldKey) ?? record.draft
+        localDraftAccess?.migrateKey(oldKey, record.id)
         if historyAgentID == oldKey {
             historyAgentID = record.id
         }
@@ -477,6 +581,7 @@ final class OrbiterService {
                 record.retainChatID(oldKey)
                 if record.id != oldKey {
                     drafts[record.id] = drafts.removeValue(forKey: oldKey)
+                    localDraftAccess?.migrateKey(oldKey, record.id)
                 }
             }
             if inspect, let id = record.agentID, let recovery {

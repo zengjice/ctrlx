@@ -3,19 +3,24 @@ import CtrlxNetworking
 import Foundation
 
 enum AgentMessagePresentation {
-    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool, waitingForUser: [AgentWorkflowInstance] = []) -> RichChatMessage {
+    private static func actions(
+        for message: AgentMessage,
+        rawAnswer: String?,
+        agentTitles: [String: String],
+        offersGiveToOrbie: Bool
+    ) -> [RichChatMessage.Action] {
         var actions: [RichChatMessage.Action] = []
-        if message.answer != nil {
+        if let rawAnswer {
             actions.append(.init(id: "copy", title: "Copy Reply"))
-            if offersGiveToOrbie {
+            if offersGiveToOrbie, message.answer != nil {
                 actions.append(.init(id: "give", title: "Give to Orbie…"))
             }
-            for id in OrbieAgentCatalog.candidates(in: message.answer ?? "") {
+            for id in OrbieAgentCatalog.candidates(in: rawAnswer) {
                 if let title = agentTitles[id] {
                     actions.append(.init(id: "orbiter:\(id)", title: title))
                 }
             }
-            for id in OrbieAgentCatalog.workflowCandidates(in: message.answer ?? "") {
+            for id in OrbieAgentCatalog.workflowCandidates(in: rawAnswer) {
                 actions.append(.init(id: "workflow:\(id.uuidString)", title: "Open Suggested Workflow"))
             }
         }
@@ -30,8 +35,62 @@ enum AgentMessagePresentation {
         if message.isPending {
             actions.append(.init(id: "stop", title: "Stop Waiting"))
         }
+        return actions
+    }
+
+    private static func userText(for message: AgentMessage) -> String {
         let text = message.summaryOf == nil ? message.text : "Requested summary of delegated replies"
-        return .init(id: message.id, text: message.retryOf == nil ? text : "", answer: message.answer.map(OrbieAgentCatalog.displayAnswer), activity: (message.activity ?? []).map(\.text), pending: message.isPending, issue: message.issue, actions: actions, activityIDs: message.activity?.map(\.id), source: .init(message.instance), completionTurn: message.completionTurn, recovery: message.recovery, delegationReports: message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) })
+        return message.retryOf == nil ? text : ""
+    }
+
+    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool, waitingForUser: [AgentWorkflowInstance] = []) -> RichChatMessage {
+        let rawAnswer = message.answer
+        let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie)
+        let reports = message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) }
+        return .init(
+            id: message.id,
+            text: userText(for: message),
+            answer: rawAnswer.map(OrbieAgentCatalog.displayAnswer),
+            activity: (message.activity ?? []).map(\.text),
+            pending: message.isPending,
+            issue: message.issue,
+            actions: actions,
+            activityIDs: message.activity?.map(\.id),
+            source: .init(message.instance),
+            completionTurn: message.completionTurn,
+            recovery: message.recovery,
+            delegationReports: reports
+        )
+    }
+
+    /// Overlay role metadata onto a native history row verified to belong to `message`.
+    static func decorate(
+        _ row: RichChatMessage,
+        saved message: AgentMessage,
+        agentTitles: [String: String],
+        offersGiveToOrbie: Bool,
+        waitingForUser: [AgentWorkflowInstance] = []
+    ) -> RichChatMessage {
+        let rawAnswer = row.answer ?? message.answer
+        let rawStarts = row.answer != nil ? row.answerSegmentStarts : nil
+        let transformed = rawAnswer.map { AgentChatHistory.transformAnswer($0, starts: rawStarts, transform: OrbieAgentCatalog.displayAnswer) }
+        let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie)
+        let reports = message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) }
+        return .init(
+            id: message.id,
+            text: userText(for: message),
+            answer: transformed?.text,
+            answerSegmentStarts: transformed?.segmentStarts,
+            activity: row.activity,
+            pending: message.isPending,
+            issue: message.issue ?? row.issue,
+            actions: actions,
+            activityIDs: row.activityIDs,
+            source: row.source,
+            completionTurn: message.completionTurn ?? row.completionTurn,
+            recovery: message.recovery,
+            delegationReports: reports
+        )
     }
 }
 
@@ -47,5 +106,34 @@ enum AgentMessageFileContext {
             throw AgentWorkflowError("The reply’s original Agent workspace is unavailable or changed. Restore its original conversation before opening this file.")
         }
         return context
+    }
+}
+
+extension AgentWorkflowInstance {
+    /// Matches exact live binding and directory. Empty conversation IDs match only
+    /// on both sides for engines that create their native conversation on first input.
+    func matchesExpectedSendTarget(_ expected: Self) -> Bool {
+        guard workingDirectory == expected.workingDirectory else { return false }
+        if conversationID.isEmpty, expected.conversationID.isEmpty {
+            return AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: pluginID)
+                && matchesProcess(expected)
+        }
+        guard !conversationID.isEmpty, !expected.conversationID.isEmpty else { return false }
+        return matchesBinding(expected)
+    }
+
+    /// Matches a persisted delivery's recorded binding for same-UUID resend or receipt
+    /// checks across first-input conversation binding, restart, or pane resume.
+    func matchesSavedReceiptTarget(_ expected: Self) -> Bool {
+        guard hostID == expected.hostID, pluginID == expected.pluginID, workingDirectory == expected.workingDirectory else {
+            return false
+        }
+        if matchesBinding(expected) || matchesConversation(expected) {
+            return true
+        }
+        if expected.conversationID.isEmpty, matchesProcess(expected) {
+            return true
+        }
+        return !conversationID.isEmpty && conversationID == expected.conversationID
     }
 }

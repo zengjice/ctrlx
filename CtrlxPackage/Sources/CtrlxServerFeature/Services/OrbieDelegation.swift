@@ -263,10 +263,12 @@ extension OrbieManagementService {
             } else {
                 guard
                     record.creation?.pluginID == current.pluginID, record.creation?.delegatedMessageID == link.messageID, record.messageIDs.isEmpty,
-                    orbiters.drafts[record.id] == text else { throw AgentWorkflowError("The new Orbiter or its first draft changed.") }
+                    !orbiters.hasUnconfirmedLocalAttempt(for: record.id),
+                    !orbiters.hasLocalAttachments(for: record.id),
+                    orbiters.effectiveLocalDraft(for: record.id) == text else { throw AgentWorkflowError("The new Orbiter or its first draft changed.") }
             }
             try await store.bindDelegation(parentID: parentID, messageID: link.messageID, caller: caller, target: current)
-            if existing, let draft = orbiters.drafts[record.id], !draft.isEmpty {
+            if existing, orbiters.hasUnconfirmedLocalAttempt(for: record.id) || orbiters.hasLocalAttachments(for: record.id) || !orbiters.effectiveLocalDraft(for: record.id).isEmpty {
                 throw AgentWorkflowError("The Orbiter has an unsent draft. Review it in the Orbiter panel before delegating.")
             }
             if let issue = orbiters.availability(record) {

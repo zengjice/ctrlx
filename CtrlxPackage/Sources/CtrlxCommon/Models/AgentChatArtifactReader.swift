@@ -5,7 +5,17 @@ import Foundation
 /// Share only the bytes in flight. Each reference still verifies its own workspace
 /// and revision before and after the transfer.
 @MainActor
-final class AgentChatArtifactReader {
+final public class AgentChatArtifactReader {
+    public init() { }
+
+    public static func isSupported(path: String, html: Bool) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if html {
+            return ["html", "htm"].contains(ext) || RichChatHTMLResource.supports(path: path)
+        }
+        return TerminalArtifactPreview.isImage(path: path) || ext == "svg"
+    }
+
     private struct Key: Equatable {
         let messageID: UUID
         let instance: AgentWorkflowInstance
@@ -17,7 +27,7 @@ final class AgentChatArtifactReader {
 
     private var readers: [UUID: (key: Key, task: Task<Data, Error>)] = [:]
 
-    func load(_ path: String, messageID: UUID, instance: AgentWorkflowInstance, context: RepositoryFileContext, source: FileBrowserSource) async throws -> Data {
+    public func load(_ path: String, messageID: UUID, instance: AgentWorkflowInstance, context: RepositoryFileContext, source: FileBrowserSource) async throws -> Data {
         let entry = try await TerminalFileDestination.repositoryEntry(path: path, context: context, source: source)
         let expected: FileBrowserKind = TerminalArtifactPreview.isImage(path: path) ? .image : .text
         guard entry.kind == expected else { throw FileBrowserError.message("This file cannot be previewed in Chat.") }

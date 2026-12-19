@@ -2809,15 +2809,41 @@ alias retains it.
 
 The title opens the searchable Orbie/Orbiter switcher. At widths of at least
 840 points, the optional conversation sidebar offers the same selection. The
-terminal control and native options menu occupy the top right; model and
-reasoning selection use the accent-colored compact control in the composer.
-Earlier Messages, Newer Messages and Back to Latest Messages use the existing
-bounded history pages. Continuing from an older page sends through the original
-role service, then returns to the latest page if that conversation is still selected.
-Reply/status growth follows only while the previous viewport was at the bottom;
-reading earlier messages is not interrupted. Drafts and undo remain isolated by
-role. The Orbiters management sheet keeps its own history selection and cursor,
-so browsing its messages does not navigate the chat window.
+terminal control and native options menu occupy the top right. All four role
+chat entry points (`MacOrbiePanelView`, `MacOrbitersView`,
+`MacRemoteOrbieChatView` and `IOSOrbieChatView`) now render through the shared
+`OrbieChatShell` and `ChatConversationView` kernel with the unified `Model · Effort`
+button, `ChatModelPicker`, `AgentChatInputTools` (attachments, voice correction,
+quick phrases and refresh; `/` commands and arrow navigation stay Tab-only),
+`AgentChatFormView` and independent 1-second `controlsOnly` polling. Model
+switches synchronize across Terminal, Agent Tab, the Mac panel, the Orbiters
+management sheet and viewers through the shared `AgentModelSwitches`
+environment object keyed by host, pane, plugin, runtime and normalized
+conversation ID.
+
+When connected to a negotiated Host (`ManageOrbieChat` v1 with additive
+`chatProtocol = AgentChatWire.version` and `readOnlyHistory` / `writeControls` /
+`roleFollowUp` capabilities scoped to host UUID and connection generation), the
+local and remote role shells default to 12-message native history pages (`Live
+Chat`) with a segmented switch to inspect the ledger (`Saved Records`) and fall
+back to saved records when closed or unavailable. Earlier Messages, Newer
+Messages and Latest Messages replace the current page using `ChatPaginationState`
+(stack-backed cursor navigation for native and negotiated saved pages; legacy v1
+Hosts remain on 3-message pages with `snapshotForward` and v1 mutations, and
+`FeishuService` retains its unnegotiated v1 contract). Continuing from an older
+page sends through the original role service with `clearComposer: true`, an
+optimistic outgoing placeholder and a decoupled receipt (no manual Retry;
+only Check and Discard…), then returns to the latest page if that conversation
+is still selected. Reply/status growth follows only while the previous viewport
+was at the bottom; reading earlier messages is not interrupted. Local Mac
+drafts are stored in `AppCoordinator.localOrbieDrafts` (`ChatDrafts` under
+`orbie.local.chat.draft.`), migrated idempotently with read-back verification
+from `OrbieRecord.draft` and `OrbiterRecord.draft` while retaining CLI draft
+protection via `OrbiterService.LocalDraftAccess` and edit-version guards so
+late receipts cannot clear retyped identical text. The Orbiters management
+sheet keeps its own `ChatPaginationState` cursor while sharing drafts and
+unconfirmed attempts with the Mac panel, so browsing its messages does not
+navigate the chat window.
 
 `OrbiePanelStatus` derives display text from delivery evidence and live readiness;
 it is not a second lifecycle or an input permit. Pending delivery, native work,
@@ -2840,11 +2866,20 @@ Escape closes a popup before dismissing the window. Background completion does
 not activate it. Creation and Fork open the existing forms without submitting a
 task; Fork revalidates the native binding and input occupancy before launch.
 External draft replacements discard obsolete native undo records; unchanged drafts
-retain undo/redo. Only a visible window polls, sharing the catalog scan between
-the two role services. The bounded recent cache still reads at most three records
-per Orbiter; the selected chat uses the existing paginated history. Refresh retains
-previous messages and occupancy until replacements load successfully. Replies
-retain rich content, file links, attachments and suggested Agent/Workflow navigation.
+retain undo/redo. Only a visible, foreground, ready window polls, using the shared
+`AgentChatReadChecks` single-pane deduplication on active reads and running
+independent write-time checks before mutations (explicit negotiated Codex UI
+sends route through `writeNativeChat` with terminal draft preservation and
+optional parent-bound follow-up via `followUpTo` / `expectedParentMessageID`,
+never altering `messageIDs`, `pendingMessageID` or reply ownership). The
+bounded recent cache still reads at most three records per Orbiter; negotiated
+chat reads use 12-message pages with `AgentChatHistory.bounded`, chunked text
+completion via `AgentChatTextReader`, and `AgentChatArtifactReader` for
+deduplicated media/HTML loading while preserving `AgentMessageFileContext.resolve`
+and `.fileSource` ownership checks. Refresh retains previous messages and
+occupancy until replacements load successfully. Replies retain rich content,
+file links, attachments, live delegation reports and suggested Agent/Workflow
+navigation.
 
 ### Built-in Agent CLI version admission
 
@@ -2880,9 +2915,13 @@ With the experiment enabled, panes without an explicit mode choice initially
 use Chat. Saved Terminal/Chat choices still take precedence. The experiment
 switch and mode preferences remain local to each device and Host/pane.
 Both presentations use the same native process and conversation. The terminal
-stream remains mounted when Chat is visible. In a split window only the active
-pane may take initial editor focus. Switching presentation preserves the chat
-renderer, reading position and device-local draft.
+stream remains mounted when Chat is visible. `AgentChatPane` wraps the same
+shared `ChatConversationView` kernel and `ChatSessionAdapter` used by
+`OrbieChatShell`, adding macOS `Earlier Messages` / `Newer Messages` / `Latest
+Messages` controls alongside iOS pull-to-load, parent-bound follow-up negotiation
+when targeting an active role turn, and shared `AgentModelSwitches` locking. In
+a split window only the active pane may take initial editor focus. Switching
+presentation preserves the chat renderer, reading position and device-local draft.
 
 On iOS, the Chat toolbar's command and phrase pickers use separate scrollable
 lists, opening at the top on every presentation. Choosing a phrase appends to

@@ -52,10 +52,11 @@ struct AgentRoleResumeUITests {
             #expect(orbie.canRestore && orbie.tabClosed == tabClosed)
             let coordinator = AppCoordinator()
             coordinator.orbie = orbie
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let content = MacOrbiePanelView()
-            let hosting = NSHostingView(rootView: content.environment(coordinator))
+            let hosting = NSHostingView(rootView: content.environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -82,12 +83,15 @@ struct AgentRoleResumeUITests {
                 #expect(find("Restoring the original conversation…", in: hosting) != nil)
                 #expect(find(label, in: hosting) == nil)
                 ready.setValue(true)
+                for _ in 0..<100 where orbie.isBusy || orbie.isRefreshing {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
                 await orbie.refresh()
                 #expect(orbie.instance?.conversationID == binding.conversationID)
                 #expect(orbie.record?.target?.agentID != binding.agentID)
                 #expect(!orbie.canRestore && f.launches.count == 2)
             }
-            #expect(orbie.draft == "Keep this draft" && f.writes.isEmpty)
+            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Keep this draft" && f.writes.isEmpty)
             window.contentView = nil
             coordinator.orbie = nil
             await Task.yield()

@@ -40,6 +40,13 @@ public extension CommandMessage {
                  .snapshotForward,
                  .receipt,
                  .report: true
+            case let .chat(_, inner):
+                switch inner {
+                case .snapshot,
+                     .receipt,
+                     .text: true
+                default: false
+                }
             default: false
             }
         case let .manageAgentWorkflows(request):

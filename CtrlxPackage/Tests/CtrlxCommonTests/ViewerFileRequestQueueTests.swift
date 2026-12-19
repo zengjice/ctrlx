@@ -126,6 +126,29 @@ struct ViewerFileRequestQueueTests {
     }
 
     @Test
+    func mixedAgentChatAndOrbieTextShareBackgroundCap() async throws {
+        let queue = ViewerFileRequestQueue()
+        defer { queue.reset() }
+        let reference = AgentChatTextReference(messageID: UUID(), part: .answer, byteCount: 8_192, sha256: String(repeating: "b", count: 64))
+        let orbieText = ManageOrbieChat(.chat(conversationID: "orbie", .text(reference, offset: 0)), chatProtocol: AgentChatWire.version).commandType
+        let agentText = textCommand()
+        let active = [UUID(), UUID(), UUID()]
+        try await queue.acquire(active[0], command: agentText)
+        try await queue.acquire(active[1], command: orbieText)
+        try await queue.acquire(active[2], command: orbieText)
+        let fourthID = UUID(), interactiveID = UUID()
+        let fourth = Task { try await queue.acquire(fourthID, command: orbieText) }
+        try await waitForWaiter(queue)
+        let respond = ManageOrbieChat(.chat(conversationID: "orbie", .interrupt), chatProtocol: AgentChatWire.version).commandType
+        try await queue.acquire(interactiveID, command: respond)
+        #expect(queue.hasSlot(interactiveID) && !queue.hasSlot(fourthID))
+        queue.release(interactiveID)
+        queue.release(active[0])
+        try await fourth.value
+        #expect(queue.hasSlot(fourthID))
+    }
+
+    @Test
     func unrelatedCommandsDoNotCompeteWithFileRequests() {
         #expect(BrowseFiles(.info(path: "/image.png")).commandType.usesFileRequestQueue)
         #expect(CommandType.readDashboard(ReadDashboard()).usesFileRequestQueue)

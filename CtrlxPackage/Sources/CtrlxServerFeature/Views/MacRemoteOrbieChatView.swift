@@ -1,6 +1,5 @@
 import CtrlxCommon
 import CtrlxNetworking
-import Dependencies
 import SwiftUI
 
 @MainActor
@@ -33,13 +32,11 @@ struct RemoteOrbieConversation: View {
     private let fileAccess: @MainActor (OrbieChatFileSource) throws -> FileAccess
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
-    @Dependency(ClipboardClient.self) private var clipboard
     @State private var drafts = OrbieChatDrafts()
     @State private var conversation: String
     @State private var snapshot: OrbieChatSnapshot?
-    @State private var cursor: UUID?
-    @State private var forward = false
-    @State private var refreshing = false
+    @State private var pagination = ChatPaginationState()
+    @State private var refreshRevision = 0
     @State private var working = false
     @State private var issue: String?
     @State private var originalRequestID: UUID?
@@ -47,16 +44,10 @@ struct RemoteOrbieConversation: View {
     @State private var fileTask: Task<Void, Never>?
     @State private var artifact: TerminalArtifactPreview?
     @State private var files: FilesPresentation?
-    @State private var stopMessage: UUID?
     @State private var previewFileLink: TerminalFileLinkRequest?
     @State private var previewFiles: TerminalArtifactPreview?
     @State private var attachmentList: AttachmentsPresentation?
-    @State private var confirmsDiscardAttempt = false
     @State private var showsSidebar = true
-    @State private var showsModelPicker = false
-    private var switchingModel: Bool {
-        coordinator.agentModelSwitches.isSwitching(hostID: host.id, instance: snapshot?.instance)
-    }
 
     private struct FilesPresentation: Identifiable {
         let id = UUID()
@@ -73,13 +64,6 @@ struct RemoteOrbieConversation: View {
         let id = UUID()
         let messageID: UUID
         let items: [OrbieChatAttachment]
-    }
-
-    private struct RefreshKey: Equatable {
-        let conversation: String
-        let cursor: UUID?
-        let forward: Bool
-        let connected: Bool
     }
 
     init(
@@ -112,25 +96,24 @@ struct RemoteOrbieConversation: View {
         _conversation = State(initialValue: target.conversationID)
     }
 
-    private var draft: OrbieChatDraft {
-        drafts.draft(host: host.id, conversation: conversation)
-    }
-
     private var canOperate: Bool {
-        endpoint.isConnected && endpoint.isSupported && !working && snapshot?.isBusy == false
-    }
-
-    private var refreshKey: RefreshKey {
-        .init(conversation: conversation, cursor: cursor, forward: forward, connected: endpoint.isConnected)
+        endpoint.isReady && endpoint.isSupported && !working && snapshot?.isBusy == false
     }
 
     private var conversations: [OrbieChatSidebar.Item] {
         (snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]).map { .init(id: $0.id, title: $0.title) }
     }
 
-    private var canSend: Bool {
-        canOperate && !switchingModel && snapshot?.instance != nil && snapshot?.availability == nil && draft.attempt == nil
-            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.text.utf8.count <= OrbieChatWire.maximumInputBytes
+    private var olderCursor: UUID? {
+        if snapshot?.historySource == .native {
+            return snapshot?.chat?.olderPageBeforeID
+        }
+        return snapshot?.olderPageEndID
+    }
+
+    private var canPaginateSnapshot: Bool {
+        guard endpoint.isReady, let snapshot, snapshot.conversationID == conversation else { return false }
+        return pagination.canPaginate(snapshotSource: snapshot.historySource ?? .saved, conversationID: conversation)
     }
 
     var body: some View {
@@ -144,32 +127,15 @@ struct RemoteOrbieConversation: View {
         }
         .tint(OrbieChatStyle.accent)
         .background(.background)
+        .environment(\.agentModelSwitches, coordinator.agentModelSwitches)
+        .environment(\.agentChatQuickPhrases, coordinator.settings.quickPhrases)
+        .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote-orbie-chat")
-        .confirmationDialog("Discard the unconfirmed send attempt?", isPresented: $confirmsDiscardAttempt) {
-            Button("Discard Attempt", role: .destructive) { drafts.discardAttempt(host: host.id, conversation: conversation) }
-        } message: { Text("The Host may already have accepted this message. Check delivery before starting a new send.") }
-        .task(id: refreshKey) {
-            await refresh()
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                await refresh()
-            }
-        }
-        .onDisappear { operation?.cancel()
+        .onDisappear {
+            operation?.cancel()
             fileTask?.cancel()
         }
-        .confirmationDialog("Stop waiting for this reply?", isPresented: .init(get: { stopMessage != nil }, set: {
-            if !$0 {
-                stopMessage = nil
-            }
-        })) {
-            Button("Stop Waiting", role: .destructive) {
-                if let stopMessage {
-                    run(.stop(conversationID: conversation, messageID: stopMessage))
-                }
-                stopMessage = nil
-            }
-        } message: { Text("This does not stop the Agent or resend the message.") }
         .sheet(item: $artifact, onDismiss: {
             if let link = previewFileLink, let preview = previewFiles {
                 previewFileLink = nil
@@ -177,7 +143,8 @@ struct RemoteOrbieConversation: View {
                 showFiles(link, preview: preview)
             }
         }) { preview in
-            TerminalArtifactPreviewSheet(preview: preview) { link in previewFiles = preview
+            TerminalArtifactPreviewSheet(preview: preview) { link in
+                previewFiles = preview
                 previewFileLink = link
                 artifact = nil
             }
@@ -197,8 +164,9 @@ struct RemoteOrbieConversation: View {
                     Button("Close") { attachmentList = nil }
                 }.padding()
                 List(presentation.items) { item in
-                    Button(item.name) { attachmentList = nil
-                        openFile(presentation.messageID, path: item.path)
+                    Button(item.name) {
+                        attachmentList = nil
+                        openFile(presentation.messageID, path: item.path, negotiated: false)
                     }
                 }
             }.frame(minWidth: 420, minHeight: 260)
@@ -223,193 +191,140 @@ struct RemoteOrbieConversation: View {
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("Open Agent Tab").disabled(snapshot?.instance == nil)
                 Menu {
                     Button("Original Replies") { originalRequestID = UUID() }
-                    Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
-                    Button("Earlier Messages") { forward = false
-                        cursor = snapshot?.olderPageEndID
-                    }.disabled(snapshot?.olderPageEndID == nil || refreshing)
-                    if cursor != nil {
-                        Button("Latest Messages") { forward = false
-                            cursor = nil
+                    Button("Refresh") { refreshRevision += 1 }.disabled(!endpoint.isConnected || working)
+                    Button("Earlier Messages") {
+                        guard canPaginateSnapshot, let older = olderCursor else { return }
+                        pagination.loadEarlier(cursor: older)
+                    }.disabled(!canPaginateSnapshot || olderCursor == nil || working)
+                    if pagination.isViewingEarlier {
+                        Button("Latest Messages") {
+                            pagination.returnToLatest()
+                            refreshRevision += 1
                         }
-                        Button("Newer Messages") { forward = true
-                            cursor = snapshot?.newerPageStartID
-                        }.disabled(snapshot?.newerPageStartID == nil || refreshing)
+                        Button("Newer Messages") {
+                            guard canPaginateSnapshot else { return }
+                            pagination.loadNewer(savedNewerCursor: snapshot?.newerPageStartID, isLegacyV1: snapshot?.sharedChatVersion != AgentChatWire.version)
+                        }.disabled(!canPaginateSnapshot || !(pagination.canGoNewer || snapshot?.newerPageStartID != nil) || working)
                     }
                 } label: { Label("Conversation options", symbol: .ellipsis) }
                     .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
             }.padding(.horizontal, 20).padding(.vertical, 12)
-            if !endpoint.isConnected {
-                Text("Host is offline · Draft kept on this Mac").font(.caption).foregroundStyle(.secondary).padding(8)
-            }
-            if snapshot?.canRestore == true {
-                Button("Restore") { run(.restore(conversationID: conversation)) }.disabled(!canOperate).padding(6)
-            }
-            if let issue = issue ?? snapshot?.issue ?? (snapshot?.messages.contains(where: \.pending) == true && snapshot?.instance?.readiness != .awaitingHuman ? nil : snapshot?.availability) {
-                Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.bottom, 6)
-            }
-            if cursor != nil {
-                Button("Back to Latest Messages") { forward = false
-                    cursor = nil
-                }.font(.caption).padding(6)
-            }
-            RichChatConversation(
-                messages: snapshot?.messages ?? [], title: snapshot?.title ?? "Orbie", onAction: action,
-                onReference: { id, path in openFile(id, path: path) },
-                imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
-                htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
+            OrbieChatShell(
+                endpoint: endpoint,
+                conversationID: conversation,
+                expectedHostID: target.hostID,
+                title: snapshot?.title ?? "Orbie",
+                drafts: drafts,
+                modelSwitchHostID: host.id,
+                pagination: $pagination,
+                isVisible: true,
+                isActive: true,
+                autoFocus: true,
+                draftAccessibilityID: "remote-orbie-draft",
+                sendAccessibilityID: "remote-orbie-send",
                 originalRequestID: originalRequestID,
-                pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot?.instance)
-            ).id(conversation)
-                .onRemoteAgentReplyRead(snapshot: snapshot, store: coordinator.remoteRoomStore, connection: manager.connection(for: host.id))
-            VStack(alignment: .leading, spacing: 8) {
-                if let attempt = draft.attempt {
-                    HStack {
-                        Text("Delivery is unconfirmed. Your draft is kept.").font(.caption)
-                        Button("Check Delivery") { Task { await refresh() } }.disabled(refreshing || !canOperate)
-                        Button("Retry") { submit(attempt) }.disabled(!canRetry(attempt))
-                        Button("Discard Attempt") { confirmsDiscardAttempt = true }.disabled(working)
-                    }
-                }
-                VStack(spacing: 6) {
-                    HStack(alignment: .bottom, spacing: 10) {
-                        OrbiePanelComposer(text: Binding(get: { draft.text }, set: { drafts.setText($0, host: host.id, conversation: conversation) }), focusID: "remote/\(conversation)", send: send, dismiss: { }, accessibilityID: "remote-orbie-draft")
-                            .id(conversation)
-                            .overlay(alignment: .topLeading) {
-                                if draft.text.isEmpty {
-                                    Text("Message \(snapshot?.title ?? "Orbie")…").foregroundStyle(.tertiary).padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
-                                }
-                            }
-                            .frame(minHeight: OrbieSendButton.minimumHitSize)
-                        OrbieSendButton(enabled: canSend, send: send)
-                    }
+                refreshRevision: refreshRevision,
+                paneForInstance: { instance in
+                    instance.flatMap { coordinator.remoteRoomStore?.paneState(for: $0.paneID, hostId: host.id) }
+                },
+                acknowledge: { completion in
+                    guard let connection = manager.connection(for: host.id) else { return }
+                    coordinator.remoteRoomStore?.acknowledgeChatReply(completion, connection: connection)
+                },
+                openTerminal: {
                     if let instance = snapshot?.instance {
-                        AgentModelStatusBar(hostID: host.id, paneID: instance.paneID, isVisible: true, compactPicker: $showsModelPicker, expectedInstance: instance, modelRequest: { [conversation, instance] spec in
-                            let response = try await endpoint.request(
-                                .models(conversationID: conversation, refresh: spec.refresh, selection: spec.selection, expectedSelection: spec.expectedSelection, runtimeID: spec.runtimeID),
-                                hostID: instance.hostID, instance: instance
-                            )
-                            guard let models = response.models else { throw AgentWorkflowError("The Host did not return model controls.") }
-                            return models
-                        })
-                        .environment(coordinator.windowManager).environment(coordinator.settings).id(instance.id)
+                        coordinator.revealAgentTab(instance.agentID, pairID: host.id)
                     }
-                }.orbieComposerSurface().frame(maxWidth: 824)
-                if !draft.text.isEmpty, !canSend {
-                    Text("Draft kept on this Mac · Send manually when ready").font(.caption2).foregroundStyle(.secondary)
+                },
+                openFileReference: { id, path, _, negotiation in
+                    openFile(id, path: path, negotiated: negotiation.isNegotiated)
+                },
+                loadArtifact: { id, path, html, state, negotiation, reader in
+                    try await loadArtifact(id, path: path, html: html, captured: state, negotiated: negotiation.isNegotiated, reader: reader)
+                },
+                onSnapshot: { state in
+                    snapshot = state
+                },
+                onConversationRedirect: { canonical in
+                    if conversation != canonical {
+                        conversation = canonical
+                    }
+                },
+                onRoleAction: handleRoleAction,
+                statusCard: { state in
+                    VStack(alignment: .leading, spacing: 6) {
+                        if state?.canRestore == true {
+                            Button("Restore") { run(.restore(conversationID: conversation)) }.disabled(!canOperate).padding(6)
+                        }
+                        if let issue = issue ?? state?.issue {
+                            Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.bottom, 6)
+                        }
+                    }
                 }
-            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+            )
+            .id(conversation)
         }
-    }
-
-    private func send() {
-        guard canSend, let snapshot else { return }
-        do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
-        catch { issue = error.localizedDescription }
     }
 
     private func select(_ id: String) {
         guard id != conversation else { return }
         conversation = id
         snapshot = nil
-        cursor = nil
-        forward = false
+        pagination = ChatPaginationState()
         issue = nil
     }
 
-    private func adopt(_ state: OrbieChatSnapshot, requested: String) throws {
-        _ = try drafts.synchronize(host: host.id, snapshot: state, requested: requested)
-        if conversation == requested {
-            conversation = state.conversationID
-            snapshot = state
-        }
-    }
-
-    private func refresh() async {
-        guard !refreshing, !working, endpoint.isConnected, endpoint.isSupported else { return }
-        refreshing = true
-        defer { refreshing = false }
-        let selected = conversation, endingAt = cursor, readsForward = forward
-        do {
-            let request: ManageOrbieChat.Operation = if readsForward, let endingAt {
-                .snapshotForward(conversationID: selected, startingAt: endingAt)
-            } else {
-                .snapshot(conversationID: selected, endingAt: endingAt)
-            }
-            let response = try await endpoint.request(request, hostID: snapshot?.hostID ?? target.hostID)
-            try Task.checkCancellation()
-            guard conversation == selected, cursor == endingAt, forward == readsForward, let state = response.snapshot else { return }
-            try adopt(state, requested: selected)
-            if let attempt = drafts.draft(host: host.id, conversation: state.conversationID).attempt {
-                let receipt = try await endpoint.request(.receipt(conversationID: state.conversationID, id: attempt.id), hostID: attempt.hostID)
-                acknowledge(receipt, conversation: state.conversationID)
-            }
-            issue = nil
-        } catch is CancellationError { return }
-        catch { issue = error.localizedDescription }
-    }
-
-    private func acknowledge(_ response: OrbieChatResponse, conversation: String) {
-        if let id = response.acceptedMessageID, let failed = response.acceptedMessageFailed {
-            drafts.acknowledge(id, failed: failed, host: host.id, conversation: conversation)
-        }
-    }
-
-    private func canRetry(_ attempt: OrbieChatSendAttempt) -> Bool {
-        canOperate && !coordinator.agentModelSwitches.isSwitching(hostID: host.id, instance: attempt.instance)
-    }
-
-    private func submit(_ attempt: OrbieChatSendAttempt) {
-        guard canRetry(attempt) else { return }
-        run(.send(conversationID: conversation, id: attempt.id, text: attempt.text), attempt: attempt)
-    }
-
-    private func run(_ request: ManageOrbieChat.Operation, attempt: OrbieChatSendAttempt? = nil) {
+    private func run(_ request: ManageOrbieChat.Operation) {
         guard canOperate, let captured = snapshot else { return }
+        let selected = conversation
+        pagination.invalidateRequests()
         working = true
         operation = Task {
             defer { working = false }
             do {
-                let response = try await endpoint.request(
+                _ = try await endpoint.request(
                     request,
-                    hostID: attempt?.hostID ?? captured.hostID,
-                    creationID: attempt?.creationID ?? captured.creationID,
-                    instance: attempt?.instance ?? captured.instance
+                    hostID: captured.hostID,
+                    creationID: captured.creationID,
+                    instance: captured.instance
                 )
                 try Task.checkCancellation()
-                if let state = response.snapshot {
-                    try adopt(state, requested: captured.conversationID)
-                }
-                acknowledge(response, conversation: response.snapshot?.conversationID ?? captured.conversationID)
-                if conversation == response.snapshot?.conversationID {
-                    cursor = nil
-                    forward = false
-                }
+                guard conversation == selected || conversation == captured.conversationID else { return }
+                pagination.returnToLatest()
+                refreshRevision += 1
                 issue = nil
             } catch is CancellationError { return }
-            catch { issue = error.localizedDescription }
+            catch {
+                if conversation == selected || conversation == captured.conversationID {
+                    issue = error.localizedDescription
+                }
+            }
         }
     }
 
-    private func action(_ id: UUID, _ action: String) {
-        guard let captured = snapshot, let message = captured.messages.first(where: { $0.id == id }) else { return }
+    private func handleRoleAction(_ id: UUID, _ action: String, _ captured: OrbieChatSnapshot) {
         switch action {
-        case "copy": clipboard.setString(message.answer ?? "")
-        case "stop": stopMessage = id
         case "give":
+            fileTask?.cancel()
             fileTask = Task {
                 do {
                     let response = try await endpoint.request(.report(conversationID: captured.conversationID, messageID: id), hostID: captured.hostID)
                     try Task.checkCancellation()
                     if let report = response.report {
                         let previous = drafts.draft(host: host.id, conversation: OrbieChatWire.mainConversation).text
-                        drafts.setText(previous.isEmpty ? report : previous + "\n\n" + report, host: host.id, conversation: OrbieChatWire.mainConversation)
+                        let combined = previous.isEmpty ? report : previous + "\n\n" + report
+                        guard combined.utf8.count <= OrbieChatWire.maximumInputBytes else {
+                            throw AgentWorkflowError("The Orbie draft is full. Send or shorten it before adding a reply.")
+                        }
+                        drafts.setText(combined, host: host.id, conversation: OrbieChatWire.mainConversation)
                         select(OrbieChatWire.mainConversation)
                     }
                 } catch is CancellationError { return }
                 catch { issue = error.localizedDescription }
             }
         case "attachments":
+            fileTask?.cancel()
             fileTask = Task {
                 do {
                     let response = try await endpoint.request(.attachments(conversationID: captured.conversationID, messageID: id), hostID: captured.hostID)
@@ -421,41 +336,39 @@ struct RemoteOrbieConversation: View {
         default:
             if action.hasPrefix("orbiter:") {
                 select(String(action.dropFirst("orbiter:".count)))
-            } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
-                coordinator.workflowNavigation.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: id)]
+            } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
+                coordinator.workflowNavigation.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)]
                 openWindow(id: "workflows")
             }
         }
     }
 
-    private func fileSource(_ id: UUID) async throws -> (OrbieChatFileSource, FileAccess) {
-        guard let captured = snapshot, captured.messages.contains(where: { $0.id == id }) else { throw AgentWorkflowError("The source reply is no longer in this view.") }
-        let response = try await endpoint.request(.fileSource(conversationID: captured.conversationID, messageID: id), hostID: captured.hostID)
-        guard
-            let file = response.fileSource, file.messageID == id, file.instance.hostID == captured.hostID else { throw AgentWorkflowError("The source Agent is unavailable.") }
+    private func fileSource(_ id: UUID, captured: OrbieChatSnapshot, negotiated: Bool) async throws -> (OrbieChatFileSource, FileAccess) {
+        let response = try await endpoint.request(
+            .fileSource(conversationID: captured.conversationID, messageID: id),
+            hostID: captured.hostID,
+            chatProtocol: negotiated ? AgentChatWire.version : nil
+        )
+        guard let file = response.fileSource, file.messageID == id, file.instance.hostID == captured.hostID else {
+            throw AgentWorkflowError("The source Agent is unavailable.")
+        }
         return try (file, fileAccess(file))
     }
 
-    private func preview(_ id: UUID, path: String) async throws -> TerminalArtifactPreview {
-        let (file, access) = try await fileSource(id)
-        let destination = try await TerminalFileDestination.resolve(path: path, context: file.context, source: access.source)
-        guard let resolved = destination.file else { throw AgentWorkflowError("The link points to a folder.") }
-        return access.preview(path, resolved)
-    }
-
-    private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
-        let ext = (path as NSString).pathExtension.lowercased()
-        guard html ? (["html", "htm"].contains(ext) || RichChatHTMLResource.supports(path: path)) : (TerminalArtifactPreview.isImage(path: path) || ext == "svg") else {
+    private func loadArtifact(_ id: UUID, path: String, html: Bool, captured: OrbieChatSnapshot, negotiated: Bool, reader: AgentChatArtifactReader) async throws -> Data {
+        guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
             throw AgentWorkflowError("This file type cannot be loaded in the conversation.")
         }
-        return try await preview(id, path: path).load()
+        let (file, access) = try await fileSource(id, captured: captured, negotiated: negotiated)
+        return try await reader.load(path, messageID: id, instance: file.instance, context: file.context, source: access.source)
     }
 
-    private func openFile(_ id: UUID, path: String) {
+    private func openFile(_ id: UUID, path: String, negotiated: Bool) {
+        guard let captured = snapshot else { return }
         fileTask?.cancel()
         fileTask = Task {
             do {
-                let (file, access) = try await fileSource(id)
+                let (file, access) = try await fileSource(id, captured: captured, negotiated: negotiated)
                 let destination = try await TerminalFileDestination.resolve(path: path, context: file.context, source: access.source)
                 try Task.checkCancellation()
                 if let resolved = destination.file, TerminalArtifactPreview.supports(path: resolved) {

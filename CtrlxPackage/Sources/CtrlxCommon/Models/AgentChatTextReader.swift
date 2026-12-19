@@ -9,11 +9,23 @@ final class AgentChatTextReader {
 
     struct Scope: Equatable {
         let viewID: String
-        let instance: AgentWorkflowInstance
+        let bindingKey: String
+        let instance: AgentWorkflowInstance?
+
+        init(viewID: String, instance: AgentWorkflowInstance) {
+            self.viewID = viewID
+            self.bindingKey = "live:\(instance.hostID.uuidString):\(instance.pluginID):\(instance.processID):\(instance.processRuntimeID):\(instance.workspacePane.serverID):\(instance.workspacePane.paneID.uuidString):\(instance.conversationID):\(instance.workingDirectory)"
+            self.instance = instance
+        }
+
+        init(viewID: String, bindingKey: String, instance: AgentWorkflowInstance? = nil) {
+            self.viewID = viewID
+            self.bindingKey = bindingKey
+            self.instance = instance
+        }
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.viewID == rhs.viewID && lhs.instance.matchesBinding(rhs.instance)
-                && lhs.instance.workingDirectory == rhs.instance.workingDirectory
+            lhs.viewID == rhs.viewID && lhs.bindingKey == rhs.bindingKey
         }
     }
 

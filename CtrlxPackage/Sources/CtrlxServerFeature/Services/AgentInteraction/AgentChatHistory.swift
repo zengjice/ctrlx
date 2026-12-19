@@ -188,6 +188,48 @@ actor AgentChatHistory {
         }
     }
 
+    static func answerSegments(_ answer: String, starts: [Int]?) -> [String] {
+        guard let starts, !starts.isEmpty else { return [answer] }
+        let utf16 = answer.utf16
+        let total = utf16.count
+        var parts: [String] = []
+        var start = 0
+        for next in starts {
+            if next >= total {
+                break
+            }
+            guard
+                next > start + 2,
+                let sepStart = utf16.index(utf16.startIndex, offsetBy: next - 2, limitedBy: utf16.endIndex),
+                let sepEnd = utf16.index(utf16.startIndex, offsetBy: next, limitedBy: utf16.endIndex),
+                let partStart = utf16.index(utf16.startIndex, offsetBy: start, limitedBy: utf16.endIndex),
+                String(decoding: utf16[sepStart..<sepEnd], as: UTF16.self) == "\n\n" else {
+                return [answer]
+            }
+            parts.append(String(decoding: utf16[partStart..<sepStart], as: UTF16.self))
+            start = next
+        }
+        if let tailStart = utf16.index(utf16.startIndex, offsetBy: start, limitedBy: utf16.endIndex) {
+            parts.append(String(decoding: utf16[tailStart..<utf16.endIndex], as: UTF16.self))
+        }
+        return parts
+    }
+
+    static func transformAnswer(_ answer: String, starts: [Int]?, transform: (String) -> String) -> (text: String, segmentStarts: [Int]?) {
+        guard let starts, !starts.isEmpty else {
+            return (transform(answer), nil)
+        }
+        let segments = answerSegments(answer, starts: starts)
+        var rebuilt = Answer()
+        for segment in segments {
+            let value = transform(segment)
+            if !value.isEmpty {
+                rebuilt.append(value)
+            }
+        }
+        return (rebuilt.text, rebuilt.segmentStarts)
+    }
+
     static func messages(_ items: [AgentHandoffItem], instance: AgentWorkflowInstance, completion: PluginWorkflowTurn? = nil) -> [RichChatMessage] {
         struct Row {
             let id: UUID
@@ -271,7 +313,8 @@ actor AgentChatHistory {
             return RichChatMessage(
                 id: message.id, text: input, answer: answer, answerSegmentStarts: message.answerSegmentStarts,
                 activity: activity, pending: message.pending, issue: issue, actions: actions, activityIDs: ids,
-                source: message.source, completionTurn: message.completionTurn, recovery: message.recovery
+                source: message.source, completionTurn: message.completionTurn, recovery: message.recovery,
+                delegationReports: message.delegationReports
             )
         }
         return (result, references)

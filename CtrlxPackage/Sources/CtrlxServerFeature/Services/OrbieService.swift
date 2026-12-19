@@ -65,7 +65,8 @@ final class OrbieService {
         record?.legacyRunIDs?.isEmpty == false ? "Some older records could not be migrated automatically. They remain in Workflows for review; their saved files are kept." : nil
     }
 
-    var availability: String? {
+    /// Role-level blocks independent of whether the terminal composer has a draft or is busy.
+    var roleAvailability: String? {
         guard let record else { return "Loading Orbie…" }
         guard record.enabled else { return "Orbie is disabled on this Mac. Its tab and saved data are kept." }
         guard record.creation != nil else { return "Create Orbie on this Mac to begin." }
@@ -85,6 +86,16 @@ final class OrbieService {
             return issue
         }
         guard record.pendingMessageID == nil else { return "The last submission was not confirmed. Review it before sending another message." }
+        return nil
+    }
+
+    var availability: String? {
+        if let block = roleAvailability {
+            return block
+        }
+        guard let instance else {
+            return "Orbie may still be starting. Open the Orbie tab to check its status or resume the saved conversation."
+        }
         if hasPendingMessage {
             return messages.last(where: \.isPending)?.issue ?? "Orbie has an unfinished message. Open its terminal for questions or approvals."
         }
@@ -185,7 +196,19 @@ final class OrbieService {
         catch { issue = error.localizedDescription }
     }
 
-    func send(text: String, id: UUID, expected: AgentWorkflowInstance? = nil, preserveDraft: Bool = true, automaticRetryOf: UUID? = nil, inputClaim: AgentWorkflowInputGate.Claim? = nil, summaryOf: UUID? = nil, origin: Origin? = nil) async throws {
+    func send(
+        text: String,
+        id: UUID,
+        expected: AgentWorkflowInstance? = nil,
+        preserveDraft: Bool = true,
+        automaticRetryOf: UUID? = nil,
+        inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        summaryOf: UUID? = nil,
+        origin: Origin? = nil,
+        useNativeChat: Bool = false,
+        allowsFollowUp: Bool = false,
+        expectedParentMessageID: UUID? = nil
+    ) async throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !preserveDraft || automaticRetryOf != nil || text.utf8.count <= OrbieChatWire.maximumInputBytes else {
             throw AgentWorkflowError("Enter a message no larger than 32 KB.")
         }
@@ -195,11 +218,12 @@ final class OrbieService {
         }
         defer { finishOperation() }
         if let saved = try await interaction.store.message(id) {
-            guard record?.messageIDs.contains(id) == true, saved.text == text else {
+            let owned = record?.messageIDs.contains(id) == true || saved.followUpTo.map { record?.messageIDs.contains($0) == true } == true
+            guard owned, saved.text == text else {
                 throw AgentWorkflowError("This send request belongs to another message or conversation.")
             }
             if let expected {
-                guard saved.instance.matchesConversation(expected), saved.instance.workingDirectory == expected.workingDirectory else {
+                guard saved.instance.matchesSavedReceiptTarget(expected) else {
                     throw AgentWorkflowError("This send request belongs to another conversation.")
                 }
             }
@@ -209,12 +233,53 @@ final class OrbieService {
             throw AgentWorkflowError("The previous submission is unconfirmed. Review it before sending again.")
         }
         try await reconcile(inspect: true)
-        guard availability == nil, var updated = record, let instance else {
+        guard var updated = record, let instance else {
             throw AgentWorkflowError(availability ?? "Orbie is unavailable.")
         }
         if let expected {
-            guard instance.matchesConversation(expected), instance.workingDirectory == expected.workingDirectory else {
+            guard instance.matchesExpectedSendTarget(expected) else {
                 throw AgentWorkflowError("Orbie's conversation changed. Refresh before sending.")
+            }
+        }
+        if let parentID = expectedParentMessageID {
+            guard allowsFollowUp, automaticRetryOf == nil, summaryOf == nil else {
+                throw AgentWorkflowError("Follow-ups are only allowed for explicit interactive messages.")
+            }
+            guard roleAvailability == nil else {
+                throw AgentWorkflowError(roleAvailability ?? "Orbie is unavailable.")
+            }
+            guard
+                !instance.conversationID.isEmpty,
+                updated.messageIDs.last == parentID,
+                try await interaction.store.followUpParent(for: instance.agentID, following: instance)?.id == parentID else {
+                throw AgentWorkflowError("The previous message finished or cannot take follow-ups. Refresh before sending.")
+            }
+            guard instance.readiness == .busy else {
+                throw AgentWorkflowError("The previous message is no longer running. Refresh before sending.")
+            }
+            var followUp = AgentMessage(id: id, instance: instance, text: text)
+            followUp.chatDelivery = .followUp
+            followUp.followUpTo = parentID
+            followUp.prompt = text
+            // Follow-ups never alter record.messageIDs, pendingMessageID, or reply ownership.
+            try await interaction.send(followUp, inputClaim: inputClaim, useNativeChat: useNativeChat && instance.pluginID == "codex")
+            issue = nil
+            return
+        }
+        let nativeCodex = useNativeChat && instance.pluginID == "codex"
+        if nativeCodex {
+            if let block = roleAvailability {
+                throw AgentWorkflowError(block)
+            }
+            if hasPendingMessage {
+                throw AgentWorkflowError(messages.last(where: \.isPending)?.issue ?? "Orbie has an unfinished message. Open its terminal for questions or approvals.")
+            }
+            if let occupancyIssue {
+                throw AgentWorkflowError(occupancyIssue)
+            }
+        } else {
+            guard availability == nil else {
+                throw AgentWorkflowError(availability ?? "Orbie is unavailable.")
             }
         }
         if let automaticRetryOf {
@@ -238,12 +303,15 @@ final class OrbieService {
             message.summaryOf = try await interaction.store.message(automaticRetryOf)?.summaryOf
         }
         message.retryOf = automaticRetryOf
+        if allowsFollowUp, automaticRetryOf == nil, summaryOf == nil {
+            message.allowsFollowUp = true
+        }
         updated.draft = preserveDraft ? draft : text
         updated.preservesPendingDraft = preserveDraft ? true : nil
         updated.messageIDs.append(message.id)
         updated.pendingMessageID = message.id
         try await persist(updated)
-        try await interaction.send(message, inputClaim: inputClaim)
+        try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex)
         try await reconcile(inspect: false)
         issue = nil
     }

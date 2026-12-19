@@ -5,15 +5,22 @@ import SwiftUI
 @MainActor
 public struct ChatModelPicker: View {
     let instance: AgentWorkflowInstance
+    let modelSwitchHostID: String?
     let request: (AgentModelControls) async throws -> AgentModelSnapshot
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.agentModelSwitches) private var modelSwitches
     @State private var snapshot: AgentModelSnapshot?
     @State private var issue: String?
     @State private var changing = false
     @State private var revision = 0
 
-    public init(instance: AgentWorkflowInstance, request: @escaping (AgentModelControls) async throws -> AgentModelSnapshot) {
+    private var isSwitching: Bool {
+        changing || modelSwitches?.isSwitching(hostID: modelSwitchHostID, instance: instance) == true
+    }
+
+    public init(instance: AgentWorkflowInstance, modelSwitchHostID: String? = nil, request: @escaping (AgentModelControls) async throws -> AgentModelSnapshot) {
         self.instance = instance
+        self.modelSwitchHostID = modelSwitchHostID
         self.request = request
     }
 
@@ -47,8 +54,8 @@ public struct ChatModelPicker: View {
             }
             .navigationTitle("Model and Reasoning")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.disabled(changing) }
-                ToolbarItem(placement: .primaryAction) { Button("Refresh") { revision += 1 }.disabled(changing) }
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.disabled(isSwitching) }
+                ToolbarItem(placement: .primaryAction) { Button("Refresh") { revision += 1 }.disabled(isSwitching) }
             }
             .task(id: revision) {
                 do {
@@ -84,6 +91,6 @@ public struct ChatModelPicker: View {
                     Symbols.checkmark.image
                 }
             }
-        }.disabled(changing || snapshot.unavailableReason != nil)
+        }.disabled(isSwitching || snapshot.unavailableReason != nil)
     }
 }

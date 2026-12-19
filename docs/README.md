@@ -123,6 +123,15 @@ Agent Chat on Mac and iOS (with native Codex Chat input and native question
 rendering added in 3.1.37); cross-device and physical-device performance
 acceptance remains open. See the [current Chat contract](services-reference.md#agent-tab-chat-presentation-mac-host-mac-viewer-and-ios).
 
+The [Orbie and Agent Tab Chat unification design](orbie-agent-chat-unification-design.md)
+documents the shared conversation UI (`ChatConversationView`, `OrbieChatShell`,
+`ChatSessionAdapter`) and compatible negotiated Host operations (`ManageOrbieChat`
+v1 + `.chat(...)`) across Agent Tab Chat and all four Orbie/Orbiter entry points.
+Stages 0–4 are implemented in source (including legacy v1 compatibility, saved
+records view, Codex native delivery, parent-bound follow-up, edit-version draft
+migration and removal of the superseded legacy role views); see its verification
+section for compiled/unit-tested evidence versus remaining live/physical-device checks.
+
 The [Agent identity unification plan](v3.1.0/agent-identity/IMPLEMENTATION_PLAN.md)
 has all six implementation stages landed in source and governed by the
 [Identity contract](agent-identity.md); physical-device and full performance

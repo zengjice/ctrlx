@@ -1,7 +1,6 @@
 #if os(iOS)
     import CtrlxCommon
     import CtrlxNetworking
-    import Dependencies
     import SwiftUI
 
     @MainActor
@@ -15,32 +14,27 @@
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
         @Environment(\.agentWorkflowNavigation) private var workflowNavigation
         @Environment(\.dismiss) private var dismiss
-        @Environment(\.scenePhase) private var scenePhase
-        @Dependency(ClipboardClient.self) private var clipboard
         @State private var drafts = OrbieChatDrafts()
         @State private var conversation = OrbieChatWire.mainConversation
         @State private var snapshot: OrbieChatSnapshot?
-        @State private var history = IOSOrbieChatHistory()
-        @State private var refreshing = false
+        @State private var pagination = ChatPaginationState()
+        @State private var refreshRevision = 0
         @State private var working = false
         @State private var presentationTask: Task<Void, Never>?
         @State private var error: String?
         @State private var creation: NewAgentTabConfiguration?
         @State private var confirmsReset = false
         @State private var confirmsClear = false
-        @State private var confirmsDiscardAttempt = false
+        @State private var isResourceExpanded = false
         @State private var artifact: TerminalArtifactPreview?
         @State private var pendingPreviewFiles: TerminalArtifactPreview?
         @State private var pendingPreviewLink: TerminalFileLinkRequest?
         @State private var files: FilesPresentation?
         @State private var attachmentList: [OrbieChatAttachment]?
         @State private var pendingAttachment: OrbieChatAttachment?
-        @State private var modelTarget: OrbieChatSnapshot?
-        @State private var showsModels = false
         @State private var orbiterOptions: AgentWorkflowAgentCreation?
         @State private var orbiterTarget: OrbieChatSnapshot?
         @State private var showsOrbiters = false
-        @FocusState private var composing: Bool
 
         init(
             host: PairedHost,
@@ -70,54 +64,60 @@
             connections.connection(for: host.id)
         }
 
-        private var localDraft: OrbieChatDraft {
-            drafts.draft(host: host.id, conversation: conversation)
-        }
-
         private var canOperate: Bool {
-            endpoint.isConnected && endpoint.isSupported && !working && snapshot?.isBusy != true
-        }
-
-        private var canSend: Bool {
-            canOperate && snapshot?.availability == nil && snapshot?.instance != nil && localDraft.attempt == nil
-                && !localDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && localDraft.text.utf8.count <= OrbieChatWire.maximumInputBytes
+            endpoint.isReady && endpoint.isSupported && !working && snapshot?.isBusy != true
         }
 
         var body: some View {
             NavigationStack {
-                VStack(spacing: 0) {
-                    statusBar
-                    if let snapshot, snapshot.conversationID == conversation {
-                        historyBar(snapshot)
-                        if snapshot.messages.isEmpty {
-                            ContentUnavailableView(
-                                snapshot.hasCreation ? "Start a conversation" : "Set up Orbie",
-                                systemImage: Symbols.sparkles.rawValue,
-                                description: Text(snapshot.availability ?? "Send a message to your Agent on this Host.")
-                            )
-                        } else {
-                            RichChatConversation(
-                                messages: snapshot.messages,
-                                title: snapshot.title,
-                                onAction: action,
-                                onReference: { id, path in openFile(id, path: path) },
-                                imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
-                                htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
-                                onLoadEarlier: { await refresh(earlier: true) },
-                                pendingStatus: .init(isConnected: endpoint.isConnected, instance: snapshot.instance)
-                            )
-                            .onRemoteAgentReplyRead(snapshot: snapshot, store: sessions, connection: connection)
+                OrbieChatShell(
+                    endpoint: endpoint,
+                    conversationID: conversation,
+                    expectedHostID: expectedHostID,
+                    title: snapshot?.title ?? "Orbie",
+                    drafts: drafts,
+                    modelSwitchHostID: host.id,
+                    pagination: $pagination,
+                    isVisible: true,
+                    isActive: true,
+                    autoFocus: false,
+                    draftAccessibilityID: "orbie-composer",
+                    sendAccessibilityID: "orbie-send",
+                    refreshRevision: refreshRevision,
+                    hasEmptyState: true,
+                    paneForInstance: { instance in
+                        instance.flatMap { sessions.paneState(for: $0.paneID, hostId: host.id) }
+                    },
+                    acknowledge: { completion in
+                        guard let connection else { return }
+                        sessions.acknowledgeChatReply(completion, connection: connection)
+                    },
+                    openTerminal: openAgent,
+                    openFileReference: { id, path, state, negotiation in
+                        openFile(id, path: path, captured: state, negotiated: negotiation.isNegotiated)
+                    },
+                    loadArtifact: { id, path, html, state, negotiation, reader in
+                        try await loadArtifact(id, path: path, html: html, captured: state, negotiated: negotiation.isNegotiated, reader: reader)
+                    },
+                    onSnapshot: { state in
+                        snapshot = state
+                    },
+                    onConversationRedirect: { canonical in
+                        if conversation != canonical {
+                            conversation = canonical
                         }
-                    } else {
-                        Spacer()
-                        if refreshing {
-                            ProgressView("Loading conversation…")
-                        }
-                        Spacer()
+                    },
+                    onRoleAction: handleRoleAction,
+                    statusCard: { state in statusBar(state) },
+                    emptyState: { state in
+                        ContentUnavailableView(
+                            state.hasCreation ? "Start a conversation" : "Set up Orbie",
+                            systemImage: Symbols.sparkles.rawValue,
+                            description: Text(state.availability ?? "Send a message to your Agent on this Host.")
+                        )
                     }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+                )
+                .id(conversation)
                 .tint(OrbieChatStyle.accent)
                 .navigationTitle(snapshot?.title ?? "Orbie")
                 .navigationBarTitleDisplayMode(.inline)
@@ -140,14 +140,6 @@
                         .accessibilityIdentifier("orbie-conversation-picker")
                     }
                     ToolbarItem(placement: .topBarTrailing) { options }
-                }
-                .task(id: refreshKey) {
-                    guard scenePhase == .active else { return }
-                    await refresh()
-                    while !Task.isCancelled {
-                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                        await refresh()
-                    }
                 }
                 .sheet(item: $creation) { NewAgentTabPanel(configuration: $0, destinationDescription: "Choose the engine and Provider on \(host.displayName).", title: "Create Orbie") }
                 .sheet(item: $artifact, onDismiss: {
@@ -195,9 +187,6 @@
                         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { attachmentList = nil } } }
                     }
                 }
-                .sheet(isPresented: $showsModels) {
-                    modelSheet
-                }
                 .sheet(isPresented: $showsOrbiters) {
                     if let state = orbiterTarget, let options = orbiterOptions {
                         IOSOrbieOrbitersView(host: host, endpoint: endpoint, workflowEndpoint: .remote(host, manager: connections), snapshot: state, options: options) { response, text in
@@ -207,6 +196,7 @@
                                 }
                                 select(id)
                                 snapshot = response.snapshot
+                                refreshRevision += 1
                             }
                             showsOrbiters = false
                         }
@@ -218,54 +208,44 @@
                 .confirmationDialog("Clear the unstarted request?", isPresented: $confirmsClear, titleVisibility: .visible) {
                     Button("Keep Draft and Clear Request") { run(.clearUnstarted) }
                 } message: { Text("Only a request that has not started can be cleared. Your device draft is kept.") }
-                .confirmationDialog("Discard the unconfirmed send?", isPresented: $confirmsDiscardAttempt, titleVisibility: .visible) {
-                    Button("Keep Draft and Discard Retry", role: .destructive) { drafts.discardAttempt(host: host.id, conversation: conversation) }
-                } message: { Text("The Host may already have received this message. Check its history before sending it as a new message.") }
             }
+            .onPreferenceChange(ChatResourcePresentationKey.self) { isResourceExpanded = $0 }
+            .interactiveDismissDisabled(isResourceExpanded)
             .accessibilityIdentifier("ios-orbie-chat-\(host.id)")
             .onDisappear { presentationTask?.cancel() }
         }
 
-        private var refreshKey: String {
-            "\(conversation)/\(endpoint.isConnected)/\(endpoint.isSupported)/\(scenePhase == .active)"
-        }
-
-        private var needsStatus: Bool {
-            !endpoint.isConnected || !endpoint.isSupported || error != nil || snapshot?.issue != nil
-                || snapshot?.canRestore == true || snapshot?.hasCreation == false
-                || (snapshot?.availability != nil && (snapshot?.messages.contains(where: \.pending) != true || snapshot?.instance?.readiness == .awaitingHuman))
+        private func needsStatus(_ state: OrbieChatSnapshot?) -> Bool {
+            (endpoint.isConnected && !endpoint.isSupported) || error != nil || state?.issue != nil
+                || state?.canRestore == true || state?.hasCreation == false
         }
 
         @ViewBuilder
-        private var statusBar: some View {
-            if needsStatus {
+        private func statusBar(_ state: OrbieChatSnapshot?) -> some View {
+            if needsStatus(state) {
                 VStack(alignment: .leading, spacing: 6) {
-                    if !endpoint.isConnected {
-                        Label("Host offline · Draft kept on this device", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
-                    } else if !endpoint.isSupported {
+                    if endpoint.isConnected, !endpoint.isSupported {
                         Label("Update the Host Mac to use Orbie on iPhone.", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
-                    } else if let snapshot {
-                        if snapshot.canRestore || !snapshot.hasCreation || snapshot.availability != nil {
-                            HStack {
-                                Label(snapshot.status, symbol: .sparkles).lineLimit(2)
-                                Spacer()
-                                if snapshot.canRestore {
-                                    Button(snapshot.tabClosed ? "Restore" : "Resume") { run(.restore(conversationID: conversation)) }.disabled(!canOperate)
-                                }
-                                if conversation == OrbieChatWire.mainConversation, !snapshot.hasCreation {
-                                    Button("Create Orbie") { prepareCreation(snapshot) }.disabled(!canOperate)
-                                }
+                    } else if let state, state.canRestore || !state.hasCreation {
+                        HStack {
+                            Label(state.status, symbol: .sparkles).lineLimit(2)
+                            Spacer()
+                            if state.canRestore {
+                                Button(state.tabClosed ? "Restore" : "Resume") { run(.restore(conversationID: conversation)) }.disabled(!canOperate)
                             }
-                            if let reason = snapshot.availability {
-                                Text(reason).foregroundStyle(.secondary).lineLimit(3)
+                            if conversation == OrbieChatWire.mainConversation, !state.hasCreation {
+                                Button("Create Orbie") { prepareCreation(state) }.disabled(!canOperate)
                             }
                         }
+                        if let reason = state.availability {
+                            Text(reason).foregroundStyle(.secondary).lineLimit(3)
+                        }
                     }
-                    if let issue = error ?? snapshot?.issue {
+                    if let issue = error ?? state?.issue {
                         HStack(alignment: .top) {
                             Text(issue).textSelection(.enabled)
                             Spacer(minLength: 4)
-                            Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
+                            Button("Refresh") { refreshRevision += 1 }.disabled(working || !endpoint.isConnected)
                         }.foregroundStyle(.red)
                     }
                 }
@@ -274,61 +254,9 @@
             }
         }
 
-        @ViewBuilder
-        private func historyBar(_ state: OrbieChatSnapshot) -> some View {
-            if history.endingAt != nil {
-                HStack {
-                    Text("Earlier messages").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Latest") { Task { await refresh(latest: true) } }
-                        .disabled(refreshing || working || !endpoint.isConnected)
-                }.font(.caption).padding(.horizontal, 16).padding(.vertical, 6)
-            }
-        }
-
-        private var composer: some View {
-            VStack(alignment: .leading, spacing: 8) {
-                if let attempt = localDraft.attempt {
-                    HStack {
-                        Text("Previous send is unconfirmed. Refresh to check it, or retry the same message.")
-                        Spacer(minLength: 4)
-                        Button("Retry") { submit(attempt) }.disabled(!canOperate)
-                        Button("Discard…") { confirmsDiscardAttempt = true }.disabled(working)
-                    }.font(.caption).foregroundStyle(.secondary)
-                }
-                HStack(alignment: .bottom, spacing: 4) {
-                    if snapshot?.instance != nil {
-                        Button { loadModels() } label: {
-                            Label("Model and reasoning", symbol: .sliderHorizontal3).labelStyle(.iconOnly)
-                                .frame(width: 44, height: 44)
-                        }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(!canOperate)
-                    }
-                    TextField("Message \(snapshot?.title ?? "Orbie")…", text: Binding(
-                        get: { localDraft.text }, set: { drafts.setText($0, host: host.id, conversation: conversation) }
-                    ), axis: .vertical)
-                        .lineLimit(1...6).textFieldStyle(.plain).focused($composing)
-                        .padding(.leading, 8).padding(.vertical, 6).frame(minHeight: 44)
-                        .accessibilityIdentifier("orbie-composer")
-                    OrbieSendButton(enabled: canSend) {
-                        guard let snapshot else { return }
-                        do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
-                        catch { self.error = error.localizedDescription }
-                    }
-                    .accessibilityIdentifier("orbie-send")
-                }.orbieComposerSurface()
-                if localDraft.text.utf8.count > OrbieChatWire.maximumInputBytes {
-                    Text("Message exceeds 32 KB.").font(.caption).foregroundStyle(.red)
-                }
-                if !localDraft.text.isEmpty, !canSend {
-                    Text("Draft kept on this device · Send manually when ready").font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 10).background(.background)
-        }
-
         private var options: some View {
             Menu {
-                Button { Task { await refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }
+                Button { refreshRevision += 1 } label: { Label("Refresh", symbol: .arrowClockwise) }
                 Button { openAgent() } label: { Label("Open Agent Tab", symbol: .terminal) }.disabled(snapshot?.instance == nil || working)
                 Button("New Orbiter / Add Existing…") { prepareOrbiters() }.disabled(!canOperate || snapshot?.enabled != true)
                 if conversation == OrbieChatWire.mainConversation, let snapshot {
@@ -340,7 +268,8 @@
                         Button("Clear Unstarted Request…") { confirmsClear = true }.disabled(!canOperate)
                     }
                 }
-                Button { dismiss()
+                Button {
+                    dismiss()
                     openWorkflows()
                 } label: { Label("Workflows", symbol: .flowchart) }
             } label: { Symbols.ellipsisCircle.image.frame(width: 32, height: 44) }
@@ -351,104 +280,33 @@
             guard id != conversation else { return }
             conversation = id
             snapshot = nil
-            history = .init()
+            pagination = ChatPaginationState()
             error = nil
-            composing = false
-        }
-
-        private func refresh(earlier: Bool = false, latest: Bool = false) async {
-            guard !refreshing, !working, endpoint.isConnected, endpoint.isSupported else { return }
-            var requestedHistory = history
-            if latest {
-                requestedHistory.returnToLatest()
-            }
-            if earlier {
-                guard let snapshot, requestedHistory.loadEarlier(than: snapshot) else { return }
-            }
-            refreshing = true
-            let selected = conversation
-            defer { refreshing = false }
-            do {
-                let operation = ManageOrbieChat.Operation.snapshot(conversationID: selected, endingAt: requestedHistory.endingAt)
-                let response = try await endpoint.request(operation, hostID: snapshot?.hostID ?? expectedHostID)
-                try Task.checkCancellation()
-                guard
-                    conversation == selected, let state = response.snapshot,
-                    let merged = history.merging(state, for: requestedHistory) else { return }
-                let current = try adopt(merged, requested: selected, history: requestedHistory)
-                error = nil
-                if let attempt = drafts.draft(host: host.id, conversation: current).attempt {
-                    let receipt = try await endpoint.request(.receipt(conversationID: current, id: attempt.id), hostID: attempt.hostID)
-                    acknowledge(receipt, conversation: current)
-                }
-            } catch is CancellationError { }
-            catch {
-                if conversation == selected, history.isCurrent(requestedHistory) {
-                    self.error = error.localizedDescription
-                }
-            }
-        }
-
-        @discardableResult
-        private func adopt(_ state: OrbieChatSnapshot, requested: String, history: IOSOrbieChatHistory = .init()) throws -> String {
-            let current = try drafts.synchronize(host: host.id, snapshot: state, requested: requested)
-            if conversation == requested {
-                conversation = state.conversationID
-                self.history = history
-                snapshot = state
-            }
-            return current
         }
 
         private func run(_ operation: ManageOrbieChat.Operation) {
             guard canOperate, let captured = snapshot else { return }
-            history.invalidateRequests()
-            working = true
-            Task {
-                defer { working = false }
-                do {
-                    let response = try await endpoint.request(operation, hostID: captured.hostID, creationID: captured.creationID, instance: captured.instance)
-                    if let state = response.snapshot {
-                        _ = try adopt(state, requested: captured.conversationID)
-                    }
-                    error = nil
-                } catch { self.error = error.localizedDescription }
-            }
-        }
-
-        private func submit(_ attempt: OrbieChatSendAttempt) {
-            guard canOperate else { return }
-            history.invalidateRequests()
             let selected = conversation
+            pagination.invalidateRequests()
             working = true
-            composing = false
             Task {
                 defer { working = false }
                 do {
-                    let response = try await endpoint.request(
-                        .send(conversationID: selected, id: attempt.id, text: attempt.text),
-                        hostID: attempt.hostID,
-                        creationID: attempt.creationID,
-                        instance: attempt.instance
-                    )
-                    let current = try response.snapshot.map { try adopt($0, requested: selected) } ?? selected
-                    acknowledge(response, conversation: current)
+                    _ = try await endpoint.request(operation, hostID: captured.hostID, creationID: captured.creationID, instance: captured.instance)
+                    guard conversation == selected || conversation == captured.conversationID else { return }
+                    pagination.returnToLatest()
+                    refreshRevision += 1
                     error = nil
-                } catch { self.error = error.localizedDescription }
+                } catch {
+                    if conversation == selected || conversation == captured.conversationID {
+                        self.error = error.localizedDescription
+                    }
+                }
             }
         }
 
-        private func acknowledge(_ response: OrbieChatResponse, conversation: String) {
-            if let id = response.acceptedMessageID, let failed = response.acceptedMessageFailed {
-                drafts.acknowledge(id, failed: failed, host: host.id, conversation: conversation)
-            }
-        }
-
-        private func action(_ id: UUID, _ action: String) {
-            guard let captured = snapshot, let message = captured.messages.first(where: { $0.id == id }) else { return }
+        private func handleRoleAction(_ id: UUID, _ action: String, _ captured: OrbieChatSnapshot) {
             switch action {
-            case "copy": clipboard.setString(message.answer ?? "")
-            case "stop": run(.stop(conversationID: conversation, messageID: id))
             case "give",
                  "attachments":
                 presentationTask?.cancel()
@@ -459,7 +317,11 @@
                         try Task.checkCancellation()
                         if let report = response.report {
                             let previous = drafts.draft(host: host.id, conversation: OrbieChatWire.mainConversation).text
-                            drafts.setText([previous, report].filter { !$0.isEmpty }.joined(separator: "\n\n"), host: host.id, conversation: OrbieChatWire.mainConversation)
+                            let combined = [previous, report].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                            guard combined.utf8.count <= OrbieChatWire.maximumInputBytes else {
+                                throw AgentWorkflowError("The Orbie draft is full. Send or shorten it before adding a reply.")
+                            }
+                            drafts.setText(combined, host: host.id, conversation: OrbieChatWire.mainConversation)
                             select(OrbieChatWire.mainConversation)
                         } else if let attachments = response.attachments {
                             attachmentList = attachments
@@ -470,8 +332,8 @@
             default:
                 if action.hasPrefix("orbiter:") {
                     select(String(action.dropFirst("orbiter:".count)))
-                } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
-                    workflowNavigation?.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: id)]
+                } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
+                    workflowNavigation?.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)]
                     dismiss()
                     openWorkflows()
                 }
@@ -490,12 +352,12 @@
             ) { request in
                 guard let plugin = request.pluginID else { throw AgentWorkflowError("Choose an engine for Orbie.") }
                 if conversation == OrbieChatWire.mainConversation {
-                    history.invalidateRequests()
+                    pagination.invalidateRequests()
                 }
-                let response = try await endpoint.request(.create(pluginID: plugin, providerID: request.providerID), hostID: captured.hostID)
+                _ = try await endpoint.request(.create(pluginID: plugin, providerID: request.providerID), hostID: captured.hostID)
                 if conversation == OrbieChatWire.mainConversation {
-                    snapshot = response.snapshot
-                    history = .init()
+                    pagination.returnToLatest()
+                    refreshRevision += 1
                 }
             }
         }
@@ -539,21 +401,18 @@
             }
         }
 
-        private func fileSource(_ messageID: UUID, captured: OrbieChatSnapshot) async throws -> (OrbieChatFileSource, FileBrowserSource) {
-            let response = try await endpoint.request(.fileSource(conversationID: captured.conversationID, messageID: messageID), hostID: captured.hostID)
+        private func fileSource(_ messageID: UUID, captured: OrbieChatSnapshot, negotiated: Bool) async throws -> (OrbieChatFileSource, FileBrowserSource) {
+            let response = try await endpoint.request(
+                .fileSource(conversationID: captured.conversationID, messageID: messageID),
+                hostID: captured.hostID,
+                chatProtocol: negotiated ? AgentChatWire.version : nil
+            )
             guard
                 let file = response.fileSource, file.messageID == messageID, let connection, connection.isHostConnected,
                 file.instance.hostID == captured.hostID else { throw AgentWorkflowError("The source Agent is unavailable.") }
             let binding = connection.relayClient.workspaceInputState.binding(paneID: file.instance.paneID)
             _ = try binding.expectedPane(current: .pane(pairID: host.id, hostID: captured.hostID, identity: file.instance.workspacePane))
             return (file, .remote(hostID: host.id, paneID: file.instance.paneID, connection: connection))
-        }
-
-        private func preview(_ id: UUID, path: String, captured: OrbieChatSnapshot) async throws -> TerminalArtifactPreview {
-            let (file, source) = try await fileSource(id, captured: captured)
-            let destination = try await TerminalFileDestination.resolve(path: path, context: file.context, source: source)
-            guard let resolved = destination.file else { throw AgentWorkflowError("The link points to a folder.") }
-            return makePreview(file, path: path, resolvedPath: resolved, source: source)
         }
 
         private func makePreview(_ file: OrbieChatFileSource, path: String, resolvedPath: String, source: FileBrowserSource) -> TerminalArtifactPreview {
@@ -566,21 +425,19 @@
             }
         }
 
-        private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
-            guard let captured = snapshot, captured.messages.contains(where: { $0.id == id }) else { throw AgentWorkflowError("The source reply is no longer in this view.") }
-            let ext = (path as NSString).pathExtension.lowercased()
-            guard html ? (["html", "htm"].contains(ext) || RichChatHTMLResource.supports(path: path)) : (TerminalArtifactPreview.isImage(path: path) || ext == "svg") else {
+        private func loadArtifact(_ id: UUID, path: String, html: Bool, captured: OrbieChatSnapshot, negotiated: Bool, reader: AgentChatArtifactReader) async throws -> Data {
+            guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
                 throw AgentWorkflowError("This file type cannot be loaded in the conversation.")
             }
-            return try await preview(id, path: path, captured: captured).load()
+            let (file, source) = try await fileSource(id, captured: captured, negotiated: negotiated)
+            return try await reader.load(path, messageID: id, instance: file.instance, context: file.context, source: source)
         }
 
-        private func openFile(_ id: UUID, path: String) {
-            guard let captured = snapshot else { return }
+        private func openFile(_ id: UUID, path: String, captured: OrbieChatSnapshot, negotiated: Bool) {
             presentationTask?.cancel()
             presentationTask = Task {
                 do {
-                    let (file, source) = try await fileSource(id, captured: captured)
+                    let (file, source) = try await fileSource(id, captured: captured, negotiated: negotiated)
                     let destination = try await TerminalFileDestination.resolve(path: path, context: file.context, source: source)
                     if let resolved = destination.file, TerminalArtifactPreview.supports(path: resolved) {
                         artifact = makePreview(file, path: path, resolvedPath: resolved, source: source)
@@ -648,28 +505,6 @@
             let tab = FileBrowserTab(path: (attachment.path as NSString).deletingLastPathComponent)
             tab.selectedFile = attachment.path
             files = .init(tab: tab, source: .remote(hostID: host.id, paneID: nil, connection: connection))
-        }
-
-        private func loadModels() {
-            guard let captured = snapshot else { return }
-            modelTarget = captured
-            error = nil
-            showsModels = true
-        }
-
-        @ViewBuilder
-        private var modelSheet: some View {
-            if let target = modelTarget, let instance = target.instance {
-                ChatModelPicker(instance: instance) { request in
-                    guard !working else { throw AgentWorkflowError("Another Agent operation is in progress.") }
-                    let response = try await endpoint.request(
-                        .models(conversationID: target.conversationID, refresh: request.refresh, selection: request.selection, expectedSelection: request.expectedSelection, runtimeID: request.runtimeID),
-                        hostID: target.hostID, instance: instance
-                    )
-                    guard let models = response.models else { throw AgentWorkflowError("The Host returned no model controls.") }
-                    return models
-                }
-            }
         }
     }
 #endif

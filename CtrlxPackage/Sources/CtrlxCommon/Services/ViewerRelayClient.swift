@@ -1047,7 +1047,7 @@ final public class ViewerRelayClient {
         case let .manageAgentChat(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
         case let .manageOrbieChat(spec):
-            return (try? await sendCommand(spec, paneId: paneId).get()) != nil
+            return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
         case let .manageAgentWorkflows(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .trustAgentHooks(spec):

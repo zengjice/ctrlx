@@ -11,6 +11,24 @@ public enum OrbieChatWire {
     public static let mainConversation = "orbie"
 }
 
+public enum OrbieChatHistorySource: String, Codable, Equatable, Hashable, Sendable {
+    case native
+    case saved
+}
+
+/// Extensible capability token so newer Hosts do not break older Viewers.
+public struct OrbieChatCapability: RawRepresentable, Codable, Equatable, Hashable, Sendable {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public static let readOnlyHistory = Self(rawValue: "readOnlyHistory")
+    public static let writeControls = Self(rawValue: "writeControls")
+    public static let roleFollowUp = Self(rawValue: "roleFollowUp")
+}
+
 public struct OrbieChatTarget: Codable, Equatable, Sendable {
     public let agentID: AgentID
     public let conversationID: String
@@ -41,6 +59,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         case attachments(conversationID: String, messageID: UUID)
         case report(conversationID: String, messageID: UUID)
         case models(conversationID: String, refresh: Bool, selection: AgentModelSelection?, expectedSelection: AgentModelSelection?, runtimeID: String?)
+        case chat(conversationID: String, ManageAgentChat.Operation)
 
         public var isMutation: Bool {
             switch self {
@@ -51,6 +70,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
                  .attachments,
                  .report: false
             case let .models(_, _, selection, _, _): selection != nil
+            case let .chat(_, operation): operation.isMutation
             default: true
             }
         }
@@ -61,16 +81,41 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
     public let expectedCreationID: UUID?
     public let expectedInstance: AgentWorkflowInstance?
     public let operation: Operation
+    /// Additive opt-in fields for negotiated Agent Chat parity. Older Hosts ignore them.
+    public let chatProtocol: Int?
+    public let controlsOnly: Bool?
+    public let observesHistory: Bool?
+    public let knownHistoryPage: UUID?
+    public let historySource: OrbieChatHistorySource?
+    public let supportsFollowUpParent: Bool?
+    public let expectedParentMessageID: UUID?
 
     public init(
-        _ operation: Operation, expectedHostID: UUID? = nil, expectedCreationID: UUID? = nil,
-        expectedInstance: AgentWorkflowInstance? = nil, version: Int = OrbieChatWire.version
+        _ operation: Operation,
+        expectedHostID: UUID? = nil,
+        expectedCreationID: UUID? = nil,
+        expectedInstance: AgentWorkflowInstance? = nil,
+        version: Int = OrbieChatWire.version,
+        chatProtocol: Int? = nil,
+        controlsOnly: Bool? = nil,
+        observesHistory: Bool? = nil,
+        knownHistoryPage: UUID? = nil,
+        historySource: OrbieChatHistorySource? = nil,
+        supportsFollowUpParent: Bool? = nil,
+        expectedParentMessageID: UUID? = nil
     ) {
         self.operation = operation
         self.expectedHostID = expectedHostID
         self.expectedCreationID = expectedCreationID
         self.expectedInstance = expectedInstance
         self.version = version
+        self.chatProtocol = chatProtocol
+        self.controlsOnly = controlsOnly
+        self.observesHistory = observesHistory
+        self.knownHistoryPage = knownHistoryPage
+        self.historySource = historySource
+        self.supportsFollowUpParent = supportsFollowUpParent
+        self.expectedParentMessageID = expectedParentMessageID
     }
 
     public var commandType: CommandType {
@@ -78,7 +123,10 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
     }
 
     public var maximumEncodedBytes: Int {
-        OrbieChatWire.maximumRequestBytes
+        if case .chat(_, .stageAttachments) = operation {
+            return 768 * 1_024
+        }
+        return OrbieChatWire.maximumRequestBytes
     }
 }
 
@@ -130,6 +178,22 @@ public struct OrbieChatSnapshot: Codable, Equatable, Sendable {
     public var messages: [RichChatMessage] = []
     public var olderPageEndID: UUID?
     public var newerPageStartID: UUID?
+    /// Negotiated shared chat metadata. Native pages populate only `chat.messages`;
+    /// saved pages populate only outer `messages`, `textReferences` and ledger cursors.
+    public var sharedChatVersion: Int?
+    public var capabilities: [OrbieChatCapability]?
+    public var historySource: OrbieChatHistorySource?
+    public var historyRevision: UUID?
+    public var chat: AgentChatSnapshot?
+    public var textReferences: [AgentChatTextReference]?
+    public var historyIssue: String?
+    public var pendingMessage: AgentChatPendingMessage?
+    public var initialDraft: String?
+    public var fixedInitialMessageID: UUID?
+
+    public func supports(_ capability: OrbieChatCapability) -> Bool {
+        sharedChatVersion == AgentChatWire.version && capabilities?.contains(capability) == true
+    }
 
     public init(hostID: UUID) {
         self.hostID = hostID
@@ -170,7 +234,10 @@ public struct OrbieChatResponse: Codable, Equatable, Sendable {
     public var models: AgentModelSnapshot?
     public var acceptedMessageID: UUID?
     public var acceptedMessageFailed: Bool?
+    public var acceptedMessageStatus: AgentWorkflowInvocationStatus?
     public var createdConversationID: String?
+    public var text: AgentChatTextPage?
+    public var attachmentPaths: [String]?
 
     public init(hostID: UUID, snapshot: OrbieChatSnapshot? = nil) {
         self.version = OrbieChatWire.version

@@ -22,9 +22,20 @@ final class ViewerFileRequestQueue {
     }
 
     func acquire(_ id: UUID, command: CommandType) async throws {
-        let background = if case let .manageAgentChat(request) = command, case .text = request.operation {
-            true
-        } else {
+        let background = switch command {
+        case let .manageAgentChat(request):
+            if case .text = request.operation {
+                true
+            } else {
+                false
+            }
+        case let .manageOrbieChat(request):
+            if case .chat(_, .text) = request.operation {
+                true
+            } else {
+                false
+            }
+        default:
             false
         }
         try await withTaskCancellationHandler {

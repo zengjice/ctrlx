@@ -1,4 +1,5 @@
 import AppKit
+import CtrlxCommon
 import Dependencies
 import Observation
 
@@ -12,9 +13,12 @@ final class OrbiePanelController {
         didSet {
             if selectedAgentID != oldValue {
                 latestHistoryRequestID = nil
+                pagination = ChatPaginationState()
             }
         }
     }
+
+    var pagination = ChatPaginationState()
 
     private(set) var navigationID = UUID()
     private(set) var latestHistoryRequestID: UUID?
@@ -85,14 +89,22 @@ final class OrbiePanelController {
 
     func requestConversation(_ id: String?) {
         selectedAgentID = id
+        pagination.returnToLatest()
         navigationID = UUID()
         latestHistoryRequestID = navigationID
     }
 
     func resolveSelectedAgentID(_ id: String) {
         let request = latestHistoryRequestID
+        let savedPagination = pagination
         selectedAgentID = id
         latestHistoryRequestID = request
+        pagination = savedPagination
+    }
+
+    func markVisibleForTesting() {
+        desiredVisible = true
+        isVisible = true
     }
 
     func completeLatestHistoryRequest(_ id: UUID) {

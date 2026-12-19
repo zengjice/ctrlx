@@ -25,25 +25,54 @@ final class AgentInputWriter {
         self.submitNativeChat = submitNativeChat
     }
 
-    /// A native RPC has its own serial queue. Terminal typing never revokes it
-    /// and cannot be held behind its network response.
-    func writeNativeChat(instance: AgentWorkflowInstance, id: UUID, file: URL, authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization) async throws -> Bool {
+    /// A native RPC has its own serial queue. Ordinary UI sends pass `inputClaim == nil`
+    /// so terminal typing never revokes them; callers like auto-resume supply `inputClaim`
+    /// and delegation supplies `validate`, both checked inside the queue before submit.
+    func writeNativeChat(
+        instance: AgentWorkflowInstance,
+        id: UUID,
+        file: URL,
+        chatFollowUp: Bool = false,
+        inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
+        validate: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> Bool {
         guard instance.pluginID == "codex", let inspectNativeChat, let submitNativeChat else { return false }
         let claim = nativeChatGate.claim(paneID: instance.paneID)
         var committed = false
+        func verify(_ live: AgentWorkflowInstance) throws {
+            guard
+                live.matchesBinding(instance), live.workingDirectory == instance.workingDirectory,
+                live.capabilityIssue == nil, live.inputIssue == nil else {
+                throw AgentWorkflowError(live.inputIssue ?? "The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+            }
+            let expectedReady = chatFollowUp ? (live.readiness == .busy) : (live.readiness == .ready)
+            guard expectedReady else {
+                throw AgentWorkflowError(chatFollowUp ? "The Agent is no longer working. Refresh before sending." : "The Agent became busy before this message was sent. Nothing was sent.")
+            }
+        }
         do {
             try await nativeChatGate.workflow(claim) { @MainActor in
-                let live = try await inspectNativeChat(instance)
-                guard
-                    live.matchesBinding(instance), live.workingDirectory == instance.workingDirectory,
-                    live.capabilityIssue == nil, live.inputIssue == nil,
-                    live.readiness == .ready || live.readiness == .busy else {
-                    throw AgentWorkflowError(live.inputIssue ?? "The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+                if let inputClaim {
+                    try self.gate.validate(inputClaim)
                 }
+                let live = try await inspectNativeChat(instance)
+                try verify(live)
                 let authorization = try await authorize()
+                if let validate {
+                    try await validate()
+                    let current = try await inspectNativeChat(instance)
+                    try verify(current)
+                }
+                if let inputClaim {
+                    try self.gate.validate(inputClaim)
+                }
                 try Task.checkCancellation()
                 try await submitNativeChat(live, id, file) { launch in
                     try Task.checkCancellation()
+                    if let inputClaim {
+                        try self.gate.validate(inputClaim)
+                    }
                     try authorization.perform(launch)
                     committed = true
                 }
@@ -83,13 +112,16 @@ final class AgentInputWriter {
         do {
             try await gate.workflow(claim) { @MainActor in
                 let live: AgentWorkflowInstance
+                let reinspect: Inspect
                 if chatFollowUp {
                     guard
                         let inspectChatFollowUp = self.inspectChatFollowUp, !instance.conversationID.isEmpty,
                         instance.readiness == .busy else { throw AgentWorkflowError("Refresh the Agent before sending a follow-up.") }
+                    reinspect = inspectChatFollowUp
                     live = try await inspectChatFollowUp(instance)
                     guard live.workingDirectory == instance.workingDirectory else { throw AgentWorkflowError("The Agent's directory changed.") }
                 } else {
+                    reinspect = self.inspect
                     live = try await self.inspect(instance)
                 }
                 guard live.matchesBinding(instance), live.paneID == claim.paneID, live.capabilityIssue == nil, live.readiness == .ready else {
@@ -101,7 +133,7 @@ final class AgentInputWriter {
                 }
                 if let validate {
                     try await validate()
-                    let current = try await self.inspect(instance)
+                    let current = try await reinspect(instance)
                     guard current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
                         throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
                     }

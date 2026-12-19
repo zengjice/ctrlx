@@ -63,13 +63,13 @@ struct OrbieConversationTests {
         pane.workspaceIdentity = resumed.workspacePane
         pane.claudeSessionID = resumed.conversationID
         pane.agentSession?.detectedProjectPath = resumed.workingDirectory
-        #expect(try OrbieConversationView.fileContext(saved: saved, current: resumed, pane: pane).projectDirectory == saved.workingDirectory)
+        #expect(try AgentMessageFileContext.resolve(saved: saved, current: resumed, pane: pane).projectDirectory == saved.workingDirectory)
         var replaced = resumed
         replaced.conversationID = "another-conversation"
-        #expect(throws: AgentWorkflowError.self) { try OrbieConversationView.fileContext(saved: saved, current: replaced, pane: pane) }
+        #expect(throws: AgentWorkflowError.self) { try AgentMessageFileContext.resolve(saved: saved, current: replaced, pane: pane) }
         replaced = resumed
         replaced.workingDirectory = "/another/worktree"
-        #expect(throws: AgentWorkflowError.self) { try OrbieConversationView.fileContext(saved: saved, current: replaced, pane: pane) }
+        #expect(throws: AgentWorkflowError.self) { try AgentMessageFileContext.resolve(saved: saved, current: replaced, pane: pane) }
         replaced = AgentWorkflowInstance(
             hostID: UUID(), pluginID: resumed.pluginID, processID: resumed.processID,
             processRuntimeID: resumed.processRuntimeID, workspacePane: resumed.workspacePane,
@@ -77,9 +77,9 @@ struct OrbieConversationTests {
             displayName: resumed.displayName, workingDirectory: resumed.workingDirectory,
             capabilities: resumed.capabilities, readiness: resumed.readiness
         )
-        #expect(throws: AgentWorkflowError.self) { try OrbieConversationView.fileContext(saved: saved, current: replaced, pane: pane) }
+        #expect(throws: AgentWorkflowError.self) { try AgentMessageFileContext.resolve(saved: saved, current: replaced, pane: pane) }
         pane.workspaceIdentity = saved.workspacePane
-        #expect(throws: AgentWorkflowError.self) { try OrbieConversationView.fileContext(saved: saved, current: resumed, pane: pane) }
+        #expect(throws: AgentWorkflowError.self) { try AgentMessageFileContext.resolve(saved: saved, current: resumed, pane: pane) }
         try await fixture.cleanup()
     }
 }

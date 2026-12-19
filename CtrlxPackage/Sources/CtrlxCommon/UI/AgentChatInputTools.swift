@@ -52,13 +52,18 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     let refresh: Refresh
     let navigation: Navigation
     @Binding var text: String
-    let endpoint: AgentChatEndpoint
+    let title: String
+    let pluginID: String?
+    let showsCommands: Bool
+    let showsNavigation: Bool
     let instance: AgentWorkflowInstance?
     let draftID: String
     let isVisible: Bool
     let enabled: Bool
     let openTerminal: () -> Void
     let report: (String) -> Void
+    let stageFiles: (@MainActor ([DroppedFile], AgentWorkflowInstance) async throws -> [String])?
+    let runInsertCommand: (@MainActor (String, AgentWorkflowInstance) async throws -> Void)?
     @Binding var imagePaste: AgentChatImagePaste?
     @Binding var uploading: Bool
     let receiveAttachments: (AgentChatInputScope, [ChatDraftAttachment]) -> Void
@@ -85,24 +90,87 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     #endif
     @Dependency(FileBrowserUploadReader.self) private var reader
 
-    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil, isEditing: Bool = false, @ViewBuilder editor: () -> Editor, @ViewBuilder model: () -> Model, @ViewBuilder refresh: () -> Refresh, @ViewBuilder navigation: () -> Navigation) {
+    init(
+        text: Binding<String>,
+        title: String,
+        pluginID: String? = nil,
+        showsCommands: Bool = false,
+        showsNavigation: Bool = false,
+        instance: AgentWorkflowInstance?,
+        draftID: String,
+        isVisible: Bool,
+        enabled: Bool,
+        openTerminal: @escaping () -> Void,
+        report: @escaping (String) -> Void,
+        stageFiles: (@MainActor ([DroppedFile], AgentWorkflowInstance) async throws -> [String])? = nil,
+        insertCommand: (@MainActor (String, AgentWorkflowInstance) async throws -> Void)? = nil,
+        imagePaste: Binding<AgentChatImagePaste?> = .constant(nil),
+        uploading: Binding<Bool> = .constant(false),
+        receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in },
+        voice: VoiceInputController? = nil,
+        isEditing: Bool = false,
+        @ViewBuilder editor: () -> Editor,
+        @ViewBuilder model: () -> Model,
+        @ViewBuilder refresh: () -> Refresh,
+        @ViewBuilder navigation: () -> Navigation
+    ) {
         self.isEditing = isEditing
         self.editor = editor()
         self.model = model()
         self.refresh = refresh()
         self.navigation = navigation()
         self._text = text
-        self.endpoint = endpoint
+        self.title = title
+        self.pluginID = pluginID
+        self.showsCommands = showsCommands
+        self.showsNavigation = showsNavigation
         self.instance = instance
         self.draftID = draftID
         self.isVisible = isVisible
         self.enabled = enabled
         self.openTerminal = openTerminal
         self.report = report
+        self.stageFiles = stageFiles
+        self.runInsertCommand = insertCommand
         self._imagePaste = imagePaste
         self._uploading = uploading
         self.receiveAttachments = receiveAttachments
         self._voice = State(initialValue: voice ?? VoiceInputController())
+    }
+
+    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil, isEditing: Bool = false, @ViewBuilder editor: () -> Editor, @ViewBuilder model: () -> Model, @ViewBuilder refresh: () -> Refresh, @ViewBuilder navigation: () -> Navigation) {
+        self.init(
+            text: text,
+            title: endpoint.title,
+            pluginID: endpoint.target.pluginID,
+            showsCommands: true,
+            showsNavigation: true,
+            instance: instance,
+            draftID: draftID,
+            isVisible: isVisible,
+            enabled: enabled,
+            openTerminal: openTerminal,
+            report: report,
+            stageFiles: { files, targetInstance in
+                let response = try await endpoint.request(.stageAttachments(files), instance: targetInstance)
+                guard let paths = response.attachmentPaths, paths.count == files.count else {
+                    throw AgentWorkflowError("The Host did not confirm the attachments.")
+                }
+                return paths
+            },
+            insertCommand: { command, targetInstance in
+                _ = try await endpoint.request(.insertCommand(command), instance: targetInstance)
+            },
+            imagePaste: imagePaste,
+            uploading: uploading,
+            receiveAttachments: receiveAttachments,
+            voice: voice,
+            isEditing: isEditing,
+            editor: editor,
+            model: model,
+            refresh: refresh,
+            navigation: navigation
+        )
     }
 
     var body: some View {
@@ -117,9 +185,9 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                 }
             }
             GeometryReader { geometry in
-                let navigationWidth = navigationSize * 2
+                let navigationWidth = showsNavigation ? navigationSize * 2 : 0
                 let remaining = max(0, geometry.size.width - navigationWidth - (isEditing ? toolSize * 2 : 0))
-                let actionWidth = toolSize * 2 + navigationSize
+                let actionWidth = (showsCommands ? toolSize : 0) + toolSize + navigationSize
                 let modelWidth = max(32, remaining - actionWidth)
                 HStack(spacing: 0) {
                     if isEditing {
@@ -127,7 +195,10 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                     }
                     model.frame(width: modelWidth, alignment: .leading)
                     ScrollView(.horizontal) {
-                        HStack(spacing: 0) { commands
+                        HStack(spacing: 0) {
+                            if showsCommands {
+                                commands
+                            }
                             quickPhrases
                             refresh
                         }
@@ -135,7 +206,9 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                     .scrollDisabled(remaining >= modelWidth + actionWidth)
                     .scrollIndicators(.hidden)
                     .frame(width: max(0, remaining - modelWidth))
-                    navigation
+                    if showsNavigation {
+                        navigation
+                    }
                     if isEditing {
                         microphone
                     }
@@ -191,7 +264,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         #if os(iOS)
         .sheet(item: $quickAction) { selection in
             AgentChatQuickActionList(
-                kind: selection.kind, pluginID: endpoint.target.pluginID,
+                kind: selection.kind, pluginID: pluginID ?? instance?.pluginID ?? "",
                 phrases: phrases, loadError: sharedPhrases?.loadError,
                 isEnabled: isVisible && enabled && !busy,
                 chooseCommand: { command in
@@ -225,7 +298,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                 }
         }
         .frame(width: toolSize, height: toolSize)
-        .disabled(!enabled || busy).accessibilityIdentifier("agent-chat-attachments")
+        .disabled(!enabled || busy || stageFiles == nil).accessibilityIdentifier("agent-chat-attachments")
     }
 
     private var microphone: some View {
@@ -234,7 +307,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                 guard let instance else { return }
                 recordingScope = .init(instance: instance, draftID: draftID)
             }
-            voice.toggleRecording(context: .init(paneMetadata: [endpoint.title], inputDraft: text), correctionSelection: correction?.selection) {
+            voice.toggleRecording(context: .init(paneMetadata: [title], inputDraft: text), correctionSelection: correction?.selection) {
                 isVisible && enabled && recordingScope?.matches(instance, draftID: draftID) == true
             }
         } label: {
@@ -254,7 +327,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                 }
             #else
                 Menu {
-                    ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: endpoint.target.pluginID))) { section in
+                    ForEach(AgentCommandSection.sections(for: AgentQuickCommand.commands(for: pluginID ?? instance?.pluginID ?? ""))) { section in
                         Section(section.id == .sessionActions ? "Session Actions" : "Native Commands") {
                             ForEach(section.commands) { command in
                                 Button(command.text) { insertCommand(command) }
@@ -351,9 +424,9 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     }
 
     private func insertCommand(_ command: AgentQuickCommand) {
-        guard isVisible, enabled, !busy, let instance else { return }
+        guard showsCommands, isVisible, enabled, !busy, let instance, let runInsertCommand else { return }
         perform {
-            _ = try await endpoint.request(.insertCommand(command.text), instance: instance)
+            try await runInsertCommand(command.text, instance)
             try Task.checkCancellation()
             openTerminal()
         }
@@ -460,10 +533,11 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     }
 
     private func stage(_ files: [DroppedFile], scope: AgentChatInputScope) async throws {
+        guard let stageFiles else { throw AgentWorkflowError("Attachments require an updated Host connection.") }
         try Task.checkCancellation()
-        let response = try await endpoint.request(.stageAttachments(files), instance: scope.instance)
+        let paths = try await stageFiles(files, scope.instance)
         try Task.checkCancellation()
-        guard let paths = response.attachmentPaths, paths.count == files.count else { throw AgentWorkflowError("The Host did not confirm the attachments.") }
+        guard paths.count == files.count else { throw AgentWorkflowError("The Host did not confirm the attachments.") }
         receiveAttachments(scope, zip(files, paths).map { ChatDraftAttachment(name: $0.0.name, path: $0.1) })
     }
 }

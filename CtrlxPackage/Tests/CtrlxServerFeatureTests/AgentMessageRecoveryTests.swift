@@ -207,7 +207,8 @@ struct AgentMessageRecoveryTests {
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: OrbieConversationView(messages: [saved], title: "Claude", onStop: { _ in }).environment(AppCoordinator()))
+            let presented = AgentMessagePresentation.make(saved, agentTitles: [:], offersGiveToOrbie: false)
+            let hosting = NSHostingView(rootView: RichChatConversation(messages: [presented], title: "Claude", onAction: { _, _ in }, onReference: { _, _ in }, imageLoader: { _, _ in throw CancellationError() }, htmlLoader: { _, _ in throw CancellationError() }))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.contentView = nil

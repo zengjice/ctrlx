@@ -57,7 +57,7 @@
             originalRequestID: UUID? = nil,
             latestRequestID: UUID? = nil,
             pendingStatus: RichChatPendingStatus = .working,
-            plainReplies: Bool = false,
+            plainReplies: Bool = true,
             inputPreviewIDs: Set<UUID> = []
         ) {
             self.messages = messages
@@ -174,7 +174,8 @@
         private(set) var error: String?
         private(set) var ready = false
         private(set) var isResourceExpanded = false
-        var plainReplies = false
+        static let eagerLayoutLimit = 24
+        var plainReplies = true
         #if os(iOS)
             var mobileResources = true
         #else
@@ -287,9 +288,10 @@
                         try await encoding.value
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
+                    let eagerLayout = messages.count <= Self.eagerLayoutLimit
                     _ = try await webView.callAsyncJavaScript(
-                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', plainReplies && mobileResources); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs); if (showLatest) document.getElementById('latest')?.click();",
-                        arguments: ["plainReplies": self.plainReplies, "mobileResources": self.mobileResources, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "inputPreviewIDs": inputPreviewIDs, "showLatest": latestRequest != nil],
+                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', mobileResources); document.documentElement.classList.toggle('eager-layout', eagerLayout); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs); if (showLatest) document.getElementById('latest')?.click();",
+                        arguments: ["plainReplies": self.plainReplies, "mobileResources": self.mobileResources, "eagerLayout": eagerLayout, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "inputPreviewIDs": inputPreviewIDs, "showLatest": latestRequest != nil],
                         in: nil, contentWorld: .page
                     )
                     guard !Task.isCancelled, generation == token else { return }

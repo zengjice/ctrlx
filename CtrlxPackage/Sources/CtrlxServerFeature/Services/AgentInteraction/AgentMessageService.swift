@@ -167,32 +167,41 @@ actor AgentMessageService {
     }
 
     /// Read the reason and the recovery target from the same ledger entry.
-    func chatInputStatus(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> (issue: String?, pending: AgentChatPendingMessage?) {
-        guard !stopped else { return ("Agent messaging is shutting down.", nil) }
-        if let pending = try await store.blockingMessage(for: agentID, following: instance) {
-            return (pending.issue, .init(id: pending.id, instance: pending.instance))
+    func chatInputStatus(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil, supportsRoleFollowUp: Bool = false) async throws -> (issue: String?, pending: AgentChatPendingMessage?, followUpParentID: UUID?) {
+        guard !stopped else { return ("Agent messaging is shutting down.", nil, nil) }
+        if let pending = try await store.blockingMessage(for: agentID, following: instance, supportsRoleFollowUp: supportsRoleFollowUp) {
+            return (pending.issue, .init(id: pending.id, instance: pending.instance), nil)
         }
-        return try (await occupied(agentID), nil)
+        if let issue = try await occupied(agentID) {
+            return (issue, nil, nil)
+        }
+        let parentID: UUID? = if let instance, supportsRoleFollowUp {
+            try await store.followUpParent(for: agentID, following: instance)?.id
+        } else {
+            nil
+        }
+        return (nil, nil, parentID)
     }
 
-    func availability(_ agentID: AgentID, following instance: AgentWorkflowInstance? = nil) async throws -> String? {
-        let status = try await chatInputStatus(for: agentID, following: instance)
+    func availability(_ agentID: AgentID, following instance: AgentWorkflowInstance? = nil, supportsRoleFollowUp: Bool = false) async throws -> String? {
+        let status = try await chatInputStatus(for: agentID, following: instance, supportsRoleFollowUp: supportsRoleFollowUp)
         guard status.pending != nil else { return status.issue }
         return status.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
     }
 
-    func sendChat(id: UUID, instance: AgentWorkflowInstance, text: String, followUp: Bool) async throws {
+    func sendChat(id: UUID, instance: AgentWorkflowInstance, text: String, followUp: Bool, expectedParentMessageID: UUID? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
         var message = AgentMessage(id: id, instance: instance, text: text)
         message.chatDelivery = followUp ? .followUp : .turn
+        message.followUpTo = followUp ? expectedParentMessageID : nil
         // A CLI may steer the running turn or queue the text. It need not
         // produce a new submission hook, so leave reply ownership unchanged.
         if followUp {
             message.prompt = text
         }
-        try await send(message)
+        try await send(message, useNativeChat: true, validate: validate)
     }
 
-    func send(_ message: AgentMessage, inputClaim: AgentWorkflowInputGate.Claim? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {
+    func send(_ message: AgentMessage, inputClaim: AgentWorkflowInputGate.Claim? = nil, useNativeChat: Bool = false, validate: (@Sendable () async throws -> Void)? = nil) async throws {
         guard !stopped else { throw AgentWorkflowError("Agent messaging is shutting down.") }
         if let issue = try await occupied(message.agentID) {
             throw AgentWorkflowError(issue)
@@ -221,9 +230,32 @@ actor AgentMessageService {
                 }
                 return try await store.authorize(message.id)
             }
-            let native = message.chatDelivery != nil ? try await writer.writeNativeChat(instance: message.instance, id: message.id, file: file, authorize: authorize) : false
+            let combinedValidate: (@Sendable () async throws -> Void)?
+            if let expectedParent = message.followUpTo {
+                let store = self.store
+                let agentID = message.agentID
+                let instance = message.instance
+                let prior = validate
+                combinedValidate = {
+                    try await prior?()
+                    guard try await store.followUpParent(for: agentID, following: instance, ignoring: message.id)?.id == expectedParent else {
+                        throw AgentWorkflowError("The previous message finished or changed. Nothing was sent.")
+                    }
+                }
+            } else {
+                combinedValidate = validate
+            }
+            let native = useNativeChat ? try await writer.writeNativeChat(
+                instance: message.instance,
+                id: message.id,
+                file: file,
+                chatFollowUp: message.chatDelivery == .followUp,
+                inputClaim: inputClaim,
+                authorize: authorize,
+                validate: combinedValidate
+            ) : false
             if !native {
-                try await writer.write(instance: message.instance, file: file, images: [], claim: claim, chatFollowUp: message.chatDelivery == .followUp, authorize: authorize, validate: validate)
+                try await writer.write(instance: message.instance, file: file, images: [], claim: claim, chatFollowUp: message.chatDelivery == .followUp, authorize: authorize, validate: combinedValidate)
             }
             try await store.update(message.id) {
                 guard $0.status == .writing else { return }

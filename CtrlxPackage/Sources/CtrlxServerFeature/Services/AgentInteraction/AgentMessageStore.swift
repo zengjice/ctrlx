@@ -16,6 +16,10 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var chatDelivery: ChatDelivery?
+    /// Persisted on role main requests only; missing on legacy records means false.
+    var allowsFollowUp: Bool?
+    /// Parent role main request for a `.followUp` delivery (never alters reply ownership).
+    var followUpTo: UUID?
     var status: AgentWorkflowInvocationStatus = .pending
     var nativeEvent: PluginWorkflowEvent?
     struct Attachment: Codable, Equatable, Sendable {
@@ -51,6 +55,8 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case text
         case prompt
         case chatDelivery
+        case allowsFollowUp
+        case followUpTo
         case status
         case nativeEvent
         case attachments
@@ -80,10 +86,14 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         [.pending, .writing, .awaitingAcceptance, .running, .uncertain].contains(status)
     }
 
-    /// A follow-up has no independent reply monitor. The draft must survive
-    /// receipt polling while its write is in flight or awaiting manual review.
+    /// Follow-ups have no independent reply monitor, so their draft stays alive
+    /// until terminal status. Ordinary messages still withhold a receipt while
+    /// creation or write is pending, in flight, or uncertain.
     var hasChatReceipt: Bool {
-        chatDelivery != .followUp || !isPending
+        if chatDelivery == .followUp {
+            return !isPending
+        }
+        return ![.pending, .writing, .uncertain].contains(status)
     }
 
     var needsReplyRecovery: Bool {
@@ -196,16 +206,32 @@ actor AgentMessageStore {
     private(set) var delegationOwners: [UUID: UUID] = [:]
     private(set) var checkingRecovery: Set<UUID> = []
     private(set) var trackedParents: Set<UUID> = []
+    private var delegationMessageParents: [UUID: Set<UUID>] = [:]
+    private var delegationParentAgents: [UUID: AgentID] = [:]
 
     private func track(_ message: AgentMessage) {
         guard let links = message.delegations else { return }
+        delegationParentAgents[message.id] = message.agentID
         for link in links {
             delegationOwners[link.requestID] = message.id
+            delegationMessageParents[link.messageID, default: []].insert(message.id)
         }
         if message.delegationNotified == true {
             trackedParents.remove(message.id)
         } else {
             trackedParents.insert(message.id)
+        }
+    }
+
+    private func bumpDelegationParents(for childID: UUID, retryOf: UUID? = nil) {
+        var parents = delegationMessageParents[childID] ?? []
+        if let retryOf {
+            parents.formUnion(delegationMessageParents[retryOf] ?? [])
+        }
+        for parentID in parents {
+            if let agentID = delegationParentAgents[parentID] {
+                chatRevisions[agentID] = UUID()
+            }
         }
     }
 
@@ -227,6 +253,12 @@ actor AgentMessageStore {
         let message = try JSONDecoder().decode(AgentMessage.self, from: Data(contentsOf: file))
         guard message.id == id else { throw AgentWorkflowError("The message record has an invalid identity. Its data was preserved.") }
         return message
+    }
+
+    func messageWithReports(_ id: UUID) throws -> AgentMessage? {
+        guard var item = try message(id) else { return nil }
+        item.delegationReports = try delegationReports(item)
+        return item
     }
 
     func interruptAutomaticResumes() throws {
@@ -299,19 +331,38 @@ actor AgentMessageStore {
         return messages
     }
 
-    /// Only a verified, running Chat turn in this same process can coexist
-    /// with a native follow-up. Unconfirmed writes always block further input.
-    func blockingMessage(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil) throws -> AgentMessage? {
+    func followUpParent(for agentID: AgentID, following instance: AgentWorkflowInstance, ignoring ignoredID: UUID? = nil) throws -> AgentMessage? {
+        let active = try pending().filter { $0.agentID == agentID && $0.id != ignoredID }
+        guard !active.contains(where: { $0.chatDelivery == .followUp }) else { return nil }
+        return active.first { saved in
+            saved.chatDelivery == nil && saved.allowsFollowUp == true && saved.status == .running
+                && saved.nativeEvent?.kind == .submitted && saved.issue == nil
+                && saved.summaryOf == nil && !saved.instance.conversationID.isEmpty
+                && saved.instance.matchesBinding(instance)
+                && saved.instance.workingDirectory == instance.workingDirectory
+        }
+    }
+
+    /// Only a verified, running Chat turn (or explicitly follow-up-enabled role turn
+    /// when the caller supports parent binding) can coexist with a follow-up.
+    /// Unconfirmed writes always block further input.
+    func blockingMessage(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil, supportsRoleFollowUp: Bool = false) throws -> AgentMessage? {
         let active = try pending().filter { $0.agentID == agentID }
         if let followUp = active.first(where: { $0.chatDelivery == .followUp }) {
             return followUp
         }
         return active.first { saved in
             guard
-                let instance, saved.chatDelivery == .turn, saved.status == .running,
+                let instance, saved.status == .running,
                 saved.nativeEvent?.kind == .submitted, saved.issue == nil, saved.instance.matchesBinding(instance),
                 saved.instance.workingDirectory == instance.workingDirectory else { return true }
-            return false
+            if saved.chatDelivery == .turn {
+                return false
+            }
+            if supportsRoleFollowUp, saved.chatDelivery == nil, saved.allowsFollowUp == true, saved.summaryOf == nil, !saved.instance.conversationID.isEmpty {
+                return false
+            }
+            return true
         }
     }
 
@@ -319,8 +370,22 @@ actor AgentMessageStore {
         guard try self.message(message.id) == nil else {
             throw AgentWorkflowError("This message already exists. It was not sent again.")
         }
-        guard try blockingMessage(for: message.agentID, following: message.chatDelivery == .followUp ? message.instance : nil) == nil else {
-            throw AgentWorkflowError("This Agent has an unfinished message. Review it in its terminal before sending again.")
+        if message.chatDelivery == .followUp {
+            if let expectedParent = message.followUpTo {
+                guard try followUpParent(for: message.agentID, following: message.instance)?.id == expectedParent else {
+                    throw AgentWorkflowError("The previous message finished or changed. Refresh before sending again.")
+                }
+            }
+            guard try blockingMessage(for: message.agentID, following: message.instance, supportsRoleFollowUp: message.followUpTo != nil) == nil else {
+                throw AgentWorkflowError("This Agent has an unfinished message. Review it in its terminal before sending again.")
+            }
+        } else {
+            guard message.followUpTo == nil else {
+                throw AgentWorkflowError("Only follow-up deliveries may reference a parent message.")
+            }
+            guard try blockingMessage(for: message.agentID, following: nil) == nil else {
+                throw AgentWorkflowError("This Agent has an unfinished message. Review it in its terminal before sending again.")
+            }
         }
         try save(message)
     }
@@ -435,6 +500,11 @@ actor AgentMessageStore {
 
     func finishedRecoveryCheck(_ id: UUID) {
         if checkingRecovery.remove(id) != nil {
+            let saved = try? message(id)
+            if let agentID = saved?.agentID {
+                chatRevisions[agentID] = UUID()
+            }
+            bumpDelegationParents(for: id, retryOf: saved?.retryOf)
             for observer in observers.values {
                 observer.yield(())
             }
@@ -455,6 +525,7 @@ actor AgentMessageStore {
             checkingRecovery.insert(message.id)
         }
         chatRevisions[message.instance.agentID] = UUID()
+        bumpDelegationParents(for: message.id, retryOf: message.retryOf)
         if message.status != .writing {
             authorizations.removeValue(forKey: message.id)?.revoke()
         }

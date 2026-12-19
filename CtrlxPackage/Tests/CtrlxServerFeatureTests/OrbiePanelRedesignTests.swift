@@ -54,7 +54,7 @@ struct OrbiePanelRedesignTests {
     @Test
     func composerReturnRespectsCompositionAndShift() throws {
         _ = NSApplication.shared
-        let view = OrbiePanelComposer.TextView(frame: .init(x: 0, y: 0, width: 400, height: 100))
+        let view = ChatTextComposer.TextView(frame: .init(x: 0, y: 0, width: 400, height: 100))
         var sent = 0
         view.send = { sent += 1 }
         let enter = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
@@ -78,14 +78,15 @@ struct OrbiePanelRedesignTests {
         } operation: {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
-            let f = try await AgentInteractionTestSupport()
+            let f = try await AgentInteractionTestSupport(nativeChat: true)
             let service = await f.orbie()
             try await service.create(pluginID: "codex", providerID: nil)
             let coordinator = AppCoordinator()
             coordinator.orbie = service
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             defer { window.close() }
             window.orderBack(nil)
@@ -96,17 +97,17 @@ struct OrbiePanelRedesignTests {
             editor.breakUndoCoalescing()
             await service.refresh(inspect: false)
             try await Task.sleep(for: .milliseconds(100))
-            #expect(service.draft == "Send this draft")
+            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Send this draft")
             #expect(undo.canUndo, "Refreshing an unchanged draft must preserve native undo")
             try press(#require(find("orbie-panel-send", in: hosting)))
             for _ in 0..<100 {
-                if editor.string.isEmpty {
+                if editor.string.isEmpty && f.nativeWrites.count == 1 {
                     break
                 }
-                try await Task.sleep(for: .milliseconds(10))
+                try await Task.sleep(for: .milliseconds(20))
             }
-            try #require(editor.string.isEmpty && service.draft.isEmpty)
-            #expect(f.writes.count == 1)
+            try #require(editor.string.isEmpty && coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text.isEmpty)
+            #expect(f.nativeWrites.count == 1 && f.writes.isEmpty)
             try #require(!undo.canUndo && !undo.canRedo)
             undo.undo()
             #expect(editor.string.isEmpty)
@@ -116,13 +117,13 @@ struct OrbiePanelRedesignTests {
             try await Task.sleep(for: .milliseconds(100))
             try #require(undo.canUndo)
             undo.undo()
-            #expect(editor.string.isEmpty && service.draft.isEmpty)
+            #expect(editor.string.isEmpty && coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text.isEmpty)
             undo.redo()
-            #expect(editor.string == "Next draft" && service.draft == "Next draft")
+            #expect(editor.string == "Next draft" && coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Next draft")
 
-            service.draft = "Externally replaced draft"
+            coordinator.localOrbieDrafts.setText("Externally replaced draft", host: "local", conversation: "orbie")
             try await Task.sleep(for: .milliseconds(100))
-            #expect(editor.string == service.draft)
+            #expect(editor.string == "Externally replaced draft")
             #expect(!undo.canUndo && !undo.canRedo)
             window.contentView = nil
             coordinator.orbie = nil
@@ -174,19 +175,20 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = orbie
             coordinator.orbiters = orbiters
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
             let web = try await waitForConversation("[...document.querySelectorAll('.actions button')].some(b=>b.textContent==='Suggested expert')", in: hosting)
             _ = try await web.evaluateJavaScript("[...document.querySelectorAll('.actions button')].find(b=>b.textContent==='Suggested expert').click()")
             _ = try await waitForConversation("document.body.textContent.includes('Expert conversation')", in: hosting)
-            #expect(orbiters.historyAgentID == id)
+            #expect(coordinator.orbiePanel.selectedAgentID == id)
             #expect(coordinator.detachedWindows.sourcePaneRequest == nil)
             #expect(textView(in: hosting)?.string == "Expert draft")
-            #expect(orbie.draft == "Orbie draft")
+            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Orbie draft")
             window.contentView = nil
             coordinator.orbie = nil
             coordinator.orbiters = nil
@@ -218,9 +220,10 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = main
             coordinator.orbiters = service
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(200))
@@ -332,9 +335,10 @@ struct OrbiePanelRedesignTests {
             service.draft = "Keep my next question"
             let coordinator = AppCoordinator()
             coordinator.orbie = service
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 590), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.colorScheme, scheme))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.colorScheme, scheme).environment(\.scenePhase, .active))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -358,7 +362,7 @@ struct OrbiePanelRedesignTests {
                 hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
                 try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: evidence).appendingPathComponent("orbie-redesign-\(scheme).png"))
             }
-            #expect(service.availability != nil && service.draft == "Keep my next question" && f.writes.isEmpty)
+            #expect(service.availability != nil && coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Keep my next question" && f.writes.isEmpty)
             window.contentView = nil
             coordinator.orbie = nil
             try await f.cleanup()
@@ -411,7 +415,7 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 740, height: 620), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbitersView(service: service, initialSelection: id).environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbitersView(service: service, initialSelection: id).environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -446,9 +450,10 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = main
             coordinator.orbiters = service
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(200))
@@ -463,7 +468,7 @@ struct OrbiePanelRedesignTests {
             #expect(editor.undoManager?.canUndo == false)
             editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
             editor.insertText(" edited", replacementRange: NSRange(location: NSNotFound, length: 0))
-            #expect(service.drafts[id] == "Orbiter draft edited" && main.draft == "Orbie draft")
+            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: id).text == "Orbiter draft edited" && coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Orbie draft")
             await main.setEnabled(false)
             try await Task.sleep(for: .milliseconds(100))
             #expect(find("Enable Orbie", in: hosting) != nil)
@@ -474,7 +479,7 @@ struct OrbiePanelRedesignTests {
             try await Task.sleep(for: .milliseconds(200))
             let mainEditor = try #require(textView(in: hosting))
             #expect(mainEditor.string == "Orbie draft" && mainEditor.undoManager?.canUndo == false)
-            #expect(service.drafts[id] == "Orbiter draft edited" && f.writes.isEmpty)
+            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: id).text == "Orbiter draft edited" && f.writes.isEmpty)
             window.contentView = nil
             coordinator.orbie = nil
             coordinator.orbiters = nil
@@ -482,8 +487,8 @@ struct OrbiePanelRedesignTests {
         }
     }
 
-    private func textView(in view: NSView) -> OrbiePanelComposer.TextView? {
-        if let editor = view as? OrbiePanelComposer.TextView {
+    private func textView(in view: NSView) -> ChatTextComposer.TextView? {
+        if let editor = view as? ChatTextComposer.TextView {
             return editor
         }
         return view.subviews.compactMap { textView(in: $0) }.first
@@ -516,9 +521,10 @@ struct OrbiePanelRedesignTests {
             let coordinator = AppCoordinator()
             coordinator.orbie = service
             coordinator.orbiters = orbiters
+            coordinator.orbiePanel.markVisibleForTesting()
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator))
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             window.contentView = hosting
             defer { window.close() }
             hosting.layoutSubtreeIfNeeded()
@@ -599,6 +605,7 @@ struct OrbiePanelRedesignTests {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[FeishuChannelClient.self] = FeishuChannelClient(start: { throw FeishuError.unavailable }, send: { _ in }, stop: { })
             $0[HostIdentityClient.self].load = { hostID }
             $0[DeviceNameClient.self].current = { "Test Mac" }
         } operation: {

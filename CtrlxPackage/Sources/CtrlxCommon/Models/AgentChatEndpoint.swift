@@ -81,7 +81,7 @@ public struct AgentChatEndpoint {
         try await navigate(key, instance, selection, receivedAt)
     }
 
-    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false, previousPage: AgentChatSnapshot? = nil, measureOpen: Bool = false) async throws -> AgentChatResponse {
+    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false, previousPage: AgentChatSnapshot? = nil, measureOpen: Bool = false, supportsFollowUpParent: Bool? = nil, expectedParentMessageID: UUID? = nil) async throws -> AgentChatResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Your chat draft is kept on this device.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's Agent chat information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Agent chat.") }
@@ -95,7 +95,9 @@ public struct AgentChatEndpoint {
             operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance,
             controlsOnly: controlsOnly ? true : nil, observesHistory: snapshot || controlsOnly ? true : nil,
             knownHistoryPage: snapshot && !controlsOnly ? previousPage?.historyPageID : nil,
-            measureOpen: measureOpen && snapshot ? true : nil
+            measureOpen: measureOpen && snapshot ? true : nil,
+            supportsFollowUpParent: supportsFollowUpParent,
+            expectedParentMessageID: expectedParentMessageID
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
@@ -116,17 +118,28 @@ public struct AgentChatEndpoint {
     }
 
     func text(_ reference: AgentChatTextReference, instance: AgentWorkflowInstance, validate: @MainActor () throws -> Void = { }) async throws -> String {
-        let expectedGeneration = generation
+        try await Self.loadVerifiedText(reference, generation: connectionGeneration, validate: validate) { offset in
+            try await request(.text(reference, offset: offset), instance: instance).text
+        }
+    }
+
+    static func loadVerifiedText(
+        _ reference: AgentChatTextReference,
+        generation: @MainActor () -> UUID?,
+        validate: @MainActor () throws -> Void = { },
+        fetchPage: @MainActor (Int) async throws -> AgentChatTextPage?
+    ) async throws -> String {
+        let expectedGeneration = generation()
         var bytes = Data()
         repeat {
             try Task.checkCancellation()
             try validate()
-            let response = try await request(.text(reference, offset: bytes.count), instance: instance)
+            let fetched = try await fetchPage(bytes.count)
             try Task.checkCancellation()
             try validate()
-            guard expectedGeneration == generation else { throw AgentWorkflowError("The Host connection changed. Reload the message.") }
+            guard expectedGeneration == generation() else { throw AgentWorkflowError("The Host connection changed. Reload the message.") }
             guard
-                let page = response.text, page.reference == reference, page.offset == bytes.count,
+                let page = fetched, page.reference == reference, page.offset == bytes.count,
                 !page.text.isEmpty, page.text.utf8.count <= AgentChatWire.textChunkBytes,
                 page.text.utf8.count <= reference.byteCount - bytes.count else {
                 throw AgentWorkflowError("The Host returned an invalid text page. Reload the message.")

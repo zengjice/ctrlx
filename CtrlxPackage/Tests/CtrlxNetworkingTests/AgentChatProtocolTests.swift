@@ -144,4 +144,40 @@ extension AgentChatProtocolTests {
         let legacy = try JSONDecoder().decode(AgentChatSnapshot.self, from: JSONSerialization.data(withJSONObject: legacySnapshot))
         #expect(legacy.canNavigate == true && legacy.navigationSelection == nil)
     }
+
+    @Test
+    func orbieNestedChatSharesMutationLimitsConditionalReadsAndForwardCapabilities() throws {
+        let reference = AgentChatTextReference(messageID: UUID(), part: .answer, byteCount: 100, sha256: String(repeating: "c", count: 64))
+        let read = ManageOrbieChat(.chat(conversationID: "orbie", .text(reference, offset: 0)), chatProtocol: AgentChatWire.version, historySource: .saved)
+        let nativeRead = ManageOrbieChat(.chat(conversationID: "orbie", .text(reference, offset: 0)), chatProtocol: AgentChatWire.version, historySource: .native)
+        let stage = ManageOrbieChat(.chat(conversationID: "orbie", .stageAttachments([.init(name: "a.bin", data: Data(repeating: 1, count: 4))])), chatProtocol: AgentChatWire.version)
+        let send = ManageOrbieChat(.chat(conversationID: "orbie", .send(id: UUID(), text: "hi")), chatProtocol: AgentChatWire.version, supportsFollowUpParent: true, expectedParentMessageID: UUID())
+        #expect(!read.operation.isMutation)
+        #expect(stage.operation.isMutation && stage.maximumEncodedBytes == 768 * 1_024)
+        #expect(send.operation.isMutation && send.maximumEncodedBytes == OrbieChatWire.maximumRequestBytes)
+        #expect(WebSocketMessage.command(.init(id: UUID(), paneId: "", command: read.commandType)).trafficClass == .background)
+        #expect(WebSocketMessage.command(.init(id: UUID(), paneId: "", command: send.commandType)).trafficClass == .interactive)
+
+        let savedKey = CommandMessage(id: UUID(), paneId: "", command: read.commandType).conditionalReadKey
+        let nativeKey = CommandMessage(id: UUID(), paneId: "", command: nativeRead.commandType).conditionalReadKey
+        let sendKey = CommandMessage(id: UUID(), paneId: "", command: send.commandType).conditionalReadKey
+        let receiptKey = CommandMessage(id: UUID(), paneId: "", command: ManageOrbieChat(.chat(conversationID: "orbie", .receipt(UUID())), chatProtocol: AgentChatWire.version).commandType).conditionalReadKey
+        #expect(savedKey != nil && nativeKey != nil && savedKey != nativeKey)
+        #expect(receiptKey != nil && sendKey == nil)
+
+        var snapshot = OrbieChatSnapshot(hostID: UUID())
+        snapshot.sharedChatVersion = AgentChatWire.version
+        snapshot.capabilities = [.readOnlyHistory, .init(rawValue: "futureCapability")]
+        let encoded = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(OrbieChatSnapshot.self, from: encoded)
+        #expect(decoded.supports(.readOnlyHistory))
+        #expect(!decoded.supports(.writeControls))
+        #expect(decoded.capabilities?.contains(.init(rawValue: "futureCapability")) == true)
+        var legacyJSON = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        for key in ["sharedChatVersion", "capabilities", "historySource", "chat", "textReferences", "historyIssue", "initialDraft", "fixedInitialMessageID"] {
+            legacyJSON.removeValue(forKey: key)
+        }
+        let legacy = try JSONDecoder().decode(OrbieChatSnapshot.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
+        #expect(legacy.sharedChatVersion == nil && !legacy.supports(.readOnlyHistory))
+    }
 }

@@ -594,6 +594,7 @@ public struct MainView: View {
             .environment(\.remoteTerminalViewCache, remoteTerminalViews)
             .environment(\.agentChatPresentation, chatPresentation)
             .environment(\.agentChatEnabled, settings.experimentalAgentChatEnabled)
+            .environment(\.agentModelSwitches, coordinator.agentModelSwitches)
             .environment(\.agentChatQuickPhrases, settings.quickPhrases)
             .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
             .environment(\.terminalViewportInteraction, fitTerminalOnInteraction)

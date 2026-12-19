@@ -109,8 +109,23 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     public let knownHistoryPage: UUID?
     public let measureOpen: Bool?
     public let expectedNavigationSelection: AgentChatNavigationSelection?
+    public let supportsFollowUpParent: Bool?
+    public let expectedParentMessageID: UUID?
 
-    public init(_ operation: Operation, target: AgentChatTarget, expectedHostID: UUID? = nil, expectedInstance: AgentWorkflowInstance? = nil, version: Int = AgentChatWire.version, controlsOnly: Bool? = nil, observesHistory: Bool? = nil, knownHistoryPage: UUID? = nil, measureOpen: Bool? = nil, expectedNavigationSelection: AgentChatNavigationSelection? = nil) {
+    public init(
+        _ operation: Operation,
+        target: AgentChatTarget,
+        expectedHostID: UUID? = nil,
+        expectedInstance: AgentWorkflowInstance? = nil,
+        version: Int = AgentChatWire.version,
+        controlsOnly: Bool? = nil,
+        observesHistory: Bool? = nil,
+        knownHistoryPage: UUID? = nil,
+        measureOpen: Bool? = nil,
+        expectedNavigationSelection: AgentChatNavigationSelection? = nil,
+        supportsFollowUpParent: Bool? = nil,
+        expectedParentMessageID: UUID? = nil
+    ) {
         self.version = version
         self.target = target
         self.expectedHostID = expectedHostID
@@ -121,6 +136,8 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         self.knownHistoryPage = knownHistoryPage
         self.measureOpen = measureOpen
         self.expectedNavigationSelection = expectedNavigationSelection
+        self.supportsFollowUpParent = supportsFollowUpParent
+        self.expectedParentMessageID = expectedParentMessageID
     }
 
     public var commandType: CommandType {
@@ -153,6 +170,8 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var navigationSelection: AgentChatNavigationSelection?
     /// Only explicitly supported Hosts can accept native input during a running turn.
     public var canSendWhileBusy: Bool?
+    /// Required parent message ID when following up on a running role turn.
+    public var followUpParentID: UUID?
     public var inputIssue: String?
     public var pendingMessage: AgentChatPendingMessage?
     public var workflowID: UUID?
@@ -266,6 +285,7 @@ public struct AgentChatResponse: Codable, Equatable, Sendable {
     public var text: AgentChatTextPage?
     public var acceptedMessageID: UUID?
     public var acceptedMessageFailed: Bool?
+    public var acceptedMessageStatus: AgentWorkflowInvocationStatus?
     public var models: AgentModelSnapshot?
     public var attachmentPaths: [String]?
 

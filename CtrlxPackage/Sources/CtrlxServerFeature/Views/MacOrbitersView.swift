@@ -16,9 +16,8 @@ struct MacOrbitersView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var originalRequestID: UUID?
     @State private var selectedID: String?
-    @State private var historySelectionID: String?
-    @State private var historyEndID: UUID?
-    @State private var historyPage = AgentMessagePage()
+    @State private var pagination = ChatPaginationState()
+    @State private var refreshRevision = 0
     @State private var query = ""
     @State private var creationSource: CreationSource
     @State private var engineID: String?
@@ -29,6 +28,7 @@ struct MacOrbitersView: View {
     @State private var isCreatingDirectory = false
     @State private var notice: String?
     @State private var files: AgentMaterialFiles?
+    @State private var filePresenter = MacOrbieFilePresenter()
     private let requestedForkSource: AgentWorkflowInstance?
 
     init(
@@ -66,6 +66,10 @@ struct MacOrbitersView: View {
         return service.instances.filter { $0.capabilities != nil && !associated.contains($0.agentID) }
     }
 
+    private var endpoint: OrbieChatEndpoint {
+        coordinator.orbieChatEndpoint(orbiters: service)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -75,7 +79,12 @@ struct MacOrbitersView: View {
                 if coordinator.orbieSessionPlacementIssue != nil {
                     Button("Retry Grouping") { Task { await coordinator.refreshOrbieSessionPlacement() } }
                 }
-                Button { Task { await service.refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }.labelStyle(.iconOnly)
+                Button {
+                    Task {
+                        await service.refresh()
+                        refreshRevision += 1
+                    }
+                } label: { Label("Refresh", symbol: .arrowClockwise) }.labelStyle(.iconOnly)
                 Button { dismiss() } label: { Label("Close", symbol: .xmark) }.labelStyle(.iconOnly).keyboardShortcut(.cancelAction)
             }.padding()
             Divider()
@@ -116,32 +125,45 @@ struct MacOrbitersView: View {
                     }
                 }.padding().frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-        }.frame(minWidth: 740, minHeight: 620)
-            .task {
-                while !Task.isCancelled {
-                    await service.refresh()
-                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                }
+        }
+        .frame(minWidth: 740, minHeight: 620)
+        .environment(\.agentModelSwitches, coordinator.agentModelSwitches)
+        .environment(\.agentChatQuickPhrases, coordinator.settings.quickPhrases)
+        .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
+        .task(id: service.agents.count) {
+            await coordinator.configureLocalOrbieDrafts(orbiters: service)
+        }
+        .task(id: selectedRecord == nil) {
+            while !Task.isCancelled {
+                await service.refresh()
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
-            .task(id: selectedRecord?.id) {
-                historySelectionID = selectedRecord?.id
-                historyEndID = nil
-                historyPage = AgentMessagePage()
-                guard historySelectionID != nil else { return }
-                while !Task.isCancelled {
-                    await refreshHistory()
-                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                }
+        }
+        .onChange(of: selectedRecord?.id) { old, id in
+            if let id, id != selectedID {
+                selectedID = id
             }
-            .onChange(of: selectedRecord?.id) { _, id in
-                if let id, id != selectedID {
-                    selectedID = id
-                }
+            if old != id {
+                pagination = ChatPaginationState()
             }
-            .task(id: service.draft) { await saveDraftAfterEditing() }
-            .task(id: service.drafts) { await saveDraftAfterEditing() }
-            .onDisappear { Task { await service.saveDrafts() } }
-            .sheet(item: $files) { AgentMaterialFilesView(files: $0) }
+        }
+        .task(id: service.draft) { await saveCreationFormAfterEditing() }
+        .onDisappear { Task { await service.saveDrafts() } }
+        .task(id: filePresenter.request) {
+            guard let request = filePresenter.request else { return }
+            do {
+                notice = nil
+                try await filePresenter.open(request, endpoint: endpoint, coordinator: coordinator, openWindow: openWindow)
+            } catch is CancellationError { }
+            catch { notice = error.localizedDescription }
+        }
+        .sheet(item: $files) { AgentMaterialFilesView(files: $0) }
+        .sheet(item: $filePresenter.files) { AgentMaterialFilesView(files: $0) }
+        .sheet(item: $filePresenter.artifact, onDismiss: { filePresenter.handlePreviewDismissed() }) { preview in
+            TerminalArtifactPreviewSheet(preview: preview) { link in
+                filePresenter.scheduleAfterPreview(link)
+            }
+        }
     }
 
     private var draftForm: some View {
@@ -273,7 +295,12 @@ struct MacOrbitersView: View {
             HStack {
                 if let agentID = record.agentID, service.currentInstance(record) == nil {
                     if !service.restoringAgents.contains(agentID) {
-                        AgentRoleResumeButton(tabClosed: service.closedAgents.contains(agentID)) { perform { try await service.restoreOriginalConversation(record.id) } }.disabled(service.isBusy)
+                        AgentRoleResumeButton(tabClosed: service.closedAgents.contains(agentID)) {
+                            perform {
+                                try await service.restoreOriginalConversation(record.id)
+                                refreshRevision += 1
+                            }
+                        }.disabled(service.isBusy)
                     }
                 }
                 Button("Open Orbiter Tab") { perform { try await coordinator.openOrbiter(record.id, openWindow: openWindow) } }
@@ -291,67 +318,88 @@ struct MacOrbitersView: View {
                 }
             }
             Divider()
-            HStack {
-                if let older = historyPage.olderPageEndID {
-                    Button("Earlier Messages") { Task { await loadHistory(record, endingAt: older) } }
+            OrbieChatShell(
+                endpoint: endpoint,
+                conversationID: record.id,
+                expectedHostID: service.interaction.catalog.hostID,
+                expectedCreationID: record.creation?.id,
+                expectedInstance: service.currentInstance(record),
+                title: record.title,
+                drafts: coordinator.localOrbieDrafts,
+                modelSwitchHostID: nil,
+                pagination: $pagination,
+                isVisible: true,
+                isActive: true,
+                autoFocus: false,
+                draftAccessibilityID: "orbiter-draft",
+                sendAccessibilityID: "orbiter-send",
+                originalRequestID: originalRequestID,
+                refreshRevision: refreshRevision,
+                paneForInstance: { $0.flatMap { coordinator.windowManager.paneStates[$0.paneID] } },
+                acknowledge: { coordinator.acknowledgeLocalAgentReply($0) },
+                openTerminal: { perform { try await coordinator.openOrbiter(record.id, openWindow: openWindow) } },
+                openFileReference: { id, path, state, negotiation in
+                    filePresenter.request = .init(
+                        conversationID: state.conversationID,
+                        hostID: state.hostID,
+                        messageID: id,
+                        path: path,
+                        negotiated: negotiation.isNegotiated
+                    )
+                },
+                loadArtifact: { id, path, html, state, negotiation, reader in
+                    try await filePresenter.loadArtifact(
+                        endpoint: endpoint,
+                        coordinator: coordinator,
+                        messageID: id,
+                        path: path,
+                        html: html,
+                        snapshot: state,
+                        negotiation: negotiation,
+                        reader: reader
+                    )
+                },
+                onConversationRedirect: { canonical in
+                    if selectedID != canonical {
+                        selectedID = canonical
+                    }
+                },
+                onRoleAction: { id, action, state in
+                    handleRoleAction(id, action, state)
                 }
-                Spacer()
-                if let newer = historyPage.newerPageEndID {
-                    Button("Newer Messages") { Task { await loadHistory(record, endingAt: newer) } }
-                    Button("Latest Messages") { Task { await loadHistory(record, endingAt: nil) } }
-                }
-            }.disabled(service.isBusy)
-            OrbieConversationView(messages: historySelectionID == record.id ? historyPage.messages : [], title: record.title, orbiterID: record.id, onStop: { message in
-                perform { try await service.stopWaiting(message) }
-            }, onGiveToOrbie: { message in
-                perform {
-                    guard let orbie = coordinator.orbie, let answer = message.answer else { throw AgentWorkflowError("Orbie is unavailable.") }
-                    try await orbie.stageReport("Summarize this Orbiter reply and identify unverified claims.\nOrbiter: \(record.title)\n\n" + OrbieAgentCatalog.bounded(answer, bytes: 6_000))
-                    notice = "Reply added to Orbie’s draft. Review it before sending."
-                }
-            }, originalRequestID: originalRequestID, isLatestPage: historyPage.newerPageEndID == nil)
-                .id(record.id)
-                .frame(minHeight: 240, maxHeight: .infinity)
-            TextEditor(text: Binding(get: { service.drafts[record.id] ?? record.draft }, set: { service.drafts[record.id] = $0 })).frame(height: 100).border(.quaternary)
-            Button("Send") {
-                perform {
-                    guard canSend(record) else { return }
-                    try await service.send(record.id)
-                    await refreshHistory()
-                }
-            }.disabled(!canSend(record))
+            )
+            .id(record.id)
+            .frame(minHeight: 280, maxHeight: .infinity)
         }
     }
 
-    private func canSend(_ record: OrbiterRecord) -> Bool {
-        !service.isBusy && service.availability(record) == nil
-            && !coordinator.agentModelSwitches.isSwitching(hostID: nil, instance: service.currentInstance(record))
+    private func handleRoleAction(_ id: UUID, _ action: String, _ state: OrbieChatSnapshot) {
+        switch action {
+        case "give":
+            perform {
+                let response = try await endpoint.request(.report(conversationID: state.conversationID, messageID: id), hostID: state.hostID)
+                guard let report = response.report else { throw AgentWorkflowError("This Orbiter has no verified reply to share.") }
+                try coordinator.stageLocalOrbieReport(report)
+                notice = "Reply added to Orbie’s draft. Review it before sending."
+            }
+        case "attachments":
+            perform {
+                try await MacOrbieFilePresenter.revealAttachments(endpoint: endpoint, conversationID: state.conversationID, hostID: state.hostID, messageID: id)
+            }
+        default:
+            if action.hasPrefix("orbiter:") {
+                selectedID = String(action.dropFirst("orbiter:".count))
+            } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
+                perform {
+                    try await coordinator.openOrbieWorkflow(workflowID, openWindow: openWindow)
+                }
+            }
+        }
     }
 
-    private func loadHistory(_ record: OrbiterRecord, endingAt id: UUID?) async {
-        guard selectedRecord?.id == record.id, historySelectionID == record.id else { return }
-        historyEndID = id == record.messageIDs.last ? nil : id
-        await refreshHistory()
-    }
-
-    private func refreshHistory() async {
-        guard let record = selectedRecord, historySelectionID == record.id else { return }
-        let endID = historyEndID
+    private func saveCreationFormAfterEditing() async {
         do {
-            let page = try await service.readHistory(record, endingAt: endID)
-            try Task.checkCancellation()
-            guard selectedRecord?.id == record.id, selectedRecord?.messageIDs == record.messageIDs, historyEndID == endID else { return }
-            historyPage = page
-        } catch is CancellationError {
-            return
-        } catch {
-            guard selectedRecord?.id == record.id, historyEndID == endID else { return }
-            notice = error.localizedDescription
-        }
-    }
-
-    private func saveDraftAfterEditing() async {
-        do { try await Task.sleep(for: .milliseconds(300))
+            try await Task.sleep(for: .milliseconds(300))
             try Task.checkCancellation()
         } catch { return }
         await service.saveDrafts()
