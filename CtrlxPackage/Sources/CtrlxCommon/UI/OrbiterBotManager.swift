@@ -32,6 +32,7 @@ public struct OrbiterBotManager: View {
     @State private var history: [OrbieChatConversation] = []
     @State private var working = false
     @State private var issue: String?
+    @State private var pendingState: OrbiterBot.State?
 
     public init(route: OrbiterManagerRoute, hostID: UUID, endpoint: OrbieChatEndpoint, select: @escaping (String) -> Void) {
         self.route = route
@@ -48,6 +49,9 @@ public struct OrbiterBotManager: View {
                 }
                 if let directory {
                     if let bot = Binding($selected) {
+                        if directory.lifecycleVersion == 1, let current = selected, current.revision > 0 {
+                            lifecycle(current)
+                        }
                         BotEditor(bot: bot, zone: directory.timeZoneID, nextRun: savedSchedule == bot.wrappedValue.schedule ? nextRun : nil, report: $report)
                     } else {
                         entries(directory)
@@ -91,11 +95,48 @@ public struct OrbiterBotManager: View {
                 }
             }
         }
+        .confirmationDialog("Delete this Orbiter? Its Agent tab, files and historical receipts are kept.", isPresented: Binding(get: { pendingState == .deleted }, set: {
+            if !$0 {
+                pendingState = nil
+            }
+        }), titleVisibility: .visible) {
+            Button("Delete Orbiter", role: .destructive) { changeState(.deleted) }
+        }
         .interactiveDismissDisabled(working)
         .task { await load() }
         #if os(macOS)
             .frame(minWidth: 460, idealWidth: 490, minHeight: 400, idealHeight: 520)
         #endif
+    }
+
+    private func lifecycle(_ bot: OrbiterBot) -> some View {
+        Section("Availability") {
+            Text(bot.effectiveState.rawValue.capitalized)
+            if bot.effectiveState != .active {
+                Button("Enable Orbiter") { changeState(.active) }
+            }
+            if bot.effectiveState == .active {
+                Button("Disable Orbiter") { changeState(.disabled) }
+            }
+            if bot.effectiveState != .archived {
+                Button("Archive Orbiter") { changeState(.archived) }
+            }
+            Button("Delete Orbiter…", role: .destructive) { pendingState = .deleted }
+            Text("Archive hides this assistant from chat. Disable pauses new tasks and its schedule. Existing tabs and results are kept.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func changeState(_ state: OrbiterBot.State) {
+        guard let bot = selected else { return }
+        perform {
+            _ = try await endpoint.request(.changeBotState(id: bot.conversationID, revision: bot.revision, state: state), hostID: hostID)
+            pendingState = nil
+            selected = nil
+            try await fetch(0)
+            if state == .archived || state == .deleted {
+                select(OrbieChatWire.mainConversation)
+            }
+        }
     }
 
     @ViewBuilder
@@ -117,6 +158,20 @@ public struct OrbiterBotManager: View {
                 }.buttonStyle(.borderless)
             }
             Button("Create Orbiter…") { selected = newBot(directory) }
+        }
+        if let archived = directory.archived, !archived.isEmpty {
+            Section("Archived Orbiters") {
+                ForEach(archived) { item in
+                    Button(item.title) {
+                        perform {
+                            let response = try await endpoint.request(.orbiterSettings(id: item.id), hostID: hostID)
+                            selected = response.bot
+                            nextRun = response.nextRun
+                            savedSchedule = response.bot?.schedule
+                        }
+                    }
+                }
+            }
         }
         if directory.vocabularyID == nil {
             Section("Built in") {

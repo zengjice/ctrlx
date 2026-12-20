@@ -166,7 +166,10 @@ participant or bypass a question or draft.
   creates or updates it; an update requires the revision just read. Neither starts
   execution. Attachment IDs must already be valid Host-managed attachments.
 - `workflows start DEFINITION_UUID --revision N --request-id UUID --expires-at ISO8601`
-  starts that revision. Use a finite expiry within the user's authorization.
+  starts that revision. If `engines.workflowResultVersion` is 1, pass the current
+  Orbie UUID as `--parent-message-id`. The Host links the run and verified results to that request, including
+  older calls without this flag. Completion starts one read-only review unless
+  `--no-summarize` is set. Use a finite expiry within the user's authorization.
   Override this run's text without attachments via `--task TEXT` or
   `--task-file FILE` (UTF-8, max 128 KiB). Use `--bindings FILE` (max 64 KiB)
   for this run only. Map role UUIDs to complete fresh `agents discover` entries

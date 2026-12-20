@@ -321,7 +321,7 @@ public struct MacOrbiePanelView: View {
         .sheet(item: $orbitersSheet, onDismiss: { refreshRevision += 1 }) { route in
             if let hostID = coordinator.orbie?.record?.hostID {
                 OrbiterBotManager(route: route, hostID: hostID, endpoint: coordinator.localBotEndpoint) { id in
-                    selectAgent(id)
+                    selectAgent(id == OrbieChatWire.mainConversation ? nil : id)
                     refreshRevision += 1
                 }
             }
@@ -567,6 +567,9 @@ public struct MacOrbiePanelView: View {
                 coordinator.revealAgentTab(target, pairID: nil)
             } else if action.hasPrefix("orbiter:") {
                 selectAgent(String(action.dropFirst("orbiter:".count)))
+            } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                coordinator.workflowNavigation.path = [.host("local"), .run(route: "local", hostID: state.hostID, id: runID)]
+                openWindow(id: "workflows")
             } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                 perform {
                     try await coordinator.openOrbieWorkflow(workflowID, openWindow: openWindow)

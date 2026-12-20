@@ -781,6 +781,12 @@ struct OrbieManagementTests {
         #expect(await x.call("workflows.save", ["definition": value]).ok)
         #expect(await !x.call("workflows.save", ["definition": value]).ok)
         #expect(await x.call("workflows.show", ["id": .string(definition.id.uuidString)]).ok)
+        let parent = UUID()
+        try await x.main.send(text: "Run this workflow", id: parent)
+        try await x.f.interaction.store.update(parent) {
+            $0.status = .running
+            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: parent.uuidString, transcriptPath: "original", text: $0.prompt)
+        }
         let token = UUID()
         let start: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(1), "requestID": .string(token.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600)))]
         #expect(await x.call("workflows.start", start).ok)

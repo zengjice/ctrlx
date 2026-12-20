@@ -230,7 +230,7 @@ actor OrbiterStore {
         guard
             index.schemaVersion == 2, index.hostID == hostID,
             Set(index.agents.map(\.id)).count == index.agents.count,
-            index.agents.filter({ $0.bot?.kind == .vocabulary }).count <= 1,
+            index.agents.filter({ $0.bot?.kind == .vocabulary && $0.bot?.effectiveState != .deleted }).count <= 1,
             index.agents.allSatisfy({ record in
                 (record.agentID != nil || record.creation != nil || record.bot != nil)
                     && (record.agentID.map { $0.hostID == hostID } ?? true)

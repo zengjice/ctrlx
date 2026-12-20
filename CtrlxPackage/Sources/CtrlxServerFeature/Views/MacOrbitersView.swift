@@ -389,6 +389,9 @@ struct MacOrbitersView: View {
         default:
             if action.hasPrefix("orbiter:") {
                 selectedID = String(action.dropFirst("orbiter:".count))
+            } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                coordinator.workflowNavigation.path = [.host("local"), .run(route: "local", hostID: state.hostID, id: runID)]
+                openWindow(id: "workflows")
             } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                 perform {
                     try await coordinator.openOrbieWorkflow(workflowID, openWindow: openWindow)

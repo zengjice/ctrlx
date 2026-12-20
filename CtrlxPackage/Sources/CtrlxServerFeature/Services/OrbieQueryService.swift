@@ -145,7 +145,8 @@ actor OrbieQueryService {
                 p["since"] == nil || since != nil,
                 p["tag"] == nil || tag.map({ $0.utf8.count <= 32 }) == true else { throw AgentWorkflowError("Use limit 1–12, a nonnegative offset and an ISO-8601 since date.") }
             if method == "orbie.agents.discover" {
-                let found = instances.filter { $0.agentID != caller.agentID && (query.isEmpty || "\($0.displayName) \($0.workingDirectory)".localizedStandardContains(query)) }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
+                let inactive = Set(index.agents.filter { $0.bot != nil && $0.bot?.effectiveState != .active }.compactMap(\.agentID))
+                let found = instances.filter { $0.agentID != caller.agentID && !inactive.contains($0.agentID) && (query.isEmpty || "\($0.displayName) \($0.workingDirectory)".localizedStandardContains(query)) }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
                 var results: [JSONValue] = []
                 for instance in found.dropFirst(offset).prefix(limit) {
                     var candidate = OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID })
@@ -156,7 +157,7 @@ actor OrbieQueryService {
             }
             if method == "orbie.agents.list" {
                 var summaries: [OrbieAgentSummary] = []
-                for agent in index.agents where agent.vocabularyBotID == nil {
+                for agent in index.agents where agent.vocabularyBotID == nil && (agent.bot == nil || agent.bot?.effectiveState == .active) {
                     summaries += try await summary(agent, instances: instances)
                 }
                 let found = summaries.filter {
@@ -243,6 +244,30 @@ actor OrbieQueryService {
                 let message = try await interaction.store.delegatedMessage(messageID, target: id, parents: record.messageIDs)
                 try await interaction.stopWaiting(messageID, expectedInstance: message.instance)
                 return ["messageID": .string(messageID.uuidString), "nativeAgentStopped": .bool(false)]
+            }
+        }
+        if method == "orbie.workflows.start" {
+            let requestID = try OrbieAPIParameters.uuid(p, "requestID")
+            _ = try await interaction.store.recoverableReplies()
+            let owner = await interaction.store.delegationOwners[requestID]
+            let existingRun = try await workflows()?.runs.contains { $0.id == requestID } ?? false
+            let explicit = try p["parentMessageID"].map { _ in try OrbieAPIParameters.uuid(p, "parentMessageID") }
+            var parent: UUID?
+            if let owner {
+                guard record.messageIDs.contains(owner), explicit == nil || explicit == owner else {
+                    throw AgentWorkflowError("This request ID belongs to a different Orbie request.")
+                }
+                parent = owner
+            } else if let explicit {
+                guard record.messageIDs.last == explicit else { throw AgentWorkflowError("Use the current Orbie message ID.") }
+                parent = explicit
+            } else if !existingRun, let last = record.messageIDs.last, let message = try await interaction.store.message(last), message.acceptsDelegation(from: caller) {
+                parent = last
+            }
+            if let parent {
+                var params = p
+                params["parentMessageID"] = .string(parent.uuidString)
+                return try await manage(.init(id: request.id, method: method, params: params), caller)
             }
         }
         return try await manage(request, caller)

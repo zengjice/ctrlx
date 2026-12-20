@@ -138,6 +138,7 @@ extension AppCoordinator {
              .orbiterDirectory,
              .orbiterSettings,
              .orbiterDraft,
+             .changeBotState,
              .saveBot,
              .prepareBot,
              .dismissOrbiterSuggestion: overrideOrbiters == nil
@@ -394,7 +395,7 @@ extension AppCoordinator {
             try await activeOrbiters.loadIndex()
             response.directory = try activeOrbiters.directory(offset: offset, engine: orbie?.record?.creation?.pluginID ?? "codex", providerID: orbie?.record?.creation?.providerID)
         case let .orbiterSettings(id):
-            guard let record = activeOrbiters?.record(forChatID: id), let bot = record.bot else { throw AgentWorkflowError("This Orbiter is no longer available.") }
+            guard let record = activeOrbiters?.record(forChatID: id), let bot = record.bot, bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter is no longer available.") }
             response.bot = bot
             response.nextRun = record.nextRun
             response.scheduleIssue = record.scheduleIssue
@@ -402,6 +403,9 @@ extension AppCoordinator {
             let message = try await orbieChatMessage(conversationID, id: messageID, messages: messages, orbiters: activeOrbiters)
             response.bot = try OrbiterSuggestion.draft(from: message, engine: orbie?.record?.creation?.pluginID ?? "codex", providerID: orbie?.record?.creation?.providerID)
             response.report = message.verifiedBotReply.map { OrbieAgentCatalog.replyExcerpt(OrbieAgentCatalog.displayAnswer($0)) }
+        case let .changeBotState(id, revision, state):
+            guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            try await activeOrbiters.changeBotState(id, revision: revision, state: state)
         case let .saveBot(bot):
             guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
             let record = try await activeOrbiters.saveBot(bot)

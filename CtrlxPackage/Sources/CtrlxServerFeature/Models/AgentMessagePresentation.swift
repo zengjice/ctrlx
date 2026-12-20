@@ -29,6 +29,9 @@ enum AgentMessagePresentation {
             }
         }
         for report in message.delegationReports {
+            if let id = report.workflowID, !actions.contains(where: { $0.id == "workflow-run:\(id)" }) {
+                actions.append(.init(id: "workflow-run:\(id)", title: "Open Workflow Run"))
+            }
             if let id = report.destination, let title = agentTitles[id], !actions.contains(where: { $0.id == "orbiter:\(id)" }) {
                 actions.append(.init(id: "orbiter:\(id)", title: title))
             } else if let id = report.destination, agentTitles[id] == nil, !id.hasPrefix("bot/"), !actions.contains(where: { $0.id == "executor:\(id)" }) {

@@ -189,6 +189,7 @@ extension AppCoordinator {
                     guard !Task.isCancelled, let self else { return }
                     do {
                         let archive = try await store.snapshot()
+                        try await agentMessages?.store.reconcileWorkflowResults(archive)
                         await publishWorkflowPresentation(archive)
                     } catch { workflowLogger.error("Could not update workflow presentation: \(error)") }
                 }

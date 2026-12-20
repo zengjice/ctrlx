@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlxCommon
 import CtrlxNetworking
 import Foundation
@@ -75,7 +76,7 @@ final class OrbieManagementService {
             return try ["snapshot": OrbieAPIParameters.encode(VoiceInputVocabulary.snapshot(context: context, personal: await vocabulary.read()))]
         case "orbie.engines":
             try OrbieAPIParameters.only(p, [])
-            return try ["engines": engines(), "hostID": .string(caller.hostID.uuidString), "botVersion": .int(1)]
+            return try ["engines": engines(), "hostID": .string(caller.hostID.uuidString), "botVersion": .int(1), "workflowResultVersion": .int(1)]
         case "orbie.agents.create":
             try OrbieAPIParameters.only(p, ["requestID", "title", "directory", "goal", "pluginID", "providerID"])
             guard p["providerID"] == nil || p["providerID"]?.stringValue != nil else { throw AgentWorkflowError("Expected a Provider ID string.") }
@@ -170,7 +171,7 @@ final class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: p["revision"]?.intValue)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "parentMessageID", "summarize", "notify"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -180,10 +181,41 @@ final class OrbieManagementService {
             guard let expires = p["expiresAt"]?.stringValue.flatMap({ ISO8601DateFormatter().date(from: $0) }) else { throw AgentWorkflowError("Provide an explicit ISO-8601 authorization expiry.") }
             let input = try p["initialInput"].map { try JSONDecoder().decode(AgentWorkflowInput.self, from: JSONEncoder().encode($0)) }
             let (bindings, expected) = try await resolveRoleBindings(p["roleBindings"], caller: caller.agentID, requestID: requestID, service: service)
-            run = try await service.start(
-                definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
-                initialInput: input, roleBindings: bindings, expectedInstances: expected
-            )
+            let parentID = try p["parentMessageID"].map { _ in try OrbieAPIParameters.uuid(p, "parentMessageID") }
+            let link: OrbieDelegation?
+            if let parentID {
+                guard ["summarize", "notify"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else { throw AgentWorkflowError("Expected boolean result preferences.") }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                let parent = try await interaction.store.message(parentID)
+                let existing = try await service.snapshot().existingStart(requestID, definitionID: id, revision: revision, initialInput: input, roleBindings: bindings, expectedInstances: expected)
+                if existing != nil, parent?.delegations?.contains(where: { $0.requestID == requestID && $0.workflowDefinitionID == id }) != true {
+                    throw AgentWorkflowError("This run belongs to an earlier request. Inspect it instead of starting it again.")
+                }
+                link = try await interaction.store.reserveWorkflow(parentID: parentID, caller: caller, request: .init(
+                    requestID: requestID, messageID: UUID(), fingerprint: Data(SHA256.hash(data: encoder.encode(p))),
+                    notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? true, workflowDefinitionID: id
+                ), existingRun: existing != nil)
+            } else {
+                link = nil
+            }
+            do {
+                run = try await service.start(
+                    definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
+                    initialInput: input, roleBindings: bindings, expectedInstances: expected, retain: parentID != nil
+                )
+                if let parentID, let link {
+                    try await interaction.store.changeLink(parentID: parentID, messageID: link.messageID) { $0.issue = nil }
+                    try await interaction.store.reconcileWorkflowResults(service.snapshot())
+                }
+            } catch {
+                if let parentID, let link {
+                    let reason = OrbieAgentCatalog.bounded(error.localizedDescription, bytes: 1_024)
+                    try await interaction.store.changeLink(parentID: parentID, messageID: link.messageID) { $0.issue = reason }
+                    try await interaction.store.reconcileWorkflowResults(service.snapshot())
+                }
+                throw error
+            }
         case "orbie.workflows.pause": run = try await service.pause(runID: id, expectedRevision: revision)
         case "orbie.workflows.resume":
             let expires = p["expiresAt"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }

@@ -86,15 +86,18 @@ extension OrbiterService {
         let history = agents.reversed().filter { $0.bot == nil && $0.vocabularyBotID == nil }
         guard (0...history.count).contains(offset) else { throw AgentWorkflowError("Refresh the Orbiter history.") }
         let page = history.dropFirst(offset).prefix(40)
-        return .init(
+        var result = OrbiterDirectory(
             bots: contacts.map(\.chatEntry),
             history: page.map(\.chatEntry),
-            vocabularyID: vocabularyBot?.id,
+            vocabularyID: agents.first { $0.bot?.kind == .vocabulary && $0.bot?.effectiveState != .deleted }?.id,
             timeZoneID: TimeZone.current.identifier,
             engine: engine,
             providerID: providerID,
             nextOffset: offset + page.count < history.count ? offset + page.count : nil
         )
+        result.lifecycleVersion = 1
+        result.archived = agents.filter { $0.bot?.effectiveState == .archived }.map(\.chatEntry)
+        return result
     }
 
     /// Called only by the local editor or an authenticated Viewer. No Agent RPC exposes this mutation.
@@ -104,12 +107,14 @@ extension OrbiterService {
         defer { finishOperation() }
         try await loadIndex()
         guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before saving an Orbiter.") }
-        let existing = contacts.first { $0.bot?.id == input.id }
+        let existing = agents.first { $0.bot?.id == input.id }
+        guard existing?.bot?.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter was deleted. Create a new assistant instead.") }
+        guard input.effectiveState == (existing?.bot?.effectiveState ?? .active) else { throw AgentWorkflowError("Use the lifecycle action to change this Orbiter state.") }
         if input.revision == 0 {
             if let existing {
                 return existing
             }
-            if input.kind == .vocabulary, let vocabularyBot {
+            if input.kind == .vocabulary, let vocabularyBot = agents.first(where: { $0.bot?.kind == .vocabulary && $0.bot?.effectiveState != .deleted }) {
                 return vocabularyBot
             }
             if let source = input.sourceMessageID, let previous = contacts.first(where: { $0.bot?.sourceMessageID == source }) {
@@ -148,7 +153,7 @@ extension OrbiterService {
             record.pane = nil
         }
         if record.bot?.schedule != bot.schedule {
-            record.nextRun = bot.schedule.next(after: now, calendar: calendar)
+            record.nextRun = bot.effectiveState == .active ? bot.schedule.next(after: now, calendar: calendar) : nil
             record.scheduleIssue = nil
         }
         bot.revision += 1
@@ -160,6 +165,35 @@ extension OrbiterService {
         }
         try await persist(updated)
         return record
+    }
+
+    func changeBotState(_ id: String, revision: Int, state: OrbiterBot.State, now: Date = Date()) async throws {
+        try await begin()
+        defer { finishOperation() }
+        try await reconcile(inspect: true)
+        guard var record = record(forChatID: id), var bot = record.bot else {
+            throw AgentWorkflowError("This Orbiter is no longer available.")
+        }
+        if bot.effectiveState == state, revision == bot.revision || revision == bot.revision - 1 {
+            return
+        }
+        guard bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter was deleted.") }
+        guard bot.revision == revision else { throw AgentWorkflowError("These settings changed. Reopen them before continuing.") }
+        try await checkBotIdle(record)
+        if record.scheduleNoticePending == true || record.directCollection != nil {
+            throw AgentWorkflowError("Wait for the current result to be settled before changing this Orbiter.")
+        }
+        if let instance = currentInstance(record) {
+            guard instance.readiness == .ready, try await interaction.availability(instance.agentID) == nil else {
+                throw AgentWorkflowError("This Orbiter is busy or needs attention. Finish its current work first.")
+            }
+        }
+        bot.state = state
+        bot.revision += 1
+        record.bot = bot
+        record.nextRun = state == .active ? bot.schedule.next(after: now) : nil
+        record.scheduleIssue = nil
+        try await replace(record)
     }
 
     /// A saved contact can span multiple execution tabs. Keep attachments and
@@ -193,7 +227,7 @@ extension OrbiterService {
         try await begin()
         defer { finishOperation() }
         try await reconcile(inspect: true)
-        guard enabled(), var record = record(forChatID: id), let bot = record.bot, bot.revision == revision else {
+        guard enabled(), var record = record(forChatID: id), let bot = record.bot, bot.effectiveState == .active, bot.revision == revision else {
             throw AgentWorkflowError("The Bot configuration changed. Refresh before sending.")
         }
         try await checkBotIdle(record)
@@ -294,7 +328,7 @@ extension OrbiterService {
     /// collapse into one, including after the Host sleeps or restarts.
     func runDueBots(now: Date = Date(), calendar: Calendar = .current) async {
         guard enabled(), !isBusy, !contacts.isEmpty else { return }
-        for item in contacts where (item.nextRun ?? .distantFuture) <= now {
+        for item in contacts where item.bot?.effectiveState == .active && (item.nextRun ?? .distantFuture) <= now {
             guard !Task.isCancelled, enabled(), !isBusy else { return }
             let id = item.id, messageID = UUID()
             do {
@@ -333,7 +367,7 @@ extension OrbiterService {
         defer { finishOperation() }
         try await reconcile(inspect: true)
         guard
-            enabled(), var record = record(forChatID: id), let bot = record.bot, bot.schedule.frequency != .manual,
+            enabled(), var record = record(forChatID: id), let bot = record.bot, bot.effectiveState == .active, bot.schedule.frequency != .manual,
             let due = record.nextRun, due <= now, availability(record) == nil,
             effectiveLocalDraft(for: id).isEmpty, !hasLocalAttachments(for: id), !hasUnconfirmedLocalAttempt(for: id) else { return nil }
         try await checkBotIdle(record)

@@ -570,6 +570,8 @@ struct OrbieWorkflowControlOptions: ParsableArguments {
 
 struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     static let configuration = CommandConfiguration(commandName: "start")
+    @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID?
+    @Flag(name: .customLong("no-summarize")) var noSummarize = false
     @OptionGroup var target: OrbieWorkflowControlOptions
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var expiresAt: String
@@ -586,6 +588,12 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("Use an ISO-8601 --expires-at date.") }
         p["requestID"] = .string(requestID.uuidString)
         p["expiresAt"] = .string(expiresAt)
+        if let parentMessageID {
+            p["parentMessageID"] = .string(parentMessageID.uuidString)
+        }
+        if noSummarize {
+            p["summarize"] = .bool(false)
+        }
         guard task == nil || taskFile == nil else { throw ValidationError("Choose --task or --task-file.") }
         let text: String?
         if let taskFile {
