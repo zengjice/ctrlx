@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.49 — Orbiter bots and chat reading position
+
+- Save recurring responsibilities as Orbiters after confirmation. Schedule
+  runs and manage bots by disabling, archiving, restoring, or deleting them.
+- Receive verified Workflow results in the Orbie conversation that started
+  the run, including after retries.
+- Reopen chats at the last reading position and preview workspace Markdown
+  and Mermaid files directly in a chat.
+- Sort Recent rooms by recorded user actions across devices. Passive
+  terminal output leaves their order alone.
+- Recover Antigravity's idle state after tool cancellation and respect
+  enabled YOLO settings for native auto-review prompts.
+
 ## 3.1.48 — Multi-host Rooms and unified Orbie Chat
 
 - Organize rooms across Hosts by activity or by Host. Room pins follow
