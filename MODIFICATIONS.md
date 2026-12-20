@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.48 — Multi-host Rooms and unified Orbie Chat
+
+- Organize rooms across Hosts by activity or by Host. Room pins follow
+  the room across devices.
+- Use a shared conversation view for Orbie, Orbiters, and Agent Chat,
+  with live and saved history, drafts, and full replies.
+- Let Orbie delegate work to project Agents and review eligible results.
+  Stopped reviews remain read-only when a send was not confirmed.
+
 ## 3.1.47 — Complete Agent Chat replies and Orbie resume
 
 - Automatically load verified full replies in Agent Chat and mark them as
