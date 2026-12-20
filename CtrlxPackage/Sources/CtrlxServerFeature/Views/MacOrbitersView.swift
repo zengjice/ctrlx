@@ -347,13 +347,13 @@ struct MacOrbitersView: View {
                         negotiated: negotiation.isNegotiated
                     )
                 },
-                loadArtifact: { id, path, html, state, negotiation, reader in
+                loadArtifact: { id, path, kind, state, negotiation, reader in
                     try await filePresenter.loadArtifact(
                         endpoint: endpoint,
                         coordinator: coordinator,
                         messageID: id,
                         path: path,
-                        html: html,
+                        kind: kind,
                         snapshot: state,
                         negotiation: negotiation,
                         reader: reader

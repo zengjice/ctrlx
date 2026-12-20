@@ -1,19 +1,36 @@
 import CtrlxNetworking
 import Foundation
 
-/// HTML and the surrounding reply can request the same image simultaneously.
+public enum ChatArtifactKind: String, Sendable {
+    case image
+    case html
+    case markdown
+    case mermaid
+}
+
+/// HTML, Markdown, and the surrounding reply can request the same image simultaneously.
 /// Share only the bytes in flight. Each reference still verifies its own workspace
 /// and revision before and after the transfer.
 @MainActor
 final public class AgentChatArtifactReader {
     public init() { }
 
-    public static func isSupported(path: String, html: Bool) -> Bool {
+    public static func isSupported(path: String, kind: ChatArtifactKind) -> Bool {
         let ext = (path as NSString).pathExtension.lowercased()
-        if html {
+        switch kind {
+        case .image:
+            return TerminalArtifactPreview.isImage(path: path) || ext == "svg"
+        case .html:
             return ["html", "htm"].contains(ext) || RichChatHTMLResource.supports(path: path)
+        case .markdown:
+            return TerminalArtifactPreview.isMarkdown(path: path)
+        case .mermaid:
+            return TerminalArtifactPreview.isMermaid(path: path)
         }
-        return TerminalArtifactPreview.isImage(path: path) || ext == "svg"
+    }
+
+    public static func isSupported(path: String, html: Bool) -> Bool {
+        isSupported(path: path, kind: html ? .html : .image)
     }
 
     private struct Key: Equatable {
@@ -29,8 +46,14 @@ final public class AgentChatArtifactReader {
 
     public func load(_ path: String, messageID: UUID, instance: AgentWorkflowInstance, context: RepositoryFileContext, source: FileBrowserSource) async throws -> Data {
         let entry = try await TerminalFileDestination.repositoryEntry(path: path, context: context, source: source)
-        let expected: FileBrowserKind = TerminalArtifactPreview.isImage(path: path) ? .image : .text
-        guard entry.kind == expected else { throw FileBrowserError.message("This file cannot be previewed in Chat.") }
+        let allowedKinds: Set<FileBrowserKind> = if TerminalArtifactPreview.isImage(path: path) {
+            [.image]
+        } else if TerminalArtifactPreview.isMarkdown(path: path) {
+            [.markdown, .text]
+        } else {
+            [.text]
+        }
+        guard allowedKinds.contains(entry.kind) else { throw FileBrowserError.message("This file cannot be previewed in Chat.") }
 
         let data: Data
         if source.localPreview != nil || entry.size <= FileBrowserLimits.chunkBytes {

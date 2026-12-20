@@ -198,12 +198,16 @@ struct RemoteOrbieConversation: View {
                     }.disabled(!canPaginateSnapshot || olderCursor == nil || working)
                     if pagination.isViewingEarlier {
                         Button("Latest Messages") {
-                            pagination.returnToLatest()
+                            pagination.returnToLatest(scrollToBottom: true)
                             refreshRevision += 1
                         }
                         Button("Newer Messages") {
                             guard canPaginateSnapshot else { return }
-                            pagination.loadNewer(savedNewerCursor: snapshot?.newerPageStartID, isLegacyV1: snapshot?.sharedChatVersion != AgentChatWire.version)
+                            pagination.loadNewer(
+                                savedNewerCursor: snapshot?.newerPageStartID,
+                                isLegacyV1: snapshot?.sharedChatVersion != AgentChatWire.version,
+                                scrollToBottomOnLatest: true
+                            )
                         }.disabled(!canPaginateSnapshot || !(pagination.canGoNewer || snapshot?.newerPageStartID != nil) || working)
                     }
                 } label: { Label("Conversation options", symbol: .ellipsis) }
@@ -239,8 +243,8 @@ struct RemoteOrbieConversation: View {
                 openFileReference: { id, path, _, negotiation in
                     openFile(id, path: path, negotiated: negotiation.isNegotiated)
                 },
-                loadArtifact: { id, path, html, state, negotiation, reader in
-                    try await loadArtifact(id, path: path, html: html, captured: state, negotiated: negotiation.isNegotiated, reader: reader)
+                loadArtifact: { id, path, kind, state, negotiation, reader in
+                    try await loadArtifact(id, path: path, kind: kind, captured: state, negotiated: negotiation.isNegotiated, reader: reader)
                 },
                 onSnapshot: { state in
                     snapshot = state
@@ -355,8 +359,8 @@ struct RemoteOrbieConversation: View {
         return try (file, fileAccess(file))
     }
 
-    private func loadArtifact(_ id: UUID, path: String, html: Bool, captured: OrbieChatSnapshot, negotiated: Bool, reader: AgentChatArtifactReader) async throws -> Data {
-        guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
+    private func loadArtifact(_ id: UUID, path: String, kind: ChatArtifactKind, captured: OrbieChatSnapshot, negotiated: Bool, reader: AgentChatArtifactReader) async throws -> Data {
+        guard AgentChatArtifactReader.isSupported(path: path, kind: kind) else {
             throw AgentWorkflowError("This file type cannot be loaded in the conversation.")
         }
         let (file, access) = try await fileSource(id, captured: captured, negotiated: negotiated)

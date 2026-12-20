@@ -3,11 +3,12 @@
   const root = document.getElementById("messages");
   const latest = document.getElementById("latest");
   const rows = /* @__PURE__ */ new Map(), images = /* @__PURE__ */ new Map(), waitingImages = new Map();
-  const htmlFiles = new Map(), htmlResources = new Map();
+  const htmlFiles = new Map(), htmlResources = new Map(), markdownFiles = new Map(), mermaidFiles = new Map();
   const imagePaths = new Map();
   let imageRequestsScheduled = false;
   let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null;
   let historyAnchor = null, layoutViewport = innerHeight, touchY = null;
+  let pendingRestore = null, recordsScroll = false, reportScrollTimer = null, lastReportedScroll = null, activeScrollKey = null;
   const narrow = matchMedia('(max-width:600px)');
   const mobileChat = () => document.documentElement.classList.contains('mobile-chat');
   const compactChat = () => mobileChat() && narrow.matches;
@@ -274,11 +275,15 @@
     if (reference !== undefined) image.dataset.repoReference = String(reference);
     return image;
   }
-  function resolveImagePath(row, target, key) {
+  function resolveImagePath(row, target, key, markdownReference) {
     return new Promise(resolve => {
       imagePaths.set(key, resolve);
       row.cleanup.push(() => { imagePaths.delete(key); resolve(null); });
-      send({ kind: 'imagePath', messageID: row.model.id, target, key });
+      if (markdownReference !== undefined) {
+        send({ kind: 'markdownImagePath', messageID: row.model.id, reference: markdownReference, target, key });
+      } else {
+        send({ kind: 'imagePath', messageID: row.model.id, target, key });
+      }
     });
   }
   function requestImages() {
@@ -304,6 +309,56 @@
       }
     });
   }
+  function captureAnchor() {
+    const element = [...root.children].find(el => el.getBoundingClientRect().bottom > 0) || root.firstElementChild;
+    if (!element) return null;
+    return { element, messageID: element.dataset.messageId || null, top: element.getBoundingClientRect().top };
+  }
+  function emitScroll() {
+    reportScrollTimer = null;
+    if (!recordsScroll || pendingRestore || activeResource || !root.children.length) return;
+    const anchor = follow ? null : captureAnchor();
+    const state = {
+      scrollKey: activeScrollKey,
+      follow,
+      anchorMessageID: anchor?.messageID || null,
+      anchorOffsetTop: anchor ? Math.round(anchor.top * 10) / 10 : 0,
+      scrollY: Math.round(Math.max(0, window.scrollY) * 10) / 10
+    };
+    const signature = JSON.stringify(state);
+    if (signature === lastReportedScroll) return;
+    lastReportedScroll = signature;
+    send({ kind: 'scroll', ...state });
+  }
+  function scheduleScrollReport(immediate = false) {
+    if (!recordsScroll || pendingRestore || activeResource) return;
+    if (reportScrollTimer) { clearTimeout(reportScrollTimer); reportScrollTimer = null; }
+    if (immediate) emitScroll();
+    else reportScrollTimer = setTimeout(emitScroll, 120);
+  }
+  function cancelPendingRestore() {
+    if (!pendingRestore) return;
+    pendingRestore = null;
+  }
+  function applyPendingRestore() {
+    if (!pendingRestore || activeResource || !root.children.length) return;
+    const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    let targetY;
+    if (pendingRestore.anchorMessageID) {
+      const row = rows.get(pendingRestore.anchorMessageID);
+      if (row?.element.isConnected) {
+        targetY = window.scrollY + row.element.getBoundingClientRect().top - pendingRestore.anchorOffsetTop;
+      } else {
+        targetY = pendingRestore.scrollY;
+      }
+    } else {
+      targetY = pendingRestore.scrollY;
+    }
+    const clamped = Math.max(0, Math.min(Number.isFinite(targetY) ? targetY : 0, maxScroll));
+    window.scrollTo(0, clamped);
+    lastAutoScrollY = window.scrollY;
+    latest.hidden = follow;
+  }
   function layout() {
     if (activeResource) return;
     const height = root.scrollHeight;
@@ -312,7 +367,9 @@
       lastHeight = height;
       send({ kind: "height", height });
     }
-    if (follow) {
+    if (pendingRestore) {
+      applyPendingRestore();
+    } else if (follow) {
       window.scrollTo(0, document.documentElement.scrollHeight);
       lastAutoScrollY = window.scrollY;
     } else if (historyAnchor?.element.isConnected) {
@@ -327,32 +384,47 @@
   }
   new ResizeObserver(layout).observe(root);
   function stopFollowing() {
+    const changed = follow;
     follow = false;
+    pendingRestore = null;
     historyAnchor = null;
     lastAutoScrollY = null;
+    latest.hidden = false;
+    if (changed) scheduleScrollReport();
   }
-  window.addEventListener('wheel', event => { if (event.deltaY < 0) stopFollowing(); }, { passive: true });
+  window.addEventListener('wheel', event => {
+    cancelPendingRestore();
+    if (event.deltaY < 0) stopFollowing();
+  }, { passive: true });
   window.addEventListener('touchstart', event => { touchY = event.touches[0]?.clientY ?? null; }, { passive: true });
   window.addEventListener('touchmove', event => {
     const y = event.touches[0]?.clientY ?? null;
-    if (y !== null && touchY !== null && y > touchY) stopFollowing();
+    if (y !== null && touchY !== null) {
+      if (Math.abs(y - touchY) > 4) cancelPendingRestore();
+      if (y > touchY) stopFollowing();
+    }
     touchY = y;
   }, { passive: true });
   window.addEventListener('keydown', event => {
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key) || event.key === ' ') {
+      cancelPendingRestore();
+    }
     if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) stopFollowing();
   });
   window.addEventListener("scroll", () => {
     if (activeResource) return;
     // WebKit can adjust scroll before ResizeObserver reports lazy content or viewport changes.
-    if (follow && (root.scrollHeight !== lastHeight || innerHeight !== layoutViewport)) {
+    if (root.scrollHeight !== lastHeight || innerHeight !== layoutViewport) {
       layout();
       return;
     }
     if (lastAutoScrollY !== null && Math.abs(window.scrollY - lastAutoScrollY) < 2) return;
     lastAutoScrollY = null;
     historyAnchor = null;
+    if (pendingRestore) pendingRestore = null;
     follow = nearBottom();
     latest.hidden = follow;
+    scheduleScrollReport();
     document.querySelectorAll('.chat-menu[open]').forEach(positionMenu);
   }, { passive: true });
   window.addEventListener('resize', () => {
@@ -360,8 +432,11 @@
     document.querySelectorAll('.chat-menu[open]').forEach(positionMenu);
   });
   latest.onclick = () => {
+    pendingRestore = null;
+    historyAnchor = null;
     follow = true;
     layout();
+    scheduleScrollReport(true);
   };
   function inputFence(line, fence) {
     const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd());
@@ -641,6 +716,263 @@
     });
     return modal?.shell || card;
   }
+  function filePreviewKind(reference) {
+    if (!reference) return null;
+    if (reference.previewKind === 'image' || reference.previewKind === 'html') return reference.previewKind;
+    let decodedTarget = reference.target || '';
+    try { decodedTarget = decodeURIComponent(decodedTarget); } catch {}
+    if ((reference.target || '').endsWith('/') || decodedTarget.endsWith('/')) return null;
+    const name = (reference.path || '').split('/').pop() || '';
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0) return null;
+    const ext = name.slice(dot + 1).toLowerCase();
+    if (ext === 'md' || ext === 'markdown') return 'markdown';
+    if (ext === 'mmd' || ext === 'mermaid') return 'mermaid';
+    return null;
+  }
+  function markdownHeadingID(text) {
+    return "md-" + text.toLowerCase().replace(/[^\p{L}\p{N}_\-\s]/gu, "").replace(/\s/g, "-");
+  }
+  const markdownDocumentParser = new marked.Marked({ gfm: true });
+  function markdownCard(source, path, row, referenceIndex) {
+    const filename = path.split('/').pop() || 'Markdown';
+    const { card, header, pre, copy, highlight } = codeBlock(source, 'markdown', row, true);
+    card.classList.add('markdown-card');
+    const titleEl = card.querySelector('.card-title');
+    if (titleEl) {
+      titleEl.textContent = filename;
+      titleEl.title = path;
+    }
+    const modal = mobileChat() ? resourceShell(card, row, filename) : null;
+    const options = menu("Preview options");
+    options.items.append(copy);
+    copy.className = "";
+    copy.replaceChildren(document.createTextNode("Copy"));
+    card.append(pre);
+    const preview = node("div", "markdown-preview");
+    const status = node("div", "card-error");
+    const show = button("Preview", () => {
+      preview.hidden = false;
+      pre.hidden = true;
+      show.setAttribute("aria-pressed", "true");
+      raw.setAttribute("aria-pressed", "false");
+      layout();
+    });
+    const raw = button("Source", () => {
+      preview.hidden = true;
+      pre.hidden = false;
+      show.setAttribute("aria-pressed", "false");
+      raw.setAttribute("aria-pressed", "true");
+      layout();
+    });
+    raw.addEventListener('click', highlight, { once: true });
+    options.items.append(show, raw);
+    const expand = iconButton("Expand", "expand", () => {
+      if (compactChat()) { modal.open(); return; }
+      card.classList.toggle("expanded");
+      row.element.classList.toggle('expanding', card.classList.contains('expanded'));
+      const label = card.classList.contains("expanded") ? "Close expanded preview" : "Expand";
+      expand.title = label;
+      expand.setAttribute("aria-label", label);
+    });
+    expand.dataset.expand = 'true';
+    header.append(expand, options.details);
+    card.append(preview, status);
+    if (modal) {
+      const open = button('Open document', () => modal.open());
+      open.className = 'open-webpage open-document mobile-only';
+      open.append(icon('expand'));
+      card.append(open);
+      const sync = () => {
+        const inert = compactChat() && !modal.expanded;
+        preview.inert = inert;
+      };
+      modal.shell.addEventListener('resource-toggle', sync);
+      narrow.addEventListener('change', sync);
+      row.cleanup.push(() => narrow.removeEventListener('change', sync));
+      sync();
+    }
+    pre.hidden = true;
+    show.setAttribute("aria-pressed", "true");
+
+    const cardScope = "mdcard-" + ++serial + "-";
+    const fragment = DOMPurify.sanitize(markdownDocumentParser.parse(source), {
+      RETURN_DOM_FRAGMENT: true,
+      ALLOWED_TAGS: [
+        "a", "abbr", "b", "blockquote", "br", "caption", "code", "col", "colgroup",
+        "dd", "del", "details", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+        "hr", "i", "img", "input", "kbd", "li", "mark", "ol", "p", "pre", "q", "rp", "rt", "ruby",
+        "s", "samp", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody",
+        "td", "th", "thead", "tfoot", "tr", "u", "ul", "var", "wbr"
+      ],
+      ALLOWED_ATTR: [
+        "href", "src", "alt", "title", "width", "height", "align", "valign", "colspan", "rowspan",
+        "open", "start", "reversed", "type", "checked", "disabled", "class"
+      ],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false
+    });
+    for (const element of fragment.querySelectorAll("[class]")) {
+      const language = element.tagName === "CODE"
+        ? Array.from(element.classList).find(name => /^language-[\w-]+$/.test(name)) : null;
+      element.removeAttribute("class");
+      if (language) element.className = language;
+    }
+    const headings = new Map();
+    for (const heading of fragment.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+      const baseID = markdownHeadingID(heading.textContent);
+      const count = headings.get(baseID) || 0;
+      headings.set(baseID, count + 1);
+      heading.id = cardScope + baseID + (count ? "-" + count : "");
+    }
+    for (const input of fragment.querySelectorAll("input")) {
+      if (input.type === "checkbox") input.disabled = true;
+      else input.remove();
+    }
+    for (const link of fragment.querySelectorAll("a[href]")) {
+      const target = link.getAttribute("href") || "";
+      link.removeAttribute("target");
+      if (target.startsWith("#")) {
+        link.addEventListener("click", event => {
+          event.preventDefault();
+          let decoded;
+          try { decoded = decodeURIComponent(target.slice(1)); } catch { return; }
+          preview.querySelector("#" + CSS.escape(cardScope + markdownHeadingID(decoded)))?.scrollIntoView();
+        });
+      } else if (/^(?:https?|mailto):/i.test(target)) {
+        link.addEventListener("click", event => {
+          event.preventDefault();
+          send({ kind: "url", messageID: row.model.id, target });
+        });
+      } else {
+        link.addEventListener("click", event => {
+          event.preventDefault();
+          send({ kind: "markdownLink", messageID: row.model.id, reference: referenceIndex, target });
+        });
+      }
+    }
+    const imagePlans = [], resolvedPaths = new Map();
+    const encoder = new TextEncoder();
+    for (const img of [...fragment.querySelectorAll("img")]) {
+      const target = img.getAttribute("src") || "";
+      const alt = img.getAttribute("alt") || "";
+      img.removeAttribute("src");
+      if (!target) {
+        img.replaceWith(node("small", "issue", "This image has no supported source."));
+        continue;
+      }
+      const placeholder = imagePlaceholder(target, alt);
+      placeholder.removeAttribute("data-image-reference");
+      placeholder.onclick = () => toggleImage(placeholder, row);
+      img.replaceWith(placeholder);
+      const key = placeholder.dataset.imageKey;
+      const payload = { kind: "markdownImage", messageID: row.model.id, reference: referenceIndex, target, key };
+      if (encoder.encode(target).length > 4096 || encoder.encode(JSON.stringify({ ...payload, kind: "markdownImagePath" })).length > 16384) {
+        placeholder.replaceWith(node("small", "issue", "Image address exceeds the preview limit."));
+        continue;
+      }
+      let resolved = resolvedPaths.get(target);
+      if (!resolved) {
+        resolved = resolveImagePath(row, target, key, referenceIndex);
+        resolvedPaths.set(target, resolved);
+      }
+      imagePlans.push(resolved.then(result => result && { ...result, image: placeholder, payload }));
+    }
+    const mermaidSlots = [];
+    let diagramIndex = 0;
+    for (const code of [...fragment.querySelectorAll("pre > code")]) {
+      const preEl = code.parentElement;
+      if (code.classList.contains("language-mermaid")) {
+        const text = code.textContent || "";
+        const idx = diagramIndex++;
+        if (idx >= 16) {
+          preEl.before(node("small", "issue", "This preview displays at most 16 diagrams."));
+          continue;
+        }
+        if (encoder.encode(text).length > 65536) {
+          preEl.before(node("small", "issue", "This diagram exceeds 64 KiB."));
+          continue;
+        }
+        const figure = node("div", "markdown-diagram");
+        figure.append(node("small", "issue", "Rendering diagram…"));
+        preEl.replaceWith(figure);
+        mermaidSlots.push({ figure, text, fallback: preEl, renderVersion: 0 });
+      } else if (window.hljs) {
+        const lang = Array.from(code.classList).find(name => name.startsWith("language-"))?.slice(9);
+        try {
+          if (lang && hljs.getLanguage(lang)) code.innerHTML = hljs.highlight(code.textContent || "", { language: lang }).value;
+        } catch {}
+      }
+    }
+    preview.append(fragment);
+
+    const renderVersion = row.renderVersion;
+    const renderDiagrams = () => {
+      for (const slot of mermaidSlots) {
+        if (!slot.figure.isConnected) continue;
+        const version = ++slot.renderVersion;
+        loadMermaid().then(() => {
+          if (!slot.figure.isConnected || row.renderVersion !== renderVersion || slot.renderVersion !== version) return;
+          mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default", htmlLabels: false, flowchart: { htmlLabels: false }, maxEdges: 500, maxTextSize: 65536, suppressErrorRendering: true, secure: ['secure', 'securityLevel', 'startOnLoad', 'htmlLabels', 'flowchart', 'theme', 'maxEdges', 'maxTextSize', 'suppressErrorRendering'] });
+          return mermaid.render("orbieMdDiagram" + ++serial, slot.text);
+        }).then(result => {
+          if (!result || !slot.figure.isConnected || row.renderVersion !== renderVersion || slot.renderVersion !== version) return;
+          const image = node("img", "", "");
+          image.alt = "Diagram";
+          image.src = svgImageURL(sanitizeSVG(result.svg));
+          image.onclick = () => toggleImage(image, row);
+          slot.figure.replaceChildren(image);
+        }).catch(() => {
+          if (!slot.figure.isConnected || row.renderVersion !== renderVersion || slot.renderVersion !== version) return;
+          const notice = node("small", "issue", "This diagram could not be rendered. Its source is shown below.");
+          slot.figure.replaceChildren(notice, slot.fallback.cloneNode(true));
+        });
+      }
+    };
+    if (mermaidSlots.length) {
+      let diagramsStarted = false;
+      const startDiagrams = () => {
+        if (diagramsStarted || !card.isConnected) return;
+        diagramsStarted = true;
+        renderDiagrams();
+      };
+      row.redrawDiagrams.push(() => { if (diagramsStarted) renderDiagrams(); });
+      const observer = new IntersectionObserver(entries => {
+        if (entries.some(e => e.isIntersecting)) {
+          observer.disconnect();
+          startDiagrams();
+        }
+      }, { rootMargin: "300px" });
+      observer.observe(card);
+      row.cleanup.push(() => observer.disconnect());
+    }
+    if (imagePlans.length) {
+      Promise.all(imagePlans).then(entries => {
+        if (row.renderVersion !== renderVersion || !row.element.isConnected || !card.isConnected) return;
+        const targets = new Map();
+        for (const entry of entries) {
+          if (!entry || !entry.image.isConnected) continue;
+          if (entry.error) {
+            entry.image.replaceWith(node("small", "issue", entry.error));
+            continue;
+          }
+          if (!targets.has(entry.path)) targets.set(entry.path, []);
+          targets.get(entry.path).push(entry);
+        }
+        for (const positions of targets.values()) {
+          const key = positions[0].payload.key;
+          const group = { images: positions.map(p => p.image), issues: [], payload: { ...positions[0].payload, key } };
+          waitingImages.set(key, group);
+          requestImages();
+          row.cleanup.push(() => {
+            waitingImages.delete(key);
+            if (images.delete(key)) requestImages();
+          });
+        }
+      });
+    }
+    return modal?.shell || card;
+  }
   function answerSegments(answer, starts) {
     const parts = [];
     let start = 0;
@@ -752,30 +1084,53 @@
     }
     const shownFiles = new Set();
     const insertions = new Map(), fileRequests = [];
-    let htmlCount = 0;
+    let htmlCount = 0, markdownCount = 0, mermaidFileCount = 0;
     for (const link of fragment.querySelectorAll('a[data-reference]')) {
       const index = Number(link.dataset.reference), reference = row.model.references[index];
-      if (!reference) continue;
-      const isImage = reference.previewKind === 'image', isHTML = reference.previewKind === 'html';
-      if ((!isImage && !isHTML) || shownFiles.has(reference.path)) continue;
+      const previewKind = filePreviewKind(reference);
+      if (!previewKind || shownFiles.has(reference.path)) continue;
       shownFiles.add(reference.path);
       let block = link;
       const container = agentChat ? link.parentElement.closest('.answer-bubble') : fragment;
       while (block.parentNode !== container) block = block.parentNode;
       const anchor = insertions.get(block) || block;
       let preview;
-      if (isImage) {
+      if (previewKind === 'image') {
         preview = node('div', 'file-image');
         preview.append(imagePlaceholder(reference.path, reference.path.split('/').pop(), index));
-      } else if (htmlCount++ >= 4) {
-        preview = node('p', 'issue', 'This reply previews at most four HTML files. Open the file link for more.');
+      } else if (previewKind === 'html') {
+        if (htmlCount++ >= 4) {
+          preview = node('p', 'issue', 'This reply previews at most four HTML files. Open the file link for more.');
+        } else {
+          const key = String(++serial);
+          preview = node('p', 'issue file-preview', 'Loading HTML preview…');
+          const entry = { row, placeholder: preview, reference: index, cancelled: false };
+          htmlFiles.set(key, entry);
+          row.cleanup.push(() => { entry.cancelled = true; htmlFiles.delete(key); });
+          fileRequests.push({ kind: 'html', messageID: row.model.id, reference: index, key });
+        }
+      } else if (previewKind === 'markdown') {
+        if (markdownCount++ >= 4) {
+          preview = node('p', 'issue', 'This reply previews at most four Markdown files. Open the file link for more.');
+        } else {
+          const key = String(++serial);
+          preview = node('p', 'issue file-preview', 'Loading Markdown preview…');
+          const entry = { row, placeholder: preview, reference: index, cancelled: false };
+          markdownFiles.set(key, entry);
+          row.cleanup.push(() => { entry.cancelled = true; markdownFiles.delete(key); });
+          fileRequests.push({ kind: 'markdown', messageID: row.model.id, reference: index, key });
+        }
       } else {
-        const key = String(++serial);
-        preview = node('p', 'issue file-preview', 'Loading HTML preview…');
-        const entry = { row, placeholder: preview, reference: index, cancelled: false };
-        htmlFiles.set(key, entry);
-        row.cleanup.push(() => { entry.cancelled = true; htmlFiles.delete(key); });
-        fileRequests.push({ kind: 'html', messageID: row.model.id, reference: index, key });
+        if (mermaidFileCount++ >= 4) {
+          preview = node('p', 'issue', 'This reply previews at most four Mermaid files. Open the file link for more.');
+        } else {
+          const key = String(++serial);
+          preview = node('p', 'issue file-preview', 'Loading diagram preview…');
+          const entry = { row, placeholder: preview, reference: index, cancelled: false };
+          mermaidFiles.set(key, entry);
+          row.cleanup.push(() => { entry.cancelled = true; mermaidFiles.delete(key); });
+          fileRequests.push({ kind: 'mermaidFile', messageID: row.model.id, reference: index, key });
+        }
       }
       anchor.after(preview);
       insertions.set(block, preview);
@@ -869,7 +1224,12 @@
         });
       }
     });
-    for (const payload of fileRequests) whenNear([htmlFiles.get(payload.key).placeholder], () => send(payload));
+    for (const payload of fileRequests) {
+      const entry = payload.kind === 'html' ? htmlFiles.get(payload.key)
+        : payload.kind === 'markdown' ? markdownFiles.get(payload.key)
+        : mermaidFiles.get(payload.key);
+      if (entry) whenNear([entry.placeholder], () => send(payload));
+    }
   }
   function dispose(row) {
     row.observer.disconnect();
@@ -879,14 +1239,42 @@
   window.orbieChat = {
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
-    update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = []) {
+    update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = [], scrollOptions = null) {
       const eagerLayout = document.documentElement.classList.contains('eager-layout');
       const inputPreviews = new Set(inputPreviewIDs);
+      const isTransition = scrollOptions?.mode === 'restore' || scrollOptions?.mode === 'reset';
+      if (scrollOptions) {
+        recordsScroll = true;
+        if (scrollOptions.key !== undefined) activeScrollKey = scrollOptions.key;
+        if (isTransition && reportScrollTimer) {
+          clearTimeout(reportScrollTimer);
+          reportScrollTimer = null;
+        }
+        if (scrollOptions.mode === 'restore') {
+          lastReportedScroll = null;
+          historyAnchor = null;
+          follow = !!scrollOptions.follow;
+          if (!follow) {
+            pendingRestore = {
+              anchorMessageID: scrollOptions.anchorMessageID || null,
+              anchorOffsetTop: Number.isFinite(scrollOptions.anchorOffsetTop) ? scrollOptions.anchorOffsetTop : 0,
+              scrollY: Number.isFinite(scrollOptions.scrollY) ? Math.max(0, scrollOptions.scrollY) : 0
+            };
+          } else {
+            pendingRestore = null;
+          }
+        } else if (scrollOptions.mode === 'reset') {
+          lastReportedScroll = null;
+          pendingRestore = null;
+          historyAnchor = null;
+          follow = scrollOptions.follow !== false;
+        }
+      }
       const firstID = root.firstElementChild?.dataset.messageId;
-      const prepends = firstID && messages.findIndex(message => message.id === firstID) > 0;
-      if (prepends) {
-        const element = [...root.children].find(element => element.getBoundingClientRect().bottom > 0);
-        if (element) historyAnchor = { element, top: element.getBoundingClientRect().top };
+      const prepends = !isTransition && firstID && messages.findIndex(message => message.id === firstID) > 0;
+      if (!isTransition && !pendingRestore && (prepends || (!follow && root.children.length > 0))) {
+        const captured = captureAnchor();
+        if (captured) historyAnchor = { element: captured.element, top: captured.top };
       }
       const oldFollow = prepends ? false : follow;
       const themeChanged = dark !== isDark;
@@ -1049,6 +1437,10 @@
         if (root.children[index] !== el) root.insertBefore(el, root.children[index] || null);
       });
       follow = oldFollow;
+      if (scrollOptions?.mode === 'reset' && !follow) {
+        window.scrollTo(0, 0);
+        lastAutoScrollY = window.scrollY;
+      }
       layout();
     },
     code(messageID, index) {
@@ -1085,6 +1477,49 @@
         card.querySelector('.resource-header strong').textContent = path.split('/').pop();
       }
       if (prepared.warnings.length) card.append(node('div', 'card-error', 'Some HTML resources could not be loaded:\n' + prepared.warnings.join('\n')));
+      entry.placeholder.replaceWith(card);
+    },
+    markdown(key, source, error) {
+      const entry = markdownFiles.get(key);
+      if (!entry || !entry.placeholder.isConnected) return;
+      markdownFiles.delete(key);
+      if (error) {
+        entry.placeholder.replaceWith(node('p', 'issue', error));
+        return;
+      }
+      if (!source) {
+        entry.placeholder.remove();
+        return;
+      }
+      const path = entry.row.model.references[entry.reference].path;
+      const card = markdownCard(source, path, entry.row, entry.reference);
+      entry.placeholder.replaceWith(card);
+    },
+    mermaidFile(key, source, error) {
+      const entry = mermaidFiles.get(key);
+      if (!entry || !entry.placeholder.isConnected) return;
+      mermaidFiles.delete(key);
+      if (error) {
+        entry.placeholder.replaceWith(node('p', 'issue', error));
+        return;
+      }
+      if (!source) {
+        entry.placeholder.remove();
+        return;
+      }
+      const path = entry.row.model.references[entry.reference].path;
+      const card = previewCard(source, 'mermaid', entry.row, 'mermaid');
+      const filename = path.split('/').pop() || 'Diagram';
+      const titleEl = card.querySelector('.card-title');
+      if (titleEl) {
+        titleEl.textContent = filename;
+        titleEl.title = path;
+      }
+      if (card.classList.contains('resource-shell')) {
+        card.setAttribute('aria-label', filename);
+        const headerStrong = card.querySelector('.resource-header strong');
+        if (headerStrong) headerStrong.textContent = filename;
+      }
       entry.placeholder.replaceWith(card);
     },
     htmlResource(key, base64, mime, path, error) {

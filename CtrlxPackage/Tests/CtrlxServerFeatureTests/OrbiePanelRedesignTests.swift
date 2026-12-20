@@ -556,14 +556,23 @@ struct OrbiePanelRedesignTests {
             let offset = try #require(try await web.evaluateJavaScript("window.scrollY") as? Double)
             #expect(abs(offset - earlierOffset) < 2, "New replies must not pull the reader away from earlier text")
 
-            for id in [orbiterID, "orbie"] {
-                try press(#require(find("orbie-panel-switcher", in: hosting)))
-                try await Task.sleep(for: .milliseconds(150))
-                try press(#require(NSApp.windows.filter(\.isVisible).compactMap { find("orbie-panel-agent-\(id)", in: $0) }.first))
-                let expectedTitle = id == "orbie" ? "Orbie" : "Expert"
-                web = try await waitForConversation("document.querySelector('.author')?.textContent.includes('\(expectedTitle)') && document.getElementById('messages')?.scrollHeight > innerHeight", in: hosting)
-                #expect(try await atBottom(web), "Switching conversations reveals the selected Agent's latest message")
-            }
+            try press(#require(find("orbie-panel-switcher", in: hosting)))
+            try await Task.sleep(for: .milliseconds(150))
+            try press(#require(NSApp.windows.filter(\.isVisible).compactMap { find("orbie-panel-agent-\(orbiterID)", in: $0) }.first))
+            web = try await waitForConversation("document.querySelector('.author')?.textContent.includes('Expert') && document.getElementById('messages')?.scrollHeight > innerHeight", in: hosting)
+            #expect(try await atBottom(web), "Opening an unread conversation reveals its latest message")
+
+            try press(#require(find("orbie-panel-switcher", in: hosting)))
+            try await Task.sleep(for: .milliseconds(150))
+            try press(#require(NSApp.windows.filter(\.isVisible).compactMap { find("orbie-panel-agent-orbie", in: $0) }.first))
+            web = try await waitForConversation("document.querySelector('.author')?.textContent.includes('Orbie') && document.getElementById('messages')?.scrollHeight > innerHeight", in: hosting)
+            #expect(try await !atBottom(web), "Returning to a conversation restores its last reading position")
+            let restoredOffset = try #require(try await web.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(restoredOffset - earlierOffset) < 3, "Returning to a conversation keeps the previous scroll anchor")
+
+            _ = try await web.evaluateJavaScript("document.getElementById('latest').click()")
+            _ = try await waitForConversation("document.getElementById('latest').hidden && window.scrollY + innerHeight >= document.documentElement.scrollHeight - 28", in: hosting)
+            #expect(try await atBottom(web))
             window.contentView = nil
             coordinator.orbie = nil
             coordinator.orbiters = nil

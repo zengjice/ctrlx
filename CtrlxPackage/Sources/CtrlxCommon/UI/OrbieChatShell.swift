@@ -28,7 +28,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
     let acknowledge: @MainActor (MarkHandled) -> Void
     let openTerminal: @MainActor () -> Void
     let openFileReference: (@MainActor (UUID, String, OrbieChatSnapshot, OrbieChatNegotiation) -> Void)?
-    let loadArtifact: @MainActor (UUID, String, Bool, OrbieChatSnapshot, OrbieChatNegotiation, AgentChatArtifactReader) async throws -> Data
+    let loadArtifact: @MainActor (UUID, String, ChatArtifactKind, OrbieChatSnapshot, OrbieChatNegotiation, AgentChatArtifactReader) async throws -> Data
     let onSnapshot: (@MainActor (OrbieChatSnapshot) -> Void)?
     let onConversationRedirect: (@MainActor (String) -> Void)?
     let onLatestPageLoaded: ((UUID) -> Void)?
@@ -66,7 +66,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
         acknowledge: @escaping @MainActor (MarkHandled) -> Void = { _ in },
         openTerminal: @escaping @MainActor () -> Void = { },
         openFileReference: (@MainActor (UUID, String, OrbieChatSnapshot, OrbieChatNegotiation) -> Void)? = nil,
-        loadArtifact: @escaping @MainActor (UUID, String, Bool, OrbieChatSnapshot, OrbieChatNegotiation, AgentChatArtifactReader) async throws -> Data,
+        loadArtifact: @escaping @MainActor (UUID, String, ChatArtifactKind, OrbieChatSnapshot, OrbieChatNegotiation, AgentChatArtifactReader) async throws -> Data,
         onSnapshot: (@MainActor (OrbieChatSnapshot) -> Void)? = nil,
         onConversationRedirect: (@MainActor (String) -> Void)? = nil,
         onLatestPageLoaded: ((UUID) -> Void)? = nil,
@@ -135,11 +135,11 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
         let currentNegotiation = negotiation
         let currentReader = artifactReader
         let artifactLoader = loadArtifact
-        let loadData: @MainActor (UUID, String, Bool, ChatPageSnapshot) async throws -> Data = { id, path, html, state in
+        let loadData: @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data = { id, path, kind, state in
             guard let orbie = state.orbieSnapshot else {
                 throw AgentWorkflowError("The source conversation is unavailable.")
             }
-            return try await artifactLoader(id, path, html, orbie, currentNegotiation, currentReader)
+            return try await artifactLoader(id, path, kind, orbie, currentNegotiation, currentReader)
         }
         let adopted: (@MainActor (ChatPageSnapshot) -> Void)? = onSnapshot.map { handler in
             let forward: @MainActor (ChatPageSnapshot) -> Void = { state in

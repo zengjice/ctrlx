@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import WebKit
 #endif
 import CtrlxNetworking
 import Dependencies
@@ -1476,6 +1477,573 @@ struct ChatConversationBehaviorTests {
             }
             #expect(!menuCanPaginate() && box.pagination.loadedRequestVersion == nil)
         }
+
+        private static func findWebView(in view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView {
+                return web
+            }
+            for subview in view.subviews {
+                if let hit = findWebView(in: subview) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        private static func waitForJS(_ web: WKWebView, _ expression: String, timeout: Duration = .seconds(8)) async throws {
+            let deadline = ContinuousClock.now + timeout
+            while ContinuousClock.now < deadline {
+                if (try? await web.evaluateJavaScript(expression) as? Bool) == true {
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            Issue.record("Timed out waiting for JS condition: \(expression)")
+        }
+
+        private static func tallMessages(prefix: String, count: Int = 8) -> [RichChatMessage] {
+            let body = (1...14).map { "Line \($0): \(prefix) scrollable content paragraph." }.joined(separator: "\n\n")
+            return (1...count).map { index in
+                RichChatMessage(id: UUID(), text: "\(prefix)-\(index)", answer: body)
+            }
+        }
+
+        @Test
+        func switchingNativeConversationsInMountedPanelIsolatesScrollAndRestoresOriginal() async throws {
+            _ = NSApplication.shared
+            let harness = Harness(kind: .orbieRole)
+            let box = MountedPaginationBox()
+            let negotiation = OrbieChatNegotiation()
+            let preferences = PreferencesService.inMemory()
+            let drafts = ChatDrafts(preferences: preferences, namespace: "test.scroll.switch.")
+
+            let creation1 = UUID()
+            let creation2 = UUID()
+            let instanceA = harness.instance
+            let instanceB = AgentWorkflowInstance(
+                hostID: harness.hostID,
+                pluginID: "codex",
+                processID: 101,
+                processRuntimeID: "101:boot",
+                workspacePane: harness.paneIdentity,
+                paneID: "%10",
+                conversationID: "conv-b",
+                displayName: "Agent",
+                workingDirectory: "/repo",
+                capabilities: .init(maximumInputBytes: 32_000),
+                readiness: .ready
+            )
+            let messagesA = Self.tallMessages(prefix: "SessionA")
+            let messagesB = Self.tallMessages(prefix: "SessionB")
+            let messagesSaved1 = Self.tallMessages(prefix: "SavedOne")
+            let messagesSaved2 = Self.tallMessages(prefix: "SavedTwo")
+
+            var activeCreation = creation1
+            var activeInstance: AgentWorkflowInstance? = instanceA
+            var activeNativeMessages = messagesA
+            var activeSavedMessages = messagesSaved1
+
+            let makeAdapter: @MainActor () -> ChatSessionAdapter = {
+                let endpoint = OrbieChatEndpoint(id: "pair-1", name: "Host", connected: { true }, supported: { true }, generation: { box.generation }) { request in
+                    var response = OrbieChatResponse(hostID: harness.hostID)
+                    var snap = OrbieChatSnapshot(hostID: harness.hostID)
+                    snap.sharedChatVersion = AgentChatWire.version
+                    snap.capabilities = [.readOnlyHistory, .writeControls]
+                    snap.creationID = activeCreation
+                    snap.instance = activeInstance
+                    snap.enabled = true
+                    snap.hasCreation = true
+                    if request.historySource == .saved {
+                        snap.historySource = .saved
+                        snap.messages = activeSavedMessages
+                    } else if let live = activeInstance {
+                        snap.historySource = .native
+                        var chat = AgentChatSnapshot(hostID: harness.hostID, instance: live)
+                        chat.messages = activeNativeMessages
+                        snap.chat = chat
+                    } else {
+                        snap.historySource = .saved
+                        snap.messages = activeSavedMessages
+                    }
+                    response.snapshot = snap
+                    return response
+                }
+                return ChatSessionAdapter.orbieChat(
+                    endpoint: endpoint,
+                    conversationID: "orbie",
+                    expectedHostID: harness.hostID,
+                    title: "Orbie",
+                    modelSwitchHostID: "pair-1",
+                    negotiation: negotiation,
+                    pageCache: ChatPageCache(),
+                    loadArtifact: { _, _, _, _ in throw CancellationError() }
+                )
+            }
+
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 540, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: MountedPaginationHost(box: box, makeAdapter: makeAdapter, drafts: drafts))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            var web: WKWebView?
+            let webDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < webDeadline, web == nil {
+                web = Self.findWebView(in: hosting)
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let webView = try #require(web)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('SessionA-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4")
+
+            // Scroll Session A to 320px and allow debounced scroll persistence to record it.
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 320); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 320) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            // Switch to first-time Session B inside the same mounted panel: must reset to bottom, not inherit 320px.
+            activeInstance = instanceB
+            activeNativeMessages = messagesB
+            box.refreshRevision += 1
+            try await Self.waitForJS(webView, "document.body.textContent.includes('SessionB-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+            // Explicitly persist bottom for Session B and verify Session A's saved position is untouched.
+            _ = try await webView.evaluateJavaScript("document.getElementById('latest').click(); true")
+            try await Task.sleep(for: .milliseconds(250))
+
+            // Switch back to Session A: must restore A's 320px reading position.
+            activeInstance = instanceA
+            activeNativeMessages = messagesA
+            box.refreshRevision += 1
+            try await Self.waitForJS(webView, "document.body.textContent.includes('SessionA-1') && Math.abs(window.scrollY - 320) < 4 && !document.getElementById('latest').hidden")
+
+            // Control: Saved view preserves reading position when same creationID transitions live -> archived.
+            box.pagination.switchSource(.saved)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('SavedOne-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4")
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 280); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 280) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            activeInstance = nil
+            box.refreshRevision += 1
+            try await Task.sleep(for: .milliseconds(250))
+            let archivedScrollY = try #require(try await webView.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(archivedScrollY - 280) < 4)
+
+            // Recreated role (new creationID) resets to bottom instead of inheriting the previous creation's offset.
+            activeCreation = creation2
+            activeSavedMessages = messagesSaved2
+            box.refreshRevision += 1
+            try await Self.waitForJS(webView, "document.body.textContent.includes('SavedTwo-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+        }
+
+        @Test
+        func returningToLatestWaitsForPageLoadAndPreservesEarlierPageScrollPosition() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let harness = Harness(kind: .orbieRole)
+            let box = MountedPaginationBox()
+            let negotiation = OrbieChatNegotiation()
+            let preferences = PreferencesService.inMemory()
+            let drafts = ChatDrafts(preferences: preferences, namespace: "test.scroll.latest.wait.")
+            let c24 = UUID()
+            let latestMessages = Self.tallMessages(prefix: "LatestPage")
+            let earlierMessages = Self.tallMessages(prefix: "EarlierPage")
+            var holdLatest = false
+            var latestInFlight = false
+            var latestContinuation: CheckedContinuation<Void, Never>?
+
+            let makeAdapter: @MainActor () -> ChatSessionAdapter = {
+                let endpoint = OrbieChatEndpoint(id: "pair-1", name: "Host", connected: { true }, supported: { true }, generation: { box.generation }) { request in
+                    var response = OrbieChatResponse(hostID: harness.hostID)
+                    var snap = OrbieChatSnapshot(hostID: harness.hostID)
+                    snap.sharedChatVersion = AgentChatWire.version
+                    snap.capabilities = [.readOnlyHistory, .writeControls]
+                    snap.creationID = harness.creationID
+                    snap.instance = harness.instance
+                    snap.enabled = true
+                    snap.hasCreation = true
+                    snap.historySource = .native
+                    var chat = AgentChatSnapshot(hostID: harness.hostID, instance: harness.instance)
+                    switch request.operation {
+                    case let .chat(_, .snapshot(endingBefore)) where endingBefore == c24:
+                        chat.messages = earlierMessages
+                        chat.olderPageBeforeID = nil
+                    default:
+                        if holdLatest, !latestInFlight {
+                            latestInFlight = true
+                            await withCheckedContinuation { latestContinuation = $0 }
+                        }
+                        chat.messages = latestMessages
+                        chat.olderPageBeforeID = c24
+                    }
+                    snap.chat = chat
+                    response.snapshot = snap
+                    return response
+                }
+                return ChatSessionAdapter.orbieChat(
+                    endpoint: endpoint,
+                    conversationID: "orbie",
+                    expectedHostID: harness.hostID,
+                    title: "Orbie",
+                    modelSwitchHostID: "pair-1",
+                    negotiation: negotiation,
+                    pageCache: ChatPageCache(),
+                    loadArtifact: { _, _, _, _ in throw CancellationError() }
+                )
+            }
+
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 540, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: MountedPaginationHost(box: box, makeAdapter: makeAdapter, drafts: drafts))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer {
+                latestContinuation?.resume()
+                latestContinuation = nil
+                window.contentView = nil
+                window.close()
+            }
+
+            var web: WKWebView?
+            let webDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < webDeadline, web == nil {
+                web = Self.findWebView(in: hosting)
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let webView = try #require(web)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('LatestPage-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4")
+
+            // Navigate to Earlier page M13-M24 and scroll to 450px.
+            var deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, Self.findAccessibility("orbie-chat-earlier", in: hosting).map(Self.isAccessibilityEnabled) != true {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try Self.pressAccessibility(#require(Self.findAccessibility("orbie-chat-earlier", in: hosting)))
+            try await Self.waitForJS(webView, "document.body.textContent.includes('EarlierPage-1')")
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 450); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 450) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            // Request Latest via Latest button while delaying the Host response.
+            holdLatest = true
+            latestInFlight = false
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, Self.findAccessibility("orbie-chat-latest", in: hosting).map(Self.isAccessibilityEnabled) != true {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try Self.pressAccessibility(#require(Self.findAccessibility("orbie-chat-latest", in: hosting)))
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, !latestInFlight {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            let scrollWhileLoading = try #require(try await webView.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(scrollWhileLoading - 450) < 4)
+
+            // Release Latest page: latest renders at bottom.
+            holdLatest = false
+            latestContinuation?.resume()
+            latestContinuation = nil
+            try await Self.waitForJS(webView, "document.body.textContent.includes('LatestPage-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+
+            // Re-open Earlier page: saved 450px reading position must be intact.
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, Self.findAccessibility("orbie-chat-earlier", in: hosting).map(Self.isAccessibilityEnabled) != true {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try Self.pressAccessibility(#require(Self.findAccessibility("orbie-chat-earlier", in: hosting)))
+            try await Self.waitForJS(webView, "document.body.textContent.includes('EarlierPage-1') && Math.abs(window.scrollY - 450) < 4 && !document.getElementById('latest').hidden")
+
+            // Also verify Newer button stepping back to Latest waits for load and preserves Earlier page scroll.
+            holdLatest = true
+            latestInFlight = false
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, Self.findAccessibility("orbie-chat-newer", in: hosting).map(Self.isAccessibilityEnabled) != true {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try Self.pressAccessibility(#require(Self.findAccessibility("orbie-chat-newer", in: hosting)))
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, !latestInFlight {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            let scrollDuringNewer = try #require(try await webView.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(scrollDuringNewer - 450) < 4)
+            holdLatest = false
+            latestContinuation?.resume()
+            latestContinuation = nil
+            try await Self.waitForJS(webView, "document.body.textContent.includes('LatestPage-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, Self.findAccessibility("orbie-chat-earlier", in: hosting).map(Self.isAccessibilityEnabled) != true {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try Self.pressAccessibility(#require(Self.findAccessibility("orbie-chat-earlier", in: hosting)))
+            try await Self.waitForJS(webView, "document.body.textContent.includes('EarlierPage-1') && Math.abs(window.scrollY - 450) < 4 && !document.getElementById('latest').hidden")
+        }
+
+        @Test
+        func externalMenuLatestAndNewerActionsMatchInlineScrollBehavior() async throws {
+            _ = NSApplication.shared
+            let harness = Harness(kind: .orbieRole)
+            let box = MountedPaginationBox()
+            let negotiation = OrbieChatNegotiation()
+            let preferences = PreferencesService.inMemory()
+            let drafts = ChatDrafts(preferences: preferences, namespace: "test.scroll.menu.latest.")
+            let c24 = UUID()
+            let latestMessages = Self.tallMessages(prefix: "MenuLatest")
+            let earlierMessages = Self.tallMessages(prefix: "MenuEarlier")
+            var holdLatest = false
+            var latestInFlight = false
+            var latestContinuation: CheckedContinuation<Void, Never>?
+
+            let makeAdapter: @MainActor () -> ChatSessionAdapter = {
+                let endpoint = OrbieChatEndpoint(id: "pair-1", name: "Host", connected: { true }, supported: { true }, generation: { box.generation }) { request in
+                    var response = OrbieChatResponse(hostID: harness.hostID)
+                    var snap = OrbieChatSnapshot(hostID: harness.hostID)
+                    snap.sharedChatVersion = AgentChatWire.version
+                    snap.capabilities = [.readOnlyHistory, .writeControls]
+                    snap.creationID = harness.creationID
+                    snap.instance = harness.instance
+                    snap.enabled = true
+                    snap.hasCreation = true
+                    snap.historySource = .native
+                    var chat = AgentChatSnapshot(hostID: harness.hostID, instance: harness.instance)
+                    switch request.operation {
+                    case let .chat(_, .snapshot(endingBefore)) where endingBefore == c24:
+                        chat.messages = earlierMessages
+                        chat.olderPageBeforeID = nil
+                    default:
+                        if holdLatest, !latestInFlight {
+                            latestInFlight = true
+                            await withCheckedContinuation { latestContinuation = $0 }
+                        }
+                        chat.messages = latestMessages
+                        chat.olderPageBeforeID = c24
+                    }
+                    snap.chat = chat
+                    response.snapshot = snap
+                    return response
+                }
+                return ChatSessionAdapter.orbieChat(
+                    endpoint: endpoint,
+                    conversationID: "orbie",
+                    expectedHostID: harness.hostID,
+                    title: "Orbie",
+                    modelSwitchHostID: "pair-1",
+                    negotiation: negotiation,
+                    pageCache: ChatPageCache(),
+                    loadArtifact: { _, _, _, _ in throw CancellationError() }
+                )
+            }
+
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 540, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: MountedPaginationHost(box: box, makeAdapter: makeAdapter, drafts: drafts))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer {
+                latestContinuation?.resume()
+                latestContinuation = nil
+                window.contentView = nil
+                window.close()
+            }
+
+            var web: WKWebView?
+            let webDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < webDeadline, web == nil {
+                web = Self.findWebView(in: hosting)
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let webView = try #require(web)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('MenuLatest-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4")
+
+            // Scroll Latest page up to 665px and persist that offset.
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 665); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 665) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            // Navigate to Earlier page via external menu pagination and scroll to 450px.
+            box.pagination.loadEarlier(cursor: c24)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('MenuEarlier-1')")
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 450); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 450) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            // Menu "Latest Messages" waits for load (preserving Earlier at 450px), then lands Latest at bottom (not 665px).
+            holdLatest = true
+            latestInFlight = false
+            box.pagination.returnToLatest(scrollToBottom: true)
+            box.refreshRevision += 1
+            var deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, !latestInFlight {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            let scrollWhileMenuLatestLoads = try #require(try await webView.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(scrollWhileMenuLatestLoads - 450) < 4)
+
+            holdLatest = false
+            latestContinuation?.resume()
+            latestContinuation = nil
+            try await Self.waitForJS(webView, "document.body.textContent.includes('MenuLatest-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+
+            // Scroll Latest up to 665px again, then open Earlier (450px preserved) and return via menu "Newer Messages".
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 665); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 665) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            box.pagination.loadEarlier(cursor: c24)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('MenuEarlier-1') && Math.abs(window.scrollY - 450) < 4 && !document.getElementById('latest').hidden")
+
+            holdLatest = true
+            latestInFlight = false
+            let steppedToLatest = box.pagination.loadNewer(savedNewerCursor: nil, isLegacyV1: false, scrollToBottomOnLatest: true)
+            #expect(steppedToLatest)
+            deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, !latestInFlight {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            let scrollWhileMenuNewerLoads = try #require(try await webView.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(scrollWhileMenuNewerLoads - 450) < 4)
+
+            holdLatest = false
+            latestContinuation?.resume()
+            latestContinuation = nil
+            try await Self.waitForJS(webView, "document.body.textContent.includes('MenuLatest-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+
+            // Already on Latest page scrolled up to 665px: menu "Latest Messages" scrolls immediately to bottom.
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 665); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 665) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+            box.pagination.returnToLatest(scrollToBottom: true)
+            box.refreshRevision += 1
+            try await Self.waitForJS(webView, "scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+
+            // Control: implicit returnToLatest() leaves latestJumpID nil.
+            var control = ChatPaginationState()
+            control.loadEarlier(cursor: c24)
+            control.returnToLatest()
+            #expect(control.latestJumpID == nil)
+        }
+
+        @Test
+        func rebuildingPanelWithSharedPaginationDoesNotReplayConsumedLatestJump() async throws {
+            _ = NSApplication.shared
+            let harness = Harness(kind: .orbieRole)
+            let box = MountedPaginationBox()
+            let negotiation = OrbieChatNegotiation()
+            let preferences = PreferencesService.inMemory()
+            let drafts = ChatDrafts(preferences: preferences, namespace: "test.scroll.rebuild.")
+            let c24 = UUID()
+            let latestMessages = Self.tallMessages(prefix: "RebuildLatest")
+            let earlierMessages = Self.tallMessages(prefix: "RebuildEarlier")
+
+            // Unit control: clearLatestJump ignores mismatched IDs and preserves requestVersion.
+            var stateControl = ChatPaginationState()
+            stateControl.returnToLatest(scrollToBottom: true)
+            let versionBeforeClear = stateControl.requestVersion
+            let jumpControl = try #require(stateControl.latestJumpID)
+            stateControl.clearLatestJump(UUID())
+            #expect(stateControl.latestJumpID == jumpControl)
+            stateControl.clearLatestJump(jumpControl)
+            #expect(stateControl.latestJumpID == nil && stateControl.requestVersion == versionBeforeClear)
+
+            let makeAdapter: @MainActor () -> ChatSessionAdapter = {
+                let endpoint = OrbieChatEndpoint(id: "pair-1", name: "Host", connected: { true }, supported: { true }, generation: { box.generation }) { request in
+                    var response = OrbieChatResponse(hostID: harness.hostID)
+                    var snap = OrbieChatSnapshot(hostID: harness.hostID)
+                    snap.sharedChatVersion = AgentChatWire.version
+                    snap.capabilities = [.readOnlyHistory, .writeControls]
+                    snap.creationID = harness.creationID
+                    snap.instance = harness.instance
+                    snap.enabled = true
+                    snap.hasCreation = true
+                    snap.historySource = .native
+                    var chat = AgentChatSnapshot(hostID: harness.hostID, instance: harness.instance)
+                    switch request.operation {
+                    case let .chat(_, .snapshot(endingBefore)) where endingBefore == c24:
+                        chat.messages = earlierMessages
+                        chat.olderPageBeforeID = nil
+                    default:
+                        chat.messages = latestMessages
+                        chat.olderPageBeforeID = c24
+                    }
+                    snap.chat = chat
+                    response.snapshot = snap
+                    return response
+                }
+                return ChatSessionAdapter.orbieChat(
+                    endpoint: endpoint,
+                    conversationID: "orbie",
+                    expectedHostID: harness.hostID,
+                    title: "Orbie",
+                    modelSwitchHostID: "pair-1",
+                    negotiation: negotiation,
+                    pageCache: ChatPageCache(),
+                    loadArtifact: { _, _, _, _ in throw CancellationError() }
+                )
+            }
+
+            func mountPanel() async throws -> (NSWindow, WKWebView) {
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 540, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let hosting = NSHostingView(rootView: MountedPaginationHost(box: box, makeAdapter: makeAdapter, drafts: drafts))
+                window.contentView = hosting
+                window.orderBack(nil)
+                var web: WKWebView?
+                let deadline = ContinuousClock.now + .seconds(5)
+                while ContinuousClock.now < deadline, web == nil {
+                    web = Self.findWebView(in: hosting)
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                return try (window, #require(web))
+            }
+
+            // Path 1: Immediate latest jump on Latest page -> scroll up to 666px -> close & rebuild panel -> must restore 666px.
+            var (window, webView) = try await mountPanel()
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            try await Self.waitForJS(webView, "document.body.textContent.includes('RebuildLatest-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4")
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 666); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 666) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            box.pagination.returnToLatest(scrollToBottom: true)
+            try await Self.waitForJS(webView, "scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+            #expect(box.pagination.latestJumpID == nil)
+
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 666); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 666) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            window.contentView = nil
+            window.close()
+            (window, webView) = try await mountPanel()
+            try await Self.waitForJS(webView, "document.body.textContent.includes('RebuildLatest-1') && Math.abs(window.scrollY - 666) < 4 && !document.getElementById('latest').hidden")
+
+            // Path 2: Deferred latest jump from Earlier page -> scroll up to 666px -> close & rebuild panel -> must restore 666px.
+            box.pagination.loadEarlier(cursor: c24)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('RebuildEarlier-1')")
+            box.pagination.returnToLatest(scrollToBottom: true)
+            try await Self.waitForJS(webView, "document.body.textContent.includes('RebuildLatest-1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+            #expect(box.pagination.latestJumpID == nil)
+
+            _ = try await webView.evaluateJavaScript("window.scrollTo(0, 666); window.dispatchEvent(new Event('scroll')); true")
+            try await Self.waitForJS(webView, "Math.abs(window.scrollY - 666) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(250))
+
+            window.contentView = nil
+            window.close()
+            (window, webView) = try await mountPanel()
+            try await Self.waitForJS(webView, "document.body.textContent.includes('RebuildLatest-1') && Math.abs(window.scrollY - 666) < 4 && !document.getElementById('latest').hidden")
+        }
     #endif
 
     @Test
@@ -1801,5 +2369,94 @@ struct ChatConversationBehaviorTests {
             loadArtifact: { _, _, _, _ in throw CancellationError() }
         )
         #expect(localAdapter.loadCachedPreview(nativePagination, nil) == nil)
+    }
+
+    @Test(arguments: [AdapterKind.agentTab, .orbieRole])
+    func scrollStatePersistsAcrossColdStoreReloadsAndIsolatesConversations(kind: AdapterKind) {
+        let preferences = PreferencesService.inMemory()
+        let firstMessage = UUID()
+        let creationA = UUID()
+        let creationB = UUID()
+        let routeKey = kind == .agentTab
+            ? "pair-1:server-1:pane-1:agent-chat-draft:native:latest"
+            : "pair-1:orbie:orbie-composer:native:latest"
+
+        let writer = ChatScrollStateStore(preferences: preferences)
+        let saved = ChatScrollPosition(
+            follow: false,
+            anchorMessageID: firstMessage,
+            anchorOffsetTop: -320.5,
+            scrollY: 940.0,
+            conversationID: "conv-a",
+            creationID: kind == .orbieRole ? creationA : nil
+        )
+        writer.save(saved, for: routeKey)
+
+        // Fresh store simulates app cold launch reading from persisted preferences.
+        let reader = ChatScrollStateStore(preferences: preferences)
+        #expect(reader.position(for: routeKey, conversationID: "conv-a", creationID: kind == .orbieRole ? creationA : nil) == saved)
+        // New conversation or recreated role does not inherit the old scroll offset.
+        #expect(reader.position(for: routeKey, conversationID: "conv-b", creationID: kind == .orbieRole ? creationA : nil) == nil)
+        if kind == .orbieRole {
+            #expect(reader.position(for: routeKey, conversationID: nil, creationID: creationB) == nil)
+        }
+
+        // Explicitly returning to latest persists follow == true and clears anchor.
+        reader.save(.following(conversationID: "conv-a", creationID: kind == .orbieRole ? creationA : nil), for: routeKey)
+        let afterLatest = ChatScrollStateStore(preferences: preferences).position(
+            for: routeKey,
+            conversationID: "conv-a",
+            creationID: kind == .orbieRole ? creationA : nil
+        )
+        #expect(afterLatest?.follow == true && afterLatest?.anchorMessageID == nil)
+    }
+
+    @Test
+    func artifactReaderSupportsMarkdownAndMermaidWithRevisionValidation() async throws {
+        #expect(AgentChatArtifactReader.isSupported(path: "outputs/chat-248b/chat.md", kind: .markdown))
+        #expect(AgentChatArtifactReader.isSupported(path: "docs/notes.markdown", kind: .markdown))
+        #expect(!AgentChatArtifactReader.isSupported(path: "outputs/chat-248b/chat.md", kind: .html))
+        #expect(AgentChatArtifactReader.isSupported(path: "outputs/flow.mmd", kind: .mermaid))
+        #expect(AgentChatArtifactReader.isSupported(path: "outputs/flow.mermaid", kind: .mermaid))
+        #expect(!AgentChatArtifactReader.isSupported(path: "outputs/flow.mmd", kind: .markdown))
+
+        let reader = AgentChatArtifactReader()
+        let hostID = UUID()
+        let pane = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 10, processRuntimeID: "rt-1", workspacePane: pane,
+            paneID: "%1", conversationID: "conv-1", displayName: "Agent", workingDirectory: "/repo",
+            capabilities: nil, readiness: .ready
+        )
+        let context = RepositoryFileContext(pluginID: "codex", sessionID: "conv-1", projectDirectory: "/repo")
+        let mdBytes = Data("# Hello\n\nBody".utf8)
+        let mmdBytes = Data("flowchart LR\nA-->B".utf8)
+        let mdEntry = FileBrowserEntry(path: "/repo/outputs/chat.md", name: "chat.md", kind: .markdown, size: mdBytes.count, revision: "rev-1")
+        let mmdEntry = FileBrowserEntry(path: "/repo/outputs/flow.mmd", name: "flow.mmd", kind: .text, size: mmdBytes.count, revision: "rev-2")
+
+        let source = FileBrowserSource(id: "test-remote", paneID: "%1", connectionID: UUID()) { operation in
+            switch operation {
+            case let .repositoryInfo(path, _):
+                if path == "outputs/chat.md" {
+                    return .info(mdEntry)
+                }
+                if path == "outputs/flow.mmd" {
+                    return .info(mmdEntry)
+                }
+                throw FileBrowserError.message("Missing file")
+            case let .read(path, _, _):
+                if path == "/repo/outputs/chat.md" {
+                    return .chunk(.init(path: path, revision: "rev-1", offset: 0, data: mdBytes))
+                }
+                return .chunk(.init(path: path, revision: "rev-2", offset: 0, data: mmdBytes))
+            default:
+                throw FileBrowserError.message("Unexpected operation")
+            }
+        }
+
+        let loadedMD = try await reader.load("outputs/chat.md", messageID: UUID(), instance: instance, context: context, source: source)
+        #expect(loadedMD == mdBytes)
+        let loadedMMD = try await reader.load("outputs/flow.mmd", messageID: UUID(), instance: instance, context: context, source: source)
+        #expect(loadedMMD == mmdBytes)
     }
 }

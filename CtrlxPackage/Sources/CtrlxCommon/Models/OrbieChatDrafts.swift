@@ -88,7 +88,7 @@ public struct OrbieChatDraft: Codable, Equatable, Sendable {
 @MainActor @Observable
 final public class ChatDrafts {
     private var entries: [String: OrbieChatDraft] = [:]
-    @ObservationIgnored private let preferences: PreferencesService
+    @ObservationIgnored let preferences: PreferencesService
     @ObservationIgnored private let namespace: String
 
     public init(preferences: PreferencesService? = nil, namespace: String = "orbie.chat.draft.") {

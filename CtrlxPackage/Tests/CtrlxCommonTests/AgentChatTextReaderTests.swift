@@ -145,4 +145,62 @@ struct AgentChatTextReaderTests {
         }
         #expect(try await cached.value == text)
     }
+
+    @Test
+    func suspensionAndReconnectOnSameBindingKeepVerifiedTextAndCancelInFlightTransfers() async throws {
+        let reader = AgentChatTextReader()
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(), pluginID: "codex", processID: 42, processRuntimeID: "fixture",
+            workspacePane: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1", conversationID: "thread", displayName: "dev", workingDirectory: "/fixture",
+            capabilities: nil, readiness: .ready
+        )
+        let firstScope = AgentChatTextReader.Scope(viewID: "visible:active", instance: instance)
+        let secondScope = AgentChatTextReader.Scope(viewID: "reconnected:active", instance: instance)
+        let completedText = "Complete verified reply"
+        let inFlightText = "Pending reply"
+        let completedRef = reference(completedText)
+        let inFlightRef = reference(inFlightText)
+
+        reader.update(scope: firstScope, references: [completedRef, inFlightRef], bindingKey: firstScope.bindingKey)
+        #expect(try await reader.start(completedRef, scope: firstScope) { _, validate in
+            try validate()
+            return completedText
+        }.value == completedText)
+
+        var continuation: CheckedContinuation<String, Never>?
+        let inFlight = reader.start(inFlightRef, scope: firstScope) { _, validate in
+            let text = await withCheckedContinuation { continuation = $0 }
+            try validate()
+            return text
+        }
+        defer {
+            reader.reset()
+            continuation?.resume(returning: inFlightText)
+        }
+        try await wait { continuation != nil }
+
+        // Backgrounding / temporary invisibility suspends transfers without collapsing verified text.
+        reader.update(scope: nil, references: [], bindingKey: firstScope.bindingKey)
+        continuation?.resume(returning: inFlightText)
+        continuation = nil
+        await #expect(throws: CancellationError.self) { try await inFlight.value }
+        #expect(reader.value(completedRef) == completedText)
+        #expect(reader.value(inFlightRef) == nil)
+
+        // Returning to foreground / reconnecting with a new viewID keeps the verified text cached.
+        reader.update(scope: secondScope, references: [completedRef, inFlightRef], bindingKey: secondScope.bindingKey)
+        #expect(reader.value(completedRef) == completedText)
+        var downloads = 0
+        #expect(try await reader.start(completedRef, scope: secondScope) { _, _ in
+            downloads += 1
+            return completedText
+        }.value == completedText)
+        #expect(downloads == 0)
+
+        // Switching to a different binding clears retained values.
+        let otherScope = scope("other")
+        reader.update(scope: otherScope, references: [completedRef], bindingKey: otherScope.bindingKey)
+        #expect(reader.value(completedRef) == nil)
+    }
 }

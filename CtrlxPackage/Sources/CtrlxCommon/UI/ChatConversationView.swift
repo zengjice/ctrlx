@@ -71,8 +71,10 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     @State private var composerFocused = false
     @State private var navigationTask: Task<Void, Never>?
     @State private var latestRequestID: UUID?
+    @State private var handledLatestJumpID: UUID?
     @State private var readingRevision: UUID?
     @State private var requestedLatestID: UUID?
+    @State private var scrollStore: ChatScrollStateStore
     @Dependency(ClipboardClient.self) private var clipboard
 
     public init(
@@ -110,6 +112,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         self.hasEmptyState = hasEmptyState
         self.onLatestPageLoaded = onLatestPageLoaded
         self._clipboard = clipboard
+        self._scrollStore = State(initialValue: ChatScrollStateStore(preferences: drafts.preferences))
         self.topBanner = topBanner
         self.statusCard = statusCard
         self.emptyState = emptyState
@@ -417,6 +420,13 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 pagination = next
             }
         }
+        .onChange(of: pagination.latestJumpID, initial: true) { _, _ in
+            var next = pagination
+            applyImmediateLatestJump(from: &next, state: snapshot ?? preview)
+            if next != pagination {
+                pagination = next
+            }
+        }
         .onChange(of: automaticTextRead, initial: true) { _, read in synchronizeTextReads(read) }
         .onDisappear {
             textReader.reset()
@@ -592,8 +602,41 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         }
     }
 
+    private func scrollStorageKey(for state: ChatPageSnapshot, cursor: UUID?) -> String {
+        let cursorKey = cursor?.uuidString ?? "latest"
+        let identity: String
+        if adapter.isRoleSession {
+            let creationKey = state.creationID?.uuidString ?? ""
+            if state.source == .native, let instance = state.instance {
+                let nativeKey = instance.conversationID.isEmpty ? "process:\(instance.processRuntimeID)" : "\(instance.pluginID):\(instance.conversationID)"
+                identity = "\(state.conversationID):\(creationKey):\(nativeKey)"
+            } else {
+                identity = "\(state.conversationID):\(creationKey)"
+            }
+        } else if let instance = state.instance {
+            identity = instance.conversationID.isEmpty ? "process:\(instance.processRuntimeID)" : "\(instance.pluginID):\(instance.conversationID)"
+        } else {
+            identity = state.conversationID
+        }
+        return "\(adapter.id):\(adapter.draftAccessibilityID):\(state.source.rawValue):\(identity):\(cursorKey)"
+    }
+
+    private func markFollowingLatest(for state: ChatPageSnapshot?) {
+        guard let state else { return }
+        scrollStore.save(
+            .following(conversationID: state.instance?.conversationID, creationID: state.creationID),
+            for: scrollStorageKey(for: state, cursor: nil)
+        )
+    }
+
     @ViewBuilder
     private func conversation(_ state: ChatPageSnapshot) -> some View {
+        let currentScrollKey = scrollStorageKey(for: state, cursor: pageCursor)
+        let savedScroll = scrollStore.position(
+            for: currentScrollKey,
+            conversationID: state.instance?.conversationID,
+            creationID: state.creationID
+        )
         let content = RichChatConversation(
             messages: presentedMessages(state),
             title: state.title,
@@ -607,12 +650,28 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 guard let instance = current.instance else { return }
                 openFileLink?(.init(path: path, paneID: instance.paneID, hostID: adapter.remoteHostID(current), prefersPreview: true))
             },
-            imageLoader: { id, path in try await loadArtifact(id, path: path, html: false) },
-            htmlLoader: { id, path in try await loadArtifact(id, path: path, html: true) },
+            imageLoader: { id, path in try await loadArtifact(id, path: path, kind: .image) },
+            htmlLoader: { id, path in try await loadArtifact(id, path: path, kind: .html) },
+            markdownLoader: { id, path in try await loadArtifact(id, path: path, kind: .markdown) },
+            mermaidLoader: { id, path in try await loadArtifact(id, path: path, kind: .mermaid) },
             onRendered: openTrace.didRender,
             onLoadEarlier: earlierAction(state),
+            onScrollPositionChanged: { raw in
+                let attributed = ChatScrollPosition(
+                    follow: raw.follow,
+                    anchorMessageID: raw.anchorMessageID,
+                    anchorOffsetTop: raw.anchorOffsetTop,
+                    scrollY: raw.scrollY,
+                    conversationID: state.instance?.conversationID,
+                    creationID: state.creationID
+                )
+                scrollStore.save(attributed, for: currentScrollKey)
+            },
             originalRequestID: originalRequestID,
             latestRequestID: latestRequestID,
+            scrollKey: currentScrollKey,
+            initialScrollPosition: savedScroll,
+            defaultFollow: pageCursor == nil,
             pendingStatus: .init(isConnected: isConnected, instance: state.instance),
             plainReplies: true,
             inputPreviewIDs: Set(state.textReferences.filter { $0.part == .input && textReader.value($0) == nil }.map(\.messageID))
@@ -976,6 +1035,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             issue = nil
             if requestedPagination.cursor == nil, state.orbieSnapshot?.isBusy != true, let pending = pendingLatestRequestID, pending == requestedLatestID {
                 onLatestPageLoaded?(pending)
+                markFollowingLatest(for: state)
                 latestRequestID = pending
             }
         } catch is CancellationError { return }
@@ -1071,11 +1131,23 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         pageSource = state.source
         pageRequestVersion = effectivePagination.requestVersion
         nextPagination.markLoaded(requestVersion: effectivePagination.requestVersion, source: state.source, conversationID: state.conversationID)
+        var consumedJumpID: UUID?
+        if effectivePagination.cursor == nil, let jumpID = requestedPagination.latestJumpID {
+            nextPagination.clearLatestJump(jumpID)
+            if jumpID != handledLatestJumpID {
+                consumedJumpID = jumpID
+            }
+        }
         if nextPagination != pagination {
             pagination = nextPagination
         }
         preview = nil
         snapshot = state
+        if let jumpID = consumedJumpID {
+            handledLatestJumpID = jumpID
+            markFollowingLatest(for: state)
+            latestRequestID = jumpID
+        }
         adapter.onSnapshotAdopted?(state)
     }
 
@@ -1102,10 +1174,10 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             outgoing = OutgoingMessage(attempt, draft: input)
             refreshToken = nil
             var next = pagination
-            next.returnToLatest()
-            pagination = next
+            next.returnToLatest(scrollToBottom: true)
             readingRevision = nil
-            latestRequestID = attempt.id
+            applyImmediateLatestJump(from: &next, state: snapshot ?? state)
+            pagination = next
             submit(attempt)
         } catch { issue = error.localizedDescription }
     }
@@ -1267,6 +1339,14 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         let references: [AgentChatTextReference]
     }
 
+    private var textBindingKey: String? {
+        guard let snapshot else { return nil }
+        if let instance = snapshot.instance, snapshot.source == .native {
+            return AgentChatTextReader.Scope(viewID: "", instance: instance).bindingKey
+        }
+        return "role:\(snapshot.hostID.uuidString):\(snapshot.conversationID):\(snapshot.creationID?.uuidString ?? ""):\(snapshot.source.rawValue):\(pageCursor?.uuidString ?? "latest")"
+    }
+
     private var automaticTextRead: AutomaticTextRead? {
         guard verified, isVisible, scenePhase == .active, isReady, adapter.supportsTextLoading(), let snapshot else { return nil }
         let messages = Set(snapshot.messages.map(\.id))
@@ -1283,7 +1363,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     }
 
     private func synchronizeTextReads(_ read: AutomaticTextRead?) {
-        textReader.update(scope: read?.scope, references: read?.references ?? [])
+        textReader.update(scope: read?.scope, references: read?.references ?? [], bindingKey: textBindingKey)
         guard let read, let state = snapshot else { return }
         let automatic = read.references.reversed().filter { $0.part != .activity && $0.byteCount <= AgentChatTextReader.maximumRenderedAnswerBytes }
         textReader.startAutomatic(automatic, scope: read.scope) { reference, validate in
@@ -1318,6 +1398,15 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         )
     }
 
+    private func applyImmediateLatestJump(from next: inout ChatPaginationState, state: ChatPageSnapshot?) {
+        guard pageCursor == nil, let jumpID = next.latestJumpID, jumpID != handledLatestJumpID, let state else { return }
+        handledLatestJumpID = jumpID
+        next.clearLatestJump(jumpID)
+        readingRevision = nil
+        markFollowingLatest(for: state)
+        latestRequestID = jumpID
+    }
+
     private func goEarlier(_ cursor: UUID, state: ChatPageSnapshot) {
         guard canPaginate(state) else { return }
         if !pagination.isViewingEarlier {
@@ -1331,20 +1420,20 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     private func goNewer(state: ChatPageSnapshot) {
         guard canPaginate(state) else { return }
         var next = pagination
-        guard next.loadNewer(savedNewerCursor: state.newerCursor, isLegacyV1: state.isLegacyV1) else { return }
+        guard next.loadNewer(savedNewerCursor: state.newerCursor, isLegacyV1: state.isLegacyV1, scrollToBottomOnLatest: true) else { return }
         if !next.isViewingEarlier {
             readingRevision = nil
-            latestRequestID = UUID()
+            applyImmediateLatestJump(from: &next, state: state)
         }
         pagination = next
     }
 
     private func goLatest() {
         var next = pagination
-        next.returnToLatest()
-        pagination = next
+        next.returnToLatest(scrollToBottom: true)
         readingRevision = nil
-        latestRequestID = UUID()
+        applyImmediateLatestJump(from: &next, state: snapshot ?? preview)
+        pagination = next
     }
 
     private func earlierAction(_ state: ChatPageSnapshot) -> (@MainActor @Sendable () async -> Void)? {
@@ -1437,18 +1526,18 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         confirmsStopWaiting = true
     }
 
-    private func loadArtifact(_ id: UUID, path: String, html: Bool) async throws -> Data {
+    private func loadArtifact(_ id: UUID, path: String, kind: ChatArtifactKind) async throws -> Data {
         await previewRead?.value
         try Task.checkCancellation()
         guard let state = snapshot, state.messages.contains(where: { $0.id == id }) else {
             throw AgentWorkflowError("The original Agent workspace is unavailable.")
         }
-        guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
+        guard AgentChatArtifactReader.isSupported(path: path, kind: kind) else {
             throw AgentWorkflowError("This file cannot be loaded inside the conversation.")
         }
         let expectedGeneration = generation
         let expectedTarget = adapter.targetIdentityKey
-        let data = try await adapter.loadArtifact(id, path, html, state)
+        let data = try await adapter.loadArtifact(id, path, kind, state)
         guard
             let current = snapshot,
             adapter.targetIdentityKey == expectedTarget,

@@ -23,6 +23,9 @@
         let title: String
         let originalRequestID: UUID?
         let latestRequestID: UUID?
+        let scrollKey: String?
+        let initialScrollPosition: ChatScrollPosition?
+        let defaultFollow: Bool
         let plainReplies: Bool
         let inputPreviewIDs: Set<UUID>
         let pendingStatus: RichChatPendingStatus
@@ -30,9 +33,12 @@
         let onReference: (UUID, String) -> Void
         let imageLoader: (UUID, String) async throws -> Data
         let htmlLoader: (UUID, String) async throws -> Data
+        let markdownLoader: ((UUID, String) async throws -> Data)?
+        let mermaidLoader: ((UUID, String) async throws -> Data)?
         let onHeight: (CGFloat) -> Void
         let onRendered: (() -> Void)?
         let onLoadEarlier: (@MainActor () async -> Void)?
+        let onScrollPositionChanged: ((ChatScrollPosition) -> Void)?
         @Environment(\.colorScheme) private var colorScheme
         @State private var renderer = RichChatRenderer()
         #if os(macOS)
@@ -51,11 +57,17 @@
             onReference: @escaping (UUID, String) -> Void,
             imageLoader: @escaping (UUID, String) async throws -> Data,
             htmlLoader: @escaping (UUID, String) async throws -> Data,
+            markdownLoader: ((UUID, String) async throws -> Data)? = nil,
+            mermaidLoader: ((UUID, String) async throws -> Data)? = nil,
             onHeight: @escaping (CGFloat) -> Void = { _ in },
             onRendered: (() -> Void)? = nil,
             onLoadEarlier: (@MainActor () async -> Void)? = nil,
+            onScrollPositionChanged: ((ChatScrollPosition) -> Void)? = nil,
             originalRequestID: UUID? = nil,
             latestRequestID: UUID? = nil,
+            scrollKey: String? = nil,
+            initialScrollPosition: ChatScrollPosition? = nil,
+            defaultFollow: Bool = true,
             pendingStatus: RichChatPendingStatus = .working,
             plainReplies: Bool = true,
             inputPreviewIDs: Set<UUID> = []
@@ -64,6 +76,9 @@
             self.title = title
             self.originalRequestID = originalRequestID
             self.latestRequestID = latestRequestID
+            self.scrollKey = scrollKey
+            self.initialScrollPosition = initialScrollPosition
+            self.defaultFollow = defaultFollow
             self.plainReplies = plainReplies
             self.inputPreviewIDs = inputPreviewIDs
             self.pendingStatus = pendingStatus
@@ -71,9 +86,12 @@
             self.onReference = onReference
             self.imageLoader = imageLoader
             self.htmlLoader = htmlLoader
+            self.markdownLoader = markdownLoader
+            self.mermaidLoader = mermaidLoader
             self.onHeight = onHeight
             self.onRendered = onRendered
             self.onLoadEarlier = onLoadEarlier
+            self.onScrollPositionChanged = onScrollPositionChanged
         }
 
         /// Sending changes the rows and scroll request together. Publish a single
@@ -85,10 +103,16 @@
             let pendingStatus: RichChatPendingStatus
             let inputPreviewIDs: Set<UUID>
             let latestRequestID: UUID?
+            let scrollKey: String?
+            let defaultFollow: Bool
         }
 
         public var body: some View {
-            let input = RenderInput(messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus, inputPreviewIDs: inputPreviewIDs, latestRequestID: latestRequestID)
+            let input = RenderInput(
+                messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus,
+                inputPreviewIDs: inputPreviewIDs, latestRequestID: latestRequestID,
+                scrollKey: scrollKey, defaultFollow: defaultFollow
+            )
             VStack(spacing: 0) {
                 if let error = renderer.error {
                     VStack(alignment: .leading) {
@@ -129,8 +153,11 @@
                 renderer.onReference = onReference
                 renderer.imageLoader = imageLoader
                 renderer.htmlLoader = htmlLoader
+                renderer.markdownLoader = markdownLoader
+                renderer.mermaidLoader = mermaidLoader
                 renderer.onHeight = onHeight
                 renderer.onRendered = onRendered
+                renderer.onScrollPositionChanged = onScrollPositionChanged
                 renderer.start()
             }
             .onChange(of: input, initial: true) { previous, current in
@@ -138,10 +165,23 @@
                 renderer.onReference = onReference
                 renderer.imageLoader = imageLoader
                 renderer.htmlLoader = htmlLoader
+                renderer.markdownLoader = markdownLoader
+                renderer.mermaidLoader = mermaidLoader
                 renderer.onHeight = onHeight
                 renderer.onRendered = onRendered
+                renderer.onScrollPositionChanged = onScrollPositionChanged
                 let showLatest = current.latestRequestID != nil && previous.latestRequestID != current.latestRequestID
-                renderer.update(messages: current.messages, title: current.title, dark: current.dark, pendingStatus: current.pendingStatus, inputPreviewIDs: current.inputPreviewIDs, showLatest: showLatest)
+                renderer.update(
+                    messages: current.messages,
+                    title: current.title,
+                    dark: current.dark,
+                    pendingStatus: current.pendingStatus,
+                    inputPreviewIDs: current.inputPreviewIDs,
+                    showLatest: showLatest,
+                    scrollKey: current.scrollKey,
+                    initialScrollPosition: initialScrollPosition,
+                    defaultFollow: current.defaultFollow
+                )
             }
             .onChange(of: originalRequestID) { _, request in
                 if request != nil {
@@ -186,8 +226,11 @@
         @ObservationIgnored var onReference: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var imageLoader: ((UUID, String) async throws -> Data)?
         @ObservationIgnored var htmlLoader: ((UUID, String) async throws -> Data)?
+        @ObservationIgnored var markdownLoader: ((UUID, String) async throws -> Data)?
+        @ObservationIgnored var mermaidLoader: ((UUID, String) async throws -> Data)?
         @ObservationIgnored var onRendered: (() -> Void)?
         @ObservationIgnored var onHeight: (CGFloat) -> Void = { _ in }
+        @ObservationIgnored var onScrollPositionChanged: ((ChatScrollPosition) -> Void)?
         @ObservationIgnored private var messages: [RichChatMessage] = []
         @ObservationIgnored private var title = "Orbie"
         @ObservationIgnored private var dark = false
@@ -195,6 +238,9 @@
         @ObservationIgnored private var inputPreviewIDs: Set<UUID> = []
         @ObservationIgnored private var generation = UUID()
         @ObservationIgnored private var latestRequest: UUID?
+        @ObservationIgnored private var currentScrollKey: String?
+        @ObservationIgnored private var pendingScrollDirective: ScrollDirective?
+        @ObservationIgnored private var lastKnownScroll: ChatScrollPosition?
         @ObservationIgnored private var updateTask: Task<Void, Never>?
         @ObservationIgnored private var loadingTask: Task<Void, Never>?
         @ObservationIgnored private var mermaidTask: Task<Void, Never>?
@@ -203,8 +249,20 @@
         private static let world = WKContentWorld.world(name: "OrbieNative")
         static let origin = URL(string: "https://orbie.ctrlx.invalid/")
 
+        private enum ScrollDirective: Equatable {
+            case restore(ChatScrollPosition)
+            case reset(follow: Bool)
+        }
+
         func start() {
+            let preservedScroll = lastKnownScroll
+            let preservedKey = currentScrollKey
             stop()
+            currentScrollKey = preservedKey
+            lastKnownScroll = preservedScroll
+            if latestRequest == nil, let preservedScroll {
+                pendingScrollDirective = .restore(preservedScroll)
+            }
             error = nil
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
@@ -247,9 +305,33 @@
             }
         }
 
-        func update(messages: [RichChatMessage], title: String, dark: Bool, pendingStatus: RichChatPendingStatus = .working, inputPreviewIDs: Set<UUID> = [], showLatest: Bool = false) {
+        func update(
+            messages: [RichChatMessage],
+            title: String,
+            dark: Bool,
+            pendingStatus: RichChatPendingStatus = .working,
+            inputPreviewIDs: Set<UUID> = [],
+            showLatest: Bool = false,
+            scrollKey: String? = nil,
+            initialScrollPosition: ChatScrollPosition? = nil,
+            defaultFollow: Bool = true
+        ) {
             if showLatest {
+                currentScrollKey = scrollKey
                 latestRequest = UUID()
+                pendingScrollDirective = nil
+                lastKnownScroll = .following()
+            } else if scrollKey != currentScrollKey {
+                currentScrollKey = scrollKey
+                latestRequest = nil
+                lastKnownScroll = initialScrollPosition
+                if let initialScrollPosition {
+                    pendingScrollDirective = .restore(initialScrollPosition)
+                } else if scrollKey != nil {
+                    pendingScrollDirective = .reset(follow: defaultFollow)
+                } else {
+                    pendingScrollDirective = nil
+                }
             }
             self.messages = messages
             self.title = title
@@ -257,6 +339,39 @@
             self.pendingStatus = pendingStatus
             self.inputPreviewIDs = inputPreviewIDs
             publish()
+        }
+
+        private func scrollOptionsPayload(directive: ScrollDirective?, scrollKey: String?, showLatest: Bool) -> [String: Any]? {
+            guard !showLatest else {
+                guard let scrollKey else { return nil }
+                return ["mode": "reset", "follow": true, "key": scrollKey]
+            }
+            if let directive {
+                switch directive {
+                case let .restore(position):
+                    var dict: [String: Any] = [
+                        "mode": "restore",
+                        "follow": position.follow,
+                        "anchorOffsetTop": position.anchorOffsetTop,
+                        "scrollY": position.scrollY,
+                    ]
+                    if let anchor = position.anchorMessageID {
+                        dict["anchorMessageID"] = anchor.uuidString
+                    }
+                    if let scrollKey {
+                        dict["key"] = scrollKey
+                    }
+                    return dict
+                case let .reset(follow):
+                    var dict: [String: Any] = ["mode": "reset", "follow": follow]
+                    if let scrollKey {
+                        dict["key"] = scrollKey
+                    }
+                    return dict
+                }
+            }
+            guard let scrollKey else { return nil }
+            return ["mode": "preserve", "key": scrollKey]
         }
 
         private func publish() {
@@ -270,6 +385,9 @@
             let title = title
             let dark = dark
             let latestRequest = latestRequest
+            let directive = pendingScrollDirective
+            let scrollKey = currentScrollKey
+            let scrollOptions = scrollOptionsPayload(directive: directive, scrollKey: scrollKey, showLatest: latestRequest != nil)
             let inputPreviewIDs = inputPreviewIDs.map(\.uuidString)
             let pendingNotices = Dictionary(uniqueKeysWithValues: messages.compactMap { message -> (String, String)? in
                 guard let notice = pendingStatus.notice(for: message) else { return nil }
@@ -289,9 +407,25 @@
                     } onCancel: { encoding.cancel() }
                     guard !Task.isCancelled, let self, generation == token else { return }
                     let eagerLayout = messages.count <= Self.eagerLayoutLimit
+                    var arguments: [String: Any] = [
+                        "plainReplies": self.plainReplies,
+                        "mobileResources": self.mobileResources,
+                        "eagerLayout": eagerLayout,
+                        "messages": encoded,
+                        "title": title,
+                        "dark": dark,
+                        "pendingNotices": pendingNotices,
+                        "inputPreviewIDs": inputPreviewIDs,
+                        "showLatest": latestRequest != nil,
+                    ]
+                    if let scrollOptions {
+                        arguments["scrollOptions"] = scrollOptions
+                    } else {
+                        arguments["scrollOptions"] = NSNull()
+                    }
                     _ = try await webView.callAsyncJavaScript(
-                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', mobileResources); document.documentElement.classList.toggle('eager-layout', eagerLayout); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs); if (showLatest) document.getElementById('latest')?.click();",
-                        arguments: ["plainReplies": self.plainReplies, "mobileResources": self.mobileResources, "eagerLayout": eagerLayout, "messages": encoded, "title": title, "dark": dark, "pendingNotices": pendingNotices, "inputPreviewIDs": inputPreviewIDs, "showLatest": latestRequest != nil],
+                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', mobileResources); document.documentElement.classList.toggle('eager-layout', eagerLayout); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs, scrollOptions); if (showLatest) document.getElementById('latest')?.click();",
+                        arguments: arguments,
                         in: nil, contentWorld: .page
                     )
                     guard !Task.isCancelled, generation == token else { return }
@@ -300,6 +434,9 @@
                     }
                     if self.latestRequest == latestRequest {
                         self.latestRequest = nil
+                    }
+                    if self.pendingScrollDirective == directive {
+                        self.pendingScrollDirective = nil
                     }
                 } catch {
                     guard let self, generation == token, !Task.isCancelled else { return }
@@ -364,6 +501,20 @@
                 onHeight(min(100_000, max(0, height)))
                 return
             }
+            if payload.kind == "scroll", let follow = payload.follow {
+                if let currentScrollKey, payload.scrollKey != currentScrollKey {
+                    return
+                }
+                let position = ChatScrollPosition(
+                    follow: follow,
+                    anchorMessageID: payload.anchorMessageID,
+                    anchorOffsetTop: payload.anchorOffsetTop ?? 0,
+                    scrollY: payload.scrollY ?? 0
+                )
+                lastKnownScroll = position
+                onScrollPositionChanged?(position)
+                return
+            }
             guard let id = payload.messageID, let model = messages.first(where: { $0.id == id }) else { return }
             if payload.kind == "original" {
                 showOriginal()
@@ -375,6 +526,12 @@
                 payload.kind == "imagePath", let target = payload.target, let key = payload.key,
                 target.utf8.count <= 4_096, key.utf8.count <= 100, model.answer != nil {
                 resolveImagePath(target: target, key: key)
+            } else if
+                payload.kind == "markdownImagePath", let index = payload.reference, model.references.indices.contains(index),
+                Self.isMarkdownReference(model.references[index]),
+                let target = payload.target, let key = payload.key,
+                target.utf8.count <= 4_096, key.utf8.count <= 100, model.answer != nil {
+                resolveImagePath(target: target, documentPath: model.references[index].path, key: key)
             } else if payload.kind == "image", let key = payload.key, key.utf8.count <= 100, model.answer != nil {
                 if let index = payload.reference {
                     guard model.references.indices.contains(index), model.references[index].previewKind == .image else { return }
@@ -384,10 +541,38 @@
                     catch { return }
                 }
             } else if
+                payload.kind == "markdownImage", let index = payload.reference, model.references.indices.contains(index),
+                Self.isMarkdownReference(model.references[index]),
+                let target = payload.target, target.utf8.count <= 4_096,
+                let key = payload.key, key.utf8.count <= 100, model.answer != nil {
+                do {
+                    let resolved = try TerminalArtifactPreview.workspacePath(for: target, documentPath: model.references[index].path)
+                    guard AgentChatArtifactReader.isSupported(path: resolved, kind: .image) else { return }
+                    loadImage(id: id, path: resolved, key: key)
+                } catch { return }
+            } else if
+                payload.kind == "markdownLink", let index = payload.reference, model.references.indices.contains(index),
+                Self.isMarkdownReference(model.references[index]),
+                let target = payload.target, target.utf8.count <= 4_096, model.answer != nil {
+                do {
+                    let resolved = try TerminalArtifactPreview.workspacePath(for: target, documentPath: model.references[index].path)
+                    onReference(id, resolved)
+                } catch { return }
+            } else if
                 payload.kind == "html", let index = payload.reference, model.references.indices.contains(index),
                 let key = payload.key, key.utf8.count <= 100, model.answer != nil,
                 model.references[index].previewKind == .html {
                 loadHTML(id: id, path: model.references[index].path, key: key)
+            } else if
+                payload.kind == "markdown", let index = payload.reference, model.references.indices.contains(index),
+                let key = payload.key, key.utf8.count <= 100, model.answer != nil,
+                Self.isMarkdownReference(model.references[index]) {
+                loadMarkdown(id: id, path: model.references[index].path, key: key)
+            } else if
+                payload.kind == "mermaidFile", let index = payload.reference, model.references.indices.contains(index),
+                let key = payload.key, key.utf8.count <= 100, model.answer != nil,
+                Self.isMermaidReference(model.references[index]) {
+                loadMermaidFile(id: id, path: model.references[index].path, key: key)
             } else if
                 payload.kind == "htmlResource", let index = payload.reference, model.references.indices.contains(index),
                 model.references[index].previewKind == .html, model.answer != nil,
@@ -466,11 +651,18 @@
             }
         }
 
-        private func resolveImagePath(target: String, key: String) {
+        private func resolveImagePath(target: String, documentPath: String = "", key: String) {
             let token = generation
             var path = "", failure = ""
-            do { path = try TerminalArtifactPreview.workspacePath(for: target) }
-            catch { failure = error.localizedDescription }
+            do {
+                let resolved = try TerminalArtifactPreview.workspacePath(for: target, documentPath: documentPath)
+                if !documentPath.isEmpty {
+                    guard AgentChatArtifactReader.isSupported(path: resolved, kind: .image) else {
+                        throw FileBrowserError.message("This image format is not supported.")
+                    }
+                }
+                path = resolved
+            } catch { failure = error.localizedDescription }
             Task { [weak self] in
                 guard let self, generation == token, let webView else { return }
                 do {
@@ -570,6 +762,94 @@
             }
         }
 
+        static func isMarkdownReference(_ reference: RichChatMessage.Reference) -> Bool {
+            guard !reference.target.hasSuffix("/"), reference.target.removingPercentEncoding?.hasSuffix("/") != true else { return false }
+            return TerminalArtifactPreview.isMarkdown(path: reference.path)
+        }
+
+        static func isMermaidReference(_ reference: RichChatMessage.Reference) -> Bool {
+            guard !reference.target.hasSuffix("/"), reference.target.removingPercentEncoding?.hasSuffix("/") != true else { return false }
+            return TerminalArtifactPreview.isMermaid(path: reference.path)
+        }
+
+        nonisolated static func markdownSource(_ data: Data) throws -> String {
+            guard
+                !data.isEmpty, data.count <= 512 * 1_024,
+                let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            return text
+        }
+
+        nonisolated static func mermaidSource(_ data: Data) throws -> String {
+            guard
+                !data.isEmpty, data.count <= 64 * 1_024,
+                let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            return text
+        }
+
+        private func loadMarkdown(id: UUID, path: String, key: String) {
+            guard resourceTasks[key] == nil else { return }
+            let token = generation
+            guard let markdownLoader else {
+                Task { [weak self] in
+                    guard let self, generation == token, let webView else { return }
+                    _ = try? await webView.callAsyncJavaScript("window.orbieChat.markdown(key, '', '');", arguments: ["key": key], in: nil, contentWorld: .page)
+                }
+                return
+            }
+            resourceTasks[key] = Task { [weak self] in
+                guard let self else { return }
+                var source = "", failure = ""
+                do {
+                    let bytes = try await markdownLoader(id, path)
+                    do { source = try Self.markdownSource(bytes) }
+                    catch { failure = "Markdown previews require a non-empty UTF-8 file no larger than 512 KiB." }
+                } catch is CancellationError { return }
+                catch { failure = error.localizedDescription }
+                guard generation == token, !Task.isCancelled, let webView else { return }
+                resourceTasks[key] = nil
+                do {
+                    _ = try await webView.callAsyncJavaScript("window.orbieChat.markdown(key, source, error);", arguments: ["key": key, "source": source, "error": failure], in: nil, contentWorld: .page)
+                } catch {
+                    guard generation == token else { return }
+                    fail("The Markdown preview could not be loaded. Your original reply is available below.")
+                }
+            }
+        }
+
+        private func loadMermaidFile(id: UUID, path: String, key: String) {
+            guard resourceTasks[key] == nil else { return }
+            let token = generation
+            guard let mermaidLoader else {
+                Task { [weak self] in
+                    guard let self, generation == token, let webView else { return }
+                    _ = try? await webView.callAsyncJavaScript("window.orbieChat.mermaidFile(key, '', '');", arguments: ["key": key], in: nil, contentWorld: .page)
+                }
+                return
+            }
+            resourceTasks[key] = Task { [weak self] in
+                guard let self else { return }
+                var source = "", failure = ""
+                do {
+                    let bytes = try await mermaidLoader(id, path)
+                    do { source = try Self.mermaidSource(bytes) }
+                    catch { failure = "Mermaid previews require a non-empty UTF-8 file no larger than 64 KiB." }
+                } catch is CancellationError { return }
+                catch { failure = error.localizedDescription }
+                guard generation == token, !Task.isCancelled, let webView else { return }
+                resourceTasks[key] = nil
+                do {
+                    _ = try await webView.callAsyncJavaScript("window.orbieChat.mermaidFile(key, source, error);", arguments: ["key": key, "source": source, "error": failure], in: nil, contentWorld: .page)
+                } catch {
+                    guard generation == token else { return }
+                    fail("The diagram preview could not be loaded. Your original reply is available below.")
+                }
+            }
+        }
+
         private struct Event: Decodable {
             let kind: String
             var messageID: UUID?
@@ -580,6 +860,11 @@
             var base: String?
             var resourceType: String?
             var expanded: Bool?
+            var follow: Bool?
+            var scrollKey: String?
+            var anchorMessageID: UUID?
+            var anchorOffsetTop: Double?
+            var scrollY: Double?
         }
 
         func webView(_: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

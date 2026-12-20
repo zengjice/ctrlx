@@ -60,12 +60,12 @@ final class MacOrbieFilePresenter {
         coordinator: AppCoordinator,
         messageID: UUID,
         path: String,
-        html: Bool,
+        kind: ChatArtifactKind,
         snapshot: OrbieChatSnapshot,
         negotiation: OrbieChatNegotiation,
         reader: AgentChatArtifactReader
     ) async throws -> Data {
-        guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
+        guard AgentChatArtifactReader.isSupported(path: path, kind: kind) else {
             throw AgentWorkflowError("Only supported files inside this Agent’s workspace can be loaded.")
         }
         let (file, source, _) = try await fileSource(

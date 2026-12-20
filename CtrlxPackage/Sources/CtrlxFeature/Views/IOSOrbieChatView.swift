@@ -96,8 +96,8 @@
                     openFileReference: { id, path, state, negotiation in
                         openFile(id, path: path, captured: state, negotiated: negotiation.isNegotiated)
                     },
-                    loadArtifact: { id, path, html, state, negotiation, reader in
-                        try await loadArtifact(id, path: path, html: html, captured: state, negotiated: negotiation.isNegotiated, reader: reader)
+                    loadArtifact: { id, path, kind, state, negotiation, reader in
+                        try await loadArtifact(id, path: path, kind: kind, captured: state, negotiated: negotiation.isNegotiated, reader: reader)
                     },
                     onSnapshot: { state in
                         snapshot = state
@@ -425,8 +425,8 @@
             }
         }
 
-        private func loadArtifact(_ id: UUID, path: String, html: Bool, captured: OrbieChatSnapshot, negotiated: Bool, reader: AgentChatArtifactReader) async throws -> Data {
-            guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
+        private func loadArtifact(_ id: UUID, path: String, kind: ChatArtifactKind, captured: OrbieChatSnapshot, negotiated: Bool, reader: AgentChatArtifactReader) async throws -> Data {
+            guard AgentChatArtifactReader.isSupported(path: path, kind: kind) else {
                 throw AgentWorkflowError("This file type cannot be loaded in the conversation.")
             }
             let (file, source) = try await fileSource(id, captured: captured, negotiated: negotiated)

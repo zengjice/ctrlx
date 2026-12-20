@@ -35,6 +35,7 @@ final class AgentChatTextReader {
     }
 
     private var scope: Scope?
+    private var retainedBindingKey: String?
     private var references: [String: AgentChatTextReference] = [:]
     private var values: [String: String] = [:]
     private var errors: [String: String] = [:]
@@ -58,11 +59,27 @@ final class AgentChatTextReader {
         errors[key(reference)] != nil
     }
 
-    func update(scope: Scope?, references: [AgentChatTextReference]) {
-        if self.scope != scope {
+    func update(scope: Scope?, references: [AgentChatTextReference], bindingKey: String? = nil) {
+        let effectiveBinding = scope?.bindingKey ?? bindingKey
+        guard let effectiveBinding else {
+            reset()
+            return
+        }
+        if retainedBindingKey != nil, retainedBindingKey != effectiveBinding {
             reset()
         }
-        self.scope = scope
+        retainedBindingKey = effectiveBinding
+        guard let scope else {
+            // Brief backgrounding, visibility switches, or reconnects cancel in-flight
+            // transfers without collapsing already-verified full text back to 4 KiB previews.
+            cancelTransfers()
+            self.scope = nil
+            return
+        }
+        if self.scope != scope {
+            cancelTransfers()
+            self.scope = scope
+        }
         self.references = Dictionary(references.map { (key($0), $0) }, uniquingKeysWith: { first, _ in first })
         for key in Array(reads.keys) where self.references[key] == nil {
             reads.removeValue(forKey: key)?.task.cancel()
@@ -71,7 +88,7 @@ final class AgentChatTextReader {
         errors = errors.filter { self.references[$0.key] != nil }
     }
 
-    func reset() {
+    private func cancelTransfers() {
         automaticRead?.task.cancel()
         automaticRead = nil
         automaticReferences = []
@@ -79,10 +96,15 @@ final class AgentChatTextReader {
             read.task.cancel()
         }
         reads = [:]
-        values = [:]
         errors = [:]
+    }
+
+    func reset() {
+        cancelTransfers()
+        values = [:]
         references = [:]
         scope = nil
+        retainedBindingKey = nil
     }
 
     func startAutomatic(_ references: [AgentChatTextReference], scope: Scope, load: @escaping @MainActor (AgentChatTextReference, @escaping @MainActor () throws -> Void) async throws -> String) {

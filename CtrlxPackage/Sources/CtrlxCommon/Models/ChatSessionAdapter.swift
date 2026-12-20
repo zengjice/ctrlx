@@ -9,6 +9,7 @@ public struct ChatPaginationState: Equatable, Sendable {
     public private(set) var newerStack: [UUID?] = []
     public private(set) var savedForward = false
     public private(set) var source: OrbieChatHistorySource?
+    public private(set) var latestJumpID: UUID?
     public private(set) var loadedRequestVersion: UUID?
     public private(set) var loadedSource: OrbieChatHistorySource?
     public private(set) var loadedConversationID: String?
@@ -35,49 +36,58 @@ public struct ChatPaginationState: Equatable, Sendable {
         newerStack.append(self.cursor)
         self.cursor = cursor
         savedForward = false
+        latestJumpID = nil
         invalidateRequests()
     }
 
     @discardableResult
-    public mutating func loadNewer(savedNewerCursor: UUID?, isLegacyV1: Bool) -> Bool {
+    public mutating func loadNewer(savedNewerCursor: UUID?, isLegacyV1: Bool, scrollToBottomOnLatest: Bool = false) -> Bool {
         if isLegacyV1 {
             if let next = savedNewerCursor {
                 cursor = next
                 newerStack = []
                 savedForward = true
+                latestJumpID = nil
                 invalidateRequests()
                 return true
             }
             if cursor != nil {
-                returnToLatest()
+                returnToLatest(scrollToBottom: scrollToBottomOnLatest)
                 return true
             }
             return false
         }
         if !newerStack.isEmpty {
-            cursor = newerStack.removeLast()
-            savedForward = false
-            invalidateRequests()
+            let nextCursor = newerStack.removeLast()
+            if nextCursor == nil {
+                returnToLatest(scrollToBottom: scrollToBottomOnLatest)
+            } else {
+                cursor = nextCursor
+                savedForward = false
+                latestJumpID = nil
+                invalidateRequests()
+            }
             return true
         }
         if cursor != nil {
-            returnToLatest()
+            returnToLatest(scrollToBottom: scrollToBottomOnLatest)
             return true
         }
         return false
     }
 
-    public mutating func returnToLatest() {
+    public mutating func returnToLatest(scrollToBottom: Bool = false) {
         cursor = nil
         newerStack = []
         savedForward = false
+        latestJumpID = scrollToBottom ? UUID() : nil
         invalidateRequests()
     }
 
     public mutating func resetSourceAndPagination() {
         guard source != nil || cursor != nil || !newerStack.isEmpty || savedForward else { return }
         source = nil
-        returnToLatest()
+        returnToLatest(scrollToBottom: false)
     }
 
     public mutating func switchSource(_ next: OrbieChatHistorySource) {
@@ -86,7 +96,13 @@ public struct ChatPaginationState: Equatable, Sendable {
         cursor = nil
         newerStack = []
         savedForward = false
+        latestJumpID = nil
         invalidateRequests()
+    }
+
+    public mutating func clearLatestJump(_ id: UUID) {
+        guard latestJumpID == id else { return }
+        latestJumpID = nil
     }
 
     public mutating func markLoaded(requestVersion: UUID, source: OrbieChatHistorySource, conversationID: String) {
@@ -493,7 +509,7 @@ public struct ChatSessionAdapter {
     public let acknowledge: @MainActor (MarkHandled) -> Void
     public let openTerminal: @MainActor () -> Void
     public let openFileReference: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)?
-    public let loadArtifact: @MainActor (UUID, String, Bool, ChatPageSnapshot) async throws -> Data
+    public let loadArtifact: @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data
     public let onCustomAction: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)?
     public let remoteHostID: @MainActor (ChatPageSnapshot) -> String?
     public let loadCachedPreview: @MainActor (ChatPaginationState, ChatPageSnapshot?) -> ChatPageSnapshot?
@@ -548,7 +564,7 @@ public struct ChatSessionAdapter {
         acknowledge: @escaping @MainActor (MarkHandled) -> Void = { _ in },
         openTerminal: @escaping @MainActor () -> Void = { },
         openFileReference: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)? = nil,
-        loadArtifact: @escaping @MainActor (UUID, String, Bool, ChatPageSnapshot) async throws -> Data = { _, _, _, _ in
+        loadArtifact: @escaping @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data = { _, _, _, _ in
             throw AgentWorkflowError("The original Agent workspace is unavailable.")
         },
         onCustomAction: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)? = nil,
@@ -642,11 +658,11 @@ public struct ChatSessionAdapter {
                 snapshot: response.snapshot.map { ChatPageSnapshot.from(agent: $0, title: endpoint.title) }
             )
         }
-        let loadArtifact: @MainActor (UUID, String, Bool, ChatPageSnapshot) async throws -> Data = { id, path, html, state in
+        let loadArtifact: @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data = { id, path, kind, state in
             guard let instance = state.instance, let context = state.fileContext, let fileSource else {
                 throw AgentWorkflowError("The original Agent workspace is unavailable.")
             }
-            guard AgentChatArtifactReader.isSupported(path: path, html: html) else {
+            guard AgentChatArtifactReader.isSupported(path: path, kind: kind) else {
                 throw AgentWorkflowError("This file cannot be loaded inside the conversation.")
             }
             let source = try fileSource(instance)
@@ -791,7 +807,7 @@ public struct ChatSessionAdapter {
         acknowledge: @escaping @MainActor (MarkHandled) -> Void = { _ in },
         openTerminal: @escaping @MainActor () -> Void = { },
         openFileReference: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)? = nil,
-        loadArtifact: @escaping @MainActor (UUID, String, Bool, ChatPageSnapshot) async throws -> Data,
+        loadArtifact: @escaping @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data,
         onCustomAction: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)? = nil,
         onSnapshotAdopted: (@MainActor (ChatPageSnapshot) -> Void)? = nil,
         onConversationRedirect: (@MainActor (String) -> Void)? = nil

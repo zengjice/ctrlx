@@ -204,13 +204,13 @@ public struct MacOrbiePanelView: View {
                                     negotiated: negotiation.isNegotiated
                                 )
                             },
-                            loadArtifact: { id, path, html, state, negotiation, reader in
+                            loadArtifact: { id, path, kind, state, negotiation, reader in
                                 try await filePresenter.loadArtifact(
                                     endpoint: endpoint,
                                     coordinator: coordinator,
                                     messageID: id,
                                     path: path,
-                                    html: html,
+                                    kind: kind,
                                     snapshot: state,
                                     negotiation: negotiation,
                                     reader: reader
@@ -483,11 +483,15 @@ public struct MacOrbiePanelView: View {
         if coordinator.orbiePanel.pagination.canGoNewer || coordinator.orbiePanel.pagination.isViewingEarlier {
             Button("Newer Messages") {
                 guard canPaginateLatest else { return }
-                coordinator.orbiePanel.pagination.loadNewer(savedNewerCursor: latestSnapshot?.newerPageStartID, isLegacyV1: latestSnapshot?.sharedChatVersion != AgentChatWire.version)
+                coordinator.orbiePanel.pagination.loadNewer(
+                    savedNewerCursor: latestSnapshot?.newerPageStartID,
+                    isLegacyV1: latestSnapshot?.sharedChatVersion != AgentChatWire.version,
+                    scrollToBottomOnLatest: true
+                )
             }.disabled(!canPaginateLatest || operationBusy)
         }
         Button("Latest Messages") {
-            coordinator.orbiePanel.pagination.returnToLatest()
+            coordinator.orbiePanel.pagination.returnToLatest(scrollToBottom: true)
             refreshRevision += 1
         }.disabled(operationBusy)
         Divider()

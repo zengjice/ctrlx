@@ -2278,6 +2278,341 @@
             #expect(try await bool(web, "!document.querySelector('dialog:modal') && !document.querySelector('.resource-placeholder') && !document.documentElement.classList.contains('resource-open')"))
         }
 
+        @Test
+        func reloadingWebViewRestoresSavedScrollAnchorAcrossDelayedMediaAndDoesNotFlipFollowOnShrink() async throws {
+            _ = NSApplication.shared
+            let preferences = PreferencesService.inMemory()
+            let scrollKey = "remote:host:pane:agent-chat-draft:native:latest"
+            let firstID = UUID(), secondID = UUID(), thirdID = UUID()
+            let shortAnswer = "Short 4 KiB preview"
+            let fullAnswer = String(repeating: "Detailed verified paragraph.\n\n", count: 3) + "<repo:hero.svg>\n\n" + String(repeating: "Tail section paragraph.\n\n", count: 45)
+            let messages = [
+                RichChatMessage(id: firstID, text: "First", answer: String(repeating: "First message paragraph.\n\n", count: 20)),
+                RichChatMessage(id: secondID, text: "Second", answer: fullAnswer),
+                RichChatMessage(id: thirdID, text: "Third", answer: String(repeating: "Latest reply paragraph.\n\n", count: 20)),
+            ]
+            let svgBytes = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="420"><rect width="320" height="420" fill="teal"/></svg>"#.utf8)
+
+            let store1 = ChatScrollStateStore(preferences: preferences)
+            let renderer1 = RichChatRenderer()
+            renderer1.plainReplies = true
+            renderer1.imageLoader = { _, _ in svgBytes }
+            renderer1.onScrollPositionChanged = { position in
+                store1.save(
+                    ChatScrollPosition(
+                        follow: position.follow,
+                        anchorMessageID: position.anchorMessageID,
+                        anchorOffsetTop: position.anchorOffsetTop,
+                        scrollY: position.scrollY,
+                        conversationID: "conv-1"
+                    ),
+                    for: scrollKey
+                )
+            }
+            renderer1.update(messages: messages, title: "Agent", dark: false, scrollKey: scrollKey, initialScrollPosition: nil)
+            renderer1.start()
+            let web1 = try #require(renderer1.webView), window1 = mount(web1)
+            defer {
+                renderer1.stop()
+                window1.close()
+            }
+            try await wait(web1, "document.querySelectorAll('article').length===3 && scrollY+innerHeight>=document.documentElement.scrollHeight-2")
+            _ = try await web1.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));const target=document.querySelectorAll('article')[1];window.scrollTo(0,Math.max(0,window.scrollY+target.getBoundingClientRect().top+160));void 0;")
+            try await wait(web1, "!document.getElementById('latest').hidden")
+            for _ in 0..<60 {
+                if store1.position(for: scrollKey, conversationID: "conv-1")?.follow == false {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let saved = try #require(store1.position(for: scrollKey, conversationID: "conv-1"))
+            #expect(!saved.follow && saved.anchorMessageID == secondID)
+            let savedTopBeforeShrink = try #require(try await web1.evaluateJavaScript("document.querySelectorAll('article')[1].getBoundingClientRect().top") as? Double)
+
+            // Shrinking content while follow == false must not flip follow back to true.
+            let shrunken = [
+                RichChatMessage(id: firstID, text: "First", answer: shortAnswer),
+                RichChatMessage(id: secondID, text: "Second", answer: shortAnswer),
+                RichChatMessage(id: thirdID, text: "Third", answer: shortAnswer),
+            ]
+            renderer1.update(messages: shrunken, title: "Agent", dark: false, scrollKey: scrollKey)
+            try await wait(web1, "document.querySelectorAll('article')[1].textContent.includes('Short 4 KiB preview')")
+            #expect(try await bool(web1, "!document.getElementById('latest').hidden"))
+            renderer1.update(messages: messages, title: "Agent", dark: false, scrollKey: scrollKey)
+            try await wait(web1, "document.querySelectorAll('article')[1].textContent.includes('Tail section paragraph.')")
+            #expect(try await bool(web1, "!document.getElementById('latest').hidden && scrollY+innerHeight<document.documentElement.scrollHeight-50"))
+
+            // Simulate app cold relaunch: fresh store and fresh WKWebView with delayed text + media expansion.
+            renderer1.stop()
+            window1.close()
+
+            let store2 = ChatScrollStateStore(preferences: preferences)
+            let restored = try #require(store2.position(for: scrollKey, conversationID: "conv-1"))
+            #expect(restored == saved)
+            #expect(store2.position(for: scrollKey, conversationID: "conv-other") == nil)
+
+            let renderer2 = RichChatRenderer()
+            renderer2.plainReplies = true
+            renderer2.imageLoader = { _, _ in
+                try await Task.sleep(for: .milliseconds(250))
+                return svgBytes
+            }
+            renderer2.onScrollPositionChanged = { position in
+                store2.save(
+                    ChatScrollPosition(
+                        follow: position.follow,
+                        anchorMessageID: position.anchorMessageID,
+                        anchorOffsetTop: position.anchorOffsetTop,
+                        scrollY: position.scrollY,
+                        conversationID: "conv-1"
+                    ),
+                    for: scrollKey
+                )
+            }
+            // Start with 4 KiB previews (too short for saved offset), then expand full text + delayed SVG.
+            renderer2.update(messages: shrunken, title: "Agent", dark: false, scrollKey: scrollKey, initialScrollPosition: restored)
+            renderer2.start()
+            let web2 = try #require(renderer2.webView), window2 = mount(web2)
+            defer {
+                renderer2.stop()
+                window2.close()
+            }
+            try await wait(web2, "document.querySelectorAll('article').length===3")
+            renderer2.update(messages: messages, title: "Agent", dark: false, scrollKey: scrollKey, initialScrollPosition: restored)
+            try await wait(web2, "document.querySelector('img')?.naturalHeight===420")
+            try await Task.sleep(for: .milliseconds(150))
+            let restoredTop = try #require(try await web2.evaluateJavaScript("document.querySelectorAll('article')[1].getBoundingClientRect().top") as? Double)
+            #expect(abs(restoredTop - savedTopBeforeShrink) < 3)
+            #expect(try await bool(web2, "!document.getElementById('latest').hidden"))
+
+            // Tapping Back to latest explicitly returns to bottom and persists follow == true.
+            _ = try await web2.evaluateJavaScript("document.getElementById('latest').click()")
+            try await wait(web2, "document.getElementById('latest').hidden && scrollY+innerHeight>=document.documentElement.scrollHeight-2")
+            for _ in 0..<40 {
+                if store2.position(for: scrollKey, conversationID: "conv-1")?.follow == true {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(store2.position(for: scrollKey, conversationID: "conv-1")?.follow == true)
+        }
+
+        @Test
+        func markdownAndMermaidFileLinksRenderInlineWithParityToHTMLAndMobileModal() async throws {
+            _ = NSApplication.shared
+            let png = try smallPNG()
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            renderer.mobileResources = true
+            var markdownRequests: [String] = []
+            var mermaidRequests: [String] = []
+            var imageRequests: [String] = []
+            var openedLinks: [String] = []
+            renderer.onReference = { _, path in openedLinks.append(path) }
+            renderer.imageLoader = { _, path in
+                imageRequests.append(path)
+                return png
+            }
+            renderer.markdownLoader = { _, path in
+                markdownRequests.append(path)
+                if path == "outputs/oversized.md" {
+                    return Data(repeating: 0x41, count: 512 * 1_024 + 1)
+                }
+                return Data("""
+                # Chat Spec
+
+                | Stage | Result |
+                | --- | --- |
+                | Sync | Verified |
+
+                <details>
+                <summary>折叠详情</summary>
+                <p>展开后的详细说明。</p>
+                </details>
+
+                ```mermaid
+                sequenceDiagram
+                    Client->>Host: Snapshot
+                    Host-->>Client: Page
+                ```
+
+                ![Sequence chart](images/seq.png)
+
+                ![Blocked escape](../../../etc/passwd)
+
+                ![Blocked external](https://example.com/pixel.png)
+
+                [Related notes](notes.md)
+                """.utf8)
+            }
+            renderer.mermaidLoader = { _, path in
+                mermaidRequests.append(path)
+                return Data("flowchart LR\nA[Open]-->B[Render]".utf8)
+            }
+            let id = UUID()
+            let answer = """
+            3. Markdown + Mermaid
+
+            `<repo:outputs/chat-248b/chat.md>`
+
+            4. Standalone Mermaid
+
+            `<repo:outputs/chat-248b/flow.mmd>`
+
+            Directory should not inline preview: `<repo:outputs/dir.md/>`
+
+            Oversized fallback: `<repo:outputs/oversized.md>`
+            """
+            renderer.update(messages: [.init(id: id, text: "Show artifacts", answer: answer)], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 390, height: 700))
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.markdown-card .markdown-preview details summary')?.textContent==='折叠详情'")
+            try await wait(web, "document.querySelector('.markdown-card .markdown-diagram img')?.naturalWidth>0")
+            try await wait(web, "document.querySelector('.markdown-card .markdown-preview img[alt=\"Sequence chart\"]')?.naturalWidth===16")
+            try await wait(web, "document.querySelector('.card .diagram img')?.naturalWidth>0")
+            try await wait(web, "[...document.querySelectorAll('.markdown-body .issue')].some(e=>e.textContent.includes('512 KiB'))")
+
+            #expect(markdownRequests == ["outputs/chat-248b/chat.md", "outputs/oversized.md"])
+            #expect(mermaidRequests == ["outputs/chat-248b/flow.mmd"])
+            #expect(imageRequests == ["outputs/chat-248b/images/seq.png"])
+            #expect(try await bool(web, "document.querySelector('.markdown-card .card-title').textContent==='chat.md'"))
+            #expect(try await bool(web, "document.querySelector('.markdown-card .markdown-preview table td')?.textContent==='Sync'"))
+            #expect(try await bool(web, "document.querySelector('.markdown-card .markdown-preview').inert===true"))
+            #expect(try await bool(web, "document.querySelector('.markdown-card .open-document')!==null"))
+            #expect(try await bool(web, "document.querySelector('.card:not(.markdown-card) .card-title').textContent==='flow.mmd'"))
+
+            // Opening the mobile document modal makes content interactive and sets isResourceExpanded.
+            _ = try await web.evaluateJavaScript("document.querySelector('.markdown-card .open-document').click();true")
+            try await wait(web, "document.querySelector('dialog.resource-modal .markdown-preview')?.inert===false")
+            #expect(renderer.isResourceExpanded)
+
+            // Clicking a workspace-relative link inside chat.md resolves relative to outputs/chat-248b/.
+            _ = try await web.evaluateJavaScript("document.querySelector('.markdown-card .markdown-preview a').click();true")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(openedLinks == ["outputs/chat-248b/notes.md"])
+
+            // Closing the modal restores collapsed state and clears isResourceExpanded.
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal') && document.querySelector('.markdown-card .markdown-preview')?.inert===true")
+            #expect(!renderer.isResourceExpanded)
+        }
+
+        @Test
+        func scrollKeyUpdatesOnShowLatestAndDropsStaleScrollCallbacks() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let body = (1...20).map { "Line \($0): repeated scrollable content for transition tests." }.joined(separator: "\n\n")
+            let earlierMessages = (1...4).map { RichChatMessage(id: UUID(), text: "Earlier \($0)", answer: body) }
+            let latestMessages = (1...4).map { RichChatMessage(id: UUID(), text: "Latest \($0)", answer: body) }
+
+            let keyEarlier = "route:native:conv-1:earlier"
+            let keyLatest = "route:native:conv-1:latest"
+            var reported: [(String, ChatScrollPosition)] = []
+            var activeKey = keyEarlier
+            renderer.onScrollPositionChanged = { position in
+                reported.append((activeKey, position))
+            }
+
+            renderer.update(messages: earlierMessages, title: "Agent", dark: false, scrollKey: keyEarlier, defaultFollow: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.body.textContent.includes('Earlier 1') && window.scrollY === 0")
+
+            _ = try await web.evaluateJavaScript("window.scrollTo(0, 360); window.dispatchEvent(new Event('scroll')); true")
+            try await wait(web, "Math.abs(window.scrollY - 360) < 4")
+            for _ in 0..<40 {
+                if reported.last?.1.follow == false {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let savedEarlier = try #require(reported.last(where: { $0.0 == keyEarlier && !$0.1.follow })?.1)
+            #expect(abs(savedEarlier.scrollY - 360) < 4)
+
+            // Transition to latest with showLatest == true in the same update: must update currentScrollKey to keyLatest.
+            activeKey = keyLatest
+            renderer.update(messages: latestMessages, title: "Agent", dark: false, showLatest: true, scrollKey: keyLatest, defaultFollow: true)
+            try await wait(web, "document.body.textContent.includes('Latest 1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+
+            // A stale scroll message tagged with keyEarlier must be dropped while currentScrollKey is keyLatest.
+            let countBeforeStale = reported.count
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new CustomEvent('orbie-native', { detail: JSON.stringify({ kind: 'scroll', scrollKey: '\(keyEarlier)', follow: false, scrollY: 123 }) })); true")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(reported.count == countBeforeStale)
+
+            // Returning to keyEarlier must see scrollKey != currentScrollKey and restore savedEarlier (~360px).
+            activeKey = keyEarlier
+            renderer.update(messages: earlierMessages, title: "Agent", dark: false, scrollKey: keyEarlier, initialScrollPosition: savedEarlier, defaultFollow: false)
+            try await wait(web, "document.body.textContent.includes('Earlier 1') && Math.abs(window.scrollY - 360) < 4 && !document.getElementById('latest').hidden")
+        }
+
+        @Test
+        func switchingScrollKeyClearsUnconsumedLatestRequestWhileSameKeyCompletesJump() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let body = (1...24).map { "Line \($0): repeated scrollable content for rapid page switching." }.joined(separator: "\n\n")
+            let earlierMessages = (1...6).map { RichChatMessage(id: UUID(), text: "EarlierRapid \($0)", answer: body) }
+            let latestMessages = (1...6).map { RichChatMessage(id: UUID(), text: "LatestRapid \($0)", answer: body) }
+
+            let keyEarlier = "route:native:conv-rapid:earlier"
+            let keyLatest = "route:native:conv-rapid:latest"
+            var reported: [(String, ChatScrollPosition)] = []
+            var activeKey = keyEarlier
+            renderer.onScrollPositionChanged = { position in
+                reported.append((activeKey, position))
+            }
+
+            renderer.update(messages: earlierMessages, title: "Agent", dark: false, scrollKey: keyEarlier, defaultFollow: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.body.textContent.includes('EarlierRapid 1') && window.scrollY === 0")
+
+            _ = try await web.evaluateJavaScript("window.scrollTo(0, 453); window.dispatchEvent(new Event('scroll')); true")
+            try await wait(web, "Math.abs(window.scrollY - 453) < 4")
+            for _ in 0..<40 {
+                if reported.last?.1.follow == false {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let savedEarlier = try #require(reported.last(where: { $0.0 == keyEarlier && !$0.1.follow })?.1)
+            #expect(abs(savedEarlier.scrollY - 453) < 4)
+
+            // Trigger Latest (showLatest == true) and immediately switch back to Earlier before WebKit finishes publishing Latest.
+            let reportsBeforeRapidSwitch = reported.count
+            activeKey = keyLatest
+            renderer.update(messages: latestMessages, title: "Agent", dark: false, showLatest: true, scrollKey: keyLatest, defaultFollow: true)
+            activeKey = keyEarlier
+            renderer.update(messages: earlierMessages, title: "Agent", dark: false, showLatest: false, scrollKey: keyEarlier, initialScrollPosition: savedEarlier, defaultFollow: false)
+
+            try await wait(web, "document.body.textContent.includes('EarlierRapid 1') && Math.abs(window.scrollY - 453) < 4 && !document.getElementById('latest').hidden")
+            try await Task.sleep(for: .milliseconds(200))
+            let afterRapidScrollY = try #require(try await web.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(afterRapidScrollY - 453) < 4)
+            #expect(!reported.dropFirst(reportsBeforeRapidSwitch).contains(where: { $0.0 == keyEarlier && $0.1.follow }))
+
+            // Control: an immediate follow-up refresh on the SAME keyLatest keeps latestRequest and completes scrolling to bottom.
+            activeKey = keyLatest
+            renderer.update(messages: latestMessages, title: "Agent", dark: false, showLatest: true, scrollKey: keyLatest, defaultFollow: true)
+            renderer.update(messages: latestMessages, title: "Agent", dark: false, showLatest: false, scrollKey: keyLatest, defaultFollow: true)
+            try await wait(web, "document.body.textContent.includes('LatestRapid 1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
+        }
+
         private func smallPNG() throws -> Data {
             let image = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
             let blue = NSColor(deviceRed: 0, green: 0, blue: 1, alpha: 1)
