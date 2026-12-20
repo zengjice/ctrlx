@@ -35,7 +35,8 @@ final class OrbieManagementService {
         case "orbie.agents.delegate": return try await delegate(p, caller: caller)
         case "orbie.vocabulary.preset":
             try OrbieAPIParameters.only(p, [])
-            return try ["id": .string(VocabularyOrbiterTask.presetID), "version": .int(1), "title": .string(VocabularyOrbiterTask.title), "instructions": .string(VocabularyOrbiterTask.instructions), "inputExample": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "explicit-selection-id", terms: ["Orbie", "欧比"], aliases: ["欧比": "Orbie"])), "outputs": .array([.string("COLLECTION.json"), .string("RESULT.md")])]
+            try await orbiters.loadIndex()
+            return try ["enabled": .bool(orbiters.vocabularyBot != nil), "botID": orbiters.vocabularyBot.map { .string($0.id) } ?? .null, "id": .string(VocabularyOrbiterTask.presetID), "version": .int(1), "title": .string(VocabularyOrbiterTask.title), "instructions": .string(VocabularyOrbiterTask.instructions), "inputExample": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "explicit-selection-id", terms: ["Orbie", "欧比"], aliases: ["欧比": "Orbie"])), "outputs": .array([.string("COLLECTION.json"), .string("RESULT.md")])]
         case "orbie.vocabulary.collect":
             try OrbieAPIParameters.only(p, ["requestID", "messageID", "pluginID", "providerID", "input"])
             guard let value = p["input"] else { throw VocabularyError("Expected explicit vocabulary input.") }
@@ -54,7 +55,7 @@ final class OrbieManagementService {
             }
             let saved = try await interaction.store.message(task.messageID)
             let issue = saved == nil ? orbiters.availability(record) : saved?.issue
-            return try ["id": .string(id), "presetID": .string(VocabularyOrbiterTask.presetID), "messageID": .string(task.messageID.uuidString), "message": saved.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null, "issue": issue.map(JSONValue.string) ?? .null]
+            return try ["id": .string(id), "botID": orbiters.vocabularyBot.map { .string($0.id) } ?? .null, "presetID": .string(VocabularyOrbiterTask.presetID), "messageID": .string(task.messageID.uuidString), "message": saved.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null, "issue": issue.map(JSONValue.string) ?? .null]
         case "orbie.vocabulary.applyResult":
             try OrbieAPIParameters.only(p, ["id", "messageID"])
             let proposal = try await orbiters.vocabularyResult(OrbieAPIParameters.string(p, "id"), messageID: OrbieAPIParameters.uuid(p, "messageID"))
@@ -74,7 +75,7 @@ final class OrbieManagementService {
             return try ["snapshot": OrbieAPIParameters.encode(VoiceInputVocabulary.snapshot(context: context, personal: await vocabulary.read()))]
         case "orbie.engines":
             try OrbieAPIParameters.only(p, [])
-            return try ["engines": engines(), "hostID": .string(caller.hostID.uuidString)]
+            return try ["engines": engines(), "hostID": .string(caller.hostID.uuidString), "botVersion": .int(1)]
         case "orbie.agents.create":
             try OrbieAPIParameters.only(p, ["requestID", "title", "directory", "goal", "pluginID", "providerID"])
             guard p["providerID"] == nil || p["providerID"]?.stringValue != nil else { throw AgentWorkflowError("Expected a Provider ID string.") }
@@ -123,6 +124,9 @@ final class OrbieManagementService {
             default:
                 let id = try OrbieAPIParameters.uuid(p, "messageID")
                 let text = try OrbieAPIParameters.string(p, "text")
+                guard record.bot?.kind != .vocabulary else {
+                    throw AgentWorkflowError("Use vocabulary collect with explicit input for the Vocabulary Assistant.")
+                }
                 // A lost response is reconciled before requiring the Agent to be idle.
                 let instance: AgentWorkflowInstance
                 let retry = record.messageIDs.contains(id)
@@ -134,7 +138,7 @@ final class OrbieManagementService {
                     throw AgentWorkflowError("Restore the original Agent conversation before sending.")
                 }
                 try expected(p, instance, allowsEmptyConversation: instance.conversationID.isEmpty || retry)
-                try await orbiters.send(record.id, text: text, messageID: id, expected: instance)
+                try await orbiters.send(record.id, text: text, messageID: id, expected: instance, botRevision: record.bot?.revision)
                 let saved = try await interaction.store.message(id)
                 return try ["messageID": .string(id.uuidString), "message": saved.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null]
             }

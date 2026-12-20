@@ -122,7 +122,9 @@ actor AgentMessageAutoResume {
         if orbie.messageIDs.last == message.id, matches(orbie.binding) {
             return true
         }
-        return orbiters.agents.contains { $0.messageIDs.last == message.id && matches($0.binding) }
+        return orbiters.agents.contains {
+            $0.messageIDs.last == message.id && $0.bot?.revision == message.botRevision && matches($0.binding)
+        }
     }
 
     private struct Attempt: Codable, Equatable, Sendable {

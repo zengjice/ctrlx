@@ -260,8 +260,22 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         return nil
     }
 
+    private func canPrepareBot(_ state: ChatPageSnapshot?) -> Bool {
+        guard
+            adapter.isRoleSession, adapter.prepareBot != nil,
+            let state, state.instance == nil,
+            let orbie = state.orbieSnapshot,
+            orbie.botVersion == 1, orbie.botRevision != nil,
+            orbie.availability == nil, orbie.isBusy != true,
+            orbie.enabled, orbie.hasCreation, !orbie.hasUnstartedRequest,
+            state.pendingMessage == nil, state.workflowID == nil,
+            state.form == nil, pendingQuestionCount == 0 else { return false }
+        return true
+    }
+
     private var canSend: Bool {
-        sendState != nil && !isSwitchingModel && !uploading && draft.attempt == nil
+        let readyToSend = sendState != nil || (canOperate && controlsIssue == nil && canPrepareBot(snapshot))
+        return readyToSend && !isSwitchingModel && !uploading && draft.attempt == nil
             && !draft.messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && draft.messageText.utf8.count <= AgentChatWire.maximumInputBytes
     }
@@ -299,10 +313,10 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                     conversation(state)
                         .allowsHitTesting(verified)
                         .onAgentReplyRead(
-                            instance: state.instance,
-                            pane: adapter.paneForInstance(state.instance),
+                            instance: state.replyInstance ?? state.instance,
+                            pane: adapter.paneForInstance(state.replyInstance ?? state.instance),
                             message: state.messages.last,
-                            isLatestPage: verified && isVisible && snapshot != nil && !pagination.isViewingEarlier && pageCursor == nil && !state.isArchived && !state.historySyncing && (state.historyIssue == nil || (state.source == .saved && state.instance != nil)) && hasCompleteReply(state),
+                            isLatestPage: verified && isVisible && snapshot != nil && !pagination.isViewingEarlier && pageCursor == nil && (!state.isArchived || state.replyInstance != nil) && !state.historySyncing && (state.historyIssue == nil || (state.source == .saved && (state.replyInstance ?? state.instance) != nil)) && hasCompleteReply(state),
                             isConnected: isReady,
                             perform: adapter.acknowledge
                         )
@@ -745,7 +759,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 instance: snapshot?.instance,
                 draftID: scope,
                 isVisible: isVisible,
-                enabled: canOperate && snapshot?.instance != nil && draft.attempt == nil,
+                enabled: canOperate && (snapshot?.instance != nil || canPrepareBot(snapshot)) && draft.attempt == nil,
                 openTerminal: adapter.openTerminal,
                 report: { issue = $0 },
                 stageFiles: adapter.supportsAttachments() ? adapter.stageAttachments.map { stage in
@@ -1152,9 +1166,43 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     }
 
     private func send() {
-        guard canSend, !isSwitchingModel, let state = sendState, let instance = state.instance else { return }
+        guard canSend, !isSwitchingModel else { return }
+        if let state = sendState, let instance = state.instance {
+            submitReady(state: state, instance: instance)
+            return
+        }
+        guard canPrepareBot(snapshot), let current = snapshot, let prepare = adapter.prepareBot else { return }
+        let initialDraft = draft
+        let targetKey = adapter.targetIdentityKey
+        let conversation = scope
+        let host = adapter.draftScopeHost
+        working = true
+        refreshToken = nil
+        Task { @MainActor in
+            do {
+                let ready = try await prepare(current)
+                guard
+                    loadedTargetKey == targetKey, scope == conversation,
+                    drafts.draft(host: host, conversation: conversation) == initialDraft,
+                    let instance = ready.instance else {
+                    working = false
+                    return
+                }
+                try adopt(ready, requestedPagination: pagination)
+                submitReady(state: ready, instance: instance)
+            } catch {
+                working = false
+                if loadedTargetKey == targetKey {
+                    issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func submitReady(state: ChatPageSnapshot, instance: AgentWorkflowInstance) {
         let followUpParentID: UUID? = instance.readiness == .busy ? state.followUpParentID : nil
         if adapter.isRoleSession, instance.readiness == .busy, followUpParentID == nil {
+            working = false
             return
         }
         do {
@@ -1165,6 +1213,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 hostID: state.hostID,
                 instance: instance,
                 creationID: state.creationID,
+                botRevision: state.orbieSnapshot?.botRevision,
                 fixedID: state.fixedInitialMessageID,
                 followUpParentID: followUpParentID,
                 clearComposer: true
@@ -1179,7 +1228,10 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             applyImmediateLatestJump(from: &next, state: snapshot ?? state)
             pagination = next
             submit(attempt)
-        } catch { issue = error.localizedDescription }
+        } catch {
+            working = false
+            issue = error.localizedDescription
+        }
     }
 
     private func submit(_ attempt: OrbieChatSendAttempt) {

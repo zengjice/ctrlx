@@ -156,11 +156,11 @@ actor OrbieQueryService {
             }
             if method == "orbie.agents.list" {
                 var summaries: [OrbieAgentSummary] = []
-                for agent in index.agents {
+                for agent in index.agents where agent.vocabularyBotID == nil {
                     summaries += try await summary(agent, instances: instances)
                 }
                 let found = summaries.filter {
-                    $0.updatedAt >= (since ?? .distantPast) && (query.isEmpty || "\($0.title) \($0.project)".localizedStandardContains(query))
+                    $0.updatedAt >= (since ?? .distantPast) && (query.isEmpty || "\($0.title) \($0.project) \($0.duties ?? "")".localizedStandardContains(query))
                 }.sorted { $0.updatedAt > $1.updatedAt }
                 return try page(found.map(OrbieAPIParameters.encode), key: "agents", offset: offset, limit: limit)
             }

@@ -77,6 +77,9 @@
             if let agentID = notification.agentID {
                 userInfo.merge(agentID.notificationUserInfo) { _, current in current }
             }
+            if let target = notification.orbiter {
+                userInfo.merge(target.userInfo) { _, current in current }
+            }
             if let workflow = notification.workflow {
                 userInfo.merge(workflow.userInfo) { _, current in current }
                 content.threadIdentifier = NotificationDelivery.threadIdentifier(workflow)
@@ -209,7 +212,7 @@
         /// (viewer mode), so the tap reveals that host's remote session.
         @MainActor var onWorkflowTapped: ((_ target: AgentWorkflowNotificationTarget, _ hostId: String?) -> Void)?
 
-        @MainActor var onTapped: ((_ agentID: AgentID?, _ hostId: String?) -> Void)?
+        @MainActor var onTapped: ((_ agentID: AgentID?, _ hostId: String?, _ orbiter: OrbiterNotificationTarget?) -> Void)?
 
         /// Handler called on the main actor when a trial-expiry alert
         /// (`userInfo["licenseAlert"] == true`) is tapped.
@@ -262,6 +265,7 @@
                 !NotificationDelivery.isWorkflow(userInfo: userInfo),
                 userInfo["paneId"] != nil || userInfo["hostId"] != nil else { return }
             let agentID = AgentID(notificationUserInfo: userInfo)
+            let orbiter = OrbiterNotificationTarget(userInfo: userInfo)
             let hostId = userInfo["hostId"] as? String
             // Schedule after didReceive returns — the system may reclaim focus
             // while this async method is still running.
@@ -269,7 +273,7 @@
                 let handler = onTapped
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(300))
-                    handler?(agentID, hostId)
+                    handler?(agentID, hostId, orbiter)
                 }
             }
         }

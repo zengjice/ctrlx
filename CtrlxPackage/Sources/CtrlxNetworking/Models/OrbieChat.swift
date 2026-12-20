@@ -48,6 +48,12 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         case send(conversationID: String, id: UUID, text: String)
         case receipt(conversationID: String, id: UUID)
         case stop(conversationID: String, messageID: UUID)
+        case orbiterDirectory(offset: Int)
+        case orbiterSettings(id: String)
+        case orbiterDraft(conversationID: String, messageID: UUID)
+        case saveBot(OrbiterBot)
+        case prepareBot(id: String, revision: Int)
+        case dismissOrbiterSuggestion(messageID: UUID)
         case setEnabled(Bool)
         case create(pluginID: String, providerID: String?)
         case createOrbiter(OrbieChatOrbiterDraft, pluginID: String, providerID: String?, forkSource: AgentWorkflowInstance?)
@@ -63,7 +69,10 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
 
         public var isMutation: Bool {
             switch self {
-            case .snapshot,
+            case .orbiterDirectory,
+                 .orbiterSettings,
+                 .orbiterDraft,
+                 .snapshot,
                  .snapshotForward,
                  .receipt,
                  .fileSource,
@@ -80,6 +89,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
     public let expectedHostID: UUID?
     public let expectedCreationID: UUID?
     public let expectedInstance: AgentWorkflowInstance?
+    public let expectedBotRevision: Int?
     public let operation: Operation
     /// Additive opt-in fields for negotiated Agent Chat parity. Older Hosts ignore them.
     public let chatProtocol: Int?
@@ -95,6 +105,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         expectedHostID: UUID? = nil,
         expectedCreationID: UUID? = nil,
         expectedInstance: AgentWorkflowInstance? = nil,
+        expectedBotRevision: Int? = nil,
         version: Int = OrbieChatWire.version,
         chatProtocol: Int? = nil,
         controlsOnly: Bool? = nil,
@@ -108,6 +119,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         self.expectedHostID = expectedHostID
         self.expectedCreationID = expectedCreationID
         self.expectedInstance = expectedInstance
+        self.expectedBotRevision = expectedBotRevision
         self.version = version
         self.chatProtocol = chatProtocol
         self.controlsOnly = controlsOnly
@@ -162,10 +174,14 @@ public struct OrbieChatSnapshot: Codable, Equatable, Sendable {
     public var previousConversationIDs: [String]?
     public var title = "Orbie"
     public var conversations: [OrbieChatConversation] = []
+    /// Presence advertises support for user-confirmed Bot operations.
+    public var botVersion: Int?
+    public var botRevision: Int?
     public var enabled = false
     public var hasCreation = false
     public var creationID: UUID?
     public var instance: AgentWorkflowInstance?
+    public var replyInstance: AgentWorkflowInstance?
     public var binding: AgentWorkflowInstance?
     public var directory = ""
     public var availability: String?
@@ -232,6 +248,10 @@ public struct OrbieChatResponse: Codable, Equatable, Sendable {
     public var attachments: [OrbieChatAttachment]?
     public var report: String?
     public var models: AgentModelSnapshot?
+    public var directory: OrbiterDirectory?
+    public var bot: OrbiterBot?
+    public var nextRun: Date?
+    public var scheduleIssue: String?
     public var acceptedMessageID: UUID?
     public var acceptedMessageFailed: Bool?
     public var acceptedMessageStatus: AgentWorkflowInvocationStatus?

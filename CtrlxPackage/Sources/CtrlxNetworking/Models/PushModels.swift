@@ -48,6 +48,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
     /// The tmux pane ID for deep linking to the specific session
     public let paneId: String?
     public let agentID: AgentID?
+    public let orbiter: OrbiterNotificationTarget?
     public let workflow: AgentWorkflowNotificationTarget?
 
     /// When the event occurred
@@ -69,6 +70,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         pairId: String,
         paneId: String? = nil,
         agentID: AgentID? = nil,
+        orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil,
         timestamp: Date = Date(),
         action: NotificationActionContext? = nil
@@ -80,6 +82,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         self.pairId = pairId
         self.paneId = paneId
         self.agentID = agentID
+        self.orbiter = orbiter
         self.workflow = workflow
         self.timestamp = timestamp
         self.action = action
@@ -96,6 +99,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
             pairId: pairId,
             paneId: target == nil ? nil : paneId,
             agentID: target,
+            orbiter: supported ? orbiter : nil,
             workflow: workflow,
             timestamp: timestamp,
             action: target != nil && action?.agent?.agentID == target ? action : nil
@@ -111,7 +115,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         var content = self
         while true {
             let encrypted = try await encrypt(content)
-            guard workflow != nil || eventType.hasPrefix("agent.") else { return (content, encrypted) }
+            guard workflow != nil || eventType.hasPrefix("agent.") || eventType == "orbie.scheduled" else { return (content, encrypted) }
             let fields = try APNsFields(
                 encrypted: JSONEncoder().encode(encrypted).base64EncodedString(),
                 pairId: pairId
@@ -127,7 +131,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
                 subtitle: shortenSubtitle ? content.subtitle.map { Self.truncatedContext($0, maximumUTF8Bytes: $0.utf8.count / 2) } : content.subtitle,
                 body: shortenSubtitle || shortenTitle ? content.body : Self.truncatedContext(content.body, maximumUTF8Bytes: content.body.utf8.count / 2),
                 eventType: eventType, pairId: pairId, paneId: paneId, agentID: agentID,
-                workflow: workflow, timestamp: timestamp, action: action
+                orbiter: orbiter, workflow: workflow, timestamp: timestamp, action: action
             )
             guard shortened != content else {
                 throw AgentWorkflowError("Notification metadata exceeds the APNs payload budget.")
@@ -149,6 +153,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         case pairId
         case paneId
         case agentID
+        case orbiter
         case workflow
         case timestamp
         case action
@@ -163,6 +168,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         self.pairId = try container.decode(String.self, forKey: .pairId)
         self.paneId = try container.decodeIfPresent(String.self, forKey: .paneId)
         self.agentID = try container.decodeIfPresent(AgentID.self, forKey: .agentID)
+        self.orbiter = try container.decodeIfPresent(OrbiterNotificationTarget.self, forKey: .orbiter)
         self.workflow = try container.decodeIfPresent(AgentWorkflowNotificationTarget.self, forKey: .workflow)
         self.timestamp = try container.decode(Date.self, forKey: .timestamp)
         // Lenient on purpose (cross-host version skew): a future host may add

@@ -38,6 +38,29 @@ struct OrbieManagementTests {
             })
         }
 
+        func makeResume() async -> AgentMessageAutoResume {
+            let x = self
+            return AgentMessageAutoResume(file: x.f.root.appendingPathComponent("automatic-resume.json"), store: await x.f.interaction.store, eligible: { _ in true }, restart: { failed, retryID, resumed in
+                try await Task { @MainActor in
+                    let claim = x.f.gate.claim(paneID: failed.instance.paneID)
+                    let index = try #require(x.f.observations.firstIndex { $0.matchesProcess(failed.instance) })
+                    x.f.observations[index].processID += 1_000
+                    x.f.observations[index].processRuntimeID = "501:\(x.f.observations[index].processID):100:0"
+                    let live = try #require(try await x.f.catalog.snapshot(refresh: true).first { $0.agentID == failed.agentID })
+                    try await resumed()
+                    try await x.orbiters.retryAfterResume(failed, retryID: retryID, live: live, claim: claim)
+                }.value
+            }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+        }
+
+        func enableVocabulary() async throws {
+            var bot = OrbiterBot()
+            bot.name = "Vocabulary"
+            bot.kind = .vocabulary
+            bot.instructions = "Collect explicit terms"
+            try await orbiters.saveBot(bot)
+        }
+
         func call(_ method: String, _ params: [String: JSONValue] = [:]) async -> JSONRPCResponse {
             await query.handle(.init(id: UUID().uuidString, method: "orbie." + method, params: params), peer: peer)
         }
@@ -99,6 +122,7 @@ struct OrbieManagementTests {
     @Test(arguments: ["none", "native-failure", "auth-reply"])
     func builtInVocabularyOwnsInstructionsAndVerifiesResultBeforeApplying(recoveryMode: String) async throws {
         let x = try await Fixture()
+        try await x.enableVocabulary()
         let requestID = UUID(), messageID = UUID()
         let input = VocabularyOrbiterInput(sourceID: "preset-acceptance", kind: .acceptanceTest, terms: ["Orbie", "欧比", "Orbie"], aliases: ["欧比": "Orbie"])
         let p: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
@@ -133,23 +157,15 @@ struct OrbieManagementTests {
             let authError = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
             try await x.f.complete(message, answer: authError, failure: recoveryMode == "native-failure")
             let original = try #require(try await x.f.interaction.store.message(messageID))
-            let recovery = AgentMessageAutoResume(file: x.f.root.appendingPathComponent("automatic-resume.json"), store: await x.f.interaction.store, eligible: { _ in true }, restart: { failed, retryID, resumed in
-                try await Task { @MainActor in
-                    let claim = x.f.gate.claim(paneID: failed.instance.paneID)
-                    let index = try #require(x.f.observations.firstIndex { $0.matchesProcess(failed.instance) })
-                    x.f.observations[index].processID += 1_000
-                    x.f.observations[index].processRuntimeID = "501:\(x.f.observations[index].processID):100:0"
-                    let live = try #require(try await x.f.catalog.snapshot(refresh: true).first { $0.agentID == failed.agentID })
-                    try await resumed()
-                    try await x.orbiters.send(id, text: failed.text, messageID: retryID, expected: live, automaticRetryOf: failed.id, inputClaim: claim)
-                }.value
-            }, onFailure: { Issue.record(Comment(rawValue: $0)) })
+            let recovery = await x.makeResume()
             await recovery.completed(original)
             await recovery.completed(original)
             let saved = try #require(try await x.f.interaction.store.message(messageID))
             #expect(saved.status == original.status && saved.nativeEvent == original.nativeEvent)
             #expect(saved.recovery?.phase == .completed)
             let retryID = try #require(saved.recovery?.retryMessageID)
+            #expect(x.orbiters.record(forChatID: id)?.messageIDs.last == retryID)
+            #expect(x.orbiters.vocabularyBot?.messageIDs.last == retryID && x.orbiters.vocabularyBot?.agentID == nil)
             #expect(await !x.call("vocabulary.applyResult", apply).ok)
             let retry = try #require(try await x.f.interaction.store.message(retryID))
             try await x.f.complete(retry)
@@ -177,6 +193,7 @@ struct OrbieManagementTests {
     @Test(arguments: ["pending", "failed", "missing-native", "unrelated-message", "wrong-conversation", "foreign-role", "wrong-backlink", "wrong-text"])
     func vocabularyRejectsUnverifiedOrUnrelatedRecovery(kind: String) async throws {
         let x = try await Fixture()
+        try await x.enableVocabulary()
         let requestID = UUID(), messageID = UUID(), retryID = UUID()
         let input = VocabularyOrbiterInput(sourceID: "recovery-validation", terms: ["Orbie"])
         let params: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
@@ -213,6 +230,7 @@ struct OrbieManagementTests {
     @Test
     func presetCollectionStartingAndLostCreationResponsesKeepRequestIdentity() async throws {
         let x = try await Fixture()
+        try await x.enableVocabulary()
         let requestID = UUID(), messageID = UUID()
         let p: [String: JSONValue] = try ["requestID": .string(requestID.uuidString), "messageID": .string(messageID.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(VocabularyOrbiterInput(sourceID: "late-ready", terms: ["Orbie"]))]
         x.f.newConversationHasIdentity = false
@@ -241,6 +259,7 @@ struct OrbieManagementTests {
     @Test(arguments: ["word", "source", "kind", "scope", "report", "symlink", "oversize"])
     func presetRejectsChangedOrUnsafeOutputsBeforeUpdating(kind: String) async throws {
         let x = try await Fixture()
+        try await x.enableVocabulary()
         let token = UUID(), mid = UUID()
         let input = VocabularyOrbiterInput(sourceID: "strict-input", terms: ["Orbie"])
         let p: [String: JSONValue] = try ["requestID": .string(token.uuidString), "messageID": .string(mid.uuidString), "pluginID": .string("codex"), "input": OrbieAPIParameters.encode(input)]
@@ -272,6 +291,7 @@ struct OrbieManagementTests {
     @Test
     func presetAcceptsValidExpandedUnicodeResultAboveInputByteLimit() async throws {
         let x = try await Fixture()
+        try await x.enableVocabulary()
         let token = UUID(), mid = UUID()
         let terms = (0..<64).map { String(repeating: "𠀀", count: 62) + String(format: "%02d", $0) }
         let input = VocabularyOrbiterInput(sourceID: "unicode-boundary", terms: terms)

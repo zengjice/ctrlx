@@ -70,6 +70,35 @@ struct OrbieDelegationTests {
     }
 
     @Test
+    func tenNewTasksNeverRegisterContactsAndOneSavedBotLaunchesOnDemand() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        for i in 1...10 {
+            let child = try await delegate(x, request(x, parent, title: "Task \(i)"))
+            #expect(child.instance.displayName == "Task \(i)")
+            try await x.f.complete(child)
+        }
+        #expect(x.orbiters.agents.isEmpty)
+        var bot = OrbiterBot()
+        bot.name = "Watcher"
+        bot.instructions = "Check releases"
+        bot.directory = x.f.root.path
+        let record = try await x.orbiters.saveBot(bot)
+        #expect(record.agentID == nil && x.f.launches.count == 11)
+        var params = request(x, parent)
+        params["title"] = nil
+        params["pluginID"] = nil
+        params["id"] = .string(record.id)
+        let task = try await delegate(x, params)
+        #expect(task.prompt.contains(bot.instructions))
+        #expect(x.orbiters.contacts.count == 1 && x.f.launches.count == 12)
+        #expect(try await delegate(x, params).id == task.id)
+        try await x.f.complete(task)
+        try await finish(x, parent)
+        try await x.f.cleanup()
+    }
+
+    @Test
     func projectAgentStaysInPlaceAndReportsThroughOriginalRequest() async throws {
         let x = try await Fixture()
         let parent = try await start(x)
@@ -174,6 +203,24 @@ struct OrbieDelegationTests {
         #expect(x.f.writes.count == 1 && x.orbiters.agents.isEmpty)
         _ = try await delegate(x, p)
         #expect(x.f.writes.count == 2)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func busyBeforeLaunchDoesNotConsumeTheDelegationRequest() async throws {
+        let x = try await Fixture()
+        let parent = try await start(x)
+        let params = request(x, parent)
+        try await x.orbiters.begin()
+        let blocked = await x.call("agents.delegate", params)
+        x.orbiters.finishOperation()
+        #expect(!blocked.ok && x.f.launches.count == 1)
+        let link = try #require(try await x.f.interaction.store.message(parent)?.delegations?.first)
+        #expect(link.launchToken == nil)
+        let delivered = try await delegate(x, params)
+        #expect(delivered.id == link.messageID)
+        #expect(try await delegate(x, params).id == delivered.id)
+        #expect(x.f.writes.count == 2 && x.f.launches.count == 2)
         try await x.f.cleanup()
     }
 
@@ -307,9 +354,13 @@ struct OrbieDelegationTests {
     func continuationUsesTheSourceReceiptAndSurfacesPendingApproval() async throws {
         let x = try await Fixture()
         let parent = try await start(x)
-        let original = try await delegate(x, request(x, parent))
+        let target = try await x.f.startSavedBot(x.orbiters)
+        var task = request(x, parent)
+        task["title"] = nil
+        task["pluginID"] = nil
+        task["id"] = .string(target)
+        let original = try await delegate(x, task)
         try await x.f.complete(original, answer: "old answer")
-        let target = "\(original.agentID.hostID)/\(original.agentID.paneID)"
         var p = request(x, parent, text: "Continue audio")
         p["title"] = nil
         p["pluginID"] = nil
@@ -436,7 +487,9 @@ struct OrbieDelegationTests {
         let wire = try JSONDecoder().decode(RichChatMessage.self, from: JSONEncoder().encode(rich))
         #expect(wire.answer == "Sent" && wire.delegationReports?.count == 2)
         #expect(wire.delegationReports?.first?.hasSuffix("部署失败") == true)
-        #expect(wire.actions.filter { $0.id.hasPrefix("orbiter:") }.count == 2)
+        #expect(x.orbiters.agents.isEmpty)
+        #expect(!wire.actions.contains { $0.id.hasPrefix("orbiter:") })
+        #expect(wire.actions.compactMap { OrbieChatEndpoint.delegatedAgent($0.id, hostID: x.f.hostID) } == [first.agentID, second.agentID])
         #expect(x.main.draft == "My draft" && x.f.writes.count == 3)
         try await x.f.cleanup()
     }
@@ -445,7 +498,11 @@ struct OrbieDelegationTests {
     func defaultReviewUsesOnlyReceiptsAndCannotDelegateAgain(notify: Bool) async throws {
         let x = try await Fixture()
         let id = try await start(x)
+        let target = try await x.f.startSavedBot(x.orbiters)
         var task = request(x, id)
+        task["title"] = nil
+        task["pluginID"] = nil
+        task["id"] = .string(target)
         if !notify {
             task["notify"] = nil
         }
@@ -472,7 +529,6 @@ struct OrbieDelegationTests {
             $0.nativeEvent = .init(kind: .submitted, nativeTurnID: summaryID.uuidString, transcriptPath: "original", text: $0.prompt)
         }
         #expect(await !x.call("agents.delegate", request(x, summaryID)).ok)
-        let target = "\(child.agentID.hostID)/\(child.agentID.paneID)"
         let receipt: [String: JSONValue] = ["id": .string(target), "messageID": .string(child.id.uuidString)]
         #expect(await x.call("agents.receipt", receipt).ok)
         var send = try x.target(target)
@@ -491,7 +547,12 @@ struct OrbieDelegationTests {
     func stoppedReviewRemainsReadOnlyUntilANewUserTurn(source: String) async throws {
         let x = try await Fixture()
         let parent = try await start(x)
-        let child = try await delegate(x, request(x, parent))
+        let target = try await x.f.startSavedBot(x.orbiters)
+        var task = request(x, parent)
+        task["title"] = nil
+        task["pluginID"] = nil
+        task["id"] = .string(target)
+        let child = try await delegate(x, task)
         try await finish(x, parent)
         try await x.f.complete(child)
         try await x.main.reconcileDelegations { _, _ in Issue.record("Premature notification") }
@@ -508,7 +569,6 @@ struct OrbieDelegationTests {
         }
         let summary = try #require(try await store.message(summaryID))
         #expect(summary.summaryOf == parent)
-        let target = "\(child.agentID.hostID)/\(child.agentID.paneID)"
         var send = try x.target(target)
         send["messageID"] = .string(UUID().uuidString)
         send["text"] = .string("Do more work")
@@ -545,7 +605,12 @@ struct OrbieDelegationTests {
     func failedOrUnconfirmedOrbieSendDoesNotUnlockStoppedReview(failure: String) async throws {
         let x = try await Fixture(nativeChat: true)
         let parent = try await start(x)
-        let child = try await delegate(x, request(x, parent))
+        let target = try await x.f.startSavedBot(x.orbiters)
+        var task = request(x, parent)
+        task["title"] = nil
+        task["pluginID"] = nil
+        task["id"] = .string(target)
+        let child = try await delegate(x, task)
         try await finish(x, parent)
         try await x.f.complete(child)
         try await x.main.reconcileDelegations { _, _ in Issue.record("Premature notification") }
@@ -561,7 +626,6 @@ struct OrbieDelegationTests {
         await x.main.endMessage(summary)
         #expect(try await store.message(summaryID)?.status == .cancelled)
 
-        let target = "\(child.agentID.hostID)/\(child.agentID.paneID)"
         var send = try x.target(target)
         send["messageID"] = .string(UUID().uuidString)
         send["text"] = .string("Do more work")

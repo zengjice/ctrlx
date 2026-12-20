@@ -43,9 +43,20 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
     var delegatedMessageID: UUID?
 }
 
-/// A role/source association with an existing Agent, or an unresolved creation
-/// intent. It has no independent identity, completion or archive lifecycle.
+/// Legacy conversations and isolated preset runs keep their original IDs.
+/// Only a confirmed profile is a contact in the Bot picker.
 struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
+    var bot: OrbiterBot?
+    var nextRun: Date?
+    var scheduledMessageID: UUID?
+    var scheduledChangesOnly: Bool?
+    var scheduleNoticePending: Bool?
+    var scheduleIssue: String?
+    var baseline: String?
+    var baselineMessageID: UUID?
+    var vocabularyBotID: UUID?
+    var directCollection: OrbiterCreation?
+    var collectionIssue: String?
     var agentID: AgentID?
     var creation: OrbiterCreation?
     /// Set only on proof that neither a native Fork nor a tab was created.
@@ -59,6 +70,9 @@ struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
     var draft = ""
 
     var id: String {
+        if let bot {
+            return bot.conversationID
+        }
         if let agentID {
             return "\(agentID.hostID.uuidString)/\(agentID.paneID.uuidString)"
         }
@@ -73,15 +87,16 @@ struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
     }
 
     var title: String {
-        binding?.displayName ?? creation?.title ?? "Unavailable Orbiter"
+        bot?.displayName ?? binding?.displayName ?? creation?.title ?? "Unavailable Orbiter"
     }
 
     var directory: String {
-        binding?.workingDirectory ?? creation?.directory ?? ""
+        bot?.directory ?? binding?.workingDirectory ?? creation?.directory ?? ""
     }
 }
 
 struct OrbiterIndex: Codable, Equatable, Sendable {
+    var dismissedBotTopics: Set<String>?
     var schemaVersion = 2
     let hostID: UUID
     var draft = OrbiterDraft()
@@ -179,6 +194,12 @@ actor OrbiterStore {
         return directory.path
     }
 
+    func botDirectory(_ id: UUID) throws -> String {
+        let folder = paths.orbiterDirectory(id).appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return folder.path
+    }
+
     func materialsDirectory(_ id: UUID) -> String {
         paths.orbiterDirectory(id).path
     }
@@ -209,8 +230,9 @@ actor OrbiterStore {
         guard
             index.schemaVersion == 2, index.hostID == hostID,
             Set(index.agents.map(\.id)).count == index.agents.count,
+            index.agents.filter({ $0.bot?.kind == .vocabulary }).count <= 1,
             index.agents.allSatisfy({ record in
-                (record.agentID != nil || record.creation != nil)
+                (record.agentID != nil || record.creation != nil || record.bot != nil)
                     && (record.agentID.map { $0.hostID == hostID } ?? true)
                     && (record.binding.map { $0.agentID == record.agentID } ?? true)
             }) else { throw AgentWorkflowError("The Orbiter index is invalid. Its data has been preserved.") }

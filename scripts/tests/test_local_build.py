@@ -206,6 +206,19 @@ log_success() { :; }
                     self.assertEqual(Path(str(target) + extra).read_bytes(), content)
                 self.assertFalse(list(target.parent.glob(".package-replace.*")))
 
+    def test_first_publication_creates_missing_dist_directory(self):
+        for suffix in (".dmg", ".ipa"):
+            with self.subTest(suffix=suffix):
+                stage, target = self.package(suffix=suffix, existing=False)
+                if target.parent.exists():
+                    shutil.rmtree(target.parent)
+                expected = {extra: Path(str(stage) + extra).read_bytes() for extra in ("", ".sha256", ".manifest.json")}
+                build.publish_package(self.root, stage, target)
+                self.assertTrue(target.parent.is_dir())
+                for extra, content in expected.items():
+                    self.assertEqual(Path(str(target) + extra).read_bytes(), content)
+                self.assertFalse(list(target.parent.glob(".package-replace.*")))
+
     def test_bad_integrity_preserves_old_package(self):
         stage, target = self.package()
         stage.write_bytes(b"partial")

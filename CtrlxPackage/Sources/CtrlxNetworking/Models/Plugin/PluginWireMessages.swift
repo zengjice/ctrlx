@@ -114,6 +114,7 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
     public let timestamp: Date
     public let isQuestion: Bool?
     public let eventType: String?
+    public let orbiter: OrbiterNotificationTarget?
     public let workflow: AgentWorkflowNotificationTarget?
 
     /// Action-button context when the notification accompanies an open
@@ -132,6 +133,7 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         isQuestion: Bool? = nil,
         agentID: AgentID? = nil,
         eventType: String? = nil,
+        orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil
     ) {
         self.pairId = pairId
@@ -144,6 +146,7 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         self.action = action
         self.isQuestion = isQuestion
         self.eventType = eventType
+        self.orbiter = orbiter
         self.workflow = workflow
     }
 
@@ -159,6 +162,7 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
             isQuestion: isQuestion,
             agentID: agentID,
             eventType: eventType,
+            orbiter: orbiter,
             workflow: workflow
         )
     }
@@ -174,6 +178,7 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         case action
         case isQuestion
         case eventType
+        case orbiter
         case workflow
     }
 
@@ -188,6 +193,7 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         self.timestamp = try container.decode(Date.self, forKey: .timestamp)
         self.isQuestion = try container.decodeIfPresent(Bool.self, forKey: .isQuestion)
         self.eventType = try container.decodeIfPresent(String.self, forKey: .eventType)
+        self.orbiter = try container.decodeIfPresent(OrbiterNotificationTarget.self, forKey: .orbiter)
         self.workflow = try container.decodeIfPresent(AgentWorkflowNotificationTarget.self, forKey: .workflow)
         // Lenient like `NotificationContent.action`: an undecodable context
         // from a newer host degrades to a plain notification rather than

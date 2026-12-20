@@ -9,6 +9,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     let createdAt: Date
     var instance: AgentWorkflowInstance
     let text: String
+    let botRevision: Int?
     var prompt: String
     enum ChatDelivery: String, Codable, Sendable {
         case turn
@@ -54,6 +55,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case createdAt
         case instance
         case text
+        case botRevision
         case prompt
         case chatDelivery
         case allowsFollowUp
@@ -151,11 +153,12 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         return UUID(uuidString: String(text[start.upperBound..<text.index(before: text.endIndex)]))
     }
 
-    init(id: UUID = UUID(), instance: AgentWorkflowInstance, text: String, instructions: String = "", now: Date = Date()) {
+    init(id: UUID = UUID(), instance: AgentWorkflowInstance, text: String, instructions: String = "", botRevision: Int? = nil, now: Date = Date()) {
         self.id = id
         self.createdAt = now
         self.instance = instance
         self.text = text
+        self.botRevision = botRevision
         self.prompt = [text, instructions, "[CtrlX message: \(id.uuidString)]"].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 }
@@ -564,7 +567,7 @@ actor AgentMessageStore {
         try JSONEncoder().encode(message).write(to: file, options: .atomic)
         track(message)
         // A native terminal event can still become an automatic retry. Wait for
-        // the completion callback before settling an authentication error.
+        // the completion callback even when no parent delegation is tracking it.
         if
             active?[message.id]?.isPending == true,
             message.nativeEvent != nil, [.succeeded, .failed].contains(message.status),

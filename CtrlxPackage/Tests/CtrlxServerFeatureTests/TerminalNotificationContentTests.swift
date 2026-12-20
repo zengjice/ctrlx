@@ -5,6 +5,22 @@ import Testing
 @testable import CtrlxServerFeature
 
 struct TerminalNotificationContentTests {
+    @Test
+    func scheduledFailurePreservesBotAcrossPushAndDesktopNotifications() throws {
+        let target = OrbiterNotificationTarget(hostID: UUID(), botID: UUID())
+        let push = NotificationContent(title: "Bot", body: "Unavailable", eventType: "orbie.scheduled", pairId: "office", orbiter: target)
+        #expect(push.forPeer(supportsStableAgentNotifications: false).orbiter == nil)
+        let payload = try JSONEncoder().encode(push.forPeer(supportsStableAgentNotifications: true))
+        let decoded = try JSONDecoder().decode(NotificationContent.self, from: payload)
+        #expect(decoded.orbiter == target && decoded.agentID == nil)
+        let live = AgentNotificationMessage(pairId: "office", sessionId: nil, title: decoded.title, body: decoded.body, timestamp: decoded.timestamp, eventType: decoded.eventType, orbiter: decoded.orbiter)
+        let received = try JSONDecoder().decode(AgentNotificationMessage.self, from: JSONEncoder().encode(live)).withPairId("viewer")
+        let notice = AgentNotificationPresentation(title: received.title, body: received.body, paneState: nil, eventType: received.eventType, orbiter: received.orbiter)
+        let content = TerminalNotificationService.content(paneId: "system", notification: notice, hostId: received.pairId)
+        #expect(OrbiterNotificationTarget(userInfo: content.userInfo) == target)
+        #expect(AgentID(notificationUserInfo: content.userInfo) == nil)
+    }
+
     @Test(arguments: ["agent.question", "agent.approval"])
     func workflowHumanAttentionKeepsWorkflowCopyAndAgentNavigation(type: String) {
         let target = AgentWorkflowNotificationTarget(hostID: UUID(), runID: UUID(), eventID: UUID())

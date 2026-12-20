@@ -44,6 +44,20 @@ struct WorkflowPushBudgetTests: Sendable {
         #expect(prepared.content.agentID == original.agentID && prepared.content.action == original.action)
     }
 
+    @Test
+    func longBotLaunchFailureRetainsTheSavedConversationWithoutAPane() async throws {
+        let target = OrbiterNotificationTarget(hostID: UUID(), botID: UUID())
+        let original = NotificationContent(
+            title: "Release watcher", body: String(repeating: "启动失败", count: 800),
+            eventType: "orbie.scheduled", pairId: UUID().uuidString, orbiter: target
+        )
+        let prepared = try await original.encryptedForPush(encrypt: encrypt)
+        #expect(try envelopeSize(prepared.encryptedContent, pairID: original.pairId) <= 4_096)
+        let decoded = try decrypt(prepared.encryptedContent)
+        #expect(decoded.orbiter == target && decoded.agentID == nil && decoded.paneId == nil)
+        #expect(!decoded.body.isEmpty && decoded.body != original.body)
+    }
+
     @Test(arguments: [false, true])
     func ordinaryAndShortWorkflowCopyIsUnchanged(workflow: Bool) async throws {
         let original = NotificationContent(

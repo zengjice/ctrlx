@@ -2666,20 +2666,36 @@ message rather than treating a historical list of cases as exhaustive.
 
 ## Orbie and Orbiters on the local Mac
 
-Orbie and Orbiters are ordinary tmux Agents. The role association uses the existing
-`AgentID(hostID, persistentPaneID)`; window/session placement, processes and native
-conversations are current location or operation evidence. There is no separate
-Task identity, completion/archive lifecycle or two-active-task limit. Workflow is
-optional orchestration of one or more existing Agents. Finishing a Workflow does
-not finish, archive or close its participants.
+Orbie and Orbiter executions reuse the standard tmux Agent lifecycle. The
+Host stores each confirmed [Orbiter Bot](orbiter-bot-design.md) under a stable
+`bot/<uuid>` identity, independent of its current Agent, pane or engine.
+Only confirmation in the local editor or on a paired Viewer can save a Bot.
+The Host checks revisions and deduplicates creation by draft ID, source
+delivery or built-in preset. The chat snapshot advertises `botVersion`.
+Viewer drafts retain the Bot revision with the send attempt. The Host checks
+that revision before a new write and records it on the message. Automatic
+login recovery checks the original revision before restarting and resending.
+Changed or missing Bot revisions require a new user request. An already
+accepted message ID still returns its original receipt on a Viewer retry.
+Older role records remain accessible through management history.
 
-Creating Orbie or an Orbiter explicitly reuses the existing New Agent/Fork paths,
-Provider defaults, model shortcuts, shell integration and Codex `--no-daemon`.
-Creation intent is durable before launch. The existing `@ctrlx-creation-id` token
-reconciles a lost creation reply; refresh never launches a replacement. Fork takes
-a verified snapshot of Orbie's or the selected associated Orbiter's native conversation. Subsequent conversations are
-independent. The editable project cwd is independent of the saved material folder.
-New Orbiter creation retains the initial message as a draft for explicit Send.
+Saving a Bot persists its duties, selected references, private preferences
+and optional schedule. First use launches the execution tab. The durable
+`@ctrlx-creation-id` token reconciles lost launch replies. A confirmed closed
+tab can be replaced on the next request. Sends still validate the actual
+Agent and native instance. Prior receipts retain their original ownership.
+Only a verified comparison explicitly reporting changed data advances
+the bounded baseline. The Host checks daily or weekly plans in its own time
+zone. Drafts and pending work defer execution. Before attempting delivery
+the Host saves the next due date, collapsing missed checks into one.
+If startup reveals an approval, a busy terminal or a new chat or terminal
+draft before message reservation, the check stays due. A failed launch can
+send a single alert using the Host and Bot IDs even when no pane exists.
+On restart, a pending check with no saved receipt produces one unconfirmed
+delivery alert and keeps the next due date. Existing receipts continue
+through verification and login recovery with their original role and schedule.
+Changes-only notifications suppress a verified unchanged result. Failed
+checks retain the previous baseline.
 
 Orbie and its associated Orbiters share one tmux session. The Host adopts the
 existing Orbie session by persistent pane/session identity and marks it with
@@ -2700,8 +2716,8 @@ creation and verification are serialized across role launches and associations;
 an inspection cannot outlive another operation and create a second owned session
 from a stale result. Associating an existing Agent before creating the main
 Orbie also establishes the shared session, without starting another Agent.
-Startup consolidation does the same when only registered live legacy Orbiters
-exist; no live roles means no empty session is created. Placement waits for an
+Startup consolidation includes confirmed Bot tabs and leaves legacy history
+in place. No live roles means no empty session is created. Placement waits for an
 in-flight pane refresh and reads a successful, complete set of session routes;
 failed/inconclusive reads preserve the grouping retry notice instead of treating
 cached empty panes as absence. Bootstrap terminals use
@@ -3583,9 +3599,9 @@ cannot write an old binding back after Set Up Again. Deferred draft saves retain
 the latest text. A cancelled waiting operation does not change the binding.
 Refresh errors clear after a successful refresh; user-operation errors remain
 until a successful explicit action or verified recovery resolves them.
-Orbiters offers one New Orbiter form. Its source selector starts a new
-conversation, forks Orbie or the selected Orbiter, or adds an existing
-conversation. Engine, Provider, and project directory are chosen in the form.
+The shared editor creates or updates saved Orbiters and enables the vocabulary
+assistant. The reply menu opens a draft with optional report excerpts.
+A suggestion is presentation only. Dismissing it suppresses the topic.
 Background refresh leaves creation controls available. Explicit operations wait
 for the current refresh before using the latest records, and draft edits are saved
 once the current update or operation finishes. Workflows has its own list;
@@ -3642,9 +3658,9 @@ from `agents discover` must still match the Host, pane, conversation, runtime
 and directory. A project Agent receives the assignment in its own Room
 through the same guarded writer. The Host serializes delivery with association
 and restoration. It neither moves the tab nor creates an Orbiter record.
-Only an explicit association changes membership. New creations reuse
-the reservation, bind the first observed process and conversation during
-startup, and may consume only the exact initial draft. The Host
+With no matching executor the Host creates an ordinary Agent in the Orbie
+session and binds its first observed process to the reservation. A saved
+Bot can also be addressed by stable ID and prepared on demand. The Host
 rechecks readiness and the source before writing. An identical retry reads
 the original receipt. An uncertain write requires manual review.
 
@@ -3677,9 +3693,9 @@ newer user turn in that conversation. See
 [work context and delegation](orbie-work-context-and-delegation.md) for
 evaluation, limits and recovery.
 
-Orbie can discover verified local candidates, associate existing Agents, create a
-new Orbiter, send tracked messages, read receipts/history, restore the original
-conversation, select a terminal and stop waiting. Standalone `agents create` retains a draft and
+Orbie can discover Agents, send tracked messages, read receipts and history,
+restore a conversation, select a terminal and stop waiting. Legacy creation,
+association and Fork operations cannot register a saved Bot. Standalone `agents create` retains a draft and
 never sends it. Stable creation/message IDs reconcile lost responses; changing a
 request's input under the same ID is rejected. Creation input is retained with
 its intent. Sending checks the expected native conversation/runtime and preserves
@@ -3731,9 +3747,10 @@ can update the file through Orbie.
 The Host prepares the fixed role instructions, structured input, private workspace
 and initial prompt, persisting the input, preset version and message UUID with
 the normal Orbiter creation record. Existing records omit this optional metadata.
-Each collection creates a fresh conversation; engine/Provider selection uses the
-normal enabled-Agent path. Lists identify it with `presetID: vocabulary`, and Mac
-Orbiters shows the built-in role and input scope.
+The user enables one vocabulary Bot. Orbie collections use isolated batch
+conversations with separate receipts under the same saved contact. Direct
+`/collect` messages use a separate input directory per batch. Only a verified
+result matching that input is applied to the personal vocabulary.
 
 Explicit collection retries reuse both UUIDs and unchanged arguments. An Agent that is
 still starting is returned with a null message; a subsequent explicit retry can

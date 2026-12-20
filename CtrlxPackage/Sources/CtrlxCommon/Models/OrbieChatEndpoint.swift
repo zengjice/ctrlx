@@ -126,6 +126,7 @@ public struct OrbieChatEndpoint {
         hostID: UUID? = nil,
         creationID: UUID? = nil,
         instance: AgentWorkflowInstance? = nil,
+        botRevision: Int? = nil,
         chatProtocol: Int? = nil,
         controlsOnly: Bool? = nil,
         observesHistory: Bool? = nil,
@@ -142,6 +143,7 @@ public struct OrbieChatEndpoint {
             expectedHostID: hostID,
             expectedCreationID: creationID,
             expectedInstance: instance,
+            expectedBotRevision: botRevision,
             chatProtocol: chatProtocol,
             controlsOnly: controlsOnly,
             observesHistory: observesHistory,
@@ -189,6 +191,24 @@ public struct OrbieChatEndpoint {
                 historySource: historySource
             ).text
         }
+    }
+
+    public func prepareToSend(_ snapshot: OrbieChatSnapshot) async throws -> OrbieChatSnapshot {
+        guard snapshot.botVersion == 1, let revision = snapshot.botRevision else { throw AgentWorkflowError("Update the Host Mac to start this Orbiter.") }
+        let response = try await request(.prepareBot(id: snapshot.conversationID, revision: revision), hostID: snapshot.hostID, chatProtocol: AgentChatWire.version)
+        guard
+            let ready = response.snapshot, ready.conversationID == snapshot.conversationID, ready.botRevision == revision,
+            ready.instance != nil, ready.availability == nil else { throw AgentWorkflowError("Check this Orbiter before sending. Your draft is kept.") }
+        return ready
+    }
+
+    public static func delegatedAgent(_ action: String, hostID: UUID) -> AgentID? {
+        guard action.hasPrefix("executor:") else { return nil }
+        let parts = action.dropFirst("executor:".count).split(separator: "/", omittingEmptySubsequences: false)
+        guard
+            parts.count == 2, UUID(uuidString: String(parts[0])) == hostID,
+            let paneID = UUID(uuidString: String(parts[1])) else { return nil }
+        return .init(hostID: hostID, paneID: paneID)
     }
 
     public static func local(

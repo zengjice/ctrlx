@@ -20,6 +20,11 @@ struct ViewerWorkspaceCatalogTests {
             )))
         }
         #expect(try catalog([role]).orbieConversation(agentID: agent, pairID: "pair") == conversation)
+        let bot = OrbiterBot()
+        let saved = OrbieChatTarget(agentID: agent, conversationID: bot.conversationID)
+        #expect(try catalog([saved]).orbieConversation(agentID: agent, pairID: "pair") == bot.conversationID)
+        #expect(try catalog([saved]).orbieConversation(agentID: agent, pairID: "other") == nil)
+        #expect(try catalog([.init(agentID: agent, conversationID: "bot/bad")]).orbieConversation(agentID: agent, pairID: "pair") == nil)
         #expect(try catalog([role]).orbieConversation(agentID: agent, pairID: "other") == nil)
         #expect(try catalog([role]).orbieConversation(agentID: .init(hostID: UUID(), paneID: pane), pairID: "pair") == nil)
         #expect(try catalog([role]).orbieConversation(agentID: .init(hostID: host, paneID: UUID()), pairID: "pair") == nil)

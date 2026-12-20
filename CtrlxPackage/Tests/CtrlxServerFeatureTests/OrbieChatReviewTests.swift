@@ -287,6 +287,8 @@ struct OrbieChatReviewTests {
     @Test(arguments: ["selected-management", "new-management", "alias-management", "other-management"])
     func managementPreservesTheUnifiedChatHistory(surface: String) async throws {
         try await withFixture { coordinator, f, _ in
+            coordinator.agentRuntimeCatalog = f.catalog
+            coordinator.agentMessages = f.interaction
             var service = await f.orbiters()
             service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
             let id = try await service.create(pluginID: "codex", providerID: nil)
@@ -329,7 +331,9 @@ struct OrbieChatReviewTests {
                 try press(await control("Manage Orbiters…", in: main))
                 try await wait { !window.sheets.isEmpty }
                 let sheet = try #require(window.sheets.first)
-                try await browseManagementHistory(sheet, title: "Expert")
+                _ = try await control("Expert", in: sheet)
+                _ = try await control("Create Orbiter…", in: sheet)
+                #expect(service.contacts.isEmpty && coordinator.orbiePanel.selectedAgentID == id)
                 try press(await control("Close", in: sheet))
                 try await wait { window.sheets.isEmpty }
             } else if surface == "new-management" || surface == "alias-management" {
@@ -444,8 +448,13 @@ struct OrbieChatReviewTests {
         let (mode, orbiter) = scenario
         try await withFixture { coordinator, f, original in
             let service = await f.orbiters()
-            service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
-            let id = try await service.create(pluginID: "codex", providerID: nil)
+            let id: String
+            if mode == "alias" {
+                service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
+                id = try await service.create(pluginID: "codex", providerID: nil)
+            } else {
+                id = try await f.startSavedBot(service, draft: "Investigate")
+            }
             let expert = try #require(service.agents.first)
             let expertInstance = try #require(service.currentInstance(expert))
             var otherID: String?
@@ -645,10 +654,11 @@ struct OrbieChatReviewTests {
             let service = await f.orbiters()
             var id = "orbie"
             if isOrbiter {
-                service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
-                id = try await service.create(pluginID: "codex", providerID: nil)
+                id = try await f.startSavedBot(service, draft: "Investigate")
                 let record = try #require(service.agents.first)
                 instance = try #require(service.currentInstance(record))
+                service.historyAgentID = id
+                await service.refresh(inspect: false)
             }
             coordinator.orbiters = service
             let models = modelSnapshot(instance)
@@ -1002,6 +1012,41 @@ struct OrbieChatReviewTests {
             } else {
                 try await waitForReply("Orbie latest page", in: hosting)
             }
+        }
+    }
+
+    @Test
+    func idleSavedBotPreparesAndSendsThroughUnifiedChatPanel() async throws {
+        try await withFixture(nativeChat: true) { coordinator, f, _ in
+            coordinator.agentRuntimeCatalog = f.catalog
+            coordinator.agentMessages = f.interaction
+            let service = await f.orbiters()
+            var bot = OrbiterBot()
+            bot.name = "Release Watcher"
+            bot.directory = f.root.path
+            bot.instructions = "Check stable releases"
+            let record = try await service.saveBot(bot)
+            #expect(f.launches.count == 1)
+            coordinator.orbiters = service
+            await coordinator.configureLocalOrbieDrafts()
+            coordinator.orbiePanel.selectedAgentID = record.id
+            let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
+            let window = mount(hosting)
+            defer { window.contentView = nil
+                window.close()
+            }
+            let composer = try await editor("orbie-panel-draft", in: hosting)
+            composer.insertText("Check latest release", replacementRange: .init(location: 0, length: composer.string.utf16.count))
+            try await wait { self.find("orbie-panel-send", in: hosting).map(self.enabled) == true }
+            #expect(f.launches.count == 1 && f.nativeWrites.isEmpty)
+            try press(await control("orbie-panel-send", in: hosting))
+            try await wait { f.launches.count == 2 && f.nativeWrites.count == 1 }
+            try await wait { coordinator.localOrbieDrafts.draft(host: "local", conversation: record.id).text.isEmpty }
+            let sentID = try #require(service.record(forChatID: record.id)?.messageIDs.last)
+            let sent = try #require(try await f.interaction.store.message(sentID))
+            try await f.complete(sent, answer: "All releases are current.")
+            try await waitForReply("All releases are current.", in: hosting)
+            window.contentView = nil
         }
     }
 

@@ -173,6 +173,7 @@ public struct ChatPageSnapshot: Sendable {
     public let title: String
     public let creationID: UUID?
     public let instance: AgentWorkflowInstance?
+    public let replyInstance: AgentWorkflowInstance?
     public let source: OrbieChatHistorySource
     public let isLegacyV1: Bool
     public var messages: [RichChatMessage]
@@ -212,6 +213,7 @@ public struct ChatPageSnapshot: Sendable {
         title: String,
         creationID: UUID? = nil,
         instance: AgentWorkflowInstance? = nil,
+        replyInstance: AgentWorkflowInstance? = nil,
         source: OrbieChatHistorySource = .native,
         isLegacyV1: Bool = false,
         messages: [RichChatMessage] = [],
@@ -250,6 +252,7 @@ public struct ChatPageSnapshot: Sendable {
         self.title = title
         self.creationID = creationID
         self.instance = instance
+        self.replyInstance = replyInstance
         self.source = source
         self.isLegacyV1 = isLegacyV1
         self.messages = messages
@@ -350,6 +353,7 @@ public struct ChatPageSnapshot: Sendable {
                 title: orbie.title,
                 creationID: orbie.creationID,
                 instance: chat.instance,
+                replyInstance: orbie.replyInstance,
                 source: .native,
                 isLegacyV1: false,
                 messages: chat.messages,
@@ -400,6 +404,7 @@ public struct ChatPageSnapshot: Sendable {
             title: orbie.title,
             creationID: orbie.creationID,
             instance: instance,
+            replyInstance: orbie.replyInstance,
             source: .saved,
             isLegacyV1: !negotiated,
             messages: orbie.messages,
@@ -516,6 +521,7 @@ public struct ChatSessionAdapter {
     public let saveCachedPreview: @MainActor (ChatPageSnapshot, ChatPaginationState) -> Void
     public let loadSnapshot: @MainActor (ChatPaginationState, ChatPageSnapshot?, UUID?, OrbieChatHistorySource?, Bool, Bool) async throws -> ChatPageSnapshot?
     public let loadText: @MainActor (AgentChatTextReference, ChatPageSnapshot, @escaping @MainActor () throws -> Void) async throws -> String
+    public let prepareBot: (@MainActor (ChatPageSnapshot) async throws -> ChatPageSnapshot)?
     public let send: @MainActor (OrbieChatSendAttempt) async throws -> ChatMutationReceipt
     public let receipt: @MainActor (OrbieChatSendAttempt) async throws -> ChatMutationReceipt
     public let stopWaiting: @MainActor (AgentChatPendingMessage, ChatPageSnapshot) async throws -> ChatMutationReceipt
@@ -573,6 +579,7 @@ public struct ChatSessionAdapter {
         saveCachedPreview: @escaping @MainActor (ChatPageSnapshot, ChatPaginationState) -> Void = { _, _ in },
         loadSnapshot: @escaping @MainActor (ChatPaginationState, ChatPageSnapshot?, UUID?, OrbieChatHistorySource?, Bool, Bool) async throws -> ChatPageSnapshot?,
         loadText: @escaping @MainActor (AgentChatTextReference, ChatPageSnapshot, @escaping @MainActor () throws -> Void) async throws -> String,
+        prepareBot: (@MainActor (ChatPageSnapshot) async throws -> ChatPageSnapshot)? = nil,
         send: @escaping @MainActor (OrbieChatSendAttempt) async throws -> ChatMutationReceipt,
         receipt: @escaping @MainActor (OrbieChatSendAttempt) async throws -> ChatMutationReceipt,
         stopWaiting: @escaping @MainActor (AgentChatPendingMessage, ChatPageSnapshot) async throws -> ChatMutationReceipt,
@@ -627,6 +634,7 @@ public struct ChatSessionAdapter {
         self.saveCachedPreview = saveCachedPreview
         self.loadSnapshot = loadSnapshot
         self.loadText = loadText
+        self.prepareBot = prepareBot
         self.send = send
         self.receipt = receipt
         self.stopWaiting = stopWaiting
@@ -1052,6 +1060,15 @@ public struct ChatSessionAdapter {
                     validate: validate
                 )
             },
+            prepareBot: { state in
+                guard let orbie = state.orbieSnapshot else {
+                    throw AgentWorkflowError("Check this Orbiter before sending. Your draft is kept.")
+                }
+                let ready = try await endpoint.prepareToSend(orbie)
+                negotiation.record(snapshot: ready, generation: endpoint.generation)
+                recordRemoteBinding(ready)
+                return ChatPageSnapshot.from(orbie: ready, requested: conversationID)
+            },
             send: { attempt in
                 negotiation.resetIfNeeded(generation: endpoint.generation)
                 let response: OrbieChatResponse
@@ -1061,6 +1078,7 @@ public struct ChatSessionAdapter {
                         hostID: attempt.hostID,
                         creationID: attempt.creationID,
                         instance: attempt.instance,
+                        botRevision: attempt.botRevision,
                         chatProtocol: AgentChatWire.version,
                         expectedParentMessageID: attempt.followUpParentID
                     )
@@ -1072,7 +1090,8 @@ public struct ChatSessionAdapter {
                         .send(conversationID: conversationID, id: attempt.id, text: attempt.text),
                         hostID: attempt.hostID,
                         creationID: attempt.creationID,
-                        instance: attempt.instance
+                        instance: attempt.instance,
+                        botRevision: attempt.botRevision
                     )
                 }
                 return ChatMutationReceipt(

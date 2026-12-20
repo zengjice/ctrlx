@@ -7,11 +7,15 @@ enum AgentMessagePresentation {
         for message: AgentMessage,
         rawAnswer: String?,
         agentTitles: [String: String],
-        offersGiveToOrbie: Bool
+        offersGiveToOrbie: Bool,
+        botPolicy: OrbiterSuggestionPolicy?
     ) -> [RichChatMessage.Action] {
         var actions: [RichChatMessage.Action] = []
         if let rawAnswer {
             actions.append(.init(id: "copy", title: "Copy Reply"))
+            if message.answer != nil {
+                actions += botPolicy?.actions(for: message) ?? []
+            }
             if offersGiveToOrbie, message.answer != nil {
                 actions.append(.init(id: "give", title: "Give to Orbie…"))
             }
@@ -27,6 +31,9 @@ enum AgentMessagePresentation {
         for report in message.delegationReports {
             if let id = report.destination, let title = agentTitles[id], !actions.contains(where: { $0.id == "orbiter:\(id)" }) {
                 actions.append(.init(id: "orbiter:\(id)", title: title))
+            } else if let id = report.destination, agentTitles[id] == nil, !id.hasPrefix("bot/"), !actions.contains(where: { $0.id == "executor:\(id)" }) {
+                let title = String(report.text.prefix(while: { $0 != "·" }).prefix(40))
+                actions.append(.init(id: "executor:\(id)", title: "Open Agent Tab · \(title)"))
             }
         }
         if message.attachments?.isEmpty == false {
@@ -43,9 +50,15 @@ enum AgentMessagePresentation {
         return message.retryOf == nil ? text : ""
     }
 
-    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool, waitingForUser: [AgentWorkflowInstance] = []) -> RichChatMessage {
+    static func make(
+        _ message: AgentMessage,
+        agentTitles: [String: String],
+        offersGiveToOrbie: Bool,
+        waitingForUser: [AgentWorkflowInstance] = [],
+        botPolicy: OrbiterSuggestionPolicy? = nil
+    ) -> RichChatMessage {
         let rawAnswer = message.answer
-        let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie)
+        let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie, botPolicy: botPolicy)
         let reports = message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) }
         return .init(
             id: message.id,
@@ -69,12 +82,13 @@ enum AgentMessagePresentation {
         saved message: AgentMessage,
         agentTitles: [String: String],
         offersGiveToOrbie: Bool,
-        waitingForUser: [AgentWorkflowInstance] = []
+        waitingForUser: [AgentWorkflowInstance] = [],
+        botPolicy: OrbiterSuggestionPolicy? = nil
     ) -> RichChatMessage {
         let rawAnswer = row.answer ?? message.answer
         let rawStarts = row.answer != nil ? row.answerSegmentStarts : nil
         let transformed = rawAnswer.map { AgentChatHistory.transformAnswer($0, starts: rawStarts, transform: OrbieAgentCatalog.displayAnswer) }
-        let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie)
+        let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie, botPolicy: botPolicy)
         let reports = message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) }
         return .init(
             id: message.id,

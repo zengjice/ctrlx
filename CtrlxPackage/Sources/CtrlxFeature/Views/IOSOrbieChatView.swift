@@ -32,9 +32,7 @@
         @State private var files: FilesPresentation?
         @State private var attachmentList: [OrbieChatAttachment]?
         @State private var pendingAttachment: OrbieChatAttachment?
-        @State private var orbiterOptions: AgentWorkflowAgentCreation?
-        @State private var orbiterTarget: OrbieChatSnapshot?
-        @State private var showsOrbiters = false
+        @State private var botRoute: OrbiterManagerRoute?
 
         init(
             host: PairedHost,
@@ -92,7 +90,7 @@
                         guard let connection else { return }
                         sessions.acknowledgeChatReply(completion, connection: connection)
                     },
-                    openTerminal: openAgent,
+                    openTerminal: { openAgent() },
                     openFileReference: { id, path, state, negotiation in
                         openFile(id, path: path, captured: state, negotiated: negotiation.isNegotiated)
                     },
@@ -111,7 +109,7 @@
                     statusCard: { state in statusBar(state) },
                     emptyState: { state in
                         ContentUnavailableView(
-                            state.hasCreation ? "Start a conversation" : "Set up Orbie",
+                            state.hasCreation || state.botRevision != nil ? "Start a conversation" : "Set up Orbie",
                             systemImage: Symbols.sparkles.rawValue,
                             description: Text(state.availability ?? "Send a message to your Agent on this Host.")
                         )
@@ -130,6 +128,8 @@
                             ForEach(snapshot?.conversations ?? [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]) { item in
                                 Button(item.title) { select(item.id) }
                             }
+                            Divider()
+                            botActions
                         } label: {
                             HStack(spacing: 4) {
                                 OrbieChatIdentity(title: snapshot?.title ?? "Orbie", subtitle: host.displayName, isOrbiter: conversation != OrbieChatWire.mainConversation)
@@ -187,18 +187,11 @@
                         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { attachmentList = nil } } }
                     }
                 }
-                .sheet(isPresented: $showsOrbiters) {
-                    if let state = orbiterTarget, let options = orbiterOptions {
-                        IOSOrbieOrbitersView(host: host, endpoint: endpoint, workflowEndpoint: .remote(host, manager: connections), snapshot: state, options: options) { response, text in
-                            if let id = response.createdConversationID {
-                                if let text {
-                                    drafts.setText(text, host: host.id, conversation: id)
-                                }
-                                select(id)
-                                snapshot = response.snapshot
-                                refreshRevision += 1
-                            }
-                            showsOrbiters = false
+                .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
+                    if let snapshot {
+                        OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint) { id in
+                            select(id)
+                            refreshRevision += 1
                         }
                     }
                 }
@@ -217,7 +210,7 @@
 
         private func needsStatus(_ state: OrbieChatSnapshot?) -> Bool {
             (endpoint.isConnected && !endpoint.isSupported) || error != nil || state?.issue != nil
-                || state?.canRestore == true || state?.hasCreation == false
+                || state?.canRestore == true || (state?.hasCreation == false && state?.botRevision == nil)
         }
 
         @ViewBuilder
@@ -258,7 +251,7 @@
             Menu {
                 Button { refreshRevision += 1 } label: { Label("Refresh", symbol: .arrowClockwise) }
                 Button { openAgent() } label: { Label("Open Agent Tab", symbol: .terminal) }.disabled(snapshot?.instance == nil || working)
-                Button("New Orbiter / Add Existing…") { prepareOrbiters() }.disabled(!canOperate || snapshot?.enabled != true)
+                botActions
                 if conversation == OrbieChatWire.mainConversation, let snapshot {
                     Toggle("Enabled on Host", isOn: Binding(get: { snapshot.enabled }, set: { run(.setEnabled($0)) })).disabled(!canOperate)
                     if snapshot.hasCreation {
@@ -307,6 +300,9 @@
 
         private func handleRoleAction(_ id: UUID, _ action: String, _ captured: OrbieChatSnapshot) {
             switch action {
+            case "save-bot",
+                 "preview-bot": botRoute = .init(.reply(captured.conversationID, id))
+            case "dismiss-bot": run(.dismissOrbiterSuggestion(messageID: id))
             case "give",
                  "attachments":
                 presentationTask?.cancel()
@@ -330,7 +326,9 @@
                     catch { self.error = error.localizedDescription }
                 }
             default:
-                if action.hasPrefix("orbiter:") {
+                if let target = OrbieChatEndpoint.delegatedAgent(action, hostID: captured.hostID) {
+                    openAgent(target)
+                } else if action.hasPrefix("orbiter:") {
                     select(String(action.dropFirst("orbiter:".count)))
                 } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                     workflowNavigation?.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)]
@@ -362,25 +360,27 @@
             }
         }
 
-        private func prepareOrbiters() {
-            guard let snapshot else { return }
-            do {
-                orbiterOptions = try .remote(hostID: snapshot.hostID, pairID: host.id, connection: connection, store: sessions)
-                orbiterTarget = snapshot
-                showsOrbiters = true
-            } catch { self.error = error.localizedDescription }
+        @ViewBuilder
+        private var botActions: some View {
+            if snapshot?.botVersion == 1 {
+                Button("Create Orbiter…") { botRoute = .init(.create) }.disabled(!canOperate || snapshot?.enabled != true)
+                Button("Manage Orbiters…") { botRoute = .init(.directory) }.disabled(!canOperate)
+            } else {
+                Text("Update the Host Mac to manage Orbiters.")
+            }
         }
 
-        private func openAgent() {
-            guard let instance = snapshot?.instance else { return }
+        private func openAgent(_ target: AgentID? = nil) {
+            guard let agent = target ?? snapshot?.instance?.agentID else { return }
             working = true
             presentationTask?.cancel()
             presentationTask = Task {
                 defer { working = false }
                 do {
-                    let current = try await AgentWorkflowEndpoint.remote(host, manager: connections).currentInstance(instance)
+                    let available = try await AgentWorkflowEndpoint.remote(host, manager: connections).instances(hostID: agent.hostID)
                     try Task.checkCancellation()
                     guard
+                        let current = agent.resolve(in: available, identity: { $0.agentID }).value, current.readiness != .unavailable,
                         let catalog = workspaces.catalogs[host.id], catalog.scope.hostID == current.hostID,
                         let reference = catalog.reference(paneID: current.paneID), let route = catalog.resolve(reference),
                         route.identity.isSamePane(as: current.workspacePane),

@@ -7,6 +7,8 @@ confirmed corrections. Never mine terminals, chat history or the clipboard.
 Never prepare the proposal yourself or edit the vocabulary file.
 
 1. Read `ctrlx orbie vocabulary preset` for the bundled role and its input contract.
+   Require `enabled: true`. Otherwise point to Manage Orbiters → Enable Vocabulary
+   Assistant and wait for user confirmation. Never enable it yourself.
 2. Prepare the dispatch input JSON (up to 32 KB) with `sourceID`, optional `kind` (defaults to
    `explicitCollection`), optional absolute `projectDirectory`, `terms` (1–64
    explicit spellings), and optional `aliases` (an object of original spelling to
@@ -16,7 +18,7 @@ Never prepare the proposal yourself or edit the vocabulary file.
    records a confirmed alias.
 3. Call `ctrlx orbie vocabulary collect --request-id UUID --message-id UUID
    --plugin-id ENGINE [--provider-id PROVIDER] --file input.json`.
-   The Host creates a fresh `Vocabulary Orbiter` in its private materials folder,
+   The Host creates an isolated batch in its private materials folder,
    writes fixed `AGENTS.md`/`CLAUDE.md` plus `INPUT.json`, and submits the fixed
    initial message through the ordinary tracked writer. `presetID` is `vocabulary`.
    The caller cannot replace the title, workspace, instructions or initial text.
@@ -36,7 +38,7 @@ Never prepare the proposal yourself or edit the vocabulary file.
    Applying the same result again is safe. Ordinary Orbiters cannot use this path.
 
 The built-in worker prepares the proposal and report. The Host performs the
-validated update. Start a fresh preset instance for a new collection. Creation,
+validated update. Each batch has its own receipt and shares the saved assistant’s chat. Creation,
 submission or the worker's report alone is not proof of application.
 Use `ctrlx orbie vocabulary snapshot
 [--directory /absolute/project]` to inspect the bounded terms and alias hints

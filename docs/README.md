@@ -86,6 +86,9 @@ The [Feishu Channel SDK integration](orbie-feishu-channel-design.md) connects
 one authorized user to the existing Orbie conversation on a Mac Host through
 a Feishu bot. It covers setup, owner binding, request tracking and the remaining
 real-tenant acceptance checks.
+The [lightweight Orbiter Bot design](orbiter-bot-design.md) describes
+user-confirmed Bots, one-off delegation to ordinary Agents, and optional
+scheduled work. It covers migration, scope and acceptance criteria.
 The [mixed-reply rendering design](v3.1.0/orbie/RICH_CONTENT_RENDERING.md) records
 the confirmed Mac chat scope, open-source component choices, inline HTML/JavaScript
 isolation and current implementation evidence.

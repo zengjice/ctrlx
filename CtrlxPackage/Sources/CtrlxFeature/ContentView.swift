@@ -615,7 +615,7 @@
 
             let result: Result<RoomNavigation, NotificationNavigation.Issue>
             do {
-                result = try await NotificationNavigation.resolve(agentID: deepLink.agentID, hostID: deepLink.hostId) {
+                result = try await NotificationNavigation.resolve(agentID: deepLink.agentID, hostID: deepLink.hostId, orbiter: deepLink.orbiter) {
                     .init(
                         isConnected: connectionManager.connection(for: deepLink.hostId)?.isHostConnected == true,
                         id: roomStore.sessionSnapshotIDsByHost[deepLink.hostId],
@@ -636,7 +636,7 @@
             case let .success(destination):
                 if let conversationID = destination.orbieConversationID {
                     roomsNavigationPath = NavigationPath()
-                    let chat = OrbieChatNavigation(pairID: destination.hostId, conversationID: conversationID, hostID: deepLink.agentID?.hostID)
+                    let chat = OrbieChatNavigation(pairID: destination.hostId, conversationID: conversationID, hostID: deepLink.orbiter?.hostID ?? deepLink.agentID?.hostID)
                     if notificationSheetIsDismissing {
                         pendingOrbieChat = chat
                     } else {

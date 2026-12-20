@@ -119,6 +119,9 @@ extension OrbieService {
 
 extension OrbiterService {
     func panelStatus(_ record: OrbiterRecord) -> OrbiePanelStatus {
+        if canStartBot(record), enabled() {
+            return .ready
+        }
         if let id = record.agentID, restoringAgents.contains(id) {
             return .restoring
         }

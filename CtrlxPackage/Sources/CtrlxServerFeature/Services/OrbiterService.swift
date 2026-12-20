@@ -18,7 +18,7 @@ final class OrbiterService {
     private(set) var closedAgents = Set<AgentID>()
     private(set) var restoringAgents = Set<AgentID>()
     private(set) var recoveryIssues: [AgentID: String] = [:]
-    private(set) var issue: String?
+    var issue: String?
     private(set) var occupancy: [AgentID: String] = [:]
     struct LocalDraftAccess {
         let text: @MainActor (String) -> String
@@ -45,10 +45,11 @@ final class OrbiterService {
         localDraftAccess?.hasUnconfirmedAttempt(id) ?? false
     }
 
-    @ObservationIgnored private let store: OrbiterStore
+    @ObservationIgnored let vocabulary: PersonalVocabularyClient
+    @ObservationIgnored let store: OrbiterStore
     @ObservationIgnored private let recovery: AgentRoleRecovery?
     @ObservationIgnored let interaction: AgentMessageService
-    @ObservationIgnored private let enabled: () -> Bool
+    @ObservationIgnored let enabled: () -> Bool
     @ObservationIgnored private let forkSource: () async throws -> AgentWorkflowInstance
     @ObservationIgnored private let placeAssociated: (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     @ObservationIgnored private let launch: (OrbiterCreation) async throws -> WorkspacePaneIdentity
@@ -58,12 +59,14 @@ final class OrbiterService {
         store: OrbiterStore,
         interaction: AgentMessageService,
         recovery: AgentRoleRecovery? = nil,
+        vocabulary: PersonalVocabularyClient = .liveValue,
         enabled: @escaping () -> Bool,
         forkSource: @escaping () async throws -> AgentWorkflowInstance,
         placeAssociated: @escaping (AgentWorkflowInstance) async throws -> AgentWorkflowInstance = { $0 },
         launch: @escaping (OrbiterCreation) async throws -> WorkspacePaneIdentity,
         locateCreation: @escaping (UUID) async throws -> WorkspacePaneIdentity?
     ) {
+        self.vocabulary = vocabulary
         self.store = store
         self.interaction = interaction
         self.enabled = enabled
@@ -78,14 +81,28 @@ final class OrbiterService {
         index?.agents ?? []
     }
 
+    var contacts: [OrbiterRecord] {
+        agents.filter { $0.bot != nil }
+    }
+
+    var vocabularyBot: OrbiterRecord? {
+        contacts.first { $0.bot?.kind == .vocabulary }
+    }
+
     func loadAssociations() async {
         do { try await loadIndex() }
         catch { issue = error.localizedDescription }
     }
 
-    private func loadIndex() async throws {
+    func loadIndex() async throws {
         guard index == nil else { return }
-        let saved = try await store.load()
+        var saved = try await store.load()
+        // Only a cold load can distinguish an interrupted launch from one still preparing a receipt.
+        for i in saved.agents.indices where saved.agents[i].scheduleNoticePending == true {
+            guard let id = saved.agents[i].scheduledMessageID, try await interaction.store.message(id) == nil else { continue }
+            saved.agents[i].scheduledMessageID = nil
+            saved.agents[i].scheduleIssue = "The Host stopped before scheduled delivery could be confirmed. Check the Bot before retrying."
+        }
         guard index == nil else { return }
         index = saved
         draft = saved.draft
@@ -100,7 +117,16 @@ final class OrbiterService {
         if let id = record.agentID, restoringAgents.contains(id) || recoveryIssues[id] != nil {
             return nil
         }
-        return record.agentID?.resolve(in: instances, identity: { $0.agentID }).value
+        guard let current = record.agentID?.resolve(in: instances, identity: { $0.agentID }).value else { return nil }
+        if let bot = record.bot {
+            guard current.pluginID == bot.engine, current.workingDirectory == bot.directory else { return nil }
+            if let bound = record.binding {
+                guard
+                    current.matchesBinding(bound) || current.matchesConversation(bound)
+                    || (bound.conversationID.isEmpty && current.matchesProcess(bound)) else { return nil }
+            }
+        }
+        return current
     }
 
     func history(_ record: OrbiterRecord) -> [AgentMessage] {
@@ -135,6 +161,9 @@ final class OrbiterService {
         if let id = record.agentID, restoringAgents.contains(id) {
             return "Restoring the original conversation…"
         }
+        if canStartBot(record) {
+            return nil
+        }
         guard let current = currentInstance(record) else { return "This Orbiter is unavailable. Open its tab to check startup or recovery." }
         if let issue = current.capabilityIssue {
             return issue
@@ -145,6 +174,9 @@ final class OrbiterService {
     func availability(_ record: OrbiterRecord) -> String? {
         if let block = roleAvailability(record) {
             return block
+        }
+        if canStartBot(record) {
+            return nil
         }
         guard let current = currentInstance(record) else { return "This Orbiter is unavailable. Open its tab to check startup or recovery." }
         if let issue = occupancy[current.agentID] {
@@ -228,6 +260,13 @@ final class OrbiterService {
             }
             return existing.id
         }
+        if vocabularyTask != nil {
+            guard let assistant = vocabularyBot else { throw AgentWorkflowError("Enable the Vocabulary Assistant in Manage Orbiters first.") }
+            try await checkBotIdle(assistant)
+            guard effectiveLocalDraft(for: assistant.id).isEmpty, !hasLocalAttachments(for: assistant.id), !hasUnconfirmedLocalAttempt(for: assistant.id), availability(assistant) == nil else {
+                throw AgentWorkflowError("Check the Vocabulary Assistant’s pending input first.")
+            }
+        }
         let source: AgentWorkflowInstance?
         if fork, let requestedSource {
             guard
@@ -301,6 +340,9 @@ final class OrbiterService {
         guard enabled(), var updated = index else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
         let text = creation.initialInput ?? ""
         var record = OrbiterRecord(creation: creation, sourceAgentID: creation.forkSource?.agentID, draft: localDraftAccess == nil ? text : "")
+        if creation.vocabularyTask != nil {
+            record.vocabularyBotID = vocabularyBot?.bot?.id
+        }
         if !text.isEmpty {
             record.materialsDirectories = try [await store.prepareMaterials(creation, text: text)]
         }
@@ -314,7 +356,7 @@ final class OrbiterService {
         return try await finishLaunch(record, resetDraft: resetDraft)
     }
 
-    private func finishLaunch(_ intent: OrbiterRecord, resetDraft: Bool) async throws -> String {
+    func finishLaunch(_ intent: OrbiterRecord, resetDraft: Bool) async throws -> String {
         guard let creation = intent.creation, let hostID = index?.hostID else { throw AgentWorkflowError("Missing Orbiter creation intent.") }
         var record = intent
         do {
@@ -322,8 +364,8 @@ final class OrbiterService {
             record.pane = try await launch(creation)
             record.agentID = record.pane.map { AgentID(hostID: hostID, paneID: $0.paneID) }
             record.retainChatID(oldKey)
-            drafts[record.id] = drafts.removeValue(forKey: oldKey)
             if record.id != oldKey {
+                drafts[record.id] = drafts.removeValue(forKey: oldKey)
                 localDraftAccess?.migrateKey(oldKey, record.id)
             }
             try await replace(record, previousID: oldKey)
@@ -338,6 +380,10 @@ final class OrbiterService {
             try await reconcile(inspect: true)
             issue = nil
             return record.id
+        } catch let error as OrbieSessionPlacement.NotStarted where record.bot != nil && record.pane == nil {
+            record.creation = nil
+            try await replace(record)
+            throw error
         } catch let error as OrbieSessionPlacement.NotStarted where creation.orbieForkCaller != nil && record.pane == nil {
             record.forkNotStarted = true
             try await replace(record)
@@ -367,26 +413,59 @@ final class OrbiterService {
 
     func send(_ id: String) async throws {
         let record = record(forChatID: id)
+        if let bot = record?.bot {
+            let text = effectiveLocalDraft(for: id)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let current = try await prepareBot(id, revision: bot.revision)
+            guard effectiveLocalDraft(for: id) == text else { throw AgentWorkflowError("Your draft changed during startup. Review it before sending.") }
+            try await send(id, text: text, messageID: UUID(), expected: current, consumesDraft: true, botRevision: bot.revision)
+            return
+        }
         let task = record?.messageIDs.isEmpty == true ? record?.creation?.vocabularyTask : nil
         try await send(id, text: effectiveLocalDraft(for: id), messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
+    func projectPane(token: UUID, resume: Bool, draft: OrbiterDraft, pluginID: String, providerID: String?, reserveLaunch: () async throws -> Void) async throws -> WorkspacePaneIdentity {
+        try await begin()
+        defer { finishOperation() }
+        guard enabled() else { throw AgentWorkflowError("Enable Orbie before delegation.") }
+        if resume {
+            guard let existing = try await locateCreation(token) else {
+                throw AgentWorkflowError("The previous Agent launch is unconfirmed. Inspect the original tab before retrying.")
+            }
+            return existing
+        }
+        // A rejected operation has not reached launch and may safely reuse its request ID.
+        try await reserveLaunch()
+        return try await launch(.init(id: token, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: nil))
+    }
+
     /// Serialize with association and restoration so a project tab cannot
     /// become an Orbiter and bypass its draft checks during this handoff.
-    func sendToProjectAgent(_ target: AgentWorkflowInstance, text: String, messageID: UUID, parentID: UUID, validate: @escaping @Sendable () async throws -> Void) async throws {
+    func sendToProjectAgent(_ target: AgentWorkflowInstance, text: String, messageID: UUID, parentID: UUID, newlyCreated: Bool = false, validate: @escaping @Sendable () async throws -> Void) async throws {
         try await begin()
         defer { finishOperation() }
         try await reconcile(inspect: true)
         guard
-            enabled(), index?.hostID == target.hostID, record(forChatID: "\(target.hostID)/\(target.agentID.paneID)") == nil,
+            enabled(), index?.hostID == target.hostID, !agents.contains(where: { $0.agentID == target.agentID }), record(forChatID: "\(target.hostID)/\(target.agentID.paneID)") == nil,
             let current = instances.first(where: { $0.matchesBinding(target) }),
-            current.workingDirectory == target.workingDirectory, !current.conversationID.isEmpty,
+            current.workingDirectory == target.workingDirectory, newlyCreated || !current.conversationID.isEmpty,
             current.readiness == .ready, current.capabilityIssue == nil else {
             throw AgentWorkflowError("The project Agent changed or is not ready. Check its tab before delegating.")
         }
         var message = AgentMessage(id: messageID, instance: current, text: text)
         message.delegationParentID = parentID
         try await interaction.send(message, validate: validate)
+    }
+
+    func retryAfterResume(_ original: AgentMessage, retryID: UUID, live: AgentWorkflowInstance, claim: AgentWorkflowInputGate.Claim) async throws {
+        // The vocabulary contact also lists each batch receipt. Only the executing role owns its retry.
+        guard
+            live.matchesConversation(original.instance), live.workingDirectory == original.instance.workingDirectory,
+            let role = agents.first(where: { $0.agentID == original.agentID && $0.messageIDs.last == original.id }) else {
+            throw AgentRestartError("The role or its latest message changed. Nothing was retried.")
+        }
+        try await send(role.id, text: original.text, messageID: retryID, expected: live, automaticRetryOf: original.id, inputClaim: claim, botRevision: original.botRevision)
     }
 
     func send(
@@ -399,6 +478,8 @@ final class OrbiterService {
         automaticRetryOf: UUID? = nil,
         inputClaim: AgentWorkflowInputGate.Claim? = nil,
         delegationParent: UUID? = nil,
+        botRevision: Int? = nil,
+        scheduled: Bool = false,
         useNativeChat: Bool = false,
         allowsFollowUp: Bool = false,
         expectedParentMessageID: UUID? = nil,
@@ -427,6 +508,23 @@ final class OrbiterService {
         guard var record = agents.first(where: { $0.id == id }) else { throw AgentWorkflowError("Orbiter not found.") }
         if let expectedCreationID, record.creation?.id != expectedCreationID {
             throw AgentWorkflowError("The Orbiter binding changed. Reload before sending.")
+        }
+        let scheduledRun = scheduled || (automaticRetryOf != nil && record.scheduledMessageID == automaticRetryOf)
+        if let bot = record.bot {
+            guard botRevision == bot.revision else { throw AgentWorkflowError("Settings changed. Refresh the Bot before sending.") }
+            if scheduledRun {
+                guard
+                    record.scheduledMessageID == (automaticRetryOf ?? messageID),
+                    bot.schedule.frequency != .manual,
+                    effectiveLocalDraft(for: id).isEmpty,
+                    !hasLocalAttachments(for: id),
+                    !hasUnconfirmedLocalAttempt(for: id) else {
+                    throw AgentWorkflowError("Schedule changed or a draft is pending. Skipped this run.")
+                }
+            }
+            if automaticRetryOf == nil {
+                try await checkBotIdle(record)
+            }
         }
         let isVocabularyFirst = record.messageIDs.isEmpty && record.creation?.vocabularyTask != nil
         if isVocabularyFirst, let task = record.creation?.vocabularyTask {
@@ -460,7 +558,7 @@ final class OrbiterService {
             guard current.readiness == .busy else {
                 throw AgentWorkflowError("The previous message is no longer running. Refresh before sending.")
             }
-            var followUp = AgentMessage(id: messageID, instance: current, text: text)
+            var followUp = AgentMessage(id: messageID, instance: current, text: text, botRevision: record.bot?.revision)
             followUp.chatDelivery = .followUp
             followUp.followUpTo = parentID
             followUp.prompt = text
@@ -496,14 +594,35 @@ final class OrbiterService {
         if let automaticRetryOf {
             guard record.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbiter message replaced the failed request. Nothing was retried.") }
         }
-        var message = AgentMessage(id: messageID, instance: current, text: text)
+        var instructions = record.contextForBot(scheduled: scheduledRun)
+        if let botID = record.vocabularyBotID, let owner = contacts.first(where: { $0.bot?.id == botID }) {
+            if automaticRetryOf == nil {
+                try await checkBotIdle(owner)
+            }
+            guard effectiveLocalDraft(for: owner.id).isEmpty, !hasLocalAttachments(for: owner.id), !hasUnconfirmedLocalAttempt(for: owner.id), availability(owner) == nil else {
+                throw AgentWorkflowError("The Vocabulary Assistant has pending input.")
+            }
+        }
+        if record.bot?.kind == .vocabulary, !scheduledRun, delegationParent == nil {
+            instructions += try await directVocabularyContext(record: &record, text: text, id: messageID, retryOf: automaticRetryOf)
+        }
+        var message = AgentMessage(id: messageID, instance: current, text: text, instructions: instructions, botRevision: record.bot?.revision)
         message.delegationParentID = delegationParent
         message.retryOf = automaticRetryOf
         if allowsFollowUp, delegationParent == nil, automaticRetryOf == nil, !isVocabularyFirst {
             message.allowsFollowUp = true
         }
         record.messageIDs.append(message.id)
-        try await replace(record)
+        if
+            let botID = record.vocabularyBotID, var updated = index,
+            let owner = updated.agents.firstIndex(where: { $0.bot?.id == botID }),
+            let batch = updated.agents.firstIndex(where: { $0.id == id }) {
+            updated.agents[owner].messageIDs.append(message.id)
+            updated.agents[batch] = record
+            try await persist(updated)
+        } else {
+            try await replace(record)
+        }
         try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
         if consumesDraft, try await interaction.store.message(message.id)?.status != .failed {
             if drafts[id] == text {
@@ -531,7 +650,7 @@ final class OrbiterService {
                 retry.instance.workingDirectory == message.instance.workingDirectory else { throw notReady }
             message = retry
         }
-        guard message.status == .succeeded, message.nativeEvent != nil else { throw notReady }
+        guard message.verifiedBotReply != nil else { throw notReady }
         return try await store.vocabularyProposal(creation)
     }
 
@@ -568,7 +687,7 @@ final class OrbiterService {
         restoringAgents.remove(old)
         recoveryIssues[old] = nil
         let oldKey = OrbiterRecord(agentID: old).id
-        guard record.id != oldKey else { return }
+        guard record.bot == nil, record.id != oldKey else { return }
         drafts[record.id] = drafts.removeValue(forKey: oldKey) ?? record.draft
         localDraftAccess?.migrateKey(oldKey, record.id)
         if historyAgentID == oldKey {
@@ -585,7 +704,7 @@ final class OrbiterService {
         }
     }
 
-    private func reconcile(inspect: Bool) async throws {
+    func reconcile(inspect: Bool) async throws {
         try await loadIndex()
         guard var updated = index else { return }
         var restoredAgents: [(AgentID, OrbiterRecord)] = []
@@ -644,7 +763,15 @@ final class OrbiterService {
                 record.pane = current.workspacePane
                 refreshedOccupancy[current.agentID] = try await interaction.availability(current.agentID)
             }
-            refreshedMessages += try await interaction.store.messages(record.messageIDs, limit: 3)
+            let recent = try await interaction.store.messages(record.messageIDs, limit: 3)
+            if record.bot != nil {
+                // Only settledBotResult can finalize an authentication failure after the recovery check.
+                record.updateBotResults(recent.filter { !$0.authenticationFailed })
+                if record.directCollection != nil {
+                    try await finishCollection(&record)
+                }
+            }
+            refreshedMessages += recent
             if historyAgentID == record.id {
                 let page = try await interaction.store.page(record.messageIDs, endingAt: historyEndID)
                 if historyAgentID == record.id {
@@ -658,13 +785,13 @@ final class OrbiterService {
         messages = refreshedMessages
     }
 
-    private func replace(_ record: OrbiterRecord, previousID: String? = nil) async throws {
+    func replace(_ record: OrbiterRecord, previousID: String? = nil) async throws {
         guard var updated = index, let i = updated.agents.firstIndex(where: { $0.id == (previousID ?? record.id) }) else { throw AgentWorkflowError("Orbiter not found.") }
         updated.agents[i] = record
         try await persist(updated)
     }
 
-    private func persist(_ value: OrbiterIndex) async throws {
+    func persist(_ value: OrbiterIndex) async throws {
         var updated = value
         updated.draft = draft
         for i in updated.agents.indices {
@@ -676,7 +803,7 @@ final class OrbiterService {
         }
     }
 
-    private func begin() async throws {
+    func begin() async throws {
         try Task.checkCancellation()
         guard !isBusy else { throw AgentWorkflowError("An Orbiter operation is already in progress.") }
         // Reserve the action before waiting so the next poll cannot overtake it.
@@ -697,7 +824,7 @@ final class OrbiterService {
         scheduleDraftSave()
     }
 
-    private func finishOperation() {
+    func finishOperation() {
         isBusy = false
         scheduleDraftSave()
     }

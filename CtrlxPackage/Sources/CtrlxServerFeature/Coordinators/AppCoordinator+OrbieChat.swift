@@ -103,6 +103,10 @@ extension AppCoordinator {
         return (catalog.hostID, messages, catalog, activeOrbiters)
     }
 
+    var localBotEndpoint: OrbieChatEndpoint {
+        orbieChatEndpoint()
+    }
+
     func handleOrbieChat(_ request: ManageOrbieChat, commandID: UUID = UUID(), senderKeyID: String = "00000000-0000-0000-0000-000000000000", orbiters overrideOrbiters: OrbiterService? = nil) async throws -> OrbieChatResponse {
         guard
             request.version == OrbieChatWire.version,
@@ -130,7 +134,13 @@ extension AppCoordinator {
              let .chat(id, _):
             id == OrbieChatWire.mainConversation || overrideOrbiters == nil
         case .createOrbiter,
-             .associate: overrideOrbiters == nil
+             .associate,
+             .orbiterDirectory,
+             .orbiterSettings,
+             .orbiterDraft,
+             .saveBot,
+             .prepareBot,
+             .dismissOrbiterSuggestion: overrideOrbiters == nil
         }
         if requiresMainOrbie, orbie?.record == nil {
             throw AgentWorkflowError(agentWorkflowStartupError ?? "Orbie is still starting on this Host. Try again shortly.")
@@ -243,6 +253,7 @@ extension AppCoordinator {
                         messageID: id,
                         expected: expected,
                         expectedCreationID: request.expectedCreationID,
+                        botRevision: request.expectedBotRevision,
                         useNativeChat: true,
                         allowsFollowUp: true,
                         expectedParentMessageID: request.expectedParentMessageID
@@ -353,7 +364,7 @@ extension AppCoordinator {
                 try await orbie.send(text: text, id: id, expected: expected)
             } else {
                 guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
-                try await activeOrbiters.send(orbieChatCanonicalID(conversationID, orbiters: activeOrbiters), text: text, messageID: id, expected: expected)
+                try await activeOrbiters.send(orbieChatCanonicalID(conversationID, orbiters: activeOrbiters), text: text, messageID: id, expected: expected, botRevision: request.expectedBotRevision)
             }
             let message = try await orbieChatMessage(conversationID, id: id, messages: messages, orbiters: activeOrbiters)
             response.acceptedMessageID = message.id
@@ -378,6 +389,51 @@ extension AppCoordinator {
                 try await activeOrbiters.stopWaiting(message)
             }
             response.snapshot = try await orbieChatSnapshot(conversationID, endingAt: nil, hostID: hostID, messages: messages, orbiters: activeOrbiters)
+        case let .orbiterDirectory(offset):
+            guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            try await activeOrbiters.loadIndex()
+            response.directory = try activeOrbiters.directory(offset: offset, engine: orbie?.record?.creation?.pluginID ?? "codex", providerID: orbie?.record?.creation?.providerID)
+        case let .orbiterSettings(id):
+            guard let record = activeOrbiters?.record(forChatID: id), let bot = record.bot else { throw AgentWorkflowError("This Orbiter is no longer available.") }
+            response.bot = bot
+            response.nextRun = record.nextRun
+            response.scheduleIssue = record.scheduleIssue
+        case let .orbiterDraft(conversationID, messageID):
+            let message = try await orbieChatMessage(conversationID, id: messageID, messages: messages, orbiters: activeOrbiters)
+            response.bot = try OrbiterSuggestion.draft(from: message, engine: orbie?.record?.creation?.pluginID ?? "codex", providerID: orbie?.record?.creation?.providerID)
+            response.report = message.verifiedBotReply.map { OrbieAgentCatalog.replyExcerpt(OrbieAgentCatalog.displayAnswer($0)) }
+        case let .saveBot(bot):
+            guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            let record = try await activeOrbiters.saveBot(bot)
+            response.bot = record.bot
+            response.createdConversationID = record.id
+            response.nextRun = record.nextRun
+        case let .prepareBot(id, revision):
+            guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            _ = try await activeOrbiters.prepareBot(id, revision: revision)
+            if negotiated {
+                response.snapshot = try await negotiatedOrbieChatSnapshot(
+                    id,
+                    requestedSource: request.historySource,
+                    nativeCursor: nil,
+                    savedEndingAt: nil,
+                    controlsOnly: false,
+                    observesHistory: request.observesHistory == true,
+                    supportsFollowUpParent: request.supportsFollowUpParent == true,
+                    hostID: hostID,
+                    messages: messages,
+                    catalog: resolved.catalog,
+                    orbiters: activeOrbiters
+                )
+            } else {
+                response.snapshot = try await orbieChatSnapshot(id, endingAt: nil, hostID: hostID, messages: messages, orbiters: activeOrbiters)
+            }
+        case let .dismissOrbiterSuggestion(messageID):
+            let message = try await orbieChatMessage(OrbieChatWire.mainConversation, id: messageID, messages: messages, orbiters: activeOrbiters)
+            guard let activeOrbiters, let answer = message.verifiedBotReply, let proposal = OrbiterSuggestion.parse(answer) else {
+                throw AgentWorkflowError("The suggestion is no longer available.")
+            }
+            try await activeOrbiters.dismissSuggestion(proposal.key)
         case let .setEnabled(enabled):
             guard let orbie else { throw AgentWorkflowError("Orbie is unavailable.") }
             guard !orbie.isBusy else { throw AgentWorkflowError("Orbie is handling another operation.") }
@@ -431,15 +487,16 @@ extension AppCoordinator {
             guard orbie.record?.pendingMessageID == nil else { throw AgentWorkflowError(orbie.issue ?? "The unstarted request could not be cleared.") }
             response.snapshot = try await orbieChatSnapshot(OrbieChatWire.mainConversation, endingAt: nil, hostID: hostID, messages: messages, orbiters: activeOrbiters)
         case let .fileSource(conversationID, messageID):
-            guard let current = try orbieChatInstance(conversationID, orbiters: activeOrbiters) else {
+            let ids = try orbieChatMessageIDs(conversationID, orbiters: activeOrbiters)
+            let savedMessage: AgentMessage? = ids.contains(messageID) ? try await messages.store.message(messageID) : nil
+            guard let current = try orbieChatInstance(conversationID, reply: savedMessage, orbiters: activeOrbiters) else {
                 throw AgentWorkflowError("The original Agent is unavailable. Restore its conversation before opening files.")
             }
             if windowManager.paneStates[current.paneID] == nil {
                 windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
             }
             guard let pane = windowManager.paneStates[current.paneID] else { throw AgentWorkflowError("The source terminal is unavailable.") }
-            let ids = try orbieChatMessageIDs(conversationID, orbiters: activeOrbiters)
-            if ids.contains(messageID), let message = try await messages.store.message(messageID) {
+            if let message = savedMessage {
                 let context = try AgentMessageFileContext.resolve(saved: message.instance, current: current, pane: pane)
                 response.fileSource = .init(messageID: messageID, context: context, instance: current)
             } else if
@@ -487,7 +544,7 @@ extension AppCoordinator {
                 throw AgentWorkflowError("This Orbiter has no verified reply to share.")
             }
             let message = try await orbieChatMessage(conversationID, id: messageID, messages: messages, orbiters: activeOrbiters)
-            response.report = try OrbieAgentCatalog.reportDraft(title: record.title, message: message)
+            response.report = try OrbieAgentCatalog.reportDraft(title: record.title, message: message, botID: record.bot?.conversationID)
         case let .models(conversationID, refresh, selection, expectedSelection, runtimeID):
             guard
                 let current = try orbieChatInstance(conversationID, orbiters: activeOrbiters), let expected = request.expectedInstance,
@@ -516,11 +573,12 @@ extension AppCoordinator {
         return record.id
     }
 
-    private func orbieChatRoleContext(orbiters overrideOrbiters: OrbiterService? = nil) -> (titles: [String: String], waitingForUser: [AgentWorkflowInstance]) {
+    private func orbieChatRoleContext(main: Bool, orbiters overrideOrbiters: OrbiterService? = nil) -> (titles: [String: String], waitingForUser: [AgentWorkflowInstance], botPolicy: OrbiterSuggestionPolicy) {
         let active = overrideOrbiters ?? orbiters
         let titles = Dictionary(uniqueKeysWithValues: (active?.agents ?? []).map { ($0.id, $0.title) })
         let waitingForUser = active?.instances.filter { $0.readiness == .awaitingHuman } ?? []
-        return (titles, waitingForUser)
+        let policy = OrbiterSuggestionPolicy(index: active?.index, main: main)
+        return (titles, waitingForUser, policy)
     }
 
     private nonisolated static func combineRevisions(_ lhs: UUID?, _ rhs: UUID?) -> UUID? {
@@ -683,9 +741,10 @@ extension AppCoordinator {
         }
         var state = OrbieChatSnapshot(hostID: hostID)
         state.conversationID = conversationID
+        state.botVersion = activeOrbiters == nil ? nil : 1
         state.enabled = orbie?.record?.enabled ?? (overrideOrbiters != nil)
         state.conversations = [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]
-            + (activeOrbiters?.agents.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title)) } ?? [])
+            + (activeOrbiters?.contacts.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title)) } ?? [])
         if isMain, let orbie {
             state.creationID = orbie.record?.creation?.id
             state.hasCreation = orbie.record?.creation != nil
@@ -705,6 +764,7 @@ extension AppCoordinator {
             }
             state.conversationID = record.id
             state.redirectedFrom = record.id == conversationID ? nil : conversationID
+            state.botRevision = record.bot?.revision
             state.previousConversationIDs = record.previousChatIDs
             state.title = AgentWorkflowWire.boundedName(record.title)
             state.creationID = record.creation?.id
@@ -713,7 +773,7 @@ extension AppCoordinator {
             state.binding = record.binding
             state.directory = record.directory
             state.availability = service.availability(record)
-            state.issue = service.issue ?? orbieSessionPlacementIssue
+            state.issue = service.issue ?? record.collectionIssue ?? record.scheduleIssue ?? orbieSessionPlacementIssue
             state.status = service.panelStatus(record).title
             state.isBusy = service.isBusy
             state.canRestore = state.instance == nil && record.agentID != nil && record.agentID.map { !service.restoringAgents.contains($0) } == true
@@ -742,10 +802,16 @@ extension AppCoordinator {
         } else {
             nil
         }
-        let ctx = orbieChatRoleContext(orbiters: overrideOrbiters)
+        let ctx = orbieChatRoleContext(main: !isOrbiter, orbiters: overrideOrbiters)
+        if state.botRevision != nil, let last = page.messages.last, ids.last == last.id {
+            let source = try orbieChatInstance(state.conversationID, reply: last, orbiters: overrideOrbiters)
+            if source != state.instance {
+                state.replyInstance = source
+            }
+        }
         let bounded = await Task.detached(priority: .userInitiated) {
             let presented = page.messages.map {
-                AgentMessagePresentation.make($0, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser)
+                AgentMessagePresentation.make($0, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
             }
             return AgentChatHistory.bounded(presented)
         }.value
@@ -889,7 +955,11 @@ extension AppCoordinator {
                 state.chat = nil
                 return state
             }
-            let reason = state.isBusy ? "Restoring or updating conversation. Showing saved records." : "Agent is not currently running. Showing saved records."
+            let reason: String? = if state.botRevision != nil, state.availability == nil {
+                nil
+            } else {
+                state.isBusy ? "Restoring or updating conversation. Showing saved records." : "Agent is not currently running. Showing saved records."
+            }
             try await populateSavedOrbiePage(into: &state, ids: ids, endingAt: nil, isOrbiter: isOrbiter, messages: messages, orbiters: overrideOrbiters, historyIssue: reason)
             return state
         }
@@ -914,7 +984,7 @@ extension AppCoordinator {
                 history.revision = Self.combineRevisions(agentChatIndex?.revision(for: live), ledgerRevision)
             }
         } else {
-            let ctx = orbieChatRoleContext(orbiters: overrideOrbiters)
+            let ctx = orbieChatRoleContext(main: !isOrbiter, orbiters: overrideOrbiters)
             do {
                 // Role pages depend on dynamic delegation reports, Orbiter titles and recovery
                 // state, so disable knownHistoryPage early returns before reading the index.
@@ -934,7 +1004,7 @@ extension AppCoordinator {
                                 delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map { $0.displayText(waitingForUser: ctx.waitingForUser) }
                             )
                         }
-                        return AgentMessagePresentation.decorate(row, saved: saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser)
+                        return AgentMessagePresentation.decorate(row, saved: saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
                     },
                     onPendingReceipt: { pending in
                         guard Self.isRoleOwned(pending.id, followUpTo: pending.followUpTo, roleIDs: roleIDs) else {
@@ -948,7 +1018,7 @@ extension AppCoordinator {
                                 delegationReports: item.delegationReports
                             )
                         }
-                        return AgentMessagePresentation.make(pending, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter && roleIDs.contains(pending.id), waitingForUser: ctx.waitingForUser)
+                        return AgentMessagePresentation.make(pending, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter && roleIDs.contains(pending.id), waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
                     },
                     messages: messages
                 )
@@ -985,6 +1055,12 @@ extension AppCoordinator {
             throw AgentWorkflowError("The Agent changed while loading its history. Refresh the conversation.")
         }
         state.instance = verified
+        if state.botRevision != nil, let lastID = ids.last, let last = try await messages.store.message(lastID) {
+            let source = try orbieChatInstance(state.conversationID, reply: last, orbiters: overrideOrbiters)
+            if source != verified {
+                state.replyInstance = source
+            }
+        }
         state.historySource = .native
         state.messages = []
         state.textReferences = nil
@@ -1015,13 +1091,13 @@ extension AppCoordinator {
         let isOrbiter = conversationID != OrbieChatWire.mainConversation
         let ids = try orbieChatMessageIDs(conversationID, orbiters: overrideOrbiters)
         let roleIDs = Set(ids)
-        let ctx = orbieChatRoleContext(orbiters: overrideOrbiters)
+        let ctx = orbieChatRoleContext(main: !isOrbiter, orbiters: overrideOrbiters)
         let current = try orbieChatInstance(conversationID, orbiters: overrideOrbiters)
         if request.historySource == .saved || current == nil {
             guard roleIDs.contains(reference.messageID), let saved = try await messages.store.messageWithReports(reference.messageID) else {
                 throw AgentWorkflowError("This reply does not belong to the selected conversation.")
             }
-            let presented = AgentMessagePresentation.make(saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser)
+            let presented = AgentMessagePresentation.make(saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
             let page = try await Task.detached(priority: .userInitiated) {
                 try AgentChatHistory.text(reference, offset: offset, messages: [presented])
             }.value
@@ -1055,13 +1131,13 @@ extension AppCoordinator {
                         delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map { $0.displayText(waitingForUser: ctx.waitingForUser) }
                     )
                 }
-                return AgentMessagePresentation.decorate(row, saved: saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser)
+                return AgentMessagePresentation.decorate(row, saved: saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
             },
             onPendingReceipt: { pending in
                 guard roleIDs.contains(pending.id) else {
                     return AgentMessagePresentation.make(pending, agentTitles: [:], offersGiveToOrbie: false)
                 }
-                return AgentMessagePresentation.make(pending, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser)
+                return AgentMessagePresentation.make(pending, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
             },
             messages: messages
         )
@@ -1201,12 +1277,15 @@ extension AppCoordinator {
         return record.messageIDs
     }
 
-    private func orbieChatInstance(_ conversationID: String, orbiters overrideOrbiters: OrbiterService? = nil) throws -> AgentWorkflowInstance? {
+    private func orbieChatInstance(_ conversationID: String, reply: AgentMessage? = nil, orbiters overrideOrbiters: OrbiterService? = nil) throws -> AgentWorkflowInstance? {
         if conversationID == OrbieChatWire.mainConversation {
             return orbie?.instance
         }
         guard let service = overrideOrbiters ?? orbiters, let record = service.record(forChatID: conversationID) else {
             throw AgentWorkflowError("This Orbiter is no longer available.")
+        }
+        if let reply {
+            return service.sourceInstance(for: reply, in: record)
         }
         return service.currentInstance(record)
     }
@@ -1229,9 +1308,10 @@ extension AppCoordinator {
         await activeOrbiters?.refresh(inspect: conversationID != OrbieChatWire.mainConversation)
         var state = OrbieChatSnapshot(hostID: hostID)
         state.conversationID = conversationID
+        state.botVersion = activeOrbiters == nil ? nil : 1
         state.enabled = orbie?.record?.enabled ?? (overrideOrbiters != nil)
         state.conversations = [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]
-            + (activeOrbiters?.agents.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title)) } ?? [])
+            + (activeOrbiters?.contacts.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title)) } ?? [])
         if conversationID == OrbieChatWire.mainConversation, let orbie {
             state.creationID = orbie.record?.creation?.id
             state.hasCreation = orbie.record?.creation != nil
@@ -1251,6 +1331,7 @@ extension AppCoordinator {
             }
             state.conversationID = record.id
             state.redirectedFrom = record.id == conversationID ? nil : conversationID
+            state.botRevision = record.bot?.revision
             state.previousConversationIDs = record.previousChatIDs
             state.title = AgentWorkflowWire.boundedName(record.title)
             state.creationID = record.creation?.id
@@ -1259,7 +1340,7 @@ extension AppCoordinator {
             state.binding = record.binding
             state.directory = record.directory
             state.availability = service.availability(record)
-            state.issue = service.issue ?? orbieSessionPlacementIssue
+            state.issue = service.issue ?? record.collectionIssue ?? record.scheduleIssue ?? orbieSessionPlacementIssue
             state.status = service.panelStatus(record).title
             state.isBusy = service.isBusy
             state.canRestore = state.instance == nil && record.agentID != nil && record.agentID.map { !service.restoringAgents.contains($0) } == true
@@ -1275,13 +1356,20 @@ extension AppCoordinator {
             page = try await messages.store.page(ids, endingAt: endingAt, limit: OrbieChatWire.pageSize)
         }
         let titles = Dictionary(uniqueKeysWithValues: (activeOrbiters?.agents ?? []).map { ($0.id, $0.title) })
+        if state.botRevision != nil, let last = page.messages.last, ids.last == last.id {
+            let source = try orbieChatInstance(conversationID, reply: last, orbiters: activeOrbiters)
+            if source != state.instance {
+                state.replyInstance = source
+            }
+        }
         let waitingForUser = activeOrbiters?.instances.filter { $0.readiness == .awaitingHuman } ?? []
+        let policy = OrbiterSuggestionPolicy(index: activeOrbiters?.index, main: conversationID == OrbieChatWire.mainConversation)
         let base = state
         let work = Task.detached(priority: .userInitiated) {
             var result = base
             result.olderPageEndID = page.olderPageEndID
             result.messages = page.messages.map { message in
-                let presented = AgentMessagePresentation.make(message, agentTitles: titles, offersGiveToOrbie: conversationID != OrbieChatWire.mainConversation, waitingForUser: waitingForUser)
+                let presented = AgentMessagePresentation.make(message, agentTitles: titles, offersGiveToOrbie: conversationID != OrbieChatWire.mainConversation, waitingForUser: waitingForUser, botPolicy: policy)
                 if let answer = presented.answer, answer.utf8.count > OrbieChatWire.maximumAnswerBytes {
                     return RichChatMessage(
                         id: presented.id,

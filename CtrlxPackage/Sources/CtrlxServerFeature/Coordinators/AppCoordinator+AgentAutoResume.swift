@@ -76,8 +76,8 @@ extension AppCoordinator {
         try gate.validate(claim)
         if let orbie, orbie.record?.messageIDs.last == message.id {
             try await orbie.send(text: message.text, id: retryID, expected: live, automaticRetryOf: message.id, inputClaim: claim)
-        } else if let orbiters, let role = orbiters.agents.first(where: { $0.messageIDs.last == message.id }) {
-            try await orbiters.send(role.id, text: message.text, messageID: retryID, expected: live, automaticRetryOf: message.id, inputClaim: claim)
+        } else if let orbiters {
+            try await orbiters.retryAfterResume(message, retryID: retryID, live: live, claim: claim)
         } else {
             throw AgentRestartError("The role or its latest message changed. Nothing was retried.")
         }
