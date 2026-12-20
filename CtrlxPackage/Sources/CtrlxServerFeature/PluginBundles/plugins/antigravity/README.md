@@ -257,6 +257,9 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   conversation/persistent-rule choices only when their complete scope is visible.
   They recheck the command/diff and native option text before any keystroke; an
   amended or unrecognized menu must be answered in the terminal.
+  A verified native `CANCELED` tool step retires its matching permission monitor
+  even without PostToolUse/Stop, allowing normal native-state reconciliation.
+  Pending permissions and mismatched tool/conversation records remain protected.
 - Recent project discovery reads the native summary database even when no CtrlX
   Hook has cached that project. Tool activity exposes bounded command/file names,
   never raw command arguments, tool output or model reasoning.

@@ -41,16 +41,21 @@ struct AntigravityNativePermissionTests {
         #expect(try AntigravityNativePermission.isInconclusiveAutoReview(data, context: context(), lines: AntigravityNativePermissionFixtures.lines) == (scenario == "inconclusive"))
     }
 
-    @Test
-    func nativeRecordMustBelongToTheExactToolAndConversation() throws {
-        let data = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.inconclusive))
+    @Test(arguments: [UInt8(6), 9])
+    func nativeRecordMustBelongToTheExactToolAndConversation(status: UInt8) throws {
+        var data = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.inconclusive))
+        let range = try #require(data.range(of: Data([32, 9])))
+        data.replaceSubrange(range, with: [32, status])
         #expect(try !AntigravityNativePermission.isInconclusiveAutoReview(data, context: context(callID: "replacement"), lines: AntigravityNativePermissionFixtures.lines))
         #expect(try !AntigravityNativePermission.isInconclusiveAutoReview(data, context: context(step: 3), lines: AntigravityNativePermissionFixtures.lines))
+        #expect(try !AntigravityNativePermission.isSettled(data, context: context(callID: "replacement")))
+        #expect(try !AntigravityNativePermission.isSettled(data, context: context(step: 3)))
         let other = try #require(AntigravityNativePermissionContext(payload: [
             "conversationId": "00000000-0000-0000-0000-000000000002",
             "artifactDirectoryPath": "/private/fixture/brain/00000000-0000-0000-0000-000000000002", "stepIdx": 2,
         ], callID: AntigravityNativePermissionFixtures.callID))
         #expect(!AntigravityNativePermission.isInconclusiveAutoReview(data, context: other, lines: AntigravityNativePermissionFixtures.lines))
+        #expect(!AntigravityNativePermission.isSettled(data, context: other))
     }
 
     @Test
@@ -72,7 +77,7 @@ struct AntigravityNativePermissionTests {
         }
     }
 
-    @Test(arguments: ["pending", "wal", "running", "completed", "cancelled", "answered", "otherStep", "otherTool", "unknownFormat", "otherPending", "missing"])
+    @Test(arguments: ["pending", "wal", "running", "completed", "cancelled", "terminalSeven", "answered", "otherStep", "otherTool", "unknownFormat", "otherPending", "missing"])
     func readOnlyNativeLookupRequiresThePendingStep(scenario: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-permission-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -93,7 +98,13 @@ struct AntigravityNativePermissionTests {
             defer { sqlite3_finalize(insert) }
             #expect(sqlite3_bind_int64(insert, 1, scenario == "otherStep" ? 3 : 2) == SQLITE_OK)
             #expect(sqlite3_bind_int(insert, 2, scenario == "otherTool" ? 17 : 132) == SQLITE_OK)
-            let status: Int32 = scenario == "completed" ? 3 : scenario == "cancelled" ? 7 : scenario == "running" ? 2 : 9
+            let status: Int32 = switch scenario {
+            case "completed": 3
+            case "cancelled": 6
+            case "terminalSeven": 7
+            case "running": 2
+            default: 9
+            }
             #expect(sqlite3_bind_int(insert, 3, status) == SQLITE_OK)
             #expect(sqlite3_bind_int(insert, 4, scenario == "unknownFormat" ? 1 : 0) == SQLITE_OK)
             var data = try #require(Data(base64Encoded: scenario == "answered" ? AntigravityNativePermissionFixtures.answered : AntigravityNativePermissionFixtures.inconclusive))
@@ -107,7 +118,7 @@ struct AntigravityNativePermissionTests {
                 #expect(sqlite3_exec(database, "INSERT INTO steps SELECT 3,step_type,status,step_format,step_payload FROM steps", nil, nil, nil) == SQLITE_OK)
             }
             #expect(await AntigravityNativePermissionClient.liveValue.isInconclusiveAutoReview(context, AntigravityNativePermissionFixtures.lines) == ["pending", "wal"].contains(scenario))
-            #expect(await AntigravityNativePermissionClient.liveValue.isSettled(context) == ["completed", "cancelled", "answered"].contains(scenario))
+            #expect(await AntigravityNativePermissionClient.liveValue.isSettled(context) == ["completed", "cancelled", "terminalSeven", "answered"].contains(scenario))
         } else {
             #expect(await AntigravityNativePermissionClient.liveValue.isInconclusiveAutoReview(context, AntigravityNativePermissionFixtures.lines) == false)
             #expect(!FileManager.default.fileExists(atPath: context.database.path))

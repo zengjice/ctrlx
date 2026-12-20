@@ -77,7 +77,8 @@ enum AntigravityNativePermission {
 
     static func isSettled(_ data: Data, context: AntigravityNativePermissionContext) -> Bool {
         guard let step = matchingStep(data, context: context) else { return false }
-        return step.integer(4).map { [3, 7].contains($0) } == true || step.message(147)?.values[2] != nil
+        // An interrupted tool can persist CANCELED (6) without PostToolUse or Stop.
+        return step.integer(4).map { [3, 6, 7].contains($0) } == true || step.message(147)?.values[2] != nil
     }
 
     private static func matchingStep(_ data: Data, context: AntigravityNativePermissionContext) -> AntigravityNativeFields? {

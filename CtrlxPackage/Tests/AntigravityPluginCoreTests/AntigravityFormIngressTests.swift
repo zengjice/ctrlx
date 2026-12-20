@@ -93,6 +93,10 @@ private actor FormIngressHost: PluginHost {
         panes
     }
 
+    func processInvocation(matching origin: PluginEventOrigin) -> AgentResumeInvocation? {
+        .init(executable: "/fixture/agy", arguments: ["--conversation", origin.conversationID])
+    }
+
     func terminalSnapshot(paneID _: String) -> [String]? {
         snapshotCount += 1
         return lines
@@ -263,6 +267,66 @@ struct AntigravityFormIngressTests {
             #expect(await core.pendingFormRequest() == nil)
         }
         await core.shutdown()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cancelledToolRestoresIdleWithoutCompletionHooks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cancelled-form-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try frame("PreToolUse", sequence: 10, permission: true, callID: AntigravityNativePermissionFixtures.callID, nativeContext: true)
+        var payload = try #require(JSONSerialization.jsonObject(with: original.payload) as? [String: Any])
+        payload["artifactDirectoryPath"] = root.appendingPathComponent("brain/\(AntigravityNativePermissionFixtures.conversationID)").path
+        let context = try #require(AntigravityNativePermissionContext(payload: payload, callID: AntigravityNativePermissionFixtures.callID))
+        try FileManager.default.createDirectory(at: context.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var bytes = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.inconclusive))
+        let pendingHex = bytes.map { String(format: "%02x", $0) }.joined()
+        var connection: OpaquePointer?
+        #expect(sqlite3_open(context.database.path, &connection) == SQLITE_OK)
+        let database = try #require(connection)
+        defer { sqlite3_close(database) }
+        #expect(sqlite3_exec(database, "CREATE TABLE steps(idx,step_type,status,step_format,step_payload); INSERT INTO steps VALUES(2,132,9,0,X'\(pendingHex)')", nil, nil, nil) == SQLITE_OK)
+
+        let arrivals = AsyncStream<UInt64>.makeStream()
+        defer { arrivals.continuation.finish() }
+        let sidecar = FormTranslationSidecar(arrivals.continuation)
+        let core = AntigravityPluginCore(sidecar: sidecar)
+        let host = FormIngressHost(["⎿  Interrupted · What should Antigravity CLI do instead?", ">", "? for shortcuts"])
+        await host.setOrigin(.init(pluginID: "antigravity", paneID: "%1", workspacePane: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()), conversationID: context.conversationID, processID: "123", runtimeID: "same-runtime"))
+        await host.setPanes(["%1"])
+        await core.setFormIngressHost(host)
+        try await withDependencies {
+            $0[AntigravityNativePermissionClient.self] = .liveValue
+            $0[AntigravityNativeStateClient.self].idleRevision = { _, _ in "0:3:fixture-idle" }
+        } operation: {
+            let nativeFrame = try IngressFrame(pluginID: "antigravity", context: original.context, payload: JSONSerialization.data(withJSONObject: payload))
+            #expect(await core.deferIngress(nativeFrame, emit: { await host.emit($0) }))
+            let task = try #require(await core.pendingFormTask())
+            try await waitForSnapshot(host)
+            await core.startNativeStateObservation()
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(await core.pendingFormRequest() != nil)
+            #expect(await host.events.isEmpty)
+
+            let statusRange = try #require(bytes.range(of: Data([32, 9])))
+            bytes.replaceSubrange(statusRange, with: [32, 6])
+            let cancelledHex = bytes.map { String(format: "%02x", $0) }.joined()
+            #expect(sqlite3_exec(database, "UPDATE steps SET status=6,step_payload=X'\(cancelledHex)' WHERE idx=2", nil, nil, nil) == SQLITE_OK)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while await host.events.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let events = await host.events
+            #expect(events.count == 1)
+            #expect(events.first?.state == .idle)
+            #expect(events.first?.nativeStateRevision == 0)
+            #expect(events.first?.workflow == nil)
+            #expect(await core.pendingFormRequest() == nil)
+            #expect(await core.pendingFormTask() == nil)
+            #expect(await sidecar.pending.isEmpty)
+            #expect(await host.permissionKeys.isEmpty)
+            await core.shutdown()
+            await task.value
+        }
     }
 
     @Test(.timeLimit(.minutes(1)))
