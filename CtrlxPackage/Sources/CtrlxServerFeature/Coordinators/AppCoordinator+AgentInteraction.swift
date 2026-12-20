@@ -167,6 +167,9 @@ extension AppCoordinator {
         })
         await orbie?.refresh(inspect: false)
         await orbiters.loadAssociations()
+        if let archive = try await agentWorkflowService?.snapshot() {
+            try await messages.store.reconcileWorkflowResults(archive, recovering: true)
+        }
         orbieDelegationTask?.cancel()
         orbieDelegationTask = Task { [weak self] in
             for await _ in await messages.store.changes() {

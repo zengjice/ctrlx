@@ -173,6 +173,9 @@ struct OrbieConversationView: View {
                         } else {
                             try await coordinator.openOrbiter(id, openWindow: openWindow)
                         }
+                    } else if action.hasPrefix("workflow-run:"), let id = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                        coordinator.workflowNavigation.path = [.host("local"), .run(route: "local", hostID: message.instance.hostID, id: id)]
+                        openWindow(id: "workflows")
                     } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                         try await coordinator.openOrbieWorkflow(id, openWindow: openWindow)
                     }

@@ -2671,6 +2671,16 @@ Changed or missing Bot revisions require a new user request. An already
 accepted message ID still returns its original receipt on a Viewer retry.
 Older role records remain accessible through management history.
 
+Bot directories advertise `lifecycleVersion = 1` and an optional archived list.
+Older clients see no new lifecycle operations. The shared editor can disable,
+archive, restore or delete a Bot after checking the saved revision and that its
+current work is settled and idle. Disabled Bots stay in the picker, archived Bots
+appear only in management, and deleted Bots keep a durable identity tombstone for
+old receipts. These actions pause schedules without closing terminals or removing
+files. A stale settings save cannot reactivate an inactive or deleted Bot.
+Vocabulary batch retries resolve the original Bot from the durable index and
+require it to remain active, even when it no longer appears in the picker.
+
 Saving a Bot persists its duties, selected references, private preferences
 and optional schedule. First use launches the execution tab. The durable
 `@ctrlx-creation-id` token reconciles lost launch replies. A confirmed closed

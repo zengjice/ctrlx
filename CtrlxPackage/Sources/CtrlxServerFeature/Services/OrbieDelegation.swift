@@ -11,6 +11,8 @@ struct OrbieDelegation: Codable, Equatable, Sendable {
     let fingerprint: Data
     let notify: Bool
     let summarize: Bool
+    var workflowDefinitionID: UUID?
+    var workflowReport: OrbieWorkflowReport?
     var launchToken: UUID?
     var botID: String?
     var target: AgentID?
@@ -27,6 +29,7 @@ struct OrbieDelegationReport: Equatable, Sendable {
     let finished: Bool
     let attention: Bool
     var waitingOn: AgentWorkflowInstance?
+    var workflowID: UUID?
 
     func displayText(waitingForUser: [AgentWorkflowInstance]) -> String {
         guard let waitingOn, waitingForUser.contains(where: { $0.matchesBinding(waitingOn) }) else { return text }
@@ -34,12 +37,17 @@ struct OrbieDelegationReport: Equatable, Sendable {
     }
 }
 
+extension AgentMessage {
+    func acceptsDelegation(from caller: AgentWorkflowInstance) -> Bool {
+        instance.matchesBinding(caller) && instance.workingDirectory == caller.workingDirectory
+            && status == .running && nativeEvent?.kind == .submitted && summaryOf == nil
+    }
+}
+
 extension AgentMessageStore {
     func checkParent(_ id: UUID, caller: AgentWorkflowInstance) throws -> AgentMessage {
         guard
-            let saved = try message(id), saved.instance.matchesBinding(caller),
-            saved.instance.workingDirectory == caller.workingDirectory, saved.status == .running,
-            saved.nativeEvent?.kind == .submitted, saved.summaryOf == nil else {
+            let saved = try message(id), saved.acceptsDelegation(from: caller) else {
             throw AgentWorkflowError("Delegate only from the current accepted Orbie request.")
         }
         return saved
@@ -138,6 +146,10 @@ extension AgentMessageStore {
 
     func delegationReports(_ parent: AgentMessage) throws -> [OrbieDelegationReport] {
         try (parent.delegations ?? []).map { link in
+            if link.workflowDefinitionID != nil {
+                let report = link.workflowReport
+                return .init(messageID: link.messageID, destination: nil, text: report?.text ?? "Workflow \(link.requestID) · Waiting for the run ledger", finished: report?.finished ?? false, attention: report?.attention ?? false, workflowID: report?.confirmed == true ? link.requestID : nil)
+            }
             let destination = link.botID ?? link.target.map { "\($0.hostID.uuidString)/\($0.paneID.uuidString)" }
             func report(_ text: String, finished: Bool = false, attention: Bool = false) -> OrbieDelegationReport {
                 .init(messageID: link.messageID, destination: destination, text: text, finished: finished, attention: attention)

@@ -24,7 +24,9 @@ extension AgentMessageStore {
         for (i, report) in reports.enumerated() where report.attention && !links[i].alerted {
             guard !parent.isPending || links[i].issue == nil else { continue }
             links[i].alerted = true
-            needsAttention = true
+            if links[i].workflowReport?.confirmed != true {
+                needsAttention = true
+            }
         }
         if needsAttention {
             result.notice = "A delegated request needs your attention. Open Orbie to review it."
@@ -91,6 +93,9 @@ extension OrbieService {
             let parent = update.parent
             if let summary = update.summary {
                 let references = (parent.delegations ?? []).filter(\.summarize).map { link in
+                    if link.workflowDefinitionID != nil {
+                        return "ctrlx orbie workflows run \(link.requestID)"
+                    }
                     guard let target = link.target else { return "Request \(link.requestID) has no verified target." }
                     return OrbieAgentCatalog.receiptCommand(target, messageID: link.messageID, botID: link.botID)
                 }

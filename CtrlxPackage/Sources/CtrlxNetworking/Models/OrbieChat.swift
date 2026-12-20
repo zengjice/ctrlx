@@ -33,6 +33,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         case orbiterDirectory(offset: Int)
         case orbiterSettings(id: String)
         case orbiterDraft(conversationID: String, messageID: UUID)
+        case changeBotState(id: String, revision: Int, state: OrbiterBot.State)
         case saveBot(OrbiterBot)
         case prepareBot(id: String, revision: Int)
         case dismissOrbiterSuggestion(messageID: UUID)

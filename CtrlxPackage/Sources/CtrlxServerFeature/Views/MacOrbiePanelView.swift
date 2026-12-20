@@ -281,7 +281,7 @@ public struct MacOrbiePanelView: View {
         .sheet(item: $orbitersSheet) { route in
             if let hostID = coordinator.orbie?.record?.hostID {
                 OrbiterBotManager(route: route, hostID: hostID, endpoint: coordinator.localBotEndpoint) { id in
-                    selectAgent(id)
+                    selectAgent(id == OrbieChatWire.mainConversation ? nil : id)
                 }
             }
         }

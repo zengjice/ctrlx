@@ -462,6 +462,10 @@
                     openAgent(target)
                 } else if action.hasPrefix("orbiter:") {
                     select(String(action.dropFirst("orbiter:".count)))
+                } else if action.hasPrefix("workflow-run:"), let id = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                    workflowNavigation?.path = [.host(host.id), .run(route: host.id, hostID: captured.hostID, id: id)]
+                    dismiss()
+                    openWorkflows()
                 } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                     workflowNavigation?.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: id)]
                     dismiss()

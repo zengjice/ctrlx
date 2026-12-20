@@ -461,6 +461,9 @@ struct RemoteOrbieConversation: View {
                 coordinator.revealAgentTab(target, pairID: host.id)
             } else if action.hasPrefix("orbiter:") {
                 select(String(action.dropFirst("orbiter:".count)))
+            } else if action.hasPrefix("workflow-run:"), let id = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                coordinator.workflowNavigation.path = [.host(host.id), .run(route: host.id, hostID: captured.hostID, id: id)]
+                openWindow(id: "workflows")
             } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                 coordinator.workflowNavigation.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: id)]
                 openWindow(id: "workflows")

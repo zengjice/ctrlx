@@ -60,11 +60,11 @@ final class OrbiterService {
     }
 
     var contacts: [OrbiterRecord] {
-        agents.filter { $0.bot != nil }
+        agents.filter { $0.bot.map { [.active, .disabled].contains($0.effectiveState) } == true }
     }
 
     var vocabularyBot: OrbiterRecord? {
-        contacts.first { $0.bot?.kind == .vocabulary }
+        contacts.first { $0.bot?.kind == .vocabulary && $0.bot?.effectiveState == .active }
     }
 
     func loadAssociations() async {
@@ -132,6 +132,9 @@ final class OrbiterService {
 
     func availability(_ record: OrbiterRecord) -> String? {
         guard enabled() else { return "Enable Orbie on this Mac before sending messages." }
+        if let bot = record.bot, bot.effectiveState != .active {
+            return "This Orbiter is \(bot.effectiveState.rawValue). Restore or enable it in Manage Orbiters before sending."
+        }
         if let id = record.agentID, let issue = recoveryIssues[id] {
             return issue
         }
@@ -488,7 +491,10 @@ final class OrbiterService {
             guard record.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbiter message replaced the failed request. Nothing was retried.") }
         }
         var instructions = record.contextForBot(scheduled: scheduledRun)
-        if let botID = record.vocabularyBotID, let owner = contacts.first(where: { $0.bot?.id == botID }) {
+        if let botID = record.vocabularyBotID {
+            guard let owner = agents.first(where: { $0.bot?.id == botID }), owner.bot?.effectiveState == .active else {
+                throw AgentWorkflowError("The original Vocabulary Assistant is inactive or unavailable. Enable it before retrying this collection.")
+            }
             if automaticRetryOf == nil {
                 try await checkBotIdle(owner)
             }
@@ -551,6 +557,7 @@ final class OrbiterService {
         try await begin()
         defer { finishOperation() }
         guard var record = agents.first(where: { $0.id == id }), let agentID = record.agentID, let recovery else { throw AgentWorkflowError("No recovery target is available.") }
+        guard record.bot == nil || record.bot?.effectiveState == .active else { throw AgentWorkflowError("Enable this Orbiter in Manage Orbiters before restoring its execution.") }
         guard currentInstance(record) == nil else { return }
         let restored: AgentWorkflowInstance
         do { restored = try await recovery.restore(agentID) } catch is AgentRoleRecovery.Starting {

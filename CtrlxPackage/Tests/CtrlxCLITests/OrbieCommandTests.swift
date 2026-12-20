@@ -194,4 +194,14 @@ struct OrbieCommandTests {
         let restore = try OrbieAgentsRestoreCommand.parse(["creation/\(token)"])
         #expect(try restore.parameters()["id"] == .string("creation/\(token)"))
     }
+
+    @Test
+    func workflowStartKeepsParentAndSummaryPreference() throws {
+        let parent = UUID(), request = UUID(), definition = UUID()
+        let args = [definition.uuidString, "--revision", "1", "--request-id", request.uuidString, "--expires-at", "2027-01-01T00:00:00Z", "--parent-message-id", parent.uuidString, "--no-summarize"]
+        let command = try OrbieWorkflowsStartCommand.parse(args)
+        let params = try command.parameters()
+        #expect(params["parentMessageID"] == .string(parent.uuidString))
+        #expect(params["summarize"] == .bool(false))
+    }
 }

@@ -72,7 +72,7 @@ extension AppCoordinator {
             try await orbiters.loadIndex()
             response.directory = try orbiters.directory(offset: offset, engine: orbie.record?.creation?.pluginID ?? "codex", providerID: orbie.record?.creation?.providerID)
         case let .orbiterSettings(id):
-            guard let record = orbiters?.record(forChatID: id), let bot = record.bot else { throw AgentWorkflowError("This Orbiter is no longer available.") }
+            guard let record = orbiters?.record(forChatID: id), let bot = record.bot, bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter is no longer available.") }
             response.bot = bot
             response.nextRun = record.nextRun
             response.scheduleIssue = record.scheduleIssue
@@ -80,6 +80,9 @@ extension AppCoordinator {
             let message = try await orbieChatMessage(conversationID, id: messageID)
             response.bot = try OrbiterSuggestion.draft(from: message, engine: orbie.record?.creation?.pluginID ?? "codex", providerID: orbie.record?.creation?.providerID)
             response.report = message.verifiedBotReply.map { OrbieAgentCatalog.replyExcerpt(OrbieAgentCatalog.displayAnswer($0)) }
+        case let .changeBotState(id, revision, state):
+            guard let orbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            try await orbiters.changeBotState(id, revision: revision, state: state)
         case let .saveBot(bot):
             guard let orbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
             let record = try await orbiters.saveBot(bot)
